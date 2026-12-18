@@ -34,6 +34,10 @@ export default module.exports;
 ${COMMONJS_MODULE_RUNNER_MARKER}
 `;
 
+// What top-level `this` becomes: the exports object Node binds it to. A
+// binding of its own, so a local named `exports` can't shadow it.
+const MODULE_THIS = "__cjs_module_this__";
+
 // A hashbang comment runs to the first line terminator.
 const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
 
@@ -46,14 +50,18 @@ const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
  * itself and its keys become named exports, as in Node. `__filename` and
  * `__dirname` are left to `vinext:import-meta-url`.
  *
+ * Top-level `this` (also inside arrow functions) is the initial `exports`
+ * object, as Node binds it.
+ *
  * `require(x)` becomes `await import(x)` where it is evaluated outside any
- * function, so it runs in place, in order, inside any `try` around it. A
- * `require("x")` inside a function can't await, so its import is hoisted to
- * the top. A failed hoisted import doesn't fail the module: its error is
- * thrown where the `require` is called, so a guarded optional `require` still
- * falls back. A `require` inside a function whose specifier isn't a static
- * string can't be hoisted out of its scope, so it is left as is and throws
- * `require is not defined` only if it runs.
+ * function, class field initializer or static block, so it runs in place, in
+ * order, inside any `try` around it. A `require("x")` inside one of those
+ * can't await, so its import is hoisted to the top. A failed hoisted import
+ * doesn't fail the module: its error is thrown where the `require` is called,
+ * so a guarded optional `require` still falls back. A `require` inside a
+ * function whose specifier isn't a static string can't be hoisted out of its
+ * scope, so it is left as is and throws `require is not defined` only if it
+ * runs.
  */
 function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): MagicString {
   const requireCalls = new Set<ESTree.Node>();
@@ -72,15 +80,16 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   const output = new MagicString(code);
   const hoisted: string[] = [];
   let changed = false;
-  const visit = (node: ESTree.Node, inFunction: boolean): void => {
+  let rewroteThis = false;
+  // `topLevel`: evaluated in the module's own scope, where `await` is legal.
+  // `thisIsExports`: `this` is the module's, the exports object. Functions,
+  // class field initializers and static blocks are scopes of their own for
+  // both, except that an arrow function keeps the `this` around it.
+  const visit = (node: ESTree.Node, topLevel: boolean, thisIsExports: boolean): void => {
     if (requireCalls.has(node)) {
       const call = node as ESTree.CallExpression;
       const argument = call.arguments[0];
-      if (!inFunction) {
-        output.overwrite(call.start, call.callee.end, "(__cjs_interop__(await import");
-        output.appendRight(call.end, "))");
-        changed = true;
-      } else if (staticStringValue(argument) !== null) {
+      if (!topLevel && staticStringValue(argument) !== null) {
         const name = `__cjs_to_esm_hoist_${hoisted.length}`;
         const specifier = code.slice(argument.start, argument.end);
         hoisted.push(
@@ -88,15 +97,44 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
         );
         output.overwrite(call.start, call.end, `${name}()`);
         changed = true;
+        return;
+      }
+      if (topLevel) {
+        output.overwrite(call.start, call.callee.end, "(__cjs_interop__(await import");
+        output.appendRight(call.end, "))");
+        changed = true;
+      }
+      visit(argument, topLevel, thisIsExports);
+      return;
+    }
+    if (node.type === "ThisExpression") {
+      if (thisIsExports) {
+        output.overwrite(node.start, node.end, MODULE_THIS);
+        rewroteThis = true;
       }
       return;
     }
-    const nested = inFunction || isFunctionNode(node);
-    forEachAstChild(node, (child) => visit(child, nested));
+    if (isFunctionNode(node)) {
+      const arrow = node.type === "ArrowFunctionExpression";
+      forEachAstChild(node, (child) => visit(child, false, arrow && thisIsExports));
+      return;
+    }
+    if (node.type === "StaticBlock") {
+      forEachAstChild(node, (child) => visit(child, false, false));
+      return;
+    }
+    if (node.type === "PropertyDefinition" || node.type === "AccessorProperty") {
+      forEachAstChild(node, (child) =>
+        child === node.value ? visit(child, false, false) : visit(child, topLevel, thisIsExports),
+      );
+      return;
+    }
+    forEachAstChild(node, (child) => visit(child, topLevel, thisIsExports));
   };
-  for (const statement of ast.body) visit(statement, false);
+  for (const statement of ast.body) visit(statement, true, true);
 
   let prelude = "let exports = {}; const module = { exports };\n";
+  if (rewroteThis) prelude += `const ${MODULE_THIS} = exports;\n`;
   if (changed) prelude += `${CJS_INTEROP_HELPER}\n${hoisted.join("")}`;
   // Ahead of a hashbang, the prelude would make it a syntax error.
   const hashbangEnd = HASHBANG_RE.exec(code)?.[0].length ?? 0;
@@ -131,7 +169,7 @@ export function createCommonJsModuleRunnerPlugin(options: {
     apply: "serve",
     applyToEnvironment: runsOnModuleRunner,
     transform: {
-      filter: { code: /\b(?:require|module|exports)\b/ },
+      filter: { code: /\b(?:require|module|exports|this)\b/ },
       async handler(code, id) {
         // The dependency optimizer's output is ESM already.
         if ((this.environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) {

@@ -38,6 +38,15 @@ export function isConditionalRequireScriptModuleId(id: string): boolean {
   return CONDITIONAL_REQUIRE_SCRIPT_ID_RE.test(stripViteModuleQuery(id));
 }
 
+/**
+ * The file a synthetic `require`-condition id loads, so module identity and
+ * format come from it, not from the synthetic suffix. Other ids are returned
+ * as they are.
+ */
+export function conditionalRequireTargetFile(id: string): string {
+  return id.replace(CONDITIONAL_REQUIRE_SCRIPT_ID_RE, "");
+}
+
 function syntheticModuleType(id: string): SyntheticModuleType {
   const extension = path.extname(stripViteModuleQuery(id)).toLowerCase();
   if (extension === ".json") return "json";
@@ -237,9 +246,12 @@ export function createRequireConditionResolutionPlugin(
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
         for (const { argument, specifier } of requires) {
+          // A branch that doesn't resolve is absent: an exports map with only
+          // a `require` condition throws on the import side. A require that
+          // doesn't resolve is left for Vite to report.
           const [requireResolution, importResolution] = await Promise.all([
-            resolveRequire(this.environment, specifier, id),
-            resolveImport(this.environment, specifier, id),
+            resolveRequire(this.environment, specifier, id).catch(() => undefined),
+            resolveImport(this.environment, specifier, id).catch(() => undefined),
           ]);
           if (
             !requireResolution ||

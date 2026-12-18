@@ -69,6 +69,28 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     expect(html).toMatch(/<p id="require-condition">require condition: (<!-- -->)?require<\/p>/);
   });
 
+  it("gives a require-condition target its own __filename", () => {
+    expect(html).toMatch(
+      /<p id="require-condition-file">require condition file: (<!-- -->)?require\.cjs<\/p>/,
+    );
+  });
+
+  it("resolves a package whose exports map has only a require condition", () => {
+    expect(html).toMatch(/<p id="require-only">require only: (<!-- -->)?require-only<\/p>/);
+  });
+
+  it("hoists requires out of class field initializers and static blocks", () => {
+    expect(html).toMatch(
+      /<p id="class-require">class require: (<!-- -->)?class(<!-- -->)? (<!-- -->)?class(<!-- -->)? (<!-- -->)?class<\/p>/,
+    );
+  });
+
+  it("binds top-level this to exports, but not a function's this", () => {
+    expect(html).toMatch(
+      /<p id="this-exports">this exports: (<!-- -->)?42(<!-- -->)? (<!-- -->)?true(<!-- -->)? (<!-- -->)?1<\/p>/,
+    );
+  });
+
   it("converts a CommonJS file that starts with a hashbang", () => {
     expect(html).toMatch(/<p id="hashbang">hashbang: (<!-- -->)?hashbang<\/p>/);
   });

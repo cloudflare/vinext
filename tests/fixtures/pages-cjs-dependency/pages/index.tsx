@@ -6,7 +6,9 @@ import memberExports, { member, defined } from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
 import { directory } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
-import { condition } from "cjs-require-condition";
+import { condition, file, requireOnly } from "cjs-require-condition";
+import { field, block, instance } from "cjs-class-require";
+import thisExports from "cjs-this-exports";
 import hashbang from "cjs-hashbang";
 import { format } from "esm-module-entry";
 
@@ -27,6 +29,14 @@ export default function HomePage() {
         optional require: {optional} {typeof loadLanguage}
       </p>
       <p id="require-condition">require condition: {condition}</p>
+      <p id="require-condition-file">require condition file: {file}</p>
+      <p id="require-only">require only: {requireOnly}</p>
+      <p id="class-require">
+        class require: {field} {block} {instance}
+      </p>
+      <p id="this-exports">
+        this exports: {thisExports.answer} {String(thisExports.arrowIsTopLevel)} {thisExports.count}
+      </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="esm-entry">module entry: {format}</p>
     </>

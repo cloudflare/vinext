@@ -35,6 +35,7 @@ import {
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
 } from "./ast-utils.js";
+import { conditionalRequireTargetFile } from "./require-condition-resolution.js";
 import {
   magicStringTransformResult,
   omitUnusedBuildSourcemap,
@@ -124,7 +125,7 @@ export function createImportMetaUrlPlugin(options: {
   // output of the capability.
   const emittedModuleIdentity = createEmittedModuleIdentity();
   function dependencyModule(id: string): DependencyModuleCacheEntry["value"] {
-    const cleanId = stripViteModuleQuery(id);
+    const cleanId = conditionalRequireTargetFile(stripViteModuleQuery(id));
     const paths = getRootPaths();
     const cached = dependencyModuleCache.get(cleanId);
     if (cached && cached.canonicalRoot === paths?.canonicalRoot) {
@@ -194,7 +195,9 @@ export function createImportMetaUrlPlugin(options: {
         // direct hook callers and older Vite versions on the same cheap path.
         if (!mayContainSourceIdentityToken(code)) return null;
 
-        const cleanId = stripViteModuleQuery(id);
+        // A synthetic `require`-condition id has the identity and format of
+        // the file it loads.
+        const cleanId = conditionalRequireTargetFile(stripViteModuleQuery(id));
         const isServer = this.environment?.config?.consumer !== "client";
         if (isServer) {
           const dependency = dependencyModule(cleanId);
