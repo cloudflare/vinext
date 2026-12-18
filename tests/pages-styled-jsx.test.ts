@@ -181,6 +181,10 @@ describe.each(targetsFor(FIXTURE_DIR))(
       expect(head).toContain(
         '<style id="__jsx-precompiled">strong.jsx-precompiled{color:olive}</style>',
       );
+      // `styled-jsx/style.js`, which Next.js aliases the same way.
+      expect(head).toContain(
+        '<style id="__jsx-precompiled-extension">small.jsx-precompiled-extension{color:sienna}</style>',
+      );
     });
 
     it("emits no styled-jsx styles for a page without them", async () => {
@@ -216,6 +220,15 @@ describe.each(targetsFor(RENDER_PAGE_FIXTURE_DIR))(
         new RegExp(`<div id="__next"[^>]*>${STYLED_JSX_RULE("p", "purple").source}<div class=`),
       );
       expect(body).toMatch(/<p class="jsx-[\w-]+">styled-jsx with ctx.renderPage<\/p>/);
+    });
+
+    // Next.js's `defaultGetInitialProps` reads and flushes the registry on
+    // every call, so a second render returns its rules as `styles` again.
+    it("returns the rules from a second ctx.defaultGetInitialProps() call", async () => {
+      const { status, html, head } = await render(target, "/default-twice");
+      expect(status).toBe(200);
+      expect(html).toMatch(/<p class="jsx-[\w-]+">styled-jsx rendered twice<\/p>/);
+      expect(head).toMatch(STYLED_JSX_RULE("p", "darkcyan"));
     });
   },
 );

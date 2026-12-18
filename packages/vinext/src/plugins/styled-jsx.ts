@@ -32,6 +32,8 @@ const JS_IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
 // (`vinext/shims/styled-jsx-registry`), creating the registry when the
 // render's first styled-jsx element renders. Only modules that use styled-jsx
 // import it, so apps without styled-jsx never load styled-jsx on the server.
+// Next.js aliases both spellings to its styled-jsx (server/require-hook.ts).
+const STYLED_JSX_STYLE_IMPORT_RE = /^styled-jsx\/style(?:\.js)?$/;
 const VIRTUAL_STYLED_JSX_STYLE_ID = "virtual:vinext-styled-jsx-style";
 const RESOLVED_VIRTUAL_STYLED_JSX_STYLE_ID = `\0${VIRTUAL_STYLED_JSX_STYLE_ID}`;
 const VIRTUAL_STYLED_JSX_STYLE_ID_RE = /^virtual:vinext-styled-jsx-style$/;
@@ -256,7 +258,7 @@ export function createStyledJsxPlugin(
       async handler(source, importer, resolveOptions) {
         if (source === VIRTUAL_STYLED_JSX_STYLE_ID) return RESOLVED_VIRTUAL_STYLED_JSX_STYLE_ID;
         if (
-          (source === "styled-jsx" || source === "styled-jsx/style") &&
+          (source === "styled-jsx" || STYLED_JSX_STYLE_IMPORT_RE.test(source)) &&
           importer &&
           !VIRTUAL_STYLED_JSX_IMPORTER_RE.test(importer) &&
           collectsStyles(this.environment)

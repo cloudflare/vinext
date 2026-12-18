@@ -34,7 +34,7 @@ import {
 } from "./pages-document-initial-props.js";
 import {
   createPagesStyleRegistry,
-  createPagesStyledJsxStreamTransform,
+  startPagesStyledJsxStream,
   type StyledJsxCollectorContext,
 } from "./pages-styled-jsx.js";
 import { fnv1a52 } from "../utils/hash.js";
@@ -669,10 +669,9 @@ export async function renderPagesPageResponse(
     // fails) is the transformed one.
     let shellStylesHTML = "";
     if (documentRenderPage.status === "skipped" && styleRegistry) {
-      shellStylesHTML = styleRegistry.flushStylesHTML(options.scriptNonce);
-      bodyStream = bodyStream.pipeThrough(
-        createPagesStyledJsxStreamTransform(styleRegistry, options.scriptNonce),
-      );
+      const styledJsxStream = startPagesStyledJsxStream(styleRegistry, options.scriptNonce);
+      shellStylesHTML = styledJsxStream.shellStylesHTML;
+      bodyStream = bodyStream.pipeThrough(styledJsxStream.transform);
     }
 
     if (documentRenderPage.status === "skipped") {

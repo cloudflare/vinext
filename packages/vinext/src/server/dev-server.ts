@@ -122,7 +122,7 @@ import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 import {
   createPagesStyleRegistry,
-  createPagesStyledJsxStreamTransform,
+  startPagesStyledJsxStream,
   type StyledJsxCollectorContext,
 } from "./pages-styled-jsx.js";
 
@@ -462,10 +462,9 @@ async function streamPageToResponseImpl(
     // keeps (and cancels if the shell fails) the transformed stream.
     let shellStylesHTML = "";
     if (documentRenderPage.status === "skipped" && styleRegistry) {
-      shellStylesHTML = styleRegistry.flushStylesHTML(scriptNonce);
-      bodyStream = bodyStream.pipeThrough(
-        createPagesStyledJsxStreamTransform(styleRegistry, scriptNonce),
-      );
+      const styledJsxStream = startPagesStyledJsxStream(styleRegistry, scriptNonce);
+      shellStylesHTML = styledJsxStream.shellStylesHTML;
+      bodyStream = bodyStream.pipeThrough(styledJsxStream.transform);
     }
 
     if (documentRenderPage.status === "skipped") {

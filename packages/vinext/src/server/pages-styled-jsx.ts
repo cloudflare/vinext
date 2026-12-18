@@ -27,15 +27,14 @@ export type PagesStyleRegistry = {
   wrap(element: ReactNode): ReactElement;
   /**
    * The `<style>` elements registered since the last flush, emptying the
-   * registry. Mirrors `jsxStyleRegistry.styles({ nonce }); jsxStyleRegistry.flush()`,
-   * except that a style ID already emitted in this render is never emitted
-   * again: Next.js reads the registry once, after the whole body rendered, so
-   * each ID appears once, and styled-jsx's client (`selectFromServer()`)
-   * expects one `<style id="__jsx-…">` per ID.
+   * registry. Mirrors `jsxStyleRegistry.styles({ nonce }); jsxStyleRegistry.flush()`.
    */
   flushStyles(nonce?: string): ReactElement[];
-  /** The same, as the HTML styled-jsx's `<style>` elements render to. */
-  flushStylesHTML(nonce?: string): string;
+  /**
+   * The same, as the HTML styled-jsx's `<style>` elements render to. With
+   * `emittedIds`, the IDs in it are left out, and the IDs written are added.
+   */
+  flushStylesHTML(nonce?: string, emittedIds?: Set<string>): string;
 };
 
 export function createPagesStyleRegistry(
@@ -43,14 +42,12 @@ export function createPagesStyleRegistry(
 ): PagesStyleRegistry | null {
   if (!context) return null;
   const collector: StyledJsxCollector = { registry: null };
-  const emittedIds = new Set<string>();
   const takeRules = (): Array<[string, string]> => {
     const registry = collector.registry;
     if (!registry) return [];
     // `cssRules()` leaves out empty rules, as `styles()` does.
-    const rules = registry.cssRules().filter(([id]) => !emittedIds.has(id));
+    const rules = registry.cssRules();
     registry.flush();
-    for (const [id] of rules) emittedIds.add(id);
     return rules;
   };
   return {
@@ -68,11 +65,16 @@ export function createPagesStyleRegistry(
         }),
       );
     },
-    flushStylesHTML(nonce) {
+    flushStylesHTML(nonce, emittedIds) {
+      let rules = takeRules();
+      if (emittedIds) {
+        rules = rules.filter(([id]) => !emittedIds.has(id));
+        for (const [id] of rules) emittedIds.add(id);
+      }
       // styled-jsx's `styles()` renders `<style id="__<id>" nonce>` with the
       // rules as raw inner HTML (`dangerouslySetInnerHTML`).
       const nonceAttr = nonce ? ` nonce="${escapeHtmlAttr(nonce)}"` : "";
-      return takeRules()
+      return rules
         .map(([id, css]) => `<style id="__${escapeHtmlAttr(id)}"${nonceAttr}>${css}</style>`)
         .join("");
     },
@@ -80,32 +82,39 @@ export function createPagesStyleRegistry(
 }
 
 /**
- * Pass a streamed Pages body through, emitting the styled-jsx rules that
- * register after the shell (inside Suspense boundaries that resolve later) as
- * `<style>` elements ahead of the content that uses them.
+ * Stream a Pages body's styled-jsx rules: `shellStylesHTML`, for the head, has
+ * the rules the shell registered; `transform` passes the streamed body
+ * through, emitting the rules that register after the shell (inside Suspense
+ * boundaries that resolve later) as `<style>` elements ahead of the content
+ * that uses them.
  *
  * Next.js renders the whole Pages body before writing the document, so all of
- * its rules reach the head. vinext streams the body after the shell, so rules
- * that register later go into the stream. Chunks are held until the next
- * macrotask: React writes each flush synchronously, so a batch ends on a flush
- * boundary and the styles never land inside a tag. They go between top-level
- * children of the root container, which hydration skips.
+ * its rules reach the head, once each. vinext streams the body after the
+ * shell, so rules that register later go into the stream, and an ID already
+ * written in this document (a style the shell and a later boundary share) is
+ * not written again: styled-jsx's client (`selectFromServer()`) keeps one
+ * `<style id="__jsx-…">` per ID. Chunks are held until the next macrotask:
+ * React writes each flush synchronously, so a batch ends on a flush boundary
+ * and the styles never land inside a tag. They go between top-level children
+ * of the root container, which hydration skips.
  */
-export function createPagesStyledJsxStreamTransform(
+export function startPagesStyledJsxStream(
   styleRegistry: PagesStyleRegistry,
   nonce: string | undefined,
-): TransformStream<Uint8Array, Uint8Array> {
+): { shellStylesHTML: string; transform: TransformStream<Uint8Array, Uint8Array> } {
+  const emittedIds = new Set<string>();
+  const shellStylesHTML = styleRegistry.flushStylesHTML(nonce, emittedIds);
   const encoder = new TextEncoder();
   let pending: Uint8Array[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
   const emit = (controller: TransformStreamDefaultController<Uint8Array>) => {
     timer = null;
-    const stylesHTML = styleRegistry.flushStylesHTML(nonce);
+    const stylesHTML = styleRegistry.flushStylesHTML(nonce, emittedIds);
     if (stylesHTML) controller.enqueue(encoder.encode(stylesHTML));
     for (const chunk of pending) controller.enqueue(chunk);
     pending = [];
   };
-  return new TransformStream({
+  const transform = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       pending.push(chunk);
       timer ??= setTimeout(() => {
@@ -121,4 +130,5 @@ export function createPagesStyledJsxStreamTransform(
       emit(controller);
     },
   });
+  return { shellStylesHTML, transform };
 }

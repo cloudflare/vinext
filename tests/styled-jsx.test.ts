@@ -171,13 +171,15 @@ describe("styled-jsx compatibility plugin", () => {
 
     // `styled-jsx/style`, from compiled app code or a precompiled dependency.
     for (const importer of ["/app/pages/index.jsx", "/app/node_modules/lib/index.js"]) {
-      const styleId = await resolveId.handler.call(
-        environment("ssr", "server"),
-        "styled-jsx/style",
-        importer,
-        {},
-      );
-      expect(styleId).toBe("\0virtual:vinext-styled-jsx-style");
+      for (const source of ["styled-jsx/style", "styled-jsx/style.js"]) {
+        const styleId = await resolveId.handler.call(
+          environment("ssr", "server"),
+          source,
+          importer,
+          {},
+        );
+        expect(styleId).toBe("\0virtual:vinext-styled-jsx-style");
+      }
     }
 
     // The wrappers themselves, the browser and React Server Components get
