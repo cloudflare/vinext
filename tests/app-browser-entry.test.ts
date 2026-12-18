@@ -9376,6 +9376,11 @@ describe("registerAppRouterPopstateListener", () => {
         historyState = state;
         changeEntry(entry, "push");
       },
+      // A state-only history.replaceState: the entry keeps its key.
+      replace(state: unknown) {
+        historyState = state;
+        changeEntry(navigation.currentEntry, "replace");
+      },
       // history.back() to an entry made earlier, then its popstate.
       traverseTo(index: number) {
         const { entry, state } = entries[index];
@@ -9554,6 +9559,32 @@ describe("registerAppRouterPopstateListener", () => {
 
     expect(calls).toEqual(["earlier", "router"]);
     expect(router.handled).toMatchObject([{ state: pushed, replayed: true }]);
+  });
+
+  it("replays a traversal when a replaceState runs between it and the move", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    let flushed = false;
+    // An earlier listener flushes the hydration commit: BrowserRoot's layout
+    // effect writes the entry's metadata with replaceState, then the passive
+    // effects add the guard and move the router listener.
+    win.target.addEventListener("popstate", () => {
+      calls.push("earlier");
+      if (flushed) return;
+      flushed = true;
+      win.replace({ __vinext_historyIndex: 1, __vinext_bfcacheVersion: 1 });
+      win.target.addEventListener("popstate", () => calls.push("guard"));
+      router?.registration.moveLast();
+    });
+    router = registerRouter(win, () => calls.push("router"));
+
+    win.traverse({ __vinext_historyIndex: 1 });
+
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(router.handled).toMatchObject([
+      { state: { __vinext_historyIndex: 1, __vinext_bfcacheVersion: 1 }, replayed: true },
+    ]);
   });
 
   it("doesn't replay a traversal to an entry vinext didn't write", () => {

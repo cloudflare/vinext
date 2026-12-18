@@ -169,10 +169,10 @@ function isRouterHistoryState(state: unknown): boolean {
 // traversal when the Navigation API shows the current entry isn't the last one
 // the router saw (the activation entry, or the entry of the last popstate the
 // early listener handled) and the router can restore it. Without the Navigation
-// API the traversal is left unhandled, as in Next.js. A pushState/replaceState
-// before the move (from an earlier passive effect) is no traversal, so its
-// entry counts as seen: Next.js installs its History patch and its check in the
-// same effect, so such a write is never replayed there either.
+// API the traversal is left unhandled, as in Next.js. A pushState before the
+// move (from an earlier passive effect) is no traversal, so its entry counts as
+// seen: Next.js installs its History patch and its check in the same effect, so
+// such a write is never replayed there either.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
   listener: (event: PopStateEvent) => void,
@@ -186,10 +186,12 @@ export function registerAppRouterPopstateListener(
   const navigation = deps.getNavigation();
   let handledEntryKey = navigation?.activation?.entry?.key;
 
-  // Fired synchronously by pushState/replaceState, with their type; a
-  // traversal fires it as "traverse", before its popstate.
+  // Fired synchronously by pushState, as "push", with the new entry. Only a
+  // push is counted: a replace keeps the entry's key, and one made after an
+  // interrupted traversal (BrowserRoot's layout effect, flushed by an earlier
+  // popstate listener) doesn't mean the router handled that traversal.
   const onCurrentEntryChange = (event: { readonly navigationType?: string | null }): void => {
-    if (event.navigationType === "traverse") return;
+    if (event.navigationType !== "push") return;
     handledEntryKey = deps.getNavigation()?.currentEntry?.key ?? handledEntryKey;
   };
   navigation?.addEventListener?.("currententrychange", onCurrentEntryChange);
