@@ -1,7 +1,7 @@
 import MagicString from "magic-string";
 import { readFile } from "node:fs/promises";
 import path from "pathslash";
-import { createIdResolver, type ESTree, type Plugin } from "vite";
+import { createIdResolver, type Environment, type ESTree, type Plugin } from "vite";
 import {
   collectBindingNames,
   forEachAstChild,
@@ -167,7 +167,14 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
  * not preserve a synthetic `kind: "require-call"` passed through `this.resolve`.
  */
 type IdResolverFactory = typeof createIdResolver;
-type CommonJsTransformFilter = (id: string) => boolean | undefined;
+// Receives the module's current source and environment too: a CommonJS
+// "use client" dependency module is converted only in some environments, and
+// only its source shows that it is one.
+type CommonJsTransformFilter = (
+  id: string,
+  code: string,
+  environment: Environment,
+) => boolean | undefined;
 
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
@@ -215,12 +222,13 @@ export function createRequireConditionResolutionPlugin(
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
-        const commonjsDisposition = commonjsTransformFilter?.(cleanId);
+        const commonjsDisposition = commonjsTransformFilter?.(cleanId, code, this.environment);
         // Only pre-resolve calls that the following vite-plugin-commonjs pass
         // will turn into static imports. Ordinary dependencies and project
         // .cjs/.cts files are left to Vite/Rolldown, which already preserves
-        // require conditions. Synthetic targets return true from the shared
-        // filter so their nested conditional requires still recurse.
+        // require conditions. Synthetic targets and CommonJS client modules
+        // from dependencies return true from the shared filter, so their
+        // conditional requires keep the require branch.
         if (
           commonjsDisposition === false ||
           (commonjsDisposition !== true && cleanId.includes("node_modules"))

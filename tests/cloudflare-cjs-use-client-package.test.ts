@@ -24,6 +24,10 @@ const RENDERED = /id="tsc-cjs-use-client">tsc cjs client: (?:<!-- -->)?ok</;
 // A CommonJS client module in the same package that ships raw JSX:
 // `vinext:jsx-in-js` (enforce "pre") compiles it before the CommonJS pass.
 const RAW_JSX_RENDERED = /id="raw-jsx-cjs-use-client">raw jsx cjs client: (?:<!-- -->)?ok</;
+// A CommonJS client module's require() of a package with `import` and
+// `require` conditions loads the `require` branch, as in Node and Next.js.
+const CONDITIONAL_RENDERED =
+  /id="conditional-cjs-use-client">conditional require: (?:<!-- -->)?require</;
 // Marker comments vite-plugin-commonjs puts in a module it converts.
 const COMMONJS_CONVERTED = "[vite-plugin-commonjs]";
 const DEV_ENVIRONMENTS = ["rsc", "ssr", "client"] as const;
@@ -104,6 +108,7 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     expect(status).toBe(200);
     expect(html).toMatch(RENDERED);
     expect(html).toMatch(RAW_JSX_RENDERED);
+    expect(html).toMatch(CONDITIONAL_RENDERED);
   }, 60_000);
 
   // A "use client" ES module without import or export statements has no
@@ -204,5 +209,6 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     expect(status).toBe(200);
     expect(html).toMatch(RENDERED);
     expect(html).toMatch(RAW_JSX_RENDERED);
+    expect(html).toMatch(CONDITIONAL_RENDERED);
   }, 60_000);
 });

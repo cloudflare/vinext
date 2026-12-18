@@ -42,15 +42,14 @@ export function mayContainCommonJsSyntax(code: string): boolean {
  * The directive comes from the parser's directive prologue, as plugin-rsc
  * reads it, so comments and statement terminators between directives don't
  * hide it. A module with `import` / `export` statements or `import.meta` is
- * ESM, and one that fails to parse is left alone. `lang: "js"` suits the
- * modules this sees: `vinext:jsx-in-js` is `enforce: "pre"`, so it has already
- * compiled raw JSX in directive files from node_modules (to
- * `require("react/jsx-runtime")` in a CommonJS module) before
- * vite-plugin-commonjs, a normal plugin, calls this.
+ * ESM, and one that fails to parse is left alone. It parses as JSX, a superset
+ * of script JavaScript: the require-condition pre-resolution calls this before
+ * `vinext:jsx-in-js` has compiled raw JSX in a directive file from
+ * node_modules.
  */
 export function isCommonJsClientModule(code: string): boolean {
   if (!code.includes("use client")) return false;
-  const result = parseSync("file.js", code, { lang: "js" });
+  const result = parseSync("file.jsx", code, { lang: "jsx" });
   if (result.errors.length > 0 || result.module.hasModuleSyntax) return false;
   for (const statement of result.program.body) {
     if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {

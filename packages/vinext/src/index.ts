@@ -2,6 +2,7 @@ import type {
   Alias,
   CSSModulesOptions,
   DevEnvironment,
+  Environment,
   ESTree,
   HotUpdateOptions,
   Logger,
@@ -2915,6 +2916,33 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     Promise<{ code: string; map: Awaited<ReturnType<typeof transformWithOxc>>["map"] }>
   >();
 
+  // A CommonJS "use client" module from a dependency (tsc's `exports.X = X`,
+  // like @next/third-parties) that is not pre-bundled: in node_modules, or a
+  // realpathed workspace package outside the root, as the module-format check
+  // classifies dependencies. ESM client modules keep their own exports and are
+  // left alone. plugin-rsc's `rsc:use-client` reads only ESM exports and drops
+  // the module body, so in rsc it would become a client reference with no
+  // exports, and its components would be undefined. Next.js proxies every
+  // CommonJS export. In dev, the ssr and client environments load the same
+  // file unbundled, where plugin-rsc's CommonJS runner would hand
+  // `__importDefault` an ESM shim's namespace (next/script) instead of its
+  // default export. Builds bundle those two environments with Rolldown's own
+  // CommonJS interop. A module without module syntax may still be ESM: Node
+  // reads the format from the file (`.mjs`, or `.js` in a "type": "module"
+  // package scope).
+  function isClientReferenceCommonJs(environment: Environment, code: string, id: string): boolean {
+    return (
+      (environment.mode === "dev" || environment.name === "rsc") &&
+      code.includes("use client") &&
+      importMetaUrlCapability.isBundledCommonJsDependencyId(id) &&
+      isCommonJsClientModule(code)
+    );
+  }
+  // vite-plugin-commonjs converts these modules, so the require-condition
+  // pre-resolution has to see them too.
+  const requireConditionCommonJsFilter = (id: string, code: string, environment: Environment) =>
+    isClientReferenceCommonJs(environment, code, id) || commonjsTransformFilter(id);
+
   // vite-plugin-commonjs calls its user filter synchronously, before its first
   // async boundary, but the filter itself receives only an id. Bridge the
   // current Vite environment into that call without creating per-environment
@@ -2979,23 +3007,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         importMetaUrlCapability.isBundledCommonJsDependencyId(id);
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
-      // A CommonJS "use client" module from node_modules (tsc's `exports.X =
-      // X`, like @next/third-parties) that is not pre-bundled. ESM client
-      // modules keep their own exports and are left alone. plugin-rsc's
-      // `rsc:use-client` reads only ESM exports and drops the module body, so
-      // in rsc it would become a client reference with no exports, and its
-      // components would be undefined. Next.js proxies every CommonJS export.
-      // In dev, the ssr and client environments load the same file unbundled,
-      // where plugin-rsc's CommonJS runner would hand `__importDefault` an ESM
-      // shim's namespace (next/script) instead of its default export. Builds
-      // bundle those two environments with Rolldown's own CommonJS interop.
-      // A module without module syntax may still be ESM: Node reads the format
-      // from the file (`.mjs`, or `.js` in a "type": "module" package scope).
-      const clientReferenceCommonJs =
-        !projectLocal &&
-        (isDev || this.environment.name === "rsc") &&
-        isCommonJsClientModule(code) &&
-        importMetaUrlCapability.isBundledCommonJsDependencyId(id);
+      const clientReferenceCommonJs = isClientReferenceCommonJs(this.environment, code, id);
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.
@@ -3355,7 +3367,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
     // Preserve the `require` package-export condition before the CommonJS
     // transform below turns literal require() calls into static imports.
-    createRequireConditionResolutionPlugin(createIdResolver, commonjsTransformFilter),
+    createRequireConditionResolutionPlugin(createIdResolver, requireConditionCommonJsFilter),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)
     //
