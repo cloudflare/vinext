@@ -7,6 +7,7 @@ import { describe, it } from "vite-plus/test";
 import { RuleTester } from "vite-plus/lint/plugins-dev";
 
 import { noClientHooksInServerRuntime } from "../oxlint-plugins/vinext/no-client-hooks-in-server-runtime.ts";
+import { noJsonParseAssertion } from "../oxlint-plugins/vinext/no-json-parse-assertion.ts";
 import { noShellTrue } from "../oxlint-plugins/vinext/no-shell-true.ts";
 import { noSilentCatch } from "../oxlint-plugins/vinext/no-silent-catch.ts";
 
@@ -119,6 +120,60 @@ ruleTester.run("vinext/no-client-hooks-in-server-runtime", noClientHooksInServer
     {
       // A directive after other statements is not a directive.
       code: 'import { useState } from "react";\n"use client";',
+      errors: 1,
+    },
+  ],
+});
+
+ruleTester.run("vinext/no-json-parse-assertion", noJsonParseAssertion, {
+  valid: [
+    "const value: unknown = JSON.parse(text);",
+    "const value = JSON.parse(text) as unknown;",
+    "const value = <unknown>JSON.parse(text);",
+    "const value = JSON.parse(text);",
+    "const data = parse(text) as Data;",
+    "const data = YAML.parse(text) as Data;",
+    "const data = JSON.stringify(value) as string;",
+    // Only direct uses of the JSON.parse result are reported.
+    "const params = fromJson(JSON.parse(text)) as Params;",
+    "const { version }: { version?: string } = readPackage();",
+  ],
+  invalid: [
+    {
+      code: "const pkg = JSON.parse(text) as { version?: string };",
+      errors: [{ message: /Don't assert a type on JSON.parse output/, line: 1, column: 12 }],
+    },
+    {
+      code: "const pkg = <PackageJson>JSON.parse(text);",
+      errors: 1,
+    },
+    {
+      code: "const pkg = (JSON.parse(text)) as PackageJson;",
+      errors: 1,
+    },
+    {
+      code: "const pkg = JSON.parse(text) as unknown as PackageJson;",
+      errors: 1,
+    },
+    {
+      code: "const pkg = JSON.parse(text)! as PackageJson;",
+      errors: 1,
+    },
+    {
+      code: "const version = (JSON.parse(text) as { version: string }).version;",
+      errors: 1,
+    },
+    {
+      code: "const pkg: PackageJson = JSON.parse(text);",
+      errors: [{ message: /Don't assert a type on JSON.parse output/, line: 1, column: 6 }],
+    },
+    {
+      code: "const pkg: PackageJson = JSON.parse(text) as unknown;",
+      errors: 1,
+    },
+    {
+      // Reported once, on the assertion, not again on the annotation.
+      code: "const pkg: PackageJson = JSON.parse(text) as PackageJson;",
       errors: 1,
     },
   ],

@@ -154,7 +154,7 @@ class InvalidStaticParamsError extends Error {}
 // Refs cloudflare/vinext#1982
 function parsePrerenderEndpointError(text: string): string {
   try {
-    const parsed = JSON.parse(text) as { error?: unknown };
+    const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === "object" && "error" in parsed) {
       return typeof parsed.error === "string" && parsed.error.length > 0
         ? parsed.error
@@ -2439,11 +2439,8 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
   if (!value) return null;
 
   try {
-    const parsed = JSON.parse(value) as {
-      expire?: unknown;
-      revalidate?: unknown;
-      stale?: unknown;
-    };
+    const parsed: unknown = JSON.parse(value);
+    if (!isUnknownRecord(parsed)) return null;
     const cacheLife: PrerenderCacheLife = {};
     if (typeof parsed.revalidate === "number" && Number.isFinite(parsed.revalidate)) {
       cacheLife.revalidate = parsed.revalidate;

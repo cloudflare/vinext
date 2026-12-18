@@ -19,6 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveBuildOutputDefaultWorkerConfigPath } from "./build-output.js";
 import { parseWranglerConfig } from "./wrangler-config.js";
+import { isUnknownRecord } from "./utils/cache-control-metadata.js";
 
 export { parseWranglerConfig };
 
@@ -347,11 +348,11 @@ export async function resolveTPRRoutes(options: TPROptions): Promise<TPRRouteRes
     options.typedConfig && !options.hostname
       ? resolveBuildOutputDefaultWorkerConfigPath(root)
       : null;
-  const typedDomains: unknown =
+  const buildOutputConfig: unknown =
     buildOutputConfigPath && fs.existsSync(buildOutputConfigPath)
-      ? (JSON.parse(fs.readFileSync(buildOutputConfigPath, "utf8")) as { domains?: unknown })
-          .domains
+      ? JSON.parse(fs.readFileSync(buildOutputConfigPath, "utf8"))
       : undefined;
+  const typedDomains = isUnknownRecord(buildOutputConfig) ? buildOutputConfig.domains : undefined;
   const hostname =
     options.hostname ??
     (Array.isArray(typedDomains) ? findProductionDomain(typedDomains) : undefined) ??

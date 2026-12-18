@@ -34,6 +34,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "pathslash";
+import { isUnknownRecord } from "../utils/record.js";
 
 const LOCK_DIR_RELATIVE = path.join(".vinext", "dev");
 const LOCK_FILE_NAME = "lock.json";
@@ -79,8 +80,9 @@ export function readLockfile(lockfilePath: string): DevServerInfo | undefined {
     return undefined;
   }
   try {
-    const parsed = JSON.parse(content) as DevServerInfo;
+    const parsed: unknown = JSON.parse(content);
     if (
+      isUnknownRecord(parsed) &&
       typeof parsed.pid === "number" &&
       typeof parsed.port === "number" &&
       typeof parsed.hostname === "string" &&
@@ -88,7 +90,14 @@ export function readLockfile(lockfilePath: string): DevServerInfo | undefined {
       typeof parsed.startedAt === "number" &&
       typeof parsed.cwd === "string"
     ) {
-      return parsed;
+      return {
+        pid: parsed.pid,
+        port: parsed.port,
+        hostname: parsed.hostname,
+        appUrl: parsed.appUrl,
+        startedAt: parsed.startedAt,
+        cwd: parsed.cwd,
+      };
     }
     return undefined;
   } catch {

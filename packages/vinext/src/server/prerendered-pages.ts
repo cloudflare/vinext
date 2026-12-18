@@ -19,6 +19,7 @@ import {
   type PrerenderedCacheEntry,
 } from "vinext/shims/cache-handler";
 import { getOutputPath } from "../utils/prerender-output-paths.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { pagesI18nCacheVariant, pagesIsrCacheKey } from "./isr-cache.js";
 import { readPrerenderManifest, type PrerenderManifestRoute } from "./prerender-manifest.js";
 
@@ -106,12 +107,8 @@ export function readPrerenderedPagesValue(
   // Only GSP terminal results receive manifest metadata above. Redirects
   // produced before page rendering must keep running at request time.
   if (json === null) return undefined;
-  const nextData = JSON.parse(json) as {
-    props?: object;
-    gsp?: boolean;
-    autoExport?: boolean;
-    locale?: string;
-  };
+  const nextData: unknown = JSON.parse(json);
+  if (!isUnknownRecord(nextData)) return undefined;
   // Do not freeze getInitialProps/SSR pages that a source-only prerender
   // classification may have admitted (for example, custom _app props).
   if (nextData.gsp !== true && nextData.autoExport !== true) return undefined;
@@ -119,7 +116,7 @@ export function readPrerenderedPagesValue(
     throw new Error(`[vinext] Missing prerendered Pages props for ${route.path ?? route.route}`);
   }
   return {
-    locale: nextData.locale ?? route.locale,
+    locale: typeof nextData.locale === "string" ? nextData.locale : route.locale,
     value: {
       kind: "PAGES",
       html,
