@@ -46,6 +46,7 @@ import {
 } from "../packages/vinext/src/server/app-visited-response-cache.js";
 import {
   createPopstateRestoreHandler,
+  hasMissedAppRouterTraversal,
   registerAppRouterPopstateListener,
   trackAppRouterHistoryEntries,
   restoreSynchronousPopstateScrollPosition,
@@ -9724,6 +9725,56 @@ describe("registerAppRouterPopstateListener", () => {
     expect(router.registration.hasMissedTraversal()).toBe(false);
     replaceHistoryState({ __vinext_historyIndex: 1, __vinext_treeSnapshotId: "doc:1" });
     expect(writes).toHaveLength(1);
+  });
+
+  it("keeps the entry a startup traversal reached for the replay, through the bootstrap write", () => {
+    const win = createWindowLike();
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes);
+    const writes: unknown[] = [];
+    // The controller still holds the last pushed entry's traversal index; its
+    // writes stamp that index and clear or set the tree snapshot id.
+    const writeHistoryState = (state: unknown) => {
+      writes.push(state);
+      win.replace(state);
+    };
+    // Two pushes during startup, while main() awaits the initial RSC stream,
+    // then Back to the first: no popstate listener is added yet.
+    const target = {
+      __vinext_externalHistoryState: true,
+      __vinext_historyIndex: 1,
+      __vinext_treeSnapshotId: "doc:1",
+    };
+    win.push(target);
+    win.push({
+      __vinext_externalHistoryState: true,
+      __vinext_historyIndex: 2,
+      __vinext_treeSnapshotId: "doc:2",
+    });
+    win.traverseTo(1);
+
+    // bootstrapHydration's bootstrap write, as wired in the browser entry.
+    if (!hasMissedAppRouterTraversal(historyEntries, win.deps)) {
+      writeHistoryState({ __vinext_historyIndex: 2 });
+    }
+    const router = registerRouter(win, undefined, historyEntries);
+    // The hydration commit's state-only write.
+    if (!router.registration.hasMissedTraversal()) {
+      writeHistoryState({ __vinext_historyIndex: 2, __vinext_treeSnapshotId: "doc:3" });
+    }
+    router.registration.moveLast();
+
+    expect(writes).toEqual([]);
+    expect(win.deps.getHistoryState()).toBe(target);
+    expect(router.handled).toMatchObject([{ state: target, replayed: true }]);
+  });
+
+  it("lets the bootstrap write through when no startup traversal was missed", () => {
+    const win = createWindowLike();
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes);
+
+    expect(hasMissedAppRouterTraversal(historyEntries, win.deps)).toBe(false);
+    win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
+    expect(hasMissedAppRouterTraversal(historyEntries, win.deps)).toBe(false);
   });
 
   it("lets the router's writes through while no traversal was missed", () => {

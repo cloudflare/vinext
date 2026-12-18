@@ -182,6 +182,7 @@ import {
 } from "./app-visited-response-cache.js";
 import {
   createPopstateRestoreHandler,
+  hasMissedAppRouterTraversal,
   registerAppRouterPopstateListener,
   restoreSynchronousPopstateScrollPosition,
   trackAppRouterHistoryEntries,
@@ -2276,7 +2277,18 @@ function bootstrapHydration(
       });
     })
     .catch(() => {});
-  historyController.writeBootstrapHistoryMetadata();
+  // A Back/Forward press while main() awaited the initial RSC stream reached no
+  // popstate listener: leave the entry it reached (its traversal index and tree
+  // snapshot id) for the replay when the listener moves, as the hydration
+  // commit's writes do (see replaceHistoryState above).
+  if (
+    !hasMissedAppRouterTraversal(historyEntries, {
+      getNavigation: getWindowNavigation,
+      getHistoryState: () => window.history.state,
+    })
+  ) {
+    historyController.writeBootstrapHistoryMetadata();
+  }
 
   const reportUncaughtError = createOnUncaughtError({ coerceToError: import.meta.env.DEV });
   const onUncaughtError = (...args: Parameters<typeof reportUncaughtError>) => {

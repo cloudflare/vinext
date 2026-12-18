@@ -1349,6 +1349,68 @@ describe("next/navigation shim", () => {
     }
   });
 
+  it("notifies history push subscribers when a wrapper lands an app push, then throws", async () => {
+    const previousWindow = (globalThis as any).window;
+    const events: string[] = [];
+    let throwAfterPush = true;
+    const history = {
+      state: { __vinext_historyIndex: 4 } as unknown,
+      replaceState(data: unknown, _unused: string, url?: string | URL | null) {
+        this.state = data;
+        if (url) win.location.href = new URL(url, win.location.href).href;
+      },
+      // A wrapper installed before boot: the native write, then a throw.
+      pushState(data: unknown, _unused: string, url?: string | URL | null) {
+        if (!throwAfterPush) throw new Error("wrapper failed before the write");
+        this.state = data;
+        if (url) win.location.href = new URL(url, win.location.href).href;
+        throw new Error("wrapper failed after the write");
+      },
+    };
+    const win = {
+      location: {
+        pathname: "/a",
+        search: "",
+        hash: "",
+        href: "http://localhost/a",
+        origin: "http://localhost",
+      },
+      history,
+      addEventListener: vi.fn(),
+    };
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const { subscribeToHistoryPushes } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+      subscribeToHistoryPushes(() => events.push("pushed"));
+
+      // The application catches the error; the entry has landed.
+      expect(() => win.history.pushState({ app: true }, "", "/b")).toThrow(
+        "wrapper failed after the write",
+      );
+      expect(win.location.href).toBe("http://localhost/b");
+      expect(events).toEqual(["pushed"]);
+      events.length = 0;
+
+      // A wrapper that throws before writing lands no entry.
+      throwAfterPush = false;
+      expect(() => win.history.pushState({ app: true }, "", "/c")).toThrow(
+        "wrapper failed before the write",
+      );
+      expect(win.location.href).toBe("http://localhost/b");
+      expect(events).toEqual([]);
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = previousWindow;
+      }
+    }
+  });
+
   const sameUrl = (url: string | URL | null | undefined) => url;
   it.each([
     ["the same data", (data: unknown) => data, sameUrl],

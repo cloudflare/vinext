@@ -204,6 +204,32 @@ export function trackAppRouterHistoryEntries(
   };
 }
 
+// Whether the Navigation API shows a traversal the router hasn't seen, to an
+// entry it can restore. Also checked before the popstate listener is added, so
+// the bootstrap history write leaves an entry a startup traversal reached for
+// the replay.
+export function hasMissedAppRouterTraversal(
+  historyEntries: AppRouterHistoryEntryTracker,
+  deps: {
+    getNavigation: () => NavigationLike | undefined;
+    getHistoryState: () => unknown;
+  },
+): boolean {
+  // The native pushState fires currententrychange before it returns, so an
+  // application listener of that event can flush the move while the pushed
+  // entry is current but not yet marked as seen. A push is no traversal; one
+  // made over a missed traversal leaves that entry, as once it has landed.
+  if (historyEntries.isPushInProgress()) return false;
+  const seenEntryKey = historyEntries.getSeenEntryKey();
+  const currentEntryKey = deps.getNavigation()?.currentEntry?.key;
+  return (
+    seenEntryKey !== undefined &&
+    currentEntryKey !== undefined &&
+    currentEntryKey !== seenEntryKey &&
+    isRouterHistoryState(deps.getHistoryState())
+  );
+}
+
 // Adds the App Router's popstate listener as hydration starts, so a Back/Forward
 // press during hydration is still handled. Listeners on window run in the order
 // they were added, so moveLast() is how the listener is put behind the ones the
@@ -242,21 +268,7 @@ export function registerAppRouterPopstateListener(
   };
   target.addEventListener("popstate", earlyListener);
 
-  const hasMissedTraversal = (): boolean => {
-    // The native pushState fires currententrychange before it returns, so an
-    // application listener of that event can flush the move while the pushed
-    // entry is current but not yet marked as seen. A push is no traversal; one
-    // made over a missed traversal leaves that entry, as once it has landed.
-    if (historyEntries.isPushInProgress()) return false;
-    const seenEntryKey = historyEntries.getSeenEntryKey();
-    const currentEntryKey = deps.getNavigation()?.currentEntry?.key;
-    return (
-      seenEntryKey !== undefined &&
-      currentEntryKey !== undefined &&
-      currentEntryKey !== seenEntryKey &&
-      isRouterHistoryState(deps.getHistoryState())
-    );
-  };
+  const hasMissedTraversal = (): boolean => hasMissedAppRouterTraversal(historyEntries, deps);
 
   return {
     moveLast() {

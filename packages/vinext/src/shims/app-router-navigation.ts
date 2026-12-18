@@ -1970,10 +1970,8 @@ function forwardRouterHistoryWrite(
       window.history.state !== historyStateBeforeWrite &&
       window.location.href === write.href &&
       isSameHistoryStateData(window.history.state, writtenData);
-    if (landed) {
-      if (method === "pushState") notifyHistoryPush(state);
-      landing?.commit();
-    }
+    // writeOriginalHistoryState has already notified push subscribers.
+    if (landed) landing?.commit();
     // Re-arm the marker until the router write unwinds, so a wrapper that
     // catches the error and retries lands the write if it has not landed.
     state.routerHistoryWrite = { ...write, threw: true, landed };
@@ -2038,7 +2036,8 @@ function notifyHistoryPush(state: ClientNavigationState): void {
 // push is marked in progress for the native call, which fires the Navigation
 // API's currententrychange synchronously: an application listener of that event
 // can run app code (and flush React's passive effects) before the call returns.
-// Push subscribers are notified once the entry has landed.
+// Push subscribers are notified once the entry has landed, also when a wrapper
+// installed before boot pushed it and then threw.
 function writeOriginalHistoryState(
   state: ClientNavigationState,
   method: "pushState" | "replaceState",
@@ -2050,13 +2049,29 @@ function writeOriginalHistoryState(
     state.originalReplaceState.call(window.history, data, unused, url);
     return;
   }
+  const historyStateBeforeWrite = window.history.state;
+  let threw = false;
+  let pushError: unknown;
   state.historyPushDepth += 1;
   try {
     state.originalPushState.call(window.history, data, unused, url);
+  } catch (error) {
+    threw = true;
+    pushError = error;
   } finally {
     state.historyPushDepth -= 1;
   }
-  notifyHistoryPush(state);
+  if (!threw) {
+    notifyHistoryPush(state);
+    return;
+  }
+  if (
+    window.history.state !== historyStateBeforeWrite &&
+    isSameHistoryStateData(window.history.state, data)
+  ) {
+    notifyHistoryPush(state);
+  }
+  throw pushError;
 }
 
 /**
