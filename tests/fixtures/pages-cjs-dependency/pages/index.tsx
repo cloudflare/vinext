@@ -24,6 +24,7 @@ import generatedNames from "cjs-generated-names";
 import { condition as topLevelReturnCondition } from "cjs-top-level-return";
 import { format } from "esm-module-entry";
 import { kinds as esmRequireTargetKinds } from "cjs-require-esm-target";
+import cycle from "cjs-cycle";
 
 export default function HomePage() {
   return (
@@ -69,6 +70,7 @@ export default function HomePage() {
       <p id="top-level-return">top-level return: {topLevelReturnCondition}</p>
       <p id="esm-entry">module entry: {format}</p>
       <p id="esm-require-target">esm require target: {esmRequireTargetKinds}</p>
+      <p id="cjs-cycle">cycle: {JSON.stringify(cycle)}</p>
     </>
   );
 }

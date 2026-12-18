@@ -190,4 +190,10 @@ describe.each([
   it("leaves an ESM module entry in a CommonJS package scope as ESM", () => {
     expect(html).toMatch(/<p id="esm-entry">module entry: (<!-- -->)?esm<\/p>/);
   });
+
+  it("gives a require() back into a running module its partial exports, as Node does", () => {
+    expect(html).toMatch(
+      /<p id="cjs-cycle">cycle: (<!-- -->)?\{&quot;before&quot;:&quot;before&quot;,&quot;seenByB&quot;:&quot;before&quot;,&quot;fromB&quot;:&quot;before&quot;\}<\/p>/,
+    );
+  });
 });

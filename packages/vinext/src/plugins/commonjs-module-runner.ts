@@ -12,16 +12,25 @@ import { magicStringTransformResult } from "./transform-result.js";
 // plugin-rsc, so vinext runs the same conversion for them.
 
 // Picks what `require()` returns from an imported module's namespace: a module
-// converted here returns its `module.exports` (its default export). A
+// converted here returns its `module.exports`, read through the marker
+// function, so a `require()` back into a module that is still running (a
+// cycle) gets its partial exports, as in Node. A
 // namespace with a `"module.exports"` export returns that, as Node's
 // `require(esm)` does and as Node's own namespace of a CommonJS module has it.
 // So does the default of a namespace whose other exports all mirror it (an
 // optimized CommonJS module). Anything else returns the namespace.
 const cjsInteropHelper = (name: string): string =>
-  `function ${name}(m) { return m.__cjs_module_runner_transform ? m.default : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
+  `function ${name}(m) { return typeof m.__cjs_module_runner_transform === "function" ? m.__cjs_module_runner_transform() : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
-/** The export every module converted here ends with; marks it as converted. */
-export const COMMONJS_MODULE_RUNNER_MARKER = "export const __cjs_module_runner_transform = true;";
+/**
+ * The export every module converted here ends with; marks it as converted.
+ * A function declaration, so it is hoisted: in a cycle, the module runner
+ * gives the importer the namespace of a module that is still running, whose
+ * other exports aren't initialized yet, and this returns its `module.exports`
+ * as it is so far.
+ */
+export const COMMONJS_MODULE_RUNNER_MARKER =
+  "export function __cjs_module_runner_transform() { return module.exports; }";
 
 // The module runner's `export *` helper, in scope of every module it
 // evaluates. It re-exports each enumerable key (own or inherited) of an
