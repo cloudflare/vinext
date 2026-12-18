@@ -7,7 +7,9 @@
  * result depends on which shell the platform provides. Pass the executable
  * and an argument array instead (`spawn(file, args)`, `execFileSync`).
  *
- * The rule matches the option by name and literal value only. It does not
+ * The rule matches the option by name and literal value only, looking
+ * through parentheses and TypeScript wrappers (`true as const`,
+ * `true satisfies boolean`, `<true>true`, `true!`). It does not
  * check that the object reaches `child_process`, so a `shell: true` that
  * means something else needs an inline disable with a reason, as does a
  * command that genuinely needs a shell.
@@ -19,6 +21,22 @@ function propertyKeyName(property: Pick<ESTree.ObjectProperty, "key" | "computed
   if (!property.computed && key.type === "Identifier") return key.name;
   if (key.type === "Literal" && typeof key.value === "string") return key.value;
   return null;
+}
+
+// Looks through wrappers that leave the runtime value unchanged, so
+// `shell: true as const` is still `shell: true`.
+function unwrapExpression(node: ESTree.Node): ESTree.Node {
+  let current = node;
+  while (
+    current.type === "TSAsExpression" ||
+    current.type === "TSSatisfiesExpression" ||
+    current.type === "TSTypeAssertion" ||
+    current.type === "TSNonNullExpression" ||
+    current.type === "ParenthesizedExpression"
+  ) {
+    current = current.expression;
+  }
+  return current;
 }
 
 export const noShellTrue = defineRule({
@@ -33,7 +51,8 @@ export const noShellTrue = defineRule({
       Property(node) {
         if (node.parent.type !== "ObjectExpression") return;
         if (propertyKeyName(node) !== "shell") return;
-        if (node.value.type !== "Literal" || node.value.value !== true) return;
+        const value = unwrapExpression(node.value);
+        if (value.type !== "Literal" || value.value !== true) return;
         context.report({
           node,
           message:
