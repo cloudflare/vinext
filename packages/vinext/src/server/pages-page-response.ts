@@ -661,6 +661,20 @@ export async function renderPagesPageResponse(
       bodyStream = await options.renderToReadableStream(pageElement);
     }
 
+    // Without a `getInitialProps` of its own, the document's `styles` are the
+    // styled-jsx rules the body's shell registered (Next.js's default
+    // `getInitialProps` does the same). Rules that register after the shell
+    // stream in with the body. The transform goes on before the stream leaves
+    // this callback, so the stream the caller keeps (and cancels if the shell
+    // fails) is the transformed one.
+    let shellStylesHTML = "";
+    if (documentRenderPage.status === "skipped" && styleRegistry) {
+      shellStylesHTML = styleRegistry.flushStylesHTML(options.scriptNonce);
+      bodyStream = bodyStream.pipeThrough(
+        createPagesStyledJsxStreamTransform(styleRegistry, options.scriptNonce),
+      );
+    }
+
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(options.DocumentComponent, options.setDocumentInitialHead);
     } else {
@@ -671,14 +685,14 @@ export async function renderPagesPageResponse(
       bodyStream,
       documentRenderPage,
       responseSent: false,
+      shellStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   });
   if (documentResult.responseSent && options.documentReqRes?.responsePromise) {
     return options.documentReqRes.responsePromise;
   }
-  const { documentRenderPage } = documentResult;
-  let { bodyStream } = documentResult;
+  const { bodyStream, documentRenderPage } = documentResult;
   if (!bodyStream) throw new Error("Pages document render did not produce a body stream");
 
   const headFromShim = options.getSSRHeadHTML?.() ?? "";
@@ -692,17 +706,10 @@ export async function renderPagesPageResponse(
   // `styles` returned by `_document.getInitialProps()` (e.g. collected
   // styled-components / emotion <style> tags) is already rendered to a string
   // by the shared helper, ready to merge into the SSR head.
-  // Without a `getInitialProps` of its own, the document's `styles` are the
-  // styled-jsx rules the body's shell registered (Next.js's default
-  // `getInitialProps` does the same).
-  let stylesHTML = documentRenderPage.status === "rendered" ? documentRenderPage.stylesHTML : "";
-  if (documentRenderPage.status === "skipped" && styleRegistry) {
-    stylesHTML = styleRegistry.flushStylesHTML(options.scriptNonce);
-    // Rules that register after the shell stream in with the body.
-    bodyStream = bodyStream.pipeThrough(
-      createPagesStyledJsxStreamTransform(styleRegistry, options.scriptNonce),
-    );
-  }
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : (documentResult.shellStylesHTML ?? "");
   if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += stylesHTML;

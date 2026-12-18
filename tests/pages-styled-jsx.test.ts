@@ -15,8 +15,14 @@ const RENDER_PAGE_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-styled-jsx-render-page",
 );
-const STYLED_JSX_RULE = (selector: string, color: string) =>
-  new RegExp(`<style id="__jsx-[\\w-]+">${selector}\\.jsx-[\\w-]+\\{color:${color}\\}</style>`);
+const DOCUMENT_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-styled-jsx-document",
+);
+const STYLED_JSX_RULE = (selector: string, color: string, attributes = "") =>
+  new RegExp(
+    `<style id="__jsx-[\\w-]+"${attributes}>${selector}\\.jsx-[\\w-]+\\{color:${color}\\}</style>`,
+  );
 
 async function buildPagesApp(root: string, outDir: string): Promise<void> {
   await build({
@@ -80,8 +86,9 @@ function targetsFor(fixtureDir: string): Array<[string, () => Promise<Target>]> 
 async function render(
   target: Target,
   pathname: string,
+  headers?: Record<string, string>,
 ): Promise<{ status: number; html: string; head: string; body: string }> {
-  const res = await fetch(`${target.baseUrl}${pathname}`);
+  const res = await fetch(`${target.baseUrl}${pathname}`, { headers });
   const html = await res.text();
   const headEnd = html.indexOf("</head>");
   return { status: res.status, html, head: html.slice(0, headEnd), body: html.slice(headEnd) };
@@ -131,6 +138,17 @@ describe.each(targetsFor(FIXTURE_DIR))(
       expect(html).toContain("<p>shell</p>");
     });
 
+    // Next.js's registry is outermost, and a nested `StyleRegistry` reuses
+    // the root registry (styled-jsx's `StyleRegistry` takes the context's
+    // registry first), so rules inside the app's own registries reach the head.
+    it("collects the styles rendered inside the app's own StyleRegistry", async () => {
+      const { status, html, head } = await render(target, "/own-registry");
+      expect(status).toBe(200);
+      expect(html).toMatch(/<h1 class="jsx-[\w-]+">own registry<\/h1>/);
+      expect(head).toMatch(STYLED_JSX_RULE("h1", "teal"));
+      expect(head).toMatch(STYLED_JSX_RULE("p", "orange"));
+    });
+
     it("emits no styled-jsx styles for a page without them", async () => {
       // Render a styled-jsx page first, so its rules can't leak into the next render.
       await render(target, "/");
@@ -164,6 +182,37 @@ describe.each(targetsFor(RENDER_PAGE_FIXTURE_DIR))(
         new RegExp(`<div id="__next"[^>]*>${STYLED_JSX_RULE("p", "purple").source}<div class=`),
       );
       expect(body).toMatch(/<p class="jsx-[\w-]+">styled-jsx with ctx.renderPage<\/p>/);
+    });
+  },
+);
+
+describe.each(targetsFor(DOCUMENT_FIXTURE_DIR))(
+  "Pages Router: styled-jsx under a custom _document with a CSP nonce (%s)",
+  (_name, start) => {
+    let target: Target;
+    const csp = { "content-security-policy": "script-src 'nonce-styled-jsx-nonce'" };
+
+    beforeAll(async () => {
+      target = await start();
+    }, 120_000);
+
+    afterAll(async () => {
+      await target?.close();
+    });
+
+    // Next.js's default `getInitialProps` returns the registry's styles with
+    // the request's nonce (`jsxStyleRegistry.styles({ nonce })` in render.tsx).
+    it("puts the page's rules in the head with the nonce", async () => {
+      const { status, head } = await render(target, "/", csp);
+      expect(status).toBe(200);
+      expect(head).toMatch(STYLED_JSX_RULE("p", "navy", ' nonce="styled-jsx-nonce"'));
+    });
+
+    it("puts the error page's rules in the head with the nonce", async () => {
+      const { status, html, head } = await render(target, "/missing", csp);
+      expect(status).toBe(404);
+      expect(html).toMatch(/<h1 class="jsx-[\w-]+">styled-jsx not found<\/h1>/);
+      expect(head).toMatch(STYLED_JSX_RULE("h1", "crimson", ' nonce="styled-jsx-nonce"'));
     });
   },
 );

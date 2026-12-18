@@ -28,7 +28,8 @@ const JS_IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
 // On the server, compiled `<style jsx>` renders styled-jsx's `JSXStyle` through
 // this wrapper. Outside a styled-jsx registry, it registers in the Pages Router
 // render's collector (`vinext/shims/styled-jsx-registry`), creating the
-// registry when the render's first styled-jsx element renders. Only modules
+// registry when the render's first styled-jsx element renders. Inside an app's
+// own `StyleRegistry`, it adds that registry to the collector. Only modules
 // compiled from `<style jsx>` import it, so apps without styled-jsx never load
 // styled-jsx on the server.
 const VIRTUAL_STYLED_JSX_STYLE_ID = "virtual:vinext-styled-jsx-style";
@@ -44,8 +45,13 @@ import { StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";
 export default function VinextJSXStyle(props) {
   const registry = useStyleRegistry();
   const collector = useContext(StyledJsxCollectorContext);
-  if (registry || !collector) return createElement(JSXStyle, props);
+  if (!collector) return createElement(JSXStyle, props);
+  if (registry) {
+    collector.registries.add(registry);
+    return createElement(JSXStyle, props);
+  }
   collector.registry ??= createStyleRegistry();
+  collector.registries.add(collector.registry);
   return createElement(StyleRegistry, { registry: collector.registry }, createElement(JSXStyle, props));
 }
 VinextJSXStyle.dynamic = JSXStyle.dynamic;

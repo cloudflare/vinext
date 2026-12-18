@@ -455,6 +455,19 @@ async function streamPageToResponseImpl(
       bodyStream = await renderToReadableStream(styleRegistry?.wrap(element) ?? element);
     }
 
+    // Without a `getInitialProps` of its own, the document's `styles` are the
+    // styled-jsx rules the body's shell registered, as in production. Rules
+    // that register after the shell stream in with the body. The transform
+    // goes on before the stream leaves this callback, so `onDocumentBody`
+    // keeps (and cancels if the shell fails) the transformed stream.
+    let shellStylesHTML = "";
+    if (documentRenderPage.status === "skipped" && styleRegistry) {
+      shellStylesHTML = styleRegistry.flushStylesHTML(scriptNonce);
+      bodyStream = bodyStream.pipeThrough(
+        createPagesStyledJsxStreamTransform(styleRegistry, scriptNonce),
+      );
+    }
+
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(DocumentComponent, setDocumentInitialHead);
     } else {
@@ -465,13 +478,13 @@ async function streamPageToResponseImpl(
       bodyStream,
       documentRenderPage,
       responseSent: false,
+      shellStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   };
   const documentResult = await tracePagesDocumentStream(routePattern, renderDocument);
   if (documentResult.responseSent) return;
-  const { documentRenderPage } = documentResult;
-  let { bodyStream } = documentResult;
+  const { bodyStream, documentRenderPage } = documentResult;
   if (!bodyStream) throw new Error("Pages document render did not produce a body stream");
   onDocumentBody?.(bodyStream);
 
@@ -488,16 +501,10 @@ async function streamPageToResponseImpl(
   const streamBodyMarker = `<!--VINEXT_STREAM_BODY:${ssrHeadMarkerId}-->`;
   const documentToken = createDocumentPlaceholderToken();
   let tailHeadHTML = getTailHeadHTML?.() ?? "";
-  // Without a `getInitialProps` of its own, the document's `styles` are the
-  // styled-jsx rules the body's shell registered, as in production.
-  let stylesHTML = documentRenderPage.status === "rendered" ? documentRenderPage.stylesHTML : "";
-  if (documentRenderPage.status === "skipped" && styleRegistry) {
-    stylesHTML = styleRegistry.flushStylesHTML(scriptNonce);
-    // Rules that register after the shell stream in with the body.
-    bodyStream = bodyStream.pipeThrough(
-      createPagesStyledJsxStreamTransform(styleRegistry, scriptNonce),
-    );
-  }
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : documentResult.shellStylesHTML;
   if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += stylesHTML;
@@ -2282,6 +2289,7 @@ async function renderErrorPage(
           server,
           runner,
           styledJsx,
+          scriptNonce,
           fontHeadHTML: "",
           assetHeadHTML,
           scripts: errorScripts,
