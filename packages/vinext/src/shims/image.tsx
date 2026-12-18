@@ -40,6 +40,7 @@ import {
   resolveImageSource,
   sanitizeBlurDataURL,
   validateRemoteUrl,
+  withDeploymentId,
 } from "./image-props.js";
 import { useMergedRef } from "./use-merged-ref.js";
 
@@ -335,7 +336,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     // Unoptimized images are fetched directly by the browser, so intentionally
     // skip remote URL validation: there is no server-side optimizer fetch and
     // therefore no SSRF surface. This matches Next.js behavior.
-    const renderedSrc = overrideSrc || src;
+    const renderedSrc = overrideSrc || withDeploymentId(src);
     const sanitizedBlur = imgBlurDataURL ? sanitizeBlurDataURL(imgBlurDataURL) : undefined;
     const blurStyle =
       !blurComplete && placeholder === "blur" && sanitizedBlur
@@ -507,6 +508,8 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   const imgQuality = parseImageQuality(quality) ?? 75;
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
+  // An SVG served as-is is unoptimized in Next.js, so it gets the deployment ID.
+  const unoptimizedSrc = skipOptimization ? withDeploymentId(src) : src;
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
@@ -518,14 +521,14 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     ? optimizedAttributes.srcSet
     : imgWidth && !fill
       ? RESPONSIVE_WIDTHS.filter((w) => w <= imgWidth * 2)
-          .map((w) => `${src} ${w}w`)
-          .join(", ") || `${src} ${imgWidth}w`
+          .map((w) => `${unoptimizedSrc} ${w}w`)
+          .join(", ") || `${unoptimizedSrc} ${imgWidth}w`
       : undefined;
 
   // The main `src` also goes through the optimization endpoint. Use the
   // declared width (or the first responsive width as fallback).
   const optimizedSrc = skipOptimization
-    ? src
+    ? unoptimizedSrc
     : optimizedAttributes
       ? optimizedAttributes.src
       : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);

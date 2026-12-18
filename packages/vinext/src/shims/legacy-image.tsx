@@ -23,8 +23,8 @@ import {
   isSvgUrl,
   resolveImageSource,
   validateRemoteUrl,
+  withDeploymentId,
 } from "./image-props.js";
-import { getDeploymentId } from "../utils/deployment-id.js";
 import type {
   ImageLoader,
   ImageLoaderProps,
@@ -81,22 +81,6 @@ function getLegacyWidths(
     ),
   ];
   return { widths, kind: "x" };
-}
-
-/**
- * Add the deployment ID to an unoptimized local source that lacks one, as
- * `generateImgAttrs` does in Next.js packages/next/src/client/legacy/image.tsx.
- */
-function withDeploymentId(src: string): string {
-  if (!src.startsWith("/") || src.startsWith("//")) return src;
-  const deploymentId = getDeploymentId();
-  if (!deploymentId) return src;
-  const queryIndex = src.indexOf("?");
-  if (queryIndex === -1) return `${src}?dpl=${deploymentId}`;
-  const params = new URLSearchParams(src.slice(queryIndex + 1));
-  if (params.get("dpl")) return src;
-  params.append("dpl", deploymentId);
-  return `${src.slice(0, queryIndex)}?${params.toString()}`;
 }
 
 /**
