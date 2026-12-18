@@ -502,6 +502,62 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     }
   });
 
+  // Like Next.js, which creates a nested private store from
+  // `outerWorkUnitStore.cookies`: a private child reads, and in dev is keyed
+  // by, its private parent's cookie copy, even after a Server Action sets a
+  // cookie and moves on to render while the parent runs.
+  it.each(["development", "production"])(
+    "gives a nested private cache its private parent's cookies (%s)",
+    async (env) => {
+      vi.stubEnv("NODE_ENV", env);
+      try {
+        const child = registerCachedFunction(
+          async () => String((await cookies()).get("session")?.value),
+          `test:${env}-private-nested-cookies-child`,
+          "private",
+        );
+        let started!: () => void;
+        const parentStarted = new Promise<void>((resolve) => (started = resolve));
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        const parent = registerCachedFunction(
+          async () => {
+            const own = String((await cookies()).get("session")?.value);
+            started();
+            await gate;
+            return `${own}|${await child()}`;
+          },
+          `test:${env}-private-nested-cookies-parent`,
+          "private",
+        );
+        const request = <T>(fn: () => Promise<T>) =>
+          runWithRequestContext(
+            createRequestContext({
+              headersContext: headersContextFromRequest(
+                new Request("http://localhost/", { headers: { cookie: "session=a" } }),
+              ),
+            }),
+            fn,
+          );
+
+        await expect(
+          request(async () => {
+            setHeadersAccessPhase("action");
+            const value = parent();
+            await parentStarted;
+            (await cookies()).set("session", "b");
+            // The action's cookie writes reach the request's cookies here.
+            setHeadersAccessPhase("render");
+            release();
+            return value;
+          }),
+        ).resolves.toBe("a|a");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   // The App Router RSC entry passes its `import.meta.hot` here. Vite's module
   // runner notifies `vite:beforeUpdate`, applies the update, then notifies
   // `vite:afterUpdate`: a fill that starts in between runs the old code, so no

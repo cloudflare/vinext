@@ -549,6 +549,21 @@ function isDevNoCacheRequest(): boolean {
   return getRequestHeadersAndCookies()?.headers.get("cache-control") === "no-cache";
 }
 
+/**
+ * The headers and cookies a private scope starting here reads. Like Next.js,
+ * which creates a nested private store from `outerWorkUnitStore.cookies`, a
+ * private scope inside a private parent takes the parent's cookie copy, not
+ * the live request's, which a Server Action may have changed since.
+ */
+function getPrivateScopeRequest(): ReturnType<typeof getRequestHeadersAndCookies> {
+  const request = getRequestHeadersAndCookies();
+  const parent = cacheContextStorage.getStore();
+  if (request && parent?.variant === "private" && parent.requestCookies) {
+    return { headers: request.headers, cookies: parent.requestCookies };
+  }
+  return request;
+}
+
 // Ported from Next.js (server/use-cache/use-cache-wrapper.ts). Next-internal
 // cookies that must not vary the private cache key, since they're not part of
 // the application's own cookie state.
@@ -741,19 +756,47 @@ function getPendingRegenerations(): Map<string, Promise<void>> {
   >;
 }
 
+const _PENDING_REGENERATION_WRITES_KEY = Symbol.for(
+  "vinext.cacheRuntime.pendingRegenerationWrites",
+);
+
+/** Regenerations writing a root-param-specific key they weren't registered under. */
+function getPendingRegenerationWrites(): Map<string, Promise<void>> {
+  return (_g[_PENDING_REGENERATION_WRITES_KEY] ??= new Map<string, Promise<void>>()) as Map<
+    string,
+    Promise<void>
+  >;
+}
+
 // Like Next.js, the background regeneration feeds neither its cache life nor its tags (its
 // own or its fetches') back into the request, or an enclosing cache, that served the stale
 // value. Like Next.js's `backgroundRevalidations`, at most one runs per cache key at a time,
 // so overlapping stale reads don't run the function again or write out of order.
+//
+// A regeneration that finds the root params it read writes the coarse redirect
+// first, then the specific entry. Until those writes settle, it is registered
+// under its specific key too (`aliasWrites`), and listed in the pending writes:
+// a request that computes that key, or follows the new redirect to it, observes
+// it there, and on a miss waits for the write, as Next.js's handler `get`
+// waits for a pending `set` it started first.
 function regenerateInBackground(
   id: string,
   cacheKey: string,
-  regenerate: () => Promise<unknown>,
+  regenerate: (aliasWrites: (key: string) => void) => Promise<unknown>,
 ): void {
   const pending = getPendingRegenerations();
   if (pending.has(cacheKey)) return;
-  const regeneration = runWithDetachedCacheObservations(() =>
-    runWithDetachedFetchObservations(() => cacheContextStorage.exit(regenerate)),
+  const writes = getPendingRegenerationWrites();
+  const aliases: string[] = [];
+  let regeneration: Promise<void> | undefined;
+  const aliasWrites = (key: string) => {
+    if (!regeneration || pending.has(key)) return;
+    pending.set(key, regeneration);
+    writes.set(key, regeneration);
+    aliases.push(key);
+  };
+  regeneration = runWithDetachedCacheObservations(() =>
+    runWithDetachedFetchObservations(() => cacheContextStorage.exit(() => regenerate(aliasWrites))),
   )
     .then(
       () => undefined,
@@ -762,7 +805,10 @@ function regenerateInBackground(
       },
     )
     .finally(() => {
-      if (pending.get(cacheKey) === regeneration) pending.delete(cacheKey);
+      for (const key of [cacheKey, ...aliases]) {
+        if (pending.get(key) === regeneration) pending.delete(key);
+        if (writes.get(key) === regeneration) writes.delete(key);
+      }
     });
   pending.set(cacheKey, regeneration);
   if (isInsideUnifiedScope()) getRequestContext().executionContext?.waitUntil(regeneration);
@@ -1121,9 +1167,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           : { builtInMissPastRevalidate: true };
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
-      // The request's cookies, copied once: the key is built from them, and
-      // the private function (a background regeneration too) reads them.
-      const devPrivateRequest = isDevPrivate ? getRequestHeadersAndCookies() : null;
+      // The request's cookies, copied once (or a private parent's copy): the
+      // key is built from them, and the private function (a background
+      // regeneration too) reads them.
+      const devPrivateRequest = isDevPrivate ? getPrivateScopeRequest() : null;
       if (isDevPrivate) {
         cacheKey +=
           `${devRegistrationKey}:dev-hmr:${getDevHmrGeneration()}` +
@@ -1198,11 +1245,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // is running when the lookup begins already refreshes what it returns,
       // even if it finishes first: a stale result doesn't start another one.
       let regenerationObserved = getPendingRegenerations().has(cacheKey);
-      if (
+      const readsHandler =
         !_hasPendingRevalidatedTag(softTags) &&
         !_isOnDemandRevalidate() &&
-        !forceRevalidateDevPrivate
-      ) {
+        !forceRevalidateDevPrivate;
+      if (readsHandler) {
         try {
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
@@ -1241,11 +1288,28 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           existing = null;
         }
       }
+      // A background regeneration still writing this root-param key already
+      // ran the function: a miss waits for its write instead of running it again.
+      const pendingRegenerationWrite = getPendingRegenerationWrites().get(cacheKey);
+      if (readsHandler && !existing && pendingRegenerationWrite) {
+        await pendingRegenerationWrite;
+        try {
+          existing = await handler.get(cacheKey, {
+            kind: "FETCH",
+            softTags,
+            cacheRead,
+            ...missPastRevalidateCtx,
+          });
+        } catch (error) {
+          console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
+        }
+      }
       // Execute the function and store its result. A background regeneration doesn't
       // propagate: the request already used the stale value, which it passes as staleEntry.
       const generate = async (
         propagate: boolean,
         staleEntry?: CacheHandlerValue,
+        aliasRegenerationWrites?: (key: string) => void,
       ): Promise<TResult> => {
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
@@ -1263,11 +1327,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             ? addKnownRootParamNames(id, ctx.readRootParamNames)
             : knownRootParamsByFunctionId.get(id);
         // Now that the root params are known, a same-root request computes the
-        // specific key: it must find this fill there until the write lands.
-        if (propagate && devPrivateFillLeader && rootParamNames && rootParams) {
-          devPrivateFillLeader.alias(
-            coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, rootParamNames),
-          );
+        // specific key: it must find this fill, or this background
+        // regeneration, there until the write lands.
+        if (rootParamNames && rootParams) {
+          const specificCacheKey =
+            coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, rootParamNames);
+          if (propagate) devPrivateFillLeader?.alias(specificCacheKey);
+          else aliasRegenerationWrites?.(specificCacheKey);
         }
 
         if (propagate) {
@@ -1471,7 +1537,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           });
           if (existing.cacheState === "stale" && !regenerationObserved) {
             const staleEntry = existing;
-            regenerateInBackground(id, cacheKey, () => generate(false, staleEntry));
+            regenerateInBackground(id, cacheKey, (aliasWrites) =>
+              generate(false, staleEntry, aliasWrites),
+            );
           }
           return result;
         } catch {
@@ -1762,7 +1830,7 @@ async function runCachedFunctionWithContext<
     invalidDynamicUsageError: undefined,
   };
   if (variant === "private") {
-    ctx.requestCookies = requestCookies ?? getRequestHeadersAndCookies()?.cookies;
+    ctx.requestCookies = requestCookies ?? getPrivateScopeRequest()?.cookies;
   }
 
   let collectedResult: TCollected | undefined;
