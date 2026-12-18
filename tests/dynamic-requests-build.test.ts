@@ -291,6 +291,7 @@ describe("App Router dynamic requests", () => {
         moduleType: id.endsWith(".tsx") ? "tsx" : "js",
         rawId: id,
         attributes: {},
+        phase: "evaluation",
       });
 
     const cachedServerResult = runTransform("server", "/app/page.tsx");
@@ -337,7 +338,7 @@ describe("App Router dynamic requests", () => {
         { environment: { mode, config: { consumer: "server", build: { sourcemap } } } } as never,
         "import(request)",
         "/app/page.tsx",
-        { moduleType: "tsx", rawId: "/app/page.tsx", attributes: {} },
+        { moduleType: "tsx", rawId: "/app/page.tsx", attributes: {}, phase: "evaluation" },
       ) as never;
 
     const withoutMap = runTransform("build");
