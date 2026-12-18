@@ -137,21 +137,12 @@ type PopstateListenerTarget = {
 
 type NavigationHistoryEntryLike = { readonly key: string };
 
-type CurrentEntryChangeEventLike = {
-  readonly isTrusted?: boolean;
-  readonly navigationType?: string | null;
-};
-
-type CurrentEntryChangeListener = (event: CurrentEntryChangeEventLike) => void;
-
 // The parts of the Navigation API (window.navigation) the missed traversal
 // check reads.
 export type NavigationLike = {
   readonly activation?: { readonly entry?: NavigationHistoryEntryLike | null } | null;
   readonly currentEntry?: NavigationHistoryEntryLike | null;
   entries?(): readonly NavigationHistoryEntryLike[];
-  addEventListener?(type: "currententrychange", listener: CurrentEntryChangeListener): void;
-  removeEventListener?(type: "currententrychange", listener: CurrentEntryChangeListener): void;
 };
 
 // Only entries the router can restore are replayed: the ones it wrote, and the
@@ -175,7 +166,9 @@ function isRouterHistoryState(state: unknown): boolean {
 // makes an entry with a new key, so one the tracker hasn't seen land is no
 // traversal: a push whose currententrychange runs app code before the patch is
 // notified, or one whose commit the app defers with a navigate listener's
-// precommitHandler, until that commit lands.
+// precommitHandler. Such an entry stays in navigation.entries() unknown, so a
+// known current entry with one beside it was reached by a traversal (see
+// hasMissedAppRouterTraversal).
 export type AppRouterHistoryEntryTracker = {
   // Key of the last entry the router saw, or undefined without the Navigation
   // API.
@@ -206,9 +199,7 @@ export function trackAppRouterHistoryEntries(
     for (const entry of entries ?? []) knownEntryKeys.add(entry.key);
   };
   addKnownEntries(navigation?.entries?.());
-  let isStopped = false;
   const markCurrentEntrySeen = (): void => {
-    if (isStopped) return;
     const currentNavigation = getNavigation();
     seenEntryKey = currentNavigation?.currentEntry?.key ?? seenEntryKey;
     if (seenEntryKey !== undefined) knownEntryKeys.add(seenEntryKey);
@@ -218,32 +209,19 @@ export function trackAppRouterHistoryEntries(
     addKnownEntries(currentNavigation?.entries?.());
   };
 
-  // Counted at the History write site rather than only from the Navigation
-  // API's currententrychange, which an application listener added earlier could
+  // Counted at the History write site rather than from the Navigation API's
+  // currententrychange, which an application listener added earlier could
   // stop with stopImmediatePropagation(). Only a push is counted: a replace
   // keeps the entry's key, and one made after an interrupted traversal
   // (BrowserRoot's layout effect, flushed by an earlier popstate listener)
   // doesn't mean the router handled that traversal.
   const unsubscribe = historyPushes.subscribe(markCurrentEntrySeen);
 
-  // A push whose commit a navigate listener defers (precommitHandler) lands
-  // after pushState returns, so the write site can't see it. Its
-  // currententrychange, when it isn't stopped, marks it seen as it commits. A
-  // traversal's is left alone: its popstate marks it, or the move replays it.
-  const onCurrentEntryChange: CurrentEntryChangeListener = (event) => {
-    if (event.isTrusted && event.navigationType === "push") markCurrentEntrySeen();
-  };
-  navigation?.addEventListener?.("currententrychange", onCurrentEntryChange);
-
   return {
     getSeenEntryKey: () => seenEntryKey,
     markCurrentEntrySeen,
     isKnownEntry: (key) => knownEntryKeys.has(key),
-    stop() {
-      isStopped = true;
-      unsubscribe();
-      navigation?.removeEventListener?.("currententrychange", onCurrentEntryChange);
-    },
+    stop: unsubscribe,
   };
 }
 
@@ -259,14 +237,20 @@ export function hasMissedAppRouterTraversal(
   },
 ): boolean {
   const seenEntryKey = historyEntries.getSeenEntryKey();
-  const currentEntryKey = deps.getNavigation()?.currentEntry?.key;
+  const navigation = deps.getNavigation();
+  const currentEntryKey = navigation?.currentEntry?.key;
+  if (seenEntryKey === undefined || currentEntryKey === undefined) return false;
   // A push the tracker hasn't seen land makes an unknown entry: no traversal.
   // One made over a missed traversal leaves that entry, as once it has landed.
+  if (!historyEntries.isKnownEntry(currentEntryKey)) return false;
+  // A push the tracker didn't see land (its commit deferred by a navigate
+  // listener, so after pushState returned) leaves an unknown entry in session
+  // history while the seen key stays behind it. Only a traversal makes a known
+  // entry current again (a replace keeps the unknown entry's key).
+  const hasLeftUnseenPush = (): boolean =>
+    navigation?.entries?.().some((entry) => !historyEntries.isKnownEntry(entry.key)) ?? false;
   return (
-    seenEntryKey !== undefined &&
-    currentEntryKey !== undefined &&
-    currentEntryKey !== seenEntryKey &&
-    historyEntries.isKnownEntry(currentEntryKey) &&
+    (currentEntryKey !== seenEntryKey || hasLeftUnseenPush()) &&
     isRouterHistoryState(deps.getHistoryState())
   );
 }
