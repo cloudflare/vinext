@@ -519,6 +519,11 @@ describe("postcss.config.json in an App Router dev server", () => {
     expect(css).toContain("rgb(1, 2, 3)");
   });
 
+  it("parses postcss.config.json as JSON5, as Next.js does", () => {
+    // Comments, +1, Infinity, NaN and hex numbers are JSON5, not JSON.
+    expect(css).toMatch(/--json5-values:\s*parsed/);
+  });
+
   it("unwraps the default export of a transpiled CommonJS plugin", () => {
     expect(css).toContain(".postcss-json-esmodule-marker");
   });
@@ -537,16 +542,30 @@ describe("postcss.config.json precedence", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("searches the directory a string css.postcss names, not the project root", async () => {
+  it("checks the nearest package.json above the config directory, as findConfig() does", async () => {
+    // package-field/nested has no package.json of its own, so Next.js's
+    // findUp("package.json") reaches package-field/package.json.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "package-field", "nested")),
+    ).resolves.toBeUndefined();
+  });
+
+  it("searches the directory a string css.postcss names, resolved from the working directory", async () => {
     const { createServer } = await import("vite");
     const vinext = (await import("../packages/vinext/src/index.js")).default;
     const root = await createIsolatedFixture(fixture, "vinext-postcss-search-dir-");
+    const previousCwd = process.cwd();
     try {
+      // postcss-load-config resolves a relative search path against the
+      // working directory, not the Vite root: "." here is search-dir.
+      process.chdir(path.join(root, "search-dir"));
       const server = await createServer({
         root,
         configFile: false,
         plugins: [vinext()],
-        css: { postcss: "search-dir" },
+        css: { postcss: "." },
         server: { port: 0 },
         logLevel: "silent",
       });
@@ -559,6 +578,7 @@ describe("postcss.config.json precedence", () => {
         await server.close();
       }
     } finally {
+      process.chdir(previousCwd);
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 30000);

@@ -1,6 +1,10 @@
+// Next.js parses postcss.config.json as JSON5.
 {
   "plugins": {
-    "./postcss-marker-plugin.cjs": { "color": "rgb(1, 2, 3)" },
+    "./postcss-marker-plugin.cjs": {
+      "color": "rgb(1, 2, 3)",
+      "json5": { "positive": +1, "infinite": Infinity, "notANumber": NaN, "hex": 0x10 }
+    },
     "./postcss-esmodule-plugin.cjs": {},
     "./postcss-disabled-plugin.cjs": false
   }

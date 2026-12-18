@@ -2,7 +2,7 @@ import path from "pathslash";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { importExportWithCommonJsFallback } from "../utils/commonjs-loader.js";
-import { parseStaticObjectLiteral } from "./fonts.js";
+import { parseProgram } from "./ast-utils.js";
 
 async function loadPluginExport(resolvedPath: string): Promise<unknown> {
   return importExportWithCommonJsFallback(resolvedPath);
@@ -87,9 +87,9 @@ async function resolvePostcssStringPluginsUncached(
   }
 
   if (path.basename(configPath) === POSTCSS_CONFIG_JSON) {
-    // A `postcss` field in package.json wins over every config file, in
-    // Next.js's findConfig() and in Vite's postcss-load-config, which loads it.
-    if (hasPackageJsonPostcssField(projectRoot)) return undefined;
+    // A `postcss` field in the nearest package.json wins over every config
+    // file in Next.js's findConfig(). Vite's postcss-load-config loads it.
+    if (nearestPackageJsonHasPostcssField(projectRoot)) return undefined;
     return loadPostcssConfigJson(projectRoot, configPath);
   }
 
@@ -168,18 +168,30 @@ async function loadPluginFactory(resolvedPath: string): Promise<unknown> {
   return mod;
 }
 
-function hasPackageJsonPostcssField(dir: string): boolean {
-  try {
-    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
-    return (
-      typeof pkg === "object" &&
-      pkg !== null &&
-      "postcss" in pkg &&
-      typeof pkg.postcss === "object" &&
-      pkg.postcss !== null
-    );
-  } catch {
-    return false;
+/**
+ * Whether the nearest package.json at or above `dir` has a `postcss` object,
+ * as Next.js's findConfig() checks it: `findUp("package.json")`, then the field.
+ */
+function nearestPackageJsonHasPostcssField(dir: string): boolean {
+  for (let current = dir; ;) {
+    const candidate = path.join(current, "package.json");
+    if (fs.existsSync(candidate)) {
+      try {
+        const pkg: unknown = JSON.parse(fs.readFileSync(candidate, "utf-8"));
+        return (
+          typeof pkg === "object" &&
+          pkg !== null &&
+          "postcss" in pkg &&
+          typeof pkg.postcss === "object" &&
+          pkg.postcss !== null
+        );
+      } catch {
+        return false;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return false;
+    current = parent;
   }
 }
 
@@ -214,8 +226,8 @@ async function loadPostcssPlugins(projectRoot: string, plugins: unknown[]): Prom
  * config files there is no fallback: a config that can't be loaded throws,
  * as it does in Next.js, rather than being silently ignored.
  *
- * Next.js parses it as JSON5 (webpack) or JSON with comments (Turbopack), so
- * comments and trailing commas are accepted. Object-form plugins
+ * Next.js parses it as JSON5, with webpack (findConfig()) and Turbopack
+ * (`read_json5` in turbopack-node/src/transforms/postcss.rs). Object-form plugins
  * (`{ "name": options }`) skip entries whose options are falsy, as Turbopack's
  * PostCSS transform does (turbopack/crates/turbopack-node/js/src/transforms/postcss.ts).
  */
@@ -223,9 +235,9 @@ async function loadPostcssConfigJson(
   projectRoot: string,
   configPath: string,
 ): Promise<{ plugins: unknown[] }> {
-  const config = parseStaticObjectLiteral(fs.readFileSync(configPath, "utf-8"));
+  const config = parseJson5Object(fs.readFileSync(configPath, "utf-8"));
   if (!config) {
-    throw new Error(`[vinext] Failed to parse ${configPath}: expected a JSON object.`);
+    throw new Error(`[vinext] Failed to parse ${configPath}: expected a JSON5 object.`);
   }
 
   const { plugins } = config;
@@ -249,5 +261,79 @@ async function loadPostcssConfigJson(
       }`,
       { cause: error },
     );
+  }
+}
+
+/**
+ * Parse a JSON5 document whose top-level value is an object. JSON5 is a subset
+ * of JavaScript expression syntax, so the source is parsed as an expression and
+ * only the node types JSON5 allows are accepted: string, number, boolean and
+ * null literals, `+`/`-` numbers, `Infinity`, `NaN`, arrays, and objects with
+ * identifier or string keys. Returns null for anything else.
+ */
+function parseJson5Object(source: string): Record<string, unknown> | null {
+  let program;
+  try {
+    program = parseProgram(`(${source}\n)`);
+  } catch {
+    return null;
+  }
+  const statement = program.body.length === 1 ? program.body[0] : undefined;
+  if (statement?.type !== "ExpressionStatement") return null;
+  if (statement.expression.type !== "ObjectExpression") return null;
+  const value = json5Value(statement.expression);
+  return value === undefined ? null : (value as Record<string, unknown>);
+}
+
+// oxlint-disable-next-line typescript/no-explicit-any
+function json5Value(node: any): unknown {
+  switch (node.type) {
+    case "Literal":
+      return typeof node.value === "bigint" || node.regex ? undefined : node.value;
+    case "Identifier":
+      if (node.name === "Infinity") return Infinity;
+      if (node.name === "NaN") return NaN;
+      return undefined;
+    case "UnaryExpression": {
+      if (node.operator !== "-" && node.operator !== "+") return undefined;
+      const argument = node.argument;
+      const isNumber =
+        (argument.type === "Literal" && typeof argument.value === "number") ||
+        (argument.type === "Identifier" &&
+          (argument.name === "Infinity" || argument.name === "NaN"));
+      if (!isNumber) return undefined;
+      const number = json5Value(argument) as number;
+      return node.operator === "-" ? -number : number;
+    }
+    case "ArrayExpression": {
+      const values: unknown[] = [];
+      for (const element of node.elements) {
+        if (!element) return undefined;
+        const value = json5Value(element);
+        if (value === undefined) return undefined;
+        values.push(value);
+      }
+      return values;
+    }
+    case "ObjectExpression": {
+      const object: Record<string, unknown> = {};
+      for (const property of node.properties) {
+        if (property.type !== "Property" || property.computed || property.kind !== "init") {
+          return undefined;
+        }
+        if (property.method || property.shorthand) return undefined;
+        let key: string;
+        if (property.key.type === "Identifier") key = property.key.name;
+        else if (property.key.type === "Literal" && typeof property.key.value === "string") {
+          key = property.key.value;
+        } else return undefined;
+        const value = json5Value(property.value);
+        if (value === undefined) return undefined;
+        object[key] = value;
+      }
+      return object;
+    }
+    default:
+      return undefined;
   }
 }
