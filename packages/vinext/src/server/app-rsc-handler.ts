@@ -1782,7 +1782,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             cacheIdentity ? { cache, cacheIdentity } : { cache },
           );
           if (stageRequest.method.toUpperCase() === "HEAD" && response.body) {
-            await response.body.cancel();
+            // The body is never sent, so stop its producer, but do not let a
+            // cancellation that rejects or never settles fail or delay HEAD.
+            void response.body.cancel().catch(() => {});
             response = new Response(null, {
               headers: response.headers,
               status: response.status,
