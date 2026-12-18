@@ -322,9 +322,8 @@
       "note": "The vinext tests cover some getImageProps() behaviour (priority, preload, fill, loader, deployment id on imported images) with their own cases; the upstream cases are not ported one by one. Known gaps: the error when both priority and preload are set (vinext accepts the combination), quality coercion against images.qualities and its warnings, the fixed-width srcset cases, and the asset token and microfrontend query-string cases. Port them against packages/vinext/src/shims/image-props.ts."
     },
     "test/unit/next-image-legacy.test.ts": {
-      "status": "partial",
-      "vinextTests": ["tests/legacy-image-layout.test.ts"],
-      "note": "vinext tests next/legacy/image layouts with its own cases; the upstream cases are not ported."
+      "status": "missing",
+      "note": "None of the upstream cases are ported (tests/legacy-image-layout.test.ts covers layout CSS only): rendering on its own (id, src, srcset), the <noscript> fallback rendered only for lazy images, the <noscript> fallback with placeholder=blur, sizes and srcset inside that fallback, and the deployment id variants of the image URL. packages/vinext/src/shims/legacy-image.tsx delegates to the modern Image shim, which renders no <noscript>, so the lazy and blur fallbacks are a parity gap; port the cases against legacy-image.tsx."
     },
     "test/unit/next-image-loader/get-blur-image.test.ts": {
       "status": "missing",
@@ -364,8 +363,9 @@
       "reason": "SWC-based page analysis of Next.js's build."
     },
     "test/unit/parse-relative-url.test.ts": {
-      "status": "not-applicable",
-      "reason": "Internal helper of Next.js's client router; vinext resolves hrefs with URL."
+      "status": "partial",
+      "vinextTests": ["tests/link.test.ts"],
+      "note": "vinext resolves hrefs with URL in packages/vinext/src/shims/url-utils.ts (toSameOriginPath, resolveRelativeHref). tests/link.test.ts covers same-origin and cross-origin absolute URLs, dot-segment relative paths, and mailto:/tel:/sms: hrefs classified as absolute (where Next.js's helper throws) with its own cases. Not ported: the upstream root-relative and dot-relative cases as written, and resolution against custom-protocol (ionic://) and file:// origins."
     },
     "test/unit/phaseConstants.test.ts": {
       "status": "ported",
@@ -517,8 +517,9 @@
       "reason": "Vercel deployment tooling."
     },
     "test/unit/warn-removed-experimental-config.test.ts": {
-      "status": "not-applicable",
-      "reason": "Next.js's migration warnings for renamed config options."
+      "status": "partial",
+      "vinextTests": ["tests/next-config.test.ts"],
+      "note": "vinext moves experimental options that Next.js moved to the top level, with the same warning (warnDeprecatedConfigOptions and resolveNextConfig in packages/vinext/src/config/next-config.ts). tests/next-config.test.ts covers the warning and the value migration for experimental.skipTrailingSlashRedirect, and no warning when the legacy key is absent or nullish. Not ported: nested (complex key) destinations, the renamed-key warning text (bundlePagesExternals), and the experimental.appDir deprecation warning, which vinext does not emit."
     },
     "test/unit/web-runtime/next-request-node.test.ts": {
       "status": "missing",
