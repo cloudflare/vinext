@@ -77,6 +77,22 @@ describe("next/legacy/image main <img> srcset (legacy getWidths)", () => {
     expect(img.src).toBe(url(3840));
   });
 
+  // Next.js's legacy defaultLoader serves an SVG as-is unless
+  // dangerouslyAllowSVG is set, once for each getWidths() width.
+  it('layout="intrinsic" serves a local SVG as-is with 1x/2x descriptors', () => {
+    const img = mainImg({ src: "/test.svg", layout: "intrinsic" });
+    expect(img.sizes).toBeUndefined();
+    expect(img.srcSet).toBe("/test.svg 1x, /test.svg 2x");
+    expect(img.src).toBe("/test.svg");
+  });
+
+  it('layout="responsive" serves a local SVG as-is with device-size descriptors', () => {
+    const img = mainImg({ src: "/test.svg", layout: "responsive" });
+    expect(img.sizes).toBe("100vw");
+    expect(img.srcSet).toBe(DEVICE_SIZES.map((w) => `/test.svg ${w}w`).join(", "));
+    expect(img.src).toBe("/test.svg");
+  });
+
   it("passes the legacy widths to a custom loader", () => {
     const img = mainImg({
       layout: "fixed",
