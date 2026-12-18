@@ -9,8 +9,7 @@
  * codemod when upgrading from Next.js 12.
  */
 import React from "react";
-import Image from "./image.js";
-import type { ImagePropsWithLegacyAttributes, LegacyImageAttributes } from "./image.js";
+import ImageComponent, { type InternalImageProps, type LegacyImageAttributes } from "./image.js";
 import {
   __dangerouslyAllowSVG,
   __globallyUnoptimized,
@@ -24,23 +23,20 @@ import {
   isSvgUrl,
   resolveImageSource,
   validateRemoteUrl,
+  withDeploymentId,
 } from "./image-props.js";
-import { getDeploymentId } from "../utils/deployment-id.js";
 import type {
   ImageLoader,
   ImageLoaderProps,
   ImageProps,
 } from "@vinext/types/next/upstream/dist/client/legacy/image";
 
+// The modern component, with the internal props this shim sets.
+const Image = ImageComponent as React.ComponentType<InternalImageProps>;
+
 export type { ImageLoader, ImageLoaderProps, ImageProps };
 
 type LegacyLayout = "fill" | "fixed" | "intrinsic" | "responsive";
-
-// The modern Image takes the legacy attributes as an internal prop that its
-// public type leaves out.
-const ImageWithLegacyAttributes = Image as React.ForwardRefExoticComponent<
-  ImagePropsWithLegacyAttributes & React.RefAttributes<HTMLImageElement>
->;
 
 function getInt(value: unknown): number | undefined {
   if (typeof value === "number") return value;
@@ -82,22 +78,6 @@ function getLegacyWidths(
     ),
   ];
   return { widths, kind: "x" };
-}
-
-/**
- * Add the deployment ID to an unoptimized local source that lacks one, as
- * `generateImgAttrs` does in Next.js packages/next/src/client/legacy/image.tsx.
- */
-function withDeploymentId(src: string): string {
-  if (!src.startsWith("/") || src.startsWith("//")) return src;
-  const deploymentId = getDeploymentId();
-  if (!deploymentId) return src;
-  const queryIndex = src.indexOf("?");
-  if (queryIndex === -1) return `${src}?dpl=${deploymentId}`;
-  const params = new URLSearchParams(src.slice(queryIndex + 1));
-  if (params.get("dpl")) return src;
-  params.append("dpl", deploymentId);
-  return `${src.slice(0, queryIndex)}?${params.toString()}`;
 }
 
 /**
@@ -213,22 +193,24 @@ function LegacyImage(props: ImageProps): React.ReactElement {
 
   const image =
     layout === "fill" ? (
-      <ImageWithLegacyAttributes
+      <Image
         alt={alt ?? ""}
         fill
         style={modernStyle}
         onLoad={handleLoad}
         {...rest}
+        legacySvg
         legacyAttributes={legacyAttributes}
       />
     ) : (
-      <ImageWithLegacyAttributes
+      <Image
         alt={alt ?? ""}
         width={w}
         height={h}
         style={modernStyle}
         onLoad={handleLoad}
         {...rest}
+        legacySvg
         legacyAttributes={legacyAttributes}
       />
     );
