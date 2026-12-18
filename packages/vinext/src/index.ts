@@ -436,7 +436,7 @@ import {
   classifyCommonJsClientModule,
   type CommonJsClientModule,
   COMMONJS_SYNTAX_CODE_FILTER,
-  hoistCommonJsGetterExports,
+  declareCommonJsGetterExports,
 } from "./plugins/commonjs-syntax.js";
 import {
   createRequireConditionResolutionPlugin,
@@ -3050,9 +3050,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // environment-scoped flag is set. The remaining async transform work
         // does not read it, so concurrent module transforms cannot cross-talk.
         // vite-plugin-commonjs exports only names assigned with `exports.X =`,
-        // so a client module's export getters get tsc's own hoist first.
+        // so a client module's export getters are declared to it, in code
+        // that never runs.
         const source = clientReferenceModule
-          ? hoistCommonJsGetterExports(code, clientReferenceModule)
+          ? declareCommonJsGetterExports(code, clientReferenceModule)
           : code;
         result = commonJsTransform.call(this, source, id, ...args);
       } finally {

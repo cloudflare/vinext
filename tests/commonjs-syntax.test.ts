@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import vm from "node:vm";
 import { describe, expect, it } from "vite-plus/test";
 import { build, transformWithOxc } from "vite-plus";
 import {
   COMMONJS_SYNTAX_CODE_FILTER,
   classifyCommonJsClientModule,
-  hoistCommonJsGetterExports,
+  declareCommonJsGetterExports,
   mayContainCommonJsSyntax,
 } from "../packages/vinext/src/plugins/commonjs-syntax.js";
 
@@ -334,29 +335,43 @@ describe("classifyCommonJsClientModule", () => {
   });
 });
 
-describe("hoistCommonJsGetterExports", () => {
-  it.each([
-    [
-      "after a terminated prologue",
-      `"use strict";\n'use client';\nObject.defineProperty(exports, "X", { enumerable: true, get: function () { return x_1.X; } });`,
-      `"use strict";\n'use client'; exports.X = void 0;\nObject.defineProperty(`,
-    ],
-    [
-      "after a directive without a semicolon",
-      `'use client'\nObject.defineProperty(exports, "X", { get() { return x.X; } });`,
-      `'use client'; exports.X = void 0;\nObject.defineProperty(`,
-    ],
-  ])("adds tsc's hoist %s", (_name, code, start) => {
+describe("declareCommonJsGetterExports", () => {
+  // A getter-only module whose dependency, as in a require cycle, looks at
+  // `exports` before the getter is defined. The trailing line comment has no
+  // line terminator after it.
+  const code = `"use strict";\n'use client';\nObject.defineProperty(exports, "__esModule", { value: true });\nvar x_1 = require("./x");\nObject.defineProperty(exports, "X", { enumerable: true, get: function () { return x_1.X; } });\n// end`;
+
+  it("appends an assignment of each name that never runs", async () => {
     const module = classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")!;
-    const hoisted = hoistCommonJsGetterExports(code, module);
-    expect(hoisted.startsWith(start)).toBe(true);
+    const declared = declareCommonJsGetterExports(code, module);
+    // Every source position stays where it was.
+    expect(declared.startsWith(code)).toBe(true);
+    expect(declared.slice(code.length)).toBe("\nif (false) { exports.X = void 0; }\n");
+    // vite-plugin-commonjs exports it, read from module.exports after the body.
+    const converted = await transformCommonJs(declared, "/app/node_modules/pkg/client.js");
+    expect(converted?.code).toContain("__CJS__export_X__ as X");
+    expect((await transformCommonJs(code, "/app/node_modules/pkg/client.js"))?.code).not.toContain(
+      " as X",
+    );
+
+    const exports: Record<string, unknown> = {};
+    let definedWhenRequired: boolean | undefined;
+    const require = () => {
+      definedWhenRequired = Object.hasOwn(exports, "X");
+      return { X: "x" };
+    };
+    vm.runInNewContext(declared, { exports, require, Object });
+    expect(definedWhenRequired).toBe(false);
+    expect(exports.X).toBe("x");
     // The directive stays a directive, so plugin-rsc still reads it.
-    expect(classifyCommonJsClientModule(hoisted, "/app/node_modules/pkg/client.js")).not.toBeNull();
+    expect(
+      classifyCommonJsClientModule(declared, "/app/node_modules/pkg/client.js"),
+    ).not.toBeNull();
   });
 
   it("leaves a module without export getters as it is", () => {
-    const code = `"use strict";\n'use client';\nexports.X = X;`;
-    const module = classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")!;
-    expect(hoistCommonJsGetterExports(code, module)).toBe(code);
+    const plain = `"use strict";\n'use client';\nexports.X = X;`;
+    const module = classifyCommonJsClientModule(plain, "/app/node_modules/pkg/client.js")!;
+    expect(declareCommonJsGetterExports(plain, module)).toBe(plain);
   });
 });

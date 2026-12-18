@@ -46,8 +46,6 @@ export type CommonJsClientModuleKind = "commonjs" | "erased-module-syntax";
 
 export type CommonJsClientModule = {
   kind: CommonJsClientModuleKind;
-  /** Where the directive prologue ends. */
-  prologueEnd: number;
   /**
    * Names a top-level export getter defines, the form tsc emits for a
    * re-export (`export { X } from "./x"`):
@@ -89,12 +87,10 @@ export function classifyCommonJsClientModule(
     }
   }
   let useClient = false;
-  let prologueEnd = 0;
   const getterExports: string[] = [];
   for (const statement of result.program.body) {
     if (statement.type === "ExpressionStatement" && typeof statement.directive === "string") {
       useClient ||= statement.directive === "use client";
-      prologueEnd = statement.end;
       continue;
     }
     if (!useClient) return null;
@@ -104,27 +100,24 @@ export function classifyCommonJsClientModule(
   if (!useClient) return null;
   return {
     kind: hasModuleSyntax ? "erased-module-syntax" : "commonjs",
-    prologueEnd,
     getterExports,
   };
 }
 
 /**
- * Adds tsc's own hoist, `exports.X = void 0;`, after the directive prologue for
- * each name a getter defines. vite-plugin-commonjs exports only names it sees
- * assigned (`exports.X =`), so a getter alone would leave the module with no
- * export of that name, and plugin-rsc's client reference with none either.
- * tsc writes the hoist for its re-exports itself; a second one is harmless.
- * The getter then redefines the property, and the export facade reads it at
- * the end of the module. Nothing is inserted on a line of its own, so the
- * source positions vite-plugin-commonjs maps from stay those of the file when
- * its prologue ends its line, as in compiled output.
+ * Declares each name a getter defines to vite-plugin-commonjs, which exports
+ * only names it sees assigned (`exports.X =`, anywhere in the module): a
+ * getter alone would leave the module with no export of that name, and
+ * plugin-rsc's client reference with none either. The assignment is appended
+ * in a branch that never runs, so `exports` changes only as the module's own
+ * code changes it (a module in a require cycle sees no `X` until the getter
+ * is defined), and the export facade, after it, reads the getter. Appending
+ * keeps every source position vite-plugin-commonjs maps from.
  */
-export function hoistCommonJsGetterExports(code: string, module: CommonJsClientModule): string {
+export function declareCommonJsGetterExports(code: string, module: CommonJsClientModule): string {
   if (module.getterExports.length === 0) return code;
-  const separator = code[module.prologueEnd - 1] === ";" ? "" : ";";
-  const hoist = module.getterExports.map((name) => ` exports.${name} = void 0;`).join("");
-  return code.slice(0, module.prologueEnd) + separator + hoist + code.slice(module.prologueEnd);
+  const assignments = module.getterExports.map((name) => ` exports.${name} = void 0;`).join("");
+  return `${code}\nif (false) {${assignments} }\n`;
 }
 
 // An export name vite-plugin-commonjs can write as `exports.X`.
