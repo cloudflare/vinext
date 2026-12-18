@@ -139,6 +139,14 @@ export type NavigationLike = {
   readonly currentEntry?: NavigationHistoryEntryLike | null;
 };
 
+// Only entries the router can restore are replayed: the ones it wrote, and the
+// ones vinext's patched pushState/replaceState wrote for the app (marked
+// external, as Next.js's patched History API copies __NA into them). On any
+// other entry the traversal is left unhandled, as in Next.js.
+function isRouterHistoryState(state: unknown): boolean {
+  return isAppOwnedHistoryState(state) || isExternalHistoryState(state);
+}
+
 // Adds the App Router's popstate listener as hydration starts, so a Back/Forward
 // press during hydration is still handled. Listeners on window run in the order
 // they were added, so moveLast() is how the listener is put behind the ones the
@@ -152,7 +160,7 @@ export type NavigationLike = {
 // hasMissedTraversal(), moveLast() then runs the router straight away for that
 // traversal when the Navigation API shows the current entry isn't the last one
 // the router saw (the activation entry, or the entry of the last popstate the
-// early listener handled) and it is an App Router entry. Without the Navigation
+// early listener handled) and the router can restore it. Without the Navigation
 // API the traversal is left unhandled, as in Next.js.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
@@ -182,9 +190,7 @@ export function registerAppRouterPopstateListener(
       handledEntryKey !== undefined &&
       currentEntryKey !== undefined &&
       currentEntryKey !== handledEntryKey &&
-      // Only entries written by the App Router can be restored; on any other
-      // entry the traversal is left unhandled, as in Next.js.
-      isAppOwnedHistoryState(deps.getHistoryState())
+      isRouterHistoryState(deps.getHistoryState())
     );
   };
 

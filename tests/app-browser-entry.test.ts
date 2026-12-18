@@ -9481,14 +9481,30 @@ describe("registerAppRouterPopstateListener", () => {
     expect(router.handled).toHaveLength(1);
   });
 
-  it("doesn't replay a traversal to an entry the App Router didn't write", () => {
+  it("replays a traversal to an entry the app wrote with pushState", () => {
     const win = createWindowLike();
     const calls: string[] = [];
     let router: ReturnType<typeof registerRouter> | null = null;
     addFlushingListener(win, calls, () => router);
     router = registerRouter(win, () => calls.push("router"));
 
-    win.traverse({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
+    // What vinext's patched pushState/replaceState write for the app; Next.js
+    // copies __NA into the same writes, so its replay accepts them.
+    const state = { __vinext_externalHistoryState: true, __vinext_historyIndex: 1 };
+    win.traverse(state);
+
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(router.handled).toMatchObject([{ state, replayed: true }]);
+  });
+
+  it("doesn't replay a traversal to an entry vinext didn't write", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    addFlushingListener(win, calls, () => router);
+    router = registerRouter(win, () => calls.push("router"));
+
+    win.traverse(null);
 
     expect(calls).toEqual(["earlier"]);
     expect(router.handled).toEqual([]);
