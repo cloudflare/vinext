@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import React from "react";
 import ReactDOMServer from "react-dom/server";
 import Image, { getImageProps } from "../packages/vinext/src/shims/image.js";
+import LegacyImage from "../packages/vinext/src/shims/legacy-image.js";
 
 beforeEach(() => {
   vi.stubEnv("NEXT_DEPLOYMENT_ID", "dpl_123");
@@ -198,5 +199,33 @@ describe("<Image>: unoptimized local src with a deployment ID", () => {
       }),
     );
     expect(imgSrc(html)).toBe("/override.png");
+  });
+});
+
+// Next.js canary packages/next/src/client/legacy/image.tsx: the legacy default
+// loader returns an SVG as-is before it reads the deployment ID, and a legacy
+// SVG is not unoptimized, so it never gets `dpl`.
+describe("next/legacy/image with a deployment ID", () => {
+  function render(props: Record<string, unknown>): string {
+    return ReactDOMServer.renderToString(
+      React.createElement(LegacyImage, { alt: "x", width: 100, height: 200, ...props } as never),
+    );
+  }
+
+  function noscriptSrc(html: string): string | undefined {
+    return /<noscript>[\s\S]*?\ssrc="([^"]*)"/.exec(html)?.[1]?.replace(/&amp;/g, "&");
+  }
+
+  it("leaves a local svg as written, in the image and its noscript fallback", () => {
+    const html = render({ src: "/test.svg" });
+    expect(imgSrc(html)).toBe("/test.svg");
+    expect(imgSrcSet(html)).not.toContain("dpl=");
+    expect(noscriptSrc(html)).toBe("/test.svg");
+  });
+
+  it("adds ?dpl= to an unoptimized local image, in the image and its noscript fallback", () => {
+    const html = render({ src: "/test.png", unoptimized: true });
+    expect(imgSrc(html)).toBe("/test.png?dpl=dpl_123");
+    expect(noscriptSrc(html)).toBe("/test.png?dpl=dpl_123");
   });
 });

@@ -143,7 +143,19 @@ function preloadImageResource(input: {
   });
 }
 
-const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
+/**
+ * Props the next/legacy/image shim passes to this component on top of the
+ * public ones. Never part of the public `next/image` API.
+ */
+export type InternalImageProps = ImageProps & {
+  /**
+   * Serve an SVG as-is, like next/legacy/image's default loader, instead of
+   * treating it as unoptimized. Unoptimized sources get the deployment ID.
+   */
+  legacySvg?: boolean;
+};
+
+const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Image(
   {
     src: srcProp,
     alt,
@@ -168,6 +180,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
+    legacySvg,
     ...rest
   },
   ref,
@@ -508,8 +521,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   const imgQuality = parseImageQuality(quality) ?? 75;
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
-  // An SVG served as-is is unoptimized in Next.js, so it gets the deployment ID.
-  const unoptimizedSrc = skipOptimization ? withDeploymentId(src) : src;
+  // An SVG served as-is is unoptimized in Next.js, so it gets the deployment
+  // ID. next/legacy/image's default loader returns it before that step.
+  const unoptimizedSrc = skipOptimization && !legacySvg ? withDeploymentId(src) : src;
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.

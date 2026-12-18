@@ -9,7 +9,7 @@
  * codemod when upgrading from Next.js 12.
  */
 import React from "react";
-import Image from "./image.js";
+import ImageComponent, { type InternalImageProps } from "./image.js";
 import {
   __dangerouslyAllowSVG,
   __globallyUnoptimized,
@@ -30,6 +30,9 @@ import type {
   ImageLoaderProps,
   ImageProps,
 } from "@vinext/types/next/upstream/dist/client/legacy/image";
+
+// The modern component, with the internal props this shim sets.
+const Image = ImageComponent as React.ComponentType<InternalImageProps>;
 
 export type { ImageLoader, ImageLoaderProps, ImageProps };
 
@@ -171,7 +174,7 @@ function LegacyImage(props: ImageProps): React.ReactElement {
 
   const image =
     layout === "fill" ? (
-      <Image alt={alt ?? ""} fill style={modernStyle} onLoad={handleLoad} {...rest} />
+      <Image alt={alt ?? ""} fill style={modernStyle} onLoad={handleLoad} {...rest} legacySvg />
     ) : (
       <Image
         alt={alt ?? ""}
@@ -180,6 +183,7 @@ function LegacyImage(props: ImageProps): React.ReactElement {
         style={modernStyle}
         onLoad={handleLoad}
         {...rest}
+        legacySvg
       />
     );
 
