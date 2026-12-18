@@ -48,6 +48,18 @@ export type { ImageLoader, StaticImageData, StaticRequire };
 export type ImageLoaderProps = Parameters<ImageLoader>[0];
 export type ImageProps = UpstreamImageProps;
 
+/**
+ * The src, srcSet and sizes of an optimized image, computed by the caller.
+ * Only next/legacy/image passes them: it picks its widths with the legacy
+ * rules (`getWidths` in packages/next/src/client/legacy/image.tsx), which
+ * differ from the ones `generateImageAttributes` ports.
+ */
+export type LegacyImageAttributes = {
+  src: string;
+  srcSet: string | undefined;
+  sizes: string | undefined;
+};
+
 /** The `layout` values of next/legacy/image. */
 export type LegacyImageLayout = "fill" | "fixed" | "intrinsic" | "responsive";
 
@@ -61,16 +73,21 @@ export type LegacyImageLayout = "fill" | "fixed" | "intrinsic" | "responsive";
  * `height` attributes, since the wrapper `<span>`s size the image.
  *
  * `__legacyWidths` are the srcSet widths Next.js's legacy `getWidths` picks
- * for a responsive image, from the configured device and image sizes.
+ * for a responsive remote image (Unpic's breakpoints), from the configured
+ * device and image sizes.
  *
  * `legacySvg` serves an SVG as-is, like next/legacy/image's default loader,
  * instead of treating it as unoptimized. Unoptimized sources get the
  * deployment ID.
+ *
+ * `legacyAttributes` are next/legacy/image's precomputed src, srcSet and
+ * sizes for a local image or one with a custom loader.
  */
 export type InternalImageProps = ImageProps & {
   __legacyLayout?: LegacyImageLayout;
   __legacyWidths?: number[];
   legacySvg?: boolean;
+  legacyAttributes?: LegacyImageAttributes;
 };
 
 /** Every style key @unpic/react generates for an image (`getStyle` in @unpic/core). */
@@ -224,6 +241,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     __legacyLayout: legacyLayout,
     __legacyWidths: legacyWidths,
     legacySvg,
+    legacyAttributes,
     ...rest
   },
   ref,
@@ -436,8 +454,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     );
   }
 
-  // If a custom loader is provided, use basic img with loader URL
-  if (loader) {
+  // If a custom loader is provided, use basic img with loader URL. A legacy
+  // image's attributes already come from its loader.
+  if (loader && !legacyAttributes) {
     const resolvedQuality = parseImageQuality(quality) ?? 75;
     const resolvedSrc = loader({ src, width: imgWidth ?? 0, quality: resolvedQuality });
     preloadImageResource({
@@ -469,7 +488,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   // For remote URLs, validate against remotePatterns. Non-fill images use
   // @unpic/react for CDN URL transforms; fill uses a plain img so the DOM
   // element keeps Next.js's absolute-positioned fill contract.
-  if (isRemoteUrl(src)) {
+  if (isRemoteUrl(src) && !legacyAttributes) {
     const validation = validateRemoteUrl(src);
     if (!validation.allowed) {
       if (__isDev) {
@@ -597,19 +616,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   const unoptimizedSvg = skipOptimization && !legacySvg;
   const unoptimizedSrc = unoptimizedSvg ? overrideSrc || withDeploymentId(src) : src;
 
-  // A responsive legacy image takes Next.js's legacy srcSet widths as `w`
-  // candidates, with the largest as its src (generateImgAttrs in
-  // packages/next/src/client/legacy/image.tsx). The legacy default loader
-  // serves an SVG as-is for every width.
-  const legacyLoad = (w: number) =>
-    skipOptimization ? src : imageOptimizationUrl(src, w, imgQuality);
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
-  const optimizedAttributes = legacyWidths?.length
-    ? {
-        src: legacyLoad(legacyWidths[legacyWidths.length - 1]),
-        srcSet: legacyWidths.map((w) => `${legacyLoad(w)} ${w}w`).join(", "),
-      }
+  const optimizedAttributes = legacyAttributes
+    ? legacyAttributes
     : (fill || imgWidth) && !skipOptimization
       ? generateImageAttributes(src, fill ? undefined : imgWidth, imgQuality, sizes)
       : undefined;
@@ -623,8 +633,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
 
   // The main `src` also goes through the optimization endpoint. Use the
   // declared width (or the first responsive width as fallback).
-  const optimizedSrc =
-    skipOptimization && !legacyWidths?.length
+  const optimizedSrc = legacyAttributes
+    ? legacyAttributes.src
+    : skipOptimization
       ? unoptimizedSrc
       : optimizedAttributes
         ? optimizedAttributes.src
@@ -643,9 +654,11 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         }
       : undefined;
 
-  const imageSizes = unoptimizedSvg
-    ? undefined
-    : (sizes ?? (fill || legacyWidths?.length ? "100vw" : undefined));
+  const imageSizes = legacyAttributes
+    ? legacyAttributes.sizes
+    : unoptimizedSvg
+      ? undefined
+      : (sizes ?? (fill ? "100vw" : undefined));
   preloadImageResource({
     shouldPreload,
     src: optimizedSrc,
@@ -659,20 +672,24 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   return (
     <img
       ref={mergedRef}
-      src={optimizedSrc}
       alt={alt}
       width={attrWidth}
       height={attrHeight}
       loading={imageLoading}
       fetchPriority={priorityFetchPriority}
       decoding="async"
-      srcSet={srcSet}
-      sizes={imageSizes}
       className={className}
       onLoad={handleLoad}
       onError={handleError}
       style={imageStyle(blurStyle)}
+      // Keep the remaining props (`crossOrigin`, `referrerPolicy`, ...),
+      // `sizes` and `srcSet` before `src`, as Next.js does: React sets
+      // attributes in order, and Safari would otherwise start fetching `src`
+      // before the request and responsive attributes are set.
       {...rest}
+      sizes={imageSizes}
+      srcSet={srcSet}
+      src={optimizedSrc}
       data-nimg={nimg}
     />
   );
