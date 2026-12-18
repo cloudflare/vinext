@@ -1,4 +1,4 @@
-# Issue triage
+# Vinext issue triage
 
 Vinext's fork of Alcora's `alcora/triage-issues` 8.1.0. It triages with
 Vinext's own skill and rules (`.agents/skills/issue-triage`), and it closes

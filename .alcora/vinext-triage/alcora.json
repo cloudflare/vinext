@@ -1,8 +1,8 @@
 {
   "schemaVersion": 3,
   "type": "workflow",
-  "name": "vinext/triage-issues",
-  "title": "Issue triage",
+  "name": "vinext/vinext-triage",
+  "title": "Vinext issue triage",
   "version": "1.0.0",
   "description": "Vinext's fork of alcora/triage-issues 8.1.0. Triages each new issue and moves it to the state its outcome calls for, and closes what no longer applies: a bug that no longer reproduces closes as completed, and a feature that is already done, superseded or obsolete, or not a fit, closes as not planned, instead of waiting on the reporter or a maintainer.",
   "readme": "README.md",
