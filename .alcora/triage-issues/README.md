@@ -4,9 +4,11 @@ Vinext's fork of Alcora's `alcora/triage-issues` 8.1.0. It triages with
 Vinext's own skill and rules (`.agents/skills/issue-triage`), and it closes
 what no longer applies instead of keeping it open for someone to answer:
 
-- A bug that **no longer happens** on the current code (couldn't reproduce,
-  or already fixed) is closed as completed (**Closed**), with a reply that
-  says to open a new issue if it still happens on the latest release. It
+- An issue that **no longer applies** to the current code (a bug that
+  couldn't be reproduced or is already fixed, or a request that has already
+  shipped) is closed as completed (**Closed**), with a reply that opens with
+  what triage found and says to open a new issue if it still happens on the
+  latest release. It
   used to wait on the reporter, which kept months-old issues that were long
   fixed open.
 - **Ready to implement?** answers `outdated` for a feature that no longer
