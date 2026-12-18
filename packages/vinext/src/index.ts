@@ -233,6 +233,11 @@ import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-for
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
+import { attachNodeStaticFileHost } from "./server/static-file-signal.js";
+import {
+  createViteStaticFileHost,
+  serveViteFilesystemRoute,
+} from "./server/vite-filesystem-route.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
@@ -7789,63 +7794,31 @@ export const loadServerActionClient = ${
             }
           }
 
-          const serveRewrittenViteFilesystemRoute = async (
+          const serveRewrittenViteFilesystemRoute = (
             req: import("node:http").IncomingMessage,
             res: import("node:http").ServerResponse,
             requestPathname: string,
             stagedHeaders: Record<string, string | string[]>,
-          ): Promise<boolean> => {
-            const originalUrl = req.url;
-            const originalStatusCode = res.statusCode;
-            const originalStatusMessage = res.statusMessage;
-            const originalHeaders = res.getHeaders();
+          ): Promise<boolean> =>
+            serveViteFilesystemRoute(
+              viteFilesystemMiddlewares,
+              req,
+              res,
+              requestPathname,
+              stagedHeaders,
+            );
 
-            req.url = requestPathname;
-            for (const [key, value] of Object.entries(stagedHeaders)) {
-              res.setHeader(key, value);
-            }
-
-            const restore = () => {
-              req.url = originalUrl;
-              res.statusCode = originalStatusCode;
-              res.statusMessage = originalStatusMessage;
-              for (const key of Object.keys(res.getHeaders())) res.removeHeader(key);
-              for (const [key, value] of Object.entries(originalHeaders)) {
-                if (value !== undefined) res.setHeader(key, value);
-              }
-            };
-
-            try {
-              for (const middleware of viteFilesystemMiddlewares) {
-                const outcome = await new Promise<"next" | "served">((resolve, reject) => {
-                  let settled = false;
-                  const settle = (value: "next" | "served", error?: unknown) => {
-                    if (settled) return;
-                    settled = true;
-                    res.off("finish", onServed);
-                    res.off("close", onServed);
-                    if (error) reject(error);
-                    else resolve(value);
-                  };
-                  const onServed = () => settle("served");
-                  res.once("finish", onServed);
-                  res.once("close", onServed);
-                  middleware(req, res, (error?: unknown) => settle("next", error));
-                  if (res.writableEnded) settle("served");
-                });
-                if (outcome === "served") {
-                  req.url = originalUrl;
-                  return true;
-                }
-              }
-            } catch (error) {
-              restore();
-              throw error;
-            }
-
-            restore();
-            return false;
-          };
+          // @vitejs/plugin-rsc's dev handler writes the App entry's response
+          // as is. Let the entry serve the public file a rewrite reaches
+          // through Vite's file middlewares, as `vinext start` serves it from
+          // the build output. Cloudflare and Nitro serve the entry themselves.
+          if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin) {
+            const staticFileHost = createViteStaticFileHost(viteFilesystemMiddlewares);
+            server.middlewares.use((req, _res, next) => {
+              attachNodeStaticFileHost(req, staticFileHost);
+              next();
+            });
+          }
 
           // Environments are ready in this post-configure hook. Initialize before
           // the first Pages request starts tracing, including in hybrid apps.
@@ -10126,12 +10099,28 @@ export const loadServerActionClient = ${
         if (hasAppDir) {
           // plugin-rsc serves the hybrid build; let its memory cache read the
           // prerendered Pages routes, as `vinext start` does.
-          if (!hasPagesDir) return;
-          // The prerender writes its manifest and pages to <build.outDir>/server
-          // whatever `rscOutDir` says (build/run-prerender.ts).
-          const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
-          installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
-          return;
+          if (hasPagesDir) {
+            // The prerender writes its manifest and pages to <build.outDir>/server
+            // whatever `rscOutDir` says (build/run-prerender.ts).
+            const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
+            installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
+          }
+          // plugin-rsc's preview handler writes the App entry's response as
+          // is. Serve the public file a rewrite reaches through Vite's
+          // build-output middleware, as `vinext start` serves it.
+          return () => {
+            const previewAssetMiddlewares = server.middlewares.stack
+              .map(({ handle }) => handle)
+              .filter(
+                (handle): handle is import("vite").Connect.NextHandleFunction =>
+                  typeof handle === "function" && handle.name === "viteAssetMiddleware",
+              );
+            const staticFileHost = createViteStaticFileHost(previewAssetMiddlewares);
+            server.middlewares.use((req, _res, next) => {
+              attachNodeStaticFileHost(req, staticFileHost);
+              next();
+            });
+          };
         }
         const { createPagesPreviewHandler } = await import("./server/prod-server.js");
         const handler = await createPagesPreviewHandler({

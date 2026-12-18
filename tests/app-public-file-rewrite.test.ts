@@ -1,0 +1,117 @@
+// Rewrites whose destination is a file in public/ serve that file, in dev, in
+// `vinext start` and in `vite preview`.
+//
+// Ported from Next.js: test/e2e/custom-routes/custom-routes.test.ts
+// ("should server static files through a rewrite", `/hello-world` →
+// `/static/hello.txt`), which runs in both dev and start modes.
+// https://github.com/vercel/next.js/blob/canary/test/e2e/custom-routes/custom-routes.test.ts
+import fs from "node:fs/promises";
+import type http from "node:http";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { createBuilder, preview, type PreviewServer, type ViteDevServer } from "vite";
+import vinext from "../packages/vinext/src/index.js";
+import { buildAppFixture, createIsolatedFixture, startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-public-file-rewrite");
+
+async function readFile(res: Response) {
+  return {
+    status: res.status,
+    body: await res.text(),
+    contentType: res.headers.get("content-type"),
+    authHeader: res.headers.get("x-auth-page"),
+  };
+}
+
+function definePublicFileRewriteTests(getBaseUrl: () => string) {
+  it("serves the public file itself", async () => {
+    const res = await fetch(`${getBaseUrl()}/auth/no-access.html`);
+    expect(res.status).toBe(200);
+    await expect(res.text()).resolves.toContain("static no-access page");
+  });
+
+  it("serves a public .html file through an afterFiles rewrite", async () => {
+    expect(await readFile(await fetch(`${getBaseUrl()}/auth/no-access`))).toEqual({
+      status: 200,
+      body: expect.stringContaining("static no-access page"),
+      contentType: expect.stringContaining("text/html"),
+      authHeader: "1",
+    });
+  });
+
+  it("serves a public file through a fallback rewrite", async () => {
+    expect(await readFile(await fetch(`${getBaseUrl()}/auth/notes`))).toEqual({
+      status: 200,
+      body: "auth notes\n",
+      contentType: expect.stringContaining("text/plain"),
+      authHeader: "1",
+    });
+  });
+}
+
+describe("rewrite to a public file (dev)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appRouter: true }));
+  }, 60_000);
+  afterAll(async () => {
+    await server?.close();
+  });
+  definePublicFileRewriteTests(() => baseUrl);
+});
+
+describe("rewrite to a public file (vinext start)", () => {
+  let server: http.Server | undefined;
+  let outDir: string;
+  let baseUrl: string;
+  beforeAll(async () => {
+    outDir = path.dirname(path.dirname(await buildAppFixture(FIXTURE_DIR)));
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    ({ server } = await startProdServer({
+      port: 0,
+      host: "127.0.0.1",
+      outDir,
+      noCompression: true,
+    }));
+    const addr = server.address();
+    baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  }, 120_000);
+  afterAll(async () => {
+    await new Promise((resolve) => server?.close(resolve));
+    if (outDir) await fs.rm(outDir, { recursive: true, force: true });
+  });
+  definePublicFileRewriteTests(() => baseUrl);
+});
+
+describe("rewrite to a public file (vite preview)", () => {
+  let tmpDir: string;
+  let server: PreviewServer | undefined;
+  let baseUrl: string;
+  beforeAll(async () => {
+    // The build writes dist/ into its root, so build an isolated copy.
+    tmpDir = await createIsolatedFixture(FIXTURE_DIR, "vinext-app-public-file-rewrite-");
+    const builder = await createBuilder({
+      root: tmpDir,
+      configFile: false,
+      plugins: [vinext({ appDir: tmpDir })],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+    server = await preview({
+      root: tmpDir,
+      configFile: false,
+      plugins: [vinext({ appDir: tmpDir })],
+      logLevel: "silent",
+      preview: { host: "127.0.0.1", port: 0 },
+    });
+    const addr = server.httpServer.address();
+    baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  }, 120_000);
+  afterAll(async () => {
+    await server?.close();
+    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+  definePublicFileRewriteTests(() => baseUrl);
+});
