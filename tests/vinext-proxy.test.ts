@@ -42,7 +42,9 @@ function writeProject(root: string, configPath = "vite.config.ts"): void {
   write(
     root,
     configPath,
-    `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
+    // A cache inside the root: Vite's default resolves through the symlinked
+    // node_modules to the workspace's, which parallel test files share.
+    `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { cacheDir: ".vite-cache", plugins: [vinext()] };\n`,
   );
 }
 
@@ -160,7 +162,7 @@ export const loaded = true;
         `
 import "./config-env.ts";
 import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
-export default { plugins: [vinext()] };
+export default { cacheDir: ".vite-cache", plugins: [vinext()] };
 `,
       );
       const env = { ...process.env };

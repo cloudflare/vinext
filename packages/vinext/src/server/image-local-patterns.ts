@@ -1,7 +1,8 @@
 /**
  * `images.localPatterns` matching for the image optimization endpoint, kept
  * apart from the remote-pattern shim so the request path doesn't load its IP
- * parsing.
+ * parsing. The shim imports the pathname glob from here, since Next.js reads
+ * `localPatterns` and `remotePatterns` pathnames the same way.
  */
 
 export type LocalPattern = {
@@ -9,10 +10,10 @@ export type LocalPattern = {
   search?: string;
 };
 
-const localPathnameRegexCache = new Map<string, RegExp>();
+const pathnameRegexCache = new Map<string, RegExp>();
 
 /**
- * Convert a local pathname glob to a RegExp, reading `*` and `**` like Next.js's
+ * Convert a `localPatterns` or `remotePatterns` pathname glob to a RegExp, reading `*` and `**` like Next.js's
  * picomatch (`makeRe(pathname, { dot: true })`):
  *   - a `**` segment matches zero or more whole segments, but needs its own
  *     separator right after a leading `/`, and at the end after a segment
@@ -22,8 +23,8 @@ const localPathnameRegexCache = new Map<string, RegExp>();
  *     whole last `*` matches one character or more (that slash included).
  * Other picomatch syntax (braces, `?`, classes) is matched literally.
  */
-function localPathnameGlobToRegex(pattern: string): RegExp {
-  const cached = localPathnameRegexCache.get(pattern);
+export function pathnameGlobToRegex(pattern: string): RegExp {
+  const cached = pathnameRegexCache.get(pattern);
   if (cached !== undefined) return cached;
   // Consecutive `**` segments match like one.
   const segments = pattern
@@ -54,7 +55,7 @@ function localPathnameGlobToRegex(pattern: string): RegExp {
   }
   regexStr += "$";
   const re = new RegExp(regexStr);
-  localPathnameRegexCache.set(pattern, re);
+  pathnameRegexCache.set(pattern, re);
   return re;
 }
 
@@ -66,7 +67,7 @@ export function matchLocalPattern(pattern: LocalPattern, url: URL): boolean {
   if (pattern.search !== undefined && pattern.search !== url.search) {
     return false;
   }
-  return localPathnameGlobToRegex(pattern.pathname ?? "**").test(url.pathname);
+  return pathnameGlobToRegex(pattern.pathname ?? "**").test(url.pathname);
 }
 
 /**

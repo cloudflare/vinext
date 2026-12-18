@@ -203,6 +203,9 @@ These are the rules the merge judge (`.alcora/merge-judge`) applies. They are al
 **Accepted deviations.** A gap that matches one of these, with the evidence it names, can be left:
 
 - **Vite answers the dev request first.** In `vp dev`, Vite's own middleware (its transform middleware, its `base` handling) answers some requests before vinext sees them. Acceptable when a checked-in test shows the response is still the same kind of answer (for example a 404 that renders nothing), only not vinext's exact body. A probe described in the pull request isn't evidence: the judge can't run it.
+- **Documented differences.** The maintainers signed off on a gap that `docs/` (for example `docs/reference/differences.mdx`) already documented on the default branch before the pull request. The evidence is the doc's path and the passage. A pull request can't add its own gap to the docs to make it acceptable.
+- **Edge cases vinext can't read reliably.** A static-analysis or emulation edge case (an unusual config or code shape, a parser disagreement) where vinext, after the fix, does what it did before, listed under the pull request's Known limitations. Never the case the issue names, never the same bug on another path, and never anything the change makes worse.
+- **Platform limits.** A runtime vinext supports can't do what Next.js does there (for example, Workers can't send a body with a 205, a null-body status in the Fetch spec), and the change keeps one behaviour on every runtime. The evidence is the spec or the platform's docs.
 
 ### Debugging
 
