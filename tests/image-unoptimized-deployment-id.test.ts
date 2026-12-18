@@ -132,6 +132,20 @@ describe("getImageProps: unoptimized local src with a deployment ID", () => {
     expect(props.src).toBe("/override.png");
   });
 
+  // Next.js applies `overrideSrc || imgAttributes.src` after generateImgAttrs,
+  // so it wins for an auto-unoptimized SVG too.
+  it("leaves overrideSrc as written for an auto-unoptimized svg", () => {
+    const { props } = getImageProps({
+      alt: "x",
+      src: "/test.svg",
+      overrideSrc: "/override.svg",
+      width: 100,
+      height: 200,
+    });
+    expect(props.src).toBe("/override.svg");
+    expect(props.srcSet).toBeUndefined();
+  });
+
   it("does not touch data: sources", () => {
     const src = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
     const { props } = getImageProps({ alt: "x", src, width: 1, height: 1 });
@@ -199,6 +213,20 @@ describe("<Image>: unoptimized local src with a deployment ID", () => {
       }),
     );
     expect(imgSrc(html)).toBe("/override.png");
+  });
+
+  it("leaves overrideSrc as written for an auto-unoptimized svg, srcSet included", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "x",
+        src: "/test.svg",
+        overrideSrc: "/override.svg",
+        width: 100,
+        height: 200,
+      }),
+    );
+    expect(imgSrc(html)).toBe("/override.svg");
+    expect(imgSrcSet(html)).toBe("/override.svg 100w");
   });
 });
 

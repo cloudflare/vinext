@@ -509,10 +509,11 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
       ? generateImageAttributes(resolvedSrc, fill ? undefined : imgWidth, imgQuality, sizes)
       : null;
   // An SVG served as-is by the default loader is unoptimized in Next.js, so
-  // it gets the deployment ID like any other unoptimized local source.
+  // it gets the deployment ID like any other unoptimized local source, and
+  // `overrideSrc` wins over it as written.
   const optimizedSrc = skipOpt
     ? isSvg && !__dangerouslyAllowSVG && !loader
-      ? withDeploymentId(resolvedSrc)
+      ? overrideSrc || withDeploymentId(resolvedSrc)
       : resolvedSrc
     : optimizedAttributes
       ? optimizedAttributes.src
