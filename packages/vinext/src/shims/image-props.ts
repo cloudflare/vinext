@@ -135,7 +135,8 @@ export function validateRemoteUrl(src: string): { allowed: boolean; reason?: str
  * allowing injection of arbitrary CSS properties or rules. Characters like `{`,
  * `}`, and `\` can also assist in crafting injection payloads.
  *
- * This validates the URL starts with `data:image/` and rejects characters that
+ * This validates the URL starts with `data:image/` (or, during dev, is a
+ * same-origin path) and rejects characters that
  * could escape the `url()` context. Semicolons are allowed since they're part
  * of valid data URLs (`data:image/png;base64,...`) and harmless inside `url()`.
  *
@@ -143,8 +144,12 @@ export function validateRemoteUrl(src: string): { allowed: boolean; reason?: str
  * skipped gracefully.
  */
 export function sanitizeBlurDataURL(url: string): string | undefined {
-  // Must be a data: image URL
-  if (!url.startsWith("data:image/")) return undefined;
+  // Must be a data: image URL, or, during dev, the same-origin `/_next/image`
+  // URL a static image import gets instead (get-img-props.ts in Next.js uses a
+  // `/`-prefixed blurDataURL as the background in development).
+  const isDevBlurURL =
+    process.env.NODE_ENV === "development" && url.startsWith("/") && !url.startsWith("//");
+  if (!url.startsWith("data:image/") && !isDevBlurURL) return undefined;
   // Reject characters that can break out of CSS url():
   //   ) - closes url()
   //   ( - could open nested functions

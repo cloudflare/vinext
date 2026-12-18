@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vite-plus/test";
+import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import vinext from "../packages/vinext/src/index.js";
+import { getBlurImage, loadAppSharp } from "../packages/vinext/src/image/static-image-blur.js";
 import { toSlash } from "pathslash";
 import type { Plugin } from "vite-plus";
 
@@ -9,6 +11,12 @@ import type { Plugin } from "vite-plus";
 const IMAGES_DIR = path.resolve(import.meta.dirname, "./fixtures/images");
 const PNG_PATH = path.join(IMAGES_DIR, "test-4x3.png");
 const JPG_PATH = path.join(IMAGES_DIR, "test-8x6.jpg");
+const ANIMATED_WEBP_PATH = path.join(IMAGES_DIR, "animated.webp");
+
+/** Parse a build-mode `?vinext-meta` module (`export default {...};`). */
+function parseMeta(code: string) {
+  return JSON.parse(code.replace(/^export default /, "").replace(/;\s*$/, ""));
+}
 
 /** Unwrap a Vite plugin hook that may use the object-with-filter format */
 function unwrapHook(hook: any): Function {
@@ -63,8 +71,7 @@ describe("vinext:image-imports — load", () => {
     const result = await load.call(context, `\0vinext-image-meta:${PNG_PATH}`);
     expect(watched).toEqual([PNG_PATH]);
     expect(result).toContain("export default");
-    const json = result.replace("export default ", "").replace(";", "");
-    const dims = JSON.parse(json);
+    const dims = parseMeta(result);
     expect(dims.width).toBe(4);
     expect(dims.height).toBe(3);
   });
@@ -75,8 +82,7 @@ describe("vinext:image-imports — load", () => {
     const { context, watched } = createLoadContext(plugin);
     const result = await load.call(context, `\0vinext-image-meta:${JPG_PATH}`);
     expect(watched).toEqual([JPG_PATH]);
-    const json = result.replace("export default ", "").replace(";", "");
-    const dims = JSON.parse(json);
+    const dims = parseMeta(result);
     expect(dims.width).toBe(8);
     expect(dims.height).toBe(6);
   });
@@ -87,8 +93,7 @@ describe("vinext:image-imports — load", () => {
     const { context, watched } = createLoadContext(plugin);
     const result = await load.call(context, "\0vinext-image-meta:/no/such/file.png");
     expect(watched).toEqual(["/no/such/file.png"]);
-    const json = result.replace("export default ", "").replace(";", "");
-    const dims = JSON.parse(json);
+    const dims = parseMeta(result);
     expect(dims.width).toBe(0);
     expect(dims.height).toBe(0);
   });
@@ -412,5 +417,132 @@ describe("vinext:image-imports — transform", () => {
           : `const ${name} = "stub-url";`,
     );
     expect(() => vm.runInNewContext(exec)).not.toThrow();
+  });
+});
+
+// ── blur placeholder ──────────────────────────────────────────
+// Next.js gives a statically imported JPEG, PNG, WebP or AVIF a blurDataURL
+// (with blurWidth/blurHeight) so `<Image src={img} placeholder="blur" />` works
+// without a hand-written data URL: an 8px image at q=70 inlined as a data URL
+// in builds, and a `/_next/image` URL in dev. Animated images get none.
+// packages/next/src/build/webpack/loaders/next-image-loader/blur.ts
+describe("vinext:image-imports — blur placeholder", () => {
+  const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+
+  function loadMeta(imagePath: string, command: "build" | "serve") {
+    const plugin = getImagePlugin();
+    plugin._dimCache.clear();
+    const warnings: string[] = [];
+    const context = Object.assign(Object.create(plugin), {
+      addWatchFile() {},
+      warn(message: string) {
+        warnings.push(message);
+      },
+      environment: { config: { command } },
+    });
+    return (plugin.load as Function)
+      .call(context, `\0vinext-image-meta:${imagePath}`)
+      .then((code: string) => ({ code, warnings }));
+  }
+
+  it("inlines an 8px data URL for a JPEG in a build", async () => {
+    const { code, warnings } = await loadMeta(JPG_PATH, "build");
+    const meta = parseMeta(code);
+    expect(meta.width).toBe(8);
+    expect(meta.height).toBe(6);
+    expect(meta.blurDataURL).toMatch(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/);
+    expect(meta.blurWidth).toBe(8);
+    expect(meta.blurHeight).toBe(6);
+    expect(warnings).toEqual([]);
+  });
+
+  it("keeps the PNG format and shrinks the longest side to 8px", async () => {
+    const meta = parseMeta((await loadMeta(PNG_PATH, "build")).code);
+    expect(meta.blurDataURL).toMatch(/^data:image\/png;base64,/);
+    // 4x3 scaled so its largest side is 8px.
+    expect(meta.blurWidth).toBe(8);
+    expect(meta.blurHeight).toBe(6);
+  });
+
+  it("gives an animated WebP no blur data", async () => {
+    const meta = parseMeta((await loadMeta(ANIMATED_WEBP_PATH, "build")).code);
+    expect(meta.blurDataURL).toBeUndefined();
+    expect(meta.blurWidth).toBe(0);
+    expect(meta.blurHeight).toBe(0);
+  });
+
+  it("points at the /_next/image endpoint in dev instead of generating the image", async () => {
+    const { code } = await loadMeta(JPG_PATH, "serve");
+    const imageUrlImport = `import src from ${JSON.stringify(toSlash(JPG_PATH) + "?vinext-image-url")};`;
+    expect(code).toContain(imageUrlImport);
+    const meta = vm.runInNewContext(
+      code
+        .replace(imageUrlImport, `const src = "/images/test-8x6.jpg";`)
+        .replace("export default", "const meta =") + "\nmeta;",
+      { URLSearchParams },
+    );
+    expect(meta).toEqual({
+      width: 8,
+      height: 6,
+      blurWidth: 8,
+      blurHeight: 6,
+      blurDataURL: "/_next/image?url=%2Fimages%2Ftest-8x6.jpg&w=8&q=70",
+    });
+  });
+
+  it("passes blurDataURL, blurWidth and blurHeight through to the StaticImageData object", async () => {
+    const plugin = getImagePlugin();
+    const transform = unwrapHook(plugin.transform);
+    const code = `import hero from "./test-8x6.jpg";\nexport default hero;`;
+    const result = await transform.call(plugin, code, path.join(IMAGES_DIR, "page.tsx"));
+    expect(result).not.toBeNull();
+    const exec = result.code
+      .replace(
+        /import\s+(\w+)\s+from\s+['"][^'"]*\?vinext-(image-url|meta)['"]\s*;/g,
+        (_m: string, name: string, kind: string) =>
+          kind === "meta"
+            ? `const ${name} = { width: 8, height: 6, blurDataURL: "data:image/jpeg;base64,AA==", blurWidth: 8, blurHeight: 6 };`
+            : `const ${name} = "/hero.jpg";`,
+      )
+      .replace("export default hero;", "hero;");
+    expect(vm.runInNewContext(exec)).toEqual({
+      src: "/hero.jpg",
+      width: 8,
+      height: 6,
+      blurDataURL: "data:image/jpeg;base64,AA==",
+      blurWidth: 8,
+      blurHeight: 6,
+    });
+  });
+
+  // Ported from Next.js: test/unit/next-image-loader/get-blur-image.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/unit/next-image-loader/get-blur-image.test.ts
+  describe("getBlurImage", () => {
+    const options = { isDev: false, loadSharp: () => loadAppSharp(REPO_ROOT) };
+
+    it("should return image for jpg", async () => {
+      const buffer = fs.readFileSync(JPG_PATH);
+      const result = await getBlurImage(buffer, "jpeg", { width: 8, height: 6 }, options);
+      expect(typeof result).toBe("object");
+      expect(typeof result.dataURL).toBe("string");
+    });
+
+    it("should return undefined for animated webp", async () => {
+      const buffer = fs.readFileSync(ANIMATED_WEBP_PATH);
+      const result = await getBlurImage(buffer, "webp", { width: 400, height: 400 }, options);
+      expect(typeof result).toBe("object");
+      expect(result.dataURL).toBeUndefined();
+    });
+
+    it("reports a missing sharp in a build and leaves the data URL out", async () => {
+      const buffer = fs.readFileSync(JPG_PATH);
+      const result = await getBlurImage(
+        buffer,
+        "jpeg",
+        { width: 8, height: 6 },
+        { isDev: false, loadSharp: async () => null },
+      );
+      expect(result).toEqual({ width: 8, height: 6, missingSharp: true });
+    });
   });
 });

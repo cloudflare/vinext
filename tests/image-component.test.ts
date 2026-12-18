@@ -723,6 +723,55 @@ describe("blurDataURL CSS injection prevention", () => {
     expect(html).not.toContain("background-image");
   });
 
+  // During dev, a static import's blurDataURL is a `/_next/image` URL that makes
+  // the blur image at request time; get-img-props.ts in Next.js uses it as the
+  // background in development only.
+  describe("dev blur URL of a static import", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const staticImage: StaticImageData = {
+      src: "/images/hero.jpg",
+      width: 800,
+      height: 600,
+      blurDataURL: "/_next/image?url=%2Fimages%2Fhero.jpg&w=8&q=70",
+      blurWidth: 8,
+      blurHeight: 6,
+    };
+
+    it("uses the /_next/image blur URL as the background in development", () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const html = ReactDOMServer.renderToString(
+        React.createElement(Image, { alt: "hero", src: staticImage, placeholder: "blur" }),
+      );
+      expect(html).toContain(
+        "background-image:url(/_next/image?url=%2Fimages%2Fhero.jpg&amp;w=8&amp;q=70)",
+      );
+    });
+
+    it("ignores a path blurDataURL outside development", () => {
+      vi.stubEnv("NODE_ENV", "production");
+      const html = ReactDOMServer.renderToString(
+        React.createElement(Image, { alt: "hero", src: staticImage, placeholder: "blur" }),
+      );
+      expect(html).not.toContain("background-image");
+    });
+
+    it("rejects a protocol-relative blurDataURL in development", () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const { props } = getImageProps({
+        alt: "malicious",
+        src: "/photo.jpg",
+        width: 400,
+        height: 300,
+        placeholder: "blur",
+        blurDataURL: "//evil.example/x.png",
+      });
+      expect((props.style as any)?.backgroundImage).toBeUndefined();
+    });
+  });
+
   it("renders valid blurDataURL in SSR", () => {
     const validURL = "data:image/png;base64,abc123";
     const html = ReactDOMServer.renderToString(

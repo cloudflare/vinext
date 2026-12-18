@@ -421,6 +421,14 @@ import {
 } from "./plugins/import-meta-url.js";
 import { createWorkerImageImportsPlugin } from "./plugins/worker-image-imports.js";
 import {
+  BLUR_QUALITY,
+  blurImageExtension,
+  getBlurImage,
+  loadAppSharp,
+  type BlurImage,
+  type Sharp,
+} from "./image/static-image-blur.js";
+import {
   createWorkerServerOnlyImportsPlugin,
   SERVER_ONLY_SPECIFIER_RE,
 } from "./plugins/worker-server-only-imports.js";
@@ -2800,7 +2808,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     );
   }
 
-  const imageImportDimCache = new Map<string, { width: number; height: number }>();
+  const imageImportDimCache = new Map<
+    string,
+    { width: number; height: number; blurWidth: number; blurHeight: number; blurDataURL?: string }
+  >();
+  // `sharp` as the app resolves it, loaded on the first build-time blur image.
+  let appSharpPromise: Promise<Sharp | null> | undefined;
+  let warnedMissingSharp = false;
   const staticImageAssets = new Map<string, { fileName: string; source: Buffer }>();
   const staticImageImportsByModule = new Map<string, Set<string>>();
   const writtenStaticImageFiles = new Set<string>();
@@ -9288,17 +9302,19 @@ export const loadServerActionClient = ${
     // Local image import transform:
     // When a source file imports a local image (e.g., `import hero from './hero.jpg'`),
     // this plugin transforms the default import to a StaticImageData object with
-    // { src, width, height } so the next/image shim can set correct dimensions
-    // on <img> tags, preventing CLS.
+    // { src, width, height, blurDataURL, blurWidth, blurHeight } so the
+    // next/image shim can set correct dimensions on <img> tags, preventing CLS,
+    // and show a blur placeholder.
     //
     // Vite's default image import returns a URL string. We intercept this by
     // adding a `?vinext-meta` suffix: the original import gets the URL from Vite,
-    // and we resolve the `?vinext-meta` virtual module to provide dimensions.
+    // and we resolve the `?vinext-meta` virtual module to provide dimensions
+    // and blur data.
     {
       name: "vinext:image-imports",
       enforce: "pre",
 
-      // Cache of image dimensions to avoid re-reading files
+      // Cache of image dimensions and blur data to avoid re-reading files
       _dimCache: imageImportDimCache,
 
       buildStart() {
@@ -9349,22 +9365,67 @@ export const loadServerActionClient = ${
         const imagePath = id.replace("\0vinext-image-meta:", "");
         this.addWatchFile(imagePath);
 
+        const isDev = this.environment.config.command === "serve";
+
         // Read from cache first
         const cache = imageImportDimCache;
-        let dims = cache.get(imagePath);
-        if (!dims) {
+        let meta = cache.get(imagePath);
+        if (!meta) {
+          let buffer: Buffer;
+          let dims: { width: number; height: number };
           try {
             const { imageSize } = await import("image-size");
-            const buffer = fs.readFileSync(imagePath);
+            buffer = fs.readFileSync(imagePath);
             const result = imageSize(buffer);
             dims = { width: result.width ?? 0, height: result.height ?? 0 };
-            cache.set(imagePath, dims);
           } catch {
-            dims = { width: 0, height: 0 };
+            return `export default ${JSON.stringify({ width: 0, height: 0, blurWidth: 0, blurHeight: 0 })};`;
           }
+          // Like Next.js's image loader (next-image-loader/blur.ts): an 8px blur
+          // image for a non-animated JPEG, PNG, WebP or AVIF.
+          let blur: BlurImage;
+          try {
+            blur = await getBlurImage(buffer, blurImageExtension(imagePath), dims, {
+              isDev,
+              loadSharp: () => (appSharpPromise ??= loadAppSharp(root || process.cwd())),
+            });
+          } catch (error) {
+            this.warn(
+              `Could not generate a blur placeholder for ${imagePath}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            blur = { width: 0, height: 0 };
+          }
+          if (blur.missingSharp && !warnedMissingSharp) {
+            warnedMissingSharp = true;
+            this.warn(
+              "Install `sharp` to generate `blurDataURL` for statically imported images. " +
+                'Without it, `placeholder="blur"` on a static import needs a `blurDataURL` prop.',
+            );
+          }
+          meta = {
+            ...dims,
+            blurWidth: blur.width,
+            blurHeight: blur.height,
+            ...(blur.dataURL ? { blurDataURL: blur.dataURL } : {}),
+          };
+          cache.set(imagePath, meta);
         }
 
-        return `export default ${JSON.stringify(dims)};`;
+        // During dev, Next.js inlines a `/_next/image` URL that makes the blur
+        // image at request time, instead of generating it up front.
+        if (isDev && meta.blurWidth) {
+          const imageUrlSpecifier = JSON.stringify(imagePath + "?vinext-image-url");
+          const blurParams =
+            `new URLSearchParams({ url: src, w: ${JSON.stringify(String(meta.blurWidth))}, ` +
+            `q: ${JSON.stringify(String(BLUR_QUALITY))} })`;
+          return (
+            `import src from ${imageUrlSpecifier};\n` +
+            `export default { ...${JSON.stringify(meta)}, blurDataURL: ` +
+            `${JSON.stringify(`${nextConfig?.basePath ?? ""}/_next/image?`)} + ${blurParams} };`
+          );
+        }
+
+        return `export default ${JSON.stringify(meta)};`;
       },
 
       transform: {
@@ -9440,7 +9501,7 @@ export const loadServerActionClient = ${
             // 1. URL module. In dev it delegates to Vite's asset server; in a
             //    production build it returns a stable Next-shaped URL and the
             //    client build writes the registered source under static/media.
-            // 2. Meta import (we provide { width, height })
+            // 2. Meta import (we provide { width, height } and the blur placeholder)
             // Combined into a StaticImageData object.
             //
             // The binding is `var`, not `const`: the `import X` it replaces is a
@@ -9456,7 +9517,8 @@ export const loadServerActionClient = ${
             const replacement =
               `import ${urlVar} from ${JSON.stringify(absImagePath + "?vinext-image-url")};\n` +
               `import ${metaVar} from ${JSON.stringify(absImagePath + "?vinext-meta")};\n` +
-              `var ${varName} = { src: ${urlVar}, width: ${metaVar}.width, height: ${metaVar}.height };`;
+              `var ${varName} = { src: ${urlVar}, width: ${metaVar}.width, height: ${metaVar}.height, ` +
+              `blurDataURL: ${metaVar}.blurDataURL, blurWidth: ${metaVar}.blurWidth, blurHeight: ${metaVar}.blurHeight };`;
 
             s.overwrite(importNode.start, importNode.end, replacement);
             hasChanges = true;
