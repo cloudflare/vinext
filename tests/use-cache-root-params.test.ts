@@ -207,4 +207,44 @@ describe('"use cache" root-param entry generation', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("retries a joined dev private fill that read other root params", async () => {
+    // Like Next.js's cross-request root param mismatch retry: before the first
+    // fill, no root params are known, so both requests share the coarse key.
+    // Once the fill shows it read `lang`, the `fr` joiner retries with its key.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          runs++;
+          await gate;
+          return String(await getRootParam("lang"));
+        },
+        "test:dev-private-cross-request-root-params",
+        "private",
+      );
+      const request = (lang: string) =>
+        runWithRequestContext(createRequestContext(), () =>
+          runWithRootParamsScope({ lang }, () => cached()),
+        );
+
+      const en = request("en");
+      const fr = request("fr");
+      release();
+      await expect(Promise.all([en, fr])).resolves.toEqual(["en", "fr"]);
+      expect(runs).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

@@ -17,6 +17,7 @@ import {
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { getDevPrivateCacheHandler } from "../packages/vinext/src/shims/internal/dev-private-cache-handler.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import { headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -347,6 +348,81 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       await Promise.all(pending);
       expect(runs).toBe(2);
       expect(await request()).toBe("value-2");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Like Next.js's `crossRequestPendingCacheInvocations`, which it skips for
+  // private caches only in production: concurrent dev requests with the same
+  // private key share one fill, and requests with other cookies don't.
+  it("shares one dev private fill between concurrent requests with the same key", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          const run = ++runs;
+          await gate;
+          return `value-${run}`;
+        },
+        "test:dev-private-cross-request-fill",
+        "private",
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = (cookie: string) =>
+        runWithRequestContext(
+          createRequestContext({
+            headersContext: headersContextFromRequest(
+              new Request("http://localhost/", { headers: { cookie } }),
+            ),
+            unstableCacheRevalidation: "background",
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          () => cached(),
+        );
+
+      const first = request("session=a");
+      const joiner = request("session=a");
+      const otherCookie = request("session=b");
+      release();
+      await expect(Promise.all([first, joiner, otherCookie])).resolves.toEqual([
+        "value-1",
+        "value-1",
+        "value-2",
+      ]);
+      expect(runs).toBe(2);
+      await Promise.all(pending);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("fails the joiners of a failed dev private fill with the leader's error", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          runs++;
+          await gate;
+          throw new Error("fill failed");
+        },
+        "test:dev-private-cross-request-fill-error",
+        "private",
+      );
+      const request = () => runWithRequestContext(createRequestContext(), () => cached());
+
+      const first = request();
+      const joiner = request();
+      release();
+      await expect(first).rejects.toThrow("fill failed");
+      await expect(joiner).rejects.toThrow("fill failed");
+      expect(runs).toBe(1);
     } finally {
       vi.unstubAllEnvs();
     }
