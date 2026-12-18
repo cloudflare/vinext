@@ -113,7 +113,7 @@ describe("next/legacy/image main <img> srcset (legacy getWidths)", () => {
     expect(main).toEqual(fallback);
   });
 
-  it("writes sizes and srcSet before src", () => {
+  it("writes the request attributes before src", () => {
     const html = renderToString(
       React.createElement(LegacyImage, {
         src: "/test.png",
@@ -121,6 +121,8 @@ describe("next/legacy/image main <img> srcset (legacy getWidths)", () => {
         height: 100,
         layout: "responsive",
         loading: "eager",
+        crossOrigin: "anonymous",
+        referrerPolicy: "no-referrer",
         loader: ({ src, width }) => `https://cdn.test${src}?w=${width}`,
       } as ImageProps),
     );
@@ -129,5 +131,11 @@ describe("next/legacy/image main <img> srcset (legacy getWidths)", () => {
     expect(position("sizes")).toBeGreaterThan(-1);
     expect(position("sizes")).toBeLessThan(position("srcSet"));
     expect(position("srcSet")).toBeLessThan(position("src"));
+    // Next.js spreads the remaining props before them too, so a new request
+    // policy is set before the new URL starts loading.
+    expect(position("crossorigin")).toBeGreaterThan(-1);
+    expect(position("crossorigin")).toBeLessThan(position("src"));
+    expect(position("referrerPolicy")).toBeGreaterThan(-1);
+    expect(position("referrerPolicy")).toBeLessThan(position("src"));
   });
 });

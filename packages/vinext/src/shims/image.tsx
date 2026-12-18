@@ -591,13 +591,14 @@ const ImageImpl = forwardRef<HTMLImageElement, ImagePropsWithLegacyAttributes>(f
       onLoad={handleLoad}
       onError={handleError}
       style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
-      // Keep `sizes` and `srcSet` before `src`, as Next.js does: React sets
+      // Keep the remaining props (`crossOrigin`, `referrerPolicy`, ...),
+      // `sizes` and `srcSet` before `src`, as Next.js does: React sets
       // attributes in order, and Safari would otherwise start fetching `src`
-      // before the responsive attributes are set.
+      // before the request and responsive attributes are set.
+      {...rest}
       sizes={imageSizes}
       srcSet={srcSet}
       src={optimizedSrc}
-      {...rest}
       data-nimg={fill ? "fill" : "1"}
     />
   );
