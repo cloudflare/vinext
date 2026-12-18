@@ -636,6 +636,31 @@ describe("vinext:image-imports — blur placeholder", () => {
       );
     });
 
+    // Canary's is-animated: an AVIF whose ftyp brands include `avis` is
+    // animated, and a WebP is animated only when its VP8X flag says so.
+    it("gives an animated AVIF no blur, and a still WebP with ANIM bytes one", async () => {
+      const devOptions = { isDev: true, loadSharp: async () => null };
+      const ftyp = "\0\0\0\x18ftypavis\0\0\0\0avifmif1";
+      const animatedAvif = Buffer.from(ftyp, "latin1");
+      expect(await getBlurImage(animatedAvif, "avif", { width: 8, height: 6 }, devOptions)).toEqual(
+        { width: 0, height: 0 },
+      );
+      const stillAvif = Buffer.from(ftyp.replace("avis", "avif"), "latin1");
+      expect(await getBlurImage(stillAvif, "avif", { width: 8, height: 6 }, devOptions)).toEqual({
+        width: 8,
+        height: 6,
+      });
+      // RIFF, size, WEBP, then a VP8X chunk without the animation flag and an EXIF chunk holding "ANIM".
+      const stillWebp = Buffer.from(
+        "RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0EXIF\x04\0\0\0ANIM",
+        "latin1",
+      );
+      expect(await getBlurImage(stillWebp, "webp", { width: 8, height: 6 }, devOptions)).toEqual({
+        width: 8,
+        height: 6,
+      });
+    });
+
     it("reports a missing sharp in a build and leaves the data URL out", async () => {
       const buffer = fs.readFileSync(JPG_PATH);
       const result = await getBlurImage(

@@ -66,7 +66,19 @@ function riff(chunks: string): Uint8Array<ArrayBuffer> {
   ]);
 }
 const STATIC_WEBP = riff("VP8 \0\0\0\0");
-const ANIMATED_WEBP = riff("VP8X\0\0\0\0ANIM\0\0\0\0");
+// A VP8X chunk (10 bytes of payload) whose flags set the animation bit (0x02).
+const ANIMATED_WEBP = riff("VP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0ANIM\0\0\0\0");
+// The same header without the animation bit, with `ANIM` bytes in its metadata.
+const STILL_VP8X_WEBP = riff("VP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0EXIF\x04\0\0\0ANIM");
+
+/** An AVIF that starts with an `ftyp` box of the given major and compatible brands. */
+function avif(major: string, compatible: string[]): Uint8Array<ArrayBuffer> {
+  // size(4) "ftyp" major(4) minor_version(4) compatible(4 each), then an empty mdat box.
+  const ftyp = `\0\0\0\0ftyp${major}\0\0\0\0${compatible.join("")}`;
+  const bytes = new Uint8Array(Array.from(`${ftyp}\0\0\0\x08mdat`, (char) => char.charCodeAt(0)));
+  new DataView(bytes.buffer).setUint32(0, ftyp.length);
+  return bytes;
+}
 
 /** A stream of `bytes` in chunks of `chunkSize`, counting the chunks pulled. */
 function chunkedSource(bytes: Uint8Array, chunkSize: number) {
@@ -105,10 +117,12 @@ describe("isAnimatedImage", () => {
     return whole;
   };
 
-  it("detects animated GIF, PNG and WebP like Next.js' is-animated", async () => {
+  it("detects animated GIF, PNG, WebP and AVIF like Next.js' is-animated", async () => {
     expect(await isAnimated(ANIMATED_GIF)).toBe(true);
     expect(await isAnimated(ANIMATED_PNG)).toBe(true);
     expect(await isAnimated(ANIMATED_WEBP)).toBe(true);
+    expect(await isAnimated(avif("avis", ["avif", "mif1"]))).toBe(true);
+    expect(await isAnimated(avif("avif", ["mif1", "avis"]))).toBe(true);
     const largeGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
     expect(
       await isAnimatedImage(new ImageSourceReader(chunkedSource(largeGif, 4_093).body, Infinity)),
@@ -119,15 +133,21 @@ describe("isAnimatedImage", () => {
     expect(await isAnimated(STATIC_GIF)).toBe(false);
     expect(await isAnimated(STATIC_PNG)).toBe(false);
     expect(await isAnimated(STATIC_WEBP)).toBe(false);
+    expect(await isAnimated(avif("avif", ["mif1", "miaf"]))).toBe(false);
+    // Another ISOBMFF brand is not AVIF, even when it lists `avis` later.
+    expect(await isAnimated(avif("heic", ["mif1"]))).toBe(false);
     expect(await isAnimated(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe(false);
     expect(await isAnimated(new Uint8Array())).toBe(false);
   });
 
-  it("finds a WebP ANIM chunk split across reads", async () => {
+  // Like canary's is-animated, only the VP8X animation flag counts: `ANIM`
+  // bytes elsewhere in a still WebP don't make it animated.
+  it("reads a WebP's animation from its VP8X flag, not from ANIM bytes", async () => {
+    expect(await isAnimated(STILL_VP8X_WEBP)).toBe(false);
     const bytes = new Uint8Array(65_536 + 8);
     bytes.set(STATIC_WEBP);
     bytes.set([0x41, 0x4e, 0x49, 0x4d], 65_534);
-    expect(await isAnimated(bytes)).toBe(true);
+    expect(await isAnimated(bytes)).toBe(false);
   });
 
   it("ends the scan at a truncated PNG chunk", async () => {
@@ -599,13 +619,8 @@ describe("handleImageOptimization animation detection memory", () => {
   });
 
   it("fetches a source again once detection has read more than it holds", async () => {
-    const stillWebp = new Uint8Array(3_000_000);
-    stillWebp.set(STATIC_WEBP);
     const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
-    for (const [bytes, contentType, animated] of [
-      [stillWebp, "image/webp", false],
-      [animatedGif, "image/gif", true],
-    ] as const) {
+    for (const [bytes, contentType, animated] of [[animatedGif, "image/gif", true]] as const) {
       let fetches = 0;
       let received: Uint8Array | null = null;
       const response = await handleImageOptimization(imageRequest, {
