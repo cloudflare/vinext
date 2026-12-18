@@ -164,6 +164,31 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite.spec.ts
   if (pathname.startsWith("/nextjs-compat/optimistic-rewrite/")) {
     const rest = pathname.slice("/nextjs-compat/optimistic-rewrite".length);
+    // A moved dataset redirects to the account of the same id.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    const moved = /^\/en\/datasets\/moved-([^/]+)$/.exec(rest);
+    if (moved) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/nextjs-compat/optimistic-rewrite/en/accounts/${moved[1]}`;
+      target.search = "";
+      return NextResponse.redirect(target);
+    }
+    // An alias serves the dataset of another id: the same route, other params.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    const alias = /^\/en\/datasets\/alias-([^/]+)$/.exec(rest);
+    if (alias) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/nextjs-compat/optimistic-rewrite/en/datasets/${alias[1]}`;
+      return NextResponse.rewrite(target);
+    }
+    // The guides index serves the home guide: the optional catch-all the URL
+    // leaves empty gets a value.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    if (rest === "/en/guides") {
+      const target = request.nextUrl.clone();
+      target.pathname = "/nextjs-compat/optimistic-rewrite/en/guides/home";
+      return NextResponse.rewrite(target);
+    }
     if (!rest.startsWith("/en/") && !rest.startsWith("/ja/")) {
       const target = request.nextUrl.clone();
       target.pathname = `/nextjs-compat/optimistic-rewrite/ja${rest}`;
