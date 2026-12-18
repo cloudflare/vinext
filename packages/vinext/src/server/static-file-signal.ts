@@ -112,7 +112,7 @@ export function readStaticFileSignalRequestHeaders(response: Response): Headers 
 }
 
 /** The public file a static-file signal names, as a Node host serves it. */
-export type NodeStaticFile = {
+type NodeStaticFile = {
   /** The file's URL pathname, which the host decodes once to the file's name. */
   urlPathname: string;
   /** Config and middleware response headers, without representation headers. */
