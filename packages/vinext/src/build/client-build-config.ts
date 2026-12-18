@@ -458,14 +458,17 @@ export function globalStylesheetChunkName(moduleId: string): string | null {
 
 /**
  * Chunk group that splits each global stylesheet into a chunk of its own. See
- * {@link globalStylesheetChunkName}. It must come before every other group:
- * a group also takes in its modules' dependencies, so a stylesheet another
- * group took first would stay bundled with that group's CSS.
+ * {@link globalStylesheetChunkName}. It must take its stylesheets before every
+ * other group: a group also takes in its modules' dependencies, so a stylesheet
+ * another group took first would stay bundled with that group's CSS. User and
+ * plugin groups are merged ahead of vinext's, so its place in the list isn't
+ * enough: a higher priority makes Rolldown match it first.
  */
 export const GLOBAL_STYLESHEET_CHUNK_GROUP = {
   name: globalStylesheetChunkName,
   debugName: "global-css",
   minSize: 0,
+  priority: 1_000_000,
 };
 
 export function createClientCodeSplittingConfig(

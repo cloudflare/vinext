@@ -45,6 +45,21 @@ test.beforeAll(async () => {
     configFile: false,
     plugins: [vinext({ appDir: fixtureRoot })],
     logLevel: "silent",
+    // A user chunk group that matches the `next/dynamic` module and the
+    // layout, which import `global.css`. A group also takes its modules'
+    // dependencies, so without the `global-css` group's priority it would take
+    // `global.css` first and bundle it with each build's other CSS.
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: "user-route", test: /[\\/]app[\\/]page[\\/](component|layout)\.tsx$/ },
+            ],
+          },
+        },
+      },
+    },
   });
   await builder.buildApp();
 
