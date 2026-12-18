@@ -79,6 +79,14 @@ function definePublicFileRewriteTests(getBaseUrl: () => string) {
   });
 }
 
+function defineMissingPublicFileTests(getBaseUrl: () => string) {
+  it("answers a no-body status rewrite to a public file missing from the output with a 404", async () => {
+    const res = await fetch(`${getBaseUrl()}/auth/gone`);
+    expect(res.status).toBe(404);
+    await res.arrayBuffer();
+  });
+}
+
 describe("rewrite to a public file (dev)", () => {
   let server: ViteDevServer;
   let baseUrl: string;
@@ -97,6 +105,8 @@ describe("rewrite to a public file (vinext start)", () => {
   let baseUrl: string;
   beforeAll(async () => {
     outDir = path.dirname(path.dirname(await buildAppFixture(FIXTURE_DIR)));
+    // The route set still lists the file the build output no longer has.
+    await fs.rm(path.join(outDir, "client", "auth", "gone.txt"));
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     ({ server } = await startProdServer({
       port: 0,
@@ -112,6 +122,7 @@ describe("rewrite to a public file (vinext start)", () => {
     if (outDir) await fs.rm(outDir, { recursive: true, force: true });
   });
   definePublicFileRewriteTests(() => baseUrl);
+  defineMissingPublicFileTests(() => baseUrl);
 });
 
 describe("rewrite to a public file (vite preview)", () => {
@@ -128,6 +139,8 @@ describe("rewrite to a public file (vite preview)", () => {
       logLevel: "silent",
     });
     await builder.buildApp();
+    // The route set still lists the file the build output no longer has.
+    await fs.rm(path.join(tmpDir, "dist", "client", "auth", "gone.txt"));
     server = await preview({
       root: tmpDir,
       configFile: false,
@@ -143,4 +156,5 @@ describe("rewrite to a public file (vite preview)", () => {
     if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true });
   });
   definePublicFileRewriteTests(() => baseUrl);
+  defineMissingPublicFileTests(() => baseUrl);
 });

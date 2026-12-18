@@ -115,17 +115,6 @@ export function createViteStaticFileHost(
   middlewares: readonly Connect.NextHandleFunction[],
 ): NodeStaticFileHost {
   return async (req, res, file) => {
-    if (NO_BODY_STATUSES.has(file.status)) {
-      // Like the production server, a no-body status from middleware ends
-      // without the file's body, which Vite's middlewares would always send.
-      // Node frames 204 and 304 without a body itself; an explicit empty
-      // length keeps it from framing a 205 as chunked.
-      const headers = toStagedHeaders(file.headers);
-      if (file.status === 205) headers["content-length"] = "0";
-      res.writeHead(file.status, headers);
-      res.end();
-      return true;
-    }
     const overridesStatus = file.status !== 200;
     let requestHeaders = file.requestHeaders;
     if (overridesStatus) {
@@ -135,14 +124,36 @@ export function createViteStaticFileHost(
 
     const originalRequestHeaders = req.headers;
     const writeHead = res.writeHead.bind(res);
+    const write = res.write.bind(res);
+    const end = res.end.bind(res);
+    const omitBody = NO_BODY_STATUSES.has(file.status);
     if (requestHeaders) req.headers = toIncomingHeaders(requestHeaders);
     if (overridesStatus) {
       // Vite's file middlewares send 200 for a whole file.
-      res.writeHead = ((statusCode: number, ...args: unknown[]) =>
-        Reflect.apply(writeHead, res, [
-          statusCode === 200 ? file.status : statusCode,
-          ...args,
-        ])) as ServerResponse["writeHead"];
+      res.writeHead = ((statusCode: number, ...args: unknown[]) => {
+        const status = statusCode === 200 ? file.status : statusCode;
+        if (status === 205) {
+          // Node frames 204 and 304 without a body itself; an empty length
+          // keeps it from announcing the file's length or chunking a 205.
+          for (const arg of args) {
+            if (!arg || typeof arg !== "object" || Array.isArray(arg)) continue;
+            for (const name of Object.keys(arg)) {
+              if (name.toLowerCase() === "content-length") Reflect.deleteProperty(arg, name);
+            }
+          }
+          res.setHeader("content-length", "0");
+        }
+        return Reflect.apply(writeHead, res, [status, ...args]);
+      }) as ServerResponse["writeHead"];
+    }
+    if (omitBody) {
+      // Like the production server, a no-body status from middleware still
+      // needs the file, but ends without its body, which Vite always pipes.
+      res.write = (() => true) as ServerResponse["write"];
+      res.end = ((...args: unknown[]) =>
+        end(
+          args.find((arg) => typeof arg === "function") as (() => void) | undefined,
+        )) as ServerResponse["end"];
     }
     try {
       return await serveViteFilesystemRoute(
@@ -155,6 +166,10 @@ export function createViteStaticFileHost(
     } finally {
       req.headers = originalRequestHeaders;
       if (overridesStatus) res.writeHead = writeHead;
+      if (omitBody) {
+        res.write = write;
+        res.end = end;
+      }
     }
   };
 }

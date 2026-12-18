@@ -1,8 +1,16 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-// A middleware rewrite to a public file with a status that has no body.
+// Middleware rewrites to public files with a status that has no body. The
+// production tests remove gone.txt from the build output after the build.
+const destinations: Record<string, string> = {
+  "/auth/reset": "/auth/notes.txt",
+  "/auth/gone": "/auth/gone.txt",
+};
+
 export function middleware(request: NextRequest) {
-  return NextResponse.rewrite(new URL("/auth/notes.txt", request.url), { status: 205 });
+  const destination = destinations[request.nextUrl.pathname];
+  if (!destination) return NextResponse.next();
+  return NextResponse.rewrite(new URL(destination, request.url), { status: 205 });
 }
 
-export const config = { matcher: ["/auth/reset"] };
+export const config = { matcher: ["/auth/reset", "/auth/gone"] };
