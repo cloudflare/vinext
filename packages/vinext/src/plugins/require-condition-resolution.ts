@@ -225,9 +225,12 @@ export function createRequireConditionResolutionPlugin(
   // A `require()` that Node would reject (an exports map without a `require`
   // condition) points at a module that throws the resolution error when it is
   // evaluated, so the error surfaces where the `require()` runs and a `try`
-  // around it can catch it. Keyed by importer and specifier, so bounded by the
-  // app's failing requires.
+  // around it can catch it. The id is opaque and ends in `.js`, whatever the
+  // specifier's extension, so the module is always evaluated as JavaScript
+  // (a `.css` id would go through Vite's CSS pipeline instead). One per
+  // importer and specifier, so bounded by the app's failing requires.
   const failedRequires = new Map<string, { message: string; code: string | undefined }>();
+  const failedRequireIds = new Map<string, string>();
   let resolveImport: ReturnType<IdResolverFactory> | undefined;
   let resolveRequire: ReturnType<IdResolverFactory> | undefined;
 
@@ -308,7 +311,12 @@ export function createRequireConditionResolutionPlugin(
           ]);
           if ("error" in requireResult) {
             const { error } = requireResult;
-            const failureId = `\0vinext-require-error:${cleanId}:${specifier}`;
+            const failureKey = `${cleanId}\0${specifier}`;
+            let failureId = failedRequireIds.get(failureKey);
+            if (failureId === undefined) {
+              failureId = `\0vinext-require-error:${failedRequireIds.size}.js`;
+              failedRequireIds.set(failureKey, failureId);
+            }
             const message = error instanceof Error ? error.message : String(error);
             failedRequires.set(failureId, { message, code: nodeResolutionErrorCode(message) });
             output.overwrite(argument.start, argument.end, JSON.stringify(failureId));

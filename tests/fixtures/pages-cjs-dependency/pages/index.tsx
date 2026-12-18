@@ -15,6 +15,7 @@ import {
   value as guardedValue,
   lazy as guardedLazy,
   code as guardedCode,
+  style as guardedStyle,
 } from "cjs-guarded-import-only";
 import hashbang from "cjs-hashbang";
 import { forms } from "cjs-require-forms";
@@ -56,7 +57,7 @@ export default function HomePage() {
         require esm: {named} {kind}
       </p>
       <p id="guarded-import-only">
-        guarded import only: {guardedValue} {guardedLazy} {guardedCode}
+        guarded import only: {guardedValue} {guardedLazy} {guardedCode} {guardedStyle}
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="require-forms">require forms: {forms}</p>
