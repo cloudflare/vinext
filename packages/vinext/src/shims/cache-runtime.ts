@@ -195,6 +195,12 @@ export type CacheContext = {
    * storing request-specific output under a shared cache key.
    */
   invalidDynamicUsageError?: unknown;
+  /**
+   * A "use cache: private" scope's request cookies, copied when its invocation
+   * began. `cookies()` reads them there, like Next.js's private-cache work
+   * unit with its fresh copy of the request's cookies.
+   */
+  requestCookies?: Map<string, string>;
 };
 
 // Store on globalThis via Symbol so headers.ts can detect "use cache" scope
@@ -598,8 +604,9 @@ function compareEntryNames(
  * requests don't collide. Like Next.js it over-keys: a cache that reads one
  * cookie still varies by all of them.
  */
-function computePrivateCacheKeyRequestSuffix(): string {
-  const request = getRequestHeadersAndCookies();
+function computePrivateCacheKeyRequestSuffix(
+  request: ReturnType<typeof getRequestHeadersAndCookies>,
+): string {
   if (!request) return "";
   const relevantCookies = [...request.cookies]
     .filter(([name]) => !COOKIES_EXCLUDED_FROM_PRIVATE_CACHE_KEY.has(name))
@@ -1114,10 +1121,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           : { builtInMissPastRevalidate: true };
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
+      // The request's cookies, copied once: the key is built from them, and
+      // the private function (a background regeneration too) reads them.
+      const devPrivateRequest = isDevPrivate ? getRequestHeadersAndCookies() : null;
       if (isDevPrivate) {
         cacheKey +=
           `${devRegistrationKey}:dev-hmr:${getDevHmrGeneration()}` +
-          computePrivateCacheKeyRequestSuffix();
+          computePrivateCacheKeyRequestSuffix(devPrivateRequest);
       }
       const coarseCacheKey = cacheKey;
       if (knownRootParamNames && rootParams) {
@@ -1184,6 +1194,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
+      // Like Next.js's `observedRevalidation`, a regeneration of this key that
+      // is running when the lookup begins already refreshes what it returns,
+      // even if it finishes first: a stale result doesn't start another one.
+      let regenerationObserved = getPendingRegenerations().has(cacheKey);
       if (
         !_hasPendingRevalidatedTag(softTags) &&
         !_isOnDemandRevalidate() &&
@@ -1213,6 +1227,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const redirectNames = rootParamNamesFromTags(redirectValue.tags);
         const combinedNames = addKnownRootParamNames(id, redirectNames);
         cacheKey = coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, combinedNames);
+        regenerationObserved = getPendingRegenerations().has(cacheKey);
         if (existing?.cacheState) staleRedirect = existing;
         try {
           existing = await handler.get(cacheKey, {
@@ -1240,6 +1255,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           callArgs,
           cacheVariant,
           (value) => serializeCacheResult(value, rsc),
+          devPrivateRequest?.cookies,
         );
 
         const rootParamNames =
@@ -1453,7 +1469,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             result,
             life: hit.cacheControl && cacheControlToLife(hit.cacheControl),
           });
-          if (existing.cacheState === "stale") {
+          if (existing.cacheState === "stale" && !regenerationObserved) {
             const staleEntry = existing;
             regenerateInBackground(id, cacheKey, () => generate(false, staleEntry));
           }
@@ -1703,6 +1719,8 @@ async function runCachedFunctionWithContext<
     result: PromiseLike<Awaited<ReturnType<T>>>,
     context: CacheContext,
   ) => Promise<TCollected>,
+  // A private scope's request cookies, when the caller already copied them.
+  requestCookies?: Map<string, string>,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
   const parentCtx = cacheContextStorage.getStore();
 
@@ -1743,6 +1761,9 @@ async function runCachedFunctionWithContext<
     dynamicNestedCacheError: undefined,
     invalidDynamicUsageError: undefined,
   };
+  if (variant === "private") {
+    ctx.requestCookies = requestCookies ?? getRequestHeadersAndCookies()?.cookies;
+  }
 
   let collectedResult: TCollected | undefined;
   const workUnitType: "cache" | "private-cache" = variant === "private" ? "private-cache" : "cache";

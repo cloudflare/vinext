@@ -17,7 +17,15 @@ import {
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { getDevPrivateCacheHandler } from "../packages/vinext/src/shims/internal/dev-private-cache-handler.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
-import { headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
+import {
+  cookies,
+  headersContextFromRequest,
+  setHeadersAccessPhase,
+} from "../packages/vinext/src/shims/headers.js";
+import {
+  getDevHmrGeneration,
+  trackDevHmrGeneration,
+} from "../packages/vinext/src/shims/internal/dev-hmr-generation.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -281,9 +289,26 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       revalidate: 0,
     });
     await handler.set(key, value("small"), { revalidate: 0, expire: 300 });
-    await handler.set(key, value("x".repeat(51 * 1024 * 1024)), { revalidate: 0, expire: 300 });
+    // 70 MB of base64: a 52.5 MB payload.
+    await handler.set(key, value("A".repeat(70 * 1024 * 1024)), { revalidate: 0, expire: 300 });
     const entry = await handler.get(key);
     expect(entry?.value?.kind === "FETCH" && entry.value.data.body).toBe("small");
+  });
+
+  // Like Next.js, which charges the buffered entry's `byteLength`, the store
+  // counts a body by the payload its base64 encodes, not the encoded string.
+  it("counts a dev private body by its decoded size", async () => {
+    const handler = getDevPrivateCacheHandler();
+    const key = "dev-private-decoded-size";
+    // 64 MB of base64: a 48 MB payload, which fits in 50 MB.
+    const body = "A".repeat(64 * 1024 * 1024);
+    await handler.set(
+      key,
+      { kind: "FETCH", data: { headers: {}, body, url: key }, tags: [], revalidate: 0 },
+      { revalidate: 0, expire: 300 },
+    );
+    const entry = await handler.get(key);
+    expect(entry?.value?.kind === "FETCH" && entry.value.data.body.length).toBe(body.length);
   });
 
   // Like Next.js's `areTagsExpired` (`expiredAt > timestamp`), an expiration in
@@ -351,6 +376,154 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  // Like Next.js's `observedRevalidation`, a read that began while a
+  // regeneration of its key was running doesn't start another one, even when
+  // that regeneration finishes before the read does.
+  it("doesn't regenerate again after a regeneration that was running when the read began", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const store = getDevPrivateCacheHandler();
+    const get = store.get.bind(store);
+    let holdNextGet: Promise<void> | undefined;
+    let getStarted!: () => void;
+    const spy = vi.spyOn(store, "get").mockImplementation(async (...args) => {
+      const hold = holdNextGet;
+      holdNextGet = undefined;
+      if (hold) {
+        getStarted();
+        await hold;
+      }
+      return get(...args);
+    });
+    try {
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          const run = ++runs;
+          if (run > 1) await gate;
+          return `value-${run}`;
+        },
+        "test:dev-private-regeneration-observed-before-read",
+        "private",
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = () =>
+        runWithRequestContext(
+          createRequestContext({
+            unstableCacheRevalidation: "background",
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          () => cached(),
+        );
+
+      expect(await request()).toBe("value-1");
+      // Serves the stale entry and starts a regeneration, held by the gate.
+      expect(await request()).toBe("value-1");
+      const regeneration = [...pending];
+
+      // A read begins while that regeneration runs; it finishes before the
+      // read's lookup returns.
+      let releaseGet!: () => void;
+      holdNextGet = new Promise<void>((resolve) => (releaseGet = resolve));
+      const started = new Promise<void>((resolve) => (getStarted = resolve));
+      const overlapping = request();
+      await started;
+      release();
+      await Promise.all(regeneration);
+      releaseGet();
+      expect(await overlapping).toBe("value-2");
+      await Promise.all(pending);
+      expect(runs).toBe(2);
+    } finally {
+      spy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Like Next.js, where each private-cache work unit reads a fresh copy of the
+  // request's cookies taken when it starts, and an action's cookie writes
+  // replace the request's cookies instead of changing that copy: a background
+  // regeneration started by a Server Action reads the cookies its key was
+  // built from, even after the action sets a cookie and moves on to render.
+  it("regenerates a dev private entry from the cookies its key was built from", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      let runs = 0;
+      let readCookies: Promise<void> | undefined;
+      const cached = registerCachedFunction(
+        async () => {
+          const run = ++runs;
+          if (readCookies) await readCookies;
+          return `${String((await cookies()).get("session")?.value)}:${run}`;
+        },
+        "test:dev-private-regeneration-cookies",
+        "private",
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = <T>(fn: () => Promise<T>) =>
+        runWithRequestContext(
+          createRequestContext({
+            headersContext: headersContextFromRequest(
+              new Request("http://localhost/", { headers: { cookie: "session=a" } }),
+            ),
+            unstableCacheRevalidation: "background",
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          fn,
+        );
+
+      expect(await request(() => cached())).toBe("a:1");
+
+      let release!: () => void;
+      readCookies = new Promise<void>((resolve) => (release = resolve));
+      // A Server Action reads the stale entry, which starts a regeneration,
+      // then sets the cookie and renders.
+      expect(
+        await request(async () => {
+          setHeadersAccessPhase("action");
+          const value = await cached();
+          (await cookies()).set("session", "b");
+          setHeadersAccessPhase("render");
+          return value;
+        }),
+      ).toBe("a:1");
+      release();
+      await Promise.all(pending);
+      readCookies = undefined;
+
+      // The entry under `session=a` holds what the function read with `session=a`.
+      expect(await request(() => cached())).toBe("a:2");
+      await Promise.all(pending);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // The App Router RSC entry passes its `import.meta.hot` here. Vite's module
+  // runner notifies `vite:beforeUpdate`, applies the update, then notifies
+  // `vite:afterUpdate`: a fill that starts in between runs the old code, so no
+  // request after the update may compute its key.
+  it("gives requests after an applied update another dev HMR generation than requests during it", () => {
+    const listeners = new Map<string, Array<() => void>>();
+    trackDevHmrGeneration({
+      on: (event: string, listener: () => void) =>
+        void listeners.set(event, [...(listeners.get(event) ?? []), listener]),
+    });
+    const notify = (event: string) => {
+      for (const listener of listeners.get(event) ?? []) listener();
+    };
+
+    const before = getDevHmrGeneration();
+    notify("vite:beforeUpdate");
+    const duringUpdate = getDevHmrGeneration();
+    notify("vite:afterUpdate");
+    const afterUpdate = getDevHmrGeneration();
+
+    expect(duringUpdate).not.toBe(before);
+    expect(afterUpdate).not.toBe(duringUpdate);
   });
 
   // Like Next.js's `crossRequestPendingCacheInvocations`, which it skips for

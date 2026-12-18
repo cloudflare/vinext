@@ -222,6 +222,13 @@ const _UNSTABLE_CACHE_ALS_KEY = Symbol.for("vinext.unstableCache.als");
 type UseCacheGuardContext = {
   variant?: unknown;
   invalidDynamicUsageError?: unknown;
+  requestCookies?: Map<string, string>;
+};
+
+/** A "use cache: private" execution's context, as the request APIs read it. */
+export type PrivateUseCacheScope = {
+  /** The request's cookies, copied when the invocation began. */
+  requestCookies?: Map<string, string>;
 };
 
 function _getGlobalCacheScopeStore(key: symbol): unknown {
@@ -255,7 +262,7 @@ function _isInsidePublicUseCache(): boolean {
  * phase, it reads request cookies read-only, even inside a Server Action or
  * Route Handler.
  */
-export function getPrivateUseCacheScope(): object | null {
+export function getPrivateUseCacheScope(): PrivateUseCacheScope | null {
   const ctx = _getUseCacheGuardContext();
   return ctx?.variant === "private" ? ctx : null;
 }

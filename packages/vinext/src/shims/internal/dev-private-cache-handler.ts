@@ -33,6 +33,15 @@ type Entry = {
 
 type TagManifestEntry = { stale?: number; expired?: number };
 
+/**
+ * The size of the payload a base64 body encodes. Next.js charges an entry's
+ * buffered `byteLength`; the runtime stores the same bytes base64-encoded.
+ */
+function base64ByteLength(body: string): number {
+  const padding = body.endsWith("==") ? 2 : body.endsWith("=") ? 1 : 0;
+  return Math.floor((body.length * 3) / 4) - padding;
+}
+
 function readTags(ctx: Record<string, unknown> | undefined, field: string): string[] {
   const value = ctx?.[field];
   return Array.isArray(value)
@@ -100,7 +109,7 @@ class DevPrivateCacheHandler implements CacheHandler {
     const keyInValue = data?.kind === "FETCH" && data.data.url === key;
     const size =
       (keyInValue ? 0 : key.length) +
-      (data?.kind === "FETCH" ? data.data.body.length + data.data.url.length : 0) +
+      (data?.kind === "FETCH" ? base64ByteLength(data.data.body) + data.data.url.length : 0) +
       [...tags].reduce((sum, tag) => sum + tag.length, 0) +
       64;
 

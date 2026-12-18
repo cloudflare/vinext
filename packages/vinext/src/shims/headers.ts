@@ -39,6 +39,7 @@ import {
   type ConnectionProbeResult,
   type ConnectionProbeState,
   type HeadersAccessPhase,
+  type PrivateUseCacheScope,
   type VinextHeadersShimState,
 } from "./internal/headers-state.js";
 
@@ -405,11 +406,12 @@ export function getHeadersContext(): HeadersContext | null {
  */
 export function getRequestHeadersAndCookies(): {
   headers: Headers;
-  cookies: ReadonlyMap<string, string>;
+  cookies: Map<string, string>;
 } | null {
   const ctx = _getState().headersContext;
   if (!ctx || ctx.accessError) return null;
-  return { headers: _getReadonlyHeaders(ctx), cookies: ctx.cookies };
+  // A copy: a later cookie write in a Server Action doesn't change it.
+  return { headers: _getReadonlyHeaders(ctx), cookies: new Map(ctx.cookies) };
 }
 
 /** Serialize the effective request-cookie view, including middleware Set-Cookie overlays. */
@@ -783,13 +785,17 @@ function _getReadonlyCookies(ctx: HeadersContext): RequestCookies {
 // Like Next.js's `RequestCookiesAdapter.fresh()` for each private-cache work
 // unit: every "use cache: private" execution gets its own readonly wrapper over
 // the request's cookies, so its `cookies()` object and promise are never shared
-// with the request or another private execution.
-const _privateScopeCookies = new WeakMap<object, RequestCookies>();
+// with the request or another private execution. It reads the copy taken when
+// the invocation began, which development's private key is built from: like
+// Next.js, where an action's cookie writes replace the request's cookies, a
+// later write doesn't change what a running execution (a background
+// regeneration, say) reads.
+const _privateScopeCookies = new WeakMap<PrivateUseCacheScope, RequestCookies>();
 
-function _getPrivateScopeCookies(ctx: HeadersContext, scope: object): RequestCookies {
+function _getPrivateScopeCookies(ctx: HeadersContext, scope: PrivateUseCacheScope): RequestCookies {
   let cookies = _privateScopeCookies.get(scope);
   if (!cookies) {
-    cookies = _sealCookies(new RequestCookies(ctx.cookies));
+    cookies = _sealCookies(new RequestCookies(scope.requestCookies ?? new Map(ctx.cookies)));
     _privateScopeCookies.set(scope, cookies);
   }
   return cookies;
