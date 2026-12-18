@@ -63,6 +63,7 @@ import { isDraftModeEnabled, markDynamicUsage } from "./headers.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
 import {
   createPprFallbackShellSuspensePromise,
+  getPprFallbackShellState,
   trackPprFallbackShellCacheTask,
 } from "./ppr-fallback-shell.js";
 import {
@@ -151,6 +152,21 @@ function isUnprefetchableInRender(stale: number | undefined): boolean {
       workUnitStore satisfies never;
       return false;
   }
+}
+
+/**
+ * Whether the current render leaves out an entry with this stale time: a PPR
+ * fallback shell suspends on it instead of using it (see
+ * `excludeUnprefetchableEntry`). Like Next.js, which defers a prerender's
+ * entry metadata until the entry passes this check
+ * (`maybePropagateCacheEntryMetadata`, then `propagateCacheEntryMetadata`
+ * after the short-stale early return), an omitted entry's life and tags must
+ * not reach the request: the shell would inherit them. An enclosing cache
+ * scope runs in a `cache` work unit, where nothing is omitted, so it still
+ * collects them.
+ */
+function isOmittedFromRender(stale: number | undefined): boolean {
+  return isUnprefetchableInRender(stale) && getPprFallbackShellState() !== null;
 }
 
 /**
@@ -1034,7 +1050,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             ? addKnownRootParamNames(id, ctx.readRootParamNames)
             : knownRootParamsByFunctionId.get(id);
 
-        if (propagate) {
+        if (propagate && !isOmittedFromRender(effectiveLife.stale)) {
           // Bubble the cache scope's tags up to the surrounding request so the
           // enclosing page / route-handler ISR entry is tagged for on-demand
           // revalidation (issue #1453). `ctx.tags` already includes any nested
@@ -1177,17 +1193,19 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       ) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));
+          // An entry the render leaves out contributes neither tags nor life.
+          const omitted = isOmittedFromRender(existing.cacheControl?.stale);
           // Surface the cached entry's tags to the surrounding request so the
           // enclosing page / route-handler ISR entry carries them even on a data
           // cache HIT — otherwise `revalidateTag()` could not evict the rendered
           // output that embeds this cached value (issue #1453).
-          propagateCacheTagsToRequest(existing.value.tags);
+          if (!omitted) propagateCacheTagsToRequest(existing.value.tags);
           const result = await rsc.createFromReadableStream<TResult>(
             uint8ToStream(base64ToUint8(existing.value.data.body)),
             {},
             { preserveServerReferences: true },
           );
-          recordRequestScopedCacheControl(existing.cacheControl);
+          if (!omitted) recordRequestScopedCacheControl(existing.cacheControl);
           if (existing.cacheState === "stale") {
             const staleEntry = existing;
             regenerateInBackground(id, () => generate(false, staleEntry));
@@ -1404,7 +1422,8 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
  *   shared cache and always reaches here via `executeWithContext`.
  *
  * In all three paths, this helper propagates the resolved life to the
- * enclosing cache scope, or to the request when there is none. The
+ * enclosing cache scope, or to the request when there is none and the render
+ * doesn't leave the entry out (`isOmittedFromRender`). The
  * request-scoped store uses minimum-wins accumulation, so the order of
  * sibling caches does not affect correctness.
  */
@@ -1508,7 +1527,11 @@ async function runCachedFunctionWithContext<
     // function still propagates: a cached page that calls `cacheLife()` and
     // then `notFound()` keeps its lifetime.
     effectiveLife = resolveCacheLife(ctx);
-    propagateCacheLife(parentCtx, effectiveLife);
+    // An outermost entry the render leaves out doesn't reach the request
+    // (`isOmittedFromRender`). A private cache is never left out.
+    if (variant === "private" || !isOmittedFromRender(effectiveLife.stale)) {
+      propagateCacheLife(parentCtx, effectiveLife);
+    }
     // Propagate the eager error to the parent if this inner cache resolved
     // dynamic, alongside the life it explains. `??=` keeps the first dynamic
     // child as the cause, matching Next.js: see `dynamicNestedCacheError ??=`
