@@ -7,8 +7,6 @@ import { server } from "./_msw/server.js";
 import vinext from "../packages/vinext/src/index.js";
 import {
   parseStaticObjectLiteral,
-  _findBalancedObject as findBalancedObject,
-  _findCallEnd as findCallEnd,
   _rewriteCachedFontCssToServedUrls as rewriteCachedFontCssToServedUrls,
 } from "../packages/vinext/src/plugins/fonts.js";
 import type { Plugin } from "vite-plus";
@@ -1141,8 +1139,7 @@ describe("vinext:google-fonts plugin", () => {
   });
 
   it("self-hosts font calls whose string values contain brace characters", async () => {
-    // Ensures _findBalancedObject doesn't treat '}' inside a string value as
-    // the end of the options object.
+    // A '}' inside a string value must not end the options object.
     const plugin = getGoogleFontsPlugin();
     const root = path.join(import.meta.dirname, ".test-font-root-brace-string");
     initPlugin(plugin, { command: "build", root });
@@ -1413,6 +1410,174 @@ describe("vinext:google-fonts plugin", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // ── AST-based matching ───────────────────────────────────────
+
+  it("rewrites an import that does not start its line", async () => {
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = `"use client"; import { Inter } from 'next/font/google';\nexport { Inter };`;
+    const result = await transform.call(plugin, code, "/app/fonts.ts");
+    expect(result).not.toBeNull();
+    expect(result.code).toContain(
+      `"use client"; import { Inter } from "virtual:vinext-google-fonts?fonts=Inter";`,
+    );
+  });
+
+  it("leaves import and re-export text inside strings and comments alone", async () => {
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      "const doc = `",
+      `export { Inter } from 'next/font/google'`,
+      `import { Roboto } from 'next/font/google'`,
+      "`;",
+      `/*`,
+      `export { Lora } from 'next/font/google'`,
+      `*/`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/docs.ts");
+    expect(result).toBeNull();
+  });
+
+  it("keeps type-only imports and specifiers as they are", async () => {
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { type NextFont, Inter, getSSRFontStyles } from 'next/font/google';`,
+      `import type { Roboto } from 'next/font/google';`,
+      `export { type Lora, Inter as Body } from 'next/font/google';`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/fonts.ts");
+    expect(result).not.toBeNull();
+    expect(result.code).toBe(
+      [
+        `import { type NextFont, Inter, getSSRFontStyles } from "virtual:vinext-google-fonts?fonts=Inter&utilities=getSSRFontStyles";`,
+        `import type { Roboto } from 'next/font/google';`,
+        `export { type Lora, Inter as Body } from "virtual:vinext-google-fonts?fonts=Inter";`,
+      ].join("\n"),
+    );
+  });
+
+  it("treats `{ default as fonts }` as the default proxy", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-default-named");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { default as fonts, Roboto } from 'next/font/google';`,
+        `const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).toContain(
+        `import { default as fonts, Roboto } from "virtual:vinext-google-fonts?default=1&fonts=Roboto";`,
+      );
+      expect(result.code.match(/selfHostedCSS/g)?.length).toBe(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("appends the payload to the options without rewriting the rest of the call", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-append");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `const inter = Inter( { weight: '400', subsets: ['latin'] } );`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).toMatch(
+        /const inter = Inter\( \{ weight: '400', subsets: \['latin'\] , _vinext: \{ font: \{ selfHostedCSS: .*\} \}\} \);/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves calls of a local that shadows the imported font alone", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-shadowed");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `import fonts from 'next/font/google';`,
+        `const inter = Inter({ weight: '400', subsets: ['latin'] });`,
+        `function shadowed(Inter, fonts) {`,
+        `  return [Inter({ weight: '400' }), fonts.Inter({ weight: '400' })];`,
+        `}`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code.match(/selfHostedCSS/g)?.length).toBe(1);
+      expect(result.code).toContain(
+        `return [Inter({ weight: '400' }), fonts.Inter({ weight: '400' })];`,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves loader call text inside strings and comments alone", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-call-text");
+    initPlugin(plugin, { command: "build", root });
+
+    const fonts = mockGoogleFontsCSS(
+      "@font-face { font-family: 'Inter'; src: url(/inter.woff2); }",
+    );
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `// const inter = Inter({ weight: '400', subsets: ['latin'] });`,
+        `const example = "Inter({ weight: '400', subsets: ['latin'] })";`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).not.toContain("selfHostedCSS");
+      expect(fonts.count()).toBe(0);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a call holding only the owner key vinext:font-owner adds to the runtime", async () => {
+    // vinext:font-owner gives a Google loader called without options a
+    // parenthesized object holding only its key. Anton is a static font, so
+    // validating that call would throw for its missing weight.
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "build", root: import.meta.dirname });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { Anton } from 'next/font/google';`,
+      `const anton = Anton(({ _vinextOwner: "app/layout.tsx" }));`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/layout.tsx");
+    expect(result).not.toBeNull();
+    expect(result.code).toContain(`Anton(({ _vinextOwner: "app/layout.tsx" }))`);
+    expect(result.code).not.toContain("selfHostedCSS");
   });
 });
 
@@ -1849,120 +2014,5 @@ describe("parseStaticObjectLiteral", () => {
   it("returns null for non-object expressions", () => {
     const result = parseStaticObjectLiteral(`"just a string"`);
     expect(result).toBeNull();
-  });
-});
-
-// ── _findBalancedObject / _findCallEnd unit tests ─────────────
-
-describe("_findBalancedObject", () => {
-  it("returns [start, end] for a simple flat object", () => {
-    const code = `{ a: 1 }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("handles nested objects", () => {
-    const code = `{ outer: { inner: 1 } }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("stops at the correct closing brace, ignoring braces in single-quoted strings", () => {
-    const code = `{ key: 'val }' }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("stops at the correct closing brace, ignoring braces in double-quoted strings", () => {
-    const code = `{ key: "font {bold}" }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("handles backslash escapes inside strings", () => {
-    const code = String.raw`{ key: "a \"quoted\" {value}" }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores braces inside template literals", () => {
-    const code = "{ key: `val {x}` }";
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores braces inside template literal ${...} interpolations", () => {
-    // The '}' inside ${nested} must not end the string scan prematurely
-    const val = "val ${nested}";
-    const code = "{ key: `" + val + "` }";
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores quotes inside block comments", () => {
-    const code = `{\n  subsets: ['latin'],\n  /* Not next/font's generated fallback */\n  variable: '--font-figtree',\n}`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores quotes and braces inside line comments", () => {
-    const code = `{\n  display: 'swap', // don't close } here\n  variable: "--font-x",\n}`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it.each([
-    ["\\r", "\r"],
-    ["U+2028", "\u2028"],
-    ["U+2029", "\u2029"],
-  ])("ends a line comment at a %s line terminator", (_name, terminator) => {
-    const code = `{ a: 1, // c${terminator} b: 2 }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores braces inside block comments", () => {
-    const code = `{ a: 1, /* } { */ b: 2 }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores comments inside template literal ${...} interpolations", () => {
-    const code = "{ key: `${x /* it's } */}` }";
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("does not treat comment markers inside strings as comments", () => {
-    const code = `{ src: "https://example.com/*", b: '}' }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("returns null when no opening brace is found", () => {
-    expect(findBalancedObject(`foo`, 0)).toBeNull();
-  });
-
-  it("returns null for an unbalanced object", () => {
-    expect(findBalancedObject(`{ a: 1`, 0)).toBeNull();
-  });
-
-  it("skips leading whitespace before the opening brace", () => {
-    const code = `   { a: 1 }`;
-    const result = findBalancedObject(code, 0);
-    expect(result).not.toBeNull();
-    expect(result![0]).toBe(3); // points to '{'
-    expect(result![1]).toBe(code.length);
-  });
-});
-
-describe("_findCallEnd", () => {
-  it("returns index after ')' when it immediately follows objEnd", () => {
-    const code = `foo({})`;
-    // '{}' spans indices 4-5; objEnd (just after '}') is 6; ')' is at 6
-    expect(findCallEnd(code, 6)).toBe(7);
-  });
-
-  it("skips whitespace before ')'", () => {
-    const code = `foo({}\n)`;
-    // objEnd is 6; whitespace at 6; ')' at 7
-    expect(findCallEnd(code, 6)).toBe(code.length);
-  });
-
-  it("returns null when next non-whitespace is not ')'", () => {
-    const code = `foo({}, extra)`;
-    // objEnd is 6; next non-whitespace is ',' not ')'
-    expect(findCallEnd(code, 6)).toBeNull();
-  });
-
-  it("returns null at end of string", () => {
-    expect(findCallEnd(`{`, 1)).toBeNull();
   });
 });
