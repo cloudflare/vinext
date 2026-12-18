@@ -193,10 +193,16 @@ describe("next/legacy/image layout markup matches Next.js", () => {
         expect(attr(image, "srcSet")).toMatch(/ 640w,.* 1280w$/s);
         expect(attr(image, "sizes")).toBe("(min-width: 640px) 640px, 100vw");
       }
+      // Next.js's legacy getWidths: the device sizes without `sizes`, and the
+      // device and image sizes down to the smallest vw share with it.
+      const widths = (image: string) =>
+        Array.from(attr(image, "srcSet")!.matchAll(/ (\d+)w/g), (m) => Number(m[1]));
       const responsive = cdn({ layout: "responsive" });
-      expect(attr(responsive, "srcSet")).toMatch(/ 640w,.* 1920w,.* 3840w,/s);
+      expect(widths(responsive)).toEqual([640, 750, 828, 1080, 1200, 1920, 2048, 3840]);
       expect(attr(responsive, "sizes")).toBe("100vw");
-      expect(attr(cdn({ layout: "responsive", sizes: "50vw" }), "sizes")).toBe("50vw");
+      const half = cdn({ layout: "responsive", sizes: "50vw" });
+      expect(widths(half)).toEqual([384, 640, 750, 828, 1080, 1200, 1920, 2048, 3840]);
+      expect(attr(half, "sizes")).toBe("50vw");
     } finally {
       warn.mockRestore();
     }

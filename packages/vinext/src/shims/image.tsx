@@ -58,8 +58,14 @@ export type LegacyImageLayout = "fill" | "fixed" | "intrinsic" | "responsive";
  * does (packages/next/src/client/legacy/image.tsx): `data-nimg={layout}`,
  * the given `style` as is (the legacy shim's `imgStyle`), and no `width` or
  * `height` attributes, since the wrapper `<span>`s size the image.
+ *
+ * `__legacyWidths` are the srcSet widths Next.js's legacy `getWidths` picks
+ * for a responsive image, from the configured device and image sizes.
  */
-type InternalImageProps = ImageProps & { __legacyLayout?: LegacyImageLayout };
+type InternalImageProps = ImageProps & {
+  __legacyLayout?: LegacyImageLayout;
+  __legacyWidths?: number[];
+};
 
 /** Every style key @unpic/react generates for an image (`getStyle` in @unpic/core). */
 const UNPIC_STYLE_KEYS = [
@@ -210,6 +216,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     objectFit,
     objectPosition,
     __legacyLayout: legacyLayout,
+    __legacyWidths: legacyWidths,
     ...rest
   },
   ref,
@@ -526,12 +533,15 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           : getImageStyle(false, style, undefined, undefined, showAltText),
       };
       // A responsive legacy image fills its container, so it takes Unpic's
-      // full-width srcSet and sizes rather than the ones capped at its width.
+      // full-width layout (`sizes` defaults to 100vw) with Next.js's legacy
+      // srcSet widths, rather than the srcSet capped at twice its width.
       // Unpic's types forbid `width` with `fullWidth`, but its runtime uses it
       // for the transformed src and the srcSet heights.
-      const unpicLayoutProps = {
-        layout: legacyLayout === "responsive" ? "fullWidth" : "constrained",
-      } as { layout: "constrained" };
+      const unpicLayoutProps = (
+        legacyLayout === "responsive"
+          ? { layout: "fullWidth", breakpoints: legacyWidths }
+          : { layout: "constrained" }
+      ) as { layout: "constrained"; breakpoints?: number[] };
       preloadImageResource({
         shouldPreload,
         src,

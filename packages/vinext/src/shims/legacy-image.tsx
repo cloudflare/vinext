@@ -35,7 +35,9 @@ export type { ImageLoader, ImageLoaderProps, ImageProps };
 type LegacyLayout = LegacyImageLayout;
 
 /** The modern Image, with the prop that renders its img as a legacy one. */
-const BaseImage: React.ComponentType<ModernImageProps & { __legacyLayout?: LegacyLayout }> = Image;
+const BaseImage: React.ComponentType<
+  ModernImageProps & { __legacyLayout?: LegacyLayout; __legacyWidths?: number[] }
+> = Image;
 
 type LegacyImgAttributes = {
   src: string;
@@ -353,6 +355,10 @@ function LegacyImage(props: ImageProps): React.ReactElement | null {
         onLoad={handleLoad}
         {...rest}
         __legacyLayout={layout}
+        // A copy: the widths can be the shared configured size lists.
+        __legacyWidths={
+          layout === "responsive" ? [...getLegacyWidths(w, layout, rest.sizes).widths] : undefined
+        }
       />
     );
 
