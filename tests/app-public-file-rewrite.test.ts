@@ -54,6 +54,24 @@ function definePublicFileRewriteTests(getBaseUrl: () => string) {
     });
   });
 
+  it("serves a public file whose name needs escaping through a rewrite", async () => {
+    // The rewrite's destination is /auth/C%23-notes.txt, for public/auth/C#-notes.txt.
+    expect(await readFile(await fetch(`${getBaseUrl()}/auth/hash`))).toEqual({
+      status: 200,
+      body: "hash notes\n",
+      contentType: expect.stringContaining("text/plain"),
+      authHeader: "1",
+      contentRange: null,
+    });
+  });
+
+  it("serves the whole of a large public file through a rewrite", async () => {
+    const expected = await fs.readFile(path.join(FIXTURE_DIR, "public/auth/large.txt"), "utf8");
+    const res = await fetch(`${getBaseUrl()}/auth/large`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(expected);
+  });
+
   it("ends a middleware rewrite to a public file with a no-body status without the body", async () => {
     // fetch() and node:http interpret a 205 themselves, so read the bytes
     // the server sends.
@@ -71,11 +89,30 @@ function definePublicFileRewriteTests(getBaseUrl: () => string) {
       socket.on("error", reject);
     });
     const separator = raw.indexOf("\r\n\r\n");
+    const head = raw.slice(0, separator).split("\r\n");
+    const framing = head
+      .slice(1)
+      .filter((line) => /^(content-length|transfer-encoding):/i.test(line))
+      .map((line) => line.toLowerCase());
     const res = {
-      status: Number(raw.split(" ")[1]),
+      status: Number(head[0].split(" ")[1]),
+      framing,
       body: raw.slice(separator + 4),
     };
-    expect(res).toEqual({ status: 205, body: "" });
+    expect(res).toEqual({ status: 205, framing: ["content-length: 0"], body: "" });
+  });
+}
+
+// Middleware's request-header overrides apply to the file it rewrites to, as
+// in the Workers asset fetch. `vinext start` doesn't apply them yet.
+function defineRequestHeaderOverrideTests(getBaseUrl: () => string) {
+  it("serves a public file with the request headers middleware set", async () => {
+    // The middleware drops the Range header.
+    const res = await fetch(`${getBaseUrl()}/auth/whole`, { headers: { range: "bytes=0-1" } });
+    expect({ status: res.status, body: await res.text() }).toEqual({
+      status: 200,
+      body: "auth notes\n",
+    });
   });
 }
 
@@ -97,6 +134,7 @@ describe("rewrite to a public file (dev)", () => {
     await server?.close();
   });
   definePublicFileRewriteTests(() => baseUrl);
+  defineRequestHeaderOverrideTests(() => baseUrl);
 });
 
 describe("rewrite to a public file (vinext start)", () => {
@@ -157,4 +195,5 @@ describe("rewrite to a public file (vite preview)", () => {
   });
   definePublicFileRewriteTests(() => baseUrl);
   defineMissingPublicFileTests(() => baseUrl);
+  defineRequestHeaderOverrideTests(() => baseUrl);
 });

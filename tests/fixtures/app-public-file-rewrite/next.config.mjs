@@ -1,5 +1,6 @@
 // Rewrites whose destinations are files in public/: an afterFiles rewrite that
-// hides a static page's .html suffix, and a fallback rewrite to a text file.
+// hides a static page's .html suffix, one to a file whose name needs escaping,
+// one to a file too large to buffer, and a fallback rewrite to a text file.
 export default {
   async headers() {
     return [
@@ -10,7 +11,11 @@ export default {
   },
   async rewrites() {
     return {
-      afterFiles: [{ source: "/auth/no-access", destination: "/auth/no-access.html" }],
+      afterFiles: [
+        { source: "/auth/no-access", destination: "/auth/no-access.html" },
+        { source: "/auth/hash", destination: "/auth/C%23-notes.txt" },
+        { source: "/auth/large", destination: "/auth/large.txt" },
+      ],
       fallback: [{ source: "/auth/notes", destination: "/auth/notes.txt" }],
     };
   },

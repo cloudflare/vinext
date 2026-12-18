@@ -233,11 +233,7 @@ import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-for
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
-import { attachNodeStaticFileHost } from "./server/static-file-signal.js";
-import {
-  createViteStaticFileHost,
-  serveViteFilesystemRoute,
-} from "./server/vite-filesystem-route.js";
+import { attachNodeStaticFileHost, type NodeStaticFileHost } from "./server/static-file-signal.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
@@ -7794,26 +7790,77 @@ export const loadServerActionClient = ${
             }
           }
 
-          const serveRewrittenViteFilesystemRoute = (
+          const serveRewrittenViteFilesystemRoute = async (
             req: import("node:http").IncomingMessage,
             res: import("node:http").ServerResponse,
             requestPathname: string,
             stagedHeaders: Record<string, string | string[]>,
-          ): Promise<boolean> =>
-            serveViteFilesystemRoute(
-              viteFilesystemMiddlewares,
-              req,
-              res,
-              requestPathname,
-              stagedHeaders,
-            );
+          ): Promise<boolean> => {
+            const originalUrl = req.url;
+            const originalStatusCode = res.statusCode;
+            const originalStatusMessage = res.statusMessage;
+            const originalHeaders = res.getHeaders();
+
+            req.url = requestPathname;
+            for (const [key, value] of Object.entries(stagedHeaders)) {
+              res.setHeader(key, value);
+            }
+
+            const restore = () => {
+              req.url = originalUrl;
+              res.statusCode = originalStatusCode;
+              res.statusMessage = originalStatusMessage;
+              for (const key of Object.keys(res.getHeaders())) res.removeHeader(key);
+              for (const [key, value] of Object.entries(originalHeaders)) {
+                if (value !== undefined) res.setHeader(key, value);
+              }
+            };
+
+            try {
+              for (const middleware of viteFilesystemMiddlewares) {
+                const outcome = await new Promise<"next" | "served">((resolve, reject) => {
+                  let settled = false;
+                  const settle = (value: "next" | "served", error?: unknown) => {
+                    if (settled) return;
+                    settled = true;
+                    res.off("finish", onServed);
+                    res.off("close", onServed);
+                    if (error) reject(error);
+                    else resolve(value);
+                  };
+                  const onServed = () => settle("served");
+                  res.once("finish", onServed);
+                  res.once("close", onServed);
+                  middleware(req, res, (error?: unknown) => settle("next", error));
+                  if (res.writableEnded) settle("served");
+                });
+                if (outcome === "served") {
+                  req.url = originalUrl;
+                  return true;
+                }
+              }
+            } catch (error) {
+              restore();
+              throw error;
+            }
+
+            restore();
+            return false;
+          };
 
           // @vitejs/plugin-rsc's dev handler writes the App entry's response
-          // as is. Let the entry serve the public file a rewrite reaches
-          // through Vite's file middlewares, as `vinext start` serves it from
-          // the build output. Cloudflare and Nitro serve the entry themselves.
-          if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin) {
-            const staticFileHost = createViteStaticFileHost(viteFilesystemMiddlewares);
+          // as is. Let the entry serve the public file a rewrite reaches from
+          // public/, as `vinext start` serves it from the build output.
+          // Cloudflare and Nitro serve the entry themselves.
+          const publicDir = server.config.publicDir;
+          if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin && publicDir) {
+            let publicFileHost: Promise<NodeStaticFileHost> | undefined;
+            const staticFileHost: NodeStaticFileHost = async (req, res, file) => {
+              publicFileHost ??= import("./server/prod-server.js").then(
+                ({ createNodeStaticFileHost }) => createNodeStaticFileHost(publicDir),
+              );
+              return (await publicFileHost)(req, res, file);
+            };
             server.middlewares.use((req, _res, next) => {
               attachNodeStaticFileHost(req, staticFileHost);
               next();
@@ -10108,12 +10155,13 @@ export const loadServerActionClient = ${
           // plugin-rsc's preview handler writes the App entry's response as
           // is. Serve the public file a rewrite reaches from the client build
           // output, as `vinext start` serves it.
-          const { createPreviewStaticFileHost } = await import("./server/prod-server.js");
-          const staticFileHost = await createPreviewStaticFileHost(
+          const { createNodeStaticFileHost } = await import("./server/prod-server.js");
+          const staticFileHost = await createNodeStaticFileHost(
             path.resolve(
               root,
               environments.client?.build.outDir ?? path.join(build.outDir, "client"),
             ),
+            { cache: true },
           );
           return () => {
             server.middlewares.use((req, _res, next) => {

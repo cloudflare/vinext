@@ -8,9 +8,17 @@ const destinations: Record<string, string> = {
 };
 
 export function middleware(request: NextRequest) {
+  if (request.nextUrl.pathname === "/auth/whole") {
+    // A rewrite that drops the request's Range header.
+    const headers = new Headers(request.headers);
+    headers.delete("range");
+    return NextResponse.rewrite(new URL("/auth/notes.txt", request.url), {
+      request: { headers },
+    });
+  }
   const destination = destinations[request.nextUrl.pathname];
   if (!destination) return NextResponse.next();
   return NextResponse.rewrite(new URL(destination, request.url), { status: 205 });
 }
 
-export const config = { matcher: ["/auth/reset", "/auth/gone"] };
+export const config = { matcher: ["/auth/reset", "/auth/gone", "/auth/whole"] };
