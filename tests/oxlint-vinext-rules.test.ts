@@ -139,6 +139,15 @@ ruleTester.run("vinext/no-client-hooks-in-server-runtime", noClientHooksInServer
       errors: [{ message: /`useState`/ }],
     },
     {
+      // A type-only declaration doesn't shadow the value import.
+      code: 'import React from "react";\nfunction f() { interface React {} React.useState(); }',
+      errors: [{ message: /`useState`/ }],
+    },
+    {
+      code: 'import * as R from "react";\nfunction f() { type R = string; R.useRef(); }',
+      errors: [{ message: /`useRef`/ }],
+    },
+    {
       // A directive after other statements is not a directive.
       code: 'import { useState } from "react";\n"use client";',
       errors: 1,

@@ -9,8 +9,9 @@
  *
  * It reports named imports of those hooks from `react` and `react-dom`, and
  * member calls on a default or namespace import of either (`React.useState`),
- * resolved through scope so a local binding that shadows the import isn't
- * reported.
+ * resolved through the identifier's own reference, so a local value binding
+ * that shadows the import isn't reported and a type-only declaration of the
+ * same name doesn't hide it.
  * A module with a `"use client"` directive is exempt. Which files count as
  * server runtime is decided by the `files` globs in vite.config.ts.
  *
@@ -49,16 +50,6 @@ function hasUseClientDirective(program: ESTree.Program): boolean {
       return false;
     }
     if (statement.directive === "use client") return true;
-  }
-  return false;
-}
-
-type ScopeLike = { set: Map<string, { defs: Array<{ node: unknown }> }>; upper: ScopeLike | null };
-
-function resolvesToImport(scope: ScopeLike, name: string, specifiers: Set<unknown>): boolean {
-  for (let current: ScopeLike | null = scope; current; current = current.upper) {
-    const variable = current.set.get(name);
-    if (variable) return variable.defs.some((def) => specifiers.has(def.node));
   }
   return false;
 }
@@ -107,8 +98,15 @@ export const noClientHooksInServerRuntime = defineRule({
         if (exempt || node.computed) return;
         if (node.object.type !== "Identifier" || !reactNamespaces.has(node.object.name)) return;
         if (node.property.type !== "Identifier" || !CLIENT_HOOKS.has(node.property.name)) return;
-        const scope = context.sourceCode.getScope(node);
-        if (!resolvesToImport(scope, node.object.name, reactNamespaceSpecifiers)) return;
+        // Resolve this identifier's own reference: type-only declarations
+        // don't bind values, and a value binding that shadows the import
+        // resolves to that binding instead.
+        const object = node.object;
+        const reference = context.sourceCode
+          .getScope(node)
+          .references.find((candidate) => candidate.identifier === object);
+        const binding = reference?.resolved;
+        if (!binding?.defs.some((def) => reactNamespaceSpecifiers.has(def.node))) return;
         context.report({ node, message: message(node.property.name) });
       },
     };
