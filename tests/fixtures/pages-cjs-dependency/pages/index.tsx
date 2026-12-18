@@ -2,6 +2,9 @@
 // Router SSR, as it does in Next.js (issue #585).
 import voidElements, { hr } from "cjs-void-elements";
 import { hljs, loadCore } from "cjs-highlight";
+import memberExports, { member, defined } from "cjs-member-exports";
+import nestedDefault from "cjs-nested-default";
+import { directory } from "cjs-dirname";
 import { format } from "esm-module-entry";
 
 export default function HomePage() {
@@ -12,6 +15,11 @@ export default function HomePage() {
       <p id="required-files">
         {hljs.highlight("xml", "<a/>")} {String(loadCore() === hljs)}
       </p>
+      <p id="member-exports">
+        member exports: {member} {defined} {String(memberExports.member === member)}
+      </p>
+      <p id="nested-default">nested default: {JSON.stringify(nestedDefault)}</p>
+      <p id="dirname">dirname: {directory}</p>
       <p id="esm-entry">module entry: {format}</p>
     </>
   );

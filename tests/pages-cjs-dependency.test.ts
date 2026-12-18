@@ -43,6 +43,22 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     );
   });
 
+  it("exports module.exports.x and Object.defineProperty(exports, ...) keys", () => {
+    expect(html).toMatch(
+      /<p id="member-exports">member exports: (<!-- -->)?member(<!-- -->)? (<!-- -->)?defined(<!-- -->)? (<!-- -->)?true<\/p>/,
+    );
+  });
+
+  it("default-imports the whole module.exports object, even with a default key", () => {
+    expect(html).toMatch(
+      /<p id="nested-default">nested default: (<!-- -->)?\{&quot;default&quot;:&quot;nested&quot;,&quot;named&quot;:true\}<\/p>/,
+    );
+  });
+
+  it("gives a dependency reading __dirname its own directory", () => {
+    expect(html).toMatch(/<p id="dirname">dirname: (<!-- -->)?cjs-dirname<\/p>/);
+  });
+
   it("leaves an ESM module entry in a CommonJS package scope as ESM", () => {
     expect(html).toMatch(/<p id="esm-entry">module entry: (<!-- -->)?esm<\/p>/);
   });
