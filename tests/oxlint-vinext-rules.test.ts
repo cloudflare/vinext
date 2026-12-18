@@ -6,6 +6,7 @@
 import { describe, it } from "vite-plus/test";
 import { RuleTester } from "vite-plus/lint/plugins-dev";
 
+import { noClientHooksInServerRuntime } from "../oxlint-plugins/vinext/no-client-hooks-in-server-runtime.ts";
 import { noShellTrue } from "../oxlint-plugins/vinext/no-shell-true.ts";
 import { noSilentCatch } from "../oxlint-plugins/vinext/no-silent-catch.ts";
 
@@ -71,6 +72,53 @@ ruleTester.run("vinext/no-silent-catch", noSilentCatch, {
     },
     {
       code: "try { run(); } catch (outer) { try { cleanup(); } catch {} throw outer; }",
+      errors: 1,
+    },
+  ],
+});
+
+ruleTester.run("vinext/no-client-hooks-in-server-runtime", noClientHooksInServerRuntime, {
+  valid: [
+    'import { cache, use, useId, useMemo, createElement } from "react";',
+    'import { useContext } from "react";',
+    'import type { useState } from "react";',
+    'import { type useRef } from "react";',
+    'import { useState } from "./local-state.js";',
+    'import React from "react";\nconst element = React.createElement("div");',
+    // The rule only looks at bindings from react and react-dom.
+    "const store = { useState() {} };\nstore.useState();",
+    'import * as React from "react";\nconst key = "useState";\nReact[key];',
+    {
+      code: '"use client";\nimport { useEffect, useState } from "react";',
+    },
+    {
+      code: '"use strict";\n"use client";\nimport { useState } from "react";',
+    },
+  ],
+  invalid: [
+    {
+      code: 'import { useState } from "react";',
+      errors: [{ message: /`useState` is a client-only React hook/, line: 1, column: 9 }],
+    },
+    {
+      code: 'import { useEffect, useMemo, useRef as useLocalRef } from "react";',
+      errors: [{ message: /`useEffect`/ }, { message: /`useRef`/ }],
+    },
+    {
+      code: 'import { useFormStatus } from "react-dom";',
+      errors: [{ message: /`useFormStatus`/ }],
+    },
+    {
+      code: 'import React from "react";\nexport function f() { return React.useLayoutEffect; }',
+      errors: [{ message: /`useLayoutEffect`/, line: 2 }],
+    },
+    {
+      code: 'import * as R from "react";\nR.useSyncExternalStore(subscribe, read);',
+      errors: [{ message: /`useSyncExternalStore`/ }],
+    },
+    {
+      // A directive after other statements is not a directive.
+      code: 'import { useState } from "react";\n"use client";',
       errors: 1,
     },
   ],

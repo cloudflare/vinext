@@ -98,6 +98,20 @@ export default defineConfig({
         },
       },
       {
+        // Server runtime modules. The app-browser-* modules in server/ run in
+        // the browser, so they are exempt below.
+        files: ["packages/vinext/src/server/**/*.{ts,tsx}"],
+        rules: {
+          "vinext/no-client-hooks-in-server-runtime": "error",
+        },
+      },
+      {
+        files: ["packages/vinext/src/server/app-browser-*.{ts,tsx}"],
+        rules: {
+          "vinext/no-client-hooks-in-server-runtime": "off",
+        },
+      },
+      {
         files: ["**.spec.ts", "**.test.ts"],
         rules: {
           // Tests use `void` to mark Playwright fixtures and type assertions as used.

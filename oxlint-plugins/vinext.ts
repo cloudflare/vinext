@@ -8,12 +8,14 @@
  */
 import { definePlugin } from "vite-plus/lint/plugins";
 
+import { noClientHooksInServerRuntime } from "./vinext/no-client-hooks-in-server-runtime.ts";
 import { noShellTrue } from "./vinext/no-shell-true.ts";
 import { noSilentCatch } from "./vinext/no-silent-catch.ts";
 
 export default definePlugin({
   meta: { name: "vinext" },
   rules: {
+    "no-client-hooks-in-server-runtime": noClientHooksInServerRuntime,
     "no-shell-true": noShellTrue,
     "no-silent-catch": noSilentCatch,
   },
