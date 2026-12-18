@@ -12,6 +12,13 @@ export async function middleware(request: NextRequest) {
   if (request.nextUrl.pathname.startsWith("/members%20only/")) {
     return new NextResponse("blocked by middleware", { status: 403 });
   }
+  // Like next-intl's `localePrefix: "never"`, the prefixed path redirects
+  // away. The build still prerenders it, as `next build` does.
+  if (request.nextUrl.pathname.startsWith("/prerender-proxy-redirect/")) {
+    const url = request.nextUrl.clone();
+    url.pathname = "/about";
+    return NextResponse.redirect(url, 307);
+  }
   if (
     request.nextUrl.pathname.startsWith("/external-credentials/") &&
     request.headers.has("x-test-strip-credentials")

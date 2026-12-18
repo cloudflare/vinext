@@ -9,6 +9,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { pagesRouter, apiRouter, type Route } from "../routing/pages-router.js";
 import { createValidFileMatcher } from "../routing/file-matcher.js";
 import { type ResolvedNextConfig } from "../config/next-config.js";
@@ -213,6 +214,8 @@ export function __ensureInstrumentation(ctx) {
 
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before middleware or instrumentation evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import { runGeneratedMiddleware as __runGeneratedMiddleware } from ${JSON.stringify(_middlewareRuntimePath)};
 import { buildRouteTrie as _buildRouteTrie, buildRouteTrieExcluding as _buildRouteTrieExcluding, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
 import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
@@ -554,11 +557,14 @@ export async function runMiddleware(request, ctx) {
   // (Request/Response, renderToReadableStream) so it runs on Cloudflare Workers.
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before any user module evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";
 import { flushPreloads } from "next/dynamic";
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
+import __DefaultPagesApp from "next/app";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -817,7 +823,9 @@ function __createRenderPage() {
       : {};
     let FinalApp = AppComponent;
     let FinalComp = PageComponent;
-    if (opts && typeof opts.enhanceApp === "function" && FinalApp) FinalApp = opts.enhanceApp(FinalApp);
+    // Next.js always hands enhanceApp an App: the built-in next/app default
+    // when the app has no custom pages/_app.
+    if (opts && typeof opts.enhanceApp === "function") FinalApp = opts.enhanceApp(FinalApp ?? __DefaultPagesApp);
     if (opts && typeof opts.enhanceComponent === "function") FinalComp = opts.enhanceComponent(FinalComp);
     return FinalApp
       ? React.createElement(FinalApp, {

@@ -6553,7 +6553,24 @@ describe("next/config shim", () => {
   });
 });
 
+// Each test starts with no plain "use cache" store, as a process that hasn't
+// run plain "use cache" yet does: one left by an earlier test would keep its
+// entries.
+function resetUseCacheDefaultKindStore(): void {
+  delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+}
+
+// Tests that read plain "use cache" entries from the memory handler they set
+// make it plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
+function useAsPlainUseCacheStore(handler: object): void {
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
+}
+
 describe("next/cache shim", () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("exports revalidateTag, revalidatePath, unstable_cache", async () => {
     const mod = await import("../packages/vinext/src/shims/cache.js");
     expect(typeof mod.revalidateTag).toBe("function");
@@ -6989,6 +7006,7 @@ describe("next/cache shim", () => {
 
       const handler = new MemoryCacheHandler();
       setCacheHandler(handler);
+      useAsPlainUseCacheStore(handler);
       const set = vi.spyOn(handler, "set");
       const id = `generation-start-${profile ?? "expire"}`;
       const waitUntil: Promise<unknown>[] = [];
@@ -7947,6 +7965,8 @@ async function zeroArgUseCacheKey(id: string): Promise<string> {
 }
 
 describe('"use cache" runtime', () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("runs cache misses in the matching work-unit scope", async () => {
     const { registerCachedFunction, clearPrivateCache } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
@@ -8081,12 +8101,18 @@ describe('"use cache" runtime', () => {
       const { addCollectedRequestTags, getCollectedFetchTags } =
         await import("../packages/vinext/src/shims/fetch-cache.js");
       let callCount = 0;
-      const cached = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        // What a tagged fetch inside the function records.
-        addCollectedRequestTags([`fetch-tag-${callCount + 1}`]);
-        return ++callCount;
-      }, "test:stale-background");
+      const cached = registerCachedFunction(
+        async () => {
+          cacheLife({ revalidate: 1, expire: 60 });
+          // What a tagged fetch inside the function records.
+          addCollectedRequestTags([`fetch-tag-${callCount + 1}`]);
+          return ++callCount;
+          // "remote": a shared handler serves the stale entry, while plain "use
+          // cache" misses past its revalidate time, as Next.js's default handler does.
+        },
+        "test:stale-background",
+        "remote",
+      );
       const waitUntil: Promise<unknown>[] = [];
       const request = () =>
         runWithRequestContext(
@@ -8166,14 +8192,23 @@ describe('"use cache" runtime', () => {
     try {
       let innerCount = 0;
       let outerCount = 0;
-      const inner = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        return `inner-${++innerCount}`;
-      }, "test:stale-nested-inner");
-      const outer = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        return `outer-${++outerCount}:${await inner()}`;
-      }, "test:stale-nested-outer");
+      const inner = registerCachedFunction(
+        async () => {
+          cacheLife({ revalidate: 1, expire: 60 });
+          return `inner-${++innerCount}`;
+          // "remote": plain "use cache" misses past its revalidate time.
+        },
+        "test:stale-nested-inner",
+        "remote",
+      );
+      const outer = registerCachedFunction(
+        async () => {
+          cacheLife({ revalidate: 1, expire: 60 });
+          return `outer-${++outerCount}:${await inner()}`;
+        },
+        "test:stale-nested-outer",
+        "remote",
+      );
       const waitUntil: Promise<unknown>[] = [];
       const request = () =>
         runWithRequestContext(
@@ -8588,10 +8623,15 @@ describe('"use cache" runtime', () => {
       setCacheHandler(handler);
       try {
         let callCount = 0;
-        const cached = registerCachedFunction(async () => {
-          callCount++;
-          return { data: callCount };
-        }, `test:stale-entry-${unstableCacheRevalidation}-${cacheState}`);
+        const cached = registerCachedFunction(
+          async () => {
+            callCount++;
+            return { data: callCount };
+          },
+          `test:stale-entry-${unstableCacheRevalidation}-${cacheState}`,
+          // Plain "use cache" misses past its revalidate time.
+          "remote",
+        );
         await cached();
         for (const entry of (handler as any).store.values()) {
           entry.revalidateAt = Date.now() - 1000;
@@ -8629,6 +8669,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
     try {
       const get = vi.spyOn(handler, "get");
       const set = vi.spyOn(handler, "set");
@@ -8656,10 +8697,15 @@ describe('"use cache" runtime', () => {
     setCacheHandler(handler);
     try {
       let callCount = 0;
-      const cached = registerCachedFunction(async () => {
-        callCount++;
-        return { lang: await getRootParam("lang"), data: callCount };
-      }, "test:stale-entry-root-params");
+      const cached = registerCachedFunction(
+        async () => {
+          callCount++;
+          return { lang: await getRootParam("lang"), data: callCount };
+          // Plain "use cache" misses past its revalidate time.
+        },
+        "test:stale-entry-root-params",
+        "remote",
+      );
       const run = () => runWithRootParamsScope({ lang: "en" }, () => cached() as Promise<unknown>);
       await run();
       expect([...(handler as any).store.keys()]).toHaveLength(2);
@@ -8824,6 +8870,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const fn = async () => {
       cacheTag("my-tag", "another-tag");
@@ -8889,6 +8936,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const inner = registerCachedFunction(async () => {
       cacheTag("inner-tag");
@@ -9099,6 +9147,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const fn = async () => {
       cacheLife("hours"); // revalidate: 3600
@@ -10796,6 +10845,8 @@ describe("buildUseCacheKey logical handler keys", () => {
 });
 
 describe('"use cache" runtime — handler resilience', () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("falls through to fresh execution when handler.get throws, preserving the function's notFound digest", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
@@ -27884,6 +27935,83 @@ describe("Pages Router _next/data client navigation", () => {
     }
   });
 
+  it("does not rebuild cookies or headers per beforeFiles rewrite rule", async () => {
+    const previousWindow = (globalThis as any).window;
+    const previousDocument = (globalThis as any).document;
+    const originalFetch = globalThis.fetch;
+    const RealHeaders = globalThis.Headers;
+    let cookieReads = 0;
+    let headersConstructed = 0;
+
+    const destinationLoader = vi.fn(async () => makePageModule("destination"));
+    const { win } = createDataNavWindow({
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/target/[id]": destinationLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    // 400 rules no href below matches, then the two that do: `/plain/:id`
+    // takes the sync matcher, and `/query/:id` (a `has` rule) the exact one,
+    // which also checks every earlier rule.
+    (win as any).__VINEXT_CLIENT_REWRITES__ = {
+      beforeFiles: [
+        ...Array.from({ length: 400 }, (_, i) => ({
+          source: i % 5 === 0 ? `/unmatched-${i}/:slug` : `/unmatched-${i}`,
+          destination: `/internal/${i}`,
+        })),
+        { source: "/plain/:id", destination: "/target/:id" },
+        {
+          source: "/query/:id",
+          destination: "/target/:id",
+          has: [{ type: "query", key: "go" }],
+        },
+      ],
+      afterFiles: [],
+      fallback: [],
+    };
+    (globalThis as any).window = win;
+    (globalThis as any).document = {
+      get cookie() {
+        cookieReads++;
+        return "a=1; session=" + "x".repeat(2048);
+      },
+    };
+    (globalThis as any).Headers = class extends RealHeaders {
+      constructor(init?: HeadersInit) {
+        super(init);
+        headersConstructed++;
+      }
+    };
+    globalThis.fetch = vi.fn(async () => new Response("{}")) as typeof fetch;
+
+    try {
+      vi.resetModules();
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      cookieReads = 0;
+      headersConstructed = 0;
+
+      expect(await Router.push("/plain/1")).toBe(true);
+      expect(win.__NEXT_DATA__).toMatchObject({ page: "/target/[id]", query: { id: "1" } });
+      expect(await Router.push("/query/2?go=1")).toBe(true);
+      expect(win.__NEXT_DATA__).toMatchObject({ page: "/target/[id]", query: { id: "2" } });
+      expect(destinationLoader).toHaveBeenCalledTimes(2);
+      expect({ cookieReads, headersConstructed }).toEqual({
+        cookieReads: 0,
+        headersConstructed: 0,
+      });
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      if (previousDocument === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = previousDocument;
+      (globalThis as any).Headers = RealHeaders;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("uses the rewrite destination instead of a retained dynamic route hint", async () => {
     const previousWindow = (globalThis as any).window;
     const originalFetch = globalThis.fetch;
@@ -30153,8 +30281,8 @@ describe("image remote pattern matching", () => {
     const pattern = { hostname: "*.example.com" };
     expect(matchRemotePattern(pattern, new URL("https://cdn.example.com/img.jpg"))).toBe(true);
     expect(matchRemotePattern(pattern, new URL("https://images.example.com/img.jpg"))).toBe(true);
-    // Single * should NOT match nested subdomains
-    expect(matchRemotePattern(pattern, new URL("https://a.b.example.com/img.jpg"))).toBe(false);
+    // Like Next.js's picomatch, a hostname * also matches nested subdomains
+    expect(matchRemotePattern(pattern, new URL("https://a.b.example.com/img.jpg"))).toBe(true);
     // Should not match bare domain
     expect(matchRemotePattern(pattern, new URL("https://example.com/img.jpg"))).toBe(false);
   });

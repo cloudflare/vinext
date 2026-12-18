@@ -1,0 +1,831 @@
+{
+  "schemaVersion": 3,
+  "type": "workflow",
+  "name": "vinext/vinext-triage",
+  "title": "Vinext issue triage",
+  "version": "1.0.1",
+  "description": "Vinext's fork of alcora/triage-issues 8.1.0. Triages each new issue and moves it to the state its outcome calls for, and closes what no longer applies: a bug that no longer reproduces closes as completed, and a feature that is already done, superseded or obsolete, or not a fit, closes as not planned, instead of waiting on the reporter or a maintainer.",
+  "readme": "README.md",
+  "license": "MIT",
+  "workflow": {
+    "category": "Triage",
+    "icon": "inbox",
+    "nodes": [
+      {
+        "id": "issue",
+        "kind": "trigger.issue",
+        "name": "Issue opened",
+        "at": [0, 1],
+        "config": {
+          "actions": ["opened"],
+          "source": "any",
+          "labels": [],
+          "ignoreBots": true,
+          "concurrency": "parallel"
+        }
+      },
+      {
+        "id": "manual",
+        "kind": "trigger.manual",
+        "name": "Triage an issue",
+        "at": [0, 2],
+        "config": {
+          "event": "issue"
+        }
+      },
+      {
+        "id": "moved",
+        "kind": "trigger.issue_state",
+        "name": "Moved to New",
+        "at": [0, 3],
+        "config": {
+          "to": ["ist_new"],
+          "from": [],
+          "kinds": [],
+          "source": "any",
+          "movedBy": "any",
+          "start": "auto",
+          "concurrency": "cancel"
+        }
+      },
+      {
+        "id": "triaging",
+        "kind": "issues.state",
+        "name": "Triaging",
+        "at": [1, 2],
+        "config": {
+          "target": "issue",
+          "state": "ist_triaging",
+          "onlyFrom": ["ist_new"],
+          "note": "",
+          "byPerson": true,
+          "untilEnd": "ist_respond"
+        }
+      },
+      {
+        "id": "start",
+        "kind": "issues.label",
+        "name": "Mark in triage",
+        "at": [2, 2],
+        "config": {
+          "target": "issue",
+          "labels": ["triage: in progress"],
+          "untilEnd": true,
+          "remove": []
+        }
+      },
+      {
+        "id": "spam",
+        "kind": "alcora/classify",
+        "name": "Spam?",
+        "at": [3, 2],
+        "config": {
+          "model": "clef-flash",
+          "question": "choice",
+          "state": "An issue reported for the repository {{project.repo}}.\n\nTitle: {{trigger.issue.title}}\n\n{{trigger.issue.body | default:(The issue has no description.)}}",
+          "instructions": "Is this issue genuine, or spam? If spam, which kind?",
+          "options": [
+            {
+              "key": "genuine",
+              "description": "About this project: a bug report, feature request, question, thanks or other feedback, however short or badly written."
+            },
+            {
+              "key": "advertising",
+              "description": "Promotes a product, service, website, channel or person other than this project."
+            },
+            {
+              "key": "scam",
+              "description": "A scam, get-rich-quick scheme, giveaway or phishing."
+            },
+            {
+              "key": "gibberish",
+              "description": "Random characters or words that mean nothing."
+            },
+            {
+              "key": "off_topic",
+              "description": "Has nothing to do with this project or with software."
+            }
+          ]
+        }
+      },
+      {
+        "id": "spam_comment",
+        "kind": "issues.comment",
+        "name": "Explain",
+        "at": [4, 0],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: closed as spam\n\nThis issue was closed automatically because it looks like spam. If that's a mistake, reply here and say so.\n\n<sub>Checked by an AI model; it may be wrong. · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "spam"
+        }
+      },
+      {
+        "id": "spam_label",
+        "kind": "issues.label",
+        "name": "Label spam",
+        "at": [4, 1],
+        "config": {
+          "target": "issue",
+          "labels": ["spam"]
+        }
+      },
+      {
+        "id": "dupes",
+        "kind": "sandbox.skill",
+        "name": "Duplicate?",
+        "at": [4, 2.5],
+        "vars": {
+          "mainSkill": "duplicates_skill"
+        },
+        "config": {
+          "template": "alcora/issue-duplicates",
+          "mainSkill": "alcora/issue-duplicates-skill",
+          "github": {
+            "read": true
+          },
+          "issues": {
+            "read": true
+          },
+          "prompt": "Check whether issue {{trigger.issue.key}} of the repository {{project.repo}} ({{trigger.issue.url}}) duplicates another issue.\n\nTitle:\n{{trigger.issue.title}}\n\nBody:\n{{trigger.issue.body}}{{#if trigger.state.note}}{{#if trigger.issue.comments}}\n\nComments, the most recent last:\n{{trigger.issue.comments}}{{/if}}\n\nIt was moved back to New, for you to look again, with this note:\n{{trigger.state.note}}{{/if}}"
+        }
+      },
+      {
+        "id": "dupe_comment",
+        "kind": "issues.comment",
+        "name": "Point to the original",
+        "at": [5, 1.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: possible duplicate of {{#if steps.dupes.outputs.duplicate_of}}#{{ steps.dupes.outputs.duplicate_of }}{{else}}{{ steps.dupes.outputs.duplicate_key }}{{/if}}\n\nThis looks like the same problem as {{#if steps.dupes.outputs.duplicate_of}}#{{ steps.dupes.outputs.duplicate_of }}{{else}}{{ steps.dupes.outputs.duplicate_key }}{{/if}}{{#if steps.dupes.outputs.duplicate_title}} ({{ steps.dupes.outputs.duplicate_title }}){{/if}}, which is {{ steps.dupes.outputs.duplicate_state }}.{{#if steps.dupes.outputs.comment}} {{ steps.dupes.outputs.comment }}{{/if}}\n\nIf yours is different, reply here and say how.\n\n<sub>Checked by an AI agent; it may be wrong. Confidence: {{ steps.dupes.outputs.confidence }}. · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "duplicate {{ steps.dupes.outputs.duplicate_key }}"
+        }
+      },
+      {
+        "id": "dupe_label",
+        "kind": "issues.label",
+        "name": "Label duplicate",
+        "at": [5, 2.5],
+        "config": {
+          "target": "issue",
+          "labels": ["duplicate"]
+        }
+      },
+      {
+        "id": "undupe_label",
+        "kind": "issues.label",
+        "name": "Remove duplicate",
+        "at": [5, 3.5],
+        "config": {
+          "target": "issue",
+          "labels": [],
+          "remove": ["duplicate"]
+        },
+        "condition": {
+          "path": "trigger.issue.labels",
+          "op": "has",
+          "value": "duplicate"
+        }
+      },
+      {
+        "id": "kind",
+        "kind": "alcora/classify",
+        "name": "Kind of issue?",
+        "at": [5, 4.5],
+        "config": {
+          "model": "clef",
+          "question": "choice",
+          "state": "Title: {{trigger.issue.title}}\n\n{{trigger.issue.body}}",
+          "instructions": "Is this issue a bug report, a security vulnerability, a performance problem, a change to the documentation, a feature or enhancement, or a question?",
+          "preset": "{{trigger.issue.kind}}",
+          "options": [
+            {
+              "key": "bug",
+              "description": "Reports something that goes wrong: an error, a crash, wrong output or behaviour, or a regression. It is still a bug when the reporter suggests a fix."
+            },
+            {
+              "key": "security",
+              "description": "Reports a security vulnerability: a way for someone to read or change what they should not, act as someone else, run code they should not, or take the service down for others. It is still a security report when the reporter calls it a bug."
+            },
+            {
+              "key": "performance",
+              "description": "Reports that something is slow, uses too much CPU or memory, or costs more as its input grows than it should, such as work that grows with the square of the input. It is still a performance problem when the reporter suggests a fix."
+            },
+            {
+              "key": "docs",
+              "description": "Reports that the documentation is wrong, out of date or missing something, while the code does what it should."
+            },
+            {
+              "key": "feature",
+              "description": "Asks for something the project does not do yet, or does another way: new or different behaviour, an option, or an idea, rather than reporting a problem with what it does."
+            },
+            {
+              "key": "question",
+              "description": "Asks how to do something, or about how it works, without reporting that anything is broken."
+            }
+          ]
+        }
+      },
+      {
+        "id": "kind_label",
+        "kind": "issues.label",
+        "name": "Label kind",
+        "at": [6, 4.5],
+        "config": {
+          "target": "issue",
+          "labels": ["{{steps.kind.outputs.choice | map:docs=documentation,feature=enhancement}}"],
+          "remove": ["question", "enhancement", "performance", "bug", "documentation"]
+        }
+      },
+      {
+        "id": "confidential",
+        "kind": "issues.set",
+        "name": "Make confidential",
+        "at": [6, 7.5],
+        "config": {
+          "target": "issue",
+          "kind": "",
+          "severity": "",
+          "confidential": true
+        }
+      },
+      {
+        "id": "set_kind",
+        "kind": "issues.set",
+        "name": "Set kind",
+        "at": [8, 3.5],
+        "config": {
+          "target": "issue",
+          "kind": "{{#if steps.kind.outputs.answered}}{{steps.kind.outputs.choice}}{{else}}{{#unless trigger.issue.kind}}{{#if steps.triage.outputs.kind}}{{steps.triage.outputs.kind}}{{else}}{{steps.kind.outputs.choice}}{{/if}}{{/unless}}{{/if}}",
+          "severity": ""
+        }
+      },
+      {
+        "id": "unrated",
+        "kind": "logic.if",
+        "name": "No severity yet?",
+        "at": [8, 4.5],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.triage.outputs.severity",
+              "op": "not_empty",
+              "value": ""
+            },
+            {
+              "path": "trigger.issue.severity",
+              "op": "empty",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
+        "id": "set_severity",
+        "kind": "issues.set",
+        "name": "Set severity",
+        "at": [9, 4.5],
+        "config": {
+          "target": "issue",
+          "kind": "",
+          "severity": "{{steps.triage.outputs.severity}}"
+        }
+      },
+      {
+        "id": "triage",
+        "kind": "sandbox.skill",
+        "name": "Reproduce",
+        "at": [7, 6.5],
+        "vars": {
+          "mainSkill": "triage_skill"
+        },
+        "config": {
+          "template": "alcora/issue-triage",
+          "mainSkill": "local/issue-triage",
+          "effort": "high",
+          "start": "snapshot",
+          "keepIssue": ["needs_info"],
+          "questionExpiry": "3d-stop",
+          "prompt": "Triage issue {{trigger.issue.key}} of the repository {{project.repo}} ({{trigger.issue.url}}).\n\nTitle:\n{{trigger.issue.title}}\n\nReported by:\n{{trigger.issue.author}}\n\nBody:\n{{trigger.issue.body}}{{#if trigger.issue.links}}\n\nLinked tickets:\n{{trigger.issue.links_text}}{{/if}}{{#if trigger.issue.comments}}\n\nComments, the most recent last:\n{{trigger.issue.comments}}{{/if}}{{#if trigger.state.note}}\n\nIt was moved back to New, for you to look again, with this note:\n{{trigger.state.note}}{{/if}}",
+          "outputFiles": {
+            "keep": "all"
+          },
+          "guidance": ".agents/skills/issue-triage/references/rules.md"
+        }
+      },
+      {
+        "id": "attach",
+        "kind": "issues.attach",
+        "name": "Attach the reproduction",
+        "config": {
+          "target": "issue",
+          "files": ["triage/repro.patch", "triage/triage-report.json"]
+        },
+        "at": [8, 2.5]
+      },
+      {
+        "id": "comment_reproduced",
+        "kind": "issues.comment",
+        "name": "Reply: reproduced",
+        "at": [9, 5.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: reproduced\n\n{{#if trigger.issue.confidential}}We reproduced this. It is being handled as a security issue, so its details stay private until it is fixed.\n\n{{else}}{{#if steps.confidential.outputs.confidential}}We reproduced this. It is being handled as a security issue, so its details stay private until it is fixed.\n\n{{else}}{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\n{{#unless steps.triage.outputs.verified}}The reproduction did not fail again from clean, so this still needs confirming.\n\n{{/unless}}<details><summary>Details for maintainers</summary>\n\n**Cause:** {{ steps.triage.outputs.explanation | default:(not given) }}\n{{#if steps.triage.outputs.suspected_areas}}\n**Where to look:**\n{{ steps.triage.outputs.suspected_areas | codelinks:trigger.commit.sha }}\n{{/if}}{{#if steps.triage.outputs.repro_command}}\n**Reproduction:** {{ steps.triage.outputs.repro_command | code }}{{#if steps.triage.outputs.repro_against}}, a small app of its own on {{ steps.triage.outputs.repro_against }}{{/if}}\n{{#if steps.triage.outputs.verify_ran}}{{ steps.triage.outputs.verification }}\n{{/if}}{{#if steps.triage.outputs.repro_branch}}Branch: {{ steps.triage.outputs.repro_branch | branchlink }}, for a fix to start from.\n{{/if}}{{/if}}{{#if steps.triage.outputs.expected}}\n**Expected:** {{ steps.triage.outputs.expected }}\n{{/if}}{{#if steps.triage.outputs.observed}}**Observed:** {{ steps.triage.outputs.observed }}\n{{/if}}{{#if steps.triage.outputs.repro_test}}\n<details><summary>The test: {{ steps.triage.outputs.repro_test_file }}</summary>\n\n{{ steps.triage.outputs.repro_test | codeblock:steps.triage.outputs.repro_test_file }}\n\n</details>\n{{/if}}{{#if steps.triage.outputs.verify_output}}\n<details><summary>What it printed</summary>\n\n{{ steps.triage.outputs.verify_output | codeblock }}\n\n</details>\n{{/if}}\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.triage.outputs.questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "comment_needs_info",
+        "kind": "issues.comment",
+        "name": "Reply: needs more information",
+        "at": [9, 6.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: needs more information\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n{{#if steps.triage.outputs.questions}}\n**To go further, we need:**\n{{ steps.triage.outputs.questions | bullets }}\n\nReply here with these.\n{{/if}}\n<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.triage.outputs.questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "unlabel_needs_info",
+        "kind": "issues.label",
+        "name": "Remove bug",
+        "at": [10, 6.5],
+        "config": {
+          "target": "issue",
+          "labels": [],
+          "remove": ["bug"]
+        }
+      },
+      {
+        "id": "comment_not_reproduced",
+        "kind": "issues.comment",
+        "name": "Reply: no longer applies",
+        "at": [9, 7.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: no longer applies\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\nClosing this, as it no longer applies to the current code{{#if trigger.commit.sha}} ({{ trigger.commit.sha | short }}){{/if}}. If it still happens for you on the latest release, or part of what it asks for is still missing, open a new issue for just that.\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}<details><summary>Details for maintainers</summary>\n\n**What it found:** {{ steps.triage.outputs.explanation | default:(not given) }}\n{{#if steps.triage.outputs.suspected_areas}}\n**Where to look:**\n{{ steps.triage.outputs.suspected_areas | codelinks:trigger.commit.sha }}\n{{/if}}{{#if steps.triage.outputs.repro_command}}\n**Reproduction:** {{ steps.triage.outputs.repro_command | code }}{{#if steps.triage.outputs.repro_against}}, a small app of its own on {{ steps.triage.outputs.repro_against }}{{/if}}\n{{#if steps.triage.outputs.verify_ran}}{{ steps.triage.outputs.verification }}\n{{/if}}{{#if steps.triage.outputs.repro_branch}}Branch: {{ steps.triage.outputs.repro_branch | branchlink }}, for a fix to start from.\n{{/if}}{{/if}}{{#if steps.triage.outputs.expected}}\n**Expected:** {{ steps.triage.outputs.expected }}\n{{/if}}{{#if steps.triage.outputs.observed}}**Observed:** {{ steps.triage.outputs.observed }}\n{{/if}}{{#if steps.triage.outputs.verify_output}}\n<details><summary>What it printed</summary>\n\n{{ steps.triage.outputs.verify_output | codeblock }}\n\n</details>\n{{/if}}\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.triage.outputs.questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "comment_not_a_bug",
+        "kind": "issues.comment",
+        "name": "Reply: not a bug",
+        "at": [9, 8.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: not a bug\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\n<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.triage.outputs.questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "unlabel_not_a_bug",
+        "kind": "issues.label",
+        "name": "Remove bug",
+        "at": [10, 8.5],
+        "config": {
+          "target": "issue",
+          "labels": [],
+          "remove": ["bug"]
+        }
+      },
+      {
+        "id": "comment_inconclusive",
+        "kind": "issues.comment",
+        "name": "Reply: inconclusive",
+        "at": [9, 9.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: couldn't test this automatically\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}<details><summary>Details for maintainers</summary>\n\n**What it found:** {{ steps.triage.outputs.explanation | default:(not given) }}\n{{#if steps.triage.outputs.suspected_areas}}\n**Where to look:**\n{{ steps.triage.outputs.suspected_areas | codelinks:trigger.commit.sha }}\n{{/if}}\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.triage.outputs.questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "comment_question",
+        "kind": "issues.comment",
+        "name": "Reply: question",
+        "at": [9, 10.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: a question\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\nA maintainer will answer here.\n\n<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.triage.outputs.questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "comment_duplicate",
+        "kind": "issues.comment",
+        "name": "Reply: duplicate",
+        "at": [9, 11.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: possible duplicate\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\nIf yours is different, reply here and say how.\n\n<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.triage.outputs.questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "reporter",
+        "kind": "alcora/repository-user",
+        "name": "Who reported it",
+        "at": [8, 12.5],
+        "config": {
+          "user": "{{trigger.issue.author_id}}"
+        }
+      },
+      {
+        "id": "ready",
+        "kind": "alcora/classify",
+        "name": "Ready to implement?",
+        "at": [9, 12.5],
+        "vars": {
+          "instructions": "feature_policy"
+        },
+        "config": {
+          "model": "clef",
+          "question": "choice",
+          "state": "A feature request for the repository {{project.repo}}, as its reporter wrote it, then as the triage agent scoped it in the code.\n\nTitle: {{trigger.issue.title}}\n\nWho reported it: {{#if steps.reporter.outputs.member}}a member of the project in Alcora, and so a maintainer.{{else}}{{#if steps.reporter.outputs.found}}someone with {{steps.reporter.outputs.permission}} permission on the repository.{{else}}{{ trigger.issue.author_kind | map:workflow=the project itself: one of its own workflows opened it for the project so it is a maintainer's request.,member=a member of the project in Alcora and so a maintainer.,project=another project of the organisation and not a maintainer of this one.,github=not a member of the project and no one the repository knows.,external=not a member of the project and no one the repository knows. | default:not a member of the project and no one the repository knows. }}{{/if}}{{/if}}\n\n{{trigger.issue.body | truncate:3000 | default:(The issue has no description.)}}\n\nSize, by the evidence: {{ steps.triage.outputs.size | default:(not given) }}. {{ steps.triage.outputs.size_evidence }}\n{{#if steps.triage.outputs.answers}}\nWhat a maintainer answered when triage asked them, which the proposal follows:\n{{ steps.triage.outputs.answers | bullets }}\n{{/if}}{{#if steps.triage.outputs.open_questions}}\nOpen questions, as triage listed them (whether each is really open is for you to judge):\n{{ steps.triage.outputs.open_questions | bullets }}\n{{/if}}\nThe triage agent's proposal:\n\n{{ steps.triage.outputs.proposal | truncate:4000 | default:(Triage gave no proposal.) }}",
+          "instructions": "First decide whether it still applies. A request is outdated when triage found that what it asks for is already done or mostly done (a small remainder doesn't keep it open), that a different design has superseded it, that the code, option or Next.js behaviour it is about is gone or has changed, or that it is a tracking or roadmap issue whose parts are tracked as their own issues, or that it changes or asks something of a feature the project doesn't have yet, so it changes nothing today (it is built with that feature, never on its own); and a performance request is outdated unless triage measured a gain end to end. An outdated request is outdated whoever filed it and however long ago: a maintainer's old request is not decided once the code has moved on. Only when it still applies, judge the rest. Is this feature request ready for an agent to implement as triage scoped it? It is ready only when the behaviour it asks for is clear; it adds no new public API, configuration or dependency unless the issue asks for one; it breaks nothing existing users rely on, unless a maintainer asked for that change; and nothing in its fit argues against it. Who reported it matters. A maintainer is a member of the project, or someone with write, maintain or admin permission on the repository: what a maintainer asks for is decided, so whether to build it, and the change to existing behaviour they asked for, are not reasons to wait. Anyone else (read, triage or no permission) is not a maintainer: a change to what existing users get today that they ask for waits for one. An issue one of the project's own workflows opened is the project's, and so a maintainer's request. What a maintainer answered when triage asked them is decided too: it is no reason for needs_decision. Judge triage's open questions rather than count them: one the issue's title, body or comments answer, even in a few words, is not open, and nor is one about whether to build it, or one that only names a risk or a trade-off of what was asked; for a maintainer's request, none of those is a reason for needs_decision. A medium size is ready, and so are two parts, which the agent opens as a stack of pull requests. Choose too_large only when the evidence shows a concrete large marker: a new subsystem, a data migration (data already stored rewritten or backfilled, or a saved format that code already deployed can't read), or three or more parts that each stand alone; a new field, column or table that starts empty is not a data migration, and the size large, a public API the issue asks for, or a long issue is not enough on its own. When unsure between ready and too_large, choose ready. When unsure about the behaviour, choose needs_decision.",
+          "options": [
+            {
+              "key": "outdated",
+              "description": "It no longer applies: what it asks for is already done or mostly done, a different design has superseded it, the code, option or Next.js behaviour it is about is gone or changed, it is a tracking or roadmap issue whose parts are their own issues, it changes or asks something of a feature the project doesn't have yet (so it changes nothing today, and is built with that feature), or it is a performance change without a measurable end-to-end gain. Who filed it, a maintainer included, doesn't change this."
+            },
+            {
+              "key": "ready",
+              "description": "Clear behaviour, with nothing left open that the issue doesn't answer, small or medium by its evidence or in two parts, with no new public API, configuration or dependency the issue didn't ask for, nothing it breaks that a maintainer didn't ask for, and nothing in its fit against it."
+            },
+            {
+              "key": "needs_decision",
+              "description": "A maintainer has to decide something the issue, and what a maintainer answered when triage asked, leave open first: the behaviour, an API, naming or a default; or it adds a public API, configuration or dependency the issue didn't ask for, or breaks something existing users rely on, and no maintainer asked for that."
+            },
+            {
+              "key": "too_large",
+              "description": "The evidence shows a concrete large marker: a new subsystem, a data migration (data already stored rewritten or backfilled, or a saved format that code already deployed can't read; not a new field, column or table that starts empty), or three or more parts that each stand alone as a change."
+            },
+            {
+              "key": "not_a_fit",
+              "description": "Its fit goes against the project's stated direction, or it belongs in a plugin, another project or the reporter's own code; never what a maintainer asked for."
+            }
+          ]
+        }
+      },
+      {
+        "id": "comment_feature_ready",
+        "kind": "issues.comment",
+        "name": "Reply: feature, being implemented",
+        "at": [11, 12.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: feature request, being implemented\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\nAn agent will open a draft change for it, for a maintainer to review.\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}<details><summary>Details for maintainers</summary>\n\n{{ steps.triage.outputs.proposal | default:(Triage gave no proposal.) }}\n\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.ready.outputs.choice }} {{ steps.triage.outputs.open_questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "comment_feature_wait",
+        "kind": "issues.comment",
+        "name": "Reply: feature, waiting for a maintainer",
+        "at": [11, 13.5],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: feature request, waiting for a maintainer\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}{{#if steps.triage.outputs.parts}}This looks like several changes rather than one, each able to stand alone:\n{{ steps.triage.outputs.parts | bullets }}\n\n{{/if}}{{#if steps.triage.outputs.open_questions}}**To decide first:**\n{{ steps.triage.outputs.open_questions | bullets }}\n\n{{/if}}{{/if}}{{/if}}A maintainer will decide how to go on{{#if steps.triage.outputs.parts}}, and whether to take it in parts{{/if}}.\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}<details><summary>Details for maintainers</summary>\n\n{{ steps.triage.outputs.proposal | default:(Triage gave no proposal.) }}\n\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.ready.outputs.choice }} {{ steps.triage.outputs.open_questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "comment_feature_more",
+        "kind": "issues.comment",
+        "name": "Reply: feature, not a fit",
+        "at": [11, 15],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: feature request, not planned\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\nClosing this, as it doesn't fit the project's direction. If you think it does, reply with the problem it solves for you and why it belongs in vinext rather than in a plugin or your own code.\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}<details><summary>Details for maintainers</summary>\n\n{{ steps.triage.outputs.proposal | default:(Triage gave no proposal.) }}\n\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.ready.outputs.choice }} {{ steps.triage.outputs.open_questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "to_closed",
+        "kind": "issues.state",
+        "name": "No action needed",
+        "at": [5, 0],
+        "config": {
+          "target": "issue",
+          "state": "ist_done",
+          "onlyFrom": ["ist_triaging"],
+          "note": ""
+        }
+      },
+      {
+        "id": "to_no_action",
+        "kind": "issues.state",
+        "name": "No action needed",
+        "at": [11, 8.5],
+        "config": {
+          "target": "issue",
+          "state": "ist_done",
+          "onlyFrom": ["ist_triaging"],
+          "note": ""
+        }
+      },
+      {
+        "id": "to_implement",
+        "kind": "issues.state",
+        "name": "Needs implementing",
+        "at": [11, 5.5],
+        "config": {
+          "target": "issue",
+          "state": "ist_needs_implementing",
+          "onlyFrom": ["ist_triaging"],
+          "note": ""
+        },
+        "condition": {
+          "path": "steps.triage.outputs.branch",
+          "op": "one_of",
+          "value": "reproduced, inconclusive, docs"
+        }
+      },
+      {
+        "id": "to_respond",
+        "kind": "issues.state",
+        "name": "Needs maintainer response",
+        "at": [11, 10.5],
+        "config": {
+          "target": "issue",
+          "state": "ist_respond",
+          "onlyFrom": ["ist_triaging"],
+          "note": ""
+        }
+      },
+      {
+        "id": "to_reporter",
+        "kind": "issues.state",
+        "name": "Waiting on the reporter",
+        "at": [11, 7],
+        "config": {
+          "target": "issue",
+          "state": "ist_reporter",
+          "onlyFrom": ["ist_triaging"],
+          "note": ""
+        }
+      },
+      {
+        "id": "to_implement_feature",
+        "kind": "issues.state",
+        "name": "Needs implementing",
+        "at": [12, 12.5],
+        "config": {
+          "target": "issue",
+          "state": "ist_needs_implementing",
+          "onlyFrom": ["ist_triaging"],
+          "note": ""
+        },
+        "condition": {
+          "path": "steps.comment_feature_ready.status",
+          "op": "==",
+          "value": "done"
+        }
+      },
+      {
+        "id": "to_respond_feature",
+        "kind": "issues.state",
+        "name": "Needs maintainer response",
+        "at": [12, 14],
+        "config": {
+          "target": "issue",
+          "state": "ist_respond",
+          "onlyFrom": ["ist_triaging"],
+          "note": "A feature request for a maintainer to decide on: Ready to implement? answered {{ steps.ready.outputs.choice }}.{{#if steps.triage.outputs.open_questions}} To decide: {{ steps.triage.outputs.open_questions | list | truncate:800 }}{{/if}}{{#if steps.triage.outputs.parts}} Parts: {{ steps.triage.outputs.parts | list | truncate:600 }}{{/if}}"
+        }
+      },
+      {
+        "id": "ask_feature",
+        "kind": "logic.ask",
+        "name": "Implement it?",
+        "at": [14, 14],
+        "config": {
+          "title": "Implement {{trigger.issue.key}}?",
+          "body": "Triage scoped this feature request, and **Ready to implement?** answered `{{ steps.ready.outputs.choice }}`.\n\n**Size:** {{ steps.triage.outputs.size | default:(not given) }}. {{ steps.triage.outputs.size_evidence }}{{#if steps.triage.outputs.parts}}\n\n**Parts**, each able to stand alone, which the agent opens as a stack of changes:\n{{ steps.triage.outputs.parts | bullets }}{{/if}}{{#if steps.triage.outputs.open_questions}}\n\n**To decide first** (say what you decide in your note):\n{{ steps.triage.outputs.open_questions | bullets }}{{/if}}\n\n{{ steps.triage.outputs.proposal | truncate:2500 | default:(Triage gave no proposal.) }}",
+          "fields": [
+            {
+              "kind": "choice",
+              "key": "decision",
+              "label": "How to go on",
+              "question": "",
+              "options": [
+                {
+                  "label": "Implement it",
+                  "description": "An agent builds it as triage proposed, with your note, and opens a draft for review. The issue moves to Needs implementing."
+                },
+                {
+                  "label": "Leave it with me",
+                  "description": "It stays in Needs maintainer response, for you to reply on the issue or take it on."
+                }
+              ]
+            }
+          ],
+          "actions": [],
+          "expiry": "3d"
+        }
+      },
+      {
+        "id": "implement_it",
+        "kind": "logic.if",
+        "name": "Implement it?",
+        "at": [15, 14],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.ask_feature.outputs.decision",
+              "op": "==",
+              "value": "Implement it"
+            }
+          ]
+        }
+      },
+      {
+        "id": "unlabel_triage",
+        "kind": "issues.label",
+        "name": "Out of triage",
+        "at": [13, 14],
+        "config": {
+          "target": "issue",
+          "labels": [],
+          "remove": ["triage: in progress"]
+        },
+        "condition": {
+          "path": "steps.comment_feature_wait.status",
+          "op": "==",
+          "value": "done"
+        }
+      },
+      {
+        "id": "to_implement_asked",
+        "kind": "issues.state",
+        "name": "Needs implementing",
+        "at": [16, 14],
+        "config": {
+          "target": "issue",
+          "state": "ist_needs_implementing",
+          "onlyFrom": ["ist_respond"],
+          "note": "{{ steps.ask_feature.outputs.answered_by }} chose to implement it.{{#if steps.ask_feature.outputs.note}} Their note: {{ steps.ask_feature.outputs.note }}{{/if}}"
+        },
+        "condition": {
+          "path": "steps.implement_it.outputs.result",
+          "op": "==",
+          "value": "yes"
+        }
+      },
+      {
+        "id": "comment_feature_go",
+        "kind": "issues.comment",
+        "name": "Reply: feature, being implemented",
+        "at": [17, 14],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: feature request, being implemented\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\nAn agent will open a draft change for it, for a maintainer to review.\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}<details><summary>Details for maintainers</summary>\n\n{{ steps.triage.outputs.proposal | default:(Triage gave no proposal.) }}\n\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.ready.outputs.choice }} {{ steps.triage.outputs.open_questions }} {{ trigger.state.note }}"
+        }
+      },
+      {
+        "id": "to_fixed",
+        "kind": "issues.state",
+        "name": "Closed",
+        "at": [11, 7.5],
+        "config": {
+          "target": "issue",
+          "state": "ist_closed",
+          "onlyFrom": ["ist_triaging"],
+          "note": ""
+        }
+      },
+      {
+        "id": "comment_feature_outdated",
+        "kind": "issues.comment",
+        "name": "Reply: feature, no longer applies",
+        "at": [11, 16],
+        "config": {
+          "target": "issue",
+          "body": "### Triage: no longer applies\n\n{{#if steps.triage.outputs.comment}}{{ steps.triage.outputs.comment }}{{else}}{{ steps.triage.outputs.explanation }}{{/if}}\n\nClosing this, as it no longer applies to the current code. If something it asks for is still missing, open a new issue for just that part.\n\n{{#if trigger.issue.confidential}}{{else}}{{#if steps.confidential.outputs.confidential}}{{else}}<details><summary>Details for maintainers</summary>\n\n{{ steps.triage.outputs.proposal | default:(Triage gave no proposal.) }}\n\n</details>\n\n{{/if}}{{/if}}<sub>Triaged by an AI agent{{#if trigger.commit.sha}} at [{{ trigger.commit.sha | short }}]({{trigger.commit.url}}){{/if}}; it may be wrong. Confidence: {{ steps.triage.outputs.confidence }}. · [Triage report]({{trigger.issue.triage_url}}) · [Run #{{run.number}}]({{run.url}})</sub>",
+          "mode": "news",
+          "news": "{{ steps.triage.outputs.verdict }} {{ steps.ready.outputs.choice }} {{ trigger.state.note }}"
+        }
+      }
+    ],
+    "edges": [
+      ["issue", "triaging"],
+      ["moved", "triaging", "ist_new"],
+      ["manual", "triaging"],
+      ["triaging", "start", "moved"],
+      ["start", "spam"],
+      ["spam", "spam_comment", "advertising"],
+      ["spam", "spam_comment", "scam"],
+      ["spam", "spam_comment", "gibberish"],
+      ["spam", "spam_comment", "off_topic"],
+      ["spam", "spam_label", "advertising"],
+      ["spam", "spam_label", "scam"],
+      ["spam", "spam_label", "gibberish"],
+      ["spam", "spam_label", "off_topic"],
+      ["spam", "dupes", "genuine"],
+      ["dupes", "dupe_comment", "duplicate"],
+      ["dupes", "dupe_label", "duplicate"],
+      ["dupes", "kind", "unique"],
+      ["dupes", "undupe_label", "unique"],
+      ["kind", "kind_label", "question"],
+      ["kind", "kind_label", "feature"],
+      ["kind", "kind_label", "performance"],
+      ["kind", "kind_label", "bug"],
+      ["kind", "confidential", "security"],
+      ["confidential", "triage"],
+      ["triage", "unrated"],
+      ["unrated", "set_severity", "yes"],
+      ["triage", "comment_reproduced", "reproduced"],
+      ["triage", "comment_needs_info", "needs_info"],
+      ["comment_needs_info", "unlabel_needs_info"],
+      ["triage", "comment_not_reproduced", "not_reproduced"],
+      ["triage", "comment_not_a_bug", "not_a_bug"],
+      ["comment_not_a_bug", "unlabel_not_a_bug"],
+      ["triage", "comment_inconclusive", "inconclusive"],
+      ["kind", "triage", "bug"],
+      ["kind", "triage", "performance"],
+      ["kind", "triage", "feature"],
+      ["kind", "triage", "question"],
+      ["kind", "triage", "docs"],
+      ["kind", "kind_label", "docs"],
+      ["triage", "set_kind"],
+      ["triage", "attach"],
+      ["attach", "set_kind"],
+      ["spam_comment", "to_closed"],
+      ["triage", "spam_comment", "spam"],
+      ["triage", "spam_label", "spam"],
+      ["dupe_comment", "to_no_action"],
+      ["triage", "comment_duplicate", "duplicate"],
+      ["triage", "dupe_label", "duplicate"],
+      ["comment_duplicate", "to_no_action"],
+      ["unlabel_not_a_bug", "to_no_action"],
+      ["comment_reproduced", "to_implement"],
+      ["comment_inconclusive", "to_implement"],
+      ["triage", "comment_question", "question"],
+      ["comment_question", "to_respond"],
+      ["comment_needs_info", "to_reporter"],
+      ["comment_not_reproduced", "to_fixed"],
+      ["set_kind", "to_implement"],
+      ["triage", "reporter", "feature"],
+      ["reporter", "ready"],
+      ["ready", "comment_feature_ready", "ready"],
+      ["ready", "comment_feature_wait", "needs_decision"],
+      ["ready", "comment_feature_wait", "too_large"],
+      ["ready", "comment_feature_more", "not_a_fit"],
+      ["comment_feature_ready", "to_implement_feature"],
+      ["set_kind", "to_implement_feature"],
+      ["comment_feature_wait", "to_respond_feature"],
+      ["comment_feature_more", "to_no_action"],
+      ["ask_feature", "implement_it", "answered"],
+      ["to_respond_feature", "unlabel_triage", "moved"],
+      ["unlabel_triage", "ask_feature"],
+      ["implement_it", "to_implement_asked", "yes"],
+      ["set_kind", "to_implement_asked"],
+      ["to_implement_asked", "comment_feature_go", "moved"],
+      ["ready", "comment_feature_outdated", "outdated"],
+      ["comment_feature_outdated", "to_no_action"]
+    ],
+    "variables": [
+      {
+        "key": "feature_policy",
+        "label": "Feature policy",
+        "help": "What Ready to implement? asks of each feature request triage scoped: when a feature is ready to implement, moving on to Needs implementing by itself, and when it waits for a maintainer. Make it stricter or looser, such as \"only small features\" or \"nothing that touches authentication\". Documentation changes aren't asked."
+      },
+      {
+        "key": "triage_skill",
+        "label": "Triage skill",
+        "help": "The skill the Reproduce step's agent triages with: Alcora's Issue triage skill, one of the project's own in its place, or None."
+      },
+      {
+        "key": "duplicates_skill",
+        "label": "Duplicates skill",
+        "help": "The skill the Duplicate? step's agent looks for an earlier issue with: Alcora's Issue duplicates skill, one of the project's own in its place, or None."
+      }
+    ],
+    "dependencies": {
+      "alcora/issue-triage": "^3.0.0",
+      "alcora/issue-triage-skill": "^1.0.0",
+      "local/issue-triage": "^1.0.0",
+      "alcora/issue-duplicates": "^3.0.0",
+      "alcora/issue-duplicates-skill": "^1.0.0",
+      "alcora/classify": "^1.4.0",
+      "alcora/repository-user": "^1.1.0"
+    },
+    "replaces": ["alcora/triage-issues"]
+  }
+}

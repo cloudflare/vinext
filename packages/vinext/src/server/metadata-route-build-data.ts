@@ -31,6 +31,7 @@ type MetadataRouteEntryData = {
   isDynamic: boolean;
   routePrefix: string;
   routeSegments: readonly string[];
+  childrenFolderHasPage?: boolean;
   servedUrl: string;
   contentType: string;
   contentHash: string;
@@ -145,6 +146,7 @@ function createBaseEntryData(
     isDynamic: route.isDynamic,
     routePrefix: route.routePrefix,
     routeSegments: route.routeSegments ?? [],
+    ...(route.childrenFolderHasPage ? { childrenFolderHasPage: true } : {}),
     servedUrl: route.servedUrl,
     contentType: route.contentType,
     contentHash,
@@ -227,6 +229,7 @@ export function createMetadataRouteEntrySource(input: MetadataRouteEntrySourceIn
   pushEntryProperty(lines, "isDynamic", entryData.isDynamic);
   pushEntryProperty(lines, "routePrefix", entryData.routePrefix);
   pushEntryProperty(lines, "routeSegments", entryData.routeSegments);
+  pushEntryProperty(lines, "childrenFolderHasPage", entryData.childrenFolderHasPage);
   pushEntryProperty(lines, "servedUrl", entryData.servedUrl);
   pushEntryProperty(lines, "contentType", entryData.contentType);
   pushEntryProperty(lines, "contentHash", entryData.contentHash);

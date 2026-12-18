@@ -165,6 +165,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     currentForceDynamicFetchDefault: false,
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
+    uncachedFetchUrls: new Set<string>(),
     refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
     currentFetchDedupeEntries: new Map(),
@@ -445,7 +446,7 @@ export function runWithUnifiedStateMutation<T>(
   // serverInsertedHTMLCallbacks, currentRequestTags, ssrHeadChildren,
   // pendingCdnTagInvalidations), Set
   // fields (renderRequestApiUsage, pendingRevalidatedTags, pendingRevalidations,
-  // dynamicFetchUrls),
+  // dynamicFetchUrls, uncachedFetchUrls),
   // Map fields (_privateCache, appPageRouteHeads),
   // requestCache WeakMap, and object fields (headersContext,
   // i18nContext, serverContext, ssrContext, executionContext,

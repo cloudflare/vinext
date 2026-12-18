@@ -2,7 +2,7 @@ import { cacheLife } from "next/cache";
 import { connection } from "next/server";
 
 async function getCachedValue(): Promise<string> {
-  "use cache";
+  "use cache: remote";
   cacheLife({ revalidate: 1, expire: 2 });
   return crypto.randomUUID();
 }

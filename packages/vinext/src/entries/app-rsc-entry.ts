@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { toSlash } from "pathslash";
 import { classifyAppPageRouteStaticEligibility } from "../build/app-page-static-eligibility.js";
 import {
@@ -577,6 +578,8 @@ export function generateAppRequestRscEntry(
 
   return `
 import ${JSON.stringify(serverGlobalsPath)};
+// Sizes plain "use cache" memory before middleware or instrumentation evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler";
 import __cacheabilityRequestProjection from "virtual:vinext-cacheability-request-projection";
 import { createAppRscRouteMatcher as __createAppRscRouteMatcher } from ${JSON.stringify(appRscRouteMatchingPath)};
@@ -960,6 +963,8 @@ import ${JSON.stringify(appRouteRequestBuiltInsPath)};`
     : ""
 }
 import ${JSON.stringify(serverGlobalsPath)};
+// Sizes plain "use cache" memory before any user module evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
 export { __cacheabilityManifest };
 ${
@@ -2155,11 +2160,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           __actionMatch?.route.pattern ?? null,
         );
       },
-      // Redirect targets are rendered as if the client had navigated to them,
-      // so they must route on the raw pathname a real request would use.
-      matchRoute(pathnameToMatch) {
-        return matchRequestRoute(pathnameToMatch);
-      },
       maxActionBodySize: __MAX_ACTION_BODY_SIZE,
       maxActionBodySizeLabel: __MAX_ACTION_BODY_SIZE_LABEL,
       middlewareHeaders: middlewareContext.headers,
@@ -2179,7 +2179,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resolveRouteDynamicConfig(targetRoute) {
         return __resolveRouteDynamicConfig(targetRoute);
       },
-      resolveRouteRuntime: __resolveRouteRuntime,
       request,
       dispatchRedirectTargetRequest,
       sourceConfigHeaders,

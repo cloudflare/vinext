@@ -60,7 +60,7 @@ On Nitro, middleware runs for `public/` files on presets where Nitro's own serve
 
 Only the production image endpoint enforces `images.localPatterns`. The dev server serves any local source, because Vite serves statically imported images from their source paths, which no pattern names.
 
-`images.localPatterns` and `images.remotePatterns` globs support only `*` and `**`. Next.js matches them with picomatch, which also accepts braces, `?` and character classes. In `remotePatterns` pathnames, `**` matches across segments wherever it appears, where picomatch treats a `**` inside a segment like `*`.
+`images.localPatterns` and `images.remotePatterns` globs support only `*` and `**`. Next.js matches them with picomatch, which also accepts braces, `?` and character classes.
 
 ## Dynamic imports
 

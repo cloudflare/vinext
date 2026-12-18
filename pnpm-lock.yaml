@@ -1511,6 +1511,8 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-static: {}
+
   tests/fixtures/app-cjs-mjs-pages: {}
 
   tests/fixtures/app-cjs-nested-module-scope: {}
@@ -1605,6 +1607,8 @@ importers:
       vite-plus:
         specifier: 'catalog:'
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
+
+  tests/fixtures/app-split-react: {}
 
   tests/fixtures/app-ssr-collection: {}
 
@@ -2375,7 +2379,13 @@ importers:
 
   tests/fixtures/pages-declaration-special-files: {}
 
+  tests/fixtures/pages-document-style-sheet: {}
+
   tests/fixtures/pages-isr-query-context: {}
+
+  tests/fixtures/pages-prerender-node-serve: {}
+
+  tests/fixtures/pages-prerender-node-serve-hybrid: {}
 
   tests/fixtures/pages-route-url-query: {}
 
@@ -2419,6 +2429,8 @@ importers:
       vite-plus:
         specifier: 'catalog:'
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
+
+  tests/fixtures/pages-split-react: {}
 
   tests/fixtures/ppr-impact-demo:
     dependencies:

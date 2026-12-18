@@ -257,16 +257,20 @@ function createFetchActionRequest(headers?: HeadersInit): Request {
   });
 }
 
-function createRscOptions(
-  overrides: Partial<
-    HandleServerActionRscRequestOptions<
-      string,
-      TestRoute,
-      TestInterceptOptions,
-      TestTemporaryReferences
-    >
-  > = {},
-): HandleServerActionRscRequestOptions<
+type TestRscOptions = HandleServerActionRscRequestOptions<
+  string,
+  TestRoute,
+  TestInterceptOptions,
+  TestTemporaryReferences
+>;
+
+function createRscOptions({
+  matchRoute: matchRouteOverride,
+  ...overrides
+}: Partial<TestRscOptions> & {
+  /** Resolves the current route and the redirect targets the test dispatches. */
+  matchRoute?: (pathname: string) => TestRscOptions["currentRouteMatch"];
+} = {}): HandleServerActionRscRequestOptions<
   string,
   TestRoute,
   TestInterceptOptions,
@@ -276,7 +280,7 @@ function createRscOptions(
 
   const cleanPathname = overrides.cleanPathname ?? "/dashboard";
   const matchRoute =
-    overrides.matchRoute ??
+    matchRouteOverride ??
     (() => ({
       params: {},
       route,
@@ -400,7 +404,6 @@ function createRscOptions(
         ? overrides.currentRouteMatch
         : matchRoute(cleanPathname),
     currentRoutePathname: overrides.currentRoutePathname ?? cleanPathname,
-    matchRoute,
   };
   const loadServerAction = options.loadServerAction;
   options.loadServerAction = async (actionId) =>
@@ -983,7 +986,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.getSetCookie()).toEqual([
       "session=new; Path=/; HttpOnly",
       "lang=en; Path=/",
@@ -1997,7 +2000,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(JSON.parse(await response!.text())).toEqual({
       root: "redirect-target:{}:none",
@@ -2172,7 +2175,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target?from=action");
     expect(response?.headers.get("x-target-pipeline")).toBe("1");
     expect(await response?.text()).toBe("target-flight");
@@ -2246,7 +2249,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2271,7 +2274,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2304,7 +2307,7 @@ describe("app server action execution helpers", () => {
         }),
       );
 
-      expect(response?.status).toBe(303);
+      expect(response?.status).toBe(200);
       expect(response?.headers.get("x-action-redirect")).toBe(target);
       expect(await response?.text()).toBe("");
       expect(dispatchRedirectTargetRequest).not.toHaveBeenCalled();
@@ -2356,7 +2359,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/pages-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2393,7 +2396,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/api/logout");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2425,7 +2428,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/layout-only");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2450,7 +2453,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/protected");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2634,13 +2637,13 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    // The wrapper's protocol headers steer the action client: a Location on the
-    // 303 would make fetch follow it before the client reads x-action-redirect,
-    // a foreign Content-Type flips the client to a hard navigation, a stale
+    // The wrapper's protocol headers steer the action client: a stray Location
+    // would turn it into an HTTP redirect, which a fetch action's isn't, a
+    // foreign Content-Type flips the client to a hard navigation, a stale
     // Content-Length misframes the generated Flight stream, and
     // x-action-redirect is the destination itself. Ordinary middleware headers
     // must still come through.
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("location")).toBeNull();
     expect(response?.headers.get("content-type")).toContain("text/x-component");
@@ -2819,12 +2822,21 @@ describe("app server action execution helpers", () => {
   // ("should not use stale caches in server actions that have revalidated").
   // Next.js runs an action in its page's request store, whose implicit tags
   // let a cache read inside the action observe the action's own revalidatePath().
+  // "use cache: remote" reads the configured adapter, which sees the soft tags;
+  // plain "use cache" stays in isolate memory, which revalidatePath() also reaches.
   it.each([
-    { kind: "fetch", pathname: "/dashboard" },
-    { kind: "progressive", pathname: "/action-source" },
+    { kind: "fetch", pathname: "/dashboard", variant: "remote", directive: "use cache: remote" },
+    {
+      kind: "progressive",
+      pathname: "/action-source",
+      variant: "remote",
+      directive: "use cache: remote",
+    },
+    { kind: "fetch", pathname: "/dashboard", variant: "", directive: "use cache" },
+    { kind: "progressive", pathname: "/action-source", variant: "", directive: "use cache" },
   ])(
-    "reads caches inside a $kind action with its page's implicit tags",
-    async ({ kind, pathname }) => {
+    "reads caches inside a $kind action with its page's implicit tags ($directive)",
+    async ({ kind, pathname, variant }) => {
       const previousHandler = getDataCacheHandler();
       const memoryHandler = new MemoryCacheHandler();
       const getSoftTags: string[][] = [];
@@ -2839,7 +2851,8 @@ describe("app server action execution helpers", () => {
       let calls = 0;
       const readCached = registerCachedFunction(
         async () => ++calls,
-        `test:action-implicit-tags-${kind}`,
+        `test:action-implicit-tags-${kind}-${variant}`,
+        variant,
       );
       const values: unknown[] = [];
       const action = async () => {
@@ -2875,7 +2888,11 @@ describe("app server action execution helpers", () => {
                 }),
               ),
         );
-        expect(getSoftTags[0]).toContain(`_N_T_${pathname}`);
+        if (variant === "remote") {
+          expect(getSoftTags[0]).toContain(`_N_T_${pathname}`);
+        } else {
+          expect(getSoftTags).toEqual([]);
+        }
         expect(values).toEqual([1, 2]);
       } finally {
         setDataCacheHandler(previousHandler);
@@ -3337,7 +3354,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/target?ok=1");
     expect(response?.headers.get("x-action-redirect-type")).toBe("push");
     expect(response?.headers.get("x-action-redirect-status")).toBe("308");
@@ -3363,7 +3380,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-revalidated")).toBe("1");
     expect(response?.headers.get("x-action-redirect")).toBe("/target");
   });
@@ -3529,8 +3546,8 @@ describe("app server action execution helpers", () => {
   });
 
   it("returns cross-runtime action redirects with a 200 wrapper response", async () => {
-    // Ported from Next.js: test/e2e/app-dir/actions/app-action.test.ts
-    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action.test.ts
+    // Ported from Next.js: test/e2e/app-dir/actions/app-action-runtime.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action-runtime.test.ts
     const response = await handleServerActionRscRequest(
       createRscOptions({
         cleanPathname: "/delayed-action/edge/other",
@@ -3562,9 +3579,6 @@ describe("app server action execution helpers", () => {
             };
           }
           return null;
-        },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
         },
         request: createFetchActionRequest({
           "next-action": "action-id",
@@ -3613,9 +3627,6 @@ describe("app server action execution helpers", () => {
             };
           }
           return null;
-        },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
         },
         request: createFetchActionRequest({
           "next-action": "action-id",
@@ -3784,7 +3795,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-edge-runtime")).toBe("1");
   });
 
