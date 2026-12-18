@@ -5,7 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { build, transformWithOxc } from "vite-plus";
 import {
   COMMONJS_SYNTAX_CODE_FILTER,
-  isCommonJsClientModule,
+  classifyCommonJsClientModule,
   mayContainCommonJsSyntax,
 } from "../packages/vinext/src/plugins/commonjs-syntax.js";
 
@@ -194,7 +194,7 @@ describe("mayContainCommonJsSyntax", () => {
 // #1219: vinext converts these node_modules client modules before plugin-rsc's
 // `rsc:use-client`, which reads the directive from the parsed prologue and
 // only ESM exports.
-describe("isCommonJsClientModule", () => {
+describe("classifyCommonJsClientModule", () => {
   it.each([
     ["tsc's output", `"use strict";\n'use client';\nexports.X = X;`],
     [
@@ -205,7 +205,7 @@ describe("isCommonJsClientModule", () => {
     // The require-condition pre-resolution sees it before vinext:jsx-in-js.
     ["raw JSX", `'use client';\nexports.X = () => <p>{require("a").label}</p>;`],
   ])("matches %s", (_name, code) => {
-    expect(isCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBe(true);
+    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBe("commonjs");
   });
 
   // The pre-resolution also sees TypeScript dependencies before Vite strips
@@ -215,7 +215,45 @@ describe("isCommonJsClientModule", () => {
     ["client.cts", `"use client"; exports.a = require("a") as string;`],
     ["client.tsx", `"use client"; exports.X = (p: { a: string }) => <p>{p.a}</p>;`],
   ])("matches a TypeScript CommonJS client module in %s", (file, code) => {
-    expect(isCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)).toBe(true);
+    expect(classifyCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)).toBe("commonjs");
+  });
+
+  // TypeScript erases type-only module syntax, and Vite's TypeScript transform
+  // leaves an empty `export {}` in its place.
+  it.each([
+    [
+      "client.ts",
+      `"use client"; import type { Foo } from "types"; const X: Foo | string = "x"; exports.X = X;`,
+    ],
+    ["client.ts", `"use client"; import { type Foo } from "types"; exports.X = 1 as Foo;`],
+    [
+      "client.ts",
+      `"use client"; export type Foo = string; export interface Bar {} export type { Baz } from "types"; exports.X = 1;`,
+    ],
+    ["client.ts", `"use client";\nexports.X = X;\nexport {};\n`],
+    [
+      "client.tsx",
+      `"use client"; import type { FC } from "react"; exports.X = (() => <p />) as FC;`,
+    ],
+  ])(
+    "matches a TypeScript CommonJS client module with erased module syntax in %s",
+    (file, code) => {
+      expect(classifyCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)).toBe(
+        "erased-module-syntax",
+      );
+    },
+  );
+
+  it.each([
+    ["a side-effect import", `"use client"; import {} from "a"; exports.X = 1;`],
+    [
+      "an import beside a type import",
+      `"use client"; import a, { type B } from "a"; exports.X = a;`,
+    ],
+    ["a value export", `"use client"; export const X = 1; export type Y = 1;`],
+    ["an empty re-export", `"use client"; export {} from "a"; exports.X = 1;`],
+  ])("skips a TypeScript module with %s", (_name, code) => {
+    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.ts")).toBeNull();
   });
 
   it.each([
@@ -225,10 +263,11 @@ describe("isCommonJsClientModule", () => {
     ],
     ["an import statement", `"use client"; import a from "a"; exports.x = a;`],
     ["import.meta", `"use client"; exports.url = import.meta.url;`],
+    ["an empty export in JavaScript", `"use client"; exports.X = 1; export {};`],
     ["a directive after the prologue", `"use strict"; exports.X = 1; "use client";`],
     ["a commented-out directive", `// "use client"\nexports.X = 1;`],
     ["a syntax error", `"use client"; exports.X = ;`],
   ])("skips %s", (_name, code) => {
-    expect(isCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBe(false);
+    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBeNull();
   });
 });

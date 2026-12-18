@@ -432,7 +432,10 @@ import {
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
-import { COMMONJS_SYNTAX_CODE_FILTER, isCommonJsClientModule } from "./plugins/commonjs-syntax.js";
+import {
+  classifyCommonJsClientModule,
+  COMMONJS_SYNTAX_CODE_FILTER,
+} from "./plugins/commonjs-syntax.js";
 import {
   createRequireConditionResolutionPlugin,
   isConditionalRequireScriptModuleId,
@@ -2927,15 +2930,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // file unbundled, where plugin-rsc's CommonJS runner would hand
   // `__importDefault` an ESM shim's namespace (next/script) instead of its
   // default export. Builds bundle those two environments with Rolldown's own
-  // CommonJS interop. A module without module syntax may still be ESM: Node
-  // reads the format from the file (`.mjs`, or `.js` in a "type": "module"
-  // package scope).
+  // CommonJS interop, except for TypeScript whose only module syntax is erased:
+  // Vite's TypeScript transform leaves an empty `export {}` there, and Rolldown
+  // would read the module as ESM. A module without module syntax may still be
+  // ESM: Node reads the format from the file (`.mjs`, or `.js` in a
+  // "type": "module" package scope).
   function isClientReferenceCommonJs(environment: Environment, code: string, id: string): boolean {
+    if (
+      !code.includes("use client") ||
+      !importMetaUrlCapability.isBundledCommonJsDependencyId(id)
+    ) {
+      return false;
+    }
+    const kind = classifyCommonJsClientModule(code, id);
     return (
-      (environment.mode === "dev" || environment.name === "rsc") &&
-      code.includes("use client") &&
-      importMetaUrlCapability.isBundledCommonJsDependencyId(id) &&
-      isCommonJsClientModule(code, id)
+      kind === "erased-module-syntax" ||
+      (kind === "commonjs" && (environment.mode === "dev" || environment.name === "rsc"))
     );
   }
   // vite-plugin-commonjs converts these modules, so the require-condition
@@ -3042,6 +3052,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
           return transformed;
         }
+        // Already classified as CommonJS: the only export a TypeScript one can
+        // have here is the empty `export {}` Vite's transform left for its
+        // erased type imports, so its facade stays.
+        if (clientReferenceCommonJs) return transformed;
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
         return stripped === undefined ? transformed : { ...transformed, code: stripped };
       });
