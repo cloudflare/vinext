@@ -235,6 +235,38 @@ describe("next/legacy/image layout markup matches Next.js", () => {
     }
   });
 
+  // Next.js's legacy getWidths and generateImgAttrs: a responsive image offers
+  // the device sizes as `w` candidates with `sizes="100vw"` (the device and
+  // image sizes down to the smallest vw share with `sizes`), and its src is
+  // the largest, in the image and its fallback alike.
+  it("sizes a local responsive image's srcSet by the legacy widths", () => {
+    const optimized = (w: number) => `/_next/image?url=%2Fphoto.jpg&amp;w=${w}&amp;q=75`;
+    const deviceSizes = [640, 750, 828, 1080, 1200, 1920, 2048, 3840];
+    const imageSizes = [32, 48, 64, 96, 128, 256, 384];
+    const cases = [
+      { props: {}, widths: deviceSizes, sizes: "100vw" },
+      { props: { sizes: "50vw" }, widths: [384, ...deviceSizes], sizes: "50vw" },
+      { props: { sizes: "(min-width: 640px) 640px" }, widths: [...imageSizes, ...deviceSizes] },
+    ];
+    for (const { props, widths, sizes } of cases) {
+      const [image, fallback] = images(render({ layout: "responsive", ...props }));
+      const srcSet = widths.map((w) => `${optimized(w)} ${w}w`).join(", ");
+      for (const tag of [image, fallback]) {
+        expect(attr(tag, "srcSet")).toBe(srcSet);
+        expect(attr(tag, "src")).toBe(optimized(3840));
+        expect(attr(tag, "sizes")).toBe(sizes ?? props.sizes);
+      }
+    }
+    // The legacy default loader serves an SVG as-is for every width.
+    const [svg, svgFallback] = images(render({ layout: "responsive", src: "/icon.svg" }));
+    const svgSrcSet = deviceSizes.map((w) => `/icon.svg ${w}w`).join(", ");
+    for (const tag of [svg, svgFallback]) {
+      expect(attr(tag, "srcSet")).toBe(svgSrcSet);
+      expect(attr(tag, "src")).toBe("/icon.svg");
+      expect(attr(tag, "sizes")).toBe("100vw");
+    }
+  });
+
   // Next.js: `let layout = sizes ? 'responsive' : 'intrinsic'`
   it("defaults to intrinsic", () => {
     expect(attr(images(render({}))[0], "data-nimg")).toBe("intrinsic");

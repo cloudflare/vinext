@@ -597,10 +597,20 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   const unoptimizedSvg = skipOptimization && !legacySvg;
   const unoptimizedSrc = unoptimizedSvg ? overrideSrc || withDeploymentId(src) : src;
 
+  // A responsive legacy image takes Next.js's legacy srcSet widths as `w`
+  // candidates, with the largest as its src (generateImgAttrs in
+  // packages/next/src/client/legacy/image.tsx). The legacy default loader
+  // serves an SVG as-is for every width.
+  const legacyLoad = (w: number) =>
+    skipOptimization ? src : imageOptimizationUrl(src, w, imgQuality);
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
-  const optimizedAttributes =
-    (fill || imgWidth) && !skipOptimization
+  const optimizedAttributes = legacyWidths?.length
+    ? {
+        src: legacyLoad(legacyWidths[legacyWidths.length - 1]),
+        srcSet: legacyWidths.map((w) => `${legacyLoad(w)} ${w}w`).join(", "),
+      }
+    : (fill || imgWidth) && !skipOptimization
       ? generateImageAttributes(src, fill ? undefined : imgWidth, imgQuality, sizes)
       : undefined;
   const srcSet = optimizedAttributes
@@ -613,11 +623,12 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
 
   // The main `src` also goes through the optimization endpoint. Use the
   // declared width (or the first responsive width as fallback).
-  const optimizedSrc = skipOptimization
-    ? unoptimizedSrc
-    : optimizedAttributes
-      ? optimizedAttributes.src
-      : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
+  const optimizedSrc =
+    skipOptimization && !legacyWidths?.length
+      ? unoptimizedSrc
+      : optimizedAttributes
+        ? optimizedAttributes.src
+        : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
 
   // Blur placeholder: show a low-quality background while the image loads.
   // Sanitize blurDataURL to prevent CSS injection via crafted data URLs.
@@ -632,7 +643,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         }
       : undefined;
 
-  const imageSizes = unoptimizedSvg ? undefined : (sizes ?? (fill ? "100vw" : undefined));
+  const imageSizes = unoptimizedSvg
+    ? undefined
+    : (sizes ?? (fill || legacyWidths?.length ? "100vw" : undefined));
   preloadImageResource({
     shouldPreload,
     src: optimizedSrc,
