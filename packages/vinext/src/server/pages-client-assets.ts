@@ -21,7 +21,7 @@ export type PagesClientAssets = {
   /**
    * App Router: the stylesheets @vitejs/plugin-rsc links for each server
    * module, by its path from the root (its `serverResources`), for the route's
-   * stylesheet hints (see app-route-stylesheet-hints.ts).
+   * stylesheets (see app-route-stylesheets.ts).
    */
   routeStylesheets?: Record<string, string[]>;
   /** next.config crossOrigin, defaulting to anonymous for Vite's CORS-fetched assets. */

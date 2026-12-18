@@ -15,7 +15,7 @@ import type { MetadataFileRoute } from "../server/metadata-routes.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
 
 const routeStylesheetHintsPath = resolveEntryPath(
-  "../server/app-route-stylesheet-hints.js",
+  "../server/app-route-stylesheets.js",
   import.meta.url,
 );
 
@@ -77,7 +77,7 @@ type BuildAppRscManifestCodeOptions = {
    * Production builds only: the key a module's stylesheets are listed under in
    * the build's `routeStylesheets` (plugin-rsc's `serverResources` key). Each
    * lazily loaded route module records its key as it loads, for the route's
-   * stylesheet hints (see server/app-route-stylesheet-hints.ts).
+   * stylesheets (see server/app-route-stylesheets.ts).
    */
   stylesheetKey?: ((filePath: string) => string) | null;
 };

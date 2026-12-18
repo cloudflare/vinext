@@ -52,10 +52,8 @@ import {
 import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
 import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
-import {
-  collectRouteModuleStylesheets,
-  RouteStylesheetHints,
-} from "./app-route-stylesheet-hints.js";
+import { RouteStylesheets } from "vinext/shims/route-stylesheets";
+import { collectRouteModuleStylesheets } from "./app-route-stylesheets.js";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
 import { createInlineScriptTag, escapeHtmlAttr } from "./html.js";
@@ -321,7 +319,7 @@ type BuildAppPageRouteElementOptions<
   routeFonts?: AppRouteFonts | null;
   /**
    * The modules the page entry renders (the page, and a sibling intercept's
-   * layouts above it), for the route's stylesheet hints.
+   * layouts above it), for the route's stylesheets.
    */
   pageStylesheetModules?: readonly unknown[] | null;
   scriptNonce?: string;
@@ -1722,7 +1720,7 @@ export function buildAppPageElements<
   }
 
   // The modules each slot entry renders, root first, for the route's
-  // stylesheet hints.
+  // stylesheets (see shims/route-stylesheets.tsx).
   const slotStylesheetModules: unknown[] = [];
   for (const slotPlan of segmentPlan.slots) {
     const {
@@ -2720,7 +2718,7 @@ export function buildAppPageElements<
       <Slot id={routeHeadId} />
       {options.routeFonts ? <RouteFontsInsertion {...options.routeFonts} /> : null}
       {/* Always rendered, so the fragment's children keep their positions. */}
-      <RouteStylesheetHints hrefs={routeStylesheetHrefs} />
+      <RouteStylesheets hrefs={routeStylesheetHrefs} />
       {routeChildren}
       {createAppPageStreamingMetadataBody(streamingMetadataBodyId)}
     </>

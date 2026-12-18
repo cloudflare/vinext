@@ -174,7 +174,7 @@ type AppRouterConfig = {
   devFontOwners?: boolean;
   /**
    * Production builds only: the key a route module's stylesheets are listed
-   * under in the build's `routeStylesheets`, for the route's stylesheet hints.
+   * under in the build's `routeStylesheets`, for the route's stylesheets.
    */
   stylesheetKey?: ((filePath: string) => string) | null;
   redirects?: NextRedirect[];

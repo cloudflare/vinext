@@ -1,5 +1,5 @@
 import type { Plugin } from "vite";
-import { globalStylesheetChunkName } from "../build/client-build-config.js";
+import { globalStylesheetChunkName, isEmittedStylesheet } from "../build/client-build-config.js";
 
 type BundleChunk = {
   type: "chunk";
@@ -15,24 +15,91 @@ function isGlobalStylesheetChunk(chunk: BundleChunk): boolean {
   );
 }
 
-function orderGlobalStylesheetsFirst(bundle: Record<string, { type: string }>): void {
-  const globalCssByChunk = new Map<string, readonly string[]>();
+/**
+ * The order the chunk's stylesheets run in, its own and the global ones it
+ * imports, by module id: imports before importers, in import order.
+ */
+function stylesheetExecutionOrder(
+  chunk: BundleChunk,
+  globalStylesheetIds: ReadonlySet<string>,
+  importedIds: (moduleId: string) => readonly string[],
+): Map<string, number> {
+  const chunkModules = new Set(chunk.moduleIds);
+  const order = new Map<string, number>();
+  const visited = new Set<string>();
+  const visit = (moduleId: string) => {
+    if (visited.has(moduleId)) return;
+    visited.add(moduleId);
+    if (globalStylesheetIds.has(moduleId)) {
+      order.set(moduleId, order.size);
+      return;
+    }
+    // Only this chunk's own modules decide where its stylesheets go.
+    if (!chunkModules.has(moduleId)) return;
+    for (const dependency of importedIds(moduleId)) visit(dependency);
+    if (isEmittedStylesheet(moduleId)) order.set(moduleId, order.size);
+  };
+  // Walk from the modules nothing else in the chunk imports, so a stylesheet
+  // is numbered where its importer runs it, not where the chunk lists it.
+  const imported = new Set<string>();
+  for (const moduleId of chunk.moduleIds) {
+    for (const dependency of importedIds(moduleId)) imported.add(dependency);
+  }
+  for (const moduleId of chunk.moduleIds) {
+    if (!imported.has(moduleId)) visit(moduleId);
+  }
+  // Modules only a cycle reaches.
+  for (const moduleId of chunk.moduleIds) visit(moduleId);
+  return order;
+}
+
+function orderGlobalStylesheets(
+  bundle: Record<string, { type: string }>,
+  importedIds: (moduleId: string) => readonly string[],
+): void {
+  const globalChunks = new Map<string, BundleChunk>();
+  const globalStylesheetIds = new Set<string>();
   for (const [fileName, output] of Object.entries(bundle)) {
     if (output.type !== "chunk") continue;
     const chunk = output as unknown as BundleChunk;
     if (!chunk.viteMetadata || !isGlobalStylesheetChunk(chunk)) continue;
-    globalCssByChunk.set(fileName, [...chunk.viteMetadata.importedCss]);
+    globalChunks.set(fileName, chunk);
+    for (const moduleId of chunk.moduleIds) globalStylesheetIds.add(moduleId);
   }
-  if (globalCssByChunk.size === 0) return;
+  if (globalChunks.size === 0) return;
 
   for (const output of Object.values(bundle)) {
     if (output.type !== "chunk") continue;
     const chunk = output as unknown as BundleChunk;
     const metadata = chunk.viteMetadata;
     if (!metadata) continue;
-    const globalCss = chunk.imports.flatMap((file) => globalCssByChunk.get(file) ?? []);
-    if (globalCss.length === 0) continue;
-    const ordered = [...globalCss, ...metadata.importedCss];
+    const imported = chunk.imports.filter((file) => globalChunks.has(file));
+    if (imported.length === 0) continue;
+
+    const order = stylesheetExecutionOrder(chunk, globalStylesheetIds, importedIds);
+    let firstOwn = Number.POSITIVE_INFINITY;
+    for (const moduleId of chunk.moduleIds) {
+      firstOwn = Math.min(firstOwn, order.get(moduleId) ?? Number.POSITIVE_INFINITY);
+    }
+    const placed = imported.map((file) => {
+      const globalChunk = globalChunks.get(file)!;
+      let position = Number.POSITIVE_INFINITY;
+      for (const moduleId of globalChunk.moduleIds) {
+        position = Math.min(position, order.get(moduleId) ?? Number.POSITIVE_INFINITY);
+      }
+      return { css: [...(globalChunk.viteMetadata?.importedCss ?? [])], position };
+    });
+    placed.sort((a, b) => a.position - b.position);
+    // A global stylesheet the chunk runs before any of its own goes ahead of
+    // the chunk's CSS; one it runs after them goes after it, as Vite already
+    // places it. One whose import isn't found goes ahead.
+    const isAfter = (entry: { position: number }) =>
+      Number.isFinite(entry.position) && entry.position > firstOwn;
+    const ordered = [
+      ...placed.filter((entry) => !isAfter(entry)).flatMap((entry) => entry.css),
+      ...metadata.importedCss,
+      ...placed.filter(isAfter).flatMap((entry) => entry.css),
+    ];
     metadata.importedCss.clear();
     for (const file of ordered) metadata.importedCss.add(file);
   }
@@ -50,8 +117,8 @@ function sameSource(a: string | Uint8Array, b: string | Uint8Array): boolean {
 }
 
 /**
- * Keeps a chunk's global stylesheets ahead of its own CSS, and writes a global
- * stylesheet the RSC and client builds both emit once.
+ * Keeps a chunk's global stylesheets in their import order around its own
+ * CSS, and writes a global stylesheet the RSC and client builds both emit once.
  *
  * App Router builds give each global stylesheet a chunk of its own (see
  * `globalStylesheetChunkName`). That chunk has no JavaScript, so Vite removes
@@ -59,9 +126,10 @@ function sameSource(a: string | Uint8Array, b: string | Uint8Array): boolean {
  * after the importer's own CSS. A layout that imports `./global.css` and then
  * `./layout.module.css` would then link the CSS module first and the global
  * stylesheet after it, which reverses their cascade. This runs before Vite's
- * removal and puts the stylesheets of the chunks it imports first, in import
- * order, as Vite already orders the CSS of a chunk's imported chunks before its
- * own when it preloads a dynamic import.
+ * removal and puts a global stylesheet the chunk runs before its own CSS ahead
+ * of that CSS, and leaves one it runs after it there. The chunk's own CSS is a
+ * single file, so a global stylesheet imported between two of its own goes
+ * after them all.
  *
  * @vitejs/plugin-rsc copies the RSC build's stylesheets into the client
  * output as the client build ends. A global stylesheet that a server component
@@ -92,7 +160,10 @@ export function createGlobalStylesheetChunksPlugin(): Plugin {
     generateBundle: {
       order: "pre",
       handler(_options, bundle) {
-        orderGlobalStylesheetsFirst(bundle);
+        orderGlobalStylesheets(
+          bundle,
+          (moduleId) => this.getModuleInfo(moduleId)?.importedIds ?? [],
+        );
 
         if (this.environment.name === "rsc") {
           rscStylesheets = new Map();

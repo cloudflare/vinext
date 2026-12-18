@@ -420,11 +420,21 @@ export function findUnsupportedClientOutputFileNames(
 // the `.module.<lang>` files it scopes as CSS modules (its `cssModuleRE`).
 const STYLESHEET_ID_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
 const CSS_MODULE_ID_RE = /\.module\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
+// The queries with which Vite's CSS plugin emits no stylesheet: its
+// `SPECIAL_QUERY_RE` (`?raw`, `?url`, workers), `?inline` and CommonJS proxies.
+const NON_STYLESHEET_QUERY_RE = /[?&](?:worker|sharedworker|raw|url|inline|commonjs-proxy)\b/;
+
+/** Whether Vite emits the module as a stylesheet (a CSS module or a global one). */
+export function isEmittedStylesheet(moduleId: string): boolean {
+  if (moduleId.includes("\0") || NON_STYLESHEET_QUERY_RE.test(moduleId)) return false;
+  const [filePath = moduleId] = moduleId.split("?", 1);
+  return STYLESHEET_ID_RE.test(filePath);
+}
 
 /**
  * Chunk name for a global (non-module) stylesheet, or null for any other
- * module. Ids with a query (`?inline`, `?url`, `?raw`, …) are not stylesheet
- * imports and are left alone.
+ * module. A stylesheet imported with a query keeps its own chunk, unless the
+ * query makes Vite emit no stylesheet for it (`?inline`, `?url`, `?raw`, …).
  *
  * App Router builds give each global stylesheet a chunk of its own in both the
  * RSC and the client build. Vite then emits it as a CSS file of its own, named
@@ -433,14 +443,15 @@ const CSS_MODULE_ID_RE = /\.module\.(?:css|less|sass|scss|styl|stylus|pcss|postc
  * both builds. The browser then loads it once, where the route first linked it:
  * React dedupes `<link rel="stylesheet">` resources by href, and so does Vite's
  * preload helper for stylesheets already in the document (the route's
- * stylesheet hints put them there before a client render loads any chunk; see
- * server/app-route-stylesheet-hints.ts). Bundled with other CSS, each build's
+ * RouteStylesheets links them before a client render loads any chunk; see
+ * shims/route-stylesheets.tsx). Bundled with other CSS, each build's
  * copy has a different hash, and the copy a dynamic chunk appends at the end of
  * `<head>` overrides the CSS modules linked before it.
  */
 export function globalStylesheetChunkName(moduleId: string): string | null {
-  if (moduleId.includes("?") || moduleId.includes("\0")) return null;
-  if (!STYLESHEET_ID_RE.test(moduleId) || CSS_MODULE_ID_RE.test(moduleId)) return null;
+  if (!isEmittedStylesheet(moduleId)) return null;
+  const [filePath = moduleId] = moduleId.split("?", 1);
+  if (CSS_MODULE_ID_RE.test(filePath)) return null;
   const hash = createHash("sha256").update(toSlash(moduleId)).digest("hex").slice(0, 12);
   return `global-css-${hash}`;
 }

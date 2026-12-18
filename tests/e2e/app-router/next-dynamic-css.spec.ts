@@ -117,6 +117,30 @@ test.describe("next-dynamic-css (vinext)", () => {
     await expect(page.locator("#b")).toHaveCSS("color", "rgb(0, 0, 255)");
   });
 
+  test("keeps a global stylesheet imported after a CSS module after it", async ({ page }) => {
+    // Stylesheets apply in import order, so c-global.css overrides c.module.css.
+    await page.goto(`${baseUrl}/c`);
+    await expect(page.locator("#c")).toHaveText("Hello C");
+    await expect(page.locator("#c")).toHaveCSS("color", "rgb(255, 0, 0)");
+  });
+
+  test("applies a prefetched route's stylesheets only once it renders", async ({ page }) => {
+    const prefetched = page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/d" && response.ok(),
+    );
+    await page.goto(`${baseUrl}/a`);
+    await waitForAppRouterHydration(page);
+    await (await prefetched).finished();
+    await page.hover("#to-d");
+    // Give a decoded prefetch time to touch the document.
+    await page.waitForTimeout(500);
+    await expect(page.locator("body")).not.toHaveCSS("background-color", "rgb(1, 2, 3)");
+
+    await page.click("#to-d");
+    await expect(page.locator("#d")).toHaveText("Hello D");
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(1, 2, 3)");
+  });
+
   test("requests no missing assets", async ({ page }) => {
     const failed: string[] = [];
     page.on("response", (response) => {

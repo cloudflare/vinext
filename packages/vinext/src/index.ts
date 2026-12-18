@@ -2726,7 +2726,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   /**
    * The stylesheets plugin-rsc links for each server module (its assets
    * manifest's `serverResources`, complete once the client build has
-   * generated its bundle), for the App Router's route stylesheet hints.
+   * generated its bundle), for the App Router's route stylesheets (see server/app-route-stylesheets.ts).
    */
   async function collectRouteStylesheets(
     config: Pick<ResolvedConfig, "command" | "plugins">,
@@ -10467,10 +10467,12 @@ export const loadServerActionClient = ${
       }),
     );
     plugins.push(createScanBuildCssPlugin());
+    // The RSC and client environments split global stylesheets into chunks
+    // of their own whichever way @vitejs/plugin-rsc is registered.
+    plugins.push(createGlobalStylesheetChunksPlugin());
   }
   if (rscPluginPromise) {
     plugins.push(createRscReferenceValidationNormalizerPlugin());
-    plugins.push(createGlobalStylesheetChunksPlugin());
     plugins.push(
       createRscClientReferenceLoadersPlugin({
         onClientReferenceModules(modules) {

@@ -6786,13 +6786,19 @@ describe("globalStylesheetChunkName", () => {
     expect(globalStylesheetChunkName("/app/page/global.css")).toBe(name);
     expect(globalStylesheetChunkName("/app/page/global2.css")).not.toBe(name);
     expect(globalStylesheetChunkName("/app/styles.scss")).toMatch(/^global-css-/);
+    // Vite still emits a stylesheet imported with any other query.
+    const themed = globalStylesheetChunkName("/app/page/global.css?theme=dark");
+    expect(themed).toMatch(/^global-css-/);
+    expect(themed).not.toBe(name);
   });
 
-  it("leaves CSS modules, queried ids and other modules alone", () => {
+  it("leaves CSS modules, non-emitting queries and other modules alone", () => {
     expect(globalStylesheetChunkName("/app/page/server.module.css")).toBeNull();
     expect(globalStylesheetChunkName("/app/page/styles.module.scss")).toBeNull();
+    expect(globalStylesheetChunkName("/app/page/server.module.css?theme=dark")).toBeNull();
     expect(globalStylesheetChunkName("/app/page/global.css?inline")).toBeNull();
     expect(globalStylesheetChunkName("/app/page/global.css?url")).toBeNull();
+    expect(globalStylesheetChunkName("/app/page/global.css?raw")).toBeNull();
     expect(globalStylesheetChunkName("\0virtual:styles.css")).toBeNull();
     expect(globalStylesheetChunkName("/app/page/page.tsx")).toBeNull();
   });
