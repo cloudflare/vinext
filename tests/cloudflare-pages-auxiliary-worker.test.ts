@@ -8,7 +8,10 @@
  * fixture has no `"type": "module"`, so vinext pins its own server output with
  * a `package.json`, which must not land in the auxiliary Worker's output either.
  * In dev, the auxiliary Worker's entry must not get the CDN adapter's exports.
- * Without an `ssr` environment vinext doesn't guess the entry Worker: it warns.
+ * Without `viteEnvironment`, the entry Worker's environment is named after its
+ * Worker (`vinext-cf-pages-auxiliary-worker` in the fixture's wrangler.jsonc),
+ * and a user-defined `ssr` environment beside it isn't vinext's. When the
+ * config doesn't say which Worker is the entry, vinext warns instead of guessing.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -49,9 +52,9 @@ async function loadCloudflarePlugin(root: string): Promise<CloudflarePluginFacto
 
 describe("Pages Router with a Cloudflare auxiliary Worker", () => {
   const roots: string[] = [];
-  let server: ViteDevServer | undefined;
+  const servers: ViteDevServer[] = [];
   afterAll(async () => {
-    await server?.close();
+    for (const server of servers) await server.close();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -64,7 +67,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
     );
     roots.push(root);
     const cloudflare = await loadCloudflarePlugin(root);
-    server = await createServer({
+    const server = await createServer({
       root,
       configFile: false,
       plugins: [
@@ -79,6 +82,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
       server: { host: "127.0.0.1", port: 0 },
       logLevel: "silent",
     });
+    servers.push(server);
 
     const aux = await server.environments.aux_worker!.transformRequest(CLOUDFLARE_WORKER_ENTRY);
     expect(aux?.code).toBeDefined();
@@ -86,6 +90,52 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
 
     const entry = await server.environments.ssr!.transformRequest(CLOUDFLARE_WORKER_ENTRY);
     expect(entry?.code).toMatch(/VinextCachedResponse/);
+  }, 180_000);
+
+  it("finds the entry Worker by its Worker name beside a user-defined ssr environment", async () => {
+    const root = await createIsolatedFixture(
+      FIXTURE_DIR,
+      "vinext-cf-pages-aux-worker-named-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    roots.push(root);
+    const cloudflare = await loadCloudflarePlugin(root);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let server: ViteDevServer;
+    try {
+      server = await createServer({
+        root,
+        configFile: false,
+        // An environment of the app's own, not a Worker.
+        environments: { ssr: {} },
+        plugins: [
+          vinext({ appDir: root, cache: { cdn: workersCacheCdnAdapter() } }),
+          cloudflare({
+            inspectorPort: false,
+            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+          }),
+          sourceVinextWorkerDeps(),
+        ],
+        server: { host: "127.0.0.1", port: 0 },
+        logLevel: "silent",
+      });
+      servers.push(server);
+      expect(warn).not.toHaveBeenCalledWith(
+        expect.stringContaining("Cloudflare Worker environments"),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+
+    const entry =
+      await server.environments.vinext_cf_pages_auxiliary_worker!.transformRequest(
+        CLOUDFLARE_WORKER_ENTRY,
+      );
+    expect(entry?.code).toMatch(/VinextCachedResponse/);
+    const aux = await server.environments.aux_worker!.transformRequest(CLOUDFLARE_WORKER_ENTRY);
+    expect(aux?.code).toBeDefined();
+    expect(aux!.code).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
   }, 180_000);
 
   it("keeps vinext's entries, runtime and manifests out of the auxiliary Worker", async () => {
@@ -146,6 +196,49 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
     );
   }, 240_000);
 
+  it("builds vinext's server into the Worker named in wrangler.jsonc, not a user-defined ssr environment", async () => {
+    const root = await createIsolatedFixture(
+      FIXTURE_DIR,
+      "vinext-cf-pages-aux-worker-named-build-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    roots.push(root);
+    const cloudflare = await loadCloudflarePlugin(root);
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      environments: { ssr: {} },
+      plugins: [
+        vinext({ appDir: root, cache: { cdn: workersCacheCdnAdapter() } }),
+        cloudflare({
+          inspectorPort: false,
+          auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+        }),
+      ],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+
+    const workerDir = path.join(root, "dist/vinext_cf_pages_auxiliary_worker");
+    const workerFiles = listFiles(workerDir);
+    expect(workerFiles).toEqual(
+      expect.arrayContaining([
+        "__vinext_cacheability_manifest.js",
+        "vinext-server.json",
+        expect.stringMatching(/^_virtual_vinext-request-stage-.*\.js$/),
+        expect.stringMatching(/^_virtual_vinext-response-stage-.*\.js$/),
+      ]),
+    );
+    const workerEntry = workerFiles.find((file) => /^index\.m?js$/.test(file));
+    expect(fs.readFileSync(path.join(workerDir, workerEntry!), "utf8")).toMatch(
+      /VinextCachedResponse/,
+    );
+    expect(
+      listFiles(path.join(root, "dist/aux_worker")).filter((file) => /vinext/i.test(file)),
+    ).toEqual([]);
+  }, 240_000);
+
   it("keeps vinext's server in the ssr Worker beside an auxiliary Worker named rsc", async () => {
     const root = await createIsolatedFixture(
       FIXTURE_DIR,
@@ -188,7 +281,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
     );
   }, 240_000);
 
-  it("warns instead of guessing the entry Worker when there is no ssr environment", async () => {
+  it("warns instead of guessing when the entry Worker is renamed to something other than ssr", async () => {
     const root = await createIsolatedFixture(
       FIXTURE_DIR,
       "vinext-cf-pages-aux-worker-warn-",
@@ -207,6 +300,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
             vinext({ appDir: root }),
             cloudflare({
               inspectorPort: false,
+              viteEnvironment: { name: "worker" },
               auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
             }),
           ],

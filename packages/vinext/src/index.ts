@@ -464,6 +464,7 @@ import {
   isServerEnvironment,
   serverEnvironmentNames,
 } from "./plugins/environment.js";
+import { readCloudflareEntryWorkerConfig } from "./plugins/cloudflare-entry-worker.js";
 import {
   BUILD_VALUES_MODULE,
   buildValuesModuleSource,
@@ -2317,17 +2318,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let hasCloudflarePlugin = false;
   let matchedMultiStageOutput: VinextMultiStageOutput | undefined;
   let selectedMultiStageOutput: VinextMultiStageOutput | undefined;
-  // The Pages Router's Cloudflare Worker environment, `ssr` (set with
-  // `cloudflare({ viteEnvironment: { name: "ssr" } })`), once every plugin's
-  // `config` hook has run. `undefined` without the Cloudflare plugin, without
-  // an `ssr` environment, or beside an `rsc` one (see
-  // `findPagesCloudflareServerEnvironment`).
+  // The Pages Router's Cloudflare entry Worker environment, once every
+  // plugin's `config` hook has run: the one named after the entry Worker, or
+  // `ssr` (set with `cloudflare({ viteEnvironment: { name: "ssr" } })`).
+  // `undefined` without the Cloudflare plugin or when the config doesn't say
+  // (see `findPagesCloudflareServerEnvironment`).
   let pagesCloudflareWorkerEnvironmentName: string | undefined;
   // Whether a server environment bundles vinext's server: `rsc` for the App
-  // Router; for the Pages Router, the Cloudflare `ssr` Worker environment when
-  // it can be told apart, else every server environment (Vite's `ssr`,
-  // Nitro's). Auxiliary
-  // Workers are server environments too, but must keep only their own code.
+  // Router; for the Pages Router, the Cloudflare entry Worker's environment
+  // when it can be told apart, else every server environment (Vite's `ssr`,
+  // Nitro's). Auxiliary Workers are server environments too, but must keep
+  // only their own code.
   const isVinextServerEnvironment = (environment: {
     config: { consumer?: string };
     name: string;
@@ -6861,8 +6862,9 @@ export const loadServerActionClient = ${
       // the App handler when a custom Worker entry owns index.js.
       // @cloudflare/vite-plugin 1.x and the 2.0 betas enabled it for the entry
       // Worker; 2.0 (from rc.9) no longer does, so vinext sets it itself. Only the
-      // Worker environment gets it: `rsc` for the App Router, `ssr` (or, when it
-      // can't be told apart, every server environment) for the Pages Router. An
+      // Worker environment gets it: `rsc` for the App Router, the entry Worker's
+      // (or, when it can't be told apart, every server environment) for the
+      // Pages Router. An
       // explicit user or plugin choice is kept.
       name: "vinext:cloudflare-worker-manifest",
       apply: "build",
@@ -6891,13 +6893,16 @@ export const loadServerActionClient = ${
           pagesCloudflareWorkerEnvironmentName = undefined;
           if (!hasCloudflarePlugin || hasAppDir) return;
           const environments = config.environments ?? {};
-          pagesCloudflareWorkerEnvironmentName = findPagesCloudflareServerEnvironment(environments);
+          pagesCloudflareWorkerEnvironmentName = findPagesCloudflareServerEnvironment(
+            environments,
+            readCloudflareEntryWorkerConfig(root),
+          );
           if (pagesCloudflareWorkerEnvironmentName === undefined) {
             const serverNames = serverEnvironmentNames(environments);
             if (serverNames.length > 1) {
               console.warn(
                 `[vinext] The Cloudflare Worker environments ${serverNames.map((name) => JSON.stringify(name)).join(", ")} don't say which one is the Pages Router's entry Worker, so vinext adds its server to all of them, auxiliary Workers included. ` +
-                  'Name the entry Worker\'s environment "ssr" with cloudflare({ viteEnvironment: { name: "ssr" } }), and name no other environment "rsc".',
+                  'Name the entry Worker\'s environment "ssr" with cloudflare({ viteEnvironment: { name: "ssr" } }), keep its config at the project root (wrangler.jsonc, wrangler.json, wrangler.toml with a "name", or cloudflare.config.ts), and name no other environment "rsc".',
               );
             }
           }

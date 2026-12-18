@@ -116,25 +116,47 @@ describe("plugin module utilities", () => {
     expect(isServerEnvironment({ name: "worker", config: { consumer: "client" } })).toBe(false);
   });
 
-  it("takes only an unambiguous ssr environment as the Pages Router's Cloudflare Worker", () => {
-    // `cloudflare({ viteEnvironment: { name: "ssr" } })` names the entry
-    // Worker's environment; auxiliary Workers' are named after them.
-    expect(findPagesCloudflareServerEnvironment({ client: {}, ssr: {}, aux_worker: {} })).toBe(
-      "ssr",
+  it("finds the Pages Router's Cloudflare entry Worker from its name or the ssr environment", () => {
+    const named = { workerEnvironmentName: "my_app", isAtRoot: true };
+    const notRead = { workerEnvironmentName: undefined, isAtRoot: false };
+    const cloudflareConfig = { workerEnvironmentName: undefined, isAtRoot: true };
+    // The environment named after the entry Worker is the entry Worker, even
+    // beside a user-defined `ssr` environment or an auxiliary Worker named `ssr`.
+    expect(findPagesCloudflareServerEnvironment({ client: {}, my_app: {}, ssr: {} }, named)).toBe(
+      "my_app",
     );
-    expect(findPagesCloudflareServerEnvironment({ client: {}, ssr: {} })).toBe("ssr");
-    // Beside `rsc`, `ssr` may be the child of an `rsc` entry Worker
-    // (`childEnvironments: ["ssr"]`) or the entry Worker beside an auxiliary
-    // Worker named `rsc`: nothing is guessed.
-    expect(findPagesCloudflareServerEnvironment({ client: {}, rsc: {}, ssr: {} })).toBeUndefined();
-    expect(findPagesCloudflareServerEnvironment({ client: {}, rsc: {} })).toBeUndefined();
-    // Without `ssr`, nothing is guessed from the plugin's other defaults.
     expect(
-      findPagesCloudflareServerEnvironment({ client: {}, my_app: {}, aux_worker: {} }),
+      findPagesCloudflareServerEnvironment({ client: {}, my_app: {}, aux_worker: {} }, named),
+    ).toBe("my_app");
+    // Without one, the entry Worker was renamed: `ssr` is the documented name.
+    expect(
+      findPagesCloudflareServerEnvironment({ client: {}, ssr: {}, aux_worker: {} }, named),
+    ).toBe("ssr");
+    expect(
+      findPagesCloudflareServerEnvironment(
+        { client: {}, ssr: {}, aux_worker: {} },
+        cloudflareConfig,
+      ),
+    ).toBe("ssr");
+    // Beside `rsc`, `ssr` may be the child of an `rsc` entry Worker or the entry
+    // Worker beside an auxiliary Worker named `rsc`: nothing is guessed.
+    expect(
+      findPagesCloudflareServerEnvironment({ client: {}, rsc: {}, ssr: {} }, named),
     ).toBeUndefined();
-    expect(findPagesCloudflareServerEnvironment({ client: {}, my_app: {} })).toBeUndefined();
+    // When vinext can't read the entry Worker's config (a `configPath`, an
+    // inline `config`), a user-defined `ssr` could sit beside it.
     expect(
-      findPagesCloudflareServerEnvironment({ client: {}, ssr: { consumer: "client" } }),
+      findPagesCloudflareServerEnvironment({ client: {}, ssr: {}, aux_worker: {} }, notRead),
+    ).toBeUndefined();
+    // A renamed entry Worker that isn't `ssr` isn't guessed either.
+    expect(
+      findPagesCloudflareServerEnvironment({ client: {}, worker: {}, aux_worker: {} }, named),
+    ).toBeUndefined();
+    expect(
+      findPagesCloudflareServerEnvironment(
+        { client: {}, my_app: { consumer: "client" }, ssr: { consumer: "client" } },
+        named,
+      ),
     ).toBeUndefined();
   });
 });

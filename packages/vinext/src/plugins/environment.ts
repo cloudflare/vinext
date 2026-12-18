@@ -22,22 +22,56 @@ export function serverEnvironmentNames(
 }
 
 /**
+ * The environment name `@cloudflare/vite-plugin` gives a Worker without a
+ * `viteEnvironment.name`: its Worker name, with `-` replaced by `_`.
+ */
+export function workerNameToEnvironmentName(workerName: string): string {
+  return workerName.replaceAll("-", "_");
+}
+
+/** What the project root says about the Cloudflare entry Worker. */
+export type CloudflareEntryWorkerConfig = {
+  /**
+   * The environment named after the entry Worker's name, from the root
+   * Wrangler config, when it has one.
+   */
+  workerEnvironmentName: string | undefined;
+  /**
+   * Whether the entry Worker's config is at the project root (a Wrangler
+   * config with a `name`, or `cloudflare.config.ts`). Otherwise it comes from
+   * `configPath` or an inline `config`, which vinext can't read.
+   */
+  isAtRoot: boolean;
+};
+
+/**
  * The environment that bundles the Pages Router's server in a Cloudflare
- * build: `ssr`, which the entry Worker gets from the documented
- * `cloudflare({ viteEnvironment: { name: "ssr" } })` (what `vinext init`
- * writes), as the App Router's is `rsc`. Auxiliary Workers' environments are
- * named after their Workers, so they keep only their own code.
+ * build, found from what the Cloudflare plugin documents: the entry Worker's
+ * environment is its `viteEnvironment.name`, or else its Worker name.
+ * Auxiliary Workers' environments are named after their own Workers.
  *
- * Returns `undefined` when there is no `ssr` environment, or when there is
- * also an `rsc` one: `rsc` may be the entry Worker with `ssr` as its child
- * (the App Router layout, `viteEnvironment: { name: "rsc", childEnvironments:
- * ["ssr"] }`) or an auxiliary Worker named `rsc`, and the environments don't
- * say which. vinext then keeps adding its server output to every server
- * environment rather than guess.
+ * 1. An environment named after the entry Worker is the entry Worker.
+ * 2. Otherwise the entry Worker's environment was renamed, and `ssr` is the
+ *    name vinext documents for it (`cloudflare({ viteEnvironment: { name:
+ *    "ssr" } })`, what `vinext init` writes), as the App Router's is `rsc`.
+ *    Only when the entry Worker's config is at the project root, so vinext
+ *    knows its name, and without an `rsc` environment: `rsc` beside `ssr` may
+ *    be the entry Worker with `ssr` as its child (the App Router layout) or an
+ *    auxiliary Worker named `rsc`.
+ *
+ * Returns `undefined` when neither applies. vinext then keeps adding its
+ * server to every server environment, as before, rather than guess.
  */
 export function findPagesCloudflareServerEnvironment(
   environments: Readonly<Record<string, EnvironmentOptionsLike | undefined>>,
+  entryWorker: CloudflareEntryWorkerConfig,
 ): string | undefined {
   const serverNames = serverEnvironmentNames(environments);
-  return serverNames.includes("ssr") && !serverNames.includes("rsc") ? "ssr" : undefined;
+  const { workerEnvironmentName } = entryWorker;
+  if (workerEnvironmentName !== undefined && serverNames.includes(workerEnvironmentName)) {
+    return workerEnvironmentName;
+  }
+  return entryWorker.isAtRoot && serverNames.includes("ssr") && !serverNames.includes("rsc")
+    ? "ssr"
+    : undefined;
 }
