@@ -26,8 +26,12 @@ export type PagesStyleRegistry = {
   /** Wrap a Pages tree so its styled-jsx elements register in this render. */
   wrap(element: ReactNode): ReactElement;
   /**
-   * The `<style>` elements registered so far, emptying the registry. Mirrors
-   * `jsxStyleRegistry.styles({ nonce }); jsxStyleRegistry.flush()`.
+   * The `<style>` elements registered since the last flush, emptying the
+   * registry. Mirrors `jsxStyleRegistry.styles({ nonce }); jsxStyleRegistry.flush()`,
+   * except that a style ID already emitted in this render is never emitted
+   * again: Next.js reads the registry once, after the whole body rendered, so
+   * each ID appears once, and styled-jsx's client (`selectFromServer()`)
+   * expects one `<style id="__jsx-…">` per ID.
    */
   flushStyles(nonce?: string): ReactElement[];
   /** The same, as the HTML styled-jsx's `<style>` elements render to. */
@@ -39,26 +43,36 @@ export function createPagesStyleRegistry(
 ): PagesStyleRegistry | null {
   if (!context) return null;
   const collector: StyledJsxCollector = { registry: null };
+  const emittedIds = new Set<string>();
+  const takeRules = (): Array<[string, string]> => {
+    const registry = collector.registry;
+    if (!registry) return [];
+    // `cssRules()` leaves out empty rules, as `styles()` does.
+    const rules = registry.cssRules().filter(([id]) => !emittedIds.has(id));
+    registry.flush();
+    for (const [id] of rules) emittedIds.add(id);
+    return rules;
+  };
   return {
     wrap(element) {
       return React.createElement(context.Provider, { value: collector }, element);
     },
     flushStyles(nonce) {
-      const registry = collector.registry;
-      if (!registry) return [];
-      const styles = registry.styles(nonce ? { nonce } : undefined);
-      registry.flush();
-      return styles;
+      // The elements styled-jsx's `styles({ nonce })` renders.
+      return takeRules().map(([id, css]) =>
+        React.createElement("style", {
+          id: `__${id}`,
+          key: `__${id}`,
+          nonce: nonce || undefined,
+          dangerouslySetInnerHTML: { __html: css },
+        }),
+      );
     },
     flushStylesHTML(nonce) {
-      const registry = collector.registry;
-      if (!registry) return "";
-      const rules = registry.cssRules();
-      registry.flush();
       // styled-jsx's `styles()` renders `<style id="__<id>" nonce>` with the
       // rules as raw inner HTML (`dangerouslySetInnerHTML`).
       const nonceAttr = nonce ? ` nonce="${escapeHtmlAttr(nonce)}"` : "";
-      return rules
+      return takeRules()
         .map(([id, css]) => `<style id="__${escapeHtmlAttr(id)}"${nonceAttr}>${css}</style>`)
         .join("");
     },

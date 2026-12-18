@@ -153,6 +153,36 @@ describe.each(targetsFor(FIXTURE_DIR))(
       }
     });
 
+    // Next.js reads the registry once, after the whole body rendered, so a
+    // style the shell and a later boundary share is emitted once. styled-jsx's
+    // client keeps one `<style>` per ID (`selectFromServer()`).
+    it("emits a style ID shared by the shell and a later boundary once", async () => {
+      const { status, html, head, body } = await render(target, "/shared-late");
+      expect(status).toBe(200);
+      expect(head).toMatch(STYLED_JSX_RULE("b", "indigo"));
+      expect(html.match(/color:indigo/g)).toHaveLength(1);
+      expect(body).toMatch(/<b class="jsx-[\w-]+">late shared<\/b>/);
+    });
+
+    // Next.js's registry is outermost, so `useStyleRegistry()` returns it at
+    // the page root, and the rules added through it reach the head.
+    it("gives a root-level useStyleRegistry() the render's registry", async () => {
+      const { status, html, head } = await render(target, "/use-style-registry");
+      expect(status).toBe(200);
+      expect(html).toContain("style registry hook");
+      expect(head).toContain('<style id="__jsx-hook-rule">em.jsx-hook-rule{color:maroon}</style>');
+    });
+
+    // A library's precompiled component imports `styled-jsx/style` itself.
+    it("collects the styles of a precompiled styled-jsx component", async () => {
+      const { status, html, head } = await render(target, "/precompiled");
+      expect(status).toBe(200);
+      expect(html).toContain('<strong class="jsx-precompiled">precompiled styled-jsx</strong>');
+      expect(head).toContain(
+        '<style id="__jsx-precompiled">strong.jsx-precompiled{color:olive}</style>',
+      );
+    });
+
     it("emits no styled-jsx styles for a page without them", async () => {
       // Render a styled-jsx page first, so its rules can't leak into the next render.
       await render(target, "/");
