@@ -188,6 +188,12 @@ export function createRequireConditionResolutionPlugin(
   // Entries are keyed by the query-free resolved file path and are therefore
   // bounded by the distinct conditional package targets seen by the app.
   const virtualTargets = new Map<string, { file: string; moduleType: SyntheticModuleType }>();
+  // A `require()` that Node would reject (an exports map without a `require`
+  // condition) points at a module that throws the resolution error when it is
+  // evaluated, so the error surfaces where the `require()` runs and a `try`
+  // around it can catch it. Keyed by importer and specifier, so bounded by the
+  // app's failing requires.
+  const failedRequires = new Map<string, { message: string; code: unknown }>();
   let resolveImport: ReturnType<IdResolverFactory> | undefined;
   let resolveRequire: ReturnType<IdResolverFactory> | undefined;
 
@@ -199,9 +205,18 @@ export function createRequireConditionResolutionPlugin(
       resolveRequire = createResolver(config, { isRequire: true });
     },
     resolveId(source) {
-      if (virtualTargets.has(source)) return source;
+      if (virtualTargets.has(source) || failedRequires.has(source)) return source;
     },
     async load(id) {
+      const failure = failedRequires.get(id);
+      if (failure) {
+        const code =
+          typeof failure.code === "string" ? `error.code = ${JSON.stringify(failure.code)};\n` : "";
+        return {
+          code: `const error = new Error(${JSON.stringify(failure.message)});\n${code}throw error;\n`,
+          moduleType: "js",
+        };
+      }
       const target = virtualTargets.get(id);
       if (!target) return;
       this.addWatchFile(target.file);
@@ -248,12 +263,31 @@ export function createRequireConditionResolutionPlugin(
         for (const { argument, specifier } of requires) {
           // An import branch that doesn't resolve is absent: an exports map
           // with only a `require` condition throws on the import side. A
-          // require-side error stays an error, as Node's `require` throws,
-          // rather than falling back to the import branch.
-          const [requireResolution, importResolution] = await Promise.all([
-            resolveRequire(this.environment, specifier, id),
+          // require-side error stays an error where the `require()` runs, as
+          // Node's `require` throws, rather than falling back to the import
+          // branch.
+          const [requireResult, importResolution] = await Promise.all([
+            resolveRequire(this.environment, specifier, id).then(
+              (resolved) => ({ resolved }),
+              (error: unknown) => ({ error }),
+            ),
             resolveImport(this.environment, specifier, id).catch(() => undefined),
           ]);
+          if ("error" in requireResult) {
+            const { error } = requireResult;
+            const failureId = `\0vinext-require-error:${cleanId}:${specifier}`;
+            failedRequires.set(failureId, {
+              message: error instanceof Error ? error.message : String(error),
+              code:
+                typeof error === "object" && error !== null && "code" in error
+                  ? Reflect.get(error, "code")
+                  : undefined,
+            });
+            output.overwrite(argument.start, argument.end, JSON.stringify(failureId));
+            changed = true;
+            continue;
+          }
+          const requireResolution = requireResult.resolved;
           if (
             !requireResolution ||
             requireResolution === specifier ||

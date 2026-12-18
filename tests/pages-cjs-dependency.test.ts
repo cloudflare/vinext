@@ -109,6 +109,12 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     expect(await res.text()).not.toContain('<p id="import-only">');
   });
 
+  it("lets a try around a require of an import-only package catch its error", () => {
+    expect(html).toMatch(
+      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback<\/p>/,
+    );
+  });
+
   it("converts a CommonJS file that starts with a hashbang", () => {
     expect(html).toMatch(/<p id="hashbang">hashbang: (<!-- -->)?hashbang<\/p>/);
   });

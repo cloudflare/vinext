@@ -11,6 +11,7 @@ import { field, block, instance } from "cjs-class-require";
 import thisExports from "cjs-this-exports";
 import wrapperScope from "cjs-wrapper-scope";
 import { named, kind } from "cjs-require-esm";
+import { value as guardedValue, lazy as guardedLazy } from "cjs-guarded-import-only";
 import hashbang from "cjs-hashbang";
 import { format } from "esm-module-entry";
 
@@ -44,6 +45,9 @@ export default function HomePage() {
       </p>
       <p id="require-esm">
         require esm: {named} {kind}
+      </p>
+      <p id="guarded-import-only">
+        guarded import only: {guardedValue} {guardedLazy}
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="esm-entry">module entry: {format}</p>
