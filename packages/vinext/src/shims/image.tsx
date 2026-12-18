@@ -452,10 +452,8 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       : undefined;
     const bg = showBlur ? `url(${sanitizedBlur})` : undefined;
 
-    // A legacy image also uses a plain img: @unpic/react's constrained layout
-    // styles would fight the legacy wrapper <span>s.
-    if (fill || legacyLayout) {
-      const imageSizes = fill ? (sizes ?? "100vw") : sizes;
+    if (fill) {
+      const imageSizes = sizes ?? "100vw";
       preloadImageResource({
         shouldPreload,
         src,
@@ -490,7 +488,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       // merges `style` with generated layout styles at runtime, but its public
       // React type omits `style`.
       const unpicRuntimeStyleProps: { style?: React.CSSProperties } = {
-        style: getImageStyle(false, style, undefined, undefined, showAltText),
+        style: legacyLayout
+          ? imageStyle(blurStyle)
+          : getImageStyle(false, style, undefined, undefined, showAltText),
       };
       preloadImageResource({
         shouldPreload,
@@ -510,9 +510,13 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           fetchPriority={priorityFetchPriority}
           sizes={sizes}
           className={className}
-          data-nimg="1"
+          data-nimg={nimg}
+          // A legacy image keeps Unpic's CDN src/srcSet but not its constrained
+          // layout styles (aspect-ratio, object-fit, max sizes), which would
+          // fight the legacy wrapper <span>s; its style carries the blur.
+          unstyled={legacyLayout ? true : undefined}
           {...unpicRuntimeStyleProps}
-          background={bg}
+          background={legacyLayout ? undefined : bg}
           onLoad={handleLoad}
           onError={handleError}
           ref={mergedRef}

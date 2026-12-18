@@ -297,12 +297,14 @@ function LegacyImage(props: ImageProps): React.ReactElement {
   const w = getInt(width);
   const h = getInt(height);
 
-  // A statically imported image gives the size its props leave out.
+  // Like Next.js (`width = width || staticImageData.width`), a statically
+  // imported image fills in a missing or zero size; otherwise an explicit 0
+  // is kept.
   const source = resolveImageSource({ src: props.src });
   const { wrapperStyle, sizerStyle, sizerSvgUrl } = getLegacyWrapper(
     layout,
-    getInt(width || source.width),
-    getInt(height || source.height),
+    getInt(width || source.width) ?? w,
+    getInt(height || source.height) ?? h,
   );
 
   const image =

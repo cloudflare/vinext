@@ -140,10 +140,41 @@ describe("next/legacy/image layout markup matches Next.js", () => {
       const [image] = images(render({ src: "https://example.com/photo.jpg", loading: "eager" }));
       expect(attr(image, "data-nimg")).toBe("intrinsic");
       expect(attr(image, "style")).toBe(LAYOUT_STYLE);
-      expect(attr(image, "width")).toBeUndefined();
     } finally {
       warn.mockRestore();
     }
+  });
+
+  // The legacy markup drops only Unpic's layout styles: an image on a known
+  // CDN keeps its transformed src and responsive srcSet.
+  it("keeps the CDN src and srcSet of a remote image", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const layout of ["intrinsic", "fixed", "responsive"] as const) {
+        const [image] = images(
+          render({ src: "https://images.unsplash.com/photo.jpg", layout, loading: "eager" }),
+        );
+        expect(attr(image, "data-nimg")).toBe(layout);
+        expect(attr(image, "style")).toBe(LAYOUT_STYLE);
+        expect(attr(image, "src")).toMatch(/^https:\/\/images\.unsplash\.com\/photo\.jpg\?.*w=640/);
+        expect(attr(image, "srcSet")).toMatch(/ 640w,.* 1280w$/s);
+        expect(attr(image, "width")).toBeUndefined();
+        expect(attr(image, "height")).toBeUndefined();
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // Next.js: `getInt(width)` keeps a numeric 0, which enters the sizing branch.
+  it("keeps an explicit zero width and height", () => {
+    expect(render({ layout: "fixed", width: 0, height: 0 })).toContain(
+      `<span style="${WRAPPER_STYLE.fixed.replace("width:640px;height:320px", "width:0;height:0")}">`,
+    );
+    expect(render({ layout: "intrinsic", width: 0, height: 0 })).toContain(sizerSvg(0, 0));
+    expect(render({ layout: "responsive", width: 0, height: 0 })).toContain(
+      `<span style="${SIZER_BASE};padding-top:100%"></span>`,
+    );
   });
 
   // Next.js: `let layout = sizes ? 'responsive' : 'intrinsic'`
