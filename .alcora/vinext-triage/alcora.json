@@ -820,6 +820,7 @@
     "dependencies": {
       "alcora/issue-triage": "^3.0.0",
       "alcora/issue-triage-skill": "^1.0.0",
+      "local/issue-triage": "^1.0.0",
       "alcora/issue-duplicates": "^3.0.0",
       "alcora/issue-duplicates-skill": "^1.0.0",
       "alcora/classify": "^1.4.0",
