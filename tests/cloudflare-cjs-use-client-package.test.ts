@@ -1,0 +1,170 @@
+// #1219: a "use client" module that tsc compiled to CommonJS (`exports.X = X`,
+// next/script through __importDefault), nested in a React library whose entry
+// re-exports it, like @next/third-parties/google. Rendered from a Server
+// Component with @cloudflare/vite-plugin, SSR failed with "Element type is
+// invalid ... but got: undefined": plugin-rsc's `rsc:use-client` only reads
+// ESM exports, so the client reference had none. Past that, the dev ssr copy
+// got next/script's module namespace ("got: object").
+//
+// Next.js proxies every export of a CommonJS client module
+// (packages/next/src/build/webpack/loaders/next-flight-loader/index.ts,
+// `createProxy`), and renders the same page with Turbopack and webpack.
+import fs from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { createBuilder, createServer, type ViteDevServer } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
+
+const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
+const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
+const ROUTE = "/tsc-cjs-use-client";
+const RENDERED = /id="tsc-cjs-use-client">tsc cjs client: (?:<!-- -->)?ok</;
+
+type CloudflarePluginFactory = (options: {
+  viteEnvironment: { name: string; childEnvironments: string[] };
+}) => import("vite").Plugin;
+
+async function loadCloudflarePlugin(root: string): Promise<CloudflarePluginFactory> {
+  const { cloudflare } = (await import(
+    pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
+  )) as { cloudflare: CloudflarePluginFactory };
+  return cloudflare;
+}
+
+/** Renders the page, retrying so a one-off re-optimization reload can't decide it. */
+async function renderPage(baseUrl: string): Promise<{ status: number; html: string }> {
+  let status = 0;
+  let html = "";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await fetch(new URL(ROUTE, baseUrl));
+    status = response.status;
+    html = await response.text();
+    if (response.ok) break;
+  }
+  return { status, html };
+}
+
+describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
+  let root = "";
+  let server: ViteDevServer | undefined;
+  let baseUrl = "";
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(
+      CF_APP_FIXTURE_DIR,
+      "vinext-tsc-cjs-use-client-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    const cloudflare = await loadCloudflarePlugin(root);
+    // plugin-rsc keeps the React libraries an app depends on (`react` in
+    // peerDependencies, like @next/third-parties) out of rsc and ssr
+    // pre-bundling. It finds them from process.cwd(), which is the repository
+    // here, so name the library the way it would for the app.
+    const reactLibraryOptimizeDeps = { optimizeDeps: { exclude: ["tsc-cjs-use-client"] } };
+    server = await createServer({
+      root,
+      configFile: false,
+      plugins: [
+        vinext({ appDir: root }),
+        cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+        sourceVinextWorkerDeps(),
+      ],
+      environments: { rsc: reactLibraryOptimizeDeps, ssr: reactLibraryOptimizeDeps },
+      server: { host: "127.0.0.1", port: 0 },
+      logLevel: "silent",
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+    // A cold dependency cache can fail the first requests while Vite discovers
+    // and optimizes the Worker's dependencies. Let that settle on another page.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const response = await fetch(new URL("/", baseUrl));
+      await response.arrayBuffer();
+      if (response.ok) break;
+    }
+  }, 180_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("server-renders a React library's nested Client Component", async () => {
+    const { status, html } = await renderPage(baseUrl);
+    expect(status).toBe(200);
+    expect(html).toMatch(RENDERED);
+  }, 60_000);
+});
+
+type StartedWorker = {
+  url: Promise<URL>;
+  dispose(): Promise<void>;
+};
+
+describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", () => {
+  let root = "";
+  let worker: StartedWorker | undefined;
+  let baseUrl = "";
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(
+      CF_APP_FIXTURE_DIR,
+      "vinext-tsc-cjs-use-client-build-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    const cloudflare = await loadCloudflarePlugin(root);
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      plugins: [
+        vinext({ appDir: root }),
+        cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+      ],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+
+    const wranglerPath = path.join(root, "node_modules/wrangler/wrangler-dist/cli.js");
+    const wrangler = (await import(pathToFileURL(wranglerPath).href)) as {
+      unstable_startWorker(options: {
+        config: string;
+        dev: {
+          remote: false;
+          persist: false;
+          logLevel: "none";
+          watch: false;
+          server: { hostname: string; port: 0 };
+          inspector: { port: 0 };
+        };
+      }): Promise<StartedWorker>;
+    };
+    worker = await wrangler.unstable_startWorker({
+      config: path.join(root, "dist/server/wrangler.json"),
+      dev: {
+        remote: false,
+        persist: false,
+        logLevel: "none",
+        watch: false,
+        server: { hostname: "127.0.0.1", port: 0 },
+        inspector: { port: 0 },
+      },
+    });
+    baseUrl = (await worker.url).origin;
+  }, 180_000);
+
+  afterAll(async () => {
+    await worker?.dispose();
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("server-renders a React library's nested Client Component", async () => {
+    const { status, html } = await renderPage(baseUrl);
+    expect(status).toBe(200);
+    expect(html).toMatch(RENDERED);
+  }, 60_000);
+});

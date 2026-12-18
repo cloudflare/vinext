@@ -2922,6 +2922,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // that vite-plugin-commonjs requires to initialize its resolver.
   let transformProjectLocalCommonJs = false;
   let transformBundledCommonJsDependencies = false;
+  let transformClientReferenceCommonJs = false;
   const commonJsPlugin = commonjs({
     filter(id: string) {
       // vite-plugin-commonjs's optimizeDeps pre-bundle plugin calls this filter
@@ -2929,6 +2930,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // runtime there too: its inlined dependencies (dist/deps) are already ESM,
       // and a second export facade breaks the whole dependency scan.
       if (isPathInside(__dirname, toSlash(stripViteModuleQuery(id)))) return false;
+      if (transformClientReferenceCommonJs) return true;
       return commonjsTransformFilter(
         id,
         transformProjectLocalCommonJs,
@@ -2977,21 +2979,38 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         importMetaUrlCapability.isBundledCommonJsDependencyId(id);
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
+      // A CommonJS "use client" module from node_modules (tsc's `exports.X =
+      // X`, like @next/third-parties) that is not pre-bundled. plugin-rsc's
+      // `rsc:use-client` reads only ESM exports and drops the module body, so
+      // in rsc it would become a client reference with no exports, and its
+      // components would be undefined. Next.js proxies every CommonJS export.
+      // In dev, the ssr and client environments load the same file unbundled,
+      // where plugin-rsc's CommonJS runner would hand `__importDefault` an ESM
+      // shim's namespace (next/script) instead of its default export. Builds
+      // bundle those two environments with Rolldown's own CommonJS interop.
+      const clientReferenceCommonJs =
+        !projectLocal &&
+        (isDev || this.environment.name === "rsc") &&
+        getLeadingReactDirective(code) === "use client";
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.
-      const userCondition = commonjsTransformFilter(
-        id,
-        projectLocal && isDev,
-        bundledDependency,
-        importMetaUrlCapability.isBundledCommonJsDependencyId,
-      );
+      const userCondition =
+        clientReferenceCommonJs ||
+        commonjsTransformFilter(
+          id,
+          projectLocal && isDev,
+          bundledDependency,
+          importMetaUrlCapability.isBundledCommonJsDependencyId,
+        );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
       const previousProjectLocal = transformProjectLocalCommonJs;
       const previous = transformBundledCommonJsDependencies;
+      const previousClientReference = transformClientReferenceCommonJs;
       transformProjectLocalCommonJs = projectLocal && isDev;
       transformBundledCommonJsDependencies = bundledDependency;
+      transformClientReferenceCommonJs = clientReferenceCommonJs;
       let result: ReturnType<typeof commonJsTransform>;
       try {
         // Do not await here: the filter is consulted synchronously while this
@@ -3001,6 +3020,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       } finally {
         transformProjectLocalCommonJs = previousProjectLocal;
         transformBundledCommonJsDependencies = previous;
+        transformClientReferenceCommonJs = previousClientReference;
       }
       return Promise.resolve(result).then((transformed) => {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
