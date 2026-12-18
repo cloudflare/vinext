@@ -12,6 +12,7 @@ const IMAGES_DIR = path.resolve(import.meta.dirname, "./fixtures/images");
 const PNG_PATH = path.join(IMAGES_DIR, "test-4x3.png");
 const JPG_PATH = path.join(IMAGES_DIR, "test-8x6.jpg");
 const ANIMATED_WEBP_PATH = path.join(IMAGES_DIR, "animated.webp");
+const TIFF_PATH = path.join(IMAGES_DIR, "test-8x6.tiff");
 
 /**
  * A JPEG APP1 EXIF segment whose IFD0 holds Orientation and an EXIF IFD
@@ -629,13 +630,10 @@ describe("vinext:image-imports — blur placeholder", () => {
     // Next.js's getSharp blocks every libvips loader but those of the formats
     // it decodes, so a TIFF named `.jpg` never reaches the TIFF decoder.
     it("refuses bytes in a format Next.js doesn't decode, whatever the extension", async () => {
-      const sharp = (await import("sharp")).default;
-      const tiff = await sharp({
-        create: { width: 8, height: 6, channels: 3, background: { r: 1, g: 2, b: 3 } },
-      })
-        .tiff()
-        .toBuffer();
-      await expect(getBlurImage(tiff, "jpeg", { width: 8, height: 6 }, options)).rejects.toThrow();
+      const tiff = fs.readFileSync(TIFF_PATH);
+      await expect(getBlurImage(tiff, "jpeg", { width: 8, height: 6 }, options)).rejects.toThrow(
+        "unsupported image format",
+      );
     });
 
     it("reports a missing sharp in a build and leaves the data URL out", async () => {
