@@ -2,21 +2,20 @@
  * next/legacy/image shim
  *
  * Provides the pre-Next.js 13 Image component API with layout prop.
- * Translates legacy props (layout, objectFit, objectPosition) to the
- * modern Image component's fill/style props.
+ * Renders Next.js's legacy wrapper <span>s and image style for the layout,
+ * and the image itself through the modern Image component.
  *
  * This module is used by apps that ran the `next-image-to-legacy-image`
  * codemod when upgrading from Next.js 12.
  */
 import React from "react";
-import Image from "./image.js";
+import Image, { type ImageProps as ModernImageProps, type LegacyImageLayout } from "./image.js";
 import {
   __dangerouslyAllowSVG,
   __globallyUnoptimized,
   __isDev,
   ALL_IMAGE_WIDTHS,
   RESPONSIVE_WIDTHS,
-  getImageStyle,
   imageOptimizationUrl,
   isDataOrBlobUrl,
   isRemoteUrl,
@@ -33,7 +32,10 @@ import type {
 
 export type { ImageLoader, ImageLoaderProps, ImageProps };
 
-type LegacyLayout = "fill" | "fixed" | "intrinsic" | "responsive";
+type LegacyLayout = LegacyImageLayout;
+
+/** The modern Image, with the prop that renders its img as a legacy one. */
+const BaseImage: React.ComponentType<ModernImageProps & { __legacyLayout?: LegacyLayout }> = Image;
 
 type LegacyImgAttributes = {
   src: string;
@@ -135,6 +137,124 @@ function generateLegacyImgAttrs(input: {
   };
 }
 
+// The legacy image's wrapper, sizer and image styles. Ported from `Image` in
+// Next.js packages/next/src/client/legacy/image.tsx.
+const WRAPPER_STYLE: React.CSSProperties = {
+  boxSizing: "border-box",
+  display: "block",
+  overflow: "hidden",
+  width: "initial",
+  height: "initial",
+  background: "none",
+  opacity: 1,
+  border: 0,
+  margin: 0,
+  padding: 0,
+};
+
+const SIZER_STYLE: React.CSSProperties = {
+  boxSizing: "border-box",
+  display: "block",
+  width: "initial",
+  height: "initial",
+  background: "none",
+  opacity: 1,
+  border: 0,
+  margin: 0,
+  padding: 0,
+};
+
+const SIZER_IMG_STYLE: React.CSSProperties = {
+  display: "block",
+  maxWidth: "100%",
+  width: "initial",
+  height: "initial",
+  background: "none",
+  opacity: 1,
+  border: 0,
+  margin: 0,
+  padding: 0,
+};
+
+function getLayoutStyle(
+  objectFit: ImageProps["objectFit"],
+  objectPosition: ImageProps["objectPosition"],
+): React.CSSProperties {
+  return {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    bottom: 0,
+    right: 0,
+
+    boxSizing: "border-box",
+    padding: 0,
+    border: "none",
+    margin: "auto",
+
+    display: "block",
+    width: 0,
+    height: 0,
+    minWidth: "100%",
+    maxWidth: "100%",
+    minHeight: "100%",
+    maxHeight: "100%",
+
+    objectFit,
+    objectPosition,
+  };
+}
+
+type LegacyWrapper = {
+  wrapperStyle: React.CSSProperties;
+  sizerStyle: React.CSSProperties | undefined;
+  sizerSvgUrl: string | undefined;
+};
+
+/**
+ * The wrapper `<span>` style, and the sizer `<span>` and SVG the layout needs.
+ * Ported from `Image` in Next.js packages/next/src/client/legacy/image.tsx.
+ */
+function getLegacyWrapper(
+  layout: LegacyLayout,
+  widthInt: number | undefined,
+  heightInt: number | undefined,
+): LegacyWrapper {
+  const wrapperStyle: React.CSSProperties = { ...WRAPPER_STYLE };
+  let sizerStyle: React.CSSProperties | undefined;
+  let sizerSvgUrl: string | undefined;
+  if (layout === "fill") {
+    // <Image src="i.png" layout="fill" />
+    wrapperStyle.display = "block";
+    wrapperStyle.position = "absolute";
+    wrapperStyle.top = 0;
+    wrapperStyle.left = 0;
+    wrapperStyle.bottom = 0;
+    wrapperStyle.right = 0;
+  } else if (typeof widthInt !== "undefined" && typeof heightInt !== "undefined") {
+    // <Image src="i.png" width="100" height="100" />
+    const quotient = heightInt / widthInt;
+    const paddingTop = isNaN(quotient) ? "100%" : `${quotient * 100}%`;
+    if (layout === "responsive") {
+      wrapperStyle.display = "block";
+      wrapperStyle.position = "relative";
+      sizerStyle = { ...SIZER_STYLE, paddingTop };
+    } else if (layout === "intrinsic") {
+      wrapperStyle.display = "inline-block";
+      wrapperStyle.position = "relative";
+      wrapperStyle.maxWidth = "100%";
+      sizerStyle = { ...SIZER_STYLE, maxWidth: "100%" };
+      sizerSvgUrl = `data:image/svg+xml,%3csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20version=%271.1%27%20width=%27${widthInt}%27%20height=%27${heightInt}%27/%3e`;
+    } else if (layout === "fixed") {
+      wrapperStyle.display = "inline-block";
+      wrapperStyle.position = "relative";
+      wrapperStyle.width = widthInt;
+      wrapperStyle.height = heightInt;
+    }
+  }
+  return { wrapperStyle, sizerStyle, sizerSvgUrl };
+}
+
 function LegacyImage(props: ImageProps): React.ReactElement {
   const {
     layout: layoutProp,
@@ -155,11 +275,13 @@ function LegacyImage(props: ImageProps): React.ReactElement {
   // `sizes` is set and intrinsic otherwise.
   const layout: LegacyLayout = layoutProp || (rest.sizes ? "responsive" : "intrinsic");
 
-  // Translate legacy props to modern Image props
-  const modernStyle: React.CSSProperties = { ...style };
-
-  if (objectFit) modernStyle.objectFit = objectFit;
-  if (objectPosition) modernStyle.objectPosition = objectPosition;
+  // Like Next.js, the layout style overrides the same keys of `style`, and
+  // positions the image inside its wrapper <span>s.
+  const imgStyle: React.CSSProperties = Object.assign(
+    {},
+    style,
+    getLayoutStyle(objectFit, objectPosition),
+  );
 
   const handleLoad = onLoadingComplete
     ? (e: React.SyntheticEvent<HTMLImageElement>) => {
@@ -172,41 +294,51 @@ function LegacyImage(props: ImageProps): React.ReactElement {
       }
     : onLoad;
 
-  if (layout === "responsive") {
-    // Responsive: takes full width, maintains aspect ratio
-    modernStyle.width = "100%";
-    modernStyle.height = "auto";
-  } else if (layout === "intrinsic") {
-    modernStyle.maxWidth = "100%";
-    modernStyle.height = "auto";
-  }
+  const w = getInt(width);
+  const h = getInt(height);
 
-  // For "fixed" and "intrinsic", pass width/height directly
-  const w = typeof width === "string" ? parseInt(width, 10) : width;
-  const h = typeof height === "string" ? parseInt(height, 10) : height;
+  // A statically imported image gives the size its props leave out.
+  const source = resolveImageSource({ src: props.src });
+  const { wrapperStyle, sizerStyle, sizerSvgUrl } = getLegacyWrapper(
+    layout,
+    getInt(width || source.width),
+    getInt(height || source.height),
+  );
 
   const image =
     layout === "fill" ? (
-      <Image alt={alt ?? ""} fill style={modernStyle} onLoad={handleLoad} {...rest} />
+      <BaseImage
+        alt={alt ?? ""}
+        fill
+        style={imgStyle}
+        onLoad={handleLoad}
+        {...rest}
+        __legacyLayout={layout}
+      />
     ) : (
-      <Image
+      <BaseImage
         alt={alt ?? ""}
         width={w}
         height={h}
-        style={modernStyle}
+        style={imgStyle}
         onLoad={handleLoad}
         {...rest}
+        __legacyLayout={layout}
       />
     );
 
-  const noscript = renderNoscriptFallback(props, layout, modernStyle, w, h);
-  return noscript ? (
-    <>
+  return (
+    <span style={wrapperStyle}>
+      {sizerStyle ? (
+        <span style={sizerStyle}>
+          {sizerSvgUrl ? (
+            <img style={SIZER_IMG_STYLE} alt="" aria-hidden={true} src={sizerSvgUrl} />
+          ) : null}
+        </span>
+      ) : null}
       {image}
-      {noscript}
-    </>
-  ) : (
-    image
+      {renderNoscriptFallback(props, layout, imgStyle, w, h)}
+    </span>
   );
 }
 
@@ -216,13 +348,13 @@ function LegacyImage(props: ImageProps): React.ReactElement {
  * (`ImageElement` in packages/next/src/client/legacy/image.tsx). The modern
  * `next/image` has no such fallback, so the legacy shim renders it itself.
  *
- * The fallback keeps the main image's attributes and style (without the blur
- * placeholder), with the src, srcSet and sizes Next.js generates for it.
+ * The fallback keeps the main image's attributes and `imgStyle` (without the
+ * blur placeholder), with the src, srcSet and sizes Next.js generates for it.
  */
 function renderNoscriptFallback(
   props: ImageProps,
   layout: LegacyLayout,
-  modernStyle: React.CSSProperties,
+  imgStyle: React.CSSProperties,
   width: number | undefined,
   height: number | undefined,
 ): React.ReactElement | null {
@@ -270,7 +402,6 @@ function renderNoscriptFallback(
     return null;
   }
 
-  const fill = layout === "fill";
   const attributes = generateLegacyImgAttrs({
     src,
     unoptimized,
@@ -292,12 +423,8 @@ function renderNoscriptFallback(
         // (https://github.com/facebook/react/issues/25883).
         loading={isLazy ? "lazy" : loading}
         decoding="async"
-        data-nimg={fill ? "fill" : "1"}
-        width={fill ? undefined : source.width}
-        height={fill ? undefined : source.height}
-        // Without JavaScript the alt text never needs revealing on error, so
-        // the fallback is not given `color: transparent`.
-        style={getImageStyle(fill, modernStyle, undefined, undefined, true)}
+        data-nimg={layout}
+        style={imgStyle}
         className={className}
         sizes={attributes.sizes}
         srcSet={attributes.srcSet}

@@ -47,6 +47,20 @@ export type { ImageLoader, StaticImageData, StaticRequire };
 export type ImageLoaderProps = Parameters<ImageLoader>[0];
 export type ImageProps = UpstreamImageProps;
 
+/** The `layout` values of next/legacy/image. */
+export type LegacyImageLayout = "fill" | "fixed" | "intrinsic" | "responsive";
+
+/**
+ * Props only the next/legacy/image shim passes; they are not part of the
+ * public `next/image` props.
+ *
+ * `__legacyLayout` renders the `<img>` as Next.js's legacy `ImageElement`
+ * does (packages/next/src/client/legacy/image.tsx): `data-nimg={layout}`,
+ * the given `style` as is (the legacy shim's `imgStyle`), and no `width` or
+ * `height` attributes, since the wrapper `<span>`s size the image.
+ */
+type InternalImageProps = ImageProps & { __legacyLayout?: LegacyImageLayout };
+
 export { getImageProps, imageOptimizationUrl } from "./image-props.js";
 
 /**
@@ -142,7 +156,7 @@ function preloadImageResource(input: {
   });
 }
 
-const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
+const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Image(
   {
     src: srcProp,
     alt,
@@ -167,6 +181,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
+    __legacyLayout: legacyLayout,
     ...rest
   },
   ref,
@@ -220,6 +235,14 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     blurDataURL: imgBlurDataURL,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
   const shouldPreload = preload === true || priority === true;
+  const nimg = legacyLayout ?? (fill ? "fill" : "1");
+  // A legacy image's size comes from its wrapper <span>s, not attributes.
+  const attrWidth = fill || legacyLayout ? undefined : imgWidth;
+  const attrHeight = fill || legacyLayout ? undefined : imgHeight;
+  const imageStyle = (backgroundStyle: React.CSSProperties | undefined): React.CSSProperties =>
+    legacyLayout
+      ? { ...style, ...backgroundStyle }
+      : getImageStyle(fill, style, backgroundStyle, legacyFill, showAltText);
   const priorityFetchPriority = priority ? "high" : undefined;
   // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
   const isInlineSrc = isDataOrBlobUrl(src);
@@ -356,17 +379,17 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
         ref={mergedRef}
         src={renderedSrc}
         alt={alt}
-        width={fill ? undefined : imgWidth}
-        height={fill ? undefined : imgHeight}
+        width={attrWidth}
+        height={attrHeight}
         loading={imageLoading}
         fetchPriority={priorityFetchPriority}
         decoding="async"
         className={className}
         onLoad={handleLoad}
         onError={handleError}
-        style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
+        style={imageStyle(blurStyle)}
         {...rest}
-        data-nimg={fill ? "fill" : "1"}
+        data-nimg={nimg}
       />
     );
   }
@@ -386,17 +409,17 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
         ref={mergedRef}
         src={resolvedSrc}
         alt={alt}
-        width={fill ? undefined : imgWidth}
-        height={fill ? undefined : imgHeight}
+        width={attrWidth}
+        height={attrHeight}
         loading={imageLoading}
         decoding="async"
         sizes={sizes}
         className={className}
         onLoad={handleLoad}
         onError={handleError}
-        style={getImageStyle(fill, style, undefined, legacyFill, showAltText)}
+        style={imageStyle(undefined)}
         {...rest}
-        data-nimg={fill ? "fill" : "1"}
+        data-nimg={nimg}
       />
     );
   }
@@ -429,8 +452,10 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
       : undefined;
     const bg = showBlur ? `url(${sanitizedBlur})` : undefined;
 
-    if (fill) {
-      const imageSizes = sizes ?? "100vw";
+    // A legacy image also uses a plain img: @unpic/react's constrained layout
+    // styles would fight the legacy wrapper <span>s.
+    if (fill || legacyLayout) {
+      const imageSizes = fill ? (sizes ?? "100vw") : sizes;
       preloadImageResource({
         shouldPreload,
         src,
@@ -453,9 +478,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
           className={className}
           onLoad={handleLoad}
           onError={handleError}
-          style={getImageStyle(true, style, blurStyle, legacyFill, showAltText)}
+          style={imageStyle(blurStyle)}
           {...rest}
-          data-nimg="fill"
+          data-nimg={nimg}
         />
       );
     }
@@ -559,8 +584,8 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
       ref={mergedRef}
       src={optimizedSrc}
       alt={alt}
-      width={fill ? undefined : imgWidth}
-      height={fill ? undefined : imgHeight}
+      width={attrWidth}
+      height={attrHeight}
       loading={imageLoading}
       fetchPriority={priorityFetchPriority}
       decoding="async"
@@ -569,9 +594,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
       className={className}
       onLoad={handleLoad}
       onError={handleError}
-      style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
+      style={imageStyle(blurStyle)}
       {...rest}
-      data-nimg={fill ? "fill" : "1"}
+      data-nimg={nimg}
     />
   );
 });
