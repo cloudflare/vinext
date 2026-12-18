@@ -601,8 +601,6 @@ describe("postcss.config.json precedence", () => {
       /Failed to parse/,
     );
   });
-    },
-  );
 
   it.each([
     ["a relative search path", "."],
