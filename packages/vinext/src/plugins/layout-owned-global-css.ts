@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "pathslash";
-import { createIdResolver, parseSync, type ESTree, type Plugin } from "vite";
+import { createIdResolver, parseSync, type ESTree, type Plugin, type ResolvedConfig } from "vite";
 import { fnv1a64 } from "../utils/hash.js";
 
 const STYLESHEET_RE = /\.(?:css|less|sass|scss|styl|stylus)$/i;
@@ -10,7 +10,25 @@ const EMPTY_LAYOUT_CSS_PREFIX = "\0vinext:layout-owned-global-css/";
 const SOURCE_MODULE_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const MAX_EXTERNAL_GRAPH_MODULES_PER_ROOT = 10_000;
 const MAX_PAGES_GRAPH_MODULES = 10_000;
+const MAX_CLIENT_GRAPH_MODULES = 10_000;
+// Files a dynamic import can glob that import no other module.
+const LEAF_MODULE_RE =
+  /\.(?:json|css|less|sass|scss|styl|stylus|svg|png|jpe?g|gif|webp|avif|ico|txt|wasm)$/i;
 const NON_STYLESHEET_QUERY_RE = /[?&](?:inline|raw|url)\b/;
+// The App Router files the generated entry loads for a route segment, all of
+// which render inside the layouts of their directory and its parents.
+// global-error and global-not-found render without them.
+const ROUTE_SEGMENT_FILES = [
+  "page",
+  "layout",
+  "template",
+  "default",
+  "loading",
+  "error",
+  "not-found",
+  "forbidden",
+  "unauthorized",
+];
 
 type LayoutOwnedGlobalCssOptions = {
   getPageExtensions?: () => string[];
@@ -20,6 +38,21 @@ type LayoutOwnedGlobalCssOptions = {
     recmaPlugins?: unknown[];
   } | null;
   maxPagesGraphModules?: number;
+  /**
+   * The "use client" modules of the RSC build: where the client graph that
+   * the RSC graph doesn't show starts.
+   */
+  getClientReferenceIds?: (
+    config: ResolvedConfig | undefined,
+  ) => Iterable<string> | undefined | Promise<Iterable<string> | undefined>;
+  /** Other client modules the browser loads on every route (instrumentation-client). */
+  getClientEntries?: () => ReadonlyArray<string | null>;
+};
+
+type ModuleSources = {
+  imports: Array<{ source: string; isDynamic: boolean }>;
+  /** A dynamic import or glob whose targets can't be read from the source. */
+  hasUnknownImports: boolean;
 };
 
 type ResolveContext = {
@@ -62,10 +95,27 @@ function sourceModuleLang(modulePath: string): "js" | "jsx" | "ts" | "tsx" {
   return "js";
 }
 
-function extractModuleSources(
-  modulePath: string,
-  source: string,
-): Array<{ source: string; isDynamic: boolean }> {
+/**
+ * Whether a dynamic import that isn't a plain string can load JavaScript
+ * modules of the build. Vite bundles a template literal or a concatenation as
+ * a glob of the files it can match. Data, styles and assets import nothing,
+ * so a glob of them is ignored. Any other expression is imported at runtime,
+ * outside the build.
+ */
+function mayGlobModules(node: ESTree.Expression): boolean {
+  let suffix: string;
+  if (node.type === "TemplateLiteral") {
+    suffix = node.quasis.at(-1)?.value.cooked ?? "";
+  } else if (node.type === "BinaryExpression" && node.operator === "+") {
+    suffix =
+      node.right.type === "Literal" && typeof node.right.value === "string" ? node.right.value : "";
+  } else {
+    return false;
+  }
+  return !LEAF_MODULE_RE.test(suffix);
+}
+
+function extractModuleSources(modulePath: string, source: string): ModuleSources {
   const result = parseSync(modulePath, source, {
     astType: "ts",
     lang: sourceModuleLang(modulePath),
@@ -79,6 +129,7 @@ function extractModuleSources(
   }
 
   const sources = new Map<string, boolean>();
+  let hasUnknownImports = false;
 
   function visit(node: ESTree.Node | ESTree.Node[] | null | undefined): void {
     if (!node) return;
@@ -92,15 +143,25 @@ function extractModuleSources(
       node.type === "ExportNamedDeclaration" ||
       node.type === "ExportAllDeclaration"
     ) {
-      if (node.source && typeof node.source.value === "string") {
+      // Type-only imports and exports are erased, so they import nothing.
+      const typeOnly =
+        node.type === "ImportDeclaration" ? node.importKind === "type" : node.exportKind === "type";
+      if (!typeOnly && node.source && typeof node.source.value === "string") {
         sources.set(node.source.value, false);
       }
+    } else if (node.type === "ImportExpression") {
+      if (node.source.type === "Literal" && typeof node.source.value === "string") {
+        if (!sources.has(node.source.value)) sources.set(node.source.value, true);
+      } else if (mayGlobModules(node.source)) {
+        hasUnknownImports = true;
+      }
     } else if (
-      node.type === "ImportExpression" &&
-      node.source.type === "Literal" &&
-      typeof node.source.value === "string"
+      node.type === "MemberExpression" &&
+      node.object.type === "MetaProperty" &&
+      node.property.type === "Identifier" &&
+      (node.property.name === "glob" || node.property.name === "globEager")
     ) {
-      if (!sources.has(node.source.value)) sources.set(node.source.value, true);
+      hasUnknownImports = true;
     }
 
     for (const [key, value] of Object.entries(node)) {
@@ -114,7 +175,10 @@ function extractModuleSources(
   }
 
   visit(result.program);
-  return [...sources].map(([source, isDynamic]) => ({ source, isDynamic }));
+  return {
+    imports: [...sources].map(([source, isDynamic]) => ({ source, isDynamic })),
+    hasUnknownImports,
+  };
 }
 
 function maskMdxHtmlComments(source: string): string {
@@ -179,7 +243,7 @@ async function extractMdxModuleSources(
   modulePath: string,
   source: string,
   options: LayoutOwnedGlobalCssOptions,
-): Promise<Array<{ source: string; isDynamic: boolean }>> {
+): Promise<ModuleSources> {
   const mdxRollup = await import("@mdx-js/rollup");
   const mdxFactory = mdxRollup.default as (options: Record<string, unknown>) => Plugin;
   const mdxOptions = options.getMdxOptions?.();
@@ -192,7 +256,7 @@ async function extractMdxModuleSources(
     outputFormat: "program",
   });
   const transformHook = transformPlugin.transform;
-  if (!transformHook) return [];
+  if (!transformHook) return { imports: [], hasUnknownImports: false };
   const transform = typeof transformHook === "function" ? transformHook : transformHook.handler;
   const result = await transform.call(
     {} as never,
@@ -200,7 +264,7 @@ async function extractMdxModuleSources(
     modulePath,
     {} as never,
   );
-  if (!result) return [];
+  if (!result) return { imports: [], hasUnknownImports: false };
 
   const compiledSource = typeof result === "string" ? result : String(result.code ?? "");
   return extractModuleSources(`${modulePath}.jsx`, compiledSource);
@@ -222,9 +286,14 @@ export function createLayoutOwnedGlobalCssPlugin(
   const pagesImports = new Map<string, Set<string>>();
   let pagesConsumerScan: Promise<void> | null = null;
   let pagesConsumerScanState: "idle" | "scanning" | "complete" = "idle";
-  let pagesScanIsConservative = false;
+  // Set when part of a module graph couldn't be read, which disables the
+  // deduplication: a consumer might be missing.
+  let graphIsIncomplete = false;
   // RSC import targets, checked at the end of the RSC build for externals.
   const rscImportedIds = new Set<string>();
+  let resolvedConfig: ResolvedConfig | undefined;
+  let projectRoot: string | null = null;
+  const moduleSourcesCache = new Map<string, Promise<ModuleSources | null>>();
 
   function isPagesServerEnvironment(environment: { name: string } | undefined): boolean {
     return environment !== undefined && environment.name !== "client" && environment.name !== "rsc";
@@ -241,6 +310,58 @@ export function createLayoutOwnedGlobalCssPlugin(
     return normalizedPageExtensions().some(
       (extension) => fileName === `layout.${extension}` || fileName === `template.${extension}`,
     );
+  }
+
+  function isRouteSegmentFile(modulePath: string): boolean {
+    const fileName = path.basename(modulePath).toLowerCase();
+    return normalizedPageExtensions().some((extension) =>
+      ROUTE_SEGMENT_FILES.some((name) => fileName === `${name}.${extension}`),
+    );
+  }
+
+  // A virtual module, such as the generated App Router entry.
+  function isGeneratedModule(id: string): boolean {
+    return id.startsWith("\0") || !path.isAbsolute(cleanModuleId(id));
+  }
+
+  // The client graph is scanned in the project's own sources only, so the
+  // importers recorded for a module inside a package, or outside the project,
+  // can be incomplete.
+  function isUnscannedModule(modulePath: string): boolean {
+    return (
+      modulePath.includes("/node_modules/") ||
+      (projectRoot !== null && !isDescendantPath(modulePath, projectRoot))
+    );
+  }
+
+  function configuredPageExtension(modulePath: string): string | undefined {
+    const lowerPath = modulePath.toLowerCase();
+    return normalizedPageExtensions().find((extension) => lowerPath.endsWith(`.${extension}`));
+  }
+
+  function isScannableModule(modulePath: string): boolean {
+    return SOURCE_MODULE_RE.test(modulePath) || configuredPageExtension(modulePath) !== undefined;
+  }
+
+  // The imports of a source module, or null when they can't be read.
+  function readModuleSources(modulePath: string): Promise<ModuleSources | null> {
+    let sources = moduleSourcesCache.get(modulePath);
+    if (!sources) {
+      sources = (async () => {
+        try {
+          const source = await fs.readFile(modulePath, "utf8");
+          if (SOURCE_MODULE_RE.test(modulePath)) return extractModuleSources(modulePath, source);
+          if (configuredPageExtension(modulePath) !== undefined) {
+            return await extractMdxModuleSources(modulePath, source, options);
+          }
+          return { imports: [], hasUnknownImports: false };
+        } catch {
+          return null;
+        }
+      })();
+      moduleSourcesCache.set(modulePath, sources);
+    }
+    return sources;
   }
 
   function isPagesApiRoute(modulePath: string, pagesDir: string): boolean {
@@ -354,7 +475,11 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
   }
 
+  // Whether every module that imports `moduleId`, in the RSC and client
+  // graphs, only renders under the layout or template in `owner`. A module
+  // with no known importer can't be shown to, so it keeps its CSS.
   function allConsumersInheritOwner(moduleId: string, owner: string, appDir: string): boolean {
+    if (graphIsIncomplete) return false;
     const visited = new Set<string>();
 
     function visit(currentId: string): boolean {
@@ -363,22 +488,66 @@ export function createLayoutOwnedGlobalCssPlugin(
       visited.add(currentId);
 
       if (pagesConsumers.has(currentId)) return false;
-      if (pagesScanIsConservative) return false;
 
       const currentPath = path.resolve(cleanModuleId(currentId));
       if (isAppSharedOwner(currentPath) && path.dirname(currentPath) === owner) return true;
+      if (isUnscannedModule(currentPath)) return false;
 
       const importers = moduleImporters.get(currentId);
-      if (importers && importers.size > 0) {
-        return [...importers].every(visit);
-      }
-
-      if (moduleOwners.get(currentId)?.has(owner) === true) return true;
-      if (!isDescendantPath(currentPath, appDir)) return false;
-      return isDescendantPath(currentPath, owner);
+      if (!importers || importers.size === 0) return false;
+      return [...importers].every((importer) =>
+        isGeneratedModule(importer)
+          ? // The generated entry loads each route file for its own segment.
+            isRouteSegmentFile(currentPath) &&
+            isDescendantPath(currentPath, appDir) &&
+            isDescendantPath(currentPath, owner)
+          : visit(importer),
+      );
     }
 
     return visit(moduleId);
+  }
+
+  // Records the client graph the RSC graph doesn't show: what the "use client"
+  // modules import in the browser, which the RSC build replaces with client
+  // references. Modules inside packages or outside the project aren't scanned
+  // (see isUnscannedModule).
+  async function scanClientGraph(context: ResolveContext, roots: Iterable<string>): Promise<void> {
+    const visited = new Set<string>();
+    const pending = [...roots].filter((id) => !isGeneratedModule(id));
+
+    while (pending.length > 0) {
+      const moduleId = pending.pop()!;
+      const modulePath = cleanModuleId(moduleId);
+      if (visited.has(modulePath)) continue;
+      visited.add(modulePath);
+      if (visited.size > MAX_CLIENT_GRAPH_MODULES) {
+        graphIsIncomplete = true;
+        return;
+      }
+      if (isUnscannedModule(path.resolve(modulePath)) || !isScannableModule(modulePath)) continue;
+
+      const sources = await readModuleSources(modulePath);
+      if (!sources || sources.hasUnknownImports) {
+        graphIsIncomplete = true;
+        return;
+      }
+
+      for (const { source: importSource } of sources.imports) {
+        const resolved = await resolveExternalImport(context, importSource, modulePath);
+        if (!resolved) {
+          // A bare specifier the client build can't resolve isn't part of it.
+          // A path always resolves, so missing one means the scan is wrong.
+          if (importSource.startsWith(".") || importSource.startsWith("/")) {
+            graphIsIncomplete = true;
+            return;
+          }
+          continue;
+        }
+        addImport(modulePath, resolved, false);
+        if (!STYLESHEET_RE.test(cleanModuleId(resolved))) pending.push(resolved);
+      }
+    }
   }
 
   async function resolveExternalImport(
@@ -447,7 +616,8 @@ export function createLayoutOwnedGlobalCssPlugin(
         continue;
       }
 
-      for (const { source: importSource, isDynamic } of extractModuleSources(modulePath, source)) {
+      for (const { source: importSource, isDynamic } of extractModuleSources(modulePath, source)
+        .imports) {
         const importedPath = await resolveExternalImport(context, importSource, modulePath);
         if (!importedPath) continue;
         const globalStylesheet =
@@ -473,77 +643,64 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
   }
 
-  async function scanPagesConsumers(context: ResolveContext): Promise<void> {
+  // Marks every module a Pages Router page reaches as a Pages consumer. It runs
+  // once with the Pages server environment's resolution and once with the
+  // client's, since the browser build compiles the same pages and package
+  // exports can resolve differently there.
+  async function scanPagesGraph(context: ResolveContext): Promise<void> {
     const pagesDir = getPagesDir();
     if (!pagesDir) return;
+    const maxModules = options.maxPagesGraphModules ?? MAX_PAGES_GRAPH_MODULES;
+    const pending: string[] = [];
+    const directoryEntries = await fs.readdir(pagesDir, {
+      recursive: true,
+      withFileTypes: true,
+    });
+    for (const entry of directoryEntries) {
+      if (!entry.isFile() || configuredPageExtension(entry.name) === undefined) continue;
+      const modulePath = path.join(entry.parentPath, entry.name);
+      if (isPagesApiRoute(modulePath, pagesDir)) continue;
+      markPagesConsumer(modulePath);
+      pending.push(modulePath);
+    }
+
+    const visited = new Set<string>();
+    while (pending.length > 0) {
+      const modulePath = pending.pop()!;
+      const cleanPath = cleanModuleId(modulePath);
+      if (visited.has(cleanPath)) continue;
+      visited.add(cleanPath);
+      if (visited.size > maxModules) {
+        graphIsIncomplete = true;
+        return;
+      }
+
+      const sources = await readModuleSources(cleanPath);
+      // A package can't import the project's own modules, so what its
+      // unreadable imports load can't be an App Router module.
+      if (!sources || (sources.hasUnknownImports && !isUnscannedModule(path.resolve(cleanPath)))) {
+        graphIsIncomplete = true;
+        return;
+      }
+
+      for (const { source: importSource } of sources.imports) {
+        const resolved = await resolvePagesImport(context, importSource, cleanPath);
+        if (!resolved) {
+          graphIsIncomplete = true;
+          return;
+        }
+        addPagesImport(cleanPath, resolved);
+        if (isScannableModule(cleanModuleId(resolved))) pending.push(resolved);
+      }
+    }
+  }
+
+  async function scanPagesConsumers(context: ResolveContext): Promise<void> {
+    if (!getPagesDir()) return;
     if (pagesConsumerScanState === "complete") return;
     if (pagesConsumerScan) return pagesConsumerScan;
     pagesConsumerScanState = "scanning";
-
-    pagesConsumerScan = (async () => {
-      const configuredPageExtensions = normalizedPageExtensions();
-      const configuredPageExtension = (modulePath: string) => {
-        const lowerPath = modulePath.toLowerCase();
-        return configuredPageExtensions.find((extension) => lowerPath.endsWith(`.${extension}`));
-      };
-      const maxModules = options.maxPagesGraphModules ?? MAX_PAGES_GRAPH_MODULES;
-      const isScannableModule = (modulePath: string) =>
-        SOURCE_MODULE_RE.test(modulePath) || configuredPageExtension(modulePath) !== undefined;
-      const pending: string[] = [];
-      const directoryEntries = await fs.readdir(pagesDir, {
-        recursive: true,
-        withFileTypes: true,
-      });
-      for (const entry of directoryEntries) {
-        if (!entry.isFile() || configuredPageExtension(entry.name) === undefined) continue;
-        const modulePath = path.join(entry.parentPath, entry.name);
-        if (isPagesApiRoute(modulePath, pagesDir)) continue;
-        markPagesConsumer(modulePath);
-        pending.push(modulePath);
-      }
-
-      const visited = new Set<string>();
-      while (pending.length > 0) {
-        const modulePath = pending.pop()!;
-        const cleanPath = cleanModuleId(modulePath);
-        if (visited.has(cleanPath)) continue;
-        visited.add(cleanPath);
-        if (visited.size > maxModules) {
-          pagesScanIsConservative = true;
-          return;
-        }
-
-        let source: string;
-        try {
-          source = await fs.readFile(cleanPath, "utf8");
-        } catch {
-          pagesScanIsConservative = true;
-          return;
-        }
-
-        let imports: Array<{ source: string; isDynamic: boolean }>;
-        try {
-          imports = SOURCE_MODULE_RE.test(cleanPath)
-            ? extractModuleSources(cleanPath, source)
-            : configuredPageExtension(cleanPath) !== undefined
-              ? await extractMdxModuleSources(cleanPath, source, options)
-              : [];
-        } catch {
-          pagesScanIsConservative = true;
-          return;
-        }
-
-        for (const { source: importSource } of imports) {
-          const resolved = await resolvePagesImport(context, importSource, cleanPath);
-          if (!resolved) {
-            pagesScanIsConservative = true;
-            return;
-          }
-          addPagesImport(cleanPath, resolved);
-          if (isScannableModule(cleanModuleId(resolved))) pending.push(resolved);
-        }
-      }
-    })();
+    pagesConsumerScan = scanPagesGraph(context);
 
     try {
       await pagesConsumerScan;
@@ -554,31 +711,49 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
   }
 
+  // Resolves as the current build environment does. Vite's resolver is much
+  // cheaper than resolving through every plugin's resolveId hook.
+  function environmentResolveContext(context: {
+    environment?: { name: string; config?: ResolvedConfig };
+    resolve: ResolveContext["resolve"];
+  }): ResolveContext {
+    const environment = context.environment;
+    if (!environment?.config) return context;
+    const resolveId = createIdResolver(environment.config);
+    return {
+      async resolve(source, importer) {
+        const id = await resolveId(environment as never, source, importer);
+        return id ? { id } : null;
+      },
+    };
+  }
+
   return {
     name: "vinext:layout-owned-global-css",
     enforce: "pre",
     apply: "build",
 
+    configResolved(config) {
+      resolvedConfig = config;
+      projectRoot = path.resolve(config.root);
+    },
+
     async buildStart() {
       if (isPagesServerEnvironment(this.environment)) {
-        const environment = this.environment;
-        if (environment.config) {
-          const resolveId = createIdResolver(environment.config);
-          await scanPagesConsumers({
-            async resolve(source, importer) {
-              const id = await resolveId(environment, source, importer);
-              return id ? { id } : null;
-            },
-          });
-        } else {
-          await scanPagesConsumers(this);
+        await scanPagesConsumers(environmentResolveContext(this));
+      } else if (this.environment?.name === "client") {
+        if (getPagesDir() !== null && pagesConsumerScanState !== "complete") {
+          graphIsIncomplete = true;
         }
-      } else if (
-        this.environment?.name === "client" &&
-        getPagesDir() !== null &&
-        pagesConsumerScanState !== "complete"
-      ) {
-        pagesScanIsConservative = true;
+        // Nothing can be deduplicated without a stylesheet a layout owns.
+        if (graphIsIncomplete || ownerDirectories.size === 0) return;
+        const context = environmentResolveContext(this);
+        if (getPagesDir() !== null) await scanPagesGraph(context);
+        const clientReferenceIds = (await options.getClientReferenceIds?.(resolvedConfig)) ?? [];
+        const clientEntries = (options.getClientEntries?.() ?? []).filter(
+          (entry): entry is string => entry !== null,
+        );
+        await scanClientGraph(context, [...clientReferenceIds, ...clientEntries]);
       }
     },
 
@@ -599,7 +774,7 @@ export function createLayoutOwnedGlobalCssPlugin(
         try {
           await scanExternalModule(this, importedId);
         } catch {
-          pagesScanIsConservative = true;
+          graphIsIncomplete = true;
         }
       }
       rscImportedIds.clear();

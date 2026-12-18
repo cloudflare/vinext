@@ -87,6 +87,29 @@ async function rscImport(
   await buildEnd!.call(rolldownContext as never);
 }
 
+/**
+ * Records that `importer` imports `moduleId` in the RSC graph, as a layout
+ * rendering a client component does. A module with no known consumer keeps
+ * its CSS.
+ */
+async function rscConsumer(
+  plugin: ReturnType<typeof createLayoutOwnedGlobalCssPlugin>,
+  moduleId: string,
+  importer: string,
+  options: { dynamic?: boolean } = {},
+): Promise<void> {
+  await rscImport(plugin, createContext("rsc", moduleId) as never, moduleId, importer, options);
+}
+
+async function runClientBuildStart(
+  plugin: ReturnType<typeof createLayoutOwnedGlobalCssPlugin>,
+  resolvedIds: Parameters<typeof createContext>[1],
+): Promise<void> {
+  const buildStart =
+    typeof plugin.buildStart === "object" ? plugin.buildStart.handler : plugin.buildStart;
+  await buildStart?.call(createContext("client", resolvedIds) as never, {} as never);
+}
+
 async function runPagesServerDiscovery(
   plugin: ReturnType<typeof createLayoutOwnedGlobalCssPlugin>,
   resolvedIds: Parameters<typeof createContext>[1],
@@ -110,6 +133,7 @@ describe("layout-owned global CSS", () => {
     const descendant = path.join(appDir, "dashboard", "widget.tsx");
 
     await rscImport(plugin, createContext("rsc", stylesheet) as never, "./global.css", layout);
+    await rscConsumer(plugin, descendant, layout);
     await buildStart?.call(createContext("client", stylesheet) as never, {} as never);
 
     const clientResolution = await resolveId!.call(
@@ -169,6 +193,7 @@ describe("layout-owned global CSS", () => {
     const sibling = path.join(appDir, "marketing", "widget.tsx");
 
     await rscImport(plugin, createContext("rsc", stylesheet) as never, "./global.css", layout);
+    await rscConsumer(plugin, descendant, layout);
 
     const dedupedId = await resolveId!.call(
       createContext("client", stylesheet) as never,
@@ -238,6 +263,9 @@ describe("layout-owned global CSS", () => {
       "./global.css?inline",
       layout,
     );
+    await rscConsumer(plugin, path.join(appDir, "dashboard", "lazy.tsx"), layout);
+    await rscConsumer(plugin, path.join(appDir, "dashboard", "inline.ts"), layout);
+    await rscConsumer(plugin, path.join(appDir, "account", "lazy.tsx"), template);
 
     await expect(
       resolveId!.call(
@@ -310,6 +338,8 @@ describe("layout-owned global CSS", () => {
       "./template.css",
       template,
     );
+    await rscConsumer(plugin, path.join(appDir, "dashboard", "lazy.tsx"), layout);
+    await rscConsumer(plugin, path.join(appDir, "account", "lazy.tsx"), template);
 
     await expect(
       resolveId!.call(
@@ -340,6 +370,7 @@ describe("layout-owned global CSS", () => {
       "./global.css",
       unconfiguredLayout,
     );
+    await rscConsumer(plugin, path.join(appDir, "legacy", "lazy.tsx"), unconfiguredLayout);
     await expect(
       resolveId!.call(
         createContext("client", unconfiguredStylesheet) as never,
@@ -683,6 +714,7 @@ describe("layout-owned global CSS", () => {
     const layout = path.join(appDir, "dashboard", "layout.tsx");
     const client = path.join(appDir, "dashboard", "client.tsx");
     const stylesheet = path.join(appDir, "dashboard", "global.css");
+    await rscConsumer(plugin, client, layout);
 
     for (const query of ["?cache=1", "?theme=dark#fragment"]) {
       const source = `./global.css${query}`;
@@ -731,6 +763,7 @@ describe("layout-owned global CSS", () => {
       "@/styles/global",
       layout,
     );
+    await rscConsumer(plugin, client, layout);
     await expect(
       resolveId!.call(
         createContext("client", { "@/styles/global": stylesheet }) as never,
@@ -763,6 +796,7 @@ describe("layout-owned global CSS", () => {
         "@/styles/value",
         layout,
       );
+      await rscConsumer(queriedPlugin, client, layout);
       await expect(
         queriedResolveId!.call(
           createContext("client", { "@/styles/value": resolved }) as never,
@@ -793,6 +827,7 @@ describe("layout-owned global CSS", () => {
       "theme-package/styles",
       layout,
     );
+    await rscConsumer(plugin, client, layout);
     await expect(
       resolveId!.call(
         createContext("client", { "theme-package/styles": stylesheet }) as never,
@@ -815,6 +850,7 @@ describe("layout-owned global CSS", () => {
         "theme-package/value",
         layout,
       );
+      await rscConsumer(queriedPlugin, client, layout);
       await expect(
         queriedResolveId!.call(
           createContext("client", { "theme-package/value": resolved }) as never,
@@ -1414,6 +1450,189 @@ describe("layout-owned global CSS", () => {
         importer,
       );
     }
+
+    await expect(
+      resolveId!.call(createContext("client", stylesheet) as never, "./shared.css", sharedClient, {
+        isEntry: false,
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("places route files the generated entry loads at their own segment", async () => {
+    const appDir = path.resolve("/app");
+    const plugin = createLayoutOwnedGlobalCssPlugin(() => appDir);
+    const resolveId =
+      typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
+    const entry = "\0virtual:vinext-rsc-entry";
+    const rootLayout = path.join(appDir, "layout.tsx");
+    const rootStylesheet = path.join(appDir, "global.css");
+    const layout = path.join(appDir, "dashboard", "layout.tsx");
+    const stylesheet = path.join(appDir, "dashboard", "global.css");
+    const page = path.join(appDir, "dashboard", "settings", "page.tsx");
+    const pageClient = path.join(appDir, "dashboard", "settings", "client.tsx");
+    const otherPage = path.join(appDir, "marketing", "page.tsx");
+    const otherClient = path.join(appDir, "dashboard", "shared-client.tsx");
+    const globalError = path.join(appDir, "global-error.tsx");
+    const globalErrorClient = path.join(appDir, "error-client.tsx");
+    const orphan = path.join(appDir, "dashboard", "orphan.tsx");
+
+    await rscImport(plugin, createContext("rsc", stylesheet) as never, "./global.css", layout);
+    await rscImport(
+      plugin,
+      createContext("rsc", rootStylesheet) as never,
+      "./global.css",
+      rootLayout,
+    );
+    for (const routeFile of [rootLayout, layout, page, otherPage]) {
+      await rscConsumer(plugin, routeFile, entry, { dynamic: true });
+    }
+    await rscConsumer(plugin, globalError, entry);
+    await rscConsumer(plugin, pageClient, page);
+    await rscConsumer(plugin, otherClient, otherPage);
+    await rscConsumer(plugin, globalErrorClient, globalError);
+
+    const resolve = (source: string, resolved: string, importer: string) =>
+      resolveId!.call(createContext("client", resolved) as never, source, importer, {
+        isEntry: false,
+      });
+
+    // A page under the layout renders inside it.
+    await expect(resolve("../global.css", stylesheet, pageClient)).resolves.toSatisfy(
+      (id: unknown) => typeof id === "string" && id.startsWith("\0vinext:layout-owned-global-css/"),
+    );
+    // A page outside it doesn't, even though the component sits under it.
+    await expect(resolve("./global.css", stylesheet, otherClient)).resolves.toBeNull();
+    // global-error renders without the root layout.
+    await expect(resolve("./global.css", rootStylesheet, globalErrorClient)).resolves.toBeNull();
+    // A module nothing is known to import keeps its CSS.
+    await expect(resolve("./global.css", stylesheet, orphan)).resolves.toBeNull();
+  });
+
+  it("records what client references import in the browser", async () => {
+    // app/dashboard/inner.tsx (a client reference the dashboard layout renders)
+    // loads component.tsx with next/dynamic. app/marketing/widget.tsx (a client
+    // reference of the marketing page) imports app/dashboard/nested.tsx.
+    // component.tsx and nested.tsx import the layout's shared.css.
+    const fixture = fixtureCase("records-the-client-graph-of-client-references");
+    const appDir = fixture("app");
+    const layout = fixture("app", "dashboard", "layout.tsx");
+    const stylesheet = fixture("app", "dashboard", "shared.css");
+    const inner = fixture("app", "dashboard", "inner.tsx");
+    const component = fixture("app", "dashboard", "component.tsx");
+    const nested = fixture("app", "dashboard", "nested.tsx");
+    const marketingPage = fixture("app", "marketing", "page.tsx");
+    const widget = fixture("app", "marketing", "widget.tsx");
+
+    const plugin = createLayoutOwnedGlobalCssPlugin(
+      () => appDir,
+      () => null,
+      { getClientReferenceIds: () => [inner, widget] },
+    );
+    const resolveId =
+      typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
+
+    await rscImport(plugin, createContext("rsc", stylesheet) as never, "./shared.css", layout);
+    await rscConsumer(plugin, layout, "\0virtual:vinext-rsc-entry", { dynamic: true });
+    await rscConsumer(plugin, marketingPage, "\0virtual:vinext-rsc-entry", { dynamic: true });
+    await rscConsumer(plugin, inner, layout);
+    await rscConsumer(plugin, widget, marketingPage);
+
+    const resolutions = new Map([
+      [`${inner}:./component`, component],
+      [`${widget}:../dashboard/nested`, nested],
+      [`${component}:./shared.css`, stylesheet],
+      [`${nested}:./shared.css`, stylesheet],
+    ]);
+    await runClientBuildStart(plugin, (source, importer) =>
+      importer ? (resolutions.get(`${importer}:${source}`) ?? null) : null,
+    );
+
+    await expect(
+      resolveId!.call(createContext("client", stylesheet) as never, "./shared.css", component, {
+        isEntry: false,
+      }),
+    ).resolves.toSatisfy(
+      (id: unknown) => typeof id === "string" && id.startsWith("\0vinext:layout-owned-global-css/"),
+    );
+    // /marketing loads nested.tsx without the dashboard layout.
+    await expect(
+      resolveId!.call(createContext("client", stylesheet) as never, "./shared.css", nested, {
+        isEntry: false,
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("keeps CSS when a client module's imports can't all be read", async () => {
+    // app/dashboard/inner.tsx imports ./component and a template-literal path.
+    const fixture = fixtureCase("keeps-css-when-a-client-import-cannot-be-read");
+    const appDir = fixture("app");
+    const layout = fixture("app", "dashboard", "layout.tsx");
+    const stylesheet = fixture("app", "dashboard", "shared.css");
+    const inner = fixture("app", "dashboard", "inner.tsx");
+    const component = fixture("app", "dashboard", "component.tsx");
+
+    const plugin = createLayoutOwnedGlobalCssPlugin(
+      () => appDir,
+      () => null,
+      { getClientReferenceIds: () => [inner] },
+    );
+    const resolveId =
+      typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
+
+    await rscImport(plugin, createContext("rsc", stylesheet) as never, "./shared.css", layout);
+    await rscConsumer(plugin, inner, layout);
+    await runClientBuildStart(plugin, (source) => (source === "./component" ? component : null));
+
+    await expect(
+      resolveId!.call(createContext("client", stylesheet) as never, "./shared.css", component, {
+        isEntry: false,
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("uses browser conditions when pre-scanning Pages consumers", async () => {
+    // pages/shared.tsx imports "conditional-package"; the browser resolves it to
+    // src/conditional-browser.ts (which reaches the shared CSS) and the server
+    // to src/conditional-node.ts (which doesn't).
+    const fixture = fixtureCase("uses-browser-conditions-when-pre-scanning-pages-consumers");
+    const appDir = fixture("app");
+    const pagesDir = fixture("pages");
+    const layout = fixture("app", "dashboard", "layout.tsx");
+    const appHelper = fixture("app", "dashboard", "shared.tsx");
+    const browserEntry = fixture("src", "conditional-browser.ts");
+    const nodeEntry = fixture("src", "conditional-node.ts");
+    const sharedClient = fixture("src", "shared-client.tsx");
+    const stylesheet = fixture("src", "shared.css");
+
+    const plugin = createLayoutOwnedGlobalCssPlugin(
+      () => appDir,
+      () => pagesDir,
+    );
+    const resolveId =
+      typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
+    const resolveWith = (packageEntry: string) => (source: string) => {
+      if (source === "conditional-package") return packageEntry;
+      if (source === "./shared-client") return sharedClient;
+      if (source === "./shared.css") return stylesheet;
+      return null;
+    };
+    await runPagesServerDiscovery(plugin, resolveWith(nodeEntry));
+
+    for (const [source, importer, resolved] of [
+      ["./shared", layout, appHelper],
+      ["@shared/client", appHelper, sharedClient],
+      ["./shared.css", sharedClient, stylesheet],
+    ] as const) {
+      await rscImport(
+        plugin,
+        createContext("rsc", { [source]: resolved }) as never,
+        source,
+        importer,
+      );
+    }
+    await rscConsumer(plugin, layout, "\0virtual:vinext-rsc-entry", { dynamic: true });
+
+    await runClientBuildStart(plugin, resolveWith(browserEntry));
 
     await expect(
       resolveId!.call(createContext("client", stylesheet) as never, "./shared.css", sharedClient, {

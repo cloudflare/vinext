@@ -6546,6 +6546,12 @@ export const loadServerActionClient = ${
       {
         getPageExtensions: () => nextConfig.pageExtensions,
         getMdxOptions: () => nextConfig.mdx,
+        async getClientReferenceIds(config) {
+          if (!config) return undefined;
+          const manager = (await rscPluginModulePromise)?.getPluginApi(config)?.manager;
+          return manager ? Object.keys(manager.clientReferenceMetaMap) : undefined;
+        },
+        getClientEntries: () => [instrumentationClientPath],
       },
     ),
     {

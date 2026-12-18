@@ -91,6 +91,9 @@ for (const mode of ["dev", "prod"] as const) {
     test("keeps the layout's global CSS before the styles that override it", async ({ page }) => {
       await page.goto(`${baseUrl}/page`);
 
+      // page-client.tsx, a client component of the page, imports the layout's
+      // global.css too, which mustn't load again after server.module.css.
+      await expect(page.locator("#dynamic-css-page-client")).toHaveText("Page client");
       const server = page.locator("#dynamic-css-server");
       await expect(server).toHaveText("Hello Server");
       await expect(server).toHaveCSS("background-color", "rgb(0, 128, 0)");
@@ -155,6 +158,13 @@ for (const mode of ["dev", "prod"] as const) {
       await page.goto(`${baseUrl}/marketing`);
       await expect(page.locator("#dynamic-css-cross-route")).toHaveText("Cross route");
       await expect(page.locator("#dynamic-css-cross-route")).toHaveCSS("color", "rgb(128, 0, 128)");
+      // A client component of this route imports nested-global.tsx from under
+      // app/page, whose layout also loads its global.css.
+      await expect(page.locator("#dynamic-css-nested-global")).toHaveText("Nested global");
+      await expect(page.locator("#dynamic-css-nested-global")).toHaveCSS(
+        "background-color",
+        "rgb(139, 0, 0)",
+      );
       await expect(page.locator("#dynamic-css-external-package")).toHaveCSS(
         "color",
         "rgb(0, 0, 255)",

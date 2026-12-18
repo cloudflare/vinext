@@ -13,10 +13,22 @@ describe("serverStylesheetModuleId", () => {
     );
   });
 
-  it("drops the query, hash and base, and decodes the path", () => {
+  it("drops the HMR timestamp, hash and base, and decodes the path", () => {
     expect(
       serverStylesheetModuleId("/docs/app/my%20styles.css?t=123#x", "/project", "/docs/"),
     ).toBe("/project/app/my styles.css");
+  });
+
+  it("keeps the import's own query, which Vite keeps in the module id", () => {
+    expect(serverStylesheetModuleId("/app/page/query.css?cache=shared", "/project", "/")).toBe(
+      "/project/app/page/query.css?cache=shared",
+    );
+    expect(
+      serverStylesheetModuleId("/app/page/query.css?cache=shared&t=123", "/project", "/"),
+    ).toBe("/project/app/page/query.css?cache=shared");
+    expect(
+      serverStylesheetModuleId("/@fs/home/me/shared/query.css?t=1&cache=shared", "/project", "/"),
+    ).toBe("/home/me/shared/query.css?cache=shared");
   });
 
   it("maps /@fs/ hrefs to the absolute file, on POSIX and on Windows", () => {

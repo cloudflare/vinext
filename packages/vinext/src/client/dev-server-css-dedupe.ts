@@ -27,15 +27,27 @@ const INERT_MEDIA = "not all";
 /**
  * The Vite module id (`data-vite-dev-id`) a server stylesheet href names.
  * Vite serves a file under the root at its root-relative path and any other
- * file at `/@fs/<absolute path>`.
+ * file at `/@fs/<absolute path>`. The id keeps the import's query
+ * (`global.css?theme=dark` is a module of its own), but not the HMR timestamp
+ * (`t=`) a link can carry.
  */
 export function serverStylesheetModuleId(href: string, root: string, base: string): string | null {
   let pathname: string;
+  let query: string;
   try {
-    pathname = decodeURIComponent(new URL(href, "http://vinext.invalid").pathname);
+    const url = new URL(href, "http://vinext.invalid");
+    pathname = decodeURIComponent(url.pathname);
+    query = decodeURIComponent(
+      url.search
+        .slice(1)
+        .split("&")
+        .filter((param) => param !== "" && !/^t=\d*$/.test(param))
+        .join("&"),
+    );
   } catch {
     return null;
   }
+  const search = query ? `?${query}` : "";
   if (base !== "/" && pathname.startsWith(base)) {
     pathname = `/${pathname.slice(base.length)}`;
   }
@@ -43,9 +55,9 @@ export function serverStylesheetModuleId(href: string, root: string, base: strin
     // As Vite's fsPathFromId: a POSIX path keeps its leading slash, a Windows
     // path starts with its drive.
     const fsPath = pathname.slice("/@fs/".length);
-    return fsPath.startsWith("/") || /^[A-Za-z]:\//.test(fsPath) ? fsPath : `/${fsPath}`;
+    return `${fsPath.startsWith("/") || /^[A-Za-z]:\//.test(fsPath) ? fsPath : `/${fsPath}`}${search}`;
   }
-  return `${root.replace(/\/$/, "")}${pathname}`;
+  return `${root.replace(/\/$/, "")}${pathname}${search}`;
 }
 
 function syncDuplicateStyles(root: string, base: string): void {
