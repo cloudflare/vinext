@@ -3,9 +3,10 @@
 // whose entry re-exports it, like @next/third-parties/google. The package also
 // has a CommonJS client module that ships raw JSX, and one that requires a
 // package with separate `import` and `require` conditions, in JavaScript and
-// in TypeScript.
+// in TypeScript, and one whose raw JSX uses a JSX runtime with both conditions.
 import {
   ConditionalCjsClient,
+  PragmaJsxCjsClient,
   RawJsxCjsClient,
   TscCjsClient,
   TypedConditionalCjsClient,
@@ -18,6 +19,7 @@ export default function Page() {
       <RawJsxCjsClient label="ok" />
       <ConditionalCjsClient />
       <TypedConditionalCjsClient />
+      <PragmaJsxCjsClient />
     </>
   );
 }

@@ -202,7 +202,7 @@ describe("classifyCommonJsClientModule", () => {
       `"use strict" /* c */; "use client"; exports.X = X;`,
     ],
     ["module.exports", `'use client'\nmodule.exports = () => 1;`],
-    // The require-condition pre-resolution sees it before vinext:jsx-in-js.
+    // The require-condition pre-resolution sees `.jsx` files' JSX uncompiled.
     ["raw JSX", `'use client';\nexports.X = () => <p>{require("a").label}</p>;`],
   ])("matches %s", (_name, code) => {
     expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBe("commonjs");

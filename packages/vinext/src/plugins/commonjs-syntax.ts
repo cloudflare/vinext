@@ -55,10 +55,10 @@ export type CommonJsClientModuleKind = "commonjs" | "erased-module-syntax";
  * reads it, so comments and statement terminators between directives don't
  * hide it. A module with runtime `import` / `export` statements or
  * `import.meta` is ESM, and one that fails to parse is left alone. The
- * language comes from `id`: the require-condition pre-resolution calls this on
- * the raw source, before Vite strips TypeScript and before `vinext:jsx-in-js`
- * compiles raw JSX in a directive file from node_modules. JavaScript files
- * therefore parse as JSX, a superset of script JavaScript.
+ * language comes from `id`: the require-condition pre-resolution calls this
+ * before Vite strips TypeScript and compiles JSX in `.jsx`/`.tsx` files
+ * (`vinext:jsx-in-js` has compiled it in a `.js` directive file by then).
+ * JavaScript files therefore parse as JSX, a superset of script JavaScript.
  */
 export function classifyCommonJsClientModule(
   code: string,

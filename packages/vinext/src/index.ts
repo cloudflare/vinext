@@ -3379,9 +3379,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Next.js ignores requests without any statically known path component
     // during graph analysis and leaves a deterministic runtime failure.
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
-    // Preserve the `require` package-export condition before the CommonJS
-    // transform below turns literal require() calls into static imports.
-    createRequireConditionResolutionPlugin(createIdResolver, requireConditionCommonJsFilter),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)
     //
@@ -3499,6 +3496,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         },
       },
     } satisfies Plugin,
+    // Preserve the `require` package-export condition before the CommonJS
+    // transform above (a normal plugin, so it runs after every "pre" one)
+    // turns literal require() calls into static imports. Runs after
+    // `vinext:jsx-in-js`, whose compiled JSX in a CommonJS module require()s
+    // the JSX runtime, which may be a package with its own `require` branch.
+    createRequireConditionResolutionPlugin(createIdResolver, requireConditionCommonJsFilter),
     // Runs after `vinext:jsx-in-js` so JSX in plain `.js` files has already
     // been compiled: `vite:react-compiler` infers the source language from the
     // file extension and cannot parse JSX inside a `.js` file.

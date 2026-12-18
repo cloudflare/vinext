@@ -32,6 +32,10 @@ const CONDITIONAL_RENDERED =
 // still in the source the pre-resolution reads.
 const TYPED_CONDITIONAL_RENDERED =
   /id="typed-conditional-cjs-use-client">typed conditional require: (?:<!-- -->)?require</;
+// The same for the require() of the JSX runtime that raw JSX compiles to, here
+// one picked with `@jsxImportSource`: `vinext:jsx-in-js` adds that call, so the
+// pre-resolution has to run after it.
+const PRAGMA_JSX_RENDERED = /id="pragma-jsx-cjs-use-client" data-jsx-runtime="require">/;
 // Marker comments vite-plugin-commonjs puts in a module it converts.
 const COMMONJS_CONVERTED = "[vite-plugin-commonjs]";
 const DEV_ENVIRONMENTS = ["rsc", "ssr", "client"] as const;
@@ -114,6 +118,7 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     expect(html).toMatch(RAW_JSX_RENDERED);
     expect(html).toMatch(CONDITIONAL_RENDERED);
     expect(html).toMatch(TYPED_CONDITIONAL_RENDERED);
+    expect(html).toMatch(PRAGMA_JSX_RENDERED);
   }, 60_000);
 
   // A "use client" ES module without import or export statements has no
@@ -216,5 +221,6 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     expect(html).toMatch(RAW_JSX_RENDERED);
     expect(html).toMatch(CONDITIONAL_RENDERED);
     expect(html).toMatch(TYPED_CONDITIONAL_RENDERED);
+    expect(html).toMatch(PRAGMA_JSX_RENDERED);
   }, 60_000);
 });
