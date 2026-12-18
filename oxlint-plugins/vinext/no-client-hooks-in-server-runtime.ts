@@ -8,7 +8,9 @@
  * module or a `"use client"` component.
  *
  * It reports named imports of those hooks from `react` and `react-dom`, and
- * member calls on a default or namespace import of either (`React.useState`).
+ * member calls on a default or namespace import of either (`React.useState`),
+ * resolved through scope so a local binding that shadows the import isn't
+ * reported.
  * A module with a `"use client"` directive is exempt. Which files count as
  * server runtime is decided by the `files` globs in vite.config.ts.
  *
@@ -51,6 +53,16 @@ function hasUseClientDirective(program: ESTree.Program): boolean {
   return false;
 }
 
+type ScopeLike = { set: Map<string, { defs: Array<{ node: unknown }> }>; upper: ScopeLike | null };
+
+function resolvesToImport(scope: ScopeLike, name: string, specifiers: Set<unknown>): boolean {
+  for (let current: ScopeLike | null = scope; current; current = current.upper) {
+    const variable = current.set.get(name);
+    if (variable) return variable.defs.some((def) => specifiers.has(def.node));
+  }
+  return false;
+}
+
 function message(hook: string): string {
   return `\`${hook}\` is a client-only React hook and can't run in a server runtime module. Move the code that needs it to a browser module or a "use client" component.`;
 }
@@ -64,13 +76,16 @@ export const noClientHooksInServerRuntime = defineRule({
   },
   createOnce(context) {
     let exempt = false;
-    // Local names bound to `import React from "react"` or `import * as React`.
+    // Local names bound to `import React from "react"` or `import * as React`,
+    // and the specifier nodes that bind them.
     const reactNamespaces = new Set<string>();
+    const reactNamespaceSpecifiers = new Set<unknown>();
 
     return {
       Program(node) {
         exempt = hasUseClientDirective(node);
         reactNamespaces.clear();
+        reactNamespaceSpecifiers.clear();
       },
       ImportDeclaration(node) {
         if (exempt || node.importKind === "type") return;
@@ -78,6 +93,7 @@ export const noClientHooksInServerRuntime = defineRule({
         for (const specifier of node.specifiers) {
           if (specifier.type !== "ImportSpecifier") {
             reactNamespaces.add(specifier.local.name);
+            reactNamespaceSpecifiers.add(specifier);
             continue;
           }
           if (specifier.importKind === "type") continue;
@@ -91,6 +107,8 @@ export const noClientHooksInServerRuntime = defineRule({
         if (exempt || node.computed) return;
         if (node.object.type !== "Identifier" || !reactNamespaces.has(node.object.name)) return;
         if (node.property.type !== "Identifier" || !CLIENT_HOOKS.has(node.property.name)) return;
+        const scope = context.sourceCode.getScope(node);
+        if (!resolvesToImport(scope, node.object.name, reactNamespaceSpecifiers)) return;
         context.report({ node, message: message(node.property.name) });
       },
     };
