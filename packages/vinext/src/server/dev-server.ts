@@ -1356,20 +1356,6 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
-            // Next.js answers notFound with render404(), which reaches the
-            // base-server.ts `is404Page` check a direct /404 request does, so a
-            // subresource gets the plain-text 404 over the headers already set.
-            if (
-              isPages404SubresourceRequest(
-                req.method,
-                req.headers["sec-fetch-dest"],
-                renderOptions?.isRscRequest ?? req.headers.rsc === "1",
-                false,
-              )
-            ) {
-              sendSubresourceNotFound(res);
-              return;
-            }
             // Next.js sets the gSSP `revalidate: 0` default before render404(),
             // so a 404 render that ends early or throws still carries it.
             if (!res.getHeader("Cache-Control")) {
@@ -1390,6 +1376,16 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
+                // Next.js answers notFound with render404(), which loads the
+                // 404 page and then reaches the base-server.ts `is404Page`
+                // check a direct /404 request does, so a subresource gets the
+                // plain-text 404 over the headers already set.
+                subresourceNotFound: isPages404SubresourceRequest(
+                  req.method,
+                  req.headers["sec-fetch-dest"],
+                  renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                  false,
+                ),
                 // Next.js dev answers the rendered 404 with its development
                 // page Cache-Control, over any value user code set. Preview
                 // and preview-cookie cleanup responses stay private, as in
@@ -1553,20 +1549,6 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
-            // Next.js answers notFound with render404(), which reaches the
-            // base-server.ts `is404Page` check a direct /404 request does, so a
-            // subresource gets the plain-text 404 over the headers already set.
-            if (
-              isPages404SubresourceRequest(
-                req.method,
-                req.headers["sec-fetch-dest"],
-                renderOptions?.isRscRequest ?? req.headers.rsc === "1",
-                false,
-              )
-            ) {
-              sendSubresourceNotFound(res);
-              return;
-            }
             await renderErrorPage(
               server,
               runner,
@@ -1582,6 +1564,16 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
+                // Next.js answers notFound with render404(), which loads the
+                // 404 page and then reaches the base-server.ts `is404Page`
+                // check a direct /404 request does, so a subresource gets the
+                // plain-text 404 over the headers already set.
+                subresourceNotFound: isPages404SubresourceRequest(
+                  req.method,
+                  req.headers["sec-fetch-dest"],
+                  renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                  false,
+                ),
               },
             );
             return;
@@ -2039,6 +2031,13 @@ async function renderErrorPage(
     notFoundSrcPage?: string;
     /** Cache-Control written after error-page and custom App initial props run. */
     cacheControl?: string;
+    /**
+     * Answer with the plain-text 404 once the 404 page's modules load, as
+     * Next.js's `is404Page` check does after `findPageComponents()`, for a
+     * subresource request that reached a getStaticProps or
+     * getServerSideProps `notFound`.
+     */
+    subresourceNotFound?: boolean;
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
@@ -2073,6 +2072,11 @@ async function renderErrorPage(
           };
         });
       candidateLoaded = true;
+      // Next.js counts /_error rendered with a 404 as the 404 page too.
+      if (context.subresourceNotFound && statusCode === 404) {
+        sendSubresourceNotFound(res);
+        return;
+      }
       const ErrorComponent = errorModule.default;
       if (!ErrorComponent) continue;
 

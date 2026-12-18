@@ -12176,3 +12176,28 @@ describe("Pages Router declaration special files", () => {
     }
   }, 120_000);
 });
+
+// Next.js answers getServerSideProps and getStaticProps `notFound` with
+// render404(), which loads the 404 page (findPageComponents) before its
+// base-server.ts `is404Page` subresource check. A custom 404 that fails to
+// load must surface, not hide behind the plain-text 404.
+describe("Pages Router dev custom 404 load failure", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "fixtures/pages-broken-404");
+
+  it.each(["/gssp-not-found", "/gsp-not-found"])(
+    "loads the custom 404 before answering an image request for %s",
+    async (pathname) => {
+      const { server, baseUrl } = await startFixtureServer(fixtureDir);
+      try {
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          headers: { "Sec-Fetch-Dest": "image" },
+        });
+        expect(res.status).toBe(500);
+        expect(await res.text()).not.toBe("Not Found");
+      } finally {
+        await server.close();
+      }
+    },
+    60_000,
+  );
+});
