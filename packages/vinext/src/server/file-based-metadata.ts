@@ -89,6 +89,13 @@ type FileBasedMetadataSource = {
    * source's. Only that pass reads hidden sources.
    */
   hiddenBranchParams?: AppPageParams;
+  /**
+   * A shown slot source's params for its branch's files in the branch pass:
+   * the slot's own over the head's, as the walk merges those files into
+   * `parent` with, so both resolve each file once with the same URL. Next.js
+   * fills a segment's static files with the params known at that segment.
+   */
+  slotFileParams?: AppPageParams;
 };
 
 type FileBasedMetadataOptions = {
@@ -204,6 +211,8 @@ type ActiveSlotBranch = {
   folders: readonly string[];
   /** A hidden branch's params (see FileBasedMetadataSource). */
   hiddenBranchParams?: AppPageParams;
+  /** A shown branch's params, from all its sources (see FileBasedMetadataSource). */
+  slotFileParams?: AppPageParams;
 };
 
 /**
@@ -237,13 +246,17 @@ function getActiveSlotBranches(sources: readonly FileBasedMetadataSource[]): Act
       ? `hidden\0${slotSegments.join("/")}\0${folders.join("/")}`
       : slotSegments.join("/");
     const known = branches.get(key);
-    if (!known || folders.length > known.folders.length) {
-      branches.set(key, {
-        slotSegments,
-        folders,
-        ...(hiddenBranchParams ? { hiddenBranchParams } : {}),
-      });
-    }
+    const slotFileParams =
+      known?.slotFileParams && source.slotFileParams
+        ? { ...known.slotFileParams, ...source.slotFileParams }
+        : (source.slotFileParams ?? known?.slotFileParams);
+    const deeper = !known || folders.length > known.folders.length;
+    branches.set(key, {
+      slotSegments,
+      folders: deeper ? folders : known.folders,
+      ...(hiddenBranchParams ? { hiddenBranchParams } : {}),
+      ...(slotFileParams && !hiddenBranchParams ? { slotFileParams } : {}),
+    });
   }
   return [...branches.values()];
 }
@@ -294,7 +307,7 @@ function getBranchFileParams(
   let hiddenParams: AppPageParams | undefined;
   for (const branch of slotBranches) {
     if (!isOnSlotBranch(segments, branch)) continue;
-    if (!branch.hiddenBranchParams) return params;
+    if (!branch.hiddenBranchParams) return branch.slotFileParams ?? params;
     hiddenParams ??= branch.hiddenBranchParams;
   }
   return hiddenParams ?? params;
@@ -1272,7 +1285,8 @@ function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] 
  * images resolved so far, so the deepest one in the range wins, unless the
  * segment's own metadata sets that kind's `images`. They resolve against the
  * metadataBase resolved so far, which already holds the segment's own.
- * Parallel slot files stay out: their directories are no step of this branch.
+ * A parallel slot's files apply only to a range of its own branch, whose
+ * directories hold its `@name` folder.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 async function mergeSegmentSocialImages(

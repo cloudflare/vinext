@@ -1062,9 +1062,11 @@ describe("app page head resolution", () => {
     ).toEqual([
       {
         head: {
+          layoutDirectories: [],
           layoutModules: [],
           layoutParams: [],
           layoutTreePositions: [],
+          pageDirectory: ["@sidebar", "[member]"],
           pageModule: slotPage,
           params: { member: "alice" },
           routeSegments: ["[member]"],
@@ -1258,10 +1260,17 @@ describe("app page head resolution", () => {
     ).toEqual([
       {
         head: {
+          // The intercepting page's folders, as deep below the slot as each
+          // one's branch segments reach.
+          layoutDirectories: [
+            ["[locale]", "@modal"],
+            ["[locale]", "@modal", "(.)photos"],
+          ],
           layoutModules: [slotLayout, interceptLayout],
           layoutParams: [{ locale: "en" }, { locale: "en", photo: "42" }],
           layoutsBesidePage: [false, false],
           layoutTreePositions: [0, 2],
+          pageDirectory: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],
           pageModule: interceptPage,
           params: { locale: "en", photo: "42", comment: "7" },
           routeSegments: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],
@@ -3283,6 +3292,30 @@ describe("app page head resolution", () => {
         params: {},
         routePath: "/missing",
         routeSegments: ["missing"],
+      });
+
+      await expect(metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
+    // Without a convention, the leaf closing app/@modal/photo/page.tsx still
+    // carries the page's folders, so their files resolve first.
+    it("fails a fallback head with no convention with a nested slot page folder's file error first", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("layout generateMetadata failed");
+      });
+      const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: null,
+        boundaryParams: {},
+        errorConvention: "not-found",
+        layoutModules: [{ generateMetadata }],
+        layoutTreePositions: [0],
+        metadataRoutes: [imageFile(["@modal", "photo"], rejectAfter(10, "slot file failed"))],
+        parallelBranches: modalSlotInputs(["photo"], ["photo"]),
+        params: {},
+        routePath: "/photo",
+        routeSegments: ["photo"],
       });
 
       await expect(metadata).rejects.toThrow("slot file failed");

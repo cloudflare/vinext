@@ -662,6 +662,10 @@ describe("App Router route graph builder", () => {
       // useSelectedLayoutSegments("team") in Next.js 16.4.6 Turbopack shows the
       // @children directory as its virtual (__SLOT__) segment, never as @children.
       expect(realMembersTeam?.routeSegments).toEqual(["members", "(__SLOT__)"]);
+      expect(realMembersTeam && findSlotPageDirectorySegments(realMembersTeam)).toEqual([
+        "members",
+        "@children",
+      ]);
     });
 
     it("gives each slot of a synthetic route its own segments", async () => {
@@ -677,6 +681,8 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-siblings/@beta/[id]/@children/page.tsx"),
       );
       expect(slot("beta")?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      expect(findSlotPageDirectorySegments(slot("beta")!)).toEqual(["[id]", "@children"]);
+      expect(findSlotPageDirectorySegments(slot("alpha")!)).toEqual(["[id]"]);
     });
 
     it("keeps a slot's direct page over an @children page inside a route group", async () => {
@@ -715,7 +721,13 @@ describe("App Router route graph builder", () => {
             canonical(appDir, "slot-root-children/@team/@children/page.tsx"),
           );
           expect(team("/slot-root-children")?.routeSegments).toEqual(["(__SLOT__)"]);
+          expect(findSlotPageDirectorySegments(team("/slot-root-children")!)).toEqual([
+            "@children",
+          ]);
           expect(team("/slot-root-groups")?.routeSegments).toEqual([]);
+          // The route group is a loader-tree segment with its own metadata
+          // files, so file-based metadata names it.
+          expect(findSlotPageDirectorySegments(team("/slot-root-groups")!)).toEqual(["(a)"]);
         } finally {
           spy.mockRestore();
         }
@@ -733,6 +745,7 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-mirror/@team/[id]/@children/page.tsx"),
       );
       expect(team?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      expect(team && findSlotPageDirectorySegments(team)).toEqual(["[id]", "@children"]);
     });
 
     // Ported from Next.js:
