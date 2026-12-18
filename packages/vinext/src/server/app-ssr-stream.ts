@@ -741,6 +741,46 @@ export function rewriteInlineCssStylesheetLinks(
 }
 
 /**
+ * A stylesheet an App Router render preinitializes before its payload, under
+ * the precedence plugin-rsc links server components' CSS with (it links
+ * client components' under "vite-rsc/client-reference"). React orders
+ * precedences as it first sees them, so this puts the layouts' CSS ahead of
+ * their client components', as Next.js links a root layout's CSS first.
+ * Without it, a client reference the payload passes as a prop, such as a
+ * segment's error.js, would come first: the Flight client reads it as it
+ * decodes the row, before the layouts' links render, and plugin-rsc links its
+ * stylesheets then.
+ */
+export const STYLESHEET_PRECEDENCE_ANCHOR = {
+  // Fetches nothing should a document keep it.
+  href: "data:,vinext-stylesheet-precedence",
+  precedence: "vite-rsc/importer-resources",
+} as const;
+
+// The link Fizz writes for it in the head, which the transform drops.
+const STYLESHEET_PRECEDENCE_ANCHOR_HTML = `<link rel="stylesheet" href="${STYLESHEET_PRECEDENCE_ANCHOR.href}" data-precedence="${STYLESHEET_PRECEDENCE_ANCHOR.precedence}"/>`;
+// The preload Fizz lists for it in its early Link header while the shell is
+// still pending.
+const STYLESHEET_PRECEDENCE_ANCHOR_LINK = `<${STYLESHEET_PRECEDENCE_ANCHOR.href}>; rel=preload; as="style"`;
+
+/**
+ * Fizz's Link header without STYLESHEET_PRECEDENCE_ANCHOR's preload.
+ *
+ * The anchor's preload counts against Fizz's `maxHeadersLength` like any
+ * stylesheet's. Fizz has one budget for all of its hints, and leaves a hint
+ * out of the document once it lists it in the header, so room added for the
+ * anchor would go to preconnect, font and image hints first, which it admits
+ * during the render, and cutting the header back would lose them.
+ */
+export function removeStylesheetPrecedenceAnchorLink(link: string): string {
+  if (!link.includes(STYLESHEET_PRECEDENCE_ANCHOR_LINK)) return link;
+  return link
+    .split(", ")
+    .filter((entry) => entry.length > 0 && entry !== STYLESHEET_PRECEDENCE_ANCHOR_LINK)
+    .join(", ");
+}
+
+/**
  * Match the `<head ...>` opening tag in a chunk. Matches both bare `<head>`
  * and `<head class="foo">` shapes. Used to splice HTML immediately after the
  * opening tag so injected content runs before any React-emitted resource
@@ -847,6 +887,7 @@ export function createTickBufferedTransform(
   let injected = false;
   let preHeadInjected = false;
   let suffixStripped = false;
+  let precedenceAnchorStripped = false;
   let buffered: string[] = [];
   // Fizz's bytes for `buffered`, kept so text the transform leaves unchanged
   // can be forwarded without re-encoding it. Unused with inline CSS, which
@@ -993,22 +1034,43 @@ export function createTickBufferedTransform(
       emitInsertion(controller);
     }
 
+    let complete = split.complete;
+    // Whether this batch's only edit to Fizz's text so far is dropping the
+    // anchor ahead of `</head>`, which the head splice below re-encodes anyway.
+    let strippedOnlyAnchorInHead = false;
+    if (!precedenceAnchorStripped) {
+      const anchorIndex = complete.indexOf(STYLESHEET_PRECEDENCE_ANCHOR_HTML);
+      if (anchorIndex !== -1) {
+        precedenceAnchorStripped = true;
+        complete =
+          complete.slice(0, anchorIndex) +
+          complete.slice(anchorIndex + STYLESHEET_PRECEDENCE_ANCHOR_HTML.length);
+        strippedOnlyAnchorInHead =
+          !injected &&
+          split.complete === rawHtml &&
+          complete.indexOf("</head>", anchorIndex) !== -1;
+      }
+    }
+
     const inlineCssResult = hasInlineCssManifest
       ? rewriteInlineCssStylesheetLinks(
-          split.complete,
+          complete,
           inlineCssManifest,
           inlineCssPrependCss,
           inlineCssScriptNonce,
         )
-      : { html: split.complete, consumedPrependCss: false };
+      : { html: complete, consumedPrependCss: false };
     if (inlineCssResult.consumedPrependCss) {
       inlineCssPrependCss = "";
     }
 
     let working = inlineCssResult.html;
     // While `working` is still Fizz's text, its bytes are forwarded instead of
-    // re-encoding it; only HTML the transform splices in is encoded.
-    const unchangedBytes = working === rawHtml ? rawBytes : null;
+    // re-encoding it; only HTML the transform splices in is encoded. Dropping
+    // the anchor from the head leaves the bytes from `</head>` on as they are,
+    // and the head's offset arithmetic below accounts for its length.
+    const unchangedBytes =
+      working === rawHtml || (strippedOnlyAnchorInHead && working === complete) ? rawBytes : null;
     // Where Fizz's text resumes in `working` after a pre-head splice.
     let rawTextStart = 0;
     if (!preHeadInjected) {
