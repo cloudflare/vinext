@@ -111,6 +111,13 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
    */
   slotPageSegments?: readonly string[];
   boundarySegments?: readonly string[];
+  /**
+   * A slot branch's params, on each of its sources, which the branch's image
+   * files resolve with before any generateMetadata() runs (see
+   * startBranchImageFiles). A leaf's convention can be another branch's, so
+   * its own params never stand in for them.
+   */
+  slotFileParams?: AppPageParams;
 };
 
 type AppPageHeadLayout<TModule extends AppPageHeadModule> = {
@@ -1871,12 +1878,11 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       options.sources.map((source) => {
         const headSource = toOrderedHeadSource(source, null);
         // A slot's files fill their URLs with its own params, as in `parent`.
-        // Its convention's own params lie on the same branch, so they agree.
-        const { afterParams, params } = source.files ?? {};
-        const slotParams =
-          afterParams && params ? { ...params, ...afterParams } : (afterParams ?? params);
-        return slotParams
-          ? { ...headSource, slotFileParams: resolveSegmentFileParams(options, slotParams) }
+        return source.slotFileParams
+          ? {
+              ...headSource,
+              slotFileParams: resolveSegmentFileParams(options, source.slotFileParams),
+            }
           : headSource;
       }),
     );

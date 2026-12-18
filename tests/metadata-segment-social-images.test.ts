@@ -2256,6 +2256,61 @@ describe("file images in generateMetadata's parent outside the route branch", ()
     },
   );
 
+  // In the final head every leaf takes the last convention on the walk, so
+  // @alpha's leaf runs @beta's not-found: @alpha's own files still fill
+  // their URLs with @alpha's params, not the convention's.
+  it("fills a slot's file URLs with its own params under another slot's not-found", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slotParams: { alpha: { member: "alice" }, beta: { member: "bob" } },
+      slots: {
+        alpha: { layoutIndex: 1, page: {}, routeSegments: ["[member]"] },
+        beta: {
+          layoutIndex: 1,
+          notFound: readParent(seen),
+          notFoundTreePosition: 1,
+          page: {},
+          routeSegments: ["[member]"],
+        },
+      },
+    });
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [
+        {
+          ...memberImage(),
+          filePath: "/app/dashboard/@alpha/[member]/opengraph-image.tsx",
+          routeSegments: ["dashboard", "@alpha", "[member]"],
+        },
+      ],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    // The convention runs at the route's leaf, then at @alpha's and @beta's.
+    expect(seen.map(imageUrls)).toEqual([
+      [],
+      ["https://site.example/dashboard/alice/opengraph-image"],
+      ["https://site.example/dashboard/alice/opengraph-image"],
+    ]);
+  });
+
   // Next.js's walk pushes every segment's files, with or without a
   // convention module (collectMetadata), so a later slot reads them.
   it("gives a later slot the route leaf's files in a fallback with no convention", async () => {

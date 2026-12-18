@@ -3298,6 +3298,30 @@ describe("app page head resolution", () => {
       expect(generateMetadata).not.toHaveBeenCalled();
     });
 
+    // Without a convention, the leaf closing app/@modal/photo/page.tsx still
+    // carries the page's folders, so their files resolve first.
+    it("fails a fallback head with no convention with a nested slot page folder's file error first", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("layout generateMetadata failed");
+      });
+      const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: null,
+        boundaryParams: {},
+        errorConvention: "not-found",
+        layoutModules: [{ generateMetadata }],
+        layoutTreePositions: [0],
+        metadataRoutes: [imageFile(["@modal", "photo"], rejectAfter(10, "slot file failed"))],
+        parallelBranches: modalSlotInputs(["photo"], ["photo"]),
+        params: {},
+        routePath: "/photo",
+        routeSegments: ["photo"],
+      });
+
+      await expect(metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
     // An intercept's segments are its folders as named on disk, so a route
     // group really named (__SLOT__) is that folder, not an @children one:
     // app/@modal/(__SLOT__)/(.)photo/[id]/page.tsx.

@@ -289,18 +289,20 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     mergedDirectories = placed.merged;
     run.forEach(({ afterParams, source }, index) => {
       const sourceFiles = files[index];
-      sources.push(
-        sourceFiles
+      sources.push({
+        ...source,
+        ...(sourceFiles
           ? {
-              ...source,
               files: {
                 ...sourceFiles,
                 ...(runParams ? { params: runParams } : {}),
                 ...(afterParams ? { afterParams } : {}),
               },
             }
-          : source,
-      );
+          : {}),
+        // Every source of a slot's run, whichever convention fills its leaf.
+        ...(runParams ? { slotFileParams: runParams } : {}),
+      });
     });
     run = [];
   };
@@ -332,6 +334,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
           fallbackLeaf: item.branch.kind,
           includeWhenEmpty: true,
           ...(item.branch.kind === "default" ? {} : { leafBranchSegments: item.branch.segments }),
+          ...(item.branch.kind === "slot" ? { slotPageSegments: item.branch.pageSegments } : {}),
           module: {} as TModule,
           moduleRoute: createAppMetadataModuleRoute(item.leafDirectory, options.errorConvention),
           params: runParams ?? options.params,
