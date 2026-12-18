@@ -9332,9 +9332,10 @@ describe("registerAppRouterPopstateListener", () => {
       }
     };
     // vinext's History patch: a push is in progress during the native call,
-    // and its listeners are called once the pushed entry lands.
+    // with the entry key from before it, and its listeners are called once the
+    // pushed entry lands.
     let historyPushListeners: Array<() => void> = [];
-    let historyPushInProgress = false;
+    let historyPushInProgress: { entryKeyBeforePush: string } | null = null;
     const historyPushes = {
       subscribe(listener: () => void) {
         historyPushListeners = [...historyPushListeners, listener];
@@ -9342,7 +9343,7 @@ describe("registerAppRouterPopstateListener", () => {
           historyPushListeners = historyPushListeners.filter((candidate) => candidate !== listener);
         };
       },
-      isInProgress: () => historyPushInProgress,
+      getInProgress: () => historyPushInProgress,
     };
     const entries: Array<{ entry: { key: string }; state: unknown }> = [
       { entry: activationEntry, state: { __vinext_historyIndex: 0 } },
@@ -9403,16 +9404,19 @@ describe("registerAppRouterPopstateListener", () => {
       },
       // vinext's patched history.pushState: a new entry, with no popstate.
       // The native write fires currententrychange before it returns, then the
-      // patch notifies its push listeners.
-      push(state: unknown) {
-        const entry = { key: `entry-${nextKey++}` };
-        entries.push({ entry, state });
-        historyPushInProgress = true;
+      // patch notifies its push listeners. beforeWrite stands for a wrapper
+      // installed before boot, which runs app code before the write and can
+      // throw, so nothing lands.
+      push(state: unknown, beforeWrite?: () => void) {
+        historyPushInProgress = { entryKeyBeforePush: navigation.currentEntry.key };
         try {
+          beforeWrite?.();
+          const entry = { key: `entry-${nextKey++}` };
+          entries.push({ entry, state });
           historyState = state;
           changeEntry(entry, "push");
         } finally {
-          historyPushInProgress = false;
+          historyPushInProgress = null;
         }
         for (const listener of historyPushListeners) listener();
       },
@@ -9646,6 +9650,35 @@ describe("registerAppRouterPopstateListener", () => {
     win.traverse();
     expect(calls).toEqual(["guard", "router"]);
     expect(router.handled).toHaveLength(1);
+  });
+
+  it("replays a traversal when a pre-boot wrapper flushes the move inside a push, then throws", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    let flushed = false;
+    // An earlier popstate listener pushes through vinext's patch. A history
+    // wrapper installed before boot runs app code that flushes React's passive
+    // effects (the guard and the move), then throws before writing.
+    win.target.addEventListener("popstate", () => {
+      calls.push("earlier");
+      if (flushed) return;
+      flushed = true;
+      try {
+        win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 2 }, () => {
+          win.target.addEventListener("popstate", () => calls.push("guard"));
+          router?.registration.moveLast();
+          throw new Error("wrapper failed before the write");
+        });
+      } catch {}
+    });
+    router = registerRouter(win, () => calls.push("router"));
+
+    const target = { __vinext_historyIndex: 1 };
+    win.traverse(target);
+
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(router.handled).toMatchObject([{ state: target, replayed: true }]);
   });
 
   it("replays a traversal back to an entry pushed before the move", () => {

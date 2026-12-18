@@ -1300,14 +1300,14 @@ describe("next/navigation shim", () => {
         flushCommittingNavigationUrl: vi.fn(),
       });
       const {
-        isHistoryPushInProgress,
+        getHistoryPushInProgress,
         pushHistoryStateWithoutNotify,
         replaceHistoryStateWithoutNotify,
         subscribeToHistoryPushes,
       } = await import("../packages/vinext/src/shims/app-router-navigation.js");
-      isPushInProgress = isHistoryPushInProgress;
+      isPushInProgress = () => getHistoryPushInProgress() !== null;
       const unsubscribe = subscribeToHistoryPushes(() =>
-        events.push(isHistoryPushInProgress() ? "pushed (in progress)" : "pushed"),
+        events.push(isPushInProgress() ? "pushed (in progress)" : "pushed"),
       );
 
       // The app's writes: in progress during the native call, and notified
@@ -1338,7 +1338,7 @@ describe("next/navigation shim", () => {
       unsubscribe();
       win.history.pushState({ app: true }, "", "/g");
       expect(events).toEqual(["native push (in progress)", "claim"]);
-      expect(isHistoryPushInProgress()).toBe(false);
+      expect(getHistoryPushInProgress()).toBeNull();
     } finally {
       vi.resetModules();
       if (previousWindow === undefined) {
@@ -1358,6 +1358,8 @@ describe("next/navigation shim", () => {
       const previousWindow = (globalThis as any).window;
       const events: string[] = [];
       let wrapper: "land, then throw" | "throw" | "no-op" = "land, then throw";
+      let getHistoryPushInProgress: () => unknown = () => null;
+      const pushesInProgress: unknown[] = [];
       let nextKey = 1;
       const navigation = { currentEntry: { key: "entry-0" } };
       const history = {
@@ -1368,6 +1370,9 @@ describe("next/navigation shim", () => {
         },
         // A wrapper installed before boot, around the native write.
         pushState(data: unknown, _unused: string, url?: string | URL | null) {
+          // App code the wrapper runs before writing sees the push in progress,
+          // with the entry key from before it.
+          pushesInProgress.push(getHistoryPushInProgress());
           if (wrapper === "throw") throw new Error("wrapper failed before the write");
           if (wrapper === "no-op") return;
           // The browser stores a structured clone of the data, in a new entry.
@@ -1393,9 +1398,9 @@ describe("next/navigation shim", () => {
 
       try {
         vi.resetModules();
-        const { subscribeToHistoryPushes } =
-          await import("../packages/vinext/src/shims/app-router-navigation.js");
-        subscribeToHistoryPushes(() => events.push("pushed"));
+        const shim = await import("../packages/vinext/src/shims/app-router-navigation.js");
+        getHistoryPushInProgress = shim.getHistoryPushInProgress;
+        shim.subscribeToHistoryPushes(() => events.push("pushed"));
 
         // The application catches the error; the entry has landed.
         expect(() => win.history.pushState({ app: true }, "", "/b")).toThrow(
@@ -1425,6 +1430,16 @@ describe("next/navigation shim", () => {
         win.history.pushState({ app: true }, "", "/d");
         expect(win.location.href).toBe("http://localhost/b2");
         expect(events).toEqual([]);
+        const keyBefore = (key: string) => ({
+          entryKeyBeforePush: hasNavigationApi ? key : undefined,
+        });
+        expect(pushesInProgress).toEqual([
+          keyBefore("entry-0"),
+          keyBefore("entry-1"),
+          keyBefore("entry-2"),
+          keyBefore("entry-2"),
+        ]);
+        expect(getHistoryPushInProgress()).toBeNull();
       } finally {
         vi.resetModules();
         if (previousWindow === undefined) {
