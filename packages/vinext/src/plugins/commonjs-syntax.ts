@@ -38,6 +38,14 @@ export const COMMONJS_SYNTAX_CODE_FILTER = [
   COMMONJS_EXPORTS_DEFINE_PROPERTY_RE,
 ];
 
+/**
+ * The `require()` part of {@link COMMONJS_SYNTAX_CODE_FILTER}: a conservative
+ * source-level superset of the `require` calls vite-plugin-commonjs hoists into
+ * static imports (`require /* c *\/ (…)`, `(require)(…)` and `require?.(…)`
+ * included), for transforms that act on those calls before it.
+ */
+export const COMMONJS_REQUIRE_CODE_FILTER = [COMMONJS_REQUIRE_CALL_RE, "\\u"];
+
 /** Whether `code` passes {@link COMMONJS_SYNTAX_CODE_FILTER}. */
 export function mayContainCommonJsSyntax(code: string): boolean {
   return COMMONJS_SYNTAX_CODE_FILTER.some((pattern) =>

@@ -22,10 +22,10 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
+import { COMMONJS_REQUIRE_CODE_FILTER } from "./commonjs-syntax.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
-const LITERAL_REQUIRE_RE = /\brequire\s*\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
 type LiteralRequire = {
   argument: ESTree.Node;
@@ -219,7 +219,9 @@ export function createRequireConditionResolutionPlugin(
       }
     },
     transform: {
-      filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },
+      // The same require calls vite-plugin-commonjs hoists, which a plain
+      // `require(` match would miss (`require /* c */ (`, `(require)(`).
+      filter: { id: SCRIPT_MODULE_ID_RE, code: { include: COMMONJS_REQUIRE_CODE_FILTER } },
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
         const commonjsDisposition = commonjsTransformFilter?.(cleanId, code, this.environment);

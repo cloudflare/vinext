@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { build } from "vite-plus";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createRequireConditionResolutionPlugin,
@@ -127,6 +128,57 @@ describe("vinext:require-condition-resolution", () => {
     expect(result?.code).toContain(
       'require("/app/node_modules/library/index.cjs.vinext-require.js")',
     );
+  });
+
+  // vite-plugin-commonjs hoists each of these calls into a static import
+  // (tests/commonjs-syntax.test.ts), so the hook's native code filter has to
+  // let every one through.
+  it("reaches every require call form through its native hook filter", async () => {
+    const sources = [
+      `require("library");`,
+      `require /* c */ ("library");`,
+      `require // c\n("library");`,
+      `(require)("library");`,
+      `( (require /* c */ ) )("library");`,
+      `require?.("library");`,
+      `requir\\u0065("library");`,
+    ];
+    const modules = new Map(sources.map((code, index) => [`/virtual/module-${index}.js`, code]));
+    const plugin = createPlugin(async (_specifier, _importer, isRequire) =>
+      isRequire ? "/app/node_modules/library/index.cjs" : "/app/node_modules/library/index.mjs",
+    );
+    const transformed = new Map<string, string>();
+    await build({
+      configFile: false,
+      logLevel: "silent",
+      root: import.meta.dirname,
+      build: { write: false, rolldownOptions: { input: [...modules.keys()] } },
+      plugins: [
+        {
+          name: "test:modules",
+          resolveId: (id) => (modules.has(id) ? id : null),
+          load: (id) => modules.get(id),
+        },
+        plugin,
+        {
+          name: "test:capture",
+          transform: {
+            filter: { id: /^\/virtual\// },
+            handler(code, id) {
+              transformed.set(id, code);
+              // The synthetic targets don't exist on disk.
+              return "export {};";
+            },
+          },
+        },
+      ],
+    });
+
+    for (const id of modules.keys()) {
+      expect(transformed.get(id), id).toContain(
+        '"/app/node_modules/library/index.cjs.vinext-require.js"',
+      );
+    }
   });
 
   it("resolves import and require branches independently", async () => {
