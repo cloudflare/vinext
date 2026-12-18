@@ -285,6 +285,16 @@ export async function startPrerenderServerPool(
     });
 
     const ports = await Promise.all(readies);
+    // Silent workers don't print their own "Production server for prerendering
+    // running at …" line, so say once what was started. Logged before the
+    // caller starts rendering, so it never breaks up the progress bar.
+    if (silent) {
+      console.log(
+        `[vinext] Started ${size} prerender render server${size === 1 ? "" : "s"} on port${
+          size === 1 ? "" : "s"
+        } ${ports.join(", ")}`,
+      );
+    }
     const recordRenderError = (err: unknown): void => {
       if (!renderTransportError && isWorkerTransportError(err)) {
         renderTransportError = err instanceof Error ? err : new Error(String(err));

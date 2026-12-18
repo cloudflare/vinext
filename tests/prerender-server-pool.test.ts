@@ -92,6 +92,53 @@ describe("prerender server pool sizing", () => {
     }
   });
 
+  it("logs one line naming the render servers a silent pool started", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 30000 + (process.pid % 10000) });
+      setInterval(() => {}, 1000);
+    `);
+    const messages: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((message: string) => {
+      messages.push(message);
+    });
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 2, { entry });
+      try {
+        expect(messages).toEqual([
+          `[vinext] Started 2 prerender render servers on ports ${pool.ports.join(", ")}`,
+        ]);
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves the startup log to the server itself when the pool is not silent", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4127 });
+      setInterval(() => {}, 1000);
+    `);
+    const messages: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((message: string) => {
+      messages.push(message);
+    });
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry, silent: false });
+      try {
+        expect(pool.ports).toEqual([4127]);
+        expect(messages).toEqual([]);
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("starts render workers in the Next production-build phase", async () => {
     const { dir, entry } = writeWorkerEntry(`
       if (
