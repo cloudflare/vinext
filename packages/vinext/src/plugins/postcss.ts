@@ -82,20 +82,10 @@ async function resolvePostcssStringPluginsUncached(
       break;
     }
   }
-  if (!configPath) {
-    // Next.js searches ancestor directories too (findUp() in webpack,
-    // find_context_file in Turbopack). Vite's postcss-load-config walks up
-    // for the other names, so only an inherited postcss.config.json is ours.
-    const inherited = findAncestorPostcssConfig(projectRoot);
-    if (!inherited || path.basename(inherited) !== POSTCSS_CONFIG_JSON) return undefined;
-    configPath = inherited;
-  }
 
-  if (path.basename(configPath) === POSTCSS_CONFIG_JSON) {
-    // A `postcss` field in the nearest package.json wins over every config
-    // file in Next.js's findConfig(). Vite's postcss-load-config loads it.
-    if (nearestPackageJsonHasPostcssField(projectRoot)) return undefined;
-    return loadPostcssConfigJson(configPath);
+  if (!configPath || path.basename(configPath) === POSTCSS_CONFIG_JSON) {
+    const jsonPath = findPostcssConfigJson(projectRoot);
+    return jsonPath ? loadPostcssConfigJson(jsonPath) : undefined;
   }
 
   // Load the config file
@@ -174,43 +164,44 @@ async function loadPluginFactory(resolvedPath: string): Promise<unknown> {
 }
 
 /**
- * The PostCSS config in the nearest ancestor of `dir` that has one, searching
- * each directory for every name, as find-up does.
+ * The config names Turbopack searches in each directory ahead of
+ * `postcss.config.json`, which it searches last
+ * (`postcss_configs()` in turbopack-node/src/transforms/postcss.rs).
  */
-function findAncestorPostcssConfig(dir: string): string | null {
-  for (let current = path.dirname(dir); ; current = path.dirname(current)) {
-    for (const name of POSTCSS_CONFIG_FILES) {
-      const candidate = path.join(current, name);
-      if (fs.existsSync(candidate)) return candidate;
+const POSTCSS_CONFIG_FILES_BEFORE_JSON = [
+  ...POSTCSS_CONFIG_FILES.filter((name) => name !== POSTCSS_CONFIG_JSON),
+  ...["", ".json", ".yaml", ".yml", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"].map(
+    (extension) => `.config/postcssrc${extension}`,
+  ),
+];
+
+/**
+ * The `postcss.config.json` Next.js selects for `projectRoot`, or null when it
+ * selects another config (which Vite's postcss-load-config loads) or none.
+ *
+ * As Turbopack's `find_context_file_or_package_key`: a `postcss` field in the
+ * project's own package.json comes first, then each directory from the
+ * project up is searched for the config names in order, and the nearest
+ * directory with any of them wins.
+ */
+function findPostcssConfigJson(projectRoot: string): string | null {
+  if (packageJsonHasPostcssField(projectRoot)) return null;
+  for (let dir = projectRoot; ; dir = path.dirname(dir)) {
+    if (POSTCSS_CONFIG_FILES_BEFORE_JSON.some((name) => fs.existsSync(path.join(dir, name)))) {
+      return null;
     }
-    if (path.dirname(current) === current) return null;
+    const jsonPath = path.join(dir, POSTCSS_CONFIG_JSON);
+    if (fs.existsSync(jsonPath)) return jsonPath;
+    if (path.dirname(dir) === dir) return null;
   }
 }
 
-/**
- * Whether the nearest package.json at or above `dir` has a `postcss` object,
- * as Next.js's findConfig() checks it: `findUp("package.json")`, then the field.
- */
-function nearestPackageJsonHasPostcssField(dir: string): boolean {
-  for (let current = dir; ;) {
-    const candidate = path.join(current, "package.json");
-    if (fs.existsSync(candidate)) {
-      try {
-        const pkg: unknown = JSON.parse(fs.readFileSync(candidate, "utf-8"));
-        return (
-          typeof pkg === "object" &&
-          pkg !== null &&
-          "postcss" in pkg &&
-          typeof pkg.postcss === "object" &&
-          pkg.postcss !== null
-        );
-      } catch {
-        return false;
-      }
-    }
-    const parent = path.dirname(current);
-    if (parent === current) return false;
-    current = parent;
+function packageJsonHasPostcssField(dir: string): boolean {
+  try {
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
+    return typeof pkg === "object" && pkg !== null && "postcss" in pkg && pkg.postcss != null;
+  } catch {
+    return false;
   }
 }
 
@@ -256,13 +247,14 @@ async function loadPostcssConfigJson(configPath: string): Promise<{ plugins: unk
     throw new Error(`[vinext] Failed to parse ${configPath}: expected a JSON5 object.`);
   }
 
-  // As Turbopack's transform: an array is used as is, an object's entries with
+  // As Turbopack's transform: an array's bare names become `[name, {}]`, an object's entries with
   // truthy options become `[name, options]` tuples (`true` included), and
   // `null` fails, where Turbopack's `Object.entries(null)` throws.
   const { plugins } = config;
   let entries: unknown[];
   if (Array.isArray(plugins)) {
-    entries = plugins;
+    // A bare name becomes `[name, {}]`, so its factory is called with `{}`.
+    entries = plugins.map((plugin) => (typeof plugin === "string" ? [plugin, {}] : plugin));
   } else if (plugins === null) {
     throw new Error(`[vinext] ${configPath}: \`plugins\` must be an object or an array.`);
   } else if (typeof plugins === "object") {
@@ -332,7 +324,8 @@ function json5Value(node: any): unknown {
         (argument.type === "Identifier" &&
           (argument.name === "Infinity" || argument.name === "NaN"));
       if (!isNumber) return undefined;
-      const number = json5Value(argument) as number;
+      const number = json5Value(argument);
+      if (typeof number !== "number") return undefined;
       return node.operator === "-" ? -number : number;
     }
     case "ArrayExpression": {

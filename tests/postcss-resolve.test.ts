@@ -546,14 +546,32 @@ describe("postcss.config.json precedence", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("checks the nearest package.json above the config directory, as findConfig() does", async () => {
-    // package-field/nested has no package.json of its own, so Next.js's
-    // findUp("package.json") reaches package-field/package.json.
+  it("ignores a package.json postcss field above the project, as Turbopack does", async () => {
+    // Turbopack reads the package.json field only in the project directory, so
+    // package-field/nested uses its own postcss.config.json.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(
+      path.join(fixture, "package-field", "nested"),
+    );
+    expect(resolved?.plugins).toEqual([expect.objectContaining({ postcssPlugin: "root-marker" })]);
+  });
+
+  it("leaves a nearer .config/postcssrc to Vite over an ancestor's postcss.config.json", async () => {
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");
     await expect(
-      resolvePostcssStringPlugins(path.join(fixture, "package-field", "nested")),
+      resolvePostcssStringPlugins(path.join(fixture, "dot-config", "app")),
     ).resolves.toBeUndefined();
+  });
+
+  it("calls a bare plugin name's factory with {}, as Turbopack does", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "array-strings"));
+    expect(resolved?.plugins).toEqual([
+      expect.objectContaining({ postcssPlugin: "options-plugin:[{}]" }),
+    ]);
   });
 
   it("uses an ancestor's postcss.config.json, resolving its plugins from its directory", async () => {
@@ -573,13 +591,18 @@ describe("postcss.config.json precedence", () => {
     );
   });
 
-  it("rejects numbers JSON5 doesn't allow, such as 0b10", async () => {
+  it.each([
+    ["0b10", "invalid-number"],
+    ["-0b10", "invalid-signed-number"],
+  ])("rejects %s, a number JSON5 doesn't allow", async (_number, dir) => {
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");
-    await expect(resolvePostcssStringPlugins(path.join(fixture, "invalid-number"))).rejects.toThrow(
+    await expect(resolvePostcssStringPlugins(path.join(fixture, dir))).rejects.toThrow(
       /Failed to parse/,
     );
   });
+    },
+  );
 
   it.each([
     ["a relative search path", "."],
