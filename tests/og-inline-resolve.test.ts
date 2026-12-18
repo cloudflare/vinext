@@ -6,6 +6,7 @@ import { createBuilder, createServer, type Plugin, type ViteDevServer } from "vi
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { toSlash } from "pathslash";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 
 type BuiltHandler = (request: Request) => Promise<Response>;
 
@@ -147,6 +148,7 @@ describe("OG asset import resolution", () => {
     const devResolutions = new Map<string, number>();
     server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       plugins: createPlugins(root, devResolutions),
       server: { port: 0 },
@@ -207,6 +209,7 @@ describe("OG asset import resolution", () => {
 
     server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       plugins: vinext({ appDir: root }),
       server: { middlewareMode: true, watch: null },

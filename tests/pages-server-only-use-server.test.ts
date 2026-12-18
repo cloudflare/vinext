@@ -29,6 +29,7 @@ import { toSlash } from "pathslash";
 import { createBuilder, createLogger, createServer, type Plugin } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 
 const CF_EXAMPLE_DIR = path.resolve(import.meta.dirname, "../examples/pages-router-cloudflare");
 const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-basic");
@@ -341,6 +342,7 @@ export default function GsspServerOnlyPage({ keyLength }: { keyLength: number })
     logger.error = (message) => void errors.push(message);
     const server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       plugins: [vinext({ appDir: root })],
       optimizeDeps: { holdUntilCrawlEnd: true },

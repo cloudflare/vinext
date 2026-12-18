@@ -24,6 +24,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 
 type VinextPlugin = {
   name: string;
@@ -447,6 +448,7 @@ export default function Home() {
 
     server = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext() as never],
       server: { port: 0 },

@@ -13,7 +13,7 @@ import path from "node:path";
 import { createBuilder, createServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { APP_FIXTURE_DIR } from "./helpers.js";
+import { APP_FIXTURE_DIR, testCacheDir } from "./helpers.js";
 
 /**
  * Copy the app-basic fixture to a temp directory.
@@ -48,6 +48,7 @@ describe("favicon short-circuit", () => {
 
       server = await createServer({
         root: tmpDir,
+        cacheDir: testCacheDir(tmpDir),
         configFile: false,
         plugins: [vinext({ appDir: tmpDir })],
         server: { port: 0 },
@@ -93,6 +94,7 @@ describe("favicon short-circuit", () => {
 
       server = await createServer({
         root: tmpDir,
+        cacheDir: testCacheDir(tmpDir),
         configFile: false,
         plugins: [vinext({ appDir: tmpDir })],
         server: { port: 0 },
@@ -129,6 +131,7 @@ describe("favicon short-circuit", () => {
 
       server = await createServer({
         root: tmpDir,
+        cacheDir: testCacheDir(tmpDir),
         configFile: false,
         plugins: [vinext({ appDir: tmpDir })],
         server: { port: 0 },
