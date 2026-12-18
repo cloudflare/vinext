@@ -762,8 +762,35 @@ export function _resetPendingRefetches(): void {
 // multi-environment module instances via Symbol.for().
 const _ORIG_FETCH_KEY = Symbol.for("vinext.fetchCache.originalFetch");
 const _gFetch = globalThis as unknown as Record<PropertyKey, unknown>;
-const originalFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
+const nativeFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
   globalThis.fetch) as typeof globalThis.fetch;
+
+// The `vinext:server-asset-urls` plugin rewrites `new URL("<file>",
+// import.meta.url)` in server modules to the file's URL, with a content hash
+// in its query, and registers the file's bytes, inlined in the bundle, under
+// that URL. Shared across Vite's module instances like the patch itself, since
+// the asset module and the installed patch can come from different instances
+// of this file.
+const _SERVER_ASSET_URLS_KEY = Symbol.for("vinext.fetchCache.serverAssetUrls");
+const serverAssetUrls: Map<string, string> = (_gFetch[_SERVER_ASSET_URLS_KEY] ??= new Map<
+  string,
+  string
+>()) as Map<string, string>;
+
+/**
+ * The fetch the patch sends requests to: the runtime's own fetch, which also
+ * answers registered server asset URLs. Like Next.js's edge sandbox, which
+ * serves them from the origin fetch underneath its fetch patch
+ * (`fetchInlineAsset` in server/web/sandbox/fetch-inline-assets.ts), the
+ * patch's caching, dedupe and dynamic-usage tracking still apply to them.
+ */
+const originalFetch = ((input: string | URL | Request, init?: RequestInit) => {
+  if (serverAssetUrls.size > 0) {
+    const assetResponse = fetchServerAsset(input);
+    if (assetResponse) return Promise.resolve(assetResponse);
+  }
+  return nativeFetch(input, init);
+}) as typeof globalThis.fetch;
 
 // workerd's fetch() and Request reject every `cache` mode except "no-store"
 // and "no-cache" with `TypeError: Unsupported cache mode`, but a Next.js app
@@ -1844,10 +1871,6 @@ function createPatchedFetch(): typeof globalThis.fetch {
   };
 
   return ((input: string | URL | Request, init?: RequestInit) => {
-    if (serverAssetUrls.size > 0) {
-      const assetResponse = fetchServerAsset(input);
-      if (assetResponse) return Promise.resolve(assetResponse);
-    }
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
       return originalFetch(input, init);
     }
@@ -1903,17 +1926,6 @@ function _ensurePatchInstalled(): void {
 // ---------------------------------------------------------------------------
 // Server asset URLs: `fetch(new URL("./file", import.meta.url))`
 // ---------------------------------------------------------------------------
-
-// The `vinext:server-asset-urls` plugin rewrites `new URL("<file>",
-// import.meta.url)` in server modules to the asset's URL and registers the
-// asset's bytes, inlined in the bundle, under that URL. Shared across Vite's
-// module instances like the patch itself, since the asset module and the
-// installed patch can come from different instances of this file.
-const _SERVER_ASSET_URLS_KEY = Symbol.for("vinext.fetchCache.serverAssetUrls");
-const serverAssetUrls: Map<string, string> = (_g[_SERVER_ASSET_URLS_KEY] ??= new Map<
-  string,
-  string
->()) as Map<string, string>;
 
 /**
  * Register an asset that server code references with
@@ -2053,5 +2065,5 @@ export function ensureFetchPatch(): void {
  * Useful for internal code that should bypass caching.
  */
 export function getOriginalFetch(): typeof globalThis.fetch {
-  return originalFetch;
+  return nativeFetch;
 }

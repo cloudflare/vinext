@@ -13,21 +13,26 @@
  * For each such expression in a project module, this plugin:
  *   - resolves the file like Vite's client transform does: relative to the
  *     module, or as a package path (`"my-pkg/file.json"`);
- *   - inlines its bytes in a virtual module, so they ship in every server
- *     bundle, Workers included;
- *   - rewrites the expression to the file's URL, the same `file:` URL the
- *     source module gets in development, and registers the bytes under it
- *     (`registerServerAssetUrl` in shims/fetch-cache.ts), so the patched
- *     `fetch` returns them.
+ *   - imports a virtual module for the file, ahead of the module's own
+ *     imports, which inlines the file's bytes, so they ship in every server
+ *     bundle, Workers included, and registers them with the patched `fetch`
+ *     (`registerServerAssetUrl` in shims/fetch-cache.ts);
+ *   - rewrites the expression to the URL they are registered under: the
+ *     file's `file:` URL with a hash of its content as the query.
  *
  * vinext runs edge and Node.js routes in one bundle, so this applies to every
- * server module. A Node.js route reading the URL with `fs` still gets the
- * source file's URL, as it did in development.
+ * server module. A Node.js route reading the URL with `fs` still reads the
+ * source file: `fs` and `fileURLToPath` ignore the query. The content hash
+ * keeps the URL as hard to guess as Next.js's hashed asset names, so a route
+ * that fetches a caller-supplied URL can't be made to read a referenced file.
  *
- * Dependency modules are left alone: libraries that use the pattern (such as
- * `@vercel/og`) are handled by their own plugins, which rely on the expression
- * staying relative to the emitted chunk.
+ * A URL passed straight to `new Worker()` or `new SharedWorker()` is a worker
+ * entry, not data, and is left alone. Dependency modules are left alone too:
+ * libraries that use the pattern (such as `@vercel/og`) are handled by their
+ * own plugins, which rely on the expression staying relative to the emitted
+ * chunk.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import type { ESTree, Plugin } from "vite";
@@ -41,13 +46,13 @@ import {
   scriptParserLanguage,
   staticStringValue,
 } from "./ast-utils.js";
+import { IMPORT_META_URL_CANDIDATE_RE } from "./import-meta-url.js";
 import { magicStringTransformResult, omitUnusedBuildSourcemap } from "./transform-result.js";
 
 const SERVER_ASSET_QUERY = "?vinext-server-asset";
 const SERVER_ASSET_PREFIX = "\0vinext-server-asset:";
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const SERVER_ASSET_ID_RE = /^\u0000vinext-server-asset:/;
-const NEW_URL_IMPORT_META_URL_RE = /\bnew\s+URL\s*\([^)]*import\.meta\.url/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
 
 type AssetReference = {
@@ -92,10 +97,15 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
         } catch {
           return this.error(`[vinext] Could not read asset: ${filePath}`);
         }
+        const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+        const href = `${pathToFileURL(filePath).href}?vinext-asset=${hash}`;
         // The id keeps the asset's extension, which Rolldown would otherwise
         // read as the module type (`.txt` is a text module, `.json` JSON).
         return {
-          code: `export default ${JSON.stringify(bytes.toString("base64"))};`,
+          code: [
+            `import { registerServerAssetUrl } from ${JSON.stringify(options.fetchCacheModule)};`,
+            `export default registerServerAssetUrl(${JSON.stringify(href)}, ${JSON.stringify(bytes.toString("base64"))});`,
+          ].join("\n"),
           moduleType: "js",
         };
       },
@@ -107,7 +117,8 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
           include: /\.(?:[cm]?[jt]s|[jt]sx)(?:\?.*)?$/,
           exclude: [/\/node_modules\//, /^\0/],
         },
-        code: NEW_URL_IMPORT_META_URL_RE,
+        // Over-inclusive on purpose; the AST walk below does the exact match.
+        code: IMPORT_META_URL_CANDIDATE_RE,
       },
       async handler(code, id) {
         const modulePath = stripViteModuleQuery(id);
@@ -124,33 +135,37 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
         if (references.length === 0) return null;
 
         const output = new MagicString(code);
-        const declarations: string[] = [];
-        const moduleUrl = pathToFileURL(modulePath);
+        const bindings = new Map<string, string>();
         for (const reference of references) {
-          const asset = await resolveAsset(reference.url, modulePath, moduleUrl, (source) =>
+          const filePath = await resolveAssetFile(reference.url, modulePath, (source) =>
             this.resolve(source, id, { skipSelf: true }),
           );
-          if (!asset) continue;
-          const index = declarations.length;
-          declarations.push(
-            `import __vinext_server_asset_${index} from ${JSON.stringify(asset.filePath + SERVER_ASSET_QUERY)};`,
-            `const __vinext_server_asset_url_${index} = __vinext_registerServerAssetUrl(${JSON.stringify(asset.href)}, __vinext_server_asset_${index});`,
-          );
-          output.overwrite(
-            reference.start,
-            reference.end,
-            `new URL(__vinext_server_asset_url_${index})`,
-          );
+          if (!filePath) continue;
+          let binding = bindings.get(filePath);
+          if (!binding) {
+            binding = `__vinext_server_asset_${bindings.size}`;
+            bindings.set(filePath, binding);
+          }
+          output.overwrite(reference.start, reference.end, `new URL(${binding})`);
         }
-        if (declarations.length === 0) return null;
+        if (bindings.size === 0) return null;
 
-        output.prepend(
-          [
-            `import { registerServerAssetUrl as __vinext_registerServerAssetUrl } from ${JSON.stringify(options.fetchCacheModule)};`,
-            ...declarations,
-            "",
-          ].join("\n"),
-        );
+        // The asset modules come first, so the fetch patch is installed before
+        // the module's own imports evaluate, and after the hashbang and the
+        // directive prologue (`"use client"`, `"use server"`), which must stay
+        // at the top of the module.
+        const imports = [...bindings]
+          .map(
+            ([filePath, binding]) =>
+              `import ${binding} from ${JSON.stringify(filePath + SERVER_ASSET_QUERY)};`,
+          )
+          .join("\n");
+        const prologueEnd = findDirectivePrologueEnd(ast);
+        if (prologueEnd === 0) {
+          output.prepend(`${imports}\n`);
+        } else {
+          output.appendLeft(prologueEnd, `\n${imports}`);
+        }
         return omitUnusedBuildSourcemap(this.environment, magicStringTransformResult(output));
       },
     },
@@ -159,20 +174,27 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
 
 /**
  * Find every `new URL("<static string>", import.meta.url)` expression. Only the
- * direct form is matched, as in Vite's client transform.
+ * direct form is matched, as in Vite's client transform. The URL argument of
+ * `new Worker()` and `new SharedWorker()` is skipped.
  */
 function collectAssetReferences(ast: ESTree.Program): AssetReference[] {
   const references: AssetReference[] = [];
   function visit(node: ESTree.Node): void {
-    if (
-      node.type === "NewExpression" &&
-      isIdentifierNamed(node.callee, "URL") &&
-      node.arguments.length === 2 &&
-      isImportMetaUrl(node.arguments[1])
-    ) {
-      const url = staticStringValue(node.arguments[0]);
-      if (url !== null) {
-        references.push({ start: node.start, end: node.end, url });
+    if (node.type === "NewExpression") {
+      if (isIdentifierNamed(node.callee, "URL") && node.arguments.length === 2) {
+        const url = staticStringValue(node.arguments[0]);
+        if (url !== null && isImportMetaUrl(node.arguments[1])) {
+          references.push({ start: node.start, end: node.end, url });
+          return;
+        }
+      }
+      if (
+        isIdentifierNamed(node.callee, "Worker") ||
+        isIdentifierNamed(node.callee, "SharedWorker")
+      ) {
+        node.arguments.forEach((argument, index) => {
+          if (index > 0) visit(argument);
+        });
         return;
       }
     }
@@ -193,39 +215,48 @@ function isImportMetaUrl(node: ESTree.Node): boolean {
   );
 }
 
+/** The end of the hashbang and the directive prologue, or 0 when there are none. */
+function findDirectivePrologueEnd(ast: ESTree.Program): number {
+  let end = ast.hashbang?.end ?? 0;
+  for (const statement of ast.body) {
+    if (
+      statement.type !== "ExpressionStatement" ||
+      statement.expression.type !== "Literal" ||
+      typeof statement.expression.value !== "string"
+    ) {
+      break;
+    }
+    end = statement.end;
+  }
+  return end;
+}
+
 /**
  * Resolve the file a `new URL(url, import.meta.url)` expression names, as
  * Vite's client transform does (`preferRelative`): relative to the module
  * first, then as a package path. A URL with a scheme, an absolute path, a
- * query or a hash, a directory, a script module (a worker entry, say) and a
- * missing file are left to the runtime.
+ * query or a hash, a directory and a missing file are left to the runtime.
  */
-async function resolveAsset(
+async function resolveAssetFile(
   url: string,
   modulePath: string,
-  moduleUrl: URL,
   resolve: (source: string) => Promise<{ id: string; external?: boolean | string } | null>,
-): Promise<{ filePath: string; href: string } | null> {
+): Promise<string | null> {
   if (url === "" || URL_SCHEME_RE.test(url) || url.startsWith("/") || /[?#]/.test(url)) {
     return null;
   }
 
   const relativePath = path.resolve(path.dirname(modulePath), url);
-  if (isAssetFile(relativePath)) {
-    // The URL the expression evaluates to in the source module.
-    return { filePath: relativePath, href: new URL(url, moduleUrl).href };
-  }
+  if (isFile(relativePath)) return relativePath;
   if (url.startsWith(".")) return null;
 
   const resolved = await resolve(url);
   if (!resolved) return null;
   const filePath = stripViteModuleQuery(resolved.id);
-  if (!path.isAbsolute(filePath) || !isAssetFile(filePath)) return null;
-  return { filePath, href: pathToFileURL(filePath).href };
+  return path.isAbsolute(filePath) && isFile(filePath) ? filePath : null;
 }
 
-function isAssetFile(filePath: string): boolean {
-  if (scriptParserLanguage(filePath) !== null) return false;
+function isFile(filePath: string): boolean {
   try {
     return fs.statSync(filePath).isFile();
   } catch {

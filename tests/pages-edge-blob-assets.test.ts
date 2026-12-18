@@ -76,6 +76,18 @@ function defineAssetTests(
     expect(buffer.equals(image)).toBe(true);
   });
 
+  it("allows to fetch a script file as data", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=script-file`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toBe(await fs.readFile(path.join(FIXTURE_DIR, "src/payload.js"), "utf8"));
+  });
+
+  it("does not serve an asset under its bare file: URL", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=guessed-url`);
+    expect(await res.text()).toBe("refused");
+  });
+
   if (options.nodeModules) {
     it("allows to assets from node_modules", async () => {
       const res = await fetch(`${getBaseUrl()}/api/edge?handler=from-node-module`);
@@ -86,16 +98,34 @@ function defineAssetTests(
   }
 }
 
+// The Node.js suites share this process. Each one starts from the runtime's
+// own fetch and no registered assets, so neither passes on what the other
+// registered or installed.
+const SERVER_ASSET_URLS_KEY = Symbol.for("vinext.fetchCache.serverAssetUrls");
+const FETCH_PATCH_KEY = Symbol.for("vinext.fetchCache.patchInstalled");
+const ORIGINAL_FETCH_KEY = Symbol.for("vinext.fetchCache.originalFetch");
+
+function resetServerAssetFetch(): void {
+  const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+  (globals[SERVER_ASSET_URLS_KEY] as Map<string, string> | undefined)?.clear();
+  if (globals[FETCH_PATCH_KEY]) {
+    globalThis.fetch = globals[ORIGINAL_FETCH_KEY] as typeof fetch;
+    delete globals[FETCH_PATCH_KEY];
+  }
+}
+
 describe("Pages edge API route: new URL(asset, import.meta.url) in dev", () => {
   let server: ViteDevServer;
   let baseUrl: string;
 
   beforeAll(async () => {
+    resetServerAssetFetch();
     ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appDir: FIXTURE_DIR }));
   }, 120_000);
 
   afterAll(async () => {
     if (server) await server.close();
+    resetServerAssetFetch();
   });
 
   defineAssetTests(() => baseUrl);
@@ -107,6 +137,7 @@ describe("Pages edge API route: new URL(asset, import.meta.url) in production", 
   let baseUrl: string;
 
   beforeAll(async () => {
+    resetServerAssetFetch();
     outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-edge-blob-assets-prod-"));
     await buildPagesFixture(FIXTURE_DIR, outDir);
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
@@ -120,6 +151,7 @@ describe("Pages edge API route: new URL(asset, import.meta.url) in production", 
   afterAll(async () => {
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
     if (outDir) await fs.rm(outDir, { recursive: true, force: true });
+    resetServerAssetFetch();
   });
 
   defineAssetTests(() => baseUrl);

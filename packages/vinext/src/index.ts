@@ -9565,7 +9565,11 @@ export const loadServerActionClient = ${
     createOgAssetsPlugin(),
     // Serve `fetch(new URL("./asset", import.meta.url))` in server code — see
     // src/plugins/server-asset-urls.ts
-    createServerAssetUrlsPlugin({ fetchCacheModule: "vinext/fetch-cache" }),
+    // The asset modules import the shim by path: Vite's SSR dev
+    // externalizes a bare import from a module whose id names node_modules.
+    createServerAssetUrlsPlugin({
+      fetchCacheModule: toSlash(resolveShimModulePath(_shimsDir, "fetch-cache")),
+    }),
     // Collect SSR/RSC bundle externals and write dist/server/vinext-externals.json.
     // Used by emitStandaloneOutput to determine which packages to copy into
     // standalone/node_modules/ — uses the bundler's own import graph instead of
