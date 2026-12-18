@@ -19,6 +19,7 @@ Before treating anything as a gap:
 
 - Search Vinext's docs in `docs/` (especially `docs/reference/differences.mdx` and the caching guide's differences from Next.js). **A limitation the maintainers documented is signed off.** Point the reporter to the page on `https://vinext.dev/docs/` and recommend closing. Don't keep the issue open to track it.
 - Check whether the reporter's version predates a fix that is already on the default branch. If so, name the fix and the release that ships it, using `packages/vinext/CHANGELOG.md` or git history. If the checkout has no git history, fetch it when the network allows; otherwise triage the checkout as it is. If the bug doesn't reproduce there and the changelog doesn't name a fix, say that it doesn't reproduce on the current code, not which commit fixed it.
+- **Check whether it still applies,** before you reproduce or scope anything, and always for an issue more than a couple of months old. Read what happened since it was filed: the comments, linked PRs, the changelog, and the code it's about. It is **outdated** when what it asks for is already done or mostly done (a small remainder doesn't keep it open), when a different design has superseded it, when the code, option or Next.js behavior it's about is gone or has changed on canary, or when it's a tracking or roadmap issue whose parts are tracked as their own issues. An old report that never said enough to try, with no reply from the reporter since, is outdated too. Who filed it doesn't change this: a maintainer's old request isn't decided once the code has moved on. Recommend closing an outdated issue. Never scope, size or propose the remainder of one: a part still worth doing on its own goes in a new, focused issue.
 
 ## 3. Determine Next.js Behavior
 
@@ -50,7 +51,8 @@ Pick exactly one verdict and back it with evidence:
 | **Valid bug**               | Vinext diverges from real Next.js (both bundlers), or Vinext's own feature is broken                                              | Failing reproduction, root-cause hypothesis and the narrowest chokepoint, for the fix step              |
 | **Parity / not a bug**      | A probe shows Vinext matches Next.js                                                                                              | Report the parity with probe evidence and recommend closing. Don't pitch beyond-Next changes by default |
 | **Documented limitation**   | Already in Vinext's docs                                                                                                          | Link the docs and recommend closing                                                                     |
-| **Already fixed**           | Fixed on the default branch or in a newer release                                                                                 | Name the fix and release where known; recommend closing once it ships                                   |
+| **Already fixed**           | Fixed on the default branch or in a newer release, or it no longer reproduces on the current code                                 | Name the fix and release where known (or the merged PR if it hasn't shipped); recommend closing         |
+| **Outdated**                | No longer applies (section 2): done or mostly done, superseded, about something gone or changed, or a tracking issue              | Say what replaced it or where it stands, and recommend closing. Never scope or propose a remainder      |
 | **Duplicate**               | Same root cause as another issue                                                                                                  | Name the canonical issue                                                                                |
 | **Upstream**                | Root cause is in React (`react-server-dom-*`, `react-dom`), Vite or another dependency                                            | Explain how Vinext is exposed. Never propose patching React. Point to or suggest an upstream report     |
 | **App-owned**               | Caused by the app's own config, such as its own Cache-Control or headers                                                          | Explain. Vinext only owns the headers it sends                                                          |
@@ -63,7 +65,7 @@ Scope notes for valid bugs:
 
 - **Size the fix minimally.** Write down the minimal change set. It covers every place that mishandles the same thing in the same way, including paths the reporter's setup doesn't use. A similar problem with a different field, option or header is a different bug. Different bugs, and "audit similar options" ideas, are not scope: list them separately.
 - For Linux-, WSL- or container-only dev-tooling gaps, recommend documenting them as known limitations. Target macOS first.
-- A perf report is only worth fixing if there is a measurable end-to-end gain.
+- A perf report or perf request is only worth doing if there is a measurable end-to-end gain. When what you measured is only a micro-benchmark, or a one-time cost per isolate, it isn't: report it as not a bug (or, for a request, outdated).
 - If full parity needs more than one PR, recommend full parity split into stacked PRs, not a known limitation.
 - Never propose changing a `fetch(input, init?)` contract.
 
@@ -77,6 +79,7 @@ Write a short reply for the reporter and for anyone who finds the issue later. O
 - **Upstream:** how Vinext is exposed, and the upstream issue (or where to report it if there isn't one yet).
 - **App-owned or misconfiguration:** which of their settings causes it and what to change.
 - **Already fixed:** the release to upgrade to, or the merged PR if it hasn't shipped yet.
+- **Outdated:** what replaced it, or how to get what they wanted on the current code, in a sentence or two. Don't list a remainder to build.
 - **Duplicate:** the canonical issue.
 - **Needs info:** the specific missing details, as a list they can answer in one reply. Never ask them to share a repository for us to run.
 - **Inconclusive:** what couldn't be checked, and that a maintainer will follow up.
@@ -95,20 +98,22 @@ When the run is part of an automated triage workflow with no chat (an Alcora ste
 - For `reproduced`, put what Next.js does in `expected` and what Vinext does in `observed`, and the root-cause hypothesis and its chokepoint files in `suspected_areas`. For other verdicts, fill them in only as far as you established them. Put the "Needs info" details in `questions`.
 - Map the verdicts above to the report's `verdict`:
 
-| Verdict above                                                                                             | Report `verdict`                                                        |
-| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Valid bug                                                                                                 | `reproduced`                                                            |
-| Parity / not a bug, Documented limitation, Upstream, App-owned, Misconfiguration, Accepted gap / declined | `not_a_bug`, with the finer verdict named in `explanation` and `labels` |
-| Already fixed, or a reproduction was run and couldn't be made to fail (section 4)                         | `not_reproduced`                                                        |
-| Duplicate                                                                                                 | `duplicate`, naming the canonical issue in `explanation` and `comment`  |
-| Needs info                                                                                                | `needs_info`                                                            |
-| Inconclusive (couldn't be probed here)                                                                    | `inconclusive`                                                          |
+| Verdict above                                                                                                | Report `verdict`                                                        |
+| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| Valid bug                                                                                                    | `reproduced`                                                            |
+| Parity / not a bug, Documented limitation, Upstream, App-owned, Misconfiguration, Accepted gap / declined    | `not_a_bug`, with the finer verdict named in `explanation` and `labels` |
+| Already fixed, or a reproduction was run and couldn't be made to fail (section 4)                            | `not_reproduced`                                                        |
+| Outdated: a bug, or a request that has already shipped                                                       | `not_reproduced`, saying it no longer applies in `explanation`          |
+| Outdated: a request that was superseded, is about something gone, or is an old report that never said enough | `not_a_bug`, with "outdated" named in `explanation` and `labels`        |
+| Duplicate                                                                                                    | `duplicate`, naming the canonical issue in `explanation` and `comment`  |
+| Needs info                                                                                                   | `needs_info`                                                            |
+| Inconclusive (couldn't be probed here)                                                                       | `inconclusive`                                                          |
 
 `inconclusive` means it couldn't be tried in this sandbox. Never report it as `not_reproduced`.
 
 An issue that reports no problem takes one of the report's other verdicts:
 
-- `feature`: it asks for behaviour Vinext doesn't have. Scope it in the code and fill in the proposal fields. When Next.js has the behaviour, name the Next.js source and tests to port in `approach`. When Next.js doesn't, say so in `fit`: going beyond Next.js is the exception. A gap in a Next.js feature Vinext already supports is a Valid bug, not a feature.
+- `feature`: it asks for behaviour Vinext doesn't have, and it still applies (section 2): an outdated request is never a `feature`. Scope it in the code and fill in the proposal fields. When Next.js has the behaviour, name the Next.js source and tests to port in `approach`. When Next.js doesn't, say so in `fit`: going beyond Next.js is the exception. A gap in a Next.js feature Vinext already supports is a Valid bug, not a feature.
 - `docs`: Vinext's docs are wrong, out of date or missing something, and the code is fine.
 - `question`: it asks how to do something and reports no problem.
 - `spam`: it has nothing to do with Vinext.
