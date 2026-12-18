@@ -1463,25 +1463,42 @@ describe("vinext:google-fonts plugin", () => {
     );
   });
 
-  it("treats `{ default as fonts }` as the default proxy", async () => {
+  it("does not take a named `{ default as fonts }` import as the default proxy", async () => {
+    // Next.js's font transform takes only a default specifier without a
+    // function name; `{ default as fonts }` is a named import, and a member
+    // call on it (`fonts.Inter(...)`) is not a loader call.
     const plugin = getGoogleFontsPlugin();
     const root = path.join(import.meta.dirname, ".test-font-root-default-named");
     initPlugin(plugin, { command: "build", root });
 
-    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+    const fetchMock = mockGoogleFontsCSS(
+      "@font-face { font-family: 'Inter'; src: url(/inter.woff2); }",
+    );
 
     try {
       const transform = unwrapHook(plugin.transform);
       const code = [
         `import { default as fonts, Roboto } from 'next/font/google';`,
-        `const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
       ].join("\n");
       const result = await transform.call(plugin, code, "/app/layout.tsx");
       expect(result).not.toBeNull();
+      // No `default=1`: the virtual module doesn't export `default`, so the
+      // named import fails to resolve instead of becoming a proxy.
       expect(result.code).toContain(
-        `import { default as fonts, Roboto } from "virtual:vinext-google-fonts?default=1&fonts=Roboto";`,
+        `import { default as fonts, Roboto } from "virtual:vinext-google-fonts?fonts=Roboto";`,
       );
-      expect(result.code.match(/selfHostedCSS/g)?.length).toBe(1);
+      expect(result.code).toContain(
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      );
+      expect(result.code).not.toContain("_vinext");
+      expect(fetchMock.count()).toBe(0);
+
+      const onlyDefault = [
+        `import { default as fonts } from 'next/font/google';`,
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      ].join("\n");
+      expect(await transform.call(plugin, onlyDefault, "/app/layout.tsx")).toBeNull();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

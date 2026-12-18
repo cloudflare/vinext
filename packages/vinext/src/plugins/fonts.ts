@@ -370,23 +370,25 @@ function moduleExportName(node: ESTree.ModuleExportName): string {
 
 /**
  * Sort the value specifiers of a `next/font/google` import or re-export into
- * fonts, utility exports and the default proxy. `local` is the binding an
- * import specifier creates, `null` for a re-export.
+ * fonts and utility exports. `local` is the binding an import specifier
+ * creates, `null` for a re-export.
+ *
+ * A named `default` specifier (`{ default as fonts }`) is neither: Next.js's
+ * font transform takes it as a font function named `default`, and rejects
+ * its member calls (`fonts.Inter(...)`), so it is not given the default
+ * proxy that a default import (`import fonts from ...`) gets.
  */
 function collectGoogleFontSpecifiers(specifiers: Array<{ name: string; local: string | null }>): {
   fonts: string[];
   utilities: string[];
   fontLocals: Map<string, string>;
-  defaultLocals: string[];
 } {
   const fonts = new Set<string>();
   const utilities = new Set<string>();
   const fontLocals = new Map<string, string>();
-  const defaultLocals: string[] = [];
   for (const { name, local } of specifiers) {
     if (name === "default") {
-      // `{ default as fonts }` is the default import spelled out.
-      defaultLocals.push(local ?? name);
+      continue;
     } else if (GOOGLE_FONT_UTILITY_EXPORTS.has(name)) {
       utilities.add(name);
     } else {
@@ -398,7 +400,6 @@ function collectGoogleFontSpecifiers(specifiers: Array<{ name: string; local: st
     fonts: Array.from(fonts),
     utilities: Array.from(utilities),
     fontLocals,
-    defaultLocals,
   };
 }
 
@@ -695,13 +696,12 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
                 namespaceLocal = specifier.local.name;
               }
             }
-            for (const local of specifiers.defaultLocals) proxyObjectLocals.add(local);
             if (defaultLocal) proxyObjectLocals.add(defaultLocal);
             for (const [local, imported] of specifiers.fontLocals) fontLocals.set(local, imported);
 
             if (specifiers.fonts.length > 0) {
               const virtualId = encodeGoogleFontsVirtualId({
-                hasDefault: Boolean(defaultLocal) || specifiers.defaultLocals.length > 0,
+                hasDefault: Boolean(defaultLocal),
                 fonts: specifiers.fonts,
                 utilities: specifiers.utilities,
               });
@@ -729,7 +729,7 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
             );
             if (specifiers.fonts.length === 0) continue;
             const virtualId = encodeGoogleFontsVirtualId({
-              hasDefault: specifiers.defaultLocals.length > 0,
+              hasDefault: false,
               fonts: specifiers.fonts,
               utilities: specifiers.utilities,
             });
