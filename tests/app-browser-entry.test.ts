@@ -47,6 +47,7 @@ import {
 import {
   createPopstateRestoreHandler,
   registerAppRouterPopstateListener,
+  trackAppRouterHistoryEntries,
   restoreSynchronousPopstateScrollPosition,
   shouldCommitPopstateUrlWithoutNavigation,
 } from "../packages/vinext/src/server/app-browser-popstate.js";
@@ -9394,7 +9395,11 @@ describe("registerAppRouterPopstateListener", () => {
     };
   }
 
-  function registerRouter(win: ReturnType<typeof createWindowLike>, onHandle?: () => void) {
+  function registerRouter(
+    win: ReturnType<typeof createWindowLike>,
+    onHandle?: () => void,
+    historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation),
+  ) {
     const handled: Array<{ state: unknown; replayed?: boolean }> = [];
     const registration = registerAppRouterPopstateListener(
       win.target,
@@ -9402,7 +9407,7 @@ describe("registerAppRouterPopstateListener", () => {
         handled.push(event as unknown as { state: unknown; replayed?: boolean });
         onHandle?.();
       },
-      win.deps,
+      { ...win.deps, historyEntries },
     );
     return { handled, registration };
   }
@@ -9540,6 +9545,21 @@ describe("registerAppRouterPopstateListener", () => {
 
     // A child's passive effect runs before the effect that moves the listener.
     win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
+    router.registration.moveLast();
+
+    expect(router.handled).toEqual([]);
+  });
+
+  it("doesn't replay a pushState made during startup, before the listener is added", () => {
+    const win = createWindowLike();
+    // Tracking starts before main()'s first await, while the patched History
+    // API is already installed; the popstate listener is added after the
+    // initial RSC stream arrives.
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation);
+    win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
+    const router = registerRouter(win, undefined, historyEntries);
+
+    expect(router.registration.hasMissedTraversal()).toBe(false);
     router.registration.moveLast();
 
     expect(router.handled).toEqual([]);

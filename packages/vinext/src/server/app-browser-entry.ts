@@ -182,6 +182,8 @@ import {
   createPopstateRestoreHandler,
   registerAppRouterPopstateListener,
   restoreSynchronousPopstateScrollPosition,
+  trackAppRouterHistoryEntries,
+  type AppRouterHistoryEntryTracker,
   type AppRouterPopstateListenerRegistration,
   type NavigationLike,
   shouldCommitPopstateUrlWithoutNavigation,
@@ -2129,8 +2131,15 @@ function ReplayInitialDevServerErrors({ report }: { report: () => void }): null 
   return null;
 }
 
+function getWindowNavigation(): NavigationLike | undefined {
+  return (window as { navigation?: NavigationLike }).navigation;
+}
+
 async function main(): Promise<void> {
   if (!claimInitialAppRouterBootstrap()) return;
+  // Before the first await: the History patch is already installed, so a
+  // pushState during startup is seen before the popstate listener is added.
+  const historyEntries = trackAppRouterHistoryEntries(getWindowNavigation);
   // Fetch the RouteManifest chunk alongside bootstrap and hydration rather than
   // in the entry chunk. Navigations and prefetches wait for it before reading it.
   void loadNavigationRuntimeRouteManifest();
@@ -2160,14 +2169,18 @@ async function main(): Promise<void> {
   // global assignment, even if a future refactor interposes async work here.
   // The recovery path reloads the document, which resets the "starting" claim;
   // this module instance is intentionally not eligible to retry bootstrap.
-  if (rscStream === null) return;
-  bootstrapHydration(rscStream, devErrorOverlay, initialRscBootstrap);
+  if (rscStream === null) {
+    historyEntries.stop();
+    return;
+  }
+  bootstrapHydration(rscStream, devErrorOverlay, initialRscBootstrap, historyEntries);
 }
 
 function bootstrapHydration(
   rscStream: ReadableStream<Uint8Array>,
   devErrorOverlay: DevErrorOverlayModule | null,
   initialRscBootstrap: NavigationRuntimeRscBootstrap | undefined,
+  historyEntries: AppRouterHistoryEntryTracker,
 ): void {
   const hydrationCachePublication = createHydrationCachePublication();
   const cacheGeneration = clientNavigationCacheGeneration;
@@ -3528,9 +3541,10 @@ function bootstrapHydration(
     handlePopstate(event);
   };
   appRouterPopstateListener = registerAppRouterPopstateListener(window, onPopstate, {
-    getNavigation: () => (window as { navigation?: NavigationLike }).navigation,
+    getNavigation: getWindowNavigation,
     getHistoryState: () => window.history.state,
     createPopstateEvent: (state) => new PopStateEvent("popstate", { state }),
+    historyEntries,
   });
 
   if (import.meta.env.DEV && import.meta.hot) {
