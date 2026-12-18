@@ -67,6 +67,12 @@ describe.each(Object.entries(resolvers))("a linked react-dom, in the %s", (_, re
     );
   });
 
+  it("leaves explicit .node and .bun builds to the react-server stubs, as Next.js does", async () => {
+    for (const id of ["react-dom/server.node", "react-dom/server.bun", "react-dom/static.node"]) {
+      expect(await resolve(id, APP_FILE)).toBeUndefined();
+    }
+  });
+
   it("replaces react-dom's react-server stubs with the real build", async () => {
     expect(await resolve(path.join(REACT_DOM, "server.react-server.js"))).toBe(
       canonical(path.join(REACT_DOM, "server.node.js")),

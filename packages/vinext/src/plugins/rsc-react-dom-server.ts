@@ -23,15 +23,21 @@ import { stripViteModuleQuery } from "../utils/path.js";
 
 type ReactDomFizzEntry = "server" | "static";
 
-/** Requests for react-dom's Fizz entries, with an optional explicit build. */
-const FIZZ_REQUEST_RE = /^react-dom\/(server|static)(?:\.(node|edge|browser|bun))?$/;
+/**
+ * Requests for react-dom's Fizz entries, bare or with an explicit `.edge` or
+ * `.browser` build: the ones Next.js aliases in its React Server layer. It
+ * leaves `.node` and `.bun` to react-dom's `react-server` stubs, which throw
+ * (create-compiler-aliases.ts, next_import_map.rs, and
+ * test/development/app-dir/ssr-in-rsc/ssr-in-rsc-node.test.ts).
+ */
+const FIZZ_REQUEST_RE = /^react-dom\/(server|static)(?:\.(edge|browser))?$/;
 
 /**
  * The `react-server` stubs those requests resolve to, by file name. The
  * dependency optimizer resolves its `include` entries before its Rolldown
  * plugins run, so there the entry arrives as the stub's path.
  */
-const FIZZ_STUB_RE = /[\\/](server|static)(?:\.(node|edge|browser|bun))?\.react-server\.js$/;
+const FIZZ_STUB_RE = /[\\/](server|static)\.react-server\.js$/;
 
 /**
  * Files of react-dom's client builds, the Fizz entries among them, relative to
@@ -103,7 +109,7 @@ async function resolveRscFizzRequest(
     const root = reactDomRootOf(file);
     if (root !== path.dirname(file)) return undefined;
     const entry = stub[1] as ReactDomFizzEntry;
-    return existingFile(path.join(root, `${entry}.${stub[2] ?? fizzBuild(entry)}.js`));
+    return existingFile(path.join(root, `${entry}.${fizzBuild(entry)}.js`));
   }
 
   const request = FIZZ_REQUEST_RE.exec(id);
