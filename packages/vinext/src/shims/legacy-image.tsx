@@ -312,13 +312,14 @@ function LegacyImage(props: ImageProps): React.ReactElement {
       }
     : onLoad;
 
-  const w = getInt(width);
-  const h = getInt(height);
-
-  // Like Next.js (`width = width || staticImageData.width`), a statically
-  // imported image fills in a missing or zero size; otherwise an explicit 0
-  // is kept.
   const source = resolveImageSource({ src: props.src });
+  // Like Next.js (`width = width || staticImageData.width` unless the layout
+  // is fill, then `widthInt = getInt(width)`), a statically imported image
+  // fills in a missing or zero size; otherwise an explicit 0 is kept. The
+  // wrapper, the image's srcSet and the fallback all use this one size.
+  const fillFromSource = layout !== "fill" && typeof props.src === "object";
+  const w = getInt(fillFromSource ? width || source.width : width);
+  const h = getInt(fillFromSource ? height || source.height : height);
   // The main image renders nothing for a blocked source, so neither do its
   // wrapper and fallback. An empty fragment, not null: `next/legacy/image`'s
   // type returns an element.
@@ -331,11 +332,7 @@ function LegacyImage(props: ImageProps): React.ReactElement {
   ) {
     return <></>;
   }
-  const { wrapperStyle, sizerStyle, sizerSvgUrl } = getLegacyWrapper(
-    layout,
-    getInt(width || source.width) ?? w,
-    getInt(height || source.height) ?? h,
-  );
+  const { wrapperStyle, sizerStyle, sizerSvgUrl } = getLegacyWrapper(layout, w, h);
 
   const image =
     layout === "fill" ? (

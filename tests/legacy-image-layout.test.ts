@@ -219,6 +219,22 @@ describe("next/legacy/image layout markup matches Next.js", () => {
     );
   });
 
+  // Next.js: `width = width || staticImageData.width`, then `widthInt` sizes
+  // the wrapper and both <img>s' srcSet alike.
+  it("sizes a static import's srcSet by its size over an explicit zero", () => {
+    const src = { src: "/static.png", width: 400, height: 300 };
+    const srcSet =
+      "/_next/image?url=%2Fstatic.png&amp;w=640&amp;q=75 1x, /_next/image?url=%2Fstatic.png&amp;w=828&amp;q=75 2x";
+    for (const layout of ["intrinsic", "fixed"] as const) {
+      const html = render({ src, layout, width: 0, height: 0 });
+      expect(images(html).map((tag) => attr(tag, "srcSet"))).toEqual([srcSet, srcSet]);
+      expect(images(html).map((tag) => attr(tag, "src"))).toEqual([
+        "/_next/image?url=%2Fstatic.png&amp;w=828&amp;q=75",
+        "/_next/image?url=%2Fstatic.png&amp;w=828&amp;q=75",
+      ]);
+    }
+  });
+
   // Next.js: `let layout = sizes ? 'responsive' : 'intrinsic'`
   it("defaults to intrinsic", () => {
     expect(attr(images(render({}))[0], "data-nimg")).toBe("intrinsic");
