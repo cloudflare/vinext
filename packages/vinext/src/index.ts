@@ -2989,8 +2989,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // where plugin-rsc's CommonJS runner would hand `__importDefault` an ESM
       // shim's namespace (next/script) instead of its default export. Builds
       // bundle those two environments with Rolldown's own CommonJS interop.
+      // A module without module syntax may still be ESM: Node reads the format
+      // from the file (`.mjs`, or `.js` in a "type": "module" package scope).
       const clientReferenceCommonJs =
-        !projectLocal && (isDev || this.environment.name === "rsc") && isCommonJsClientModule(code);
+        !projectLocal &&
+        (isDev || this.environment.name === "rsc") &&
+        isCommonJsClientModule(code) &&
+        importMetaUrlCapability.isBundledCommonJsDependencyId(id);
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.

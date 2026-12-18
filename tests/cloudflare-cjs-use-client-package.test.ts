@@ -24,6 +24,9 @@ const RENDERED = /id="tsc-cjs-use-client">tsc cjs client: (?:<!-- -->)?ok</;
 // A CommonJS client module in the same package that ships raw JSX:
 // `vinext:jsx-in-js` (enforce "pre") compiles it before the CommonJS pass.
 const RAW_JSX_RENDERED = /id="raw-jsx-cjs-use-client">raw jsx cjs client: (?:<!-- -->)?ok</;
+// Marker comments vite-plugin-commonjs puts in a module it converts.
+const COMMONJS_CONVERTED = "[vite-plugin-commonjs]";
+const DEV_ENVIRONMENTS = ["rsc", "ssr", "client"] as const;
 
 type CloudflarePluginFactory = (options: {
   viteEnvironment: { name: string; childEnvironments: string[] };
@@ -101,6 +104,36 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     expect(status).toBe(200);
     expect(html).toMatch(RENDERED);
     expect(html).toMatch(RAW_JSX_RENDERED);
+  }, 60_000);
+
+  // A "use client" ES module without import or export statements has no
+  // module syntax either. Its format comes from the file: `.mjs`, or `.js` in
+  // a "type": "module" package scope. Converting it would prepend
+  // `var exports = module.exports` ahead of its own `exports` binding.
+  it("leaves ES module client modules without module syntax unconverted", async () => {
+    // node_modules links to the checked-in fixture's; transform the real files.
+    const dist = await fs.realpath(path.join(root, "node_modules/tsc-cjs-use-client/dist"));
+    for (const name of DEV_ENVIRONMENTS) {
+      // Run vinext's CommonJS conversion hook in each environment. The whole
+      // pipeline would also run import analysis, which rejects requests while
+      // the environment's dependency optimizer is still running. The page
+      // render above shows that `client.js` is converted.
+      const environment = server!.environments[name]!;
+      const commonJsPlugin = environment.plugins.find(
+        (plugin) => plugin.name === "vite-plugin-commonjs",
+      );
+      const hook = commonJsPlugin?.transform;
+      expect(hook, name).toBeTypeOf("object");
+      if (typeof hook !== "object" || !hook) continue;
+      for (const file of ["esm-side-effect.mjs", "esm/side-effect.js"]) {
+        const id = path.join(dist, file);
+        const code = await fs.readFile(id, "utf8");
+        const result = await (
+          hook.handler as (this: unknown, code: string, id: string) => unknown
+        ).call({ environment }, code, id);
+        expect(JSON.stringify(result ?? null), `${name} ${file}`).not.toContain(COMMONJS_CONVERTED);
+      }
+    }
   }, 60_000);
 });
 

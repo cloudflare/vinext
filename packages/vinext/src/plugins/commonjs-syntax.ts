@@ -36,7 +36,8 @@ export function mayContainCommonJsSyntax(code: string): boolean {
 
 /**
  * Whether `code` is a `"use client"` module without module syntax: a CommonJS
- * client module, such as tsc emits (`"use strict"; 'use client'; exports.X = X`).
+ * client module, such as tsc emits (`"use strict"; 'use client'; exports.X = X`),
+ * when its file's format is CommonJS too, which the caller checks from the id.
  *
  * The directive comes from the parser's directive prologue, as plugin-rsc
  * reads it, so comments and statement terminators between directives don't
