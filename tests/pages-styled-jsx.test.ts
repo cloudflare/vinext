@@ -297,16 +297,20 @@ describe.each(targetsFor(ESM_PACKAGE_FIXTURE_DIR, { inPlace: true }))(
     // (server/require-hook.ts, build/handle-externals.ts), so the rule is
     // collected. A production Node build would otherwise leave the package to
     // Node, outside the render's collector.
-    it("collects the rules of the package's component", async () => {
-      const { status, html, head } = await render(target, "/");
-      expect(status).toBe(200);
-      expect(html).toContain(
-        '<strong class="jsx-esm-package">styled-jsx from an ESM package</strong>',
-      );
-      expect(head).toContain(
-        '<style id="__jsx-esm-package">strong.jsx-esm-package{color:plum}</style>',
-      );
-    });
+    // `/alias` imports the package under another name, whose directory (after
+    // the symlink, as pnpm installs an alias) is the package's own.
+    for (const pathname of ["/", "/alias"]) {
+      it(`collects the rules of the package's component (${pathname})`, async () => {
+        const { status, html, head } = await render(target, pathname);
+        expect(status).toBe(200);
+        expect(html).toContain(
+          '<strong class="jsx-esm-package">styled-jsx from an ESM package</strong>',
+        );
+        expect(head).toContain(
+          '<style id="__jsx-esm-package">strong.jsx-esm-package{color:plum}</style>',
+        );
+      });
+    }
   },
 );
 

@@ -80,26 +80,38 @@ const STYLED_JSX_DEPENDENCY_FIELDS = [
  * their rules register in the render's registry. Node would load the
  * package's own copy, outside the Pages render's collector, so such a package
  * stays in the graph, where `vinext:styled-jsx` routes the import to it.
+ *
+ * The package is the nearest `package.json` with a `name` above the file (a
+ * nested one such as `dist/package.json` may only set `type`), found from the
+ * resolved file rather than the request, which an alias may name differently.
  */
-function declaresStyledJsx(file: string, packageName: string): boolean {
-  const marker = `/node_modules/${packageName}/`;
-  const index = file.lastIndexOf(marker);
-  if (index === -1) return false;
-  try {
-    const manifest = JSON.parse(
-      fs.readFileSync(`${file.slice(0, index + marker.length)}package.json`, "utf8"),
-    ) as Record<string, unknown>;
-    return STYLED_JSX_DEPENDENCY_FIELDS.some((field) => {
-      const dependencies = manifest[field];
-      return (
-        typeof dependencies === "object" &&
-        dependencies !== null &&
-        Object.hasOwn(dependencies, "styled-jsx")
-      );
-    });
-  } catch {
-    return false;
+function declaresStyledJsx(file: string): boolean {
+  let directory = path.dirname(file);
+  while (path.basename(directory) !== "node_modules") {
+    const candidate = path.join(directory, "package.json");
+    if (fs.existsSync(candidate)) {
+      let manifest: Record<string, unknown>;
+      try {
+        manifest = JSON.parse(fs.readFileSync(candidate, "utf8")) as Record<string, unknown>;
+      } catch {
+        return false;
+      }
+      if (typeof manifest.name === "string") {
+        return STYLED_JSX_DEPENDENCY_FIELDS.some((field) => {
+          const dependencies = manifest[field];
+          return (
+            typeof dependencies === "object" &&
+            dependencies !== null &&
+            Object.hasOwn(dependencies, "styled-jsx")
+          );
+        });
+      }
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) return false;
+    directory = parent;
   }
+  return false;
 }
 
 function matchesAlias(id: string, aliases: Readonly<Record<string, string>>): boolean {
@@ -302,7 +314,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
           pagesOwnedModules.add(resolvedFile);
           return null;
         }
-        if (!canNodeImport(resolvedFile) || declaresStyledJsx(resolvedFile, packageName)) {
+        if (!canNodeImport(resolvedFile) || declaresStyledJsx(resolvedFile)) {
           return null;
         }
 

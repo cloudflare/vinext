@@ -15,6 +15,7 @@ tests/fixtures/cf-app-basic/node_modules/*
 tests/fixtures/pages-styled-jsx-esm-package/node_modules/*
 !tests/fixtures/pages-styled-jsx-esm-package/node_modules/precompiled-styled-jsx-esm/
 !tests/fixtures/pages-styled-jsx-esm-package/node_modules/precompiled-styled-jsx-esm/**
+!tests/fixtures/pages-styled-jsx-esm-package/node_modules/styled-jsx-esm-alias
 !tests/fixtures/optimize-imports-node-cjs/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/
