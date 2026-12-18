@@ -37,8 +37,14 @@ async function createFixtureWithCjsPackage(prefix: string): Promise<string> {
   const nodeModules = path.join(fixtureDir, "node_modules");
   fs.rmSync(nodeModules, { recursive: true, force: true });
   fs.mkdirSync(nodeModules);
-  for (const entry of fs.readdirSync(ROOT_NODE_MODULES)) {
-    fs.symlinkSync(path.join(ROOT_NODE_MODULES, entry), path.join(nodeModules, entry), "junction");
+  for (const entry of fs.readdirSync(ROOT_NODE_MODULES, { withFileTypes: true })) {
+    const target = path.join(ROOT_NODE_MODULES, entry.name);
+    // Windows junctions need a directory target; pnpm's top-level packages
+    // are themselves links, so follow them to tell directories from files.
+    const isDirectory = entry.isSymbolicLink()
+      ? (fs.statSync(target, { throwIfNoEntry: false })?.isDirectory() ?? false)
+      : entry.isDirectory();
+    fs.symlinkSync(target, path.join(nodeModules, entry.name), isDirectory ? "junction" : "file");
   }
   fs.cpSync(
     path.join(FIXTURE_SOURCE_DIR, "__test_packages__", "fake-use-media"),
