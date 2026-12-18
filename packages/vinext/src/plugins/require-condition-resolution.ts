@@ -47,6 +47,17 @@ export function conditionalRequireTargetFile(id: string): string {
   return id.replace(CONDITIONAL_REQUIRE_SCRIPT_ID_RE, "");
 }
 
+// Vite's resolver reports a package whose exports map doesn't export the
+// subpath under the `require` conditions with one of these messages. Node's
+// `require` throws ERR_PACKAGE_PATH_NOT_EXPORTED for it.
+const PACKAGE_PATH_NOT_EXPORTED_RE =
+  /\bis not exported under\b|^(?:Missing|No known conditions for) "/;
+
+/** The Node error code for a `require` resolution failure Vite reported. */
+function nodeResolutionErrorCode(message: string): string | undefined {
+  return PACKAGE_PATH_NOT_EXPORTED_RE.test(message) ? "ERR_PACKAGE_PATH_NOT_EXPORTED" : undefined;
+}
+
 function syntheticModuleType(id: string): SyntheticModuleType {
   const extension = path.extname(stripViteModuleQuery(id)).toLowerCase();
   if (extension === ".json") return "json";
@@ -72,11 +83,18 @@ function isPackageSpecifier(specifier: string): boolean {
 }
 
 function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+  const lang = scriptParserLanguage(id) ?? "jsx";
   let ast: ESTree.Program;
   try {
-    ast = parseProgram(code, { lang: scriptParserLanguage(id) ?? "jsx" });
+    ast = parseProgram(code, { lang });
   } catch {
-    return [];
+    // CommonJS grammar admits what a CommonJS file may have and ESM may not,
+    // such as a top-level `return`, as vinext:commonjs-module-runner parses it.
+    try {
+      ast = parseProgram(code, { lang, sourceType: "commonjs" });
+    } catch {
+      return [];
+    }
   }
 
   const root = ast;
@@ -193,7 +211,7 @@ export function createRequireConditionResolutionPlugin(
   // evaluated, so the error surfaces where the `require()` runs and a `try`
   // around it can catch it. Keyed by importer and specifier, so bounded by the
   // app's failing requires.
-  const failedRequires = new Map<string, { message: string; code: unknown }>();
+  const failedRequires = new Map<string, { message: string; code: string | undefined }>();
   let resolveImport: ReturnType<IdResolverFactory> | undefined;
   let resolveRequire: ReturnType<IdResolverFactory> | undefined;
 
@@ -210,8 +228,7 @@ export function createRequireConditionResolutionPlugin(
     async load(id) {
       const failure = failedRequires.get(id);
       if (failure) {
-        const code =
-          typeof failure.code === "string" ? `error.code = ${JSON.stringify(failure.code)};\n` : "";
+        const code = failure.code ? `error.code = ${JSON.stringify(failure.code)};\n` : "";
         return {
           code: `const error = new Error(${JSON.stringify(failure.message)});\n${code}throw error;\n`,
           moduleType: "js",
@@ -276,13 +293,8 @@ export function createRequireConditionResolutionPlugin(
           if ("error" in requireResult) {
             const { error } = requireResult;
             const failureId = `\0vinext-require-error:${cleanId}:${specifier}`;
-            failedRequires.set(failureId, {
-              message: error instanceof Error ? error.message : String(error),
-              code:
-                typeof error === "object" && error !== null && "code" in error
-                  ? Reflect.get(error, "code")
-                  : undefined,
-            });
+            const message = error instanceof Error ? error.message : String(error);
+            failedRequires.set(failureId, { message, code: nodeResolutionErrorCode(message) });
             output.overwrite(argument.start, argument.end, JSON.stringify(failureId));
             changed = true;
             continue;

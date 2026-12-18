@@ -11,10 +11,16 @@ import { field, block, instance } from "cjs-class-require";
 import thisExports from "cjs-this-exports";
 import wrapperScope from "cjs-wrapper-scope";
 import { named, kind } from "cjs-require-esm";
-import { value as guardedValue, lazy as guardedLazy } from "cjs-guarded-import-only";
+import {
+  value as guardedValue,
+  lazy as guardedLazy,
+  code as guardedCode,
+} from "cjs-guarded-import-only";
 import hashbang from "cjs-hashbang";
 import { forms } from "cjs-require-forms";
 import { linkedCondition } from "cjs-linked";
+import generatedNames from "cjs-generated-names";
+import { condition as topLevelReturnCondition } from "cjs-top-level-return";
 import { format } from "esm-module-entry";
 
 export default function HomePage() {
@@ -49,11 +55,15 @@ export default function HomePage() {
         require esm: {named} {kind}
       </p>
       <p id="guarded-import-only">
-        guarded import only: {guardedValue} {guardedLazy}
+        guarded import only: {guardedValue} {guardedLazy} {guardedCode}
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="require-forms">require forms: {forms}</p>
       <p id="linked-condition">linked require condition: {linkedCondition}</p>
+      <p id="generated-names">
+        generated names: {generatedNames.eager} {generatedNames.lazy} {generatedNames.local}
+      </p>
+      <p id="top-level-return">top-level return: {topLevelReturnCondition}</p>
       <p id="esm-entry">module entry: {format}</p>
     </>
   );

@@ -124,9 +124,9 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     expect(await res.text()).not.toContain('<p id="import-only">');
   });
 
-  it("lets a try around a require of an import-only package catch its error", () => {
+  it("lets a try around a require of an import-only package catch Node's error", () => {
     expect(html).toMatch(
-      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback<\/p>/,
+      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED<\/p>/,
     );
   });
 
@@ -142,6 +142,16 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     expect(html).toMatch(
       /<p id="linked-condition">linked require condition: (<!-- -->)?require<\/p>/,
     );
+  });
+
+  it("keeps the source's own bindings named like the generated helpers", () => {
+    expect(html).toMatch(
+      /<p id="generated-names">generated names: (<!-- -->)?own(<!-- -->)? (<!-- -->)?own captured(<!-- -->)? (<!-- -->)?captured<\/p>/,
+    );
+  });
+
+  it("keeps the require condition in a file with a top-level return", () => {
+    expect(html).toMatch(/<p id="top-level-return">top-level return: (<!-- -->)?require<\/p>/);
   });
 
   it("leaves an ESM module entry in a CommonJS package scope as ESM", () => {

@@ -17,8 +17,8 @@ import { magicStringTransformResult } from "./transform-result.js";
 // `require(esm)` does and as Node's own namespace of a CommonJS module has it.
 // So does the default of a namespace whose other exports all mirror it (an
 // optimized CommonJS module). Anything else returns the namespace.
-const CJS_INTEROP_HELPER =
-  'function __cjs_interop__(m) { return m.__cjs_module_runner_transform ? m.default : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }';
+const cjsInteropHelper = (name: string): string =>
+  `function ${name}(m) { return m.__cjs_module_runner_transform ? m.default : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
 /** The export every module converted here ends with; marks it as converted. */
 export const COMMONJS_MODULE_RUNNER_MARKER = "export const __cjs_module_runner_transform = true;";
@@ -79,6 +79,17 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
     }
   });
 
+  // Generated names that no identifier in the source can shadow: extended
+  // until the source doesn't contain them at all.
+  let unique = "";
+  while (
+    code.includes(`__cjs_interop__${unique}`) ||
+    code.includes(`__cjs_to_esm_hoist${unique}_`)
+  ) {
+    unique += "$";
+  }
+  const interop = `__cjs_interop__${unique}`;
+
   const output = new MagicString(code);
   const hoisted: string[] = [];
   let changed = false;
@@ -90,10 +101,10 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
       const call = node as ESTree.CallExpression;
       const argument = call.arguments[0];
       if (!topLevel && staticStringValue(argument) !== null) {
-        const name = `__cjs_to_esm_hoist_${hoisted.length}`;
+        const name = `__cjs_to_esm_hoist${unique}_${hoisted.length}`;
         const specifier = code.slice(argument.start, argument.end);
         hoisted.push(
-          `const ${name} = await import(${specifier}).then((m) => () => __cjs_interop__(m), (e) => () => { throw e; });\n`,
+          `const ${name} = await import(${specifier}).then((m) => () => ${interop}(m), (e) => () => { throw e; });\n`,
         );
         output.overwrite(call.start, call.end, `${name}()`);
         changed = true;
@@ -103,7 +114,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
         // Rewrite all of the call around its argument, so punctuation between
         // the callee and the argument (`(require)(x)`, `require?.(x)`, a
         // trailing comma) doesn't end up in the output.
-        output.overwrite(call.start, argument.start, "(__cjs_interop__(await import(");
+        output.overwrite(call.start, argument.start, `(${interop}(await import(`);
         output.overwrite(argument.end, call.end, ")))");
         changed = true;
       }
@@ -123,7 +134,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   for (const statement of ast.body) visit(statement, true);
 
   let prelude = "const module = { exports: {} };\n";
-  if (changed) prelude += `${CJS_INTEROP_HELPER}\n${hoisted.join("")}`;
+  if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.
   const hashbangEnd = HASHBANG_RE.exec(code)?.[0].length ?? 0;
