@@ -475,6 +475,19 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
   }
 
+  // The cheap precondition of a client import being deduplicated: the
+  // importer sits under, or is imported from, a directory whose layout or
+  // template owns a global stylesheet.
+  function mayInheritOwner(importerPath: string, importer: string): boolean {
+    if ((moduleOwners.get(graphModuleId(importer))?.size ?? 0) > 0) return true;
+    for (const owners of ownerDirectories.values()) {
+      for (const owner of owners) {
+        if (isDescendantPath(importerPath, owner)) return true;
+      }
+    }
+    return false;
+  }
+
   // Whether every module that imports `moduleId`, in the RSC and client
   // graphs, only renders under the layout or template in `owner`. A module
   // with no known importer can't be shown to, so it keeps its CSS.
@@ -817,6 +830,10 @@ export function createLayoutOwnedGlobalCssPlugin(
 
       if (this.environment?.name !== "client") return null;
       if (pagesConsumerScanState === "scanning") return null;
+      // Only a module under an owning layout or template, or one that a layout
+      // or template imports, can lose a stylesheet. Any other import is left
+      // to the rest of the resolver chain, so it isn't resolved twice.
+      if (graphIsIncomplete || !mayInheritOwner(importerPath, importer)) return null;
 
       const resolved = await this.resolve(source, importer, { skipSelf: true });
       if (!resolved || resolved.external || resolved.id.startsWith("\0")) return null;
