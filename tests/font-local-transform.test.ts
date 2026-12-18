@@ -862,6 +862,26 @@ describe("vinext:local-fonts plugin", () => {
     );
   });
 
+  it("reads a loader callee wrapped in a TypeScript assertion or parentheses", () => {
+    const plugin = getLocalFontsPlugin();
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import localFont from 'next/font/local';`,
+      `const brand = localFont!({ src: "./brand.woff2" });`,
+      `const body = (localFont as typeof localFont)({ src: [{ path: "./body.woff2" }] });`,
+    ].join("\n");
+    const result = transform.call(plugin, code, "/app/layout.tsx");
+    expect(result).not.toBeNull();
+    expectImported(result.code, "./brand.woff2");
+    expectImported(result.code, "./body.woff2");
+    expect(result.code).toContain(
+      `localFont!({ src: __vinext_local_font_0 , _vinext: { font: { family: "brand" } }})`,
+    );
+    expect(result.code).toContain(
+      `(localFont as typeof localFont)({ src: [{ path: __vinext_local_font_1 }] , _vinext: { font: { family: "body" } }})`,
+    );
+  });
+
   it("replaces a font path wrapped in a TypeScript assertion, assertion included", () => {
     const plugin = getLocalFontsPlugin();
     const transform = unwrapHook(plugin.transform);

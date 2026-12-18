@@ -1078,9 +1078,12 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
             }
             return;
           }
-          if (node.type !== "CallExpression" || node.callee.type !== "Identifier") return;
-          if (!loaderLocals.has(node.callee.name)) return;
-          if (findAstBindingScope(scope, node.callee.name)?.parent !== null) return;
+          if (node.type !== "CallExpression") return;
+          // Read the callee through syntax-only wrappers too (`localFont!(...)`,
+          // `(localFont as typeof localFont)(...)`): they still call the loader.
+          const callee = unwrapExpression(node.callee);
+          if (callee?.type !== "Identifier" || !loaderLocals.has(callee.name)) return;
+          if (findAstBindingScope(scope, callee.name)?.parent !== null) return;
           // Syntax-only wrappers (`{...} satisfies T`, `{...} as T`) don't
           // change the options the loader receives.
           const options = unwrapExpression(node.arguments[0]);
