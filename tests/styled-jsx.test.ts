@@ -77,29 +77,19 @@ describe("styled-jsx compatibility plugin", () => {
     );
   });
 
-  it("prebundles Next's styled-jsx runtime for the dev client and SSR from the resolved root", () => {
+  it("prebundles Next's styled-jsx runtime for the dev client from the resolved root", () => {
     const { root } = createPnpmStyleFixture();
     const initialRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-no-next-"));
     temporaryDirectories.push(initialRoot);
     type TestConfig = {
       root: string;
       command: "serve" | "build";
-      environments: Record<
-        string,
-        {
-          optimizeDeps: { include?: string[]; rolldownOptions?: { external?: string[] } };
-          resolve: { external: string[] | true };
-        }
-      >;
+      environments: Record<string, { optimizeDeps: { include?: string[] } }>;
     };
     const createConfig = (command: TestConfig["command"]): TestConfig => ({
       root,
       command,
-      environments: {
-        client: { optimizeDeps: {}, resolve: { external: [] } },
-        // The Node dev server loads React natively in SSR.
-        ssr: { optimizeDeps: {}, resolve: { external: ["react", "react-dom"] } },
-      },
+      environments: { client: { optimizeDeps: {} }, ssr: { optimizeDeps: {} } },
     });
 
     const devConfig = createConfig("serve");
@@ -113,17 +103,47 @@ describe("styled-jsx compatibility plugin", () => {
       "next > styled-jsx",
       "next > styled-jsx/style",
     ]);
-    expect(devConfig.environments.client.optimizeDeps.rolldownOptions).toBeUndefined();
-    // The dev SSR module runner can't evaluate CommonJS either. Its prebundle
-    // leaves React to the renderer's native instance.
-    expect(devConfig.environments.ssr.optimizeDeps.include).toEqual([
-      "next > styled-jsx",
-      "next > styled-jsx/style",
-    ]);
-    expect(devConfig.environments.ssr.optimizeDeps.rolldownOptions?.external).toEqual(["react"]);
+    expect(devConfig.environments.ssr.optimizeDeps.include).toBeUndefined();
     expect(buildConfig.environments.client.optimizeDeps.include).toBeUndefined();
-    expect(buildConfig.environments.ssr.optimizeDeps.include).toBeUndefined();
-    expect(buildConfig.environments.ssr.optimizeDeps.rolldownOptions).toBeUndefined();
+  });
+
+  it("loads Next's styled-jsx natively in dev server environments that load React natively", async () => {
+    const plugin = createStyledJsxPlugin(process.cwd());
+    (plugin.configResolved as (config: object) => void)({
+      root: process.cwd(),
+      command: "serve",
+      environments: {},
+    });
+    const resolveId = plugin.resolveId as {
+      handler(this: unknown, source: string, importer?: string, options?: object): Promise<unknown>;
+    };
+    const load = plugin.load as { handler(id: string): string };
+    const environment = (name: string, external: string[]) => ({
+      environment: { name, config: { consumer: "server", resolve: { external } } },
+    });
+
+    const nativeId = await resolveId.handler.call(
+      environment("ssr", ["react", "react-dom"]),
+      "styled-jsx",
+      undefined,
+      {},
+    );
+    expect(nativeId).toMatch(/^\0vinext-styled-jsx-native:.*\/styled-jsx\/index\.js$/);
+    const wrapper = load.handler(nativeId as string);
+    expect(wrapper).toContain('import { createRequire } from "node:module";');
+    expect(wrapper).toContain("export default styledJsx;");
+    expect(wrapper).toMatch(/export const \{[^}]*\bStyleRegistry\b[^}]*\} = styledJsx;/);
+    expect(wrapper).toMatch(/export const \{[^}]*\bcreateStyleRegistry\b[^}]*\} = styledJsx;/);
+
+    // A server environment that bundles React (Workers) keeps the file path.
+    const bundledId = await resolveId.handler.call(
+      environment("ssr", []),
+      "styled-jsx",
+      undefined,
+      {},
+    );
+    expect(bundledId).toMatch(/\/styled-jsx\/index\.js$/);
+    expect(bundledId).not.toMatch(/^\0/);
   });
 
   it("leaves ordinary style tags untouched when Next is not installed", async () => {

@@ -21,10 +21,10 @@ const STYLED_JSX_IMPORT_RE = /^styled-jsx(?:\/.*)?$/;
 // Browser-side entry points: compiled `<style jsx>` imports `styled-jsx/style`,
 // and App Router style registries import `styled-jsx`.
 const STYLED_JSX_RUNTIME_IDS = ["styled-jsx", "styled-jsx/style"];
-// Dev environments that load the runtime through Vite's dependency optimizer:
-// the browser, and the SSR module runner (Pages Router documents and App
-// Router client components).
-const PREBUNDLED_ENVIRONMENTS = ["client", "ssr"];
+// A styled-jsx file a dev server environment loads natively, with its React.
+const NATIVE_STYLED_JSX_PREFIX = "\0vinext-styled-jsx-native:";
+const NATIVE_STYLED_JSX_ID_RE = /^\0vinext-styled-jsx-native:/;
+const JS_IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
 // Registers, for the Pages Router server, the registry pieces of the styled-jsx
 // copy compiled `styled-jsx/style` imports resolve to. Only server modules
 // compiled from `<style jsx>` import it, so apps without styled-jsx never load
@@ -69,6 +69,32 @@ function hasStyledJsxTag(source: string, id: string): boolean {
     }
   });
   return found;
+}
+
+function loadsReactNatively(environment: {
+  name: string;
+  config: { consumer: string; resolve: { external: string[] | true } };
+}): boolean {
+  if (environment.config.consumer !== "server" || environment.name === "rsc") return false;
+  const external = environment.config.resolve.external;
+  return external === true || external.includes("react");
+}
+
+/**
+ * An ESM wrapper that loads a styled-jsx CommonJS file with Node's require, so
+ * `styled-jsx` and `styled-jsx/style` share one native instance (and one React
+ * context), and its `require("react")` gets the natively loaded React.
+ */
+function createNativeStyledJsxModule(file: string): string {
+  const exportNames = Object.keys(createRequire(file)(file) as object).filter(
+    (name) => name !== "default" && JS_IDENTIFIER_RE.test(name),
+  );
+  return [
+    'import { createRequire } from "node:module";',
+    `const styledJsx = createRequire(${JSON.stringify(file)})(${JSON.stringify(file)});`,
+    "export default styledJsx;",
+    ...(exportNames.length > 0 ? [`export const { ${exportNames.join(", ")} } = styledJsx;`] : []),
+  ].join("\n");
 }
 
 function createProjectRequire(projectRoot: string) {
@@ -144,45 +170,22 @@ export function createStyledJsxPlugin(
         compilerPromise = null;
       }
 
-      const requireFromNext = development ? getNextRequire() : null;
-      if (!requireFromNext) return;
-      // styled-jsx ships CommonJS, so the browser, and the dev SSR module
-      // runner (which evaluates the modules it inlines as ESM), need the
-      // prebundled copy. The dev resolveId below resolves it from Next's
-      // package, and Vite never discovers deps imported from inside
-      // node_modules, so without these startup includes both get the raw
-      // CommonJS file.
-      for (const name of PREBUNDLED_ENVIRONMENTS) {
-        const environment = config.environments[name];
-        const optimizeDeps = environment?.optimizeDeps;
-        if (!optimizeDeps) continue;
-        const includes = STYLED_JSX_RUNTIME_IDS.filter((id) => {
-          try {
-            requireFromNext.resolve(id);
-            return true;
-          } catch {
-            return false;
-          }
-        }).map((id) => `next > ${id}`);
-        if (includes.length === 0) continue;
-        const external = environment.resolve?.external;
-        if (
-          name !== "client" &&
-          (external === true || (Array.isArray(external) && external.includes("react")))
-        ) {
-          // An environment that loads React natively must keep it out of the
-          // prebundle, or styled-jsx would get a second React copy (hooks then
-          // fail). Left external, its require() loads the renderer's instance.
-          const rolldownOptions = (optimizeDeps.rolldownOptions ??= {});
-          const rolldownExternal = rolldownOptions.external;
-          if (rolldownExternal === undefined) rolldownOptions.external = ["react"];
-          else if (Array.isArray(rolldownExternal)) {
-            if (!rolldownExternal.includes("react")) rolldownExternal.push("react");
-          } else continue;
+      const clientOptimizeDeps = config.environments.client?.optimizeDeps;
+      const requireFromNext = development && clientOptimizeDeps ? getNextRequire() : null;
+      if (!clientOptimizeDeps || !requireFromNext) return;
+      // styled-jsx ships CommonJS, so the browser needs the prebundled copy.
+      // The client resolveId below resolves it from Next's package, and Vite
+      // never discovers deps imported from inside node_modules, so without
+      // these startup includes the browser gets the raw CommonJS file.
+      for (const id of STYLED_JSX_RUNTIME_IDS) {
+        const include = `next > ${id}`;
+        if (clientOptimizeDeps.include?.includes(include)) continue;
+        try {
+          requireFromNext.resolve(id);
+        } catch {
+          continue;
         }
-        for (const include of includes) {
-          if (!optimizeDeps.include?.includes(include)) (optimizeDeps.include ??= []).push(include);
-        }
+        (clientOptimizeDeps.include ??= []).push(include);
       }
     },
     resolveId: {
@@ -192,16 +195,27 @@ export function createStyledJsxPlugin(
           return RESOLVED_VIRTUAL_STYLED_JSX_REGISTRY_ID;
         }
         const packageJson = getNextPackageJson();
-        if (development && packageJson && PREBUNDLED_ENVIRONMENTS.includes(this.environment.name)) {
+        if (development && packageJson && this.environment.name === "client") {
           // An absolute path would bypass the dev dependency optimizer and
-          // load the raw CommonJS file. Resolving the bare id as Next would
+          // serve the raw CommonJS file. Resolving the bare id as Next would
           // import it picks up the copy prebundled by configResolved instead.
           return this.resolve(source, packageJson, { ...resolveOptions, skipSelf: true });
         }
 
+        let resolvedFromNext: string | undefined;
         try {
-          return getNextRequire()?.resolve(source) ?? null;
+          resolvedFromNext = getNextRequire()?.resolve(source);
         } catch {}
+        if (resolvedFromNext) {
+          // The dev module runner evaluates the modules it inlines as ESM, so
+          // it can't run styled-jsx's CommonJS files. A server environment
+          // that loads React natively (Node dev) loads styled-jsx natively too,
+          // through a wrapper that requires it, so it shares that React.
+          if (development && loadsReactNatively(this.environment)) {
+            return `${NATIVE_STYLED_JSX_PREFIX}${toSlash(resolvedFromNext)}`;
+          }
+          return resolvedFromNext;
+        }
 
         try {
           return createProjectRequire(projectRoot).resolve(source);
@@ -211,8 +225,11 @@ export function createStyledJsxPlugin(
       },
     },
     load: {
-      filter: { id: RESOLVED_VIRTUAL_STYLED_JSX_REGISTRY_ID_RE },
-      handler() {
+      filter: { id: [RESOLVED_VIRTUAL_STYLED_JSX_REGISTRY_ID_RE, NATIVE_STYLED_JSX_ID_RE] },
+      handler(id) {
+        if (id.startsWith(NATIVE_STYLED_JSX_PREFIX)) {
+          return createNativeStyledJsxModule(id.slice(NATIVE_STYLED_JSX_PREFIX.length));
+        }
         return [
           'import { StyleRegistry, createStyleRegistry } from "styled-jsx";',
           'import { registerStyledJsxRuntime } from "vinext/shims/styled-jsx-registry";',
