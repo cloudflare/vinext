@@ -687,10 +687,20 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
         for (const node of program.body) {
           if (node.type === "ImportDeclaration") {
             if (node.source.value !== "next/font/google" || node.importKind === "type") continue;
+            // As in Next.js's font transform, a string-literal import name
+            // (`{ "Inter" as Foo }`) gives way to the local binding's name.
             const specifiers = collectGoogleFontSpecifiers(
               node.specifiers.flatMap((specifier) =>
                 specifier.type === "ImportSpecifier" && specifier.importKind !== "type"
-                  ? [{ name: moduleExportName(specifier.imported), local: specifier.local.name }]
+                  ? [
+                      {
+                        name:
+                          specifier.imported.type === "Identifier"
+                            ? specifier.imported.name
+                            : specifier.local.name,
+                        local: specifier.local.name,
+                      },
+                    ]
                   : [],
               ),
             );
@@ -702,6 +712,9 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
                 namespaceLocal = specifier.local.name;
               }
             }
+            // A named `default` keeps the statement unresolved (below), so a
+            // default import beside it is no proxy either.
+            if (specifiers.namesDefault) defaultLocal = null;
             if (defaultLocal) proxyObjectLocals.add(defaultLocal);
             for (const [local, imported] of specifiers.fontLocals) fontLocals.set(local, imported);
 

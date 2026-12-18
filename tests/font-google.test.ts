@@ -1318,6 +1318,22 @@ describe("vinext:google-fonts plugin", () => {
     );
   });
 
+  it("takes the local name of a string-literal import name as the font", async () => {
+    // Next.js's font transform uses the local binding's name whenever the
+    // imported name isn't an identifier, so `{ "Inter" as Foo }` is a font
+    // named `Foo`, which validation rejects.
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "build", root: import.meta.dirname });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { "Inter" as Foo } from 'next/font/google';`,
+      `const f = Foo({ weight: '400', subsets: ['latin'] });`,
+    ].join("\n");
+    await expect(transform.call(plugin, code, "/app/layout.tsx")).rejects.toThrow(
+      /Unknown font `Foo`/,
+    );
+  });
+
   it("throws a build error when a static font is called without an explicit weight (regression for #885)", async () => {
     // Anton has only weight '400' and no variable face, so calling it
     // without weight should error at build time. Pre-port vinext silently
@@ -1510,6 +1526,21 @@ describe("vinext:google-fonts plugin", () => {
           `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
         ].join("\n"),
       );
+      // A real default import beside it doesn't bring the proxy back: the
+      // named `default` stays unexported, and `fonts.Inter(...)` is left.
+      const mixed = [
+        `import fonts, { default as other, Roboto } from 'next/font/google';`,
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      ].join("\n");
+      const mixedResult = await transform.call(plugin, mixed, "/app/layout.tsx");
+      expect(mixedResult.code).toBe(
+        [
+          `import fonts, { default as other, Roboto } from "virtual:vinext-google-fonts?fonts=Roboto";`,
+          `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+        ].join("\n"),
+      );
+      expect(fetchMock.count()).toBe(0);
+
       for (const id of [
         "virtual:vinext-google-fonts?",
         "virtual:vinext-google-fonts?fonts=Roboto",
