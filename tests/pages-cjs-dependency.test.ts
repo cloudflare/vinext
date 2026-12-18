@@ -9,8 +9,14 @@ import type { ViteDevServer } from "vite-plus";
 import { startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-cjs-dependency");
+// The same pages beside an app/ directory, with the fixture as the root, so
+// they resolve the same node_modules. plugin-rsc is loaded there.
+const HYBRID_DIR = path.join(FIXTURE_DIR, "hybrid");
 
-describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
+describe.each([
+  { app: "a Pages-only app", appDir: undefined },
+  { app: "a hybrid app", appDir: HYBRID_DIR },
+])("Pages Router dev SSR with a CommonJS dependency in $app (#585)", ({ appDir }) => {
   let server: ViteDevServer;
   let baseUrl: string;
   let status: number;
@@ -18,6 +24,7 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
 
   beforeAll(async () => {
     ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      appDir,
       prependPlugins: [
         {
           // These packages require `import-only`, which has no `require`
@@ -40,6 +47,12 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
 
   afterAll(async () => {
     await server?.close();
+  });
+
+  it.runIf(appDir)("serves the App Router beside the Pages Router", async () => {
+    const res = await fetch(`${baseUrl}/app-route`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('<p id="app-route">app route</p>');
   });
 
   it("renders a page importing a module.exports package", () => {
@@ -124,11 +137,16 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     );
   });
 
-  it("fails a require of a package with only an import condition, as Node does", async () => {
-    const res = await fetch(`${baseUrl}/import-only`);
-    expect(res.status).toBe(500);
-    expect(await res.text()).not.toContain('<p id="import-only">');
-  });
+  // Not in the hybrid app: a Pages page that fails to load fails its App
+  // Router routes too in dev, so it has only the index page.
+  it.skipIf(appDir)(
+    "fails a require of a package with only an import condition, as Node does",
+    async () => {
+      const res = await fetch(`${baseUrl}/import-only`);
+      expect(res.status).toBe(500);
+      expect(await res.text()).not.toContain('<p id="import-only">');
+    },
+  );
 
   it("lets a try around a require of an import-only package catch Node's error", () => {
     expect(html).toMatch(

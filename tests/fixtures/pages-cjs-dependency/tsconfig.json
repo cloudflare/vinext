@@ -9,5 +9,5 @@
     "isolatedModules": true,
     "types": ["vite/client"]
   },
-  "include": ["pages", "*.ts"]
+  "include": ["pages", "hybrid", "*.ts"]
 }
