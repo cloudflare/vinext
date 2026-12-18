@@ -25,7 +25,6 @@ function unwrapHook(hook: unknown): Function {
 
 async function transform(code: string): Promise<string> {
   const plugin: Plugin = createServerAssetUrlsPlugin({ fetchCacheModule: "/fetch-cache.js" });
-  unwrapHook(plugin.configResolved).call({}, { root: FIXTURE_DIR });
   const result = await unwrapHook(plugin.transform).call(
     { resolve: async () => null, environment: undefined },
     code,

@@ -112,6 +112,13 @@ function defineAssetTests(getBaseUrl: () => string) {
     expect(res.status, body.slice(0, 500)).toBe(200);
     expect(JSON.parse(body)).toEqual({ "i am": "a node dependency" });
   });
+
+  it("allows to fetch an asset referenced from a dependency module", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=from-dependency-module`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(JSON.parse(body)).toEqual({ "i am": "a node dependency" });
+  });
 }
 
 // The Node.js suites share this process. Each one starts from the runtime's

@@ -10,7 +10,8 @@
  * a `file:` URL that no runtime's `fetch` can read, and that points at no file
  * once the module is bundled.
  *
- * For each such expression in a project module, this plugin:
+ * For each such expression in a server module, dependencies included (as in
+ * Next.js's edge compiler, whose rule covers every module), this plugin:
  *   - resolves the file like Vite's client transform does: relative to the
  *     module, or as a package path (`"my-pkg/file.json"`);
  *   - imports a virtual module for the file, ahead of the module's own
@@ -27,10 +28,10 @@
  * that fetches a caller-supplied URL can't be made to read a referenced file.
  *
  * A URL passed straight to `new Worker()` or `new SharedWorker()` is a worker
- * entry, not data, and is left alone. Dependency modules are left alone too:
- * libraries that use the pattern (such as `@vercel/og`) are handled by their
- * own plugins, which rely on the expression staying relative to the emitted
- * chunk.
+ * entry, not data, and is left alone. So are `@vercel/og`'s modules: its WASM
+ * fallbacks (`new URL("./resvg.wasm", import.meta.url)`) are handled by
+ * vinext's og plugins, which rely on the expression staying relative to the
+ * emitted chunk.
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -38,7 +39,7 @@ import { pathToFileURL } from "node:url";
 import type { ESTree, Plugin } from "vite";
 import MagicString from "magic-string";
 import path from "pathslash";
-import { isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
+import { stripViteModuleQuery } from "../utils/path.js";
 import {
   forEachAstChild,
   isIdentifierNamed,
@@ -64,17 +65,11 @@ type AssetReference = {
 };
 
 export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string }): Plugin {
-  let root = "";
-
   return {
     name: "vinext:server-asset-urls",
 
     applyToEnvironment(environment) {
       return environment.config.consumer === "server";
-    },
-
-    configResolved(config) {
-      root = config.root;
     },
 
     resolveId: {
@@ -119,14 +114,16 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
           // `.mdx` arrives here already compiled to JavaScript by `vinext:mdx`,
           // a pre-transform.
           include: /\.(?:[cm]?[jt]s|[jt]sx|mdx)(?:\?.*)?$/i,
-          exclude: [/\/node_modules\//, /^\0/],
+          // `@vercel/og` is left to `vinext:og-font-patch`, `vinext:og-harfbuzz`
+          // and `vinext:og-assets` (see above).
+          exclude: [/\/node_modules\/@vercel\/og\//, /^\0/],
         },
         // Over-inclusive on purpose; the AST walk below does the exact match.
         code: IMPORT_META_URL_CANDIDATE_RE,
       },
       async handler(code, id) {
         const modulePath = stripViteModuleQuery(id);
-        if (!path.isAbsolute(modulePath) || !isPathInsideOrEqual(root, modulePath)) return null;
+        if (!path.isAbsolute(modulePath)) return null;
 
         let ast: ESTree.Program;
         try {
