@@ -61,6 +61,34 @@ export type LegacyImageLayout = "fill" | "fixed" | "intrinsic" | "responsive";
  */
 type InternalImageProps = ImageProps & { __legacyLayout?: LegacyImageLayout };
 
+/** Every style key @unpic/react generates for an image (`getStyle` in @unpic/core). */
+const UNPIC_STYLE_KEYS = [
+  "objectFit",
+  "background",
+  "backgroundImage",
+  "backgroundSize",
+  "backgroundRepeat",
+  "width",
+  "height",
+  "maxWidth",
+  "maxHeight",
+  "aspectRatio",
+] as const;
+
+/**
+ * `style`, with each key Unpic generates that it lacks set to undefined.
+ * Unpic puts the caller's `style` after its own, so those keys clear its
+ * styles, and React renders no undefined value. The keys `style` has keep
+ * their order.
+ */
+function withoutUnpicStyles(style: React.CSSProperties): React.CSSProperties {
+  const result: Record<string, unknown> = { ...style };
+  for (const key of UNPIC_STYLE_KEYS) {
+    if (!(key in result)) result[key] = undefined;
+  }
+  return result;
+}
+
 export { getImageProps, imageOptimizationUrl } from "./image-props.js";
 
 /**
@@ -487,9 +515,14 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       // @unpic/react forwards additional image props through transformProps and
       // merges `style` with generated layout styles at runtime, but its public
       // React type omits `style`.
+      //
+      // A legacy image keeps Unpic's CDN src/srcSet but not its layout styles,
+      // which would fight the legacy wrapper <span>s. Its style resets every
+      // key Unpic generates, so none reaches the DOM (Unpic's own `unstyled`
+      // option would itself reach the DOM for a host Unpic doesn't transform).
       const unpicRuntimeStyleProps: { style?: React.CSSProperties } = {
         style: legacyLayout
-          ? imageStyle(blurStyle)
+          ? withoutUnpicStyles(imageStyle(blurStyle))
           : getImageStyle(false, style, undefined, undefined, showAltText),
       };
       preloadImageResource({
@@ -504,18 +537,17 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           alt={alt}
           width={imgWidth}
           height={imgHeight}
-          layout="constrained"
+          // A responsive legacy image fills its container, so it takes Unpic's
+          // full-width srcSet and sizes rather than the ones capped at its width.
+          layout={legacyLayout === "responsive" ? "fullWidth" : "constrained"}
           // Same translation as above — never pass `priority` to the DOM.
           loading={imageLoading}
           fetchPriority={priorityFetchPriority}
           sizes={sizes}
           className={className}
           data-nimg={nimg}
-          // A legacy image keeps Unpic's CDN src/srcSet but not its constrained
-          // layout styles (aspect-ratio, object-fit, max sizes), which would
-          // fight the legacy wrapper <span>s; its style carries the blur.
-          unstyled={legacyLayout ? true : undefined}
           {...unpicRuntimeStyleProps}
+          // A legacy image's style carries the blur.
           background={legacyLayout ? undefined : bg}
           onLoad={handleLoad}
           onError={handleError}

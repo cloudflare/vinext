@@ -2,7 +2,7 @@
 // positions the <img> inside them with its own `imgStyle`, and sets
 // `data-nimg={layout}` on the image and its <noscript> fallback (`Image` and
 // `ImageElement` in packages/next/src/client/legacy/image.tsx).
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import LegacyImage from "../packages/vinext/src/shims/legacy-image.js";
@@ -35,6 +35,11 @@ function attr(tag: string, name: string): string | undefined {
 
 const LAYOUT_STYLE =
   "position:absolute;top:0;left:0;bottom:0;right:0;box-sizing:border-box;padding:0;border:none;margin:auto;display:block;width:0;height:0;min-width:100%;max-width:100%;min-height:100%;max-height:100%";
+
+/** A style attribute's declarations, sorted, to compare them in any order. */
+function declarations(style: string | undefined): string[] {
+  return (style ?? "").split(";").sort();
+}
 
 const WRAPPER_BASE =
   "box-sizing:border-box;display:block;overflow:hidden;width:initial;height:initial;background:none;opacity:1;border:0;margin:0;padding:0";
@@ -134,19 +139,26 @@ describe("next/legacy/image layout markup matches Next.js", () => {
     expect(images(html).map((tag) => attr(tag, "style"))).toEqual([expected, expected]);
   });
 
+  // example.com is no CDN Unpic knows, so Unpic passes its props through to
+  // the <img> untransformed.
   it("renders a remote image with the legacy markup", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const [image] = images(render({ src: "https://example.com/photo.jpg", loading: "eager" }));
       expect(attr(image, "data-nimg")).toBe("intrinsic");
       expect(attr(image, "style")).toBe(LAYOUT_STYLE);
+      expect(image).not.toContain("unstyled");
+      expect(error).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
+      error.mockRestore();
     }
   });
 
-  // The legacy markup drops only Unpic's layout styles: an image on a known
-  // CDN keeps its transformed src and responsive srcSet.
+  // The legacy markup drops Unpic's layout styles (aspect-ratio, object-fit,
+  // max sizes): an image on a known CDN keeps only its transformed src and
+  // responsive srcSet.
   it("keeps the CDN src and srcSet of a remote image", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -155,12 +167,36 @@ describe("next/legacy/image layout markup matches Next.js", () => {
           render({ src: "https://images.unsplash.com/photo.jpg", layout, loading: "eager" }),
         );
         expect(attr(image, "data-nimg")).toBe(layout);
-        expect(attr(image, "style")).toBe(LAYOUT_STYLE);
+        // Unpic writes the keys it generates first, so only the order differs.
+        expect(declarations(attr(image, "style"))).toEqual(declarations(LAYOUT_STYLE));
         expect(attr(image, "src")).toMatch(/^https:\/\/images\.unsplash\.com\/photo\.jpg\?.*w=640/);
-        expect(attr(image, "srcSet")).toMatch(/ 640w,.* 1280w$/s);
         expect(attr(image, "width")).toBeUndefined();
         expect(attr(image, "height")).toBeUndefined();
+        expect(image).not.toContain("unstyled");
       }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // An intrinsic or fixed image is at most its width wide; a responsive one
+  // fills its container, so its candidates go past twice its width.
+  it("sizes a CDN image's srcSet for its layout", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const cdn = (props: Partial<ImageProps>) =>
+      images(
+        render({ src: "https://images.unsplash.com/photo.jpg", loading: "eager", ...props }),
+      )[0];
+    try {
+      for (const layout of ["intrinsic", "fixed"] as const) {
+        const image = cdn({ layout });
+        expect(attr(image, "srcSet")).toMatch(/ 640w,.* 1280w$/s);
+        expect(attr(image, "sizes")).toBe("(min-width: 640px) 640px, 100vw");
+      }
+      const responsive = cdn({ layout: "responsive" });
+      expect(attr(responsive, "srcSet")).toMatch(/ 640w,.* 1920w,.* 3840w,/s);
+      expect(attr(responsive, "sizes")).toBe("100vw");
+      expect(attr(cdn({ layout: "responsive", sizes: "50vw" }), "sizes")).toBe("50vw");
     } finally {
       warn.mockRestore();
     }
@@ -190,5 +226,38 @@ describe("next/legacy/image layout markup matches Next.js", () => {
     expect(attr(images(render({ sizes: "50vw", layout: "intrinsic" }))[0], "data-nimg")).toBe(
       "intrinsic",
     );
+  });
+});
+
+// A remote image the image config doesn't allow renders nothing in
+// production, wrapper included.
+describe("next/legacy/image blocked remote image", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    delete process.env.__VINEXT_IMAGE_REMOTE_PATTERNS;
+    vi.resetModules();
+  });
+
+  it("renders nothing in production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    process.env.__VINEXT_IMAGE_REMOTE_PATTERNS = JSON.stringify([{ hostname: "allowed.example" }]);
+    // image-props.ts reads its config from process.env when it is imported.
+    vi.resetModules();
+    const { default: ProdLegacyImage } =
+      await import("../packages/vinext/src/shims/legacy-image.js");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const layout of ["intrinsic", "fixed", "responsive", "fill"] as const) {
+        const sized = layout === "fill" ? {} : { width: 640, height: 320 };
+        const element = (src: string) =>
+          React.createElement(ProdLegacyImage, { src, alt: "Photo", layout, ...sized });
+        expect(renderToStaticMarkup(element("https://blocked.example/photo.jpg"))).toBe("");
+        expect(renderToStaticMarkup(element("https://allowed.example/photo.jpg"))).toContain(
+          `data-nimg="${layout}"`,
+        );
+      }
+    } finally {
+      error.mockRestore();
+    }
   });
 });

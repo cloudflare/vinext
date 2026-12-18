@@ -255,7 +255,23 @@ function getLegacyWrapper(
   return { wrapperStyle, sizerStyle, sizerSvgUrl };
 }
 
-function LegacyImage(props: ImageProps): React.ReactElement {
+/**
+ * Whether the modern Image renders nothing for this source: a remote image
+ * the image config doesn't allow, in production. Unoptimized, inline and
+ * custom-loader sources skip the check, as they do in the modern Image.
+ */
+function isBlockedRemoteImage(src: string, unoptimized: boolean, loader: unknown): boolean {
+  return (
+    !__isDev &&
+    !unoptimized &&
+    !isDataOrBlobUrl(src) &&
+    !loader &&
+    isRemoteUrl(src) &&
+    !validateRemoteUrl(src).allowed
+  );
+}
+
+function LegacyImage(props: ImageProps): React.ReactElement | null {
   const {
     layout: layoutProp,
     objectFit,
@@ -301,6 +317,17 @@ function LegacyImage(props: ImageProps): React.ReactElement {
   // imported image fills in a missing or zero size; otherwise an explicit 0
   // is kept.
   const source = resolveImageSource({ src: props.src });
+  // The main image renders nothing for a blocked source, so neither do its
+  // wrapper and fallback.
+  if (
+    isBlockedRemoteImage(
+      source.src,
+      rest.unoptimized === true || __globallyUnoptimized,
+      rest.loader,
+    )
+  ) {
+    return null;
+  }
   const { wrapperStyle, sizerStyle, sizerSvgUrl } = getLegacyWrapper(
     layout,
     getInt(width || source.width) ?? w,
@@ -397,12 +424,6 @@ function renderNoscriptFallback(
     isLazy = false;
   }
   if (!isLazy && placeholder !== "blur") return null;
-
-  // The main image renders nothing for a remote source that the image config
-  // blocks in production, so neither does its fallback.
-  if (!__isDev && !unoptimized && !loader && isRemoteUrl(src) && !validateRemoteUrl(src).allowed) {
-    return null;
-  }
 
   const attributes = generateLegacyImgAttrs({
     src,
