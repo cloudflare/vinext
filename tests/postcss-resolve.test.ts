@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
+import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import type { ViteDevServer } from "vite-plus";
+import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
 
 describe("resolvePostcssStringPlugins", () => {
   let resolvePostcssStringPlugins: (typeof import("../packages/vinext/src/plugins/postcss.js"))["resolvePostcssStringPlugins"];
@@ -466,4 +469,53 @@ console.log(styles.main, other.other);`,
       await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }, 30000);
+});
+
+// Next.js reads `postcss.config.json` with both bundlers: webpack's findConfig()
+// (packages/next/src/lib/find-config.ts) and Turbopack's PostCSS config search
+// (turbopack/crates/turbopack-node/src/transforms/postcss.rs). Vite's
+// postcss-load-config never looks for that file name.
+describe("postcss.config.json in an App Router dev server", () => {
+  let server: ViteDevServer | undefined;
+  let fixtureDir = "";
+  let html = "";
+  let css = "";
+
+  beforeAll(async () => {
+    fixtureDir = await createIsolatedFixture(
+      path.resolve(import.meta.dirname, "fixtures/app-postcss-config-json"),
+      "vinext-postcss-config-json-",
+      undefined,
+      path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules"),
+    );
+    let baseUrl: string;
+    ({ server, baseUrl } = await startFixtureServer(fixtureDir));
+    html = await (await fetch(`${baseUrl}/`)).text();
+    const hrefs = [
+      ...new Set(
+        Array.from(html.matchAll(/<link\b[^>]*\brel="stylesheet"[^>]*\bhref="([^"]+)"/g), (match) =>
+          match[1]!.replace(/&amp;/g, "&"),
+        ),
+      ),
+    ];
+    const bodies = await Promise.all(
+      hrefs.map(async (href) => (await fetch(new URL(href, baseUrl))).text()),
+    );
+    css = bodies.join("\n");
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+  });
+
+  it("links the global CSS imported from the root layout", () => {
+    expect(html).toContain("Hello");
+    expect(css).toContain(".layout-global-marker");
+  });
+
+  it("runs the object-form plugins from postcss.config.json with their options", () => {
+    expect(css).toContain(".postcss-json-marker");
+    expect(css).toContain("rgb(1, 2, 3)");
+  });
 });

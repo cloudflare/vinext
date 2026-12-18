@@ -2,6 +2,7 @@ import path from "pathslash";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { importExportWithCommonJsFallback } from "../utils/commonjs-loader.js";
+import { parseStaticObjectLiteral } from "./fonts.js";
 
 async function loadPluginExport(resolvedPath: string): Promise<unknown> {
   return importExportWithCommonJsFallback(resolvedPath);
@@ -9,8 +10,13 @@ async function loadPluginExport(resolvedPath: string): Promise<unknown> {
 
 /**
  * PostCSS config file names to search for, in priority order.
- * Matches the same search order as postcss-load-config / lilconfig.
+ * Matches the same search order as postcss-load-config / lilconfig, plus
+ * `postcss.config.json`, which Next.js also reads but postcss-load-config
+ * never searches for. Turbopack searches it last
+ * (turbopack/crates/turbopack-node/src/transforms/postcss.rs).
  */
+const POSTCSS_CONFIG_JSON = "postcss.config.json";
+
 export const POSTCSS_CONFIG_FILES = [
   "postcss.config.js",
   "postcss.config.cjs",
@@ -28,6 +34,7 @@ export const POSTCSS_CONFIG_FILES = [
   ".postcssrc.json",
   ".postcssrc.yaml",
   ".postcssrc.yml",
+  POSTCSS_CONFIG_JSON,
 ];
 
 /**
@@ -45,6 +52,10 @@ export const postcssCache = new Map<string, Promise<{ plugins: unknown[] } | und
  * `{ plugins: ["pkg-name"] }`. Since many Next.js projects use the array
  * form (particularly with Tailwind CSS v4), we detect this case and resolve
  * the string names to actual plugin functions so Vite can use them.
+ *
+ * It also loads `postcss.config.json`, which Next.js reads (webpack's
+ * findConfig() and Turbopack both search for it) but Vite's postcss-load-config
+ * never finds, in either plugin form.
  *
  * Returns the resolved PostCSS config object to inject into Vite's
  * `css.postcss`, or `undefined` if no resolution is needed.
@@ -73,6 +84,10 @@ async function resolvePostcssStringPluginsUncached(
   }
   if (!configPath) {
     return undefined;
+  }
+
+  if (path.basename(configPath) === POSTCSS_CONFIG_JSON) {
+    return loadPostcssConfigJson(projectRoot, configPath);
   }
 
   // Load the config file
@@ -113,29 +128,8 @@ async function resolvePostcssStringPluginsUncached(
     return undefined;
   }
 
-  // Resolve string plugin names to actual plugin functions
-  const req = createRequire(path.join(projectRoot, "package.json"));
   try {
-    const resolved = await Promise.all(
-      config.plugins.filter(Boolean).map(async (plugin: unknown) => {
-        if (typeof plugin === "string") {
-          const resolved = req.resolve(plugin);
-          const fn = await loadPluginExport(resolved);
-          // If the export is a function, call it to get the plugin instance
-          return typeof fn === "function" ? fn() : fn;
-        }
-        // Array tuple form: ["plugin-name", { options }]
-        if (Array.isArray(plugin) && typeof plugin[0] === "string") {
-          const [name, options] = plugin;
-          const resolved = req.resolve(name);
-          const fn = await loadPluginExport(resolved);
-          return typeof fn === "function" ? fn(options) : fn;
-        }
-        // Already a function or plugin object — pass through
-        return plugin;
-      }),
-    );
-    return { plugins: resolved };
+    return { plugins: await loadPostcssPlugins(projectRoot, config.plugins) };
   } catch {
     // A plugin name failed to resolve or load (e.g. it isn't installed at
     // `projectRoot`, or resolves differently than postcss-load-config would).
@@ -150,5 +144,76 @@ async function resolvePostcssStringPluginsUncached(
     // genuine plugin-factory error rather than a resolution miss, Vite's loader
     // re-surfaces it with a clearer message than this opaque build abort.
     return undefined;
+  }
+}
+
+/**
+ * Load array-form PostCSS plugins: a string name, a `[name, options]` tuple,
+ * or an already-loaded plugin, which passes through. Names resolve from the
+ * project root, as Next.js resolves them (`require.resolve(name, { paths: [dir] })`).
+ */
+async function loadPostcssPlugins(projectRoot: string, plugins: unknown[]): Promise<unknown[]> {
+  const req = createRequire(path.join(projectRoot, "package.json"));
+  return Promise.all(
+    plugins.filter(Boolean).map(async (plugin: unknown) => {
+      if (typeof plugin === "string") {
+        const resolved = req.resolve(plugin);
+        const fn = await loadPluginExport(resolved);
+        // If the export is a function, call it to get the plugin instance
+        return typeof fn === "function" ? fn() : fn;
+      }
+      // Array tuple form: ["plugin-name", { options }]
+      if (Array.isArray(plugin) && typeof plugin[0] === "string") {
+        const [name, options] = plugin;
+        const resolved = req.resolve(name);
+        const fn = await loadPluginExport(resolved);
+        return typeof fn === "function" ? fn(options) : fn;
+      }
+      // Already a function or plugin object — pass through
+      return plugin;
+    }),
+  );
+}
+
+/**
+ * Load `postcss.config.json`. Vite never reads this file, so unlike the other
+ * config files there is no fallback: a config that can't be loaded throws,
+ * as it does in Next.js, rather than being silently ignored.
+ *
+ * Next.js parses it as JSON5 (webpack) or JSON with comments (Turbopack), so
+ * comments and trailing commas are accepted. Object-form plugins
+ * (`{ "name": options }`) skip entries whose options are falsy, as Turbopack's
+ * PostCSS transform does (turbopack/crates/turbopack-node/js/src/transforms/postcss.ts).
+ */
+async function loadPostcssConfigJson(
+  projectRoot: string,
+  configPath: string,
+): Promise<{ plugins: unknown[] }> {
+  const config = parseStaticObjectLiteral(fs.readFileSync(configPath, "utf-8"));
+  if (!config) {
+    throw new Error(`[vinext] Failed to parse ${configPath}: expected a JSON object.`);
+  }
+
+  const { plugins } = config;
+  let entries: unknown[];
+  if (Array.isArray(plugins)) {
+    entries = plugins;
+  } else if (plugins && typeof plugins === "object") {
+    entries = Object.entries(plugins)
+      .filter(([, options]) => options)
+      .map(([name, options]) => [name, options === true ? undefined : options]);
+  } else {
+    entries = [];
+  }
+
+  try {
+    return { plugins: await loadPostcssPlugins(projectRoot, entries) };
+  } catch (error) {
+    throw new Error(
+      `[vinext] Failed to load a PostCSS plugin from ${configPath}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { cause: error },
+    );
   }
 }
