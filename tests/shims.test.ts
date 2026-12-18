@@ -6553,7 +6553,24 @@ describe("next/config shim", () => {
   });
 });
 
+// Each test starts with no plain "use cache" store, as a process that hasn't
+// run plain "use cache" yet does: one left by an earlier test would keep its
+// entries.
+function resetUseCacheDefaultKindStore(): void {
+  delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+}
+
+// Tests that read plain "use cache" entries from the memory handler they set
+// make it plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
+function useAsPlainUseCacheStore(handler: object): void {
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
+}
+
 describe("next/cache shim", () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("exports revalidateTag, revalidatePath, unstable_cache", async () => {
     const mod = await import("../packages/vinext/src/shims/cache.js");
     expect(typeof mod.revalidateTag).toBe("function");
@@ -6989,6 +7006,7 @@ describe("next/cache shim", () => {
 
       const handler = new MemoryCacheHandler();
       setCacheHandler(handler);
+      useAsPlainUseCacheStore(handler);
       const set = vi.spyOn(handler, "set");
       const id = `generation-start-${profile ?? "expire"}`;
       const waitUntil: Promise<unknown>[] = [];
@@ -7947,6 +7965,8 @@ async function zeroArgUseCacheKey(id: string): Promise<string> {
 }
 
 describe('"use cache" runtime', () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("runs cache misses in the matching work-unit scope", async () => {
     const { registerCachedFunction, clearPrivateCache } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
@@ -8081,12 +8101,18 @@ describe('"use cache" runtime', () => {
       const { addCollectedRequestTags, getCollectedFetchTags } =
         await import("../packages/vinext/src/shims/fetch-cache.js");
       let callCount = 0;
-      const cached = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        // What a tagged fetch inside the function records.
-        addCollectedRequestTags([`fetch-tag-${callCount + 1}`]);
-        return ++callCount;
-      }, "test:stale-background");
+      const cached = registerCachedFunction(
+        async () => {
+          cacheLife({ revalidate: 1, expire: 60 });
+          // What a tagged fetch inside the function records.
+          addCollectedRequestTags([`fetch-tag-${callCount + 1}`]);
+          return ++callCount;
+          // "remote": a shared handler serves the stale entry, while plain "use
+          // cache" misses past its revalidate time, as Next.js's default handler does.
+        },
+        "test:stale-background",
+        "remote",
+      );
       const waitUntil: Promise<unknown>[] = [];
       const request = () =>
         runWithRequestContext(
@@ -8166,14 +8192,23 @@ describe('"use cache" runtime', () => {
     try {
       let innerCount = 0;
       let outerCount = 0;
-      const inner = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        return `inner-${++innerCount}`;
-      }, "test:stale-nested-inner");
-      const outer = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        return `outer-${++outerCount}:${await inner()}`;
-      }, "test:stale-nested-outer");
+      const inner = registerCachedFunction(
+        async () => {
+          cacheLife({ revalidate: 1, expire: 60 });
+          return `inner-${++innerCount}`;
+          // "remote": plain "use cache" misses past its revalidate time.
+        },
+        "test:stale-nested-inner",
+        "remote",
+      );
+      const outer = registerCachedFunction(
+        async () => {
+          cacheLife({ revalidate: 1, expire: 60 });
+          return `outer-${++outerCount}:${await inner()}`;
+        },
+        "test:stale-nested-outer",
+        "remote",
+      );
       const waitUntil: Promise<unknown>[] = [];
       const request = () =>
         runWithRequestContext(
@@ -8588,10 +8623,15 @@ describe('"use cache" runtime', () => {
       setCacheHandler(handler);
       try {
         let callCount = 0;
-        const cached = registerCachedFunction(async () => {
-          callCount++;
-          return { data: callCount };
-        }, `test:stale-entry-${unstableCacheRevalidation}-${cacheState}`);
+        const cached = registerCachedFunction(
+          async () => {
+            callCount++;
+            return { data: callCount };
+          },
+          `test:stale-entry-${unstableCacheRevalidation}-${cacheState}`,
+          // Plain "use cache" misses past its revalidate time.
+          "remote",
+        );
         await cached();
         for (const entry of (handler as any).store.values()) {
           entry.revalidateAt = Date.now() - 1000;
@@ -8629,6 +8669,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
     try {
       const get = vi.spyOn(handler, "get");
       const set = vi.spyOn(handler, "set");
@@ -8656,10 +8697,15 @@ describe('"use cache" runtime', () => {
     setCacheHandler(handler);
     try {
       let callCount = 0;
-      const cached = registerCachedFunction(async () => {
-        callCount++;
-        return { lang: await getRootParam("lang"), data: callCount };
-      }, "test:stale-entry-root-params");
+      const cached = registerCachedFunction(
+        async () => {
+          callCount++;
+          return { lang: await getRootParam("lang"), data: callCount };
+          // Plain "use cache" misses past its revalidate time.
+        },
+        "test:stale-entry-root-params",
+        "remote",
+      );
       const run = () => runWithRootParamsScope({ lang: "en" }, () => cached() as Promise<unknown>);
       await run();
       expect([...(handler as any).store.keys()]).toHaveLength(2);
@@ -8824,6 +8870,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const fn = async () => {
       cacheTag("my-tag", "another-tag");
@@ -8889,6 +8936,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const inner = registerCachedFunction(async () => {
       cacheTag("inner-tag");
@@ -9099,6 +9147,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const fn = async () => {
       cacheLife("hours"); // revalidate: 3600
@@ -10796,6 +10845,8 @@ describe("buildUseCacheKey logical handler keys", () => {
 });
 
 describe('"use cache" runtime — handler resilience', () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("falls through to fresh execution when handler.get throws, preserving the function's notFound digest", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");

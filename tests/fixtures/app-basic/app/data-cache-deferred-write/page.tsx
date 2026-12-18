@@ -1,7 +1,9 @@
 /**
  * Cache misses whose data cache writes are slow. Like Next.js, which queues
- * them on the work store, unstable_cache and "use cache" return without
- * waiting for the write, and the entries are stored once it finishes.
+ * them on the work store, unstable_cache and "use cache: remote" return without
+ * waiting for the write, and the entries are stored once it finishes. It is
+ * "use cache: remote" because plain "use cache" stays in isolate memory and
+ * never reaches the data cache handler this page slows down.
  * Source: https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/web/spec-extension/unstable-cache.ts
  * Source: https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/use-cache/use-cache-wrapper.ts
  */
@@ -28,7 +30,7 @@ const getUnstableCacheNonce = unstable_cache(
 );
 
 async function getUseCacheNonce(_run: string) {
-  "use cache";
+  "use cache: remote";
   cacheTag(TAG);
   return crypto.randomUUID();
 }

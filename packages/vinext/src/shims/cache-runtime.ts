@@ -27,7 +27,7 @@
 
 import { cache as reactCache } from "react";
 import {
-  getDataCacheHandler,
+  getUseCacheHandler,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -847,8 +847,20 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
       }
 
-      // Shared cache ("use cache" / "use cache: remote")
-      const handler = getDataCacheHandler();
+      // Shared cache: plain "use cache" in this isolate's memory, "use cache:
+      // remote" (and other named kinds) in the configured data cache adapter.
+      const handler = getUseCacheHandler(cacheVariant);
+      // Like Next.js's default "use cache" handler in production, plain "use
+      // cache" treats an entry past its revalidate time as a miss, and doesn't
+      // store an `expire: 0` entry, even in a memory handler it shares with
+      // `unstable_cache` and `fetch` (which keep stale-while-revalidate). So
+      // does "use cache: remote" without an adapter, where it lands in vinext's
+      // own memory handler, as Next's `remote` falls back to that default
+      // handler: the handler decides, as a lazy adapter proxy may resolve to it.
+      const missPastRevalidateCtx =
+        cacheVariant === "" || cacheVariant === "default"
+          ? { missPastRevalidate: true }
+          : { builtInMissPastRevalidate: true };
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
       const coarseCacheKey = cacheKey;
@@ -877,7 +889,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const cacheRead = {};
       if (!_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
         try {
-          existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
+          existing = await handler.get(cacheKey, {
+            kind: "FETCH",
+            softTags,
+            cacheRead,
+            ...missPastRevalidateCtx,
+          });
         } catch (error) {
           console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
         }
@@ -897,7 +914,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         cacheKey = coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, combinedNames);
         if (existing?.cacheState) staleRedirect = existing;
         try {
-          existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
+          existing = await handler.get(cacheKey, {
+            kind: "FETCH",
+            softTags,
+            cacheRead,
+            ...missPastRevalidateCtx,
+          });
         } catch (error) {
           console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
           existing = null;
@@ -972,6 +994,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               tags: ctx.tags,
               timestamp,
               cacheRead,
+              ...missPastRevalidateCtx,
               ...(cacheFunctionInvocation ? { cacheFunctionInvocation } : {}),
               cacheControl: {
                 revalidate: revalidateSeconds,

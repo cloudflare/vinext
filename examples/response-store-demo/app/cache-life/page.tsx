@@ -1,7 +1,7 @@
 import { cacheLife } from "next/cache";
 
 async function getCachedAt(): Promise<string> {
-  "use cache";
+  "use cache: remote";
   cacheLife({ stale: 120, revalidate: 60 });
   return new Date().toISOString();
 }
