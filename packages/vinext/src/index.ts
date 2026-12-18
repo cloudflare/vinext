@@ -10106,16 +10106,16 @@ export const loadServerActionClient = ${
             installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
           }
           // plugin-rsc's preview handler writes the App entry's response as
-          // is. Serve the public file a rewrite reaches through Vite's
-          // build-output middleware, as `vinext start` serves it.
+          // is. Serve the public file a rewrite reaches from the client build
+          // output, as `vinext start` serves it.
+          const { createPreviewStaticFileHost } = await import("./server/prod-server.js");
+          const staticFileHost = await createPreviewStaticFileHost(
+            path.resolve(
+              root,
+              environments.client?.build.outDir ?? path.join(build.outDir, "client"),
+            ),
+          );
           return () => {
-            const previewAssetMiddlewares = server.middlewares.stack
-              .map(({ handle }) => handle)
-              .filter(
-                (handle): handle is import("vite").Connect.NextHandleFunction =>
-                  typeof handle === "function" && handle.name === "viteAssetMiddleware",
-              );
-            const staticFileHost = createViteStaticFileHost(previewAssetMiddlewares);
             server.middlewares.use((req, _res, next) => {
               attachNodeStaticFileHost(req, staticFileHost);
               next();

@@ -134,7 +134,7 @@ import { evaluateStaticPreconditions } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
-import { readStaticFileSignal } from "./static-file-signal.js";
+import { readStaticFileSignal, type NodeStaticFileHost } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
@@ -2528,6 +2528,32 @@ export async function createPagesPreviewHandler(options: {
     prerenderServerDir: options.prerenderServerDir && path.resolve(options.prerenderServerDir),
     compress: false,
   });
+}
+
+/**
+ * Serve the public files that static-file signals name from the client build
+ * output, as `vinext start` serves them. @vitejs/plugin-rsc's preview handler
+ * writes the App entry's response as is, so `vite preview` attaches this to
+ * each request. Compression is left to Vite, as in the Pages preview handler.
+ */
+export async function createPreviewStaticFileHost(clientDir: string): Promise<NodeStaticFileHost> {
+  const resolvedClientDir = path.resolve(clientDir);
+  const staticCache = await StaticFileCache.create(resolvedClientDir);
+  return (req, res, file) =>
+    tryServeStatic(
+      req,
+      res,
+      resolvedClientDir,
+      // The signal is the file's URL pathname, which tryServeStatic decodes.
+      file.urlPathname,
+      false,
+      staticCache,
+      omitHeadersCaseInsensitive(
+        mergeResponseHeaders({}, new Response(null, { headers: file.headers })),
+        OMIT_STATIC_RESPONSE_HEADERS,
+      ),
+      file.status,
+    );
 }
 
 async function createPagesRouterRequestHandler(
