@@ -24,6 +24,10 @@ const HAS_NATIVE_COMMAND_LOCK = supportsNativeCommandLock(viteVersion);
 // would resolve to the workspace's, which parallel test files share. Vite
 // resolves a relative cacheDir against each server's own root.
 const PROJECT_CACHE_DIR = ".vite-cache";
+// A server that runs while another is live on the same root gets its own.
+const NESTED_CACHE_DIR = ".vite-cache-nested";
+// For the configs these tests write, which `vite dev` child processes load.
+const CONFIG_CACHE_DIR = `cacheDir: process.env.VINEXT_TEST_CACHE_DIR ?? ${JSON.stringify(PROJECT_CACHE_DIR)}`;
 const roots: string[] = [];
 let server: ViteDevServer | undefined;
 let child: ChildProcess | undefined;
@@ -129,7 +133,7 @@ describe("Vite dev lifecycle", () => {
       path.join(root, "vite.config.ts"),
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 const unused = vinext();
-export default { plugins: [vinext()] };
+export default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };
 `,
     );
     child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
@@ -158,7 +162,7 @@ export default { plugins: [vinext()] };
       path.join(root, "vite.config.ts"),
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 const unused = vinext();
-export default { root: "app", plugins: [vinext()] };
+export default { ${CONFIG_CACHE_DIR}, root: "app", plugins: [vinext()] };
 `,
     );
     child = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0"], {
@@ -186,7 +190,7 @@ export default { root: "app", plugins: [vinext()] };
       path.join(root, "config/vite.config.ts"),
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 const unused = vinext();
-export default { root: ${JSON.stringify(root)}, plugins: [vinext()] };
+export default { ${CONFIG_CACHE_DIR}, root: ${JSON.stringify(root)}, plugins: [vinext()] };
 `,
     );
     child = spawn(
@@ -218,7 +222,7 @@ export default { root: ${JSON.stringify(root)}, plugins: [vinext()] };
     fs.writeFileSync(
       path.join(root, "second.config.ts"),
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
-export default { plugins: [vinext()] };
+export default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };
 `,
     );
     child = spawn(
@@ -255,9 +259,9 @@ export default { plugins: [vinext()] };
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 const unused = vinext();
-export default { plugins: [
+export default { ${CONFIG_CACHE_DIR}, plugins: [
   { name: "nested-before-vinext", enforce: "pre", async config() {
-    const nested = await createServer({ root: ${JSON.stringify(nestedRoot)}, plugins: [vinext()], logLevel: "silent" });
+    const nested = await createServer({ root: ${JSON.stringify(nestedRoot)}, cacheDir: ${JSON.stringify(PROJECT_CACHE_DIR)}, plugins: [vinext()], logLevel: "silent" });
     try {
       if (nested.config.__vinextDevCliLifecycle) throw new Error("Nested server claimed the CLI lifecycle");
     } finally { await nested.close(); }
@@ -283,7 +287,7 @@ export default { plugins: [
     fs.writeFileSync(
       path.join(nestedRoot, "vite.config.ts"),
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
-export default { plugins: [vinext()] };
+export default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };
 `,
     );
     fs.writeFileSync(
@@ -291,7 +295,7 @@ export default { plugins: [vinext()] };
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 const unused = vinext();
-export default { plugins: [
+export default { ${CONFIG_CACHE_DIR}, plugins: [
   { name: "nested-before-vinext", enforce: "pre", async config() {
     const nested = await createServer({ root: ${JSON.stringify(nestedRoot)}, logLevel: "silent" });
     try {
@@ -317,7 +321,7 @@ export default { plugins: [
     fs.writeFileSync(
       path.join(root, "alternate.config.ts"),
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
-export default { plugins: [vinext()] };
+export default { cacheDir: ${JSON.stringify(NESTED_CACHE_DIR)}, plugins: [vinext()] };
 `,
     );
     fs.writeFileSync(
@@ -325,7 +329,7 @@ export default { plugins: [vinext()] };
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 const unused = vinext();
-export default { plugins: [
+export default { ${CONFIG_CACHE_DIR}, plugins: [
   { name: "nested-before-vinext", enforce: "pre", async config() {
     const nested = await createServer({ root: ${JSON.stringify(root)}, configFile: "alternate.config.ts", logLevel: "silent" });
     try {
@@ -366,11 +370,12 @@ export default { plugins: [
         `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 ${unusedReservation ? "const unused = vinext();" : ""}
-export default { plugins: [
+export default { ${CONFIG_CACHE_DIR}, plugins: [
   { name: "nested-before-vinext", enforce: "pre", config: { order: "pre", async handler(config) {
     if (process.env.VINEXT_NESTED_CONFIG_TEST === "1") return;
     if (config.__vinextDevCliLifecycle) throw new Error("Outer config claimed before the nested config hook");
     process.env.VINEXT_NESTED_CONFIG_TEST = "1";
+    process.env.VINEXT_TEST_CACHE_DIR = ${JSON.stringify(NESTED_CACHE_DIR)};
     try {
       const nested = await createServer(${nestedArgs});
       try {
@@ -378,7 +383,10 @@ export default { plugins: [
         if (!nested.config.plugins.some((plugin) => plugin.name === "vinext:config")) throw new Error("Nested server did not load vinext");
         if (nested.config.server.port !== 5173) throw new Error("Nested server claimed the CLI lifecycle");
       } finally { await nested.close(); }
-    } finally { delete process.env.VINEXT_NESTED_CONFIG_TEST; }
+    } finally {
+      delete process.env.VINEXT_NESTED_CONFIG_TEST;
+      delete process.env.VINEXT_TEST_CACHE_DIR;
+    }
   } } },
   vinext(),
 ] };
@@ -402,12 +410,12 @@ export default { plugins: [
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 const shared = vinext();
-export default { plugins: [
+export default { ${CONFIG_CACHE_DIR}, plugins: [
   { name: "nested-configure-server", enforce: "pre", async configureServer() {
     if (process.env.VINEXT_NESTED_CONFIGURE_TEST === "1") return;
     process.env.VINEXT_NESTED_CONFIGURE_TEST = "1";
     try {
-      const nested = await createServer({ root: ${JSON.stringify(root)}, configFile: false, plugins: shared, logLevel: "silent", server: { middlewareMode: true } });
+      const nested = await createServer({ root: ${JSON.stringify(root)}, configFile: false, cacheDir: ${JSON.stringify(NESTED_CACHE_DIR)}, plugins: shared, logLevel: "silent", server: { middlewareMode: true } });
       try {
         if (nested.config.__vinextDevCliLifecycle) throw new Error("Nested server claimed the CLI lifecycle");
       } finally { await nested.close(); }
@@ -433,13 +441,13 @@ export default { plugins: [
       `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 import fs from "node:fs";
-export default { plugins: [vinext(), {
+export default { ${CONFIG_CACHE_DIR}, plugins: [vinext(), {
   name: "nested-on-close",
   async closeServer() {
     if (process.env.VINEXT_NESTED_CLOSE_TEST === "1") return;
     process.env.VINEXT_NESTED_CLOSE_TEST = "1";
     try {
-      const nested = await createServer({ logLevel: "silent" });
+      const nested = await createServer({ cacheDir: ${JSON.stringify(NESTED_CACHE_DIR)}, logLevel: "silent" });
       try {
         if (nested.config.server.port === 3000) throw new Error("Close hook lost CLI ownership");
       } finally { await nested.close(); }
@@ -468,7 +476,7 @@ export default { plugins: [vinext(), {
 if (process.env.FROM_DOTENV !== "config-time-dotenv") {
   throw new Error("dotenv unavailable in Vite config: " + process.env.FROM_DOTENV);
 }
-export default { plugins: [vinext()] };
+export default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };
 `,
     );
     const dev = startViteDev(root, [root, "--mode", "staging"]);
@@ -485,7 +493,7 @@ export default { plugins: [vinext()] };
 if (process.env.NODE_ENV !== "staging") {
   throw new Error("vite.config saw NODE_ENV=" + process.env.NODE_ENV);
 }
-export default { plugins: [vinext()] };
+export default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };
 `,
     );
     const env = { ...process.env };
@@ -500,7 +508,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     fs.writeFileSync(
       path.join(root, "vite.config.ts"),
-      `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
+      `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };\n`,
     );
     const first = startViteDev(root);
     child = first.proc;
@@ -528,12 +536,15 @@ export default { plugins: [vinext()] };
       const root = createProject();
       fs.writeFileSync(
         path.join(root, "vite.config.ts"),
-        `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
+        `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };\n`,
       );
       const first = startViteDev(root);
       child = first.proc;
       await first.listening;
-      const second = startViteDev(root, ["--bypass-lock"]);
+      const second = startViteDev(root, ["--bypass-lock"], {
+        ...process.env,
+        VINEXT_TEST_CACHE_DIR: NESTED_CACHE_DIR,
+      });
       try {
         await second.listening;
         expect(fs.existsSync(getLockfilePath(root))).toBe(false);
@@ -553,7 +564,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     fs.writeFileSync(
       path.join(root, "vite.config.ts"),
-      `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
+      `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { ${CONFIG_CACHE_DIR}, plugins: [vinext()] };\n`,
     );
     // A lock from before the current boot whose PID now belongs to a live,
     // unrelated process (this test runner).
@@ -664,7 +675,7 @@ export default { plugins: [vinext()] };
       ).toBe(true);
 
       const nested = await createServer({
-        cacheDir: PROJECT_CACHE_DIR,
+        cacheDir: NESTED_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -704,7 +715,7 @@ export default { plugins: [vinext()] };
 
       await server.restart();
       const nested = await createServer({
-        cacheDir: PROJECT_CACHE_DIR,
+        cacheDir: NESTED_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -1068,7 +1079,7 @@ export default { plugins: [vinext()] };
     const outerLock = readLockfile(getLockfilePath(root));
 
     const nested = await createServer({
-      cacheDir: PROJECT_CACHE_DIR,
+      cacheDir: NESTED_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -1104,7 +1115,7 @@ export default { plugins: [vinext()] };
               order: "pre",
               async handler() {
                 nested = await createServer({
-                  cacheDir: PROJECT_CACHE_DIR,
+                  cacheDir: NESTED_CACHE_DIR,
                   root,
                   configFile: false,
                   logLevel: "silent",
