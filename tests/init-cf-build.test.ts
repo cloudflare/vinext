@@ -374,6 +374,73 @@ describe("default cf init build", () => {
   );
 });
 
+describe("legacy Wrangler init for the Pages Router", () => {
+  function listWranglerConfigs(dist: string): string[] {
+    if (!fs.existsSync(dist)) return [];
+    return fs
+      .readdirSync(dist)
+      .filter((entry) => fs.existsSync(path.join(dist, entry, "wrangler.json")))
+      .map((entry) => `dist/${entry}/wrangler.json`);
+  }
+
+  it.each(["none", "static-assets"] as const)(
+    "points the generated start and deploy scripts at the built Wrangler config (CDN cache: %s)",
+    async (cdnCache) => {
+      const fixture = path.resolve(import.meta.dirname, "fixtures/cf-pages-legacy-init");
+      const root = path.join(tempRoot, `cf-pages-legacy-init-${cdnCache}`);
+      fs.cpSync(fixture, root, { recursive: true });
+      // Legacy init installs plugin v1; reuse the workspace fixture's copy.
+      fs.mkdirSync(path.join(root, "node_modules/@cloudflare"), { recursive: true });
+      symlinkDir(
+        path.resolve(
+          import.meta.dirname,
+          "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin",
+        ),
+        path.join(root, "node_modules/@cloudflare/vite-plugin"),
+      );
+
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await init({
+          root,
+          platform: "cloudflare",
+          skipCheck: true,
+          install: false,
+          _today: "2026-09-23",
+          cloudflare: {
+            dataCache: "none",
+            cdnCache,
+            legacyWrangler: true,
+            imageOptimization: "none",
+          },
+        });
+      } finally {
+        log.mockRestore();
+      }
+
+      const build = spawnSync(process.execPath, [VINEXT_CLI, "build"], {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 120_000,
+        env: { ...process.env, CI: "true" },
+      });
+      expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+      const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+      const configPaths = ["start:vinext", "deploy:vinext"].map(
+        (name) => (pkg.scripts[name] as string).match(/--config (\S+)/)?.[1],
+      );
+      // The Worker is named my-app: an unpinned Worker environment would build
+      // to dist/my_app/ while the scripts name dist/server/.
+      expect({ configPaths, emitted: listWranglerConfigs(path.join(root, "dist")) }).toEqual({
+        configPaths: ["dist/server/wrangler.json", "dist/server/wrangler.json"],
+        emitted: ["dist/server/wrangler.json"],
+      });
+    },
+    150_000,
+  );
+});
+
 describe("legacy Wrangler cache migration", () => {
   it("does not keep the default Worker entrypoint cached after switching from Workers Cache to Static Assets", async () => {
     const fixture = path.resolve(import.meta.dirname, "fixtures/cf-app-basic");

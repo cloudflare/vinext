@@ -1,0 +1,9 @@
+{
+  // The Cloudflare plugin names an unpinned Worker environment after the Worker
+  // (my_app), so this name keeps the build from landing in dist/server by chance.
+  "name": "my-app",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "main": "vinext/server/fetch-handler",
+  "assets": { "directory": "dist/client", "not_found_handling": "none", "binding": "ASSETS" },
+}

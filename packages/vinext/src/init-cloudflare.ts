@@ -1687,7 +1687,20 @@ export function generatePagesRouterViteConfig(
   assetsBinding = "ASSETS",
   assetsDirectory = "dist/client",
 ): string {
-  const legacyStaticAssets = options.legacyWrangler && options.cdnCache === "static-assets";
+  // The legacy start and deploy scripts name dist/server/wrangler.json. An
+  // unpinned Worker environment is named after the Worker, and so is its output
+  // directory, so pin the ssr environment to dist/server as App Router's rsc is.
+  const legacy = options.legacyWrangler === true;
+  const environments = [
+    ...(legacy && options.cdnCache === "static-assets"
+      ? [`client: { build: { outDir: ${JSON.stringify(assetsDirectory)} } }`]
+      : []),
+    ...(legacy ? [`ssr: { build: { outDir: "dist/server" } }`] : []),
+  ];
+  const cloudflareOptions = [
+    ...(legacy ? ['viteEnvironment: { name: "ssr" }'] : []),
+    ...(serviceBinding ? ["auxiliaryWorkers: [{ config: responseStoreServiceBinding }]"] : []),
+  ];
   const imports: string[] = [
     `import { defineConfig } from "vite";`,
     `import vinext from "vinext";`,
@@ -1709,7 +1722,7 @@ export function generatePagesRouterViteConfig(
   return `${imports.join("\n")}
 
 export default defineConfig({
-${legacyStaticAssets ? `  environments: { client: { build: { outDir: ${JSON.stringify(assetsDirectory)} } }, ssr: { build: { outDir: "dist/server" } } },\n` : ""}  plugins: [
+${environments.length > 0 ? `  environments: { ${environments.join(", ")} },\n` : ""}  plugins: [
 ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    ${vinextExpression(
     options,
     "vinext",
@@ -1720,7 +1733,7 @@ ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    $
     assetsBinding,
     assetsDirectory,
   ).replace(/\n/g, "\n    ")},
-    cloudflare(${legacyStaticAssets ? '{ viteEnvironment: { name: "ssr" } }' : serviceBinding ? "{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] }" : ""}),
+    cloudflare(${cloudflareOptions.length > 0 ? `{ ${cloudflareOptions.join(", ")} }` : ""}),
   ],${hasCssModules ? cssModulesConfigSource() : ""}
 });
 `;
@@ -2184,10 +2197,56 @@ function endsWithCommaIgnoringWhitespaceAndComments(code: string): boolean {
   return lastToken === ",";
 }
 
-function cloudflarePluginExpression(isAppRouter: boolean, binding: string): string {
-  return isAppRouter
-    ? `${binding}({\n  viteEnvironment: {\n    name: "rsc",\n    childEnvironments: ["ssr"],\n  },\n})`
+function cloudflarePluginExpression(
+  isAppRouter: boolean,
+  binding: string,
+  pinPagesWorkerEnvironment: boolean,
+): string {
+  if (isAppRouter) {
+    return `${binding}({\n  viteEnvironment: {\n    name: "rsc",\n    childEnvironments: ["ssr"],\n  },\n})`;
+  }
+  return pinPagesWorkerEnvironment
+    ? `${binding}({ viteEnvironment: { name: "ssr" } })`
     : `${binding}()`;
+}
+
+/**
+ * Builds the pinned Pages Router Worker environment to dist/server, where the
+ * legacy start and deploy scripts read its generated wrangler.json. Leaves a
+ * config that already sets the directory, or isn't a static object, alone.
+ */
+function ensureLegacyPagesWorkerOutDir(output: MagicString, config: AstObject, code: string): void {
+  const keys = ["environments", "ssr", "build", "outDir"];
+  let object = config;
+  for (let index = 0; index < keys.length; index++) {
+    if (object.properties.some((property) => property.type === "SpreadElement")) return;
+    const property = findProperty(object, keys[index]);
+    if (!property) {
+      const value = keys
+        .slice(index + 1)
+        .reduceRight((inner, key) => `{ ${key}: ${inner} }`, '"dist/server"');
+      const last = object.properties.at(-1) as AstNode | undefined;
+      if (
+        last &&
+        !code.slice(object.start, object.end).includes("\n") &&
+        !endsWithCommaIgnoringWhitespaceAndComments(code.slice(last.end, object.end - 1))
+      ) {
+        output.appendLeft(last.end, `, ${keys[index]}: ${value}`);
+        return;
+      }
+      const indent =
+        code
+          .slice(0, object.start)
+          .split("\n")
+          .at(-1)
+          ?.match(/^[ \t]*/)?.[0] ?? "";
+      insertObjectProperty(output, object, `${indent}  ${keys[index]}: ${value},`, code);
+      return;
+    }
+    const next = unwrapObject(property.value as ESTree.Expression);
+    if (!next) return;
+    object = next;
+  }
 }
 
 /**
@@ -3101,6 +3160,12 @@ export function updateViteConfigForCloudflare(
   const cloudflareBinding = commonJs
     ? ensureNamedRequire(program, output, "@cloudflare/vite-plugin", "cloudflare", cloudflareLocal)
     : ensureNamedImport(program, output, "@cloudflare/vite-plugin", "cloudflare", cloudflareLocal);
+  // Only a cloudflare() call init adds itself: an existing one keeps the output
+  // directory the app's own scripts may already deploy from.
+  const pinPagesWorkerEnvironment =
+    !options.isAppRouter &&
+    cacheOptions.legacyWrangler === true &&
+    !findPluginCall(config, cloudflareBinding);
   ensurePlugins(
     output,
     config,
@@ -3124,12 +3189,17 @@ export function updateViteConfigForCloudflare(
         binding: vinextBinding,
       },
       {
-        expression: cloudflarePluginExpression(options.isAppRouter, cloudflareBinding),
+        expression: cloudflarePluginExpression(
+          options.isAppRouter,
+          cloudflareBinding,
+          pinPagesWorkerEnvironment,
+        ),
         binding: cloudflareBinding,
       },
     ],
     code,
   );
+  if (pinPagesWorkerEnvironment) ensureLegacyPagesWorkerOutDir(output, config, code);
   ensureCloudflareViteEnvironment(output, config, cloudflareBinding, options.isAppRouter, code);
   if (existingVinextCall) {
     if (

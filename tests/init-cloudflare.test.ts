@@ -913,6 +913,74 @@ export default defineConfig({
     expect(output).not.toContain("viteEnvironment");
   });
 
+  describe("legacy Wrangler Pages Router Worker output", () => {
+    const options = {
+      isAppRouter: false,
+      cache: {
+        dataCache: "none",
+        cdnCache: "none",
+        imageOptimization: "none",
+        legacyWrangler: true,
+      } as const,
+    };
+
+    it("builds an added cloudflare() Worker to dist/server, where the legacy scripts look", () => {
+      const input = `import vinext from "vinext";
+export default { plugins: [vinext()] };
+`;
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(output).toContain('environments: { ssr: { build: { outDir: "dist/server" } } }');
+      expect(updateViteConfigForCloudflare("vite.config.ts", output, options)).toBe(output);
+    });
+
+    it("adds the Worker output directory inside existing environment options", () => {
+      const input = `import vinext from "vinext";
+export default {
+  environments: {
+    client: { build: { outDir: "dist/client" } },
+    ssr: { build: { sourcemap: true } },
+  },
+  plugins: [vinext()],
+};
+`;
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+
+      expectValidConfig(output);
+      expect(output.match(/\benvironments\s*:/g)).toHaveLength(1);
+      expect(output).toContain('ssr: { build: { sourcemap: true, outDir: "dist/server" } }');
+      expect(output).toContain('client: { build: { outDir: "dist/client" } }');
+    });
+
+    it("keeps an output directory the config already sets", () => {
+      const input = `import vinext from "vinext";
+export default {
+  environments: { ssr: { build: { outDir: "build/worker" } } },
+  plugins: [vinext()],
+};
+`;
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(output).toContain('outDir: "build/worker"');
+      expect(output).not.toContain("dist/server");
+    });
+
+    it("leaves an existing cloudflare() call and its output directory alone", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+export default { plugins: [vinext(), cloudflare()] };
+`;
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+
+      expect(output).not.toContain("viteEnvironment");
+      expect(output).not.toContain("environments");
+    });
+  });
+
   it("updates a CommonJS Pages Router config", () => {
     const input = `const { defineConfig } = require("vite");
 const vinext = require("vinext");
