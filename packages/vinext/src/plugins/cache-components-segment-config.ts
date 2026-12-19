@@ -40,21 +40,23 @@ function createIncompatibleSegmentConfigMessage(segment: string): string {
   );
 }
 
+type Program = ReturnType<typeof parseProgram>;
+
+function parse(source: string, lang: Parameters<typeof parseProgram>[1]): Program | null {
+  try {
+    return parseProgram(source, lang);
+  } catch {
+    // Syntax errors are reported by the plugins that compile the module.
+    return null;
+  }
+}
+
 /**
  * Returns the route segment config names a module exports that
  * `cacheComponents` rejects, in source order. Like Next.js, it reads exported
  * function and variable declarations and the local name of export specifiers.
  */
-function findIncompatibleSegmentConfigExports(source: string, id: string): string[] {
-  let ast;
-  try {
-    // The compiled module: MDX and other extensions arrive as JavaScript.
-    ast = parseProgram(source, { lang: scriptParserLanguage(id) ?? "jsx" });
-  } catch {
-    // Syntax errors are reported by the plugins that compile the module.
-    return [];
-  }
-
+function findIncompatibleSegmentConfigExports(ast: Program): string[] {
   const found = new Set<string>();
   const collect = (name: string | null): void => {
     if (name && INCOMPATIBLE_SEGMENT_CONFIG.has(name)) found.add(name);
@@ -82,8 +84,39 @@ function findIncompatibleSegmentConfigExports(source: string, id: string): strin
   return [...found];
 }
 
-export function validateCacheComponentsSegmentConfig(source: string, id: string): void {
-  const exports = findIncompatibleSegmentConfigExports(source, id);
+function throwIfIncompatible(ast: Program): void {
+  const exports = findIncompatibleSegmentConfigExports(ast);
   if (exports.length === 0) return;
   throw new Error(exports.map(createIncompatibleSegmentConfigMessage).join("\n"));
+}
+
+function hasUseClientDirective(ast: Program): boolean {
+  for (const statement of ast.body) {
+    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {
+      return false;
+    }
+    if (statement.directive === "use client") return true;
+  }
+  return false;
+}
+
+/**
+ * Validates a `"use client"` entry on its source, before the RSC plugin turns
+ * it into client reference proxies that rename its exports: Next.js checks the
+ * client module itself. Returns whether the module is a `"use client"` entry,
+ * which the check on compiled output then skips.
+ */
+export function validateCacheComponentsClientEntry(source: string, id: string): boolean {
+  const lang = scriptParserLanguage(id);
+  if (!lang) return false;
+  const ast = parse(source, { lang });
+  if (!ast || !hasUseClientDirective(ast)) return false;
+  throwIfIncompatible(ast);
+  return true;
+}
+
+/** Validates the compiled entry: MDX and other extensions arrive as JavaScript. */
+export function validateCacheComponentsSegmentConfig(source: string, id: string): void {
+  const ast = parse(source, { lang: scriptParserLanguage(id) ?? "jsx" });
+  if (ast) throwIfIncompatible(ast);
 }

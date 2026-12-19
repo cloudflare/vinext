@@ -49,6 +49,8 @@ const CASES = [
   { dir: "export-specifier", file: "page.tsx", exportNames: ["dynamicParams"] },
   { dir: "reexport", file: "page.tsx", exportNames: ["revalidate"] },
   { dir: "escaped-identifier", file: "page.tsx", exportNames: ["revalidate"] },
+  // A "use client" entry is checked on its source, by the local name.
+  { dir: "client-config-as-other", file: "page.tsx", exportNames: ["runtime"] },
   // Compiled by the @mdx-js/rollup plugin vinext adds, before the check runs.
   { dir: "mdx-page", file: "page.mdx", exportNames: ["revalidate"] },
 ];
@@ -154,7 +156,8 @@ describe("cacheComponents rejects incompatible route segment config", () => {
   }, 120_000);
 
   it("builds an app whose entries export none of them", async () => {
-    // app/_lib exports `dynamic` and `revalidate`, but it is not an entry.
+    // app/_lib exports `dynamic` and `revalidate`, but it is not an entry, and
+    // app/client-export-as-config's "use client" page exports `value as runtime`.
     const root = await isolate(null);
     try {
       expect(await build(root)).toBeUndefined();

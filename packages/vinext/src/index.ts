@@ -311,6 +311,7 @@ import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-mo
 import {
   CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
   createAppEntryFileRegex,
+  validateCacheComponentsClientEntry,
   validateCacheComponentsSegmentConfig,
 } from "./plugins/cache-components-segment-config.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
@@ -2535,6 +2536,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     pageTransformCanonicalPaths.set(modulePath, canonicalPath);
     return canonicalPath;
   };
+  // "use client" App Router entries the cacheComponents segment config check
+  // validated on their source.
+  const cacheComponentsClientEntries = new Set<string>();
+  const isCacheComponentsAppEntry = (
+    environmentName: string | undefined,
+    modulePath: string,
+  ): boolean =>
+    !!nextConfig?.cacheComponents &&
+    hasAppDir &&
+    environmentName === "rsc" &&
+    appEntryFileRegex.test(modulePath) &&
+    canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
@@ -8970,10 +8983,30 @@ export const loadServerActionClient = ${
       },
     },
     // Next.js's RSC transform rejects the route segment configs that
-    // `cacheComponents` replaces, in dev and build. As Next.js's check runs
-    // after the MDX loader, this runs after every other transform (TypeScript,
-    // any MDX plugin and its recma plugins) on every App Router entry outside
-    // node_modules: the RSC environment loads them all.
+    // `cacheComponents` replaces, in dev and build, on every App Router entry
+    // outside node_modules: the RSC environment loads them all. Next.js checks
+    // a "use client" entry on its own source, so that runs first, before the
+    // RSC plugin replaces its exports with client reference proxies.
+    {
+      name: "vinext:validate-cache-components-client-entries",
+      enforce: "pre",
+      transform: {
+        filter: { id: { exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/] } },
+        handler(code, id) {
+          const modulePath = stripViteModuleQuery(id);
+          if (!isCacheComponentsAppEntry(this.environment?.name, modulePath)) return null;
+          if (code.includes("use client") && validateCacheComponentsClientEntry(code, modulePath)) {
+            cacheComponentsClientEntries.add(modulePath);
+          } else {
+            cacheComponentsClientEntries.delete(modulePath);
+          }
+          return null;
+        },
+      },
+    },
+    // Every other entry is checked on its compiled output, after every other
+    // transform (TypeScript, any MDX plugin and its recma plugins), as
+    // Next.js's check runs after the MDX loader.
     {
       name: "vinext:validate-cache-components-segment-config",
       enforce: "post",
@@ -8983,12 +9016,9 @@ export const loadServerActionClient = ${
           code: CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
         },
         handler(code, id) {
-          if (!nextConfig?.cacheComponents || !hasAppDir) return null;
-          if (this.environment?.name !== "rsc") return null;
           const modulePath = stripViteModuleQuery(id);
-          if (!appEntryFileRegex.test(modulePath)) return null;
-          const canonicalId = canonicalizePageTransformPath(modulePath);
-          if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
+          if (!isCacheComponentsAppEntry(this.environment?.name, modulePath)) return null;
+          if (cacheComponentsClientEntries.has(modulePath)) return null;
           validateCacheComponentsSegmentConfig(code, modulePath);
           return null;
         },
