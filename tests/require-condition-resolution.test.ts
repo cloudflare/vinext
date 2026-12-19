@@ -15,18 +15,19 @@ type TestResolve = (
   importer: string,
   isRequire: boolean,
 ) => Promise<string | undefined>;
-type TestFilter = (id: string) => boolean | undefined;
+type TestFilter = (id: string, code: string) => boolean | undefined;
 
 function createPlugin(
   resolve: TestResolve,
   filter: TestFilter = (id) => (isConditionalRequireScriptModuleId(id) ? true : undefined),
+  onRewrite?: Parameters<typeof createRequireConditionResolutionPlugin>[2],
 ) {
   const createResolver = vi.fn(
     (_config: unknown, options?: { isRequire?: boolean }) =>
       (_environment: unknown, specifier: string, importer?: string) =>
         resolve(specifier, importer ?? "", options?.isRequire === true),
   );
-  const plugin = createRequireConditionResolutionPlugin(createResolver as never, filter);
+  const plugin = createRequireConditionResolutionPlugin(createResolver as never, filter, onRewrite);
   const configResolved = plugin.configResolved;
   if (typeof configResolved !== "function") throw new Error("missing configResolved hook");
   void configResolved.call({} as never, {} as never);
@@ -100,13 +101,53 @@ describe("vinext:require-condition-resolution", () => {
       );
       const transform = createTransform(resolve, filter);
 
-      expect(
-        await transform(`module.exports = require("library");`, `/app/config.${extension}`),
-      ).toBeNull();
-      expect(filter).toHaveBeenCalledWith(`/app/config.${extension}`);
+      const code = `module.exports = require("library");`;
+      expect(await transform(code, `/app/config.${extension}`)).toBeNull();
+      expect(filter).toHaveBeenCalledWith(`/app/config.${extension}`, code, expect.anything());
       expect(resolve).not.toHaveBeenCalled();
     },
   );
+
+  // The CommonJS transform also converts dependency modules it recognizes from
+  // their source (CommonJS "use client" modules), so the filter gets the code.
+  it("pre-resolves dependency modules the filter accepts from their source", async () => {
+    const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire ? "/app/node_modules/library/index.cjs" : "/app/node_modules/library/index.mjs",
+    );
+    const id = "/app/node_modules/client-package/client.js";
+    const filter = vi.fn((_id: string, code: string) =>
+      code.includes("use client") ? true : undefined,
+    );
+    const transform = createTransform(resolve, filter);
+
+    expect(await transform(`exports.Library = require("library");`, id)).toBeNull();
+    const result = await transform(
+      `"use strict";\n'use client';\nexports.Library = require("library");`,
+      id,
+    );
+    expect(result?.code).toContain(
+      'require("/app/node_modules/library/index.cjs.vinext-require.js")',
+    );
+  });
+
+  // vinext hands the filter's classification of a module on to the CommonJS
+  // transform, which then sees the rewritten code.
+  it("reports the code it rewrites and what it rewrote it to", async () => {
+    const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire ? "/app/node_modules/library/index.cjs" : "/app/node_modules/library/index.mjs",
+    );
+    const onRewrite = vi.fn();
+    const transform = getTransform(createPlugin(resolve, () => true, onRewrite));
+    const id = "/app/node_modules/client-package/client.js";
+
+    expect(await transform(`exports.Path = require("node:path");`, id)).toBeNull();
+    expect(onRewrite).not.toHaveBeenCalled();
+
+    const code = `"use strict";\n'use client';\nexports.Library = require("library");`;
+    const result = await transform(code, `${id}?v=1`);
+    expect(onRewrite).toHaveBeenCalledOnce();
+    expect(onRewrite).toHaveBeenCalledWith(id, expect.anything(), code, result?.code);
+  });
 
   it("resolves import and require branches independently", async () => {
     const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
