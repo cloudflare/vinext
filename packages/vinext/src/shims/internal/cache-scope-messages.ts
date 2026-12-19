@@ -36,25 +36,25 @@ function routePrefix(route: string | undefined): string {
 
 // Request data accessed in caches
 
-export function createCookiesInUseCacheError(route: string | undefined): Error {
+function createCookiesInUseCacheError(route: string | undefined): Error {
   return new Error(
     `${routePrefix(route)}\`cookies()\` can't be read inside \`"use cache"\`. Read it outside the cached function and pass what you need as an argument.\nLearn more: ${NEXT_REQUEST_IN_USE_CACHE}`,
   );
 }
 
-export function createCookiesInUnstableCacheError(route: string | undefined): Error {
+function createCookiesInUnstableCacheError(route: string | undefined): Error {
   return new Error(
     `${routePrefix(route)}\`cookies()\` can't be read inside \`unstable_cache()\`. Read it outside the cached function and pass what you need as an argument.\nLearn more: ${UNSTABLE_CACHE_API_DOCS}`,
   );
 }
 
-export function createHeadersInUseCacheError(route: string | undefined): Error {
+function createHeadersInUseCacheError(route: string | undefined): Error {
   return new Error(
     `${routePrefix(route)}\`headers()\` can't be read inside \`"use cache"\`. Read it outside the cached function and pass what you need as an argument.\nLearn more: ${NEXT_REQUEST_IN_USE_CACHE}`,
   );
 }
 
-export function createHeadersInUnstableCacheError(route: string | undefined): Error {
+function createHeadersInUnstableCacheError(route: string | undefined): Error {
   return new Error(
     `${routePrefix(route)}\`headers()\` can't be read inside \`unstable_cache()\`. Read it outside the cached function and pass what you need as an argument.\nLearn more: ${UNSTABLE_CACHE_API_DOCS}`,
   );
@@ -66,19 +66,19 @@ export function createSearchParamsInUseCacheError(route: string | undefined): Er
   );
 }
 
-export function createConnectionInPublicUseCacheError(route: string | undefined): Error {
+function createConnectionInPublicUseCacheError(route: string | undefined): Error {
   return new Error(
     `${routePrefix(route)}\`connection()\` can't be called inside \`"use cache"\` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: ${NEXT_REQUEST_IN_USE_CACHE}`,
   );
 }
 
-export function createConnectionInPrivateUseCacheError(route: string | undefined): Error {
+function createConnectionInPrivateUseCacheError(route: string | undefined): Error {
   return new Error(
     `${routePrefix(route)}\`connection()\` can't be called inside \`"use cache: private"\` because private cached functions may run during prefetching, without a navigation request. Call it outside the cached function.\nLearn more: ${USE_CACHE_PRIVATE_API_DOCS}`,
   );
 }
 
-export function createConnectionInUnstableCacheError(route: string | undefined): Error {
+function createConnectionInUnstableCacheError(route: string | undefined): Error {
   return new Error(
     `${routePrefix(route)}\`connection()\` can't be called inside \`unstable_cache()\` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: ${UNSTABLE_CACHE_API_DOCS}`,
   );
@@ -109,7 +109,7 @@ export function createRouteHandlerRequestInUnstableCacheError(
  * `"use cache"` or `"use cache: private"`. Reading `draftMode()` is fine
  * inside a cached function, but toggling it is not.
  */
-export function createDraftModeMutationInUseCacheError(
+function createDraftModeMutationInUseCacheError(
   route: string | undefined,
   expression: string,
 ): Error {
@@ -118,7 +118,7 @@ export function createDraftModeMutationInUseCacheError(
   );
 }
 
-export function createDraftModeMutationInUnstableCacheError(
+function createDraftModeMutationInUnstableCacheError(
   route: string | undefined,
   expression: string,
 ): Error {

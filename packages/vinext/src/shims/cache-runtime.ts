@@ -2069,7 +2069,6 @@ function makeErroringPageSearchParams(): Promise<Record<string, never>> {
   // after it escapes the cache function.
   const cacheContext = cacheContextStorage.getStore() ?? null;
   const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
-  const route = requestContext ? getCacheScopeRoute(requestContext) : getCacheScopeRoute();
   const promise = Promise.resolve({});
   return new Proxy(promise, {
     get(target, prop, receiver) {
@@ -2078,7 +2077,10 @@ function makeErroringPageSearchParams(): Promise<Record<string, never>> {
         typeof prop === "string" &&
         (prop === "then" || !isNextWellKnownProperty(prop))
       ) {
-        const error = createSearchParamsInUseCacheError(route);
+        // Like Next.js, which reads the route from the workStore it closed over.
+        const error = createSearchParamsInUseCacheError(
+          getCacheScopeRoute(requestContext ?? undefined),
+        );
         if (cacheContext) cacheContext.invalidDynamicUsageError ??= error;
         // A cache the value escaped into must not store a result either.
         const activeCacheContext = cacheContextStorage.getStore();
