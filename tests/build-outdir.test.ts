@@ -696,6 +696,7 @@ describe("build.outDir", () => {
 
     const server = await createServer({
       root: fixtureDir,
+      cacheDir: path.join(fixtureDir, ".vite-cache"),
       configFile: false,
       plugins: [
         vinext({ appDir: fixtureDir }),

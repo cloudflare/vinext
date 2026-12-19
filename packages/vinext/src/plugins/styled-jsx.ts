@@ -278,7 +278,9 @@ export function createStyledJsxPlugin(
         let resolvedFromNext: string | undefined;
         try {
           resolvedFromNext = getNextRequire()?.resolve(source);
-        } catch {}
+        } catch {
+          // Not resolvable from Next.js; try the project below.
+        }
         if (resolvedFromNext) {
           // The dev module runner evaluates the modules it inlines as ESM, so
           // it can't run styled-jsx's CommonJS files. A server environment

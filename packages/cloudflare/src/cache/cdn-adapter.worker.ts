@@ -253,7 +253,7 @@ function getResponseStageBinding(
   // route metadata objects intentionally use null prototypes, which are valid
   // in-process but are not supported by Workers RPC serialization. Normalize
   // the transport contract to plain JSON data at the adapter boundary.
-  const props = JSON.parse(serializedInvocation) as CloudflareResponseStageInvocation;
+  const props: unknown = JSON.parse(serializedInvocation);
   const target = (binding as StageBindingFactory)({ props });
   return hasFetch(target) ? target : null;
 }

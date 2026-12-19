@@ -12,6 +12,7 @@ import {
   buildAppFixture,
   startFixtureServer,
   fetchHtml,
+  testCacheDir,
 } from "./helpers.js";
 import vinext from "../packages/vinext/src/index.js";
 
@@ -179,6 +180,8 @@ describe("CJS interop (Pages Router)", () => {
   it("transforms project source that resembles a Nitro service output path", async () => {
     const nitroServer = await createServer({
       root: PAGES_FIXTURE_DIR,
+      // The describe's fixture server on the same root is still live.
+      cacheDir: testCacheDir(PAGES_FIXTURE_DIR, "nitro"),
       configFile: false,
       plugins: [vinext({ appDir: PAGES_FIXTURE_DIR })],
       environments: { nitro: { consumer: "server" } },

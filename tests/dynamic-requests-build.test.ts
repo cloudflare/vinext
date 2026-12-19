@@ -11,6 +11,7 @@ import {
   _transformVeryDynamicRequests,
   createIgnoreDynamicRequestsPlugin,
 } from "../packages/vinext/src/plugins/ignore-dynamic-requests.js";
+import { testCacheDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -982,6 +983,7 @@ require(String.fromCharCode(...codeUnits));`,
       writeAppFixture(root);
       const server = await createServer({
         root,
+        cacheDir: testCacheDir(root),
         configFile: false,
         logLevel: "silent",
         plugins: [vinext({ appDir: root })],

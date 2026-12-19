@@ -463,29 +463,18 @@ describe("generic HTTP multi-stage transport", () => {
     ]);
   });
 
-  it("resolves config header collisions with response-stage Route Handlers by runtime", async () => {
-    const results = [];
-    for (const pathname of ["/api/config-header-collision", "/api/config-header-collision/edge"]) {
-      const res = await fetch(`${requestServer.origin}${pathname}`);
-      await res.text();
-      results.push({
-        pathname,
-        collision: res.headers.get("x-config-collision"),
-        challenge: res.headers.get("www-authenticate"),
-      });
-    }
-    expect(results).toEqual([
-      {
-        pathname: "/api/config-header-collision",
-        collision: "config",
-        challenge: "Bearer realm=config, Basic realm=handler",
-      },
-      {
-        pathname: "/api/config-header-collision/edge",
-        collision: "config, handler",
-        challenge: "Bearer realm=config, Basic realm=handler",
-      },
-    ]);
+  // The fixture enables cacheComponents, which rejects `runtime = "edge"`, so
+  // only the Node.js runtime's collision rules are covered here.
+  it("resolves config header collisions with a response-stage Route Handler", async () => {
+    const res = await fetch(`${requestServer.origin}/api/config-header-collision`);
+    await res.text();
+    expect({
+      collision: res.headers.get("x-config-collision"),
+      challenge: res.headers.get("www-authenticate"),
+    }).toEqual({
+      collision: "config",
+      challenge: "Bearer realm=config, Basic realm=handler",
+    });
   });
 
   it("clears stale shared-cache policy when an admitted response becomes private", () => {

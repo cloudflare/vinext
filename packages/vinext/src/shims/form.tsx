@@ -499,4 +499,9 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
   );
 });
 
+// `next/form` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/form.js), so a CommonJS dependency's
+// `__importDefault(require("next/form")).default` is the component.
+export const __esModule = true;
+
 export default Form;
