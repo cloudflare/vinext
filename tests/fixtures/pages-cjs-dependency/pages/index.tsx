@@ -13,6 +13,7 @@ import nestedDefault from "cjs-nested-default";
 import esModuleDefault, { named as esModuleNamed } from "cjs-es-module";
 import { named as getterNamed, reads as getterDefaultReads } from "cjs-es-module-getter";
 import liveDefault, { setDefault } from "cjs-es-module-live";
+import { fromB as esmCycleFromB } from "cjs-esm-cycle";
 import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
 import { condition, file, requireOnly, localCondition, extensionless } from "cjs-require-condition";
@@ -61,6 +62,7 @@ export default function HomePage() {
       <p id="es-module-getter">
         es module getter: {getterNamed} {getterDefaultReads()} {liveDefault}
       </p>
+      <p id="esm-cycle">esm cycle: {String(esmCycleFromB)}</p>
       <p id="dirname">dirname: {directory}</p>
       <p id="suffixed-file">suffixed file: {suffixedFile}</p>
       <p id="lazy-require">

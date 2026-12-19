@@ -86,6 +86,10 @@ describe("Pages Router dev SSR with a CommonJS dependency in a Pages-only app (#
     );
   });
 
+  it("gives an ES module importing a running __esModule module its default set so far", () => {
+    expect(html).toMatch(/<p id="esm-cycle">esm cycle: (<!-- -->)?a-default<\/p>/);
+  });
+
   it("gives a dependency reading __dirname its own directory", () => {
     expect(html).toMatch(/<p id="dirname">dirname: (<!-- -->)?cjs-dirname<\/p>/);
   });

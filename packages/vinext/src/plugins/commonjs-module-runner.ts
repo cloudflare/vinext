@@ -97,7 +97,9 @@ const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "obj
 // through a getter (`createGetter(raw, key)`). So it is a getter here too, read
 // only when an importer reads the default: a getter-backed `default` isn't
 // invoked while the module initializes, or for a named-only import, and a
-// later change to it shows through.
+// later change to it shows through. Registered ahead of the module's code, so
+// an ES module that imports it back while it runs (a cycle through `require`)
+// reads the default set so far.
 const DEFAULT_EXPORT = `((e) => ((typeof e === "object" && e !== null) || typeof e === "function") && e.__esModule && "default" in e ? e.default : e)(module.exports)`;
 
 // The module also exports its whole `module.exports` under the name
@@ -109,7 +111,6 @@ const moduleRunnerFooter = (moduleExportsBinding: string): string => `
 ;${moduleExportsBinding} = module.exports;
 ${SSR_EXPORT_ALL_KEY}(module.exports);
 ${SSR_EXPORT_ALL_KEY}(${OWN_PROPERTY_NAMES_VIEW});
-${SSR_EXPORT_NAME_KEY}("default", () => ${DEFAULT_EXPORT});
 export { ${moduleExportsBinding} as "module.exports" };
 `;
 
@@ -223,7 +224,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   };
   for (const statement of ast.body) visit(statement, true);
 
-  let prelude = `const module = { exports: {} };\nvar ${moduleExportsBinding} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n`;
+  let prelude = `const module = { exports: {} };\nvar ${moduleExportsBinding} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n${SSR_EXPORT_NAME_KEY}("default", () => ${DEFAULT_EXPORT});\n`;
   if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.
