@@ -954,12 +954,9 @@ function commonjsTransformFilter(
   transformProjectLocalCommonJs = false,
   transformBundledDependencies = false,
   isBundledCommonJsDependency: (id: string) => boolean = () => false,
-  // A synthetic `require`-condition target is CommonJS when the file it loads
-  // is, by its extension and package scope. An ES module target stays ESM.
-  isCommonJsRequireTarget: (id: string) => boolean = () => true,
 ): boolean | undefined {
   const cleanId = toSlash(stripViteModuleQuery(id));
-  if (isConditionalRequireScriptModuleId(cleanId)) return isCommonJsRequireTarget(cleanId);
+  if (isConditionalRequireScriptModuleId(cleanId)) return true;
   if (transformBundledDependencies && isBundledCommonJsDependency(cleanId)) return true;
   if (/\.c[jt]s$/i.test(cleanId) && !cleanId.includes("node_modules")) {
     return transformProjectLocalCommonJs;
@@ -2948,7 +2945,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         transformProjectLocalCommonJs,
         transformBundledCommonJsDependencies,
         importMetaUrlCapability.isBundledCommonJsDependencyId,
-        importMetaUrlCapability.isCommonJsModuleFile,
       );
     },
   });
@@ -2962,9 +2958,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // the converted ESM. A synthetic `require`-condition target has the format
   // of the file it loads (`isBundledCommonJsDependencyId` classifies that
   // file), so a `require` condition pointing at an ES module stays ESM.
+  const convertsCommonJsInEnvironment = (environment: Environment): boolean =>
+    environment.mode === "dev" &&
+    runsOnModuleRunner(environment) &&
+    !(hasAppDir && (!hasPagesDir || environment.name === "rsc"));
   const convertsCommonJsOnModuleRunner = (environment: Environment, id: string): boolean => {
-    if (environment.mode !== "dev" || !runsOnModuleRunner(environment)) return false;
-    if (hasAppDir && (!hasPagesDir || environment.name === "rsc")) return false;
+    if (!convertsCommonJsInEnvironment(environment)) return false;
     return (
       !isPathInside(__dirname, toSlash(stripViteModuleQuery(id))) &&
       importMetaUrlCapability.isBundledCommonJsDependencyId(id)
@@ -2993,14 +2992,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
 
       // vinext:commonjs-module-runner already converted this dependency.
       if (code.includes(COMMONJS_MODULE_RUNNER_MARKER)) return null;
-      // It owns synthetic `require`-condition targets in this environment. One
-      // it left unconverted doesn't parse as CommonJS (it has ESM syntax), so
-      // Node's syntax detection loads it as an ES module, where `require`
-      // isn't defined: vite-plugin-commonjs mustn't turn its guarded
-      // `require` calls into imports either.
+      // It owns synthetic `require`-condition targets in the environments it
+      // converts in. One it left unconverted is an ES module: by its extension
+      // or package scope, or because it doesn't parse as CommonJS (it has ESM
+      // syntax, so Node's syntax detection loads it as an ES module). Either
+      // way `require` and `module` aren't defined in it, and
+      // vite-plugin-commonjs mustn't rewrite it as CommonJS.
       if (
         isConditionalRequireScriptModuleId(normalizedId) &&
-        convertsCommonJsOnModuleRunner(this.environment, id)
+        convertsCommonJsInEnvironment(this.environment)
       ) {
         return null;
       }
@@ -3031,7 +3031,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         projectLocal && isDev,
         bundledDependency,
         importMetaUrlCapability.isBundledCommonJsDependencyId,
-        importMetaUrlCapability.isCommonJsModuleFile,
       );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
@@ -3383,17 +3382,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // outside the root).
     createRequireConditionResolutionPlugin(
       createIdResolver,
-      (id, environment) =>
-        convertsCommonJsOnModuleRunner(environment, id)
-          ? true
-          : commonjsTransformFilter(
-              id,
-              false,
-              false,
-              undefined,
-              importMetaUrlCapability.isCommonJsModuleFile,
-            ),
+      (id, environment) => {
+        if (convertsCommonJsOnModuleRunner(environment, id)) return true;
+        // A synthetic target it leaves unconverted stays an ES module, whose
+        // `require` calls nothing turns into imports.
+        if (
+          convertsCommonJsInEnvironment(environment) &&
+          isConditionalRequireScriptModuleId(toSlash(stripViteModuleQuery(id)))
+        ) {
+          return false;
+        }
+        return commonjsTransformFilter(id, false, false);
+      },
       conditionalRequireTargets,
+      // A failing resolution throws where the `require()` runs only in the
+      // modules vinext:commonjs-module-runner converts, as Node's `require`
+      // does. Elsewhere it fails the transform, as before.
+      (id, environment) => convertsCommonJsOnModuleRunner(environment, id),
     ),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)

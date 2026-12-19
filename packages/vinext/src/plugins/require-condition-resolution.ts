@@ -221,6 +221,10 @@ export function createRequireConditionResolutionPlugin(
   // Vite reuses this plugin instance across its RSC, SSR, and client
   // environments, so the synthetic identity has to resolve in each graph.
   virtualTargets: ConditionalRequireTargets = createConditionalRequireTargets(),
+  // Modules whose failing `require()` resolutions are deferred to where the
+  // call runs (see `failedRequires`). In any other module a resolution error
+  // fails the transform.
+  defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
 ): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`
   // condition) points at a module that throws the resolution error when it is
@@ -292,22 +296,27 @@ export function createRequireConditionResolutionPlugin(
         const requires = collectLiteralRequires(code, id);
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 
+        const defersErrors = defersResolutionErrors(cleanId, this.environment);
         const output = new MagicString(code);
         let changed = false;
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
         for (const { argument, specifier } of requires) {
-          // An import branch that doesn't resolve is absent: an exports map
-          // with only a `require` condition throws on the import side. A
-          // require-side error stays an error where the `require()` runs, as
-          // Node's `require` throws, rather than falling back to the import
-          // branch.
+          // Where errors are deferred, an import branch that doesn't resolve
+          // is absent: an exports map with only a `require` condition throws
+          // on the import side. A require-side error stays an error where the
+          // `require()` runs, as Node's `require` throws, rather than falling
+          // back to the import branch.
           const [requireResult, importResolution] = await Promise.all([
-            resolveRequire(this.environment, specifier, id).then(
-              (resolved) => ({ resolved }),
-              (error: unknown) => ({ error }),
-            ),
-            resolveImport(this.environment, specifier, id).catch(() => undefined),
+            defersErrors
+              ? resolveRequire(this.environment, specifier, id).then(
+                  (resolved) => ({ resolved }),
+                  (error: unknown) => ({ error }),
+                )
+              : resolveRequire(this.environment, specifier, id).then((resolved) => ({ resolved })),
+            defersErrors
+              ? resolveImport(this.environment, specifier, id).catch(() => undefined)
+              : resolveImport(this.environment, specifier, id),
           ]);
           if ("error" in requireResult) {
             const { error } = requireResult;
