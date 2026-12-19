@@ -82,6 +82,52 @@ describe("vinext:server-asset-urls import placement", () => {
   });
 });
 
+// Only the global constructors: as with webpack's `new URL()` handling in
+// Next.js's edge compiler, a module's own binding of the name is left alone.
+describe("vinext:server-asset-urls global constructors", () => {
+  async function transformOrNull(code: string): Promise<string | null> {
+    const plugin: Plugin = createServerAssetUrlsPlugin({
+      fetchCacheModule: "/fetch-cache.js",
+      hasEdgeRuntimeRoutes: () => true,
+    });
+    const result = await unwrapHook(plugin.transform).call(
+      { resolve: async () => null, environment: undefined },
+      code,
+      MODULE_ID,
+    );
+    return result?.code ?? null;
+  }
+
+  it.each([
+    [
+      "an imported URL",
+      `import { URL } from "./url.js";\nexport const url = ${ASSET_EXPRESSION};\n`,
+    ],
+    ["a URL class", `class URL {}\nexport const url = ${ASSET_EXPRESSION};\n`],
+    ["a URL parameter", `export function make(URL) {\n  return ${ASSET_EXPRESSION};\n}\n`],
+  ])("leaves the expression alone with %s in scope", async (_name, code) => {
+    expect(await transformOrNull(code)).toBeNull();
+  });
+
+  it("rewrites the global URL next to a shadowed one in another scope", async () => {
+    const code = await transformOrNull(
+      `function make(URL) {\n  return ${ASSET_EXPRESSION};\n}\nexport const url = ${ASSET_EXPRESSION};\n`,
+    );
+    expect(code).toContain(`return ${ASSET_EXPRESSION};`);
+    expect(code).toContain("export const url = new URL(__vinext_server_asset_0);");
+  });
+
+  it("skips the entry URL of the global Worker only", async () => {
+    expect(
+      await transformOrNull(`export const worker = new Worker(${ASSET_EXPRESSION});\n`),
+    ).toBeNull();
+    const code = await transformOrNull(
+      `import { Worker } from "./worker.js";\nexport const worker = new Worker(${ASSET_EXPRESSION});\n`,
+    );
+    expect(code).toContain("new Worker(new URL(__vinext_server_asset_0))");
+  });
+});
+
 describe("vinext:server-asset-urls edge gate", () => {
   function appliesTo(hasEdge: boolean, consumer: "server" | "client"): boolean {
     let scans = 0;
@@ -158,6 +204,29 @@ describe("edge runtime detection", () => {
         middlewarePath: null,
         fileMatcher,
       }),
+    ).toBe(false);
+  });
+
+  it("finds an edge App Router route", () => {
+    expect(
+      hasEdgeRuntimeRoutes({
+        pagesDir: null,
+        appDir: path.resolve(import.meta.dirname, "fixtures/app-basic/app"),
+        middlewarePath: null,
+        fileMatcher,
+      }),
+    ).toBe(true);
+  });
+
+  // Next.js reads segment config only from a segment's files, not from a
+  // colocated helper that happens to export `runtime`.
+  it('ignores a colocated App Router helper exporting runtime = "edge"', () => {
+    const appDir = path.resolve(import.meta.dirname, "fixtures/app-edge-runtime-helper/app");
+    expect(
+      isEdgeRuntimeSource(fs.readFileSync(path.join(appDir, "runtime-label.ts"), "utf8"), "app"),
+    ).toBe(true);
+    expect(
+      hasEdgeRuntimeRoutes({ pagesDir: null, appDir, middlewarePath: null, fileMatcher }),
     ).toBe(false);
   });
 

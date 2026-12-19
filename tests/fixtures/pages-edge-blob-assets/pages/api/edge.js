@@ -4,11 +4,12 @@
 //
 // An edge API route that resolves a file with
 // `new URL("<path>", import.meta.url)` and fetches it at runtime. The
-// "script-file", "guessed-url", "query-and-hash", "own-binding", "mdx-file" and
-// "from-dependency-module" handlers are vinext's own additions.
+// "script-file", "guessed-url", "query-and-hash", "own-binding", "own-url",
+// "mdx-file" and "from-dependency-module" handlers are vinext's own additions.
 // tests/server-asset-urls.test.ts checks the directive above stays first.
 import { fetchWorld } from "my-pkg/fetch-world.js";
 import { textFileUrl } from "../../src/asset-url.mdx";
+import { ownUrlArgumentCount } from "../../src/own-url.js";
 
 export const config = { runtime: "edge" };
 
@@ -61,6 +62,7 @@ const handlers = new Map([
     },
   ],
   ["own-binding", async () => new Response(__vinext_server_asset_0)],
+  ["own-url", async () => new Response(String(ownUrlArgumentCount))],
   // The URL is built in a compiled MDX module.
   ["mdx-file", async () => fetch(textFileUrl)],
   [

@@ -46,8 +46,8 @@ import type { ESTree, Plugin } from "vite";
 import MagicString from "magic-string";
 import path from "pathslash";
 import { stripViteModuleQuery } from "../utils/path.js";
+import { type AstScope, findAstBindingScope, walkAstScopes } from "./ast-scope.js";
 import {
-  forEachAstChild,
   isIdentifierNamed,
   parseProgram,
   scriptParserLanguage,
@@ -204,33 +204,34 @@ function uniqueBindingPrefix(code: string): string {
 
 /**
  * Find every `new URL("<static string>", import.meta.url)` expression. Only the
- * direct form is matched, as in Vite's client transform. The URL argument of
- * `new Worker()` and `new SharedWorker()` is skipped.
+ * direct form is matched, as in Vite's client transform, and only when `URL`
+ * is the global constructor: as with webpack's `new URL()` handling in
+ * Next.js's edge compiler, a module's own `URL` binding is left alone. The URL
+ * argument of the global `new Worker()` and `new SharedWorker()` is skipped.
  */
 function collectAssetReferences(ast: ESTree.Program): AssetReference[] {
   const references: AssetReference[] = [];
-  function visit(node: ESTree.Node): void {
-    if (node.type === "NewExpression") {
-      if (isIdentifierNamed(node.callee, "URL") && node.arguments.length === 2) {
-        const url = staticStringValue(node.arguments[0]);
-        if (url !== null && isImportMetaUrl(node.arguments[1])) {
-          references.push({ start: node.start, end: node.end, url });
-          return;
-        }
-      }
-      if (
-        isIdentifierNamed(node.callee, "Worker") ||
-        isIdentifierNamed(node.callee, "SharedWorker")
-      ) {
-        node.arguments.forEach((argument, index) => {
-          if (index > 0) visit(argument);
-        });
-        return;
-      }
+  const workerEntries = new Set<ESTree.Node>();
+  const isGlobal = (callee: ESTree.Node, name: string, scope: AstScope) =>
+    isIdentifierNamed(callee, name) && findAstBindingScope(scope, name) === null;
+  walkAstScopes(ast, (node, scope) => {
+    if (node.type !== "NewExpression") return;
+    if (isGlobal(node.callee, "Worker", scope) || isGlobal(node.callee, "SharedWorker", scope)) {
+      if (node.arguments[0]) workerEntries.add(node.arguments[0]);
+      return;
     }
-    forEachAstChild(node, visit);
-  }
-  visit(ast);
+    if (
+      workerEntries.has(node) ||
+      node.arguments.length !== 2 ||
+      !isGlobal(node.callee, "URL", scope)
+    ) {
+      return;
+    }
+    const url = staticStringValue(node.arguments[0]);
+    if (url !== null && isImportMetaUrl(node.arguments[1])) {
+      references.push({ start: node.start, end: node.end, url });
+    }
+  });
   return references;
 }
 

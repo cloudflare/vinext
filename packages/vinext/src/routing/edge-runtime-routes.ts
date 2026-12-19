@@ -35,7 +35,7 @@ export function isEdgeRuntimeSource(code: string, kind: EdgeRuntimeSourceKind): 
 function hasEdgeRuntimeFileIn(
   dir: string | null,
   kind: EdgeRuntimeSourceKind,
-  fileMatcher: ValidFileMatcher,
+  isRouteFile: (file: string) => boolean,
 ): boolean {
   if (dir === null) return false;
   let entries: string[];
@@ -45,7 +45,7 @@ function hasEdgeRuntimeFileIn(
     return false;
   }
   for (const entry of entries) {
-    if (!fileMatcher.isPageFile(entry) || entry.split(/[\\/]/).includes("node_modules")) continue;
+    if (!isRouteFile(entry) || entry.split(/[\\/]/).includes("node_modules")) continue;
     let code: string;
     try {
       code = fs.readFileSync(path.join(dir, entry), "utf8");
@@ -73,8 +73,15 @@ export function hasEdgeRuntimeRoutes(options: {
       // A middleware file that can't be read is reported where it is loaded.
     }
   }
+  // Every file under pages/ is a route. Under app/, Next.js reads segment
+  // config only from the files of a segment, so a colocated helper doesn't
+  // count; a layout's runtime applies to the routes below it.
   return (
-    hasEdgeRuntimeFileIn(options.pagesDir, "pages", fileMatcher) ||
-    hasEdgeRuntimeFileIn(options.appDir, "app", fileMatcher)
+    hasEdgeRuntimeFileIn(options.pagesDir, "pages", (file) => fileMatcher.isPageFile(file)) ||
+    hasEdgeRuntimeFileIn(
+      options.appDir,
+      "app",
+      (file) => fileMatcher.isAppRouterPage(file) || fileMatcher.isAppLayoutFile(file),
+    )
   );
 }

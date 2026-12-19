@@ -109,6 +109,13 @@ function defineAssetTests(getBaseUrl: () => string) {
     expect(body).toBe("own binding");
   });
 
+  it("leaves a module's own URL class alone", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=own-url`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toBe("2");
+  });
+
   it("allows to assets from node_modules", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=from-node-module`);
     const body = await res.text();
