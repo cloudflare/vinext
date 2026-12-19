@@ -419,12 +419,20 @@ export function findUnsupportedClientOutputFileNames(
 // Stylesheet languages Vite's CSS plugin compiles (its `CSS_LANGS_RE`).
 const STYLESHEET_ID_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
 // The queries with which Vite's CSS plugin emits no stylesheet: its
-// `SPECIAL_QUERY_RE` (`?raw`, `?url`, workers), `?inline` and CommonJS proxies.
-const NON_STYLESHEET_QUERY_RE = /[?&](?:worker|sharedworker|raw|url|inline|commonjs-proxy)\b/;
+// `SPECIAL_QUERY_RE` (`?raw`, `?url`, workers), `?inline`, CommonJS proxies,
+// and `?transform-only`, the module a build loads a `?url` import's stylesheet
+// through.
+const NON_STYLESHEET_QUERY_RE =
+  /[?&](?:worker|sharedworker|raw|url|inline|commonjs-proxy|transform-only)\b/;
 
-/** Whether Vite emits the module as a stylesheet (a CSS module or a global one). */
+/**
+ * Whether Vite emits the module as a stylesheet (a CSS module or a global one).
+ * A virtual module counts too: Vite compiles any id with a stylesheet
+ * extension, such as the `\0vinext-data-css/*.css` modules of `data:text/css`
+ * imports (plugins/css-data-url.ts).
+ */
 export function isEmittedStylesheet(moduleId: string): boolean {
-  if (moduleId.includes("\0") || NON_STYLESHEET_QUERY_RE.test(moduleId)) return false;
+  if (NON_STYLESHEET_QUERY_RE.test(moduleId)) return false;
   const [filePath = moduleId] = moduleId.split("?", 1);
   return STYLESHEET_ID_RE.test(filePath);
 }

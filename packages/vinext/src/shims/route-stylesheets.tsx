@@ -1,14 +1,14 @@
 "use client";
 
+import type { ReactNode } from "react";
 import { preinit } from "react-dom";
 
 /** The precedence @vitejs/plugin-rsc links server components' CSS with. */
 const SERVER_STYLESHEET_PRECEDENCE = "vite-rsc/importer-resources";
 
 /**
- * Renders nothing. In the browser, links the stylesheets of the route segments
- * a payload renders, in the route's order, as React renders the route, before
- * the segments below it.
+ * Renders its children. In the browser, first links the stylesheets of the
+ * route segments it wraps, in the route's order, as React renders them.
  *
  * @vitejs/plugin-rsc links a server component's CSS with `<link
  * rel="stylesheet" precedence>` elements, which React inserts only as it
@@ -19,20 +19,32 @@ const SERVER_STYLESHEET_PRECEDENCE = "vite-rsc/importer-resources";
  * land after the route's CSS modules and override them. Linking the route's
  * stylesheets first lets that helper find them in the document and skip them.
  *
+ * The segments are its children, so none of them renders before it: while its
+ * own module loads, React can't render (or prerender) what it wraps. Each
+ * parallel branch (the page, each slot) has one where the layout renders it,
+ * so the branches link their stylesheets in the order the layout renders them.
+ *
  * It runs only when React renders the payload for a committing render. A
  * Flight hint would apply them as soon as any payload is decoded, a prefetch's
  * too, changing the current page's styles. The document the server rendered
  * already links them, so hydration finds them and adds nothing.
  */
-export function RouteStylesheets({ hrefs }: { hrefs: readonly string[] }) {
-  if (typeof window === "undefined") return null;
-  for (const href of hrefs) {
-    preinit(href, {
-      as: "style",
-      precedence: SERVER_STYLESHEET_PRECEDENCE,
-      // As plugin-rsc's links: React keeps the first props it sees for a href.
-      crossOrigin: "anonymous",
-    });
+export function RouteStylesheets({
+  hrefs,
+  children,
+}: {
+  hrefs: readonly string[];
+  children?: ReactNode;
+}) {
+  if (typeof window !== "undefined") {
+    for (const href of hrefs) {
+      preinit(href, {
+        as: "style",
+        precedence: SERVER_STYLESHEET_PRECEDENCE,
+        // As plugin-rsc's links: React keeps the first props it sees for a href.
+        crossOrigin: "anonymous",
+      });
+    }
   }
-  return null;
+  return children;
 }

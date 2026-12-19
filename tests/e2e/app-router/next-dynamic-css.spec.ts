@@ -122,6 +122,21 @@ test.describe("next-dynamic-css (vinext)", () => {
     await expect(page.locator("body")).toHaveCSS("background-color", "rgb(255, 255, 255)");
   });
 
+  test("links a parallel slot's stylesheets where its layout renders it", async ({ page }) => {
+    // /f's layout renders its slot before the page, so f-page.css comes after
+    // f-slot.css, on the server-rendered document and after a client navigation.
+    await page.goto(`${baseUrl}/f`);
+    await expect(page.locator("#f-slot")).toHaveText("Hello F slot");
+    await expect(page.locator("#f")).toHaveCSS("color", "rgb(0, 128, 0)");
+
+    await page.goto(`${baseUrl}/a`);
+    await expect(page.locator("#a")).toHaveText("Hello A");
+    await waitForAppRouterHydration(page);
+    await page.click("#to-f");
+    await expect(page.locator("#f-slot")).toHaveText("Hello F slot");
+    await expect(page.locator("#f")).toHaveCSS("color", "rgb(0, 128, 0)");
+  });
+
   test("loads a stylesheet that only a next/dynamic import brings to the route", async ({
     page,
   }) => {
@@ -141,6 +156,15 @@ test.describe("next-dynamic-css (vinext)", () => {
     await expect(page.locator("#c")).toHaveText("Hello C");
     await expect(page.locator("#c")).toHaveCSS("color", "rgb(255, 0, 0)");
     await expect(page.locator("#c")).toHaveCSS("background-color", "rgb(0, 128, 0)");
+  });
+
+  test("keeps a data URL stylesheet imported before a CSS module before it", async ({ page }) => {
+    // The data URL stylesheet is a virtual module; the CSS module after it
+    // overrides its background.
+    await page.goto(`${baseUrl}/e`);
+    await expect(page.locator("#e")).toHaveText("Hello E");
+    await expect(page.locator("#e")).toHaveCSS("color", "rgb(255, 0, 0)");
+    await expect(page.locator("#e")).toHaveCSS("background-color", "rgb(0, 128, 0)");
   });
 
   test("applies a prefetched route's stylesheets only once it renders", async ({ page }) => {

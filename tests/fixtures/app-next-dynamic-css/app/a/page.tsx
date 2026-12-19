@@ -14,6 +14,9 @@ export default function APage() {
       <Link href="/page" id="to-page">
         To page
       </Link>
+      <Link href="/f" id="to-f">
+        To F
+      </Link>
     </>
   );
 }

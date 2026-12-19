@@ -1005,6 +1005,19 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
   );
 }
 
+/**
+ * Wraps a parallel branch (the page, or a slot) in the `RouteStylesheets` that
+ * links the stylesheets of `modules`, the entries it renders, root first. A
+ * layout decides where each branch renders, children or a slot first, so each
+ * links its stylesheets there (see shims/route-stylesheets.tsx).
+ */
+function wrapBranchStylesheets(element: ReactNode, modules: readonly unknown[]): ReactNode {
+  if (element == null) return element;
+  return (
+    <RouteStylesheets hrefs={collectRouteModuleStylesheets(modules)}>{element}</RouteStylesheets>
+  );
+}
+
 export function buildAppPageElements<
   TModule extends AppPageModule,
   TErrorModule extends AppPageErrorModule,
@@ -1580,12 +1593,15 @@ export function buildAppPageElements<
   const pageContent = renderElementWithMetadataOutlet
     ? renderElementWithMetadataOutlet(streamingMetadataOutlet)
     : options.element;
-  const pageElement = PageLoadingComponent ? (
-    <Suspense key={routeResetKey} fallback={<PageLoadingComponent />}>
-      {pageContent}
-    </Suspense>
-  ) : (
-    pageContent
+  const pageElement = wrapBranchStylesheets(
+    PageLoadingComponent ? (
+      <Suspense key={routeResetKey} fallback={<PageLoadingComponent />}>
+        {pageContent}
+      </Suspense>
+    ) : (
+      pageContent
+    ),
+    options.pageStylesheetModules ?? [],
   );
   if (!retainedElementIds.has(pageElementId)) {
     elements[pageElementId] = isPrefetchLoadingShell
@@ -1719,9 +1735,6 @@ export function buildAppPageElements<
     ]);
   }
 
-  // The modules each slot entry renders, root first, for the route's
-  // stylesheets (see shims/route-stylesheets.tsx).
-  const slotStylesheetModules: unknown[] = [];
   for (const slotPlan of segmentPlan.slots) {
     const {
       branchSegments,
@@ -2168,20 +2181,24 @@ export function buildAppPageElements<
       );
     }
 
-    elements[slotId] = renderAfterAppDependencies(slotElement, [
-      ...(pageRenderDependency ? [pageRenderDependency] : []),
-      ...(targetIndex >= 0 ? (slotDependenciesByLayoutIndex[targetIndex] ?? []) : []),
-    ]);
-    if (!prefetchSlotLoadingEntry) {
-      slotStylesheetModules.push(
-        ...slotBranchLayoutModules,
-        resolvedOverrideOrPageComponent
-          ? getDefaultExport(slotOverride?.pageModule)
-            ? slotOverride?.pageModule
-            : slot.page
-          : slot.default,
-      );
-    }
+    // A prefetch's loading shell renders none of the slot's entries yet.
+    const slotStylesheetModules = prefetchSlotLoadingEntry
+      ? []
+      : [
+          ...slotBranchLayoutModules,
+          resolvedOverrideOrPageComponent
+            ? getDefaultExport(slotOverride?.pageModule)
+              ? slotOverride?.pageModule
+              : slot.page
+            : slot.default,
+        ];
+    elements[slotId] = renderAfterAppDependencies(
+      wrapBranchStylesheets(slotElement, slotStylesheetModules),
+      [
+        ...(pageRenderDependency ? [pageRenderDependency] : []),
+        ...(targetIndex >= 0 ? (slotDependenciesByLayoutIndex[targetIndex] ?? []) : []),
+      ],
+    );
   }
 
   let routeChildren: ReactNode = (
@@ -2689,8 +2706,9 @@ export function buildAppPageElements<
       : routeHead;
   }
   // Layouts and templates root first, a segment's layout before its
-  // template, then the page and the parallel slots: the order the route
-  // links their stylesheets in. Only the entries this payload renders count.
+  // template: the order the route links their stylesheets in. Only the
+  // entries this payload renders count. The page and each slot link theirs
+  // where the layout renders them (see wrapBranchStylesheets).
   const renderedSegmentModules = [
     ...layoutEntries.map((entry) => ({
       id: entry.id,
@@ -2708,18 +2726,14 @@ export function buildAppPageElements<
     .filter((entry) => elements[entry.id] != null)
     .sort((a, b) => a.treePosition - b.treePosition || a.rank - b.rank)
     .map((entry) => entry.module);
-  const routeStylesheetHrefs = collectRouteModuleStylesheets([
-    ...renderedSegmentModules,
-    ...(elements[pageElementId] != null ? (options.pageStylesheetModules ?? []) : []),
-    ...slotStylesheetModules,
-  ]);
   const routeElement = (
     <>
       <Slot id={routeHeadId} />
       {options.routeFonts ? <RouteFontsInsertion {...options.routeFonts} /> : null}
-      {/* Always rendered, so the fragment's children keep their positions. */}
-      <RouteStylesheets hrefs={routeStylesheetHrefs} />
-      {routeChildren}
+      {/* Always rendered, so the segments keep their place in the tree. */}
+      <RouteStylesheets hrefs={collectRouteModuleStylesheets(renderedSegmentModules)}>
+        {routeChildren}
+      </RouteStylesheets>
       {createAppPageStreamingMetadataBody(streamingMetadataBodyId)}
     </>
   );

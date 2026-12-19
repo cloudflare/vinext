@@ -198,6 +198,15 @@ function findElementByTypeName(
   return match as ReactElement<Record<string, unknown>> | null;
 }
 
+/**
+ * A slot entry's content, inside the `RouteStylesheets` that links the slot's
+ * stylesheets where its layout renders it.
+ */
+function slotEntryContent(node: unknown): unknown {
+  expect(isValidElement(node) && getElementTypeName(node.type)).toBe("RouteStylesheets");
+  return isValidElement<{ children?: unknown }>(node) ? node.props.children : null;
+}
+
 function findSlotById(node: unknown, id: string): ReactElement<Record<string, unknown>> | null {
   const match = findElement(
     node,
@@ -3602,7 +3611,7 @@ describe("app page route wiring helpers", () => {
 
     expect(nestedIds).toHaveLength(4);
     const [photosSegmentId, albumSegmentId, idSegmentId, pageSegmentId] = nestedIds;
-    const slotElement = firstElements[modalSlotId];
+    const slotElement = slotEntryContent(firstElements[modalSlotId]);
     expect(isValidElement(slotElement) && getElementTypeName(slotElement.type)).toBe(
       "BfcacheSegmentBoundary",
     );
@@ -3739,8 +3748,9 @@ describe("app page route wiring helpers", () => {
 
     expect(nestedIds).toHaveLength(4);
     const [sourceSegmentId, targetSegmentId, leafSegmentId, pageSegmentId] = nestedIds;
-    expect(isValidElement(firstElements[modalSlotId])).toBe(true);
-    expect(getElementTypeName((firstElements[modalSlotId] as ReactElement).type)).toBe(
+    const modalSlotContent = slotEntryContent(firstElements[modalSlotId]);
+    expect(isValidElement(modalSlotContent)).toBe(true);
+    expect(getElementTypeName((modalSlotContent as ReactElement).type)).toBe(
       "BfcacheSegmentBoundary",
     );
     expect(findElementByTypeName(firstElements[modalSlotId], "SourceLayout")).not.toBeNull();
@@ -4169,10 +4179,10 @@ describe("app page route wiring helpers", () => {
         if (nestedSegmentId === undefined) return;
         expect(firstIdentities[panelSlotId]).toBe(secondIdentities[panelSlotId]);
         expect(firstIdentities[nestedSegmentId]).not.toBe(secondIdentities[nestedSegmentId]);
-        expect(
-          isValidElement(firstElements[panelSlotId]) &&
-            getElementTypeName(firstElements[panelSlotId].type),
-        ).toBe("SlotLayout");
+        const panelSlotContent = slotEntryContent(firstElements[panelSlotId]);
+        expect(isValidElement(panelSlotContent) && getElementTypeName(panelSlotContent.type)).toBe(
+          "SlotLayout",
+        );
         expect(findElementByTypeName(firstElements[panelSlotId], "GroupLayout")).not.toBeNull();
         // The group layout and the page, below the slot's layout, each render
         // beside a marker for their stylesheets.
