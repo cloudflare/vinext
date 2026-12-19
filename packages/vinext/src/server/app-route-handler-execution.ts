@@ -436,6 +436,14 @@ async function executeAppRouteHandlerImpl(
       // The marker is reserved for routing; this rebuild keeps the webSocket.
       return stripAppRouteHandlerRouteMissMarker(response);
     }
+    // Response.error() has status 0, which no Response can be rebuilt with and
+    // no HTTP response can carry. Next.js's exportAppRoute writes its empty
+    // body, as for any status below 400, so a build prerender answers with an
+    // empty response the export can write.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (isBuildPrerender() && response.status === 0) {
+      response = new Response(null, { headers: response.headers });
+    }
     const draftModeBeforeCompletion =
       options.getActiveDraftModeState?.() ?? options.isDraftMode === true;
     const handlerDraftCookieBeforeCompletion =
