@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { serverStylesheetModuleId } from "../packages/vinext/src/client/dev-server-css-dedupe.js";
 
 // The id has to equal the `data-vite-dev-id` Vite gives the client copy of the
-// same file, or the copy keeps applying (see tests/e2e/app-router/next-dynamic-css.spec.ts).
+// same file, or the copy keeps applying (see tests/e2e/app-router/layout-owned-css.spec.ts).
 describe("serverStylesheetModuleId", () => {
   it("maps a root-relative href to the file under the root", () => {
     expect(serverStylesheetModuleId("/app/page/global.css", "/project", "/")).toBe(
@@ -48,6 +48,27 @@ describe("serverStylesheetModuleId", () => {
     expect(serverStylesheetModuleId("/app/page/query.css?theme=a%26b", "/project", "/")).toBe(
       "/project/app/page/query.css?theme=a%26b",
     );
+    // The rest of the query is kept as written, empty separators included.
+    expect(
+      serverStylesheetModuleId(
+        "/app/page/query.css?cache=shared&&mode=dark&t=1797638410165",
+        "/project",
+        "/",
+      ),
+    ).toBe("/project/app/page/query.css?cache=shared&&mode=dark");
+  });
+
+  it("unwraps a virtual module's /@id/ href to its id, as Vite does", () => {
+    expect(serverStylesheetModuleId("/@id/__x00__virtual.css", "/project", "/")).toBe(
+      "\0virtual.css",
+    );
+    expect(
+      serverStylesheetModuleId(
+        "/docs/@id/__x00__virtual:theme.css?t=1797638410165",
+        "/project",
+        "/docs/",
+      ),
+    ).toBe("\0virtual:theme.css");
   });
 
   it("maps /@fs/ hrefs to the absolute file, on POSIX and on Windows", () => {

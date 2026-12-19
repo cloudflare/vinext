@@ -21,37 +21,48 @@
 const DUPLICATE_ATTRIBUTE = "data-vinext-server-css-duplicate";
 const INERT_MEDIA = "not all";
 
+// Vite's removeTimestampQuery: drops the 13-digit HMR timestamp Vite adds to
+// a link it reloads, and nothing else of the query.
+const TIMESTAMP_QUERY_RE = /(\?|&)t=\d{13}(?:&|$)/;
+const TRAILING_SEPARATOR_RE = /[?&]$/;
+// Vite's wrapId prefix and null byte placeholder for a virtual module's id.
+const VALID_ID_PREFIX = "/@id/";
+const NULL_BYTE_PLACEHOLDER = "__x00__";
+
 /**
- * The Vite module id (`data-vite-dev-id`) a server stylesheet href names.
- * Vite serves a file under the root at its root-relative path and any other
- * file at `/@fs/<absolute path>`. Like Vite's transform middleware, the id
- * keeps the import's query (`global.css?theme=dark` is a module of its own),
- * drops only the 13-digit HMR timestamp (`t=`) Vite adds to a link it
- * reloads, and is decoded with `decodeURI`.
+ * The Vite module id (`data-vite-dev-id`) a server stylesheet href names,
+ * found the way Vite's dev server finds it for the request: its base
+ * middleware strips the base from the encoded path, then its transform
+ * middleware removes the HMR timestamp, applies `decodeURI`, restores the
+ * null byte and unwraps a `/@id/` (virtual) id. The import's own query stays,
+ * as it does in Vite's id (`global.css?theme=dark` is a module of its own).
+ * A file under the root is served at its root-relative path, any other file
+ * at `/@fs/<absolute path>`.
  */
 export function serverStylesheetModuleId(href: string, root: string, base: string): string | null {
-  let pathname: string;
-  let query: string;
-  let decodedBase: string;
+  let id: string;
   try {
     const url = new URL(href, "http://vinext.invalid");
-    pathname = decodeURI(url.pathname);
-    query = decodeURI(
-      url.search
-        .slice(1)
-        .split("&")
-        .filter((param) => param !== "" && !/^t=\d{13}$/.test(param))
-        .join("&"),
-    );
-    // Vite's `base` stays encoded: compare it decoded, as the path is.
-    decodedBase = decodeURI(base);
+    // Vite's stripBase, on the encoded path, as its base middleware does.
+    let pathname = url.pathname;
+    const devBase = base.endsWith("/") ? base : `${base}/`;
+    if (pathname === base) pathname = "/";
+    else if (pathname.startsWith(devBase)) pathname = pathname.slice(devBase.length - 1);
+    id = decodeURI(
+      `${pathname}${url.search}`
+        .replace(TIMESTAMP_QUERY_RE, "$1")
+        .replace(TRAILING_SEPARATOR_RE, ""),
+    ).replace(NULL_BYTE_PLACEHOLDER, "\0");
   } catch {
     return null;
   }
-  const search = query ? `?${query}` : "";
-  if (decodedBase !== "/" && pathname.startsWith(decodedBase)) {
-    pathname = `/${pathname.slice(decodedBase.length)}`;
+  if (id.startsWith(VALID_ID_PREFIX)) {
+    // Vite's unwrapId: a virtual module's id, which isn't a file path.
+    return id.slice(VALID_ID_PREFIX.length).replace(NULL_BYTE_PLACEHOLDER, "\0");
   }
+  const queryIndex = id.indexOf("?");
+  const pathname = queryIndex === -1 ? id : id.slice(0, queryIndex);
+  const search = queryIndex === -1 ? "" : id.slice(queryIndex);
   if (pathname.startsWith("/@fs/")) {
     // As Vite's fsPathFromId: a POSIX path keeps its leading slash, a Windows
     // path starts with its drive.
