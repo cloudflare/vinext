@@ -750,7 +750,16 @@ export function rewriteInlineCssStylesheetLinks(
     const effectiveNonce = linkNonce ?? ssrScriptNonce;
     const nonceAttr = effectiveNonce ? ` nonce="${escapeHtmlAttr(effectiveNonce)}"` : "";
     const canPrepend = canPrependCss(css);
-    const shouldPrependCss = !consumedPrependCss && prependCss.length > 0 && canPrepend;
+    // The runtime font rules follow the font stylesheets, as their `<style>`
+    // follows the stylesheet links in a document without inlined CSS, so a
+    // rule of theirs still wins over a linked one. A font stylesheet's own
+    // `<style>` never takes them: they then go in the fallback `<style>`,
+    // after the stylesheets.
+    const shouldPrependCss =
+      !consumedPrependCss &&
+      prependCss.length > 0 &&
+      canPrepend &&
+      precedence !== FONT_STYLESHEET_PRECEDENCE;
     const cssPrefix = shouldPrependCss ? `${prependCss}\n` : "";
     consumedPrependCss ||= cssPrefix.length > 0;
     // The `data-href` lists each stylesheet the `<style>` holds.
@@ -766,7 +775,7 @@ export function rewriteInlineCssStylesheetLinks(
       `<style data-vinext-inline-css${nonceAttr}` +
       ` data-precedence="${escapeHtmlAttr(precedence)}"` +
       ` data-href="${escapeHtmlAttr(hrefs)}">` +
-      `${escapeStyleText(cssPrefix + fontPrefix + css)}</style>`
+      `${escapeStyleText(fontPrefix + cssPrefix + css)}</style>`
     );
   });
 
