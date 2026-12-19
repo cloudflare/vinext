@@ -501,6 +501,8 @@ export type NextConfig = {
     prefetchInlining?: boolean | { maxBundleSize?: number; maxSize?: number };
     /** Header names forwarded by Pages Router `res.revalidate()` internal requests. */
     allowedRevalidateHeaderKeys?: string[];
+    /** Enables `"use cache"`. Defaults to the `cacheComponents` value. */
+    useCache?: boolean;
     [key: string]: unknown;
   };
   /**
@@ -592,6 +594,12 @@ export type ResolvedNextConfig = {
    * navigation responses. Requires `cacheComponents`.
    */
   cachedNavigations: boolean;
+  /**
+   * `experimental.useCache`, defaulting to `cacheComponents` as Next.js does.
+   * With `cacheComponents` off, it makes App Router entries reject the
+   * `runtime` route segment config.
+   */
+  useCache: boolean;
   appNavFailHandling: boolean;
   /**
    * Enables the experimental App Router gesture transition API:
@@ -2089,6 +2097,7 @@ export async function resolveNextConfig(
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
@@ -2548,6 +2557,9 @@ export async function resolveNextConfig(
     instrumentationServerValueInjections: webpackProbe.instrumentationServerValueInjections,
     cacheComponents,
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
+    // Next.js copies `cacheComponents` into an unset `experimental.useCache`
+    // (server/config.ts, loadConfig).
+    useCache: typeof experimental?.useCache === "boolean" ? experimental.useCache : cacheComponents,
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
     prefetchInlining,

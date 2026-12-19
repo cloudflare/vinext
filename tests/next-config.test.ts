@@ -2506,6 +2506,23 @@ describe("resolveNextConfig cachedNavigations", () => {
   });
 });
 
+describe("resolveNextConfig useCache", () => {
+  // Next.js copies cacheComponents into an unset experimental.useCache
+  // (packages/next/src/server/config.ts).
+  it("defaults experimental.useCache to cacheComponents", async () => {
+    expect((await resolveNextConfig({})).useCache).toBe(false);
+    expect((await resolveNextConfig({ cacheComponents: true })).useCache).toBe(true);
+  });
+
+  it("reads an explicit experimental.useCache", async () => {
+    expect((await resolveNextConfig({ experimental: { useCache: true } })).useCache).toBe(true);
+    expect(
+      (await resolveNextConfig({ cacheComponents: true, experimental: { useCache: false } }))
+        .useCache,
+    ).toBe(false);
+  });
+});
+
 describe("resolveNextConfig appNavFailHandling", () => {
   it("defaults experimental.appNavFailHandling to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2991,6 +3008,7 @@ describe("detectNextIntlConfig", () => {
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,

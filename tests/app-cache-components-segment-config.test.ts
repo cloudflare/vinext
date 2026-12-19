@@ -69,7 +69,10 @@ function isolate(dir: string | null): Promise<string> {
 
 async function build(
   root: string,
-  options: { nextConfig?: { cacheComponents: boolean }; plugins?: PluginOption[] } = {},
+  options: {
+    nextConfig?: { cacheComponents?: boolean; experimental?: { useCache?: boolean } };
+    plugins?: PluginOption[];
+  } = {},
 ): Promise<unknown> {
   const builder = await createBuilder({
     root,
@@ -84,6 +87,13 @@ async function build(
   }
   return undefined;
 }
+
+// With `experimental.useCache` on and `cacheComponents` off, Next.js rejects
+// only `runtime`, and the message has no "Read more" link.
+// Next.js test: crates/next-custom-transforms/tests/errors/react-server-components/server-graph/app-dir/use-cache
+const USE_CACHE_RUNTIME_MESSAGE =
+  'Route segment config "runtime" is not compatible with `nextConfig.experimental.useCache`. ' +
+  "Please remove it.";
 
 function errorText(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
@@ -191,6 +201,65 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       expect(body).toContain("app/revalidate/page.tsx");
     } finally {
       await server.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
+describe("experimental.useCache rejects the runtime route segment config", () => {
+  const useCacheOnly = { experimental: { useCache: true } };
+
+  it("fails the build for an entry exporting runtime, reporting only runtime", async () => {
+    // app/multiple/page.tsx exports runtime, dynamic and fetchCache.
+    const root = await isolate("multiple");
+    try {
+      const error = await build(root, { nextConfig: useCacheOnly });
+      expect(error, "the build should fail").toBeDefined();
+      const text = errorText(error);
+      expect(text).toContain("app/multiple/page.tsx");
+      expect(text).toContain(USE_CACHE_RUNTIME_MESSAGE);
+      expect(text).not.toContain("Read more");
+      expect(text).not.toContain('"dynamic"');
+      expect(text).not.toContain('"fetchCache"');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("fails the build for a metadata route exporting runtime", async () => {
+    const root = await isolate("metadata-icon");
+    try {
+      const error = await build(root, { nextConfig: useCacheOnly });
+      expect(error, "the build should fail").toBeDefined();
+      const text = errorText(error);
+      expect(text).toContain("app/metadata-icon/icon.tsx");
+      expect(text).toContain(USE_CACHE_RUNTIME_MESSAGE);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("keeps accepting the other route segment configs", async () => {
+    // app/dynamic/page.tsx exports only `dynamic`.
+    const root = await isolate("dynamic");
+    try {
+      expect(await build(root, { nextConfig: useCacheOnly })).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("reports the cacheComponents message when both are on", async () => {
+    const root = await isolate("runtime");
+    try {
+      const error = await build(root, {
+        nextConfig: { cacheComponents: true, experimental: { useCache: true } },
+      });
+      expect(error, "the build should fail").toBeDefined();
+      const text = errorText(error);
+      expect(text).toContain(incompatibleMessage("runtime"));
+      expect(text).not.toContain("nextConfig.experimental.useCache");
+    } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 120_000);

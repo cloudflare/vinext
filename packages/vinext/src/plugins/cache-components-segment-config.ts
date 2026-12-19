@@ -2,22 +2,32 @@ import { escapeRegExp } from "../utils/regex.js";
 import { getAstName, parseProgram, scriptParserLanguage } from "./ast-utils.js";
 
 /**
- * Route segment config exports that `cacheComponents` replaces. Ported from
- * Next.js's `assert_invalid_api` in
+ * The config flag an App Router entry's route segment config is checked
+ * against: `cacheComponents`, or `experimental.useCache` with
+ * `cacheComponents` off.
+ */
+export type SegmentConfigCheckMode = "cacheComponents" | "useCache";
+
+/**
+ * Route segment config exports each flag rejects. Ported from Next.js's
+ * `assert_invalid_api` in
  * crates/next-custom-transforms/src/transforms/react_server_components.rs.
  */
-const INCOMPATIBLE_SEGMENT_CONFIG = new Set([
-  "dynamic",
-  "dynamicParams",
-  "fetchCache",
-  "revalidate",
-  "experimental_ppr",
-  "runtime",
-]);
+const INCOMPATIBLE_SEGMENT_CONFIG: Record<SegmentConfigCheckMode, ReadonlySet<string>> = {
+  cacheComponents: new Set([
+    "dynamic",
+    "dynamicParams",
+    "fetchCache",
+    "revalidate",
+    "experimental_ppr",
+    "runtime",
+  ]),
+  useCache: new Set(["runtime"]),
+};
 
 /**
  * Cheap pre-filter for the transform hook: only modules mentioning one of the
- * names are parsed.
+ * names either flag rejects are parsed.
  */
 export const CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE =
   /\b(?:dynamic|dynamicParams|fetchCache|revalidate|experimental_ppr|runtime)\b/;
@@ -42,7 +52,16 @@ export function createAppEntryFileRegex(pageExtensions: readonly string[]): RegE
   );
 }
 
-function createIncompatibleSegmentConfigMessage(segment: string): string {
+function createIncompatibleSegmentConfigMessage(
+  segment: string,
+  mode: SegmentConfigCheckMode,
+): string {
+  if (mode === "useCache") {
+    return (
+      `Route segment config "${segment}" is not compatible with ` +
+      "`nextConfig.experimental.useCache`. Please remove it."
+    );
+  }
   return (
     `Route segment config "${segment}" is not compatible with \`nextConfig.cacheComponents\`. ` +
     "Please remove it. Read more: https://nextjs.org/docs/app/guides/migrating-to-cache-components"
@@ -61,14 +80,18 @@ function parse(source: string, lang: Parameters<typeof parseProgram>[1]): Progra
 }
 
 /**
- * Returns the route segment config names a module exports that
- * `cacheComponents` rejects, in source order. Like Next.js, it reads exported
- * function and variable declarations and the local name of export specifiers.
+ * Returns the route segment config names a module exports that the mode's
+ * flag rejects, in source order. Like Next.js, it reads exported function and
+ * variable declarations and the local name of export specifiers.
  */
-function findIncompatibleSegmentConfigExports(ast: Program): string[] {
+function findIncompatibleSegmentConfigExports(
+  ast: Program,
+  mode: SegmentConfigCheckMode,
+): string[] {
+  const incompatible = INCOMPATIBLE_SEGMENT_CONFIG[mode];
   const found = new Set<string>();
   const collect = (name: string | null): void => {
-    if (name && INCOMPATIBLE_SEGMENT_CONFIG.has(name)) found.add(name);
+    if (name && incompatible.has(name)) found.add(name);
   };
 
   for (const statement of ast.body) {
@@ -93,10 +116,12 @@ function findIncompatibleSegmentConfigExports(ast: Program): string[] {
   return [...found];
 }
 
-function throwIfIncompatible(ast: Program): void {
-  const exports = findIncompatibleSegmentConfigExports(ast);
+function throwIfIncompatible(ast: Program, mode: SegmentConfigCheckMode): void {
+  const exports = findIncompatibleSegmentConfigExports(ast, mode);
   if (exports.length === 0) return;
-  throw new Error(exports.map(createIncompatibleSegmentConfigMessage).join("\n"));
+  throw new Error(
+    exports.map((name) => createIncompatibleSegmentConfigMessage(name, mode)).join("\n"),
+  );
 }
 
 /** Whether the entry is a script module, checked on its source. */
@@ -110,18 +135,25 @@ export function isScriptEntry(id: string): boolean {
  * module's exports with client reference proxies: neither the exports those
  * synthesize nor the names they rename are the module's own.
  */
-export function validateCacheComponentsSourceEntry(source: string, id: string): void {
+export function validateCacheComponentsSourceEntry(
+  source: string,
+  id: string,
+  mode: SegmentConfigCheckMode,
+): void {
   const lang = scriptParserLanguage(id);
   if (!lang) return;
   const ast = parse(source, { lang });
-  if (ast) throwIfIncompatible(ast);
+  if (ast) throwIfIncompatible(ast, mode);
 }
 
 /**
  * Validates an entry that only becomes JavaScript when compiled, such as MDX,
  * on the compiled module.
  */
-export function validateCacheComponentsCompiledEntry(source: string): void {
+export function validateCacheComponentsCompiledEntry(
+  source: string,
+  mode: SegmentConfigCheckMode,
+): void {
   const ast = parse(source, { lang: "jsx" });
-  if (ast) throwIfIncompatible(ast);
+  if (ast) throwIfIncompatible(ast, mode);
 }

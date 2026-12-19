@@ -314,6 +314,7 @@ import {
   CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
   createAppEntryFileRegex,
   isScriptEntry,
+  type SegmentConfigCheckMode,
   validateCacheComponentsCompiledEntry,
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
@@ -2558,10 +2559,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     pageTransformCanonicalPaths.set(modulePath, canonicalPath);
     return canonicalPath;
   };
-  // The cacheComponents segment config check runs only in the RSC
-  // environment of an App Router build with cacheComponents on.
+  // The route segment config check runs only in the RSC environment of an
+  // App Router build with cacheComponents or experimental.useCache on.
   const appliesCacheComponentsSegmentConfigCheck = (environment: { name: string }): boolean =>
-    environment.name === "rsc" && hasAppDir && !!nextConfig?.cacheComponents;
+    environment.name === "rsc" &&
+    hasAppDir &&
+    (!!nextConfig?.cacheComponents || !!nextConfig?.useCache);
+  // Next.js checks against cacheComponents when it is on, and otherwise
+  // against experimental.useCache.
+  const segmentConfigCheckMode = (): SegmentConfigCheckMode =>
+    nextConfig?.cacheComponents ? "cacheComponents" : "useCache";
   const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
@@ -9031,7 +9038,8 @@ export const loadServerActionClient = ${
       },
     },
     // Next.js's RSC transform rejects the route segment configs that
-    // `cacheComponents` replaces, in dev and build, on every App Router entry
+    // `cacheComponents` replaces (with only `experimental.useCache` on, just
+    // `runtime`), in dev and build, on every App Router entry
     // outside node_modules: the RSC environment loads them all. Script entries
     // are checked on their source, as Next.js checks them before TypeScript is
     // stripped and before a "use client" module becomes client reference
@@ -9050,7 +9058,7 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (!isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsSourceEntry(code, modulePath);
+          validateCacheComponentsSourceEntry(code, modulePath, segmentConfigCheckMode());
           return null;
         },
       },
@@ -9073,7 +9081,7 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsCompiledEntry(code);
+          validateCacheComponentsCompiledEntry(code, segmentConfigCheckMode());
           return null;
         },
       },
