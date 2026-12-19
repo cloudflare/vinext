@@ -14,6 +14,8 @@ import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createRscRequestUrl } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
+import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import { buildAppFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-isr-post-shell-error");
 const CACHE_HANDLER_KEY = Symbol.for("vinext.cacheHandler");
@@ -123,5 +125,60 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
     } finally {
       Reflect.deleteProperty(globalThis, FAILING_SLUG);
     }
+  });
+});
+
+// Next.js fails the build on a prerender whose render reported an error
+// (app-render.tsx throws `renderError.thrownValue` when
+// `isBuildTimePrerendering`), so it writes nothing for the path. vinext's
+// prerender answers it as it does a Server Component error before the shell:
+// the path is an error result, and no artifact is written.
+describe("App Router prerender: Server Component error after the shell flushed", () => {
+  let buildDir = "";
+  let prerenderDir = "";
+  let routes: PrerenderRouteResult[] = [];
+
+  beforeAll(async () => {
+    const rscBundlePath = await buildAppFixture(FIXTURE_DIR);
+    const serverDir = path.dirname(rscBundlePath);
+    buildDir = path.dirname(serverDir);
+    prerenderDir = path.join(serverDir, "prerendered-routes");
+
+    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    ({ routes } = await prerenderApp({
+      mode: "default",
+      rscBundlePath,
+      routes: await appRouter(path.join(FIXTURE_DIR, "app")),
+      outDir: prerenderDir,
+      manifestDir: serverDir,
+      config: await resolveNextConfig({}),
+    }));
+  }, 180_000);
+
+  afterAll(() => {
+    if (buildDir) fs.rmSync(buildDir, { recursive: true, force: true });
+  });
+
+  const result = (urlPath: string) =>
+    routes.find((route) => "path" in route && route.path === urlPath);
+
+  it("prerenders a listed path that renders whole", () => {
+    expect(result("/prerendered/ok")?.status).toBe("rendered");
+    expect(fs.readFileSync(path.join(prerenderDir, "prerendered/ok.html"), "utf8")).toContain(
+      'data-testid="post"',
+    );
+  });
+
+  it("writes no artifact for a listed path whose render failed after the shell", () => {
+    const pathResults = routes.filter((route) => route.route === "/prerendered/:slug");
+    expect(pathResults.map((route) => route.status).sort()).toEqual(["error", "rendered"]);
+    expect(
+      pathResults.flatMap((route) => ("path" in route && route.path ? [route.path] : [])),
+    ).toEqual(["/prerendered/ok"]);
+    const written = fs.readdirSync(path.join(prerenderDir, "prerendered"));
+    expect(written.filter((file) => file.startsWith("ok."))).not.toEqual([]);
+    expect(written.filter((file) => file.startsWith("broken"))).toEqual([]);
   });
 });

@@ -1782,7 +1782,14 @@ async function renderAppPageLifecycleImpl(
     responseKind: "html",
   });
 
-  if (htmlRender.shellErrorRecovered) {
+  // A prerender's RSC render has settled by now, so it has reported every
+  // error. Next.js fails the build on one (app-render.tsx throws
+  // `renderError.thrownValue` when `isBuildTimePrerendering`), so it answers
+  // as a shell error does and the prerender writes nothing for the path.
+  if (
+    htmlRender.shellErrorRecovered ||
+    (options.isPrerender === true && hasCapturedRenderError())
+  ) {
     const response = buildAppPageHtmlResponse(safeHtmlStream, {
       cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
       draftCookie,
