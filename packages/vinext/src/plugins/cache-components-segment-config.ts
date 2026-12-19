@@ -47,6 +47,18 @@ const SEGMENT_CONFIG_RULES: Record<
 };
 
 /**
+ * Per mode, whether a module can export one of the names the mode rejects:
+ * it mentions one, or has a Unicode escape, since an exported name can be
+ * spelled with one. Others are not parsed.
+ */
+const SEGMENT_CONFIG_MODE_CANDIDATE_RE: Record<SegmentConfigCheckMode, RegExp> = {
+  cacheComponents:
+    /\b(?:dynamic|dynamicParams|fetchCache|revalidate|experimental_ppr|runtime)\b|\\u/,
+  useCache: /\b(?:runtime|instant)\b|\\u/,
+  neither: /\binstant\b|\\u/,
+};
+
+/**
  * Cheap `code` filter for the compiled-entry hook: only modules mentioning
  * one of the names a mode rejects are parsed.
  */
@@ -151,7 +163,7 @@ export function validateCacheComponentsSourceEntry(
   mode: SegmentConfigCheckMode,
 ): void {
   const lang = scriptParserLanguage(id);
-  if (!lang) return;
+  if (!lang || !SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang });
   if (ast) throwIfIncompatible(ast, mode);
 }
@@ -164,6 +176,7 @@ export function validateCacheComponentsCompiledEntry(
   source: string,
   mode: SegmentConfigCheckMode,
 ): void {
+  if (!SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang: "jsx" });
   if (ast) throwIfIncompatible(ast, mode);
 }
