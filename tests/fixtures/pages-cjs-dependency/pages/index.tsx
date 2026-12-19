@@ -2,7 +2,12 @@
 // Router SSR, as it does in Next.js (issue #585).
 import voidElements, { hr } from "cjs-void-elements";
 import { hljs, loadCore } from "cjs-highlight";
-import memberExports, { member, defined, hidden } from "cjs-member-exports";
+import memberExports, {
+  member,
+  defined,
+  hidden,
+  __cjs_module_runner_transform as markerName,
+} from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
 import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
@@ -25,6 +30,7 @@ import { condition as topLevelReturnCondition } from "cjs-top-level-return";
 import { format } from "esm-module-entry";
 import { kinds as esmRequireTargetKinds } from "cjs-require-esm-target";
 import cycle from "cjs-cycle";
+import legacy from "../lib/legacy.vinext-require.js";
 import { required as moduleExportsKey } from "cjs-module-exports-key";
 
 export default function HomePage() {
@@ -71,6 +77,8 @@ export default function HomePage() {
       <p id="top-level-return">top-level return: {topLevelReturnCondition}</p>
       <p id="esm-entry">module entry: {format}</p>
       <p id="esm-require-target">esm require target: {esmRequireTargetKinds}</p>
+      <p id="marker-name">marker name: {String(markerName)}</p>
+      <p id="suffixed-project-file">suffixed project file: {legacy.kind}</p>
       <p id="cjs-cycle">cycle: {JSON.stringify(cycle)}</p>
       <p id="module-exports-key">module.exports key: {moduleExportsKey}</p>
     </>

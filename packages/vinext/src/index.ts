@@ -2998,8 +2998,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // syntax, so Node's syntax detection loads it as an ES module). Either
       // way `require` and `module` aren't defined in it, and
       // vite-plugin-commonjs mustn't rewrite it as CommonJS.
+      // Only ids the registry handed out: a real file named like one is
+      // converted as before.
       if (
-        isConditionalRequireScriptModuleId(normalizedId) &&
+        conditionalRequireTargets.targetFile(normalizedId) !== undefined &&
         convertsCommonJsInEnvironment(this.environment)
       ) {
         return null;
@@ -3388,7 +3390,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // `require` calls nothing turns into imports.
         if (
           convertsCommonJsInEnvironment(environment) &&
-          isConditionalRequireScriptModuleId(toSlash(stripViteModuleQuery(id)))
+          conditionalRequireTargets.targetFile(id) !== undefined
         ) {
           return false;
         }

@@ -31,23 +31,29 @@ const SSR_MODULE_EXPORTS_KEY: typeof ssrModuleExportsKey = "__vite_ssr_exports__
 //   `require(esm)` does and as Node's own namespace of a CommonJS module has
 //   it;
 // - an ES module that re-exports a converted module with `export *` (and
-//   with it, its marker) returns that module's `module.exports`, as under
+//   with it, its marker export) returns that module's `module.exports`, as under
 //   Node, where `export *` re-exports the `"module.exports"` export of a
 //   CommonJS module's namespace;
 // - the default of a namespace whose other exports all mirror it (an
 //   optimized CommonJS module);
 // - anything else returns the namespace.
+// Named with a string that isn't an identifier, as Node's own reserved
+// `"module.exports"` export is, so no ordinary CommonJS export
+// (`exports.name = …`, which the footer re-exports) can collide with it.
+// `export *` still re-exports it.
+const MARKER_EXPORT = "vinext:commonjs-module-runner";
+const MARKER_FUNCTION = "__vinext_commonjs_module_runner_marker";
+
 const cjsInteropHelper = (name: string): string =>
-  `function ${name}(m) { const r = ${CONVERTED_MODULE_REGISTRY}; if (r?.has(m)) return r.get(m).exports; if ("module.exports" in m) return m["module.exports"]; const t = r?.get(m.__cjs_module_runner_transform); if (t) return t.exports; return "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
+  `function ${name}(m) { const r = ${CONVERTED_MODULE_REGISTRY}; if (r?.has(m)) return r.get(m).exports; if ("module.exports" in m) return m["module.exports"]; const t = r?.get(m[${JSON.stringify(MARKER_EXPORT)}]); if (t) return t.exports; return "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
 /**
  * The export every module converted here ends with; marks it as converted.
  * A function declaration, so it is hoisted: the prelude registers it, with
  * the module's namespace (see {@link CONVERTED_MODULE_REGISTRY}), before the
- * module's code runs.
+ * module's code runs. Its identity is all that matters; it is never called.
  */
-export const COMMONJS_MODULE_RUNNER_MARKER =
-  "export function __cjs_module_runner_transform() { return module.exports; }";
+export const COMMONJS_MODULE_RUNNER_MARKER = `function ${MARKER_FUNCTION}() {}\nexport { ${MARKER_FUNCTION} as ${JSON.stringify(MARKER_EXPORT)} };`;
 
 // The module runner's `export *` helper, in scope of every module it
 // evaluates. It re-exports each enumerable key (own or inherited) of an
@@ -171,7 +177,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   };
   for (const statement of ast.body) visit(statement, true);
 
-  let prelude = `const module = { exports: {} };\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module).set(__cjs_module_runner_transform, module);\n`;
+  let prelude = `const module = { exports: {} };\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module).set(${MARKER_FUNCTION}, module);\n`;
   if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.

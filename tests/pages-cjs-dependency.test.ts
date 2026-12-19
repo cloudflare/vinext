@@ -193,6 +193,16 @@ describe.each([
     expect(html).toMatch(/<p id="esm-entry">module entry: (<!-- -->)?esm<\/p>/);
   });
 
+  it("keeps a CommonJS export named like the converter's old marker", () => {
+    expect(html).toMatch(/<p id="marker-name">marker name: (<!-- -->)?user<\/p>/);
+  });
+
+  it("converts a project CommonJS file named like a synthetic require target", () => {
+    expect(html).toMatch(
+      /<p id="suffixed-project-file">suffixed project file: (<!-- -->)?project<\/p>/,
+    );
+  });
+
   it("requires a CommonJS module as its whole module.exports, even with a module.exports key", () => {
     expect(html).toMatch(
       /<p id="module-exports-key">module\.exports key: (<!-- -->)?\{&quot;module\.exports&quot;:&quot;nested&quot;,&quot;value&quot;:1\}<\/p>/,
