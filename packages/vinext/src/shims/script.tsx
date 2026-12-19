@@ -173,6 +173,10 @@ function buildBeforeInteractiveScriptProps(options: {
       ),
     };
   }
+  // Next.js marks every script it renders or loads with its strategy, after the
+  // author's props (pages/_document.tsx getPreNextScripts and
+  // getBeforeInteractiveInlineScripts).
+  scriptProps["data-nscript"] = "beforeInteractive";
   return scriptProps;
 }
 
@@ -382,6 +386,9 @@ function loadClientScript(
   if (strategy === "worker") {
     el.setAttribute("type", "text/partytown");
   }
+
+  // Matches Next.js loadScript (client/script.tsx).
+  el.setAttribute("data-nscript", strategy);
 
   const markLoaded = () => {
     if (key) loadedScripts.add(key);
