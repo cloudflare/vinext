@@ -1931,6 +1931,15 @@ function isSameHistoryStateData(historyState: unknown, data: unknown): boolean {
 }
 
 /** Writes the in-progress router write if this call is it, consuming its marker. */
+// An app's write before the App Router's popstate listener replays a missed
+// traversal isn't one, unless its data reuses App Router state (a shallow
+// entry's included). Next.js patches history only when it replays, so such a
+// write keeps its __NA exactly when the data carries it.
+function noteExternalHistoryWrite(data: unknown): void {
+  if (readHistoryStateTraversalIndex(data) !== null) return;
+  getNavigationRuntime()?.functions.noteExternalHistoryWrite?.();
+}
+
 function forwardRouterHistoryWrite(
   state: ClientNavigationState,
   method: RouterHistoryWrite["method"],
@@ -2958,7 +2967,7 @@ if (!isServer) {
         unused,
         url,
       );
-      getNavigationRuntime()?.functions.noteExternalHistoryWrite?.();
+      noteExternalHistoryWrite(data);
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "push",
         previousHistoryState,
@@ -3001,7 +3010,7 @@ if (!isServer) {
         unused,
         url,
       );
-      getNavigationRuntime()?.functions.noteExternalHistoryWrite?.();
+      noteExternalHistoryWrite(data);
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "replace",
         previousHistoryState,

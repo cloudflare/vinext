@@ -128,9 +128,10 @@ export type NavigationRuntimeFunctions = {
     previousHistoryState: unknown,
   ) => void;
   /**
-   * Called after every raw (non-app-owned) history.pushState/replaceState, once
-   * the entry is written, so the App Router knows this document wrote the
-   * current entry (it isn't a traversal its popstate listener missed).
+   * Called after a raw (non-app-owned) history.pushState/replaceState whose
+   * data carries no App Router state, once the entry is written, so the App
+   * Router knows this document wrote the current entry (it isn't a traversal
+   * its popstate listener missed).
    */
   noteExternalHistoryWrite?: () => void;
   /**

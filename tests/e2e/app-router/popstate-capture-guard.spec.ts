@@ -190,6 +190,59 @@ test("an app's push between a missed traversal and its replay is left alone", as
   );
 });
 
+// An app's push before the replay that reuses the traversed-to shallow entry's
+// state carries its App Router state, as a raw push of an __NA state does
+// before Next.js patches history, so the traversal is still replayed.
+test("an app's push of a shallow entry's state before the replay is replayed", async ({
+  page,
+  baseURL,
+}) => {
+  const releaseModules = await reloadPageBHoldingClientModules(page, baseURL, {
+    beforeNavigate: async () => {
+      await page.evaluate(() =>
+        window.history.pushState({ shallow: true }, "", "/popstate-capture-guard?shallow=1"),
+      );
+    },
+  });
+  await page.goBack({ waitUntil: "commit" });
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?shallow=1`);
+  await page.evaluate(() => {
+    (window as unknown as { __injectThirdPartyPush: string }).__injectThirdPartyPush = "copy";
+  });
+  releaseModules();
+  await waitForAppRouterHydration(page);
+
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?tp=1`);
+  expect(await page.evaluate(() => (window as unknown as { __stayed?: boolean }).__stayed)).toBe(
+    true,
+  );
+});
+
+// Next.js publishes __NEXT_HYDRATED from Root, which wraps AppRouter, so its
+// callback runs after the router's replay check: a history write from it
+// doesn't stand in for the traversal.
+test("a history write from __NEXT_HYDRATED_CB doesn't suppress the replay", async ({
+  page,
+  baseURL,
+}) => {
+  const releaseModules = await reloadPageBHoldingClientModules(page, baseURL);
+  await page.goBack({ waitUntil: "commit" });
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard`);
+  await page.evaluate(() => {
+    (window as unknown as { __NEXT_HYDRATED_CB: () => void }).__NEXT_HYDRATED_CB = () =>
+      window.history.pushState({ hydratedCallback: true }, "");
+  });
+  releaseModules();
+  await waitForAppRouterHydration(page);
+
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard`);
+  expect(await page.evaluate(() => (window as unknown as { __stayed?: boolean }).__stayed)).toBe(
+    true,
+  );
+});
+
 // A push before hydration that copies the entry's App Router state is replayed
 // as a traversal to the new entry, which then holds this document's history
 // state, not the copied state of the document before the reload.

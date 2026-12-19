@@ -512,7 +512,8 @@ let appRouterPopstate: {
 let checkedMissedTraversalBeforeReplay = false;
 // The history entry this document last wrote before the replay check: the one
 // the bootstrap history write landed on, or one an app's own pushState or
-// replaceState wrote. It holds this document's state, so it isn't a traversal.
+// replaceState wrote with data of its own (not reused App Router state). It
+// holds this document's state, so it isn't a traversal.
 let historyEntryKeyWrittenBeforeReplay: string | null = null;
 
 function getWindowNavigation(): NavigationLike | undefined {
@@ -1658,19 +1659,6 @@ function BrowserRoot({
     };
   }, [hydrationCachePublication, setTreeStateValue]);
 
-  // Next.js publishes its deploy-test hydration marker from a passive effect in
-  // app-index's Root wrapper. Keep the same timing: route client effects have
-  // committed, so callers that mutate the document after __NEXT_HYDRATED_CB
-  // cannot race the initial hydration pass.
-  useEffect(() => {
-    hydrationCachePublication.complete();
-    const hydratedAt = performance.now();
-    window.__VINEXT_HYDRATED_AT = hydratedAt;
-    window.__NEXT_HYDRATED = true;
-    window.__NEXT_HYDRATED_AT = hydratedAt;
-    window.__NEXT_HYDRATED_CB?.();
-  }, [hydrationCachePublication]);
-
   // Next.js adds its popstate listener from the root AppRouter's passive effect,
   // which runs after the passive effects of every layout and page in the
   // hydration commit, so popstate listeners the app adds while hydrating run
@@ -1690,6 +1678,21 @@ function BrowserRoot({
       window.removeEventListener("popstate", listener);
     };
   }, []);
+
+  // Next.js publishes its deploy-test hydration marker from a passive effect in
+  // app-index's Root wrapper. Keep the same timing: route client effects have
+  // committed, so callers that mutate the document after __NEXT_HYDRATED_CB
+  // cannot race the initial hydration pass. Root wraps AppRouter, so the
+  // marker comes after the router's popstate effect above: a history write
+  // from the callback can't land before a missed traversal's replay.
+  useEffect(() => {
+    hydrationCachePublication.complete();
+    const hydratedAt = performance.now();
+    window.__VINEXT_HYDRATED_AT = hydratedAt;
+    window.__NEXT_HYDRATED = true;
+    window.__NEXT_HYDRATED_AT = hydratedAt;
+    window.__NEXT_HYDRATED_CB?.();
+  }, [hydrationCachePublication]);
 
   // This effect snapshots treeState against the controller's current traversal
   // index but only depends on [treeState]. The ordering works because the
