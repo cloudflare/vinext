@@ -9,6 +9,8 @@ import {
 const ParentInlinedIntoSelf = 0b100000;
 const InlinedIntoChild = 0b1000000;
 const HeadInlinedIntoSelf = 0b10000000;
+const HeadOutlined = 0b100000000;
+const PrefetchDisabled = 0b10000000000;
 
 type RootTreePrefetch = {
   buildId?: string;
@@ -17,6 +19,7 @@ type RootTreePrefetch = {
 };
 
 const smallModule = { default() {} };
+const prefetchDisabledModule = { default() {}, prefetch: "force-disabled" };
 const largeModule = {
   prefetchSize: "large",
 };
@@ -58,7 +61,8 @@ function collectNodes(
   const name = hasParent
     ? `${slotPrefix}"${node.name}"${headInlined ? " (+metadata)" : ""}`
     : "root";
-  const tag = inlinedIntoChild ? "inlined" : "outlined";
+  const prefetchDisabled = (node.prefetchHints & PrefetchDisabled) !== 0;
+  const tag = prefetchDisabled ? "dynamic" : inlinedIntoChild ? "inlined" : "outlined";
   const connector = hasParent ? (isLast ? "`-- " : "|-- ") : "";
   lines.push(`${tag} ${prefix}${connector}${name}`);
 
@@ -133,6 +137,74 @@ describe("App Router route tree prefetch", () => {
         'outlined     `-- "large-middle"',
         'inlined         `-- "after"',
         'outlined             `-- "__PAGE__" (+metadata)',
+      ].join("\n"),
+    );
+  });
+
+  // Ported from Next.js: "instant false passthrough: static parents inline
+  // through dynamic layout to static child" in
+  // test/e2e/app-dir/segment-cache/prefetch-inlining/prefetch-inlining.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/prefetch-inlining/prefetch-inlining.test.ts
+  it("marks a force-disabled layout and inlines its parent through it", async () => {
+    const data = await readTree(
+      await routeTreeResponse({
+        layoutTreePositions: [0, 1, 2],
+        layouts: [smallModule, prefetchDisabledModule, smallModule],
+        page: smallModule,
+        routeSegments: ["test-instant-false-passthrough", "inner"],
+      }),
+    );
+
+    expect(renderInliningTree(data.tree)).toBe(
+      [
+        "inlined root",
+        'dynamic `-- "test-instant-false-passthrough"',
+        'inlined     `-- "inner"',
+        'outlined         `-- "__PAGE__" (+metadata)',
+      ].join("\n"),
+    );
+    // The disabled segment passes the root's data through to its child.
+    const disabled = data.tree.slots?.children;
+    expect(disabled?.prefetchHints).toBe(
+      PrefetchDisabled | InlinedIntoChild | ParentInlinedIntoSelf,
+    );
+    // Only the segment that opts out is disabled; descendants prefetch.
+    expect((disabled?.slots?.children?.prefetchHints ?? 0) & PrefetchDisabled).toBe(0);
+    expect(data.tree.prefetchHints & HeadOutlined).toBe(0);
+  });
+
+  it("outlines the parent and the head when a force-disabled page ends the chain", async () => {
+    const data = await readTree(
+      await routeTreeResponse({
+        layoutTreePositions: [0],
+        layouts: [smallModule],
+        page: prefetchDisabledModule,
+        routeSegments: [],
+      }),
+    );
+
+    expect(renderInliningTree(data.tree)).toBe(
+      ["outlined root", 'dynamic `-- "__PAGE__"'].join("\n"),
+    );
+    expect(data.tree.slots?.children?.prefetchHints).toBe(PrefetchDisabled);
+    expect(data.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
+  });
+
+  it("ignores prefetch values that don't disable prefetching", async () => {
+    const data = await readTree(
+      await routeTreeResponse({
+        layoutTreePositions: [0, 1],
+        layouts: [smallModule, { default() {}, prefetch: "partial" }],
+        page: { default() {}, prefetch: "auto" },
+        routeSegments: ["test-small-chain"],
+      }),
+    );
+
+    expect(renderInliningTree(data.tree)).toBe(
+      [
+        "inlined root",
+        'inlined `-- "test-small-chain"',
+        'outlined     `-- "__PAGE__" (+metadata)',
       ].join("\n"),
     );
   });

@@ -309,6 +309,10 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import {
+  APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+  validateAppSegmentConfig,
+} from "./plugins/app-segment-config-validation.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
@@ -2271,6 +2275,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let pagesDir: string;
   let canonicalPagesDir: string;
   let appDir: string;
+  let canonicalAppDir: string;
   let hasAppDir = false;
   let hasPagesDir = false;
   let nextConfig: ResolvedNextConfig;
@@ -3655,6 +3660,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesDir = path.join(baseDir, "pages");
         canonicalPagesDir = canonicalize(pagesDir);
         appDir = path.join(baseDir, "app");
+        canonicalAppDir = canonicalize(appDir);
         hasPagesDir = fs.existsSync(pagesDir);
         hasAppDir = !options.disableAppRouter && fs.existsSync(appDir);
 
@@ -8933,6 +8939,38 @@ export const loadServerActionClient = ${
             void handlePagesMiddleware!(req, res, next).catch(next);
           });
         };
+      },
+    },
+    // Next.js statically checks the `prefetch` route segment config of App
+    // pages and layouts: its value, that the module is a Server Component,
+    // and that cacheComponents is enabled. Every App segment module reaches
+    // the RSC environment, so checking there reports each module once.
+    {
+      name: "vinext:validate-app-segment-config",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { exclude: VIRTUAL_MODULE_ID_RE },
+          code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+        },
+        handler(code, id) {
+          if (!hasAppDir || this.environment?.name !== "rsc") return null;
+          const modulePath = stripViteModuleQuery(id);
+          const canonicalId = canonicalizePageTransformPath(modulePath);
+          if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
+          if (
+            !fileMatcher.isAppRouterPage(canonicalId) &&
+            !fileMatcher.isAppLayoutFile(canonicalId)
+          )
+            return null;
+          validateAppSegmentConfig(code, {
+            cacheComponents: nextConfig?.cacheComponents === true,
+            filePath: modulePath,
+            id: modulePath,
+            page: fileMatcher.stripExtension(canonicalId.slice(canonicalAppDir.length)),
+          });
+          return null;
+        },
       },
     },
     {

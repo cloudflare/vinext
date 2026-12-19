@@ -1,0 +1,202 @@
+/**
+ * The `prefetch` route segment config of App Router pages and layouts.
+ *
+ * Next.js checks it when it statically analyses each segment module
+ * (getAppPageStaticInfo in packages/next/src/build/analysis/get-page-static-info.ts):
+ * the value must be "auto", "partial" or "force-disabled", the module must be
+ * a Server Component, and `cacheComponents` must be enabled.
+ *
+ * Ported from Next.js:
+ * - test/e2e/app-dir/partial-prefetching-segment-config (the config shape)
+ *   https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/partial-prefetching-segment-config
+ * - test/e2e/app-dir/instant-validation-client (the "use client" error)
+ *   https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/instant-validation-client
+ */
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { ViteDevServer } from "vite";
+import { createBuilder } from "vite";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+
+const VALID_FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-prefetch-segment-config");
+const INVALID_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-prefetch-segment-config-invalid",
+);
+
+const PARENT_INLINED_INTO_SELF = 0b100000;
+const INLINED_INTO_CHILD = 0b1000000;
+const PREFETCH_DISABLED = 0b10000000000;
+
+type TreePrefetch = {
+  name: string;
+  prefetchHints: number;
+  slots: null | Record<string, TreePrefetch>;
+};
+
+const PLUGIN_MARKER = '"plugin":"vinext:validate-app-segment-config"';
+
+/** The error text as it appears JSON-escaped in the dev error response. */
+function escaped(message: string): string {
+  return JSON.stringify(message).slice(1, -1);
+}
+
+describe("App Router prefetch segment config", () => {
+  let server: ViteDevServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  async function start(fixtureDir: string, cacheComponents: boolean): Promise<string> {
+    const started = await startFixtureServer(fixtureDir, {
+      nextConfig: cacheComponents ? { cacheComponents: true } : {},
+    });
+    server = started.server;
+    return started.baseUrl;
+  }
+
+  it("accepts every prefetch value Next.js accepts with cacheComponents", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, true);
+
+    for (const [pathname, text] of [
+      ["/auto", "Prefetch auto page"],
+      ["/partial", "Prefetch partial page"],
+      ["/disabled/inner", "Page below a prefetch-disabled layout"],
+    ] as const) {
+      const response = await fetch(`${baseUrl}${pathname}`);
+      expect(response.status, pathname).toBe(200);
+      expect(await response.text()).toContain(text);
+    }
+  });
+
+  // Ported from Next.js: "instant false passthrough" in
+  // test/e2e/app-dir/segment-cache/prefetch-inlining/prefetch-inlining.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/prefetch-inlining/prefetch-inlining.test.ts
+  // Next.js sets PrefetchHint.PrefetchDisabled on the force-disabled segment
+  // only (computeSegmentPrefetchHints), and its parent inlines through it.
+  it("marks only the force-disabled segment PrefetchDisabled in the route tree", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/disabled/inner`, {
+      headers: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/_tree",
+      },
+    });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    const { tree } = JSON.parse(text.slice(text.indexOf(":") + 1)) as { tree: TreePrefetch };
+
+    const disabled = tree.slots?.children;
+    const inner = disabled?.slots?.children;
+    const page = inner?.slots?.children;
+    expect([disabled?.name, inner?.name, page?.name]).toEqual(["disabled", "inner", "__PAGE__"]);
+    expect(tree.prefetchHints & PREFETCH_DISABLED).toBe(0);
+    expect(disabled!.prefetchHints & PREFETCH_DISABLED).toBe(PREFETCH_DISABLED);
+    expect(inner!.prefetchHints & PREFETCH_DISABLED).toBe(0);
+    expect(page!.prefetchHints & PREFETCH_DISABLED).toBe(0);
+    // The root's data passes through the disabled layout to its descendants.
+    expect(tree.prefetchHints & INLINED_INTO_CHILD).toBe(INLINED_INTO_CHILD);
+    expect(disabled!.prefetchHints & PARENT_INLINED_INTO_SELF).toBe(PARENT_INLINED_INTO_SELF);
+
+    const auto = await fetch(`${baseUrl}/auto`, {
+      headers: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/_tree",
+      },
+    });
+    const autoText = await auto.text();
+    const autoTree = JSON.parse(autoText.slice(autoText.indexOf(":") + 1)).tree as TreePrefetch;
+    const autoPage = autoTree.slots?.children?.slots?.children;
+    expect(autoPage?.name).toBe("__PAGE__");
+    expect(autoPage!.prefetchHints & PREFETCH_DISABLED).toBe(0);
+  });
+
+  it("rejects prefetch without cacheComponents", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, false);
+
+    const home = await fetch(`${baseUrl}/`);
+    expect(home.status).toBe(200);
+
+    const page = await fetch(`${baseUrl}/auto`);
+    expect(page.status).toBe(500);
+    const pageBody = await page.text();
+    expect(pageBody).toContain(
+      escaped(
+        'Route "/auto/page" cannot use `export const prefetch = ...` without enabling `cacheComponents`.',
+      ),
+    );
+    expect(pageBody).toContain(PLUGIN_MARKER);
+
+    const layout = await fetch(`${baseUrl}/disabled/inner`);
+    expect(layout.status).toBe(500);
+    expect(await layout.text()).toContain(
+      escaped(
+        'Route "/disabled/layout" cannot use `export const prefetch = ...` without enabling `cacheComponents`.',
+      ),
+    );
+  });
+
+  it("rejects an invalid prefetch value", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/invalid-value`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid segment configuration options detected for "/invalid-value". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: ' +
+          'Invalid prefetch value "allow-runtime" on "/invalid-value", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  it.each([
+    ["page", "/client-page", "client-page/page.tsx"],
+    ["layout", "/client-layout/inner", "client-layout/layout.tsx"],
+  ])('rejects prefetch in a "use client" %s', async (_kind, pathname, file) => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}${pathname}`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        `"prefetch" is a route segment config and can only be used when the segment is a Server Component module. Remove the "use client" directive from "${path.join(INVALID_FIXTURE_DIR, "app", file)}" to use this API.`,
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  it("skips a prefetch value it can't read statically, as Next.js does", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/runtime-value`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("Runtime prefetch value");
+  });
+
+  it("fails the build when prefetch is used without cacheComponents", async () => {
+    const root = await createIsolatedFixture(VALID_FIXTURE_DIR, "vinext-prefetch-config-");
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      plugins: [vinext({ appDir: root, nextConfig: {} })],
+      logLevel: "silent",
+    });
+    try {
+      await expect(builder.buildApp()).rejects.toThrow(
+        /Route "\/(auto\/page|partial\/page|disabled\/layout)" cannot use `export const prefetch = \.\.\.` without enabling `cacheComponents`\./,
+      );
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
