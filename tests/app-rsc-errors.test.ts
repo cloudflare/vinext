@@ -247,6 +247,22 @@ describe("app RSC error primitives", () => {
     expect(frozen.message).toBe("useState is not a function");
   });
 
+  it("rewrites a next/navigation client hook missing from the react-server layer", () => {
+    const onError = createRscOnErrorHandler({
+      errorContext: null,
+      nodeEnv: "development",
+      reportRequestError() {},
+      requestInfo: null,
+    });
+    const error = new TypeError("__vite_ssr_import_0__.usePathname is not a function");
+    onError(error);
+    expect(error.message).toMatch(/^usePathname only works in Client Components/);
+
+    const segments = new TypeError("navigation.useSelectedLayoutSegments is not a function");
+    onError(segments);
+    expect(segments.message).toMatch(/^useSelectedLayoutSegments only works in Client Components/);
+  });
+
   // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
   // It reports getProperError(thrownValue) and only hashes a thrown string.
   it.each([
