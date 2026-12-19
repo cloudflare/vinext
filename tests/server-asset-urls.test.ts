@@ -312,6 +312,7 @@ describe("edge runtime detection", () => {
     ["pages-node-only-index-entries", false, "edge _app/index and 404/index"],
     ["pages-declaration-file", false, 'a declaration file declaring runtime = "edge"'],
     ["pages-node-modules-route", true, "an edge page under a route directory named node_modules"],
+    ["pages-symlinked-dir", false, "an edge page reached only through a symlinked directory"],
   ])("tests/fixtures/edge-runtime-scan/%s → %s (%s)", (name, expected) => {
     const appRoot = path.resolve(import.meta.dirname, "fixtures/edge-runtime-scan", name);
     const dir = (sub: string) =>

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, globSync } from "node:fs";
 import { glob } from "node:fs/promises";
 import path, { toSlash } from "pathslash";
 import { escapeRegExp } from "../utils/regex.js";
@@ -224,6 +224,23 @@ export async function* scanWithExtensions(
     if (skipDeclarations && file.endsWith(".d.ts")) continue;
     yield toSlash(file);
   }
+}
+
+/**
+ * `scanWithExtensions` for a caller that can't await, such as a plugin's
+ * `applyToEnvironment`: the same pattern, traversal (symlinked directories
+ * aren't followed) and declaration-file rule.
+ */
+export function scanWithExtensionsSync(
+  stem: string,
+  cwd: string,
+  extensions: readonly string[],
+): string[] {
+  const pattern = includeDotDirectoryMatches(buildExtensionGlob(stem, extensions));
+  const skipDeclarations = skipsDeclarationFiles(extensions);
+  return globSync(pattern, { cwd })
+    .filter((file) => !(skipDeclarations && file.endsWith(".d.ts")))
+    .map((file) => toSlash(file));
 }
 
 // optimizeDeps.entries globs for the route source files under `dir`.

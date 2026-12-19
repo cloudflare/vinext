@@ -15,13 +15,13 @@
  * build/utils.ts).
  */
 import fs from "node:fs";
-import path, { toSlash } from "pathslash";
+import path from "pathslash";
 import { extractExportConstObjectString, extractExportConstString } from "../build/report.js";
 import { isProxyFile } from "../server/middleware.js";
 import {
   findFileWithExts,
   findRouteFileWithExts,
-  skipsDeclarationFiles,
+  scanWithExtensionsSync,
   type ValidFileMatcher,
 } from "./file-matcher.js";
 
@@ -60,18 +60,15 @@ function readStaticRuntime(filePath: string, kind: EdgeRuntimeSourceKind): strin
 }
 
 /**
- * The files under `dir`, as slash-separated relative paths. As in route
- * discovery (`scanWithExtensions`), declaration files aren't page or route
- * files when `ts` is a page extension; layouts resolve through
- * `findFileWithExts`, which keeps them.
+ * The source files under `dir`, as slash-separated relative paths, found as
+ * route discovery finds them (`scanWithExtensions`): symlinked directories
+ * aren't followed, and declaration files aren't page or route files when `ts`
+ * is a page extension. Layouts resolve through `findFileWithExts`, which keeps
+ * them.
  */
 function listFiles(dir: string, fileMatcher: ValidFileMatcher): string[] {
-  const skipDeclarations = skipsDeclarationFiles(fileMatcher.extensions);
   try {
-    return fs
-      .readdirSync(dir, { recursive: true, encoding: "utf8" })
-      .map((entry) => toSlash(entry))
-      .filter((entry) => !(skipDeclarations && entry.endsWith(".d.ts")));
+    return scanWithExtensionsSync("**/*", dir, fileMatcher.extensions);
   } catch {
     return [];
   }
