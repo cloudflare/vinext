@@ -1805,14 +1805,14 @@ describe("next/navigation shim", () => {
     }
   });
 
-  it("permanentRedirect() defaults to 'replace' when no type given", async () => {
+  it("permanentRedirect() leaves an omitted type for the caller to resolve", async () => {
     const { permanentRedirect } = await import("../packages/vinext/src/shims/navigation.js");
     try {
       permanentRedirect("/new-page");
       expect.unreachable("should have thrown");
     } catch (e: any) {
       const parts = e.digest.split(";");
-      expect(parts[1]).toBe("replace");
+      expect(parts[1]).toBe("");
     }
   });
 
@@ -1827,7 +1827,7 @@ describe("next/navigation shim", () => {
     } catch (error: any) {
       expect(parseNextRedirectDigest(error.digest)).toEqual({
         status: 308,
-        type: "replace",
+        type: null,
         url: "",
       });
     }

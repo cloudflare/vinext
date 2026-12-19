@@ -70,13 +70,11 @@ export function redirect(url: string, type?: "replace" | "push" | RedirectType):
   );
 }
 
-export function permanentRedirect(
-  url: string,
-  type: "replace" | "push" | RedirectType = "replace",
-): never {
+// Like redirect(), leave an omitted type for the catch site to resolve.
+export function permanentRedirect(url: string, type?: "replace" | "push" | RedirectType): never {
   throw new VinextNavigationError(
     `NEXT_REDIRECT:${url}`,
-    `NEXT_REDIRECT;${type};${encodeURIComponent(url)};308`,
+    `NEXT_REDIRECT;${type ?? ""};${encodeURIComponent(url)};308`,
   );
 }
 

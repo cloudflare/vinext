@@ -1,6 +1,6 @@
 "use server";
 
-import { notFound, redirect } from "next/navigation";
+import { notFound, permanentRedirect, redirect } from "next/navigation";
 
 // Simple in-memory counter for testing server actions
 let likeCount = 0;
@@ -34,6 +34,10 @@ export async function addMessage(formData: FormData): Promise<string> {
  */
 export async function redirectAction(): Promise<void> {
   redirect("/about");
+}
+
+export async function permanentRedirectAction(type?: "push" | "replace"): Promise<void> {
+  permanentRedirect("/about", type);
 }
 
 /**
