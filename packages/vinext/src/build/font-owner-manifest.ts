@@ -53,19 +53,39 @@ export function fontOwnerKey(root: string, id: string): string {
  * boundaries and parallel slots. A slot renders its page in its layout, or,
  * when it has no page, its default without that layout. Intercepting routes are left out. They render only on
  * a soft navigation, as entries of their own in Next.js.
+ *
+ * The layouts and templates come first, outermost first, as they render
+ * around the page: the order of the files is the order their fonts' CSS is
+ * linked in.
  */
 export function fontRouteFiles(route: FontOwnerRoute): string[] {
-  return actionOwnerRouteEntryIds({
-    ...route,
-    parallelSlots: route.parallelSlots.map((slot) => ({
-      ...slot,
-      defaultPath: slot.pagePath ? null : slot.defaultPath,
-      // The renderer wraps only a slot's page in its layout, not its default.
-      layoutPath: slot.pagePath ? slot.layoutPath : null,
-      interceptingRoutes: [],
-    })),
-    siblingIntercepts: [],
-  });
+  return layoutsFirst(
+    [...route.layouts, ...route.templates],
+    actionOwnerRouteEntryIds({
+      ...route,
+      parallelSlots: route.parallelSlots.map((slot) => ({
+        ...slot,
+        defaultPath: slot.pagePath ? null : slot.defaultPath,
+        // The renderer wraps only a slot's page in its layout, not its default.
+        layoutPath: slot.pagePath ? slot.layoutPath : null,
+        interceptingRoutes: [],
+      })),
+      siblingIntercepts: [],
+    }),
+  );
+}
+
+function layoutsFirst(
+  layouts: readonly (string | null | undefined)[],
+  files: readonly string[],
+): string[] {
+  const present = new Set(files);
+  return [
+    ...new Set([
+      ...layouts.filter((file): file is string => typeof file === "string" && present.has(file)),
+      ...files,
+    ]),
+  ];
 }
 
 /**
@@ -76,15 +96,18 @@ export function fontRouteFiles(route: FontOwnerRoute): string[] {
 export function fontInterceptFiles(route: FontOwnerRoute): Map<string, string[]> {
   const own = new Set(fontRouteFiles(route));
   // The entries of the route with only this intercept left in it.
-  const filesOf = (only: unknown) =>
-    actionOwnerRouteEntryIds({
-      ...route,
-      parallelSlots: route.parallelSlots.map((slot) => ({
-        ...slot,
-        interceptingRoutes: slot.interceptingRoutes.filter((intercept) => intercept === only),
-      })),
-      siblingIntercepts: route.siblingIntercepts.filter((intercept) => intercept === only),
-    }).filter((file) => !own.has(file));
+  const filesOf = (only: { layoutPaths: readonly (string | null)[] }) =>
+    layoutsFirst(
+      only.layoutPaths,
+      actionOwnerRouteEntryIds({
+        ...route,
+        parallelSlots: route.parallelSlots.map((slot) => ({
+          ...slot,
+          interceptingRoutes: slot.interceptingRoutes.filter((intercept) => intercept === only),
+        })),
+        siblingIntercepts: route.siblingIntercepts.filter((intercept) => intercept === only),
+      }).filter((file) => !own.has(file)),
+    );
   const files = new Map<string, string[]>();
   for (const slot of route.parallelSlots) {
     if (typeof slot.id !== "string") continue;
@@ -103,25 +126,33 @@ export function fontInterceptFiles(route: FontOwnerRoute): Map<string, string[]>
   return files;
 }
 
+/** The modules a module imports, each kind in source order. */
+export type ModuleImports = {
+  readonly imported: readonly string[];
+  readonly dynamic: readonly string[];
+};
+
 /** Each module of a build's graph with the modules it imports, statically or dynamically. */
-export type ModuleGraphSnapshot = ReadonlyMap<string, readonly string[]>;
+export type ModuleGraphSnapshot = ReadonlyMap<string, ModuleImports>;
 
 export function snapshotModuleGraph(
   ids: Iterable<string>,
   getModuleInfo: (id: string) => ModuleGraphInfo | null,
 ): ModuleGraphSnapshot {
-  const graph = new Map<string, readonly string[]>();
+  const graph = new Map<string, ModuleImports>();
   for (const id of ids) {
     const info = getModuleInfo(id);
-    if (info) graph.set(id, [...info.importedIds, ...info.dynamicallyImportedIds]);
+    if (info) {
+      graph.set(id, { imported: [...info.importedIds], dynamic: [...info.dynamicallyImportedIds] });
+    }
   }
   return graph;
 }
 
 function importersOf(graph: ModuleGraphSnapshot): Map<string, string[]> {
   const importers = new Map<string, string[]>();
-  for (const [importer, imported] of graph) {
-    for (const id of imported) {
+  for (const [importer, { imported, dynamic }] of graph) {
+    for (const id of [...imported, ...dynamic]) {
       let list = importers.get(id);
       if (!list) importers.set(id, (list = []));
       list.push(importer);
@@ -240,31 +271,38 @@ export function buildFontOwnerManifest(options: {
     }
   }
   // The server owners `files` reach, in the order their modules evaluate:
-  // depth first in import order, each module after its imports. Their
-  // stylesheets are linked in this order, as Next.js orders the CSS a route's
-  // modules import, so a later font's rule still wins the cascade.
+  // depth first in import order, each module after its static imports and
+  // before its dynamic ones, which load as it renders. Their stylesheets are
+  // linked in this order, as Next.js orders the CSS a route's modules import,
+  // so a later font's rule still wins the cascade.
   const evaluationOrder = (files: readonly string[]) => {
     const order = new Map<string, number>();
     const visited = new Set<string>();
-    const frames: { id: string; next: number }[] = [];
+    const frames: { id: string; imports: readonly string[]; next: number; evaluated: boolean }[] =
+      [];
     const enter = (id: string) => {
       if (visited.has(id) || !reachesServerOwner.has(id)) return;
       visited.add(id);
-      frames.push({ id, next: 0 });
+      frames.push({ id, imports: options.rsc.get(id)?.imported ?? [], next: 0, evaluated: false });
     };
     for (const file of files) {
       enter(file);
       while (frames.length > 0) {
         const frame = frames[frames.length - 1]!;
-        const imported = options.rsc.get(frame.id) ?? [];
-        if (frame.next < imported.length) {
-          enter(imported[frame.next++]!);
+        if (frame.next < frame.imports.length) {
+          enter(frame.imports[frame.next++]!);
+          continue;
+        }
+        if (!frame.evaluated) {
+          frame.evaluated = true;
+          for (const key of serverOwnersByRscModule.get(frame.id) ?? []) {
+            if (!order.has(key)) order.set(key, order.size);
+          }
+          frame.imports = options.rsc.get(frame.id)?.dynamic ?? [];
+          frame.next = 0;
           continue;
         }
         frames.pop();
-        for (const key of serverOwnersByRscModule.get(frame.id) ?? []) {
-          if (!order.has(key)) order.set(key, order.size);
-        }
       }
     }
     return order;

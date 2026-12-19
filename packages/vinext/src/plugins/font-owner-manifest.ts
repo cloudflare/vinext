@@ -436,8 +436,16 @@ async function walkDevModuleGraph(
 ): Promise<void> {
   const visited = new Set<string>();
   // Depth first in import order: `leave` sees each module it walked through
-  // after its imports, in the order they evaluate.
-  const frames: { id: string; imports: string[]; next: number }[] = [];
+  // after its static imports and before its dynamic ones, which load as it
+  // renders, in the order they evaluate. A module runner's transform lists
+  // the URLs of a module's dynamic imports (`dynamicDeps`).
+  const frames: {
+    id: string;
+    imports: string[];
+    dynamic: string[];
+    next: number;
+    left: boolean;
+  }[] = [];
   const enter = async (id: string) => {
     if (visited.has(id) || id.startsWith("\0")) return;
     visited.add(id);
@@ -452,11 +460,15 @@ async function walkDevModuleGraph(
     }
     if (!module) return;
     if (!visit(id, module.file)) return;
+    const dynamicUrls = new Set(
+      (module.transformResult?.dynamicDeps ?? []).map(withoutTimestampQuery),
+    );
     const imports: string[] = [];
+    const dynamic: string[] = [];
     for (const imported of module.importedModules) {
-      if (imported.id) imports.push(imported.id);
+      if (imported.id) (dynamicUrls.has(imported.url) ? dynamic : imports).push(imported.id);
     }
-    frames.push({ id, imports, next: 0 });
+    frames.push({ id, imports, dynamic, next: 0, left: false });
   };
   for (const root of roots) {
     await enter(root);
@@ -466,10 +478,22 @@ async function walkDevModuleGraph(
         await enter(frame.imports[frame.next++]!);
         continue;
       }
+      if (!frame.left) {
+        frame.left = true;
+        leave?.(frame.id);
+        frame.imports = frame.dynamic;
+        frame.next = 0;
+        continue;
+      }
       frames.pop();
-      leave?.(frame.id);
     }
   }
+}
+
+// A URL without the `t` query Vite adds to one it reloaded, as the module
+// graph keys it.
+function withoutTimestampQuery(url: string): string {
+  return url.replace(/\bt=\d{13}&?\b/, "").replace(/[?&]$/, "");
 }
 
 /**

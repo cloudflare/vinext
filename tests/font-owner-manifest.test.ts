@@ -11,6 +11,10 @@ import {
 } from "../packages/vinext/src/build/font-owner-manifest.js";
 import { createFontOwnerManifestPlugin } from "../packages/vinext/src/plugins/font-owner-manifest.js";
 
+// A build's module graph from each module's static imports.
+const graph = (entries: [string, string[]][] = []) =>
+  new Map(entries.map(([id, imported]) => [id, { imported, dynamic: [] as string[] }]));
+
 // Issue #4810: the route font manifest lists, for each App Router route, the
 // modules whose fonts its render carries, like Next.js' next-font-manifest.
 describe("buildFontOwnerManifest", () => {
@@ -28,7 +32,7 @@ describe("buildFontOwnerManifest", () => {
   });
   const build = (overrides: Partial<Parameters<typeof buildFontOwnerManifest>[0]> = {}) =>
     buildFontOwnerManifest({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", []],
         ["/app/a/layout.tsx", ["/app/a/fonts.ts", "/app/shared.ts"]],
         ["/app/a/page.tsx", []],
@@ -41,7 +45,7 @@ describe("buildFontOwnerManifest", () => {
         ["/app/fonts.ts", []],
         ["/app/shared.ts", []],
       ]),
-      ssr: new Map([
+      ssr: graph([
         ["/app/b/client.tsx", ["/app/b/button.tsx"]],
         ["/app/b/button.tsx", ["/app/b/client.tsx"]],
       ]),
@@ -80,12 +84,12 @@ describe("buildFontOwnerManifest", () => {
 
   it("gives every route the owners of a file they share", () => {
     const manifest = build({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", ["/app/fonts.ts"]],
         ["/app/a/page.tsx", []],
         ["/app/fonts.ts", []],
       ]),
-      ssr: new Map(),
+      ssr: graph(),
       clientReferences: new Map(),
       routes: new Map([
         ["/a", files("/app/a/page.tsx", "/app/layout.tsx")],
@@ -99,8 +103,8 @@ describe("buildFontOwnerManifest", () => {
 
   it("reads a client reference that is itself a route file from the SSR graph", () => {
     const manifest = build({
-      rsc: new Map([["/app/b/client.tsx", []]]),
-      ssr: new Map([["/app/b/client.tsx", []]]),
+      rsc: graph([["/app/b/client.tsx", []]]),
+      ssr: graph([["/app/b/client.tsx", []]]),
       routes: new Map([["/b", files("/app/b/client.tsx")]]),
       routelessFiles: [],
     });
@@ -110,13 +114,13 @@ describe("buildFontOwnerManifest", () => {
 
   it("keeps each intercepting route's fonts out of the documents and apart in the payload", () => {
     const manifest = build({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", []],
         ["/app/page.tsx", []],
         ["/app/@modal/(.)photo/page.tsx", []],
         ["/app/@modal/(.)video/page.tsx", []],
       ]),
-      ssr: new Map(),
+      ssr: graph(),
       clientReferences: new Map(),
       routes: new Map([
         [
@@ -144,13 +148,13 @@ describe("buildFontOwnerManifest", () => {
 
   it("gives the standalone global-not-found render only its own fonts", () => {
     const manifest = build({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", ["/app/fonts.ts"]],
         ["/app/global-not-found.tsx", ["/app/a/fonts.ts"]],
         ["/app/fonts.ts", []],
         ["/app/a/fonts.ts", []],
       ]),
-      ssr: new Map(),
+      ssr: graph(),
       clientReferences: new Map(),
       routes: new Map(),
       globalNotFoundFiles: ["/app/global-not-found.tsx"],

@@ -175,18 +175,20 @@ async function coldDynamicOwnerCss(baseUrl: string) {
   return pick((await documentCss(baseUrl, html)).css);
 }
 
-// `/f`'s page imports `z-font` before `a-font`, and both set `--font-order`.
-// Next.js links a route's font CSS in the order its modules import it, so with
-// both variable classes applied `a-font`'s rule wins, as it did when vinext
-// carried the rules inline in registration order. Their owner keys sort the
-// other way.
+// Next.js links a route's font CSS in the order its modules evaluate: the
+// layouts' around the page, outermost first, each module's after the modules
+// it imports, and a `next/dynamic` component's after the module that renders
+// it. On `/f`, every font but the root layout's sets `--font-order`, so the
+// last one linked wins the cascade, as it did when vinext carried the rules
+// inline in registration order. Their owner keys sort another way, and the
+// route's files list its page first.
 async function fontStylesheetOrder(baseUrl: string) {
   const families = async (hrefs: string[]) =>
     (await Promise.all(hrefs.map((href) => stylesheet(baseUrl, href)))).flatMap(
-      (css) => css.match(/\b[az]Font\b/)?.[0] ?? [],
+      (css) => css.match(/\b(?:root|layout|z|a|page|lazy)Font\b/)?.[0] ?? [],
     );
   const html = await (await fetch(`${baseUrl}/f`)).text();
-  expect(html).toContain("Page F");
+  expect(html).toContain("Lazy F");
   const payload = await (await fetchRsc(baseUrl, "/f")).text();
   return {
     document: await families((await documentCss(baseUrl, html)).hrefs),
@@ -194,10 +196,8 @@ async function fontStylesheetOrder(baseUrl: string) {
   };
 }
 
-const EXPECTED_FONT_STYLESHEET_ORDER = {
-  document: ["zFont", "aFont"],
-  payload: ["zFont", "aFont"],
-};
+const FONT_ORDER = ["rootFont", "layoutFont", "zFont", "aFont", "pageFont", "lazyFont"];
+const EXPECTED_FONT_STYLESHEET_ORDER = { document: FONT_ORDER, payload: FONT_ORDER };
 
 const EXPECTED_FONT_CSS_REFERENCES = {
   sharedVariableOnRoot: ["rootFont"],
