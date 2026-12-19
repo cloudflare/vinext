@@ -129,9 +129,14 @@ describe("static export: Route Handlers", () => {
     });
   });
 
-  it("leaves out a handler whose dynamicParams the build can't read", async () => {
-    await expect(fs.access(path.join(root, "dist/client/api/reexported/first"))).rejects.toThrow();
-    expect(result?.routes.find((entry) => entry.route === "/api/reexported/:id")).toMatchObject({
+  it.each([
+    // `export { dynamicParams } from "./config"`
+    "reexported",
+    // `export const { dynamicParams } = { dynamicParams: true }`
+    "destructured",
+  ])("leaves out the %s handler, whose dynamicParams the build can't read", async (name) => {
+    await expect(fs.access(path.join(root, `dist/client/api/${name}/first`))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === `/api/${name}/:id`)).toMatchObject({
       status: "skipped",
       reason: "api",
     });

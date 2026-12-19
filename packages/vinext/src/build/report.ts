@@ -117,6 +117,31 @@ function bindingName(pattern: BindingPattern): string | null {
   return pattern.type === "Identifier" ? pattern.name : null;
 }
 
+/** Whether a destructuring pattern (`{ a }`, `[a]`, `{ b: a = 1 }`) binds `name`. */
+function patternBindsName(pattern: BindingPattern, name: string): boolean {
+  switch (pattern.type) {
+    case "Identifier":
+      return pattern.name === name;
+    case "AssignmentPattern":
+      return patternBindsName(pattern.left, name);
+    case "ArrayPattern":
+      return pattern.elements.some(
+        (element) =>
+          element !== null &&
+          patternBindsName(element.type === "RestElement" ? element.argument : element, name),
+      );
+    case "ObjectPattern":
+      return pattern.properties.some((property) =>
+        patternBindsName(
+          property.type === "RestElement" ? property.argument : property.value,
+          name,
+        ),
+      );
+    default:
+      return false;
+  }
+}
+
 function declarationHasBindingName(declaration: Statement | null, name: string): boolean {
   if (declaration === null) return false;
 
@@ -432,6 +457,9 @@ export function readExportedBoolean(code: string, name: string): boolean | null 
     if (node.declaration?.type === "VariableDeclaration") {
       for (const declarator of node.declaration.declarations) {
         if (bindingName(declarator.id) === name) return booleanOf(declarator.init);
+        // `export const { dynamicParams } = ...`: exported, but its value
+        // isn't a literal the build can read.
+        if (patternBindsName(declarator.id, name)) return "unknown";
       }
     }
     for (const specifier of node.specifiers) {
