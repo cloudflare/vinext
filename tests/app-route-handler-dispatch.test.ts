@@ -1065,10 +1065,13 @@ describe("app route handler dispatch", () => {
         }),
       );
       expect(result).toBe(404);
+      // Next.js: revalidate() in packages/next/src/server/web/spec-extension/revalidate.ts
+      const learnMore = "Learn more: https://nextjs.org/docs/messages/revalidate-in-use-cache";
       expect(errors).toEqual([
-        expect.stringContaining('used "revalidateTag posts" inside `generateStaticParams`'),
-        expect.stringContaining('used "revalidatePath /posts" inside `generateStaticParams`'),
-        expect.stringContaining('used "revalidateTag cached" inside `generateStaticParams`'),
+        `Route "/posts/[slug]": \`revalidateTag("posts")\` can't be called inside \`generateStaticParams\`. Call it from a Server Action or Route Handler instead.\n${learnMore}`,
+        `Route "/posts/[slug]": \`revalidatePath("/posts")\` can't be called inside \`generateStaticParams\`. Call it from a Server Action or Route Handler instead.\n${learnMore}`,
+        // The cached function's work unit is the innermost, so its error wins.
+        `Route "/posts/[slug]": \`revalidateTag("cached")\` can't be called inside a cached function. Call it from a Server Action or Route Handler instead.\n${learnMore}`,
       ]);
     });
 
@@ -1318,7 +1321,9 @@ describe("app route handler dispatch", () => {
         return (await listed.response).status;
       });
       expect(status).toBe(200);
-      expect(outcome).toContain('`connection()` cannot be called inside "use cache"');
+      expect(outcome).toBe(
+        'Route "/posts/[slug]": `connection()` can\'t be called inside `"use cache"` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+      );
     });
 
     it('rejects "use cache: private" in generateStaticParams, as Next.js does', async () => {
@@ -1348,7 +1353,9 @@ describe("app route handler dispatch", () => {
         return (await listed.response).status;
       });
       expect(status).toBe(200);
-      expect(outcome).toBe('"use cache: private" cannot be used outside of a request context.');
+      expect(outcome).toBe(
+        'Route "/posts/[slug]": `"use cache: private"` needs an active request, so it can\'t be used during `generateStaticParams` or other build-time contexts. Move it to a request-time component or function.\nLearn more: https://nextjs.org/docs/messages/use-cache-private-composition',
+      );
       expect(calls).toBe(1);
     });
 

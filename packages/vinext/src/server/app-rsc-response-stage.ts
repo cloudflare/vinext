@@ -3,6 +3,7 @@ import {
   getDraftModeCookieHeader,
   headersContextFromRequest,
   restoreDraftModeTransition,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
 import { ensureFetchPatch, setCurrentFetchSoftTags } from "vinext/shims/fetch-cache";
 import {
@@ -381,6 +382,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         });
         const rootParams = pickRootParams(renderParams, route.rootParamNames);
         setRootParams(rootParams);
+        setRequestRoutePattern(route.pattern);
 
         if (props.kind === "app-route-handler") {
           setCurrentFetchSoftTags(

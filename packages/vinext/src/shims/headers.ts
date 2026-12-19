@@ -51,6 +51,7 @@ export {
   markDynamicUsage,
   markRenderRequestApiUsage,
   onRenderDynamicLatched,
+  setRequestRoutePattern,
   throwIfInsideCacheScope,
   throwIfStaticGenerationAccessError,
   type HeadersAccessPhase,
@@ -534,6 +535,7 @@ export function runWithHeadersContext<T>(
     pendingSetCookies: [],
     draftModeCookieHeader: null,
     phase: "render",
+    routePattern: null,
   };
 
   return _als.run(state, fn);

@@ -1225,8 +1225,8 @@ test.describe("unstable_cache data cache (OpenNext compat)", () => {
         host: "ok",
         bytes: "ok",
       });
-      expect(reads.cookies.message).toContain(
-        "`request.cookies` cannot be called inside a function cached with `unstable_cache()`",
+      expect(reads.cookies.message).toBe(
+        'Route "/nextjs-compat/api/unstable-cache-request-read": `request.cookies` can\'t be read inside `unstable_cache()`. Read it outside the cached function and pass what you need as an argument.\nLearn more: https://nextjs.org/docs/app/api-reference/functions/unstable_cache',
       );
     }
 

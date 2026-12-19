@@ -9,7 +9,16 @@
 
 import type { RenderRequestApiKind } from "../../server/cache-proof.js";
 import type { HeadersContext } from "../headers.js";
+import { patternToNextRoute } from "../../routing/route-pattern.js";
 import { getOrCreateAls } from "./als-registry.js";
+import {
+  createRequestApiInPrivateUseCacheError,
+  createRequestApiInUnstableCacheError,
+  createRequestApiInUseCacheError,
+  createRouteHandlerRequestInUnstableCacheError,
+  createRouteHandlerRequestInUseCacheError,
+  type CacheScopeRequestApi,
+} from "./cache-scope-messages.js";
 import {
   ensureRenderDynamicLatch,
   getRequestContext,
@@ -44,6 +53,12 @@ export type VinextHeadersShimState = {
   pendingSetCookies: string[];
   draftModeCookieHeader: string | null;
   phase: HeadersAccessPhase;
+  /**
+   * The pattern of the App Router route the request renders, such as
+   * `/blog/:slug`, which cache-scope errors name, like Next.js's
+   * `workStore.route`. Null until routing matches one.
+   */
+  routePattern: string | null;
 };
 
 export type ConnectionProbeState = {
@@ -83,6 +98,7 @@ const _fallbackState = (_g[_FALLBACK_KEY] ??= {
   pendingSetCookies: [],
   draftModeCookieHeader: null,
   phase: "render",
+  routePattern: null,
 } satisfies VinextHeadersShimState) as VinextHeadersShimState;
 
 export function getHeadersShimState(): VinextHeadersShimState {
@@ -250,15 +266,6 @@ function _getUseCacheGuardContext(): UseCacheGuardContext | null {
   return store;
 }
 
-function _isInsidePublicUseCache(): boolean {
-  const ctx = _getUseCacheGuardContext();
-  // Next.js models "use cache: private" as a private-cache work unit that
-  // carries request headers and cookies. Only public "use cache" scopes freeze
-  // request APIs into persisted cache entries and must reject these reads.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/work-unit-async-storage.external.ts
-  return ctx !== null && ctx.variant !== "private";
-}
-
 /**
  * The active "use cache: private" scope's context, one object per execution,
  * or null. Like Next.js's private-cache work unit, which runs in the render
@@ -279,55 +286,93 @@ export function isInsideAnyCacheScope(): boolean {
   return _getUseCacheGuardContext() !== null || _isInsideUnstableCache();
 }
 
-/** The error a dynamic request API throws inside a public "use cache". */
-export function createUseCacheAccessError(apiName: string): Error {
-  return new Error(
-    `\`${apiName}\` cannot be called inside "use cache". ` +
-      `If you need this data inside a cached function, call \`${apiName}\` ` +
-      "outside and pass the required data as an argument.",
-  );
+/** Name the App Router route the request renders in cache-scope errors. */
+export function setRequestRoutePattern(pattern: string | null): void {
+  getHeadersShimState().routePattern = pattern;
 }
 
 /**
- * Throw if the current execution is inside a "use cache" or unstable_cache()
- * scope. Called by dynamic request APIs (headers, cookies, connection) to
- * prevent request-specific data from being frozen into cached results.
- *
- * @param apiName - The name of the API being called (e.g. "connection()")
+ * The route cache-scope and revalidation errors name, in Next.js route syntax
+ * (`/blog/[slug]`), as Next.js names its work store's route: the route whose
+ * `generateStaticParams` runs, else the App Router route the request renders.
+ * Undefined when neither is known.
  */
-export function throwIfInsideCacheScope(apiName: string): void {
-  if (_isInsidePublicUseCache()) {
-    const error = createUseCacheAccessError(apiName);
-    // Record the error on the request context so it survives user try/catch
-    // and can be forwarded to the dev overlay on client-side navigations.
-    // Ported from Next.js: workStore.invalidDynamicUsageError assignment in
-    // packages/next/src/server/app-render/app-render.tsx
-    // https://github.com/vercel/next.js/commit/f5e54c06726b571a042fce67417e40a29f6b8689
-    try {
-      const cacheCtx = _getUseCacheGuardContext();
-      if (cacheCtx) cacheCtx.invalidDynamicUsageError = error;
-      const ctx = getRequestContext();
-      if (ctx) ctx.invalidDynamicUsageError = error;
-      propagateInvalidDynamicUsageError(getHeadersShimState(), error);
-    } catch {
-      // Ignore — best-effort recording for dev diagnostics
-    }
-    throw error;
+export function getCacheScopeRoute(
+  state: VinextHeadersShimState = getHeadersShimState(),
+): string | undefined {
+  const pattern = state.headersContext?.staticParamsRoute ?? state.routePattern;
+  return pattern == null ? undefined : patternToNextRoute(pattern);
+}
+
+/**
+ * Record an error thrown inside "use cache" on the cache scope and the request,
+ * so it survives user try/catch and can be forwarded to the dev overlay on
+ * client-side navigations.
+ * Ported from Next.js: workStore.invalidDynamicUsageError assignment in
+ * packages/next/src/server/app-render/app-render.tsx
+ * https://github.com/vercel/next.js/commit/f5e54c06726b571a042fce67417e40a29f6b8689
+ */
+function throwUseCacheError(cacheCtx: UseCacheGuardContext, error: Error): never {
+  try {
+    cacheCtx.invalidDynamicUsageError = error;
+    const ctx = getRequestContext();
+    if (ctx) ctx.invalidDynamicUsageError = error;
+    propagateInvalidDynamicUsageError(getHeadersShimState(), error);
+  } catch {
+    // Ignore — best-effort recording for dev diagnostics
+  }
+  throw error;
+}
+
+function throwUnstableCacheError(error: Error): never {
+  try {
+    const ctx = getRequestContext();
+    if (ctx) ctx.invalidDynamicUsageError = error;
+    propagateInvalidDynamicUsageError(getHeadersShimState(), error);
+  } catch {
+    // Ignore — best-effort recording for dev diagnostics
+  }
+  throw error;
+}
+
+/**
+ * Throw if the current execution is inside a cache scope that rejects `api`:
+ * a public "use cache" or unstable_cache() rejects every request API, and
+ * "use cache: private" rejects `connection()` and draft mode toggles. Keeps
+ * request-specific data from being frozen into cached results.
+ */
+export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
+  const cacheCtx = _getUseCacheGuardContext();
+  if (cacheCtx !== null && cacheCtx.variant !== "private") {
+    throwUseCacheError(cacheCtx, createRequestApiInUseCacheError(api, getCacheScopeRoute()));
   }
   if (_isInsideUnstableCache()) {
-    const error = new Error(
-      `\`${apiName}\` cannot be called inside a function cached with \`unstable_cache()\`. ` +
-        `If you need this data inside a cached function, call \`${apiName}\` ` +
-        "outside and pass the required data as an argument.",
+    throwUnstableCacheError(createRequestApiInUnstableCacheError(api, getCacheScopeRoute()));
+  }
+  if (cacheCtx !== null) {
+    const error = createRequestApiInPrivateUseCacheError(api, getCacheScopeRoute());
+    if (error) throwUseCacheError(cacheCtx, error);
+  }
+}
+
+/**
+ * Throw if a Route Handler reads request data (`expression`, such as
+ * `request.cookies`) inside a public "use cache" or unstable_cache().
+ * Ported from Next.js: trackDynamic() in
+ * packages/next/src/server/route-modules/app-route/module.ts
+ */
+export function throwIfRouteHandlerRequestInsideCacheScope(expression: string): void {
+  const cacheCtx = _getUseCacheGuardContext();
+  if (cacheCtx !== null && cacheCtx.variant !== "private") {
+    throwUseCacheError(
+      cacheCtx,
+      createRouteHandlerRequestInUseCacheError(getCacheScopeRoute(), expression),
     );
-    try {
-      const ctx = getRequestContext();
-      if (ctx) ctx.invalidDynamicUsageError = error;
-      propagateInvalidDynamicUsageError(getHeadersShimState(), error);
-    } catch {
-      // Ignore
-    }
-    throw error;
+  }
+  if (_isInsideUnstableCache()) {
+    throwUnstableCacheError(
+      createRouteHandlerRequestInUnstableCacheError(getCacheScopeRoute(), expression),
+    );
   }
 }
 

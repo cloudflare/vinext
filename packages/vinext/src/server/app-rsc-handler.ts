@@ -24,6 +24,7 @@ import {
   isDraftModeRequest,
   runStaticParamsCheckDetached,
   runWithHeadersContext,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
 import {
   ACTION_REVALIDATED_HEADER,
@@ -2614,6 +2615,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     setRootParams(
       pickRootParams(renderedPreActionMatch.params, renderedPreActionMatch.route.rootParamNames),
     );
+    setRequestRoutePattern(renderedPreActionMatch.route.pattern);
   }
 
   // A Pages client navigating to a path that middleware rewrites into App
@@ -3247,6 +3249,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           ? pickRootParams(finalRouteMatch.params, finalRouteMatch.route.rootParamNames)
           : null,
       );
+      setRequestRoutePattern(finalRouteMatch?.route.pattern ?? null);
       if (isServerActionRequest) {
         const serverActionResponse = await handleServerAction(
           finalRouteMatch,
@@ -3399,6 +3402,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     ) {
       // The rejected match seeded its root params before routing finished.
       setRootParams(null);
+      setRequestRoutePattern(null);
       // A fallback rewrite that claims the URL answers with its own route's
       // tree; otherwise the URL gets the unmatched route's 404.
       resumeRoutingAfterMiss();
@@ -3460,6 +3464,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     });
     const rootParams = pickRootParams(renderParams, route.rootParamNames);
     setRootParams(rootParams);
+    setRequestRoutePattern(route.pattern);
 
     // Dispatch clears the headers context, so keep middleware's request headers
     // for a route miss to read.
@@ -3694,6 +3699,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       params: {},
     });
     setRootParams(null);
+    setRequestRoutePattern(null);
     bypassInterceptionContextCache = bypassInterceptionContextCacheBeforeMatch;
     setInterceptionResponseUncacheable(interceptionResponseUncacheableBeforeMatch);
     if (match) rejectedRoutes.add(match.route);

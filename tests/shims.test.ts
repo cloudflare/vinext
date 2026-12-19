@@ -6456,7 +6456,7 @@ describe("next/server shim", () => {
       releaseLateWork();
       await lateConnection;
       expect(consumeInvalidDynamicUsageError()).toMatchObject({
-        message: expect.stringContaining('cannot be called inside "use cache"'),
+        message: expect.stringContaining('`connection()` can\'t be called inside `"use cache"`'),
       });
     });
   });
@@ -9132,7 +9132,7 @@ describe('"use cache" runtime', () => {
         const outer = registerCachedFunction(async () => inner(), "test:private-nested-outer", "");
 
         await expect(outer()).rejects.toThrow(
-          /"use cache: private" must not be used within "use cache"/,
+          '`"use cache: private"` can\'t be nested inside `"use cache"`',
         );
       } finally {
         setHeadersContext(null);
@@ -9623,7 +9623,7 @@ describe('"use cache" runtime', () => {
     // with the `$$isPage` marker.
     await expect(
       cached(asPageInvocation({ params: makeThenableParams({ slug: "same" }) })),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
   });
 
   // Next.js: `makeErroringSearchParamsForUseCache` throws when `then` is read,
@@ -9652,7 +9652,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeThenableParams({ q: "first" }),
         }),
       ),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
   });
 
   // Next.js: `makeErroringSearchParamsForUseCache` throws on every access, not
@@ -9702,14 +9702,14 @@ describe('"use cache" runtime', () => {
     } catch (error) {
       caught = error;
     }
-    expect(String(caught)).toMatch(/`searchParams` cannot be called inside "use cache"/);
+    expect(String(caught)).toContain('`searchParams` can\'t be read inside `"use cache"`');
     // The caught access is still recorded on the request the value was made
     // for, like Next.js's `workStore.invalidDynamicUsageError`.
     await runWithRequestContext(requestContext, async () => {
       expect(consumeInvalidDynamicUsageError()).toBe(caught);
     });
     expect(() => Reflect.get(escaped!, "q")).toThrow(
-      /`searchParams` cannot be called inside "use cache"/,
+      '`searchParams` can\'t be read inside `"use cache"`',
     );
 
     // Another "use cache" that catches the read still fails, so it can't
@@ -9725,7 +9725,7 @@ describe('"use cache" runtime', () => {
       "/fixture/app/cached/escape-fallback.tsx:default",
       "",
     );
-    await expect(fallsBack()).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    await expect(fallsBack()).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
 
     // A read inside another cache scope fails with the same error.
     const { unstable_cache } = await import("../packages/vinext/src/shims/cache.js");
@@ -9734,7 +9734,7 @@ describe('"use cache" runtime', () => {
       ["escaped-search-params"],
     );
     await expect(readsEscaped()).rejects.toThrow(
-      /`searchParams` cannot be called inside "use cache"/,
+      '`searchParams` can\'t be read inside `"use cache"`',
     );
   });
 
@@ -9868,7 +9868,7 @@ describe('"use cache" runtime', () => {
     );
     await expect(
       readsSearchParams({ params: makeThenableParams({ slug: "same" }), $$isPage: true }),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
   });
 
   // Ported from Next.js: resolve-metadata.ts `createSegmentProps` marks a
@@ -10189,7 +10189,7 @@ describe('"use cache" runtime', () => {
         envelope,
         asPageInvocation({ params: makeThenableParams({ slug: "same" }) }),
       ),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
   });
 
   it('rejects app page searchParams access inside page default "use cache"', async () => {
@@ -10223,7 +10223,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "first" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
     expect(callCount).toBe(1);
 
     await expect(
@@ -10233,7 +10233,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "second" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
     expect(callCount).toBe(2);
   });
 
@@ -10272,7 +10272,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "first" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
     expect(callCount).toBe(1);
 
     await expect(
@@ -10282,7 +10282,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "second" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow('`searchParams` can\'t be read inside `"use cache"`');
     expect(callCount).toBe(2);
   });
 
@@ -10411,9 +10411,11 @@ describe('"use cache" runtime', () => {
       }
 
       expect(thrown).toBeDefined();
-      expect(thrown!.message).toContain("revalidate");
-      expect(thrown!.message).toContain('"use cache"');
-      expect(thrown!.message).toContain("not allowed");
+      // Next.js: createNestedCacheZeroRevalidateError in
+      // packages/next/src/server/use-cache/use-cache-messages.ts
+      expect(thrown!.message).toBe(
+        'A nested `"use cache"` with `revalidate: 0` is inside an outer `"use cache"` that has no `cacheLife()`. Add `cacheLife()` to the outer one to choose whether to prerender it with a non-zero `revalidate` or keep it dynamic with `revalidate: 0`.\nLearn more: https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife',
+      );
       expect(thrown!.cause).toBeDefined();
       expect((thrown!.cause as Error).message).toContain("dynamic cache life");
       expect((thrown!.cause as Error).name).toContain("Nested dynamic");
@@ -10455,9 +10457,11 @@ describe('"use cache" runtime', () => {
         }
 
         expect(thrown).toBeDefined();
-        expect(thrown!.message).toContain("expire");
-        expect(thrown!.message).toContain('"use cache"');
-        expect(thrown!.message).toContain("not allowed");
+        // Next.js: createNestedCacheShortExpireError in
+        // packages/next/src/server/use-cache/use-cache-messages.ts
+        expect(thrown!.message).toBe(
+          'A nested `"use cache"` with a short `expire` (under 5 minutes) is inside an outer `"use cache"` that has no `cacheLife()`. Add `cacheLife()` to the outer one to choose whether to prerender it with a longer `expire` or keep it dynamic with a short `expire`.\nLearn more: https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife',
+        );
         expect(thrown!.cause).toBeDefined();
         expect((thrown!.cause as Error).message).toContain("dynamic cache life");
       }
@@ -10545,11 +10549,10 @@ describe('"use cache" runtime', () => {
       }
 
       expect(thrown).toBeDefined();
-      expect(thrown!.message).toContain("revalidate");
-      // In dev, the message should say "in development", not
-      // "during prerendering", since no prerendering is happening.
-      expect(thrown!.message).toContain("in development");
-      expect(thrown!.message).not.toContain("during prerendering");
+      // Like Next.js, the same message in dev as during prerendering.
+      expect(thrown!.message).toBe(
+        'A nested `"use cache"` with `revalidate: 0` is inside an outer `"use cache"` that has no `cacheLife()`. Add `cacheLife()` to the outer one to choose whether to prerender it with a non-zero `revalidate` or keep it dynamic with `revalidate: 0`.\nLearn more: https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife',
+      );
     } finally {
       if (previousPrerender === undefined) delete env.VINEXT_PRERENDER;
       else env.VINEXT_PRERENDER = previousPrerender;
@@ -33126,7 +33129,7 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        await expect(headers()).rejects.toThrow(/cannot be called inside "use cache"/);
+        await expect(headers()).rejects.toThrow('`headers()` can\'t be read inside `"use cache"`');
       },
     );
 
@@ -33153,7 +33156,9 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        expect(() => headers().get("x-test")).toThrow(/cannot be called inside "use cache"/);
+        expect(() => headers().get("x-test")).toThrow(
+          '`headers()` can\'t be read inside `"use cache"`',
+        );
       },
     );
 
@@ -33177,7 +33182,7 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        await expect(cookies()).rejects.toThrow(/cannot be called inside "use cache"/);
+        await expect(cookies()).rejects.toThrow('`cookies()` can\'t be read inside `"use cache"`');
       },
     );
 
@@ -33361,7 +33366,9 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        expect(() => cookies().get("session")).toThrow(/cannot be called inside "use cache"/);
+        expect(() => cookies().get("session")).toThrow(
+          '`cookies()` can\'t be read inside `"use cache"`',
+        );
       },
     );
 
@@ -33383,7 +33390,9 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        await expect(connection()).rejects.toThrow(/cannot be called inside "use cache"/);
+        await expect(connection()).rejects.toThrow(
+          '`connection()` can\'t be called inside `"use cache"`',
+        );
       },
     );
   });
@@ -33584,8 +33593,12 @@ describe("cache scope guards for dynamic APIs", () => {
       },
       async () => {
         const dm = await draftMode();
-        expect(() => dm.enable()).toThrow(/cannot be called inside "use cache"/);
-        expect(() => dm.disable()).toThrow(/cannot be called inside "use cache"/);
+        expect(() => dm.enable()).toThrow(
+          '`draftMode().enable()` can\'t be called inside `"use cache"`',
+        );
+        expect(() => dm.disable()).toThrow(
+          '`draftMode().disable()` can\'t be called inside `"use cache"`',
+        );
       },
     );
 
@@ -33640,7 +33653,7 @@ describe("cache scope guards for dynamic APIs", () => {
         }, ["test-nested-scopes"]);
 
         // Either scope's guard triggers (the "use cache" check runs first)
-        await expect(cached()).rejects.toThrow(/cannot be called inside/);
+        await expect(cached()).rejects.toThrow('`headers()` can\'t be read inside `"use cache"`');
       },
     );
 
@@ -33715,7 +33728,9 @@ describe("cache scope guards for dynamic APIs", () => {
     });
 
     expect(recordedError).toBeInstanceOf(Error);
-    expect((recordedError as Error).message).toContain('cannot be called inside "use cache"');
+    expect((recordedError as Error).message).toContain(
+      '`cookies()` can\'t be read inside `"use cache"`',
+    );
 
     // After consumption, the error is cleared
     expect(consumeInvalidDynamicUsageError()).toBeNull();
