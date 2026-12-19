@@ -1234,6 +1234,30 @@ describe("vinext:font-owner plugin", () => {
     expect(runtimeOwner([...statics, ...proxy, `const s = fonts["getSSRFontStyles"]();`])).toBe(
       false,
     );
+    // `vinext:google-fonts` keeps parentheses, and leaves a parenthesized
+    // callee or options to the runtime; `vinext:local-fonts` reads through them.
+    expect(runtimeOwner([...statics, `const a = (Inter)({ variable: "--a" });`])).toBe(true);
+    expect(runtimeOwner([...statics, `const a = Inter(({ variable: "--a" }));`])).toBe(true);
+    expect(runtimeOwner([...statics, `const a = (fonts.Inter)({});`, ...proxy])).toBe(true);
+    expect(runtimeOwner([...statics, `const a = (localFont)(({ src: "./a.woff2" }));`])).toBe(
+      false,
+    );
+  });
+
+  it("passes the key to parenthesized loader calls", () => {
+    const transform = getFontOwnerTransform("/project");
+    const code = [
+      `import { Inter } from "next/font/google";`,
+      `import localFont from "next/font/local";`,
+      `const a = (Inter)({ variable: "--a" });`,
+      `const b = Inter(({ variable: "--b" }));`,
+      `const c = (localFont)(({ src: "./c.woff2" }));`,
+    ].join("\n");
+    const result = transform(code, "/project/app/layout.tsx");
+    const owner = `_vinextOwner: "app/layout.tsx", `;
+    expect(result.code).toContain(`const a = (Inter)({${owner} variable: "--a" });`);
+    expect(result.code).toContain(`const b = Inter(({${owner} variable: "--b" }));`);
+    expect(result.code).toContain(`const c = (localFont)(({${owner} src: "./c.woff2" }));`);
   });
 
   // The runtime loads a computed member of the proxy like `fonts.Roboto`, so

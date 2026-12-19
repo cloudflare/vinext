@@ -1370,7 +1370,11 @@ export function createFontOwnerPlugin(options: {
         if (!lang) return null;
         let program: ESTree.Program;
         try {
-          program = parseProgram(code, { lang });
+          // With parentheses kept, as `vinext:google-fonts` parses, so a call
+          // it leaves to the runtime for them (`(Inter)({...})`,
+          // `Inter(({...}))`) counts as a runtime call here too. Local calls
+          // are read through `unwrapExpression`, as `vinext:local-fonts` does.
+          program = parseProgram(code, { lang, preserveParens: true });
         } catch {
           return null;
         }
