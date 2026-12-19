@@ -167,6 +167,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     dynamicFetchUrls: new Set<string>(),
     uncachedFetchUrls: new Set<string>(),
     isFetchDedupeActive: false,
+    pendingForegroundFetchRefreshes: new Map(),
     currentFetchDedupeEntries: new Map(),
     nextFetchId: 1,
     executionContext: _getInheritedExecutionContext(), // inherits from standalone ALS if present

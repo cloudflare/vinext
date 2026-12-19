@@ -37,6 +37,7 @@ import {
   getFetchCacheState as _getState,
   resetFallbackFetchCacheState as _resetFallbackState,
   type FetchCacheMode,
+  type BufferedFetchResponse,
   type FetchDedupeEntry,
 } from "./fetch-cache-state.js";
 import {
@@ -1330,6 +1331,33 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
   return [buildDedupeClone(body1, response), buildDedupeClone(body2, response)];
 }
 
+async function bufferFetchResponse(response: Response): Promise<BufferedFetchResponse> {
+  return {
+    body: await response.arrayBuffer(),
+    headers: [...response.headers],
+    status: response.status,
+    statusText: response.statusText,
+    url: response.url,
+  };
+}
+
+function responseFromBuffer(buffered: BufferedFetchResponse): Response {
+  // A null-body status can't be constructed with a body.
+  const hasBody = buffered.status !== 204 && buffered.status !== 205 && buffered.status !== 304;
+  const response = new Response(hasBody ? buffered.body.slice(0) : null, {
+    headers: buffered.headers,
+    status: buffered.status,
+    statusText: buffered.statusText,
+  });
+  Object.defineProperty(response, "url", {
+    value: buffered.url,
+    configurable: true,
+    enumerable: true,
+    writable: false,
+  });
+  return response;
+}
+
 function buildCachedFetchResponse(
   data: CachedFetchValue["data"],
   input: string | URL | Request,
@@ -1754,14 +1782,34 @@ function createPatchedFetch(): typeof globalThis.fetch {
       if (cached?.value && cached.value.kind === "FETCH" && cached.cacheState === "stale") {
         staleEntry = cached;
         if (shouldRefreshStaleFetchInForeground()) {
-          const freshResponse = await dedupeFetch(input, fetchInit);
-          // A failed write keeps the fresh response rather than fetching again.
-          await writeFetchCacheResponse(handler, cacheKey, freshResponse, tags, revalidateSeconds, {
-            staleEntry: cached,
-          }).catch((err) => {
-            console.error("[vinext] fetch cache write error:", err);
-          });
-          return recordFetchOutcome(freshResponse, "miss", cacheReason);
+          // Like Next.js's `workStore.pendingRevalidates`, concurrent reads of
+          // this stale entry in the request share one refresh. A failed refresh
+          // rejects every reader, which then takes the miss path below.
+          const pendingRefreshes = _getState().pendingForegroundFetchRefreshes;
+          let refresh = pendingRefreshes.get(cacheKey);
+          if (!refresh) {
+            const staleForWrite = cached;
+            const ownRefresh = (async () => {
+              const buffered = await bufferFetchResponse(await dedupeFetch(input, fetchInit));
+              // A failed write keeps the fresh response rather than fetching again.
+              await writeFetchCacheResponse(
+                handler,
+                cacheKey,
+                responseFromBuffer(buffered),
+                tags,
+                revalidateSeconds,
+                { cloneForReturn: false, staleEntry: staleForWrite },
+              ).catch((err) => {
+                console.error("[vinext] fetch cache write error:", err);
+              });
+              return buffered;
+            })().finally(() => {
+              if (pendingRefreshes.get(cacheKey) === ownRefresh) pendingRefreshes.delete(cacheKey);
+            });
+            refresh = ownRefresh;
+            pendingRefreshes.set(cacheKey, refresh);
+          }
+          return recordFetchOutcome(responseFromBuffer(await refresh), "miss", cacheReason);
         }
 
         const staleData = cached.value.data;
@@ -1932,6 +1980,7 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       uCtx.dynamicFetchUrls = new Set<string>();
       uCtx.uncachedFetchUrls = new Set<string>();
       uCtx.isFetchDedupeActive = true;
+      uCtx.pendingForegroundFetchRefreshes = new Map();
       uCtx.currentFetchDedupeEntries = new Map();
       uCtx.nextFetchId = 1;
     }, fn);
@@ -1947,6 +1996,7 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       dynamicFetchUrls: new Set<string>(),
       uncachedFetchUrls: new Set<string>(),
       isFetchDedupeActive: true,
+      pendingForegroundFetchRefreshes: new Map(),
       currentFetchDedupeEntries: new Map(),
       nextFetchId: 1,
     },

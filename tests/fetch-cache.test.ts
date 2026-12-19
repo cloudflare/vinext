@@ -1428,6 +1428,64 @@ describe("fetch cache shim", () => {
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
+  // Ported from Next.js's patch-fetch: a foreground refresh of a stale entry is
+  // kept in `workStore.pendingRevalidates[cacheKey]`, so concurrent reads in the
+  // same render wait on it instead of hitting the origin again.
+  it("shares one foreground refresh among concurrent reads of a stale entry in a request", async () => {
+    await fetch("https://api.example.com/foreground-concurrent", { next: { revalidate: 1 } });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const set = vi.spyOn(handler, "set");
+    // Hold the refresh in flight until every read has looked up the stale entry.
+    let releaseUpstream!: () => void;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = resolve;
+    });
+    fetchMock.mockImplementation(async (input, init) => {
+      await upstreamGate;
+      return defaultFetchMockImplementation(input, init);
+    });
+    const get = vi.spyOn(handler, "get");
+
+    const reads = runWithRequestContext(createRequestContext(), () =>
+      Promise.all(
+        Array.from({ length: 3 }, async () => {
+          const response = await fetch("https://api.example.com/foreground-concurrent", {
+            next: { revalidate: 1 },
+          });
+          return ((await response.json()) as { count: number }).count;
+        }),
+      ),
+    );
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
+    await Promise.all(get.mock.results.map((result) => result.value));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    releaseUpstream();
+    const bodies = await reads;
+
+    expect(bodies).toEqual([2, 2, 2]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(set).toHaveBeenCalledOnce();
+
+    // The shared refresh is released once it settles: a later stale read in
+    // another request refreshes again.
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    await runWithRequestContext(createRequestContext(), async () => {
+      const response = await fetch("https://api.example.com/foreground-concurrent", {
+        next: { revalidate: 1 },
+      });
+      expect(((await response.json()) as { count: number }).count).toBe(3);
+    });
+  });
+
   it("a failed foreground fetch refresh still passes the stale entry to the fallback write", async () => {
     await fetch("https://api.example.com/foreground-stale-retry", {
       next: { revalidate: 1 },
