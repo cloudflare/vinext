@@ -1,0 +1,5 @@
+{
+  "name": "app-cjs-esmodule-default-fixture",
+  "private": true,
+  "type": "module"
+}
