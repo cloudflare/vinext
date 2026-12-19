@@ -27,6 +27,7 @@ import {
   getConsoleErrorValue,
   isError,
 } from "./dev-console-error.js";
+import { documentStyleNonce } from "./document-style-nonce.js";
 import {
   type OverlayState,
   type OverlayCodeFrame,
@@ -571,6 +572,10 @@ function DevErrorOverlayApp(): React.ReactNode {
     getOverlaySnapshot,
     getOverlaySnapshot,
   );
+  // A style-src nonce CSP blocks a <style> without the document's nonce, and
+  // a console error (such as React's warning that the CSP blocks eval) can
+  // mount the overlay on such a page.
+  const [styleNonce] = useState(documentStyleNonce);
   if (state.errors.length === 0) return null;
   const current = state.errors[state.index] ?? state.errors[0]!;
 
@@ -578,7 +583,7 @@ function DevErrorOverlayApp(): React.ReactNode {
   // toggling between minimized and expanded states.
   return (
     <>
-      <style>{overlayStylesheet}</style>
+      <style nonce={styleNonce || undefined}>{overlayStylesheet}</style>
       {state.minimized ? (
         <DevErrorIndicator
           count={state.errors.length}
