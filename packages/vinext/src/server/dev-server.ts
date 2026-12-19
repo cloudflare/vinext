@@ -33,6 +33,7 @@ import {
   type DocumentAssetProps,
 } from "./pages-document-asset-props.js";
 import {
+  insertBeforeRootContainer,
   spliceDocumentHeadClose,
   spliceDocumentHeadOpen,
   spliceDocumentScripts,
@@ -632,7 +633,12 @@ async function streamPageToResponseImpl(
   }
   transformedShell = spliceDocumentHeadOpen(transformedShell, documentToken, transformedHeadHTML);
   const markerIdx = transformedShell.indexOf(streamBodyMarker);
-  const prefix = transformedShell.slice(0, markerIdx);
+  // styled-jsx rules a `_document` render left unreturned go ahead of the
+  // root container, as in Next.js.
+  const prefix = insertBeforeRootContainer(
+    transformedShell.slice(0, markerIdx),
+    documentRenderPage.status === "rendered" ? documentRenderPage.styledJsxInsertedHTML : "",
+  );
   const suffix = transformedShell.slice(markerIdx + streamBodyMarker.length);
   const bufferedBody = bufferBodyBeforeHeaders ? await new Response(bodyStream).text() : null;
 

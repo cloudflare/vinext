@@ -42,6 +42,7 @@ import {
   extractDocumentAssetProps,
 } from "./pages-document-asset-props.js";
 import {
+  insertBeforeRootContainer,
   spliceDocumentHeadClose,
   spliceDocumentHeadOpen,
   spliceDocumentScripts,
@@ -709,7 +710,7 @@ export async function renderPagesPageResponse(
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += stylesHTML;
   }
-  const { prefix: shellPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
+  const { prefix: documentPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
     fontHeadHTML,
     nextDataScript,
     {
@@ -727,6 +728,12 @@ export async function renderPagesPageResponse(
       crossOrigin: options.crossOrigin,
     },
   );
+  // styled-jsx rules a `_document` render left unreturned go ahead of the
+  // root container, as in Next.js.
+  const shellPrefix =
+    documentRenderPage.status === "rendered"
+      ? insertBeforeRootContainer(documentPrefix, documentRenderPage.styledJsxInsertedHTML)
+      : documentPrefix;
 
   options.clearSsrContext();
 

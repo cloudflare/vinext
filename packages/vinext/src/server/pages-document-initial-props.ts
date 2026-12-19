@@ -151,6 +151,8 @@ type RunDocumentRenderPageResult =
   | {
       status: "rendered";
       bodyHtml: string;
+      /** styled-jsx rules to write ahead of the root container. */
+      styledJsxInsertedHTML: string;
       stylesHTML: string;
       docProps: Record<string, unknown>;
       head: ReactNode[];
@@ -260,9 +262,17 @@ export async function runDocumentRenderPage(
   }
 
   // styled-jsx rules the document's render registered but didn't return
-  // (it called `ctx.renderPage()` without `defaultGetInitialProps()`) go
-  // ahead of the body, as Next.js's `styledJsxInsertedHTML()` does.
-  const bodyHtml = (input.styleRegistry?.flushStylesHTML() ?? "") + docInitialProps.html;
+  // (it called `ctx.renderPage()` without `defaultGetInitialProps()`).
+  // Next.js writes them ahead of the content, root container included
+  // (`rawStyledJsxInsertedHTML + content` in render.tsx).
+  const styledJsxInsertedHTML = input.styleRegistry?.flushStylesHTML() ?? "";
 
-  return { status: "rendered", bodyHtml, stylesHTML, docProps, head };
+  return {
+    status: "rendered",
+    bodyHtml: docInitialProps.html,
+    styledJsxInsertedHTML,
+    stylesHTML,
+    docProps,
+    head,
+  };
 }

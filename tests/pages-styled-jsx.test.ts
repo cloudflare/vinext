@@ -192,11 +192,13 @@ describe.each(targetsFor(FIXTURE_DIR))(
       );
     });
 
-    // The default document's `getInitialProps` returns the styles through
-    // `defaultGetInitialProps`, with the request's nonce
-    // (`jsxStyleRegistry.styles({ nonce })` in render.tsx).
+    // On the Node.js runtime, the default document's `getInitialProps` returns
+    // the styles through `defaultGetInitialProps`, with the request's nonce
+    // (`jsxStyleRegistry.styles({ nonce })` in render.tsx). Both pages run on
+    // Node.js: on the edge runtime (`/`), Next.js skips the document's
+    // `getInitialProps` and renders the rules without the nonce.
     for (const [pathname, status, selector, color] of [
-      ["/", 200, "p", "(?:blue|#00f)"],
+      ["/nonce", 200, "p", "darkorange"],
       ["/missing", 404, "h1", "crimson"],
     ] as const) {
       it(`puts the rules in the head with the CSP nonce (${pathname})`, async () => {
@@ -231,12 +233,13 @@ describe.each(targetsFor(RENDER_PAGE_FIXTURE_DIR))(
     });
 
     // With no `styles` returned, Next.js writes the registry's remaining rules
-    // ahead of the page content (`styledJsxInsertedHTML()` in render.tsx).
-    it("writes the rules the document didn't return ahead of the content", async () => {
+    // ahead of the page content, whose root container comes with it
+    // (`rawStyledJsxInsertedHTML + content` in render.tsx).
+    it("writes the rules the document didn't return ahead of the root container", async () => {
       const { status, body } = await render(target, "/");
       expect(status).toBe(200);
       expect(body).toMatch(
-        new RegExp(`<div id="__next"[^>]*>${STYLED_JSX_RULE("p", "purple").source}<div class=`),
+        new RegExp(`${STYLED_JSX_RULE("p", "purple").source}<div id="__next"[^>]*><div class=`),
       );
       expect(body).toMatch(/<p class="jsx-[\w-]+">styled-jsx with ctx.renderPage<\/p>/);
     });

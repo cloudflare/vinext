@@ -49,6 +49,22 @@ export function spliceDocumentScripts(html: string, token: string, scripts: stri
   return spliceMarker(html, getDocumentScriptsPlaceholder(token), scripts);
 }
 
+/** The root container that opens the page content, as `<Main />` renders it. */
+const ROOT_CONTAINER_OPEN_TAG = '<div id="__next">';
+
+/**
+ * Insert `insertion` ahead of the root container that ends `prefix`, the
+ * shell before the page body. Next.js's content includes that container, so
+ * HTML it writes ahead of the content lands before it. Without one (a
+ * Document without `<Main />`), `insertion` goes right before the body.
+ */
+export function insertBeforeRootContainer(prefix: string, insertion: string): string {
+  if (!insertion) return prefix;
+  if (!prefix.endsWith(ROOT_CONTAINER_OPEN_TAG)) return prefix + insertion;
+  const index = prefix.length - ROOT_CONTAINER_OPEN_TAG.length;
+  return prefix.slice(0, index) + insertion + prefix.slice(index);
+}
+
 /**
  * Split the Document where `<Main />` rendered. Like Next.js, a Document
  * without `<Main />` gets the page body after its own markup.
