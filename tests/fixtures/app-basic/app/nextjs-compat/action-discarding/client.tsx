@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { slowAction, slowActionWithRefresh } from "./actions";
 
 export function ActionDiscardingClient() {
@@ -22,6 +23,9 @@ export function ActionDiscardingClient() {
       >
         Slow action refresh
       </button>
+      <Link id="external-link" href="http://external.example/landing">
+        External link
+      </Link>
     </main>
   );
 }
