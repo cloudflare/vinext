@@ -1364,6 +1364,17 @@ async function renderAppPageLifecycleImpl(
     // The boundary renders as its document streams, so its tagged fetches,
     // cacheLife() and dynamic API use are known once the document is read.
     const body = await response.arrayBuffer();
+    // Next.js fails the build on any render error beside the special error
+    // (app-render.tsx throws `renderError.thrownValue` when
+    // `isBuildTimePrerendering`), so the prerender writes nothing for the path.
+    if (hasCapturedRenderError()) {
+      const failed = new Response(null, {
+        headers: { "Cache-Control": NEVER_CACHE_CONTROL },
+        status: 500,
+      });
+      applyCdnResponseHeaders(failed.headers, { cacheControl: NEVER_CACHE_CONTROL });
+      return failed;
+    }
     const { cacheTags, requestCacheLife } =
       prerendered.redirectMetadata ?? readPrerenderCacheMetadata();
     ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({

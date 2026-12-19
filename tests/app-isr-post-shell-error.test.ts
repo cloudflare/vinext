@@ -181,4 +181,17 @@ describe("App Router prerender: Server Component error after the shell flushed",
     expect(written.filter((file) => file.startsWith("ok."))).not.toEqual([]);
     expect(written.filter((file) => file.startsWith("broken"))).toEqual([]);
   });
+
+  // A special error that rejects the shell is prerendered with its status, but
+  // not when another branch's render failed beside it: Next.js's build fails
+  // on any error in renderErrorsByDigest.
+  it("writes no special-error artifact for a render that also failed elsewhere", () => {
+    const pathResults = routes.filter((route) => route.route === "/prerendered-missing/:slug");
+    expect(pathResults.map((route) => route.status).sort()).toEqual(["error", "rendered"]);
+    const rendered = pathResults.find((route) => route.status === "rendered");
+    expect(rendered).toMatchObject({ path: "/prerendered-missing/missing", responseStatus: 404 });
+    const written = fs.readdirSync(path.join(prerenderDir, "prerendered-missing"));
+    expect(written.filter((file) => file.startsWith("missing."))).not.toEqual([]);
+    expect(written.filter((file) => file.startsWith("missing-broken"))).toEqual([]);
+  });
 });
