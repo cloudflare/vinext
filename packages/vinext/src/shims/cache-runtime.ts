@@ -868,6 +868,17 @@ type SharedCacheFill = {
   cacheControl?: CacheControlMetadata;
 };
 
+/**
+ * How a failed fill rejects for its joiners: the leader's error, with the
+ * life its function resolved, which a joiner applies as the leader does.
+ */
+class SharedCacheFillRejection {
+  constructor(
+    readonly error: unknown,
+    readonly life: CacheLifeConfig | undefined,
+  ) {}
+}
+
 const _PENDING_CACHE_FILLS_KEY = Symbol.for("vinext.cacheRuntime.pendingCacheFills");
 
 // Ported from Next.js's `crossRequestPendingCacheInvocations`: concurrent
@@ -891,8 +902,11 @@ type CacheFillLeader = {
    * `fail` counts.
    */
   settle: (fill: SharedCacheFill | null | Promise<SharedCacheFill | null>) => void;
-  /** Fail the fill with the leader's error, so its joiners fail with it too. */
-  fail: (error: unknown) => void;
+  /**
+   * Fail the fill with the leader's error and the life its function resolved,
+   * so its joiners fail with it too.
+   */
+  fail: (error: unknown, life?: CacheLifeConfig) => void;
   /**
    * Also register the fill under `key`: the root-param-specific key, once the
    * fill shows which root params it read. A request that computes that key
@@ -908,7 +922,7 @@ function leadCacheFill(key: string): CacheFillLeader {
   let fail!: CacheFillLeader["fail"];
   const settled = new Promise<SharedCacheFill | null>((resolve, reject) => {
     settle = resolve;
-    fail = reject;
+    fail = (error, life) => reject(new SharedCacheFillRejection(error, life));
   });
   // A joiner may await this from another request, which in workerd needs the
   // leader's request kept alive and the promise tagged with it.
@@ -1257,7 +1271,28 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         if (replay) break;
         const pendingFill = getPendingCacheFills().get(cacheKey);
         if (!pendingFill) break;
-        const fill = await pendingFill;
+        let fill: SharedCacheFill | null;
+        try {
+          fill = await pendingFill;
+        } catch (rejection) {
+          if (!(rejection instanceof SharedCacheFillRejection)) throw rejection;
+          // Like Next.js, which shares the failed entry with its metadata, a
+          // joiner applies the rejected entry's life as the leader does
+          // (`runCachedFunctionWithContext`, `excludeUnprefetchableRejection`).
+          const { error, life } = rejection;
+          if (life) {
+            if (!(excludesShortStale && isOmittedFromRender(life.stale))) {
+              propagateCacheLife(cacheContextStorage.getStore(), life);
+            }
+            if (excludesShortStale && isUnprefetchableInRender(life.stale)) {
+              markDynamicUsage();
+              const suspended =
+                createPprFallbackShellSuspensePromise<TResult>('dynamic "use cache"');
+              if (suspended) return suspended;
+            }
+          }
+          throw error;
+        }
         if (!fill) break;
         // Like Next.js, a joiner checks the root params the fill read against
         // its own and, when they differ, retries with the key they select.
@@ -1366,17 +1401,24 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
         const run = (onRejected?: (life: CacheLifeConfig) => void) => {
+          let rejectedLife: CacheLifeConfig | undefined;
           const running = runCachedFunctionWithContext(
             callFn,
             callArgs,
             cacheVariant,
             (value) => serializeCacheResult(value, rsc),
-            onRejected,
+            (life) => {
+              rejectedLife = life;
+              onRejected?.(life);
+            },
             devPrivateRequest ?? undefined,
           );
           // Like Next.js, the joiners of a failed fill fail with the leader's
-          // error, even when the leader's own render suspends on it instead.
-          if (propagate && fillLeader) running.catch(fillLeader.fail);
+          // error and its life, even when the leader's own render suspends on
+          // it instead.
+          if (propagate && fillLeader) {
+            running.catch((error: unknown) => fillLeader.fail(error, rejectedLife));
+          }
           return running;
         };
         // A background regeneration doesn't feed the request that served the stale value.
@@ -1630,7 +1672,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
       const generation = generate(true, existing?.cacheState ? existing : undefined);
       // Like Next.js, the joiners of a failed fill fail with the leader's error.
-      if (fillLeader) generation.catch(fillLeader.fail);
+      if (fillLeader) generation.catch((error: unknown) => fillLeader.fail(error));
       return generation;
     }, cacheVariant);
   };
