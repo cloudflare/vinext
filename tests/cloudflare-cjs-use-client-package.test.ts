@@ -110,6 +110,10 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     server = await createServer({
       root,
       configFile: false,
+      // node_modules links to the checked-in fixture's, so Vite's default
+      // cacheDir there is shared with other tests' dev servers running at the
+      // same time, whose re-optimizations would swap the deps under this one.
+      cacheDir: path.join(root, ".vite"),
       plugins: [
         vinext({ appDir: root }),
         cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
@@ -201,6 +205,7 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     const builder = await createBuilder({
       root,
       configFile: false,
+      cacheDir: path.join(root, ".vite"),
       plugins: [
         vinext({ appDir: root }),
         cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
