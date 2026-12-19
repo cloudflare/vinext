@@ -83,6 +83,14 @@ describe("static export: Route Handlers", () => {
     expect(JSON.parse(await read("api/items/a%2Fb"))).toEqual({ id: "a/b" });
   });
 
+  it("skips a handler's 500 without reading its body", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/error-status"))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === "/api/error-status")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
+
   it.each([
     "/api/request-headers",
     // Reads a header, then redirects.
