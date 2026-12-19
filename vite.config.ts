@@ -42,6 +42,8 @@ export default defineConfig({
       "tests/e2e/cloudflare-next-intl-example/**",
       "examples/**",
       "packages/types/next/upstream/**",
+      // Keeps an escaped identifier that formatting would rewrite.
+      "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
     ],
   },
   lint: {
@@ -229,8 +231,10 @@ export default defineConfig({
             // dirs and use per-worker optimizer caches in their own project.
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
+            "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
+            "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
@@ -363,8 +367,10 @@ export default defineConfig({
           // test needs to mock an external fetch, wire MSW per-file with
           // `setupServer` rather than reverting this exclusion.
           include: [
+            "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
+            "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
