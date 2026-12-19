@@ -510,8 +510,10 @@ let appRouterPopstate: {
   replayMissedTraversal: (historyState: unknown) => void;
 } | null = null;
 let checkedMissedTraversalBeforeReplay = false;
-// The history entry the bootstrap history write landed on, when it ran.
-let bootstrapHistoryEntryKey: string | null = null;
+// The history entry this document last wrote before the replay check: the one
+// the bootstrap history write landed on, or one an app's own pushState or
+// replaceState wrote. It holds this document's state, so it isn't a traversal.
+let historyEntryKeyWrittenBeforeReplay: string | null = null;
 
 function getWindowNavigation(): NavigationLike | undefined {
   return (window as { navigation?: NavigationLike }).navigation;
@@ -525,10 +527,24 @@ function hasMissedTraversalBeforePopstateListener(): boolean {
     hasMissedAppRouterTraversal(
       getWindowNavigation(),
       window.history.state,
-      bootstrapHistoryEntryKey,
+      historyEntryKeyWrittenBeforeReplay,
     )
   );
 }
+
+function noteHistoryEntryWrittenBeforeReplay(): void {
+  if (checkedMissedTraversalBeforeReplay) return;
+  historyEntryKeyWrittenBeforeReplay = getWindowNavigation()?.currentEntry?.key ?? null;
+}
+
+// Registered when the module loads, not with the rest of the runtime in
+// bootstrapHydration: the history patch is installed by then, and an app's
+// write while main() awaits the initial payload goes through it too. Next.js
+// patches history in the same effect that replays, so such a write never
+// carries its __NA.
+registerNavigationRuntimeFunctions({
+  noteExternalHistoryWrite: noteHistoryEntryWrittenBeforeReplay,
+});
 
 // A navigation the document load replaces stays pending until unload, or until
 // bfcache restores this document and the navigation's transition can finish.
@@ -2325,7 +2341,7 @@ function bootstrapHydration(
   // stream already moved history: the replay reads that entry's state.
   if (!missedTraversalBeforeBootstrap) {
     historyController.writeBootstrapHistoryMetadata();
-    bootstrapHistoryEntryKey = getWindowNavigation()?.currentEntry?.key ?? null;
+    noteHistoryEntryWrittenBeforeReplay();
   }
 
   const reportUncaughtError = createOnUncaughtError({ coerceToError: import.meta.env.DEV });

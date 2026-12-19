@@ -162,6 +162,34 @@ test("Back to a shallow-history entry before a reloaded page hydrates renders it
   expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?shallow=1`);
 });
 
+// Ported from Next.js's test/e2e/app-dir/back-before-hydration ("leaves the
+// traversal unhandled when a third-party write lands before the replay"). The
+// app's push from a hydration effect copies the traversed-to entry's App Router
+// state, but this document wrote it: it isn't replayed, and the reloaded page
+// stays rendered under it.
+test("an app's push between a missed traversal and its replay is left alone", async ({
+  page,
+  baseURL,
+}) => {
+  const releaseModules = await reloadPageBHoldingClientModules(page, baseURL);
+  await page.goBack({ waitUntil: "commit" });
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard`);
+  await page.evaluate(() => {
+    (window as unknown as { __injectThirdPartyPush: boolean }).__injectThirdPartyPush = true;
+  });
+  releaseModules();
+  await waitForAppRouterHydration(page);
+  // BrowserRoot's replay check ran in the hydration commit's passive effects.
+  await page.waitForFunction(() => !window.__VINEXT_RSC_PENDING__);
+
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?tp=1`);
+  await expect(page.getByRole("heading", { name: "Page B" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Home" })).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __stayed?: boolean }).__stayed)).toBe(
+    true,
+  );
+});
+
 // A push before hydration that copies the entry's App Router state is replayed
 // as a traversal to the new entry, which then holds this document's history
 // state, not the copied state of the document before the reload.

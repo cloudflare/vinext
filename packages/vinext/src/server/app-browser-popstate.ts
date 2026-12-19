@@ -140,16 +140,18 @@ export type NavigationLike = {
 // the App Router's traversal index next to its external marker, and the
 // router restores such entries on a normal popstate.
 //
-// `bootstrapEntryKey` is the entry the hydration-time history write landed on.
-// That write stamps the rendered page's state on it, so a pushState made
-// before hydration (which also moves currentEntry off the activation entry)
-// isn't a traversal. Next.js's replay of such an entry restores the tree its
-// first history write just stored, which changes nothing; vinext's handler
-// would navigate, so it isn't run there.
+// `writtenEntryKey` is the entry this document last wrote before the replay
+// check: the one the hydration-time history write landed on, or one an app's
+// own pushState/replaceState wrote. Both copy App Router state onto it, but
+// neither is a traversal: a pushState made before hydration also moves
+// currentEntry off the activation entry. Next.js patches history in the same
+// effect that replays, so an app's earlier write never carries __NA, and its
+// replay of an entry its first history write stored restores the same tree;
+// vinext's handler would navigate, so it isn't run there.
 export function hasMissedAppRouterTraversal(
   navigation: NavigationLike | undefined,
   historyState: unknown,
-  bootstrapEntryKey: string | null = null,
+  writtenEntryKey: string | null = null,
 ): boolean {
   if (navigation === undefined) return false;
   const activationEntry = navigation.activation?.entry;
@@ -158,7 +160,7 @@ export function hasMissedAppRouterTraversal(
     activationEntry != null &&
     currentEntry != null &&
     activationEntry.key !== currentEntry.key &&
-    currentEntry.key !== bootstrapEntryKey &&
+    currentEntry.key !== writtenEntryKey &&
     readHistoryStateTraversalIndex(historyState) !== null
   );
 }

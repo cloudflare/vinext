@@ -1,3 +1,4 @@
+import { ThirdPartyPush } from "./third-party-push";
 import { Watch } from "./watch";
 
 // Issue #5244: an app-wide capturing popstate guard, mounted in a layout that
@@ -6,6 +7,7 @@ export default function PopstateCaptureGuardLayout({ children }: { children: Rea
   return (
     <>
       <Watch />
+      <ThirdPartyPush />
       {children}
     </>
   );

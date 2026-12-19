@@ -128,6 +128,12 @@ export type NavigationRuntimeFunctions = {
     previousHistoryState: unknown,
   ) => void;
   /**
+   * Called after every raw (non-app-owned) history.pushState/replaceState, once
+   * the entry is written, so the App Router knows this document wrote the
+   * current entry (it isn't a traversal its popstate listener missed).
+   */
+  noteExternalHistoryWrite?: () => void;
+  /**
    * Called after a raw (non-app-owned) history.pushState/replaceState with a
    * URL so an App Router navigation that has not committed yet is discarded,
    * matching Next.js' ACTION_RESTORE.
@@ -196,6 +202,7 @@ export function isNavigationRuntimeFunctions(value: unknown): value is Navigatio
     isOptionalRuntimeFunction(Reflect.get(value, "readVisitedResponseForFullPrefetch")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "claimCurrentHistoryTreeSnapshot")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "commitAppOwnedHistoryStateWrite")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "noteExternalHistoryWrite")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "discardPendingNavigation")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "flushCommittingNavigationUrl")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "loadRouteManifest"))

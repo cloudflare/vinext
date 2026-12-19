@@ -2958,6 +2958,7 @@ if (!isServer) {
         unused,
         url,
       );
+      getNavigationRuntime()?.functions.noteExternalHistoryWrite?.();
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "push",
         previousHistoryState,
@@ -3000,6 +3001,7 @@ if (!isServer) {
         unused,
         url,
       );
+      getNavigationRuntime()?.functions.noteExternalHistoryWrite?.();
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "replace",
         previousHistoryState,
