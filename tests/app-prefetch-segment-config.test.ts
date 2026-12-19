@@ -271,6 +271,22 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // The walk also starts from intercepting pages, so a slot root layout whose
+  // only page intercepts is analysed with the intercepting page.
+  it("checks a slot layout whose only page is an intercepting page", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/intercept`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "allow-runtime" on "/intercept/(.)photo", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // A slot sub-route's children render the parent's default.tsx, which Next.js
   // never analyses as a page entry.
   it("ignores prefetch in the default a slot sub-route renders as its children", async () => {

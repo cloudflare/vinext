@@ -2603,29 +2603,35 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       add(filePath, page, metadata);
       return page;
     };
-    const addPage = (pagePath: string | null | undefined, layoutPaths: readonly string[]) => {
+    // Every layout in the page's folder and each folder above it, up to the
+    // app directory: slot roots, route groups and interception markers
+    // included, as getStaticInfoIncludingLayouts walks them.
+    const layoutsByDir = new Map<string, string | null>();
+    const addPage = (pagePath: string | null | undefined) => {
       const page = addEntry(pagePath);
-      if (page) for (const layoutPath of layoutPaths) add(layoutPath, page);
+      if (!page || !pagePath) return;
+      let dir = path.dirname(pagePath);
+      while (dir === appDir || dir.startsWith(`${appDir}${path.sep}`)) {
+        let layoutPath = layoutsByDir.get(dir);
+        if (layoutPath === undefined) {
+          layoutPath = findFileWithExts(dir, "layout", fileMatcher);
+          layoutsByDir.set(dir, layoutPath);
+        }
+        add(layoutPath, page);
+        dir = path.dirname(dir);
+      }
     };
     add(findFileWithExts(appDir, "not-found", fileMatcher), "/_not-found/page");
     for (const route of metadataRoutes) if (route.isDynamic) addEntry(route.filePath, true);
-    const addIntercept = (intercept: { layoutPaths: string[]; pagePath: string }) => {
-      addPage(intercept.pagePath, intercept.layoutPaths);
-    };
+    const addIntercept = (intercept: { pagePath: string }) => addPage(intercept.pagePath);
     for (const route of routes) {
       // A synthetic slot sub-route's children page is a fallback (a default
       // or a sibling catch-all, which is its own route), not a page entry.
-      if (!route.childrenSlot?.synthetic) addPage(route.pagePath, route.layouts);
+      if (!route.childrenSlot?.synthetic) addPage(route.pagePath);
       addEntry(route.routePath);
       route.siblingIntercepts.forEach(addIntercept);
       for (const slot of route.parallelSlots) {
-        // A slot page owns every layout above it, the route's included.
-        const slotLayouts = [
-          slot.layoutPath,
-          ...(slot.configLayoutPaths ?? []),
-          ...route.layouts,
-        ].filter((layoutPath): layoutPath is string => !!layoutPath);
-        addPage(slot.pagePath, slotLayouts);
+        addPage(slot.pagePath);
         slot.interceptingRoutes.forEach(addIntercept);
       }
     }

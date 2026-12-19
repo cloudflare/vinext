@@ -199,6 +199,53 @@ describe("App Router route tree prefetch", () => {
     expect(withoutInlining.tree.slots?.children?.prefetchHints).toBe(PrefetchDisabled);
   });
 
+  // Next.js reads prefetch config from a segment's layout or page only
+  // (computeSegmentPrefetchHints), never from a parallel route's default.
+  it("ignores prefetch in a default rendered in place of a page", async () => {
+    const slotDefault = await readTree(
+      await routeTreeResponse({
+        layoutTreePositions: [0],
+        layouts: [smallModule],
+        page: smallModule,
+        routeSegments: [],
+        slots: {
+          modal: { default: prefetchDisabledModule, name: "modal", page: null },
+        },
+      }),
+    );
+    const slotPage = slotDefault.tree.slots?.modal?.slots?.children;
+    expect(slotPage?.name).toBe("__PAGE__");
+    expect(slotPage!.prefetchHints & PrefetchDisabled).toBe(0);
+
+    // A slot sub-route whose children render the parent's default.
+    const childrenDefault = await readTree(
+      await routeTreeResponse({
+        childrenSlot: { state: "default" },
+        layoutTreePositions: [0],
+        layouts: [smallModule],
+        page: prefetchDisabledModule,
+        routeSegments: ["members"],
+      }),
+    );
+    const childrenPage = childrenDefault.tree.slots?.children?.slots?.children;
+    expect(childrenPage?.name).toBe("__PAGE__");
+    expect(childrenPage!.prefetchHints & PrefetchDisabled).toBe(0);
+
+    // A slot's own page still sets the hint.
+    const ownPage = await readTree(
+      await routeTreeResponse({
+        layoutTreePositions: [0],
+        layouts: [smallModule],
+        page: smallModule,
+        routeSegments: [],
+        slots: {
+          modal: { default: smallModule, name: "modal", page: prefetchDisabledModule },
+        },
+      }),
+    );
+    expect(ownPage.tree.slots?.modal?.slots?.children?.prefetchHints ?? 0).toBe(PrefetchDisabled);
+  });
+
   it("ignores prefetch values that don't disable prefetching", async () => {
     const data = await readTree(
       await routeTreeResponse({

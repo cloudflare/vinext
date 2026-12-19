@@ -46,6 +46,8 @@ type AppRouteTreePrefetchSlot = {
 };
 
 export type AppRouteTreePrefetchRoute = {
+  /** Set on a slot sub-route; `"default"` when its children render a default. */
+  childrenSlot?: { state: string } | null;
   layoutTreePositions?: readonly number[];
   layouts?: readonly unknown[];
   page?: unknown;
@@ -88,7 +90,16 @@ export function isRouteTreePrefetchRequest(request: Request): boolean {
   );
 }
 
-function createNode(segment: string, module: unknown): MutableTreePrefetch {
+/**
+ * `configModule` is the module whose segment config sets the node's hints:
+ * the layout or page, never a parallel route's default, as Next.js reads only
+ * `layout` or `page` (computeSegmentPrefetchHints).
+ */
+function createNode(
+  segment: string,
+  module: unknown,
+  configModule: unknown = module,
+): MutableTreePrefetch {
   const { name, param } = routeTreeSegment(segment);
   const measuredSize = estimatePrefetchSize(module);
   const virtualSegmentSize =
@@ -99,7 +110,7 @@ function createNode(segment: string, module: unknown): MutableTreePrefetch {
     name,
     param,
     prefetchSize: measuredSize ?? virtualSegmentSize,
-    prefetchHints: segmentConfigPrefetchHints(module),
+    prefetchHints: segmentConfigPrefetchHints(configModule),
     slots: null,
   };
 }
@@ -225,7 +236,9 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
     current = child;
   }
 
-  addChild(current, "children", createNode(PAGE_SEGMENT, route.page));
+  // A slot sub-route's children can render a default rather than a page.
+  const childrenPageConfig = route.childrenSlot?.state === "default" ? null : route.page;
+  addChild(current, "children", createNode(PAGE_SEGMENT, route.page, childrenPageConfig));
 
   for (const slot of Object.values(route.slots ?? {})) {
     const ownerPosition =
@@ -246,7 +259,11 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
       addChild(slotCurrent, "children", child);
       slotCurrent = child;
     }
-    addChild(slotCurrent, "children", createNode(PAGE_SEGMENT, slot.page ?? slot.default));
+    addChild(
+      slotCurrent,
+      "children",
+      createNode(PAGE_SEGMENT, slot.page ?? slot.default, slot.page),
+    );
     addChild(owner, slot.name, slotRoot);
   }
 
