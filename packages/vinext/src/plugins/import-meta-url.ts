@@ -27,6 +27,7 @@ import fs from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
 import { VIRTUAL_MODULE_ID_RE, VIRTUAL_PREFIX } from "../utils/virtual-module.js";
+import { isUnknownRecord } from "../utils/record.js";
 import {
   collectBindingNames,
   forEachAstChild,
@@ -612,10 +613,8 @@ function isCommonJsDependency(canonicalId: string, allowUnpackaged: boolean): bo
     const packageJsonPath = path.join(directory, "package.json");
     if (fs.existsSync(packageJsonPath)) {
       try {
-        const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as {
-          type?: unknown;
-        };
-        return packageJson.type !== "module";
+        const packageJson: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
+        return !isUnknownRecord(packageJson) || packageJson.type !== "module";
       } catch {
         return true;
       }

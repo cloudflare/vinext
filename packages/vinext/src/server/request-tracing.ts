@@ -13,6 +13,7 @@ import {
 import { frameworkTracer } from "./tracer.js";
 import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import { getResponseStartCompletion } from "./response-start-tracing.js";
+import { isUnknownRecord } from "../utils/record.js";
 
 type ActiveRequestTrace = {
   recordError(error: Error): void;
@@ -132,11 +133,12 @@ export function consumeFrameworkRequestRoute(response: Response): Response {
   const encodedError = response.headers.get(VINEXT_TRACE_ERROR_HEADER);
   if (encodedError !== null) {
     try {
-      const descriptor = JSON.parse(decodeURIComponent(encodedError)) as {
-        message?: unknown;
-        name?: unknown;
-      };
-      if (typeof descriptor.message === "string" && typeof descriptor.name === "string") {
+      const descriptor: unknown = JSON.parse(decodeURIComponent(encodedError));
+      if (
+        isUnknownRecord(descriptor) &&
+        typeof descriptor.message === "string" &&
+        typeof descriptor.name === "string"
+      ) {
         const error = new Error(descriptor.message);
         error.name = descriptor.name;
         activeRequestTrace.getStore()?.recordError(error);

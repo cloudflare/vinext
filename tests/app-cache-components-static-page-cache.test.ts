@@ -98,6 +98,48 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain('"initialCacheKind":"dynamic"');
   });
 
+  it("never stores a page whose 'use cache' entry has stale < 30s", async () => {
+    // Next.js leaves an entry with `stale < MIN_PREFETCHABLE_STALE` (30s) out
+    // of every prerender, static and runtime alike, as a dynamic hole
+    // (use-cache-wrapper.ts, `case 'prerender': case 'prerender-runtime'`), so
+    // the page is not fully static. It must not be stored on the cold render
+    // (MISS) or on a later render that reads the warm entry (HIT).
+    for (let i = 0; i < 3; i++) {
+      const response = await fetch(`${baseUrl}/short-stale-cache`);
+      const body = await response.text();
+      expect(body).toContain("short-stale value");
+      expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+      expect(body).toContain('"initialCacheKind":"dynamic"');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  });
+
+  it("never stores a page that catches a short-stale 'use cache' rejection", async () => {
+    // Next.js keeps a rejected function's errored stream as an entry with the
+    // life it resolved, and leaves it out of prerenders like any other entry
+    // with stale < 30s. Catching the rejection must not make the page static.
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(`${baseUrl}/short-stale-cache-error`);
+      const body = await response.text();
+      expect(body).toContain("short-stale error fallback");
+      expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+      expect(body).toContain('"initialCacheKind":"dynamic"');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  });
+
+  it("stores a page whose 'use cache' entry has stale of exactly 30s", async () => {
+    // The threshold is exclusive: `stale >= MIN_PREFETCHABLE_STALE` stays
+    // prefetchable, like Next.js's `use-cache` fixture, which raised its
+    // `frequent` profile's stale to 30 to stay in the static shell.
+    const { second, body } = await twice("/prefetchable-stale-cache");
+    expect(body).toContain("prefetchable-stale value");
+    expect(second.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(second.headers.get("cache-control")).toBe("s-maxage=100, stale-while-revalidate=900");
+  });
+
   it("never stores a page that reads cookies()", async () => {
     const { second, body } = await twice("/dynamic", { headers: { cookie: "theme=dark" } });
     expect(body).toContain("dark");

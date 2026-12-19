@@ -36,6 +36,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, createBuilder, createServer, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic");
@@ -556,6 +557,7 @@ describe("development static misses", () => {
     }
     const server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       plugins: [vinext({ appDir: root })],
       logLevel: "silent",
