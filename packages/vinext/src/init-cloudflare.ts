@@ -2217,12 +2217,38 @@ const LEGACY_PAGES_WORKER_OUT_DIR = "dist/server";
 const LEGACY_PAGES_WORKER_OUT_DIR_KEYS = ["environments", "ssr", "build", "outDir"];
 
 const LEGACY_PAGES_WORKER_OUT_DIR_WARNING = [
-  "Your Vite config sets environments.ssr.build.outDir, or builds environments in a way",
-  "   vinext init cannot update, so the Cloudflare Worker does not build to dist/server.",
-  "   Point the generated start and deploy scripts' --config at the wrangler.json the",
-  '   build writes, or use cloudflare({ viteEnvironment: { name: "ssr" } }) with',
-  '   environments.ssr.build.outDir set to "dist/server".',
+  "Your Vite config does not build the Cloudflare Worker to dist/server, where the",
+  "   generated start and deploy scripts read its wrangler.json. Point their --config at",
+  '   the wrangler.json the build writes, or use cloudflare({ viteEnvironment: { name: "ssr" } })',
+  '   with environments.ssr.build.outDir set to "dist/server".',
 ];
+
+/** Computed or spread keys hide which properties an object literal really sets. */
+function hasDynamicProperties(object: AstObject): boolean {
+  return object.properties.some(
+    (property) => property.type === "SpreadElement" || property.computed,
+  );
+}
+
+/** Whether an existing cloudflare() call statically pins the ssr Worker environment. */
+function pinsSsrWorkerEnvironment(call: ESTree.CallExpression): boolean {
+  const options = call.arguments[0];
+  if (!options || options.type !== "ObjectExpression") return false;
+  const optionsObject = options as AstObject;
+  if (hasDynamicProperties(optionsObject)) return false;
+  const viteEnvironment = optionsObject.properties.filter(
+    (property): property is AstProperty =>
+      property.type === "Property" && propertyName(property) === "viteEnvironment",
+  );
+  if (viteEnvironment.length !== 1) return false;
+  const environment = unwrapObject(viteEnvironment[0].value as ESTree.Expression);
+  if (!environment || hasDynamicProperties(environment)) return false;
+  const name = environment.properties.filter(
+    (property): property is AstProperty =>
+      property.type === "Property" && propertyName(property) === "name",
+  );
+  return name.length === 1 && name[0].value.type === "Literal" && name[0].value.value === "ssr";
+}
 
 type LegacyPagesWorkerOutDirPlan =
   | { kind: "present" }
@@ -2239,9 +2265,7 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   let object = config;
   for (let index = 0; index < keys.length; index++) {
-    if (object.properties.some((property) => property.type === "SpreadElement")) {
-      return { kind: "unsupported" };
-    }
+    if (hasDynamicProperties(object)) return { kind: "unsupported" };
     const matches = object.properties.filter(
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === keys[index],
@@ -3207,18 +3231,19 @@ export function updateViteConfigForCloudflare(
   const cloudflareBinding = commonJs
     ? ensureNamedRequire(program, output, "@cloudflare/vite-plugin", "cloudflare", cloudflareLocal)
     : ensureNamedImport(program, output, "@cloudflare/vite-plugin", "cloudflare", cloudflareLocal);
-  // Only a cloudflare() call init adds itself: an existing one keeps the output
-  // directory the app's own scripts may already deploy from.
-  const addsLegacyPagesWorker =
-    !options.isAppRouter &&
-    cacheOptions.legacyWrangler === true &&
-    !findPluginCall(config, cloudflareBinding);
-  const workerOutDir = addsLegacyPagesWorker ? planLegacyPagesWorkerOutDir(config) : undefined;
-  // Pinned to a directory the legacy scripts don't read, the Worker would move
-  // without reaching dist/server: keep the bare call, and say so.
+  // The legacy start and deploy scripts read dist/server/wrangler.json. Init
+  // pins only a cloudflare() call it adds itself, and only when the Worker then
+  // builds to dist/server: an existing call keeps the output directory the app's
+  // own scripts may deploy from. Otherwise it says the scripts need pointing.
+  const legacyPages = !options.isAppRouter && cacheOptions.legacyWrangler === true;
+  const existingCloudflareCall = findPluginCall(config, cloudflareBinding);
+  const workerOutDir = legacyPages ? planLegacyPagesWorkerOutDir(config) : undefined;
   const pinPagesWorkerEnvironment =
-    workerOutDir !== undefined && workerOutDir.kind !== "unsupported";
-  if (workerOutDir?.kind === "unsupported") {
+    !existingCloudflareCall && workerOutDir !== undefined && workerOutDir.kind !== "unsupported";
+  const workerBuildsToScriptsDir = existingCloudflareCall
+    ? pinsSsrWorkerEnvironment(existingCloudflareCall) && workerOutDir?.kind === "present"
+    : pinPagesWorkerEnvironment;
+  if (legacyPages && !workerBuildsToScriptsDir) {
     options.warnings?.push(...LEGACY_PAGES_WORKER_OUT_DIR_WARNING);
   }
   ensurePlugins(
@@ -3254,7 +3279,9 @@ export function updateViteConfigForCloudflare(
     ],
     code,
   );
-  if (workerOutDir?.kind === "insert") insertLegacyPagesWorkerOutDir(output, workerOutDir, code);
+  if (pinPagesWorkerEnvironment && workerOutDir?.kind === "insert") {
+    insertLegacyPagesWorkerOutDir(output, workerOutDir, code);
+  }
   ensureCloudflareViteEnvironment(output, config, cloudflareBinding, options.isAppRouter, code);
   if (existingVinextCall) {
     if (

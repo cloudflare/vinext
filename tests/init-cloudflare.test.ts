@@ -933,7 +933,11 @@ export default { plugins: [vinext()] };
       expectValidConfig(output);
       expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
       expect(output).toContain('environments: { ssr: { build: { outDir: "dist/server" } } }');
-      expect(updateViteConfigForCloudflare("vite.config.ts", output, options)).toBe(output);
+      const warnings: string[] = [];
+      expect(
+        updateViteConfigForCloudflare("vite.config.ts", output, { ...options, warnings }),
+      ).toBe(output);
+      expect(warnings).toEqual([]);
     });
 
     it("adds the Worker output directory inside existing environment options", () => {
@@ -978,6 +982,11 @@ export default {
       ["spread environments", "environments: { ...shared },"],
       ["dynamic environments", "environments: shared,"],
       ["a dynamic ssr outDir", "environments: { ssr: { build: { outDir: shared.outDir } } },"],
+      [
+        "a computed ssr outDir key",
+        'environments: { ssr: { build: { ["outDir"]: "build/worker" } } },',
+      ],
+      ["a computed environments key", '["environments"]: { ssr: {} },'],
     ])(
       "keeps the bare cloudflare() call and warns for %s, which dist/server scripts can't reach",
       (_name, environments) => {
@@ -999,19 +1008,53 @@ export default {
         expect(output).not.toContain("viteEnvironment");
         expect(output).not.toContain("dist/server");
         expect(output).toContain(environments);
-        expect(warnings.join("\n")).toContain("does not build to dist/server");
+        expect(warnings.join("\n")).toContain(
+          "does not build the Cloudflare Worker to dist/server",
+        );
+
+        // A rerun finds the bare call init added and keeps saying so.
+        const rerunWarnings: string[] = [];
+        expect(
+          updateViteConfigForCloudflare("vite.config.ts", output, {
+            ...options,
+            warnings: rerunWarnings,
+          }),
+        ).toBe(output);
+        expect(rerunWarnings).toEqual(warnings);
       },
     );
 
-    it("leaves an existing cloudflare() call and its output directory alone", () => {
+    it("leaves an existing bare cloudflare() call alone and warns on every run", () => {
       const input = `import vinext from "vinext";
 import { cloudflare } from "@cloudflare/vite-plugin";
 export default { plugins: [vinext(), cloudflare()] };
 `;
-      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
 
-      expect(output).not.toContain("viteEnvironment");
-      expect(output).not.toContain("environments");
+      expect(output).toBe(input);
+      expect(warnings.join("\n")).toContain("does not build the Cloudflare Worker to dist/server");
+    });
+
+    it("accepts an existing cloudflare() call that already builds ssr to dist/server", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+export default {
+  environments: { ssr: { build: { outDir: "dist/server" } } },
+  plugins: [vinext(), cloudflare({ viteEnvironment: { name: "ssr" } })],
+};
+`;
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
+
+      expect(output).toBe(input);
+      expect(warnings).toEqual([]);
     });
   });
 
