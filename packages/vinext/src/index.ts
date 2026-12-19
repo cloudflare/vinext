@@ -6647,10 +6647,10 @@ export const loadServerActionClient = ${
         // specifically so it can recognize those layouts.
         filter: { id: /virtual:|\.[cm]?[jt]sx?(?:\?|$)/ },
         handler(code, id) {
+          // Dev too: an auxiliary Worker's entry must not get the adapter's
+          // exports, which belong to the Worker that bundles vinext's server.
           const environment = this.environment;
-          if (!isServeCommand && (!environment || !isMultiStageServerEnvironment(environment))) {
-            return null;
-          }
+          if (!environment || !isMultiStageServerEnvironment(environment)) return null;
           const transformed = matchedMultiStageOutput?.transformHostEntry?.({ code, id });
           return transformed == null ? null : { code: transformed, map: null };
         },
@@ -6817,6 +6817,12 @@ export const loadServerActionClient = ${
       ownsFileNames: (name) =>
         !hasNitroPlugin &&
         (hasCloudflarePlugin ? hasAppDir && name === "ssr" : name === "rsc" || name === "ssr"),
+      // The App Router's server is its `rsc` environment and the `ssr` one it
+      // imports; any other server environment (a Cloudflare auxiliary Worker)
+      // isn't vinext's output. The Pages Router can't tell its Cloudflare
+      // entry Worker from auxiliary ones, so it keeps every server environment.
+      ownsOutput: (environment) =>
+        !hasAppDir || environment.name === "rsc" || environment.name === "ssr",
       getModuleOutputDirs: () => pagesClientAssetsOutputDirs,
     }),
     {
