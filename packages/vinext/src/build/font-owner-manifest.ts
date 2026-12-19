@@ -151,7 +151,7 @@ export function fontInterceptFiles(route: FontOwnerRoute): Map<string, string[]>
 }
 
 /** The modules a module imports, each kind in source order. */
-export type ModuleImports = {
+type ModuleImports = {
   readonly imported: readonly string[];
   readonly dynamic: readonly string[];
 };
