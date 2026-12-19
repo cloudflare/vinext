@@ -33,8 +33,8 @@ import {
   classifyPagesRoute,
   classifyAppRoute,
   classifyAppRouteHandler,
-  extractExportConstBoolean,
   getAppRouteRenderEntryPath,
+  readExportedBoolean,
 } from "./report.js";
 import {
   concatUint8Arrays,
@@ -607,17 +607,19 @@ function isExportableRouteHandler(routePath: string): boolean {
 }
 
 /**
- * Next.js fails a static export when a dynamic route sets `dynamicParams =
- * true`. For a Route Handler, only the route file's own config counts.
+ * A Route Handler's `dynamicParams`: Next.js fails a static export when a
+ * dynamic route sets it to true. For a Route Handler, only the route file's
+ * own exports count. "unknown" when it is exported in a form the build can't
+ * read (a re-export, or a value that isn't a boolean literal).
  * Ported from Next.js: packages/next/src/build/static-paths/app.ts
  * (buildAppStaticPaths) and build/segment-config/app/app-segments.ts
  * (collectAppRouteSegments).
  */
-function routeHandlerSetsDynamicParams(routePath: string): boolean {
+function readRouteHandlerDynamicParams(routePath: string): boolean | null | "unknown" {
   try {
-    return extractExportConstBoolean(fs.readFileSync(routePath, "utf8"), "dynamicParams") === true;
+    return readExportedBoolean(fs.readFileSync(routePath, "utf8"), "dynamicParams");
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -1764,12 +1766,21 @@ export async function prerenderApp({
 
       if (!renderEntryPath && !exportsRouteHandler) continue;
 
-      if (
-        exportsRouteHandler &&
-        route.isDynamic &&
-        route.routePath !== null &&
-        routeHandlerSetsDynamicParams(route.routePath)
-      ) {
+      const routeHandlerDynamicParams =
+        exportsRouteHandler && route.isDynamic && route.routePath !== null
+          ? readRouteHandlerDynamicParams(route.routePath)
+          : null;
+      if (routeHandlerDynamicParams === "unknown") {
+        // Next.js would fail the export if the value is true, so don't write
+        // a partial export from a guess: leave the handler out, as before
+        // Route Handlers exported.
+        console.warn(
+          `[vinext] Route Handler ${route.pattern} exports "dynamicParams" in a form the build can't read; it is left out of the static export. Use \`export const dynamicParams = false\` to export it.`,
+        );
+        results.push({ route: route.pattern, status: "skipped", reason: "api" });
+        continue;
+      }
+      if (routeHandlerDynamicParams === true) {
         results.push({
           route: route.pattern,
           status: "error",
