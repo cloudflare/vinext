@@ -184,7 +184,7 @@ describe("vinext:require-condition-resolution", () => {
     );
     const result = await getTransform(plugin)(code, "/node_modules/dep/index.js");
     const failureLiteral = /require\(("[^"]*vinext-require-error:\d+\.js")\)/.exec(
-      result?.code ?? "",
+      String(result?.code ?? ""),
     )?.[1];
     expect(failureLiteral).toBeDefined();
     const loaded = await loadTarget(plugin, JSON.parse(failureLiteral ?? '""') as string);
