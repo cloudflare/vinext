@@ -1732,35 +1732,78 @@ describe("fetch cache shim", () => {
     expect(seen).toEqual(["POST init-body"]);
   });
 
-  it("keeps a redirected origin response's redirected flag for every reader of a foreground refresh", async () => {
-    await fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } });
+  // An App page regeneration memoizes its fetches (`runWithFetchDedupe`), so the
+  // refresh then gets a memoized clone of the origin response.
+  it.each([
+    { name: "", memoized: false },
+    { name: " with fetch memoization", memoized: true },
+  ])(
+    "keeps a redirected origin response's redirected flag for every reader of a foreground refresh$name",
+    async ({ memoized }) => {
+      await fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } });
+      expireAllFetchEntries();
+      let releaseUpstream!: () => void;
+      const upstreamGate = new Promise<void>((resolve) => {
+        releaseUpstream = resolve;
+      });
+      fetchMock.mockImplementation(async (input, init) => {
+        await upstreamGate;
+        const response = await defaultFetchMockImplementation(input, init);
+        Object.defineProperty(response, "redirected", { value: true });
+        return response;
+      });
+      const get = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "get");
+
+      const readAll = () =>
+        Promise.all(
+          Array.from({ length: 2 }, () =>
+            fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } }),
+          ),
+        );
+      const reads = runWithRequestContext(createRequestContext(), () =>
+        memoized ? runWithFetchDedupe(readAll) : readAll(),
+      );
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+      await Promise.all(get.mock.results.map((result) => result.value));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      releaseUpstream();
+      const responses = await reads;
+
+      expect(responses.map((response) => response.redirected)).toEqual([true, true]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  // A Pages API route has no request-scoped fetch state.
+  it("shares one foreground refresh among concurrent stale reads with no request scope", async () => {
+    await fetch("https://api.example.com/foreground-no-scope", { next: { revalidate: 1 } });
     expireAllFetchEntries();
+    cleanup?.();
+    cleanup = null;
     let releaseUpstream!: () => void;
     const upstreamGate = new Promise<void>((resolve) => {
       releaseUpstream = resolve;
     });
     fetchMock.mockImplementation(async (input, init) => {
       await upstreamGate;
-      const response = await defaultFetchMockImplementation(input, init);
-      Object.defineProperty(response, "redirected", { value: true });
-      return response;
+      return defaultFetchMockImplementation(input, init);
     });
     const get = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "get");
 
-    const reads = runWithRequestContext(createRequestContext(), () =>
-      Promise.all(
-        Array.from({ length: 2 }, () =>
-          fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } }),
-        ),
-      ),
+    const reads = Promise.all(
+      Array.from({ length: 3 }, async () => {
+        const response = await fetch("https://api.example.com/foreground-no-scope", {
+          next: { revalidate: 1 },
+        });
+        return ((await response.json()) as { count: number }).count;
+      }),
     );
-    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
     await Promise.all(get.mock.results.map((result) => result.value));
     await new Promise((resolve) => setTimeout(resolve, 0));
     releaseUpstream();
-    const responses = await reads;
 
-    expect(responses.map((response) => response.redirected)).toEqual([true, true]);
+    expect(await reads).toEqual([2, 2, 2]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

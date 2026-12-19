@@ -755,6 +755,7 @@ const DEDUP_TIMEOUT_MS = 60_000;
 /** @internal Reset dedup state — exposed for test isolation only. */
 export function _resetPendingRefetches(): void {
   pendingRefetches.clear();
+  noScopeForegroundRefreshes.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,6 +1310,12 @@ function buildDedupeClone(body: ReadableStream<Uint8Array> | null, source: Respo
     enumerable: true,
     writable: false,
   });
+  Object.defineProperty(cloned, "redirected", {
+    value: source.redirected,
+    configurable: true,
+    enumerable: true,
+    writable: false,
+  });
   if (_responseBodyRegistry && cloned.body) {
     _responseBodyRegistry.register(cloned, new WeakRef(cloned.body));
   }
@@ -1329,6 +1336,21 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
 
   const [body1, body2] = response.body.tee();
   return [buildDedupeClone(body1, response), buildDedupeClone(body2, response)];
+}
+
+const _NO_SCOPE_REFRESHES_KEY = Symbol.for("vinext.fetchCache.noScopeForegroundRefreshes");
+const noScopeForegroundRefreshes = (_gPending[_NO_SCOPE_REFRESHES_KEY] ??= new Map<
+  string,
+  Promise<BufferedFetchResponse>
+>()) as Map<string, Promise<BufferedFetchResponse>>;
+
+// The request's in-flight foreground refreshes. Work with no request scope (a
+// Pages API route, middleware) gets a throwaway fetch state, so it shares an
+// isolate-wide map instead, as the background path's `pendingRefetches` does.
+function getPendingForegroundFetchRefreshes(): Map<string, Promise<BufferedFetchResponse>> {
+  const hasRequestScope =
+    isInsideUnifiedScope() || _als.getStore() !== undefined || _fallbackState.isFetchDedupeActive;
+  return hasRequestScope ? _getState().pendingForegroundFetchRefreshes : noScopeForegroundRefreshes;
 }
 
 /** Carries a shared foreground refresh's origin error past the cache-read fallback. */
@@ -1815,7 +1837,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
           // Next.js, the reader that starts it gets the origin response itself,
           // streamed, and a buffered copy serves the other readers and the
           // cache write.
-          const pendingRefreshes = _getState().pendingForegroundFetchRefreshes;
+          const pendingRefreshes = getPendingForegroundFetchRefreshes();
           const pending = pendingRefreshes.get(cacheKey);
           if (pending) {
             const buffered = await pending.catch((err: unknown) => {
@@ -1830,7 +1852,10 @@ function createPatchedFetch(): typeof globalThis.fetch {
               console.error("[vinext] fetch cache foreground refresh failed, retrying:", err);
               return fetchFresh();
             })
-            .then((response) => ({ response, shared: response.clone() }));
+            .then((origin) => {
+              const [response, shared] = cloneDedupeResponse(origin);
+              return { response, shared };
+            });
           const ownRefresh = fresh
             .then(async ({ response, shared }) => {
               // The origin response's own metadata, which a clone (such as a
