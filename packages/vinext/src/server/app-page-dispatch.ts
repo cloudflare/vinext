@@ -22,6 +22,7 @@ import {
   runStaticParamsCheckDetached,
   runWithDetachedDynamicUsage,
   setHeadersContext,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
@@ -1501,6 +1502,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         });
       }
       setRootParams(null);
+      // Cache-scope errors in the root not-found don't name the rejected page.
+      setRequestRoutePattern(null);
       setHeadersContext(requestHeadersContext);
       setCurrentFetchSoftTags([]);
       setCurrentFetchCacheMode(null);

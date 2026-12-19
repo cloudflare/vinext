@@ -3265,6 +3265,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
     const renderUnmatchedRoute = async (): Promise<Response> => {
       setFrameworkRequestRoute("/404", isRscRequest);
+      // Routing may have discarded a match whose route was already recorded
+      // (an afterFiles rewrite, a rejected match): cache-scope errors in the
+      // 404 name no route.
+      setRequestRoutePattern(null);
       const notFoundResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
       if (notFoundResponseStage) {
         const response = await notFoundResponseStage(responseStageRequest(), {
@@ -3550,7 +3554,6 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             params: {},
           });
           setRootParams({});
-          setRequestRoutePattern(null);
           return renderUnmatchedRoute();
         },
         request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),

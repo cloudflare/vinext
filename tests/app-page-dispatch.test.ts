@@ -32,6 +32,7 @@ import {
 import { after, connection } from "../packages/vinext/src/shims/server.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { getCacheScopeRoute } from "../packages/vinext/src/shims/internal/headers-state.js";
 import { validateAppPageRouteDynamicParams } from "../packages/vinext/src/server/app-page-request.js";
 import type { AppPageMiddlewareContext } from "../packages/vinext/src/server/app-page-response.js";
 import type { AppPagePreparedRouteHead } from "../packages/vinext/src/server/app-page-head.js";
@@ -3644,6 +3645,8 @@ describe("app page dispatch", () => {
     let renderState: unknown = null;
     const renderHttpAccessFallbackPage = vi.fn(async () => {
       renderState = {
+        // Cache-scope errors in the root not-found don't name the rejected page.
+        cacheScopeRoute: getCacheScopeRoute(),
         navigationParams: navigationContext.params,
         lang: await getRootParam("lang"),
       };
@@ -3674,7 +3677,11 @@ describe("app page dispatch", () => {
     });
     options.renderHttpAccessFallbackPage = renderHttpAccessFallbackPage;
 
-    const requestContext = createRequestContext({ rootParams: { lang: "fr" } });
+    // The handler records the matched route before dispatch.
+    const requestContext = createRequestContext({
+      rootParams: { lang: "fr" },
+      routePattern: "/posts/:slug",
+    });
     const response = await runWithRequestContext(requestContext, () =>
       dispatchAppPage({ ...options, dynamicParamsConfig: false }),
     );
@@ -3688,7 +3695,11 @@ describe("app page dispatch", () => {
       { matchedParams: {}, routeMiss: true },
       options.middlewareContext,
     );
-    expect(renderState).toEqual({ navigationParams: {}, lang: undefined });
+    expect(renderState).toEqual({
+      cacheScopeRoute: undefined,
+      navigationParams: {},
+      lang: undefined,
+    });
     expect(response.headers.get("cache-control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
     );

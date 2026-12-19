@@ -506,6 +506,42 @@ describe("createAppRscHandler", () => {
       },
     );
 
+    it("names no route in the 404 after an afterFiles rewrite discards a dynamic match", async () => {
+      const route = createPageRoute({
+        isDynamic: true,
+        params: ["slug"],
+        pattern: "/posts/:slug",
+        routeSegments: ["posts", "[slug]"],
+      });
+      const { getCacheScopeRoute } =
+        await import("../packages/vinext/src/shims/internal/headers-state.js");
+      let notFoundCacheScopeRoute: string | null | undefined = null;
+      const handler = createHandler({
+        configHeaders: [],
+        configRewrites: {
+          beforeFiles: [],
+          afterFiles: [{ source: "/posts/hello", destination: "/missing" }],
+          fallback: [],
+        },
+        dispatchMatchedPage: async () => {
+          throw new Error("the rewritten URL matches no page");
+        },
+        matchRoute: (pathname) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        async renderNotFound() {
+          // Cache-scope errors in the 404 tree don't name the discarded route.
+          notFoundCacheScopeRoute = getCacheScopeRoute();
+          return new Response("rendered not found", { status: 404 });
+        },
+      });
+
+      const response = await handler(new Request("https://example.test/docs/posts/hello"), null);
+
+      expect(response.status).toBe(404);
+      expect(await response.text()).toBe("rendered not found");
+      expect(notFoundCacheScopeRoute).toBeUndefined();
+    });
+
     it.each([
       { name: "dispatched directly", staged: false },
       { name: "dispatched through the response stage", staged: true },
