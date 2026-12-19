@@ -1721,6 +1721,11 @@ describe("Pages Router integration", () => {
     const documentData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`);
     expect(documentData.status).toBe(404);
     expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
+    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
+    const rscData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
+      headers: { RSC: "1" },
+    });
+    expect(rscData.status).toBe(200);
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
@@ -9704,6 +9709,11 @@ describe("Production server middleware (Pages Router)", () => {
     const documentData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`);
     expect(documentData.status).toBe(404);
     expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
+    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
+    const rscData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
+      headers: { RSC: "1" },
+    });
+    expect(rscData.status).toBe(200);
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.

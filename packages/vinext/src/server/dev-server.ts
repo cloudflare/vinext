@@ -1013,11 +1013,13 @@ export function createSSRHandler(
         // getServerSideProps (base-server.ts), so a data request for a /404
         // page without them still gets the direct /404 render's status.
         // The status is chosen when the data response is written, after
-        // getServerSideProps may have set one.
+        // getServerSideProps may have set one. An RSC request is exempt
+        // (base-server.ts `!isRSCRequest`).
         const isPages404DataRender =
           route.pattern === "/404" &&
           typeof pageModule.getStaticProps !== "function" &&
-          typeof pageModule.getServerSideProps !== "function";
+          typeof pageModule.getServerSideProps !== "function" &&
+          !(renderOptions?.isRscRequest ?? req.headers.rsc === "1");
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";

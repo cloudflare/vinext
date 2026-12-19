@@ -561,6 +561,26 @@ describe("createPagesPageHandler — route miss", () => {
     expect(other.headers.has("x-vinext-pages-not-found-render")).toBe(false);
   });
 
+  // Next.js sets a direct /404 render's status under `!isRSCRequest`
+  // (base-server.ts), so an RSC data request for a /404 without data methods
+  // keeps 200.
+  it("keeps 200 on an RSC data request for a /404 without data methods", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({ pageRoutes: [makeRoute("/", makePageModule()), makeRoute("/404")] }),
+    );
+    const request = new Request("http://localhost/404", { headers: { RSC: "1" } });
+
+    const response = await handler(request, "/404", null, null, { isDataReq: true });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ pageProps: {} });
+
+    const classified = await handler(new Request("http://localhost/404"), "/404", null, null, {
+      isDataReq: true,
+      isRscRequest: true,
+    });
+    expect(classified.status).toBe(200);
+  });
+
   // Next.js's `is404Page` branch only overwrites the status, Cache-Control
   // and Content-Type, so the headers getServerSideProps set before returning
   // `notFound` stay on the plain-text 404.

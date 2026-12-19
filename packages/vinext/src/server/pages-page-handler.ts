@@ -1616,8 +1616,12 @@ export function createPagesPageHandler(
               buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
                 headers,
                 // A /404 page without data methods isn't a page data request
-                // to Next.js, so its direct render keeps the 404 status.
-                ...(isPages404Render ? { status: 404 } : {}),
+                // to Next.js, so its direct render gets 404, unless it is an
+                // RSC request (base-server.ts `!isRSCRequest`).
+                ...(isPages404Render &&
+                !(options?.isRscRequest ?? request.headers.get("rsc") === "1")
+                  ? { status: 404 }
+                  : {}),
               }),
             ),
             preview,
