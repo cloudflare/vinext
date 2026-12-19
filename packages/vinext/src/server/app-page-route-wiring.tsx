@@ -53,7 +53,10 @@ import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
 import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { RouteStylesheets } from "vinext/shims/route-stylesheets";
-import { collectRouteModuleStylesheets } from "./app-route-stylesheets.js";
+import {
+  collectRouteModuleStylesheets,
+  routeStylesheetCrossOrigin,
+} from "./app-route-stylesheets.js";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
 import { createInlineScriptTag, escapeHtmlAttr } from "./html.js";
@@ -1014,7 +1017,12 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
 function wrapBranchStylesheets(element: ReactNode, modules: readonly unknown[]): ReactNode {
   if (element == null) return element;
   return (
-    <RouteStylesheets hrefs={collectRouteModuleStylesheets(modules)}>{element}</RouteStylesheets>
+    <RouteStylesheets
+      hrefs={collectRouteModuleStylesheets(modules)}
+      crossOrigin={routeStylesheetCrossOrigin()}
+    >
+      {element}
+    </RouteStylesheets>
   );
 }
 
@@ -2731,7 +2739,10 @@ export function buildAppPageElements<
       <Slot id={routeHeadId} />
       {options.routeFonts ? <RouteFontsInsertion {...options.routeFonts} /> : null}
       {/* Always rendered, so the segments keep their place in the tree. */}
-      <RouteStylesheets hrefs={collectRouteModuleStylesheets(renderedSegmentModules)}>
+      <RouteStylesheets
+        hrefs={collectRouteModuleStylesheets(renderedSegmentModules)}
+        crossOrigin={routeStylesheetCrossOrigin()}
+      >
         {routeChildren}
       </RouteStylesheets>
       {createAppPageStreamingMetadataBody(streamingMetadataBodyId)}

@@ -10467,10 +10467,12 @@ export const loadServerActionClient = ${
       }),
     );
     plugins.push(createScanBuildCssPlugin());
-    // The RSC and client environments split stylesheets into chunks
-    // of their own whichever way @vitejs/plugin-rsc is registered.
-    plugins.push(createStylesheetChunksPlugin());
   }
+  // App Router builds split stylesheets into chunks of their own whichever way
+  // @vitejs/plugin-rsc is registered, and wherever the app directory was found
+  // (the resolved root may not be the one this early check sees). It orders
+  // only the builds that split them.
+  plugins.push(createStylesheetChunksPlugin());
   if (rscPluginPromise) {
     plugins.push(createRscReferenceValidationNormalizerPlugin());
     plugins.push(

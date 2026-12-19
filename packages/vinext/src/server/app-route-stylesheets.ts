@@ -18,6 +18,15 @@ export function registerRouteModuleStylesheetKey<TModule>(module: TModule, key: 
   return module;
 }
 
+/**
+ * The crossOrigin the route's stylesheets link with: next.config's, as vinext
+ * links client stylesheets (server/app-streamed-client-references.ts), and
+ * anonymous when that's unset, as plugin-rsc and Vite's preload helper do.
+ */
+export function routeStylesheetCrossOrigin(): "anonymous" | "use-credentials" {
+  return getPagesClientAssets().crossOrigin || "anonymous";
+}
+
 /** The stylesheets of `modules`, in order, each once. */
 export function collectRouteModuleStylesheets(modules: Iterable<unknown>): string[] {
   const routeStylesheets = getPagesClientAssets().routeStylesheets;

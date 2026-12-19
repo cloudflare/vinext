@@ -125,6 +125,19 @@ function orderStylesheets(
   }
 }
 
+/** Whether an environment's output splits stylesheets with `STYLESHEET_CHUNK_GROUP`. */
+export function usesStylesheetChunks(output: unknown): boolean {
+  return [output].flat().some((options) => {
+    const codeSplitting = (options as { codeSplitting?: unknown } | undefined)?.codeSplitting;
+    if (!codeSplitting || typeof codeSplitting !== "object") return false;
+    const groups = (codeSplitting as { groups?: unknown }).groups;
+    return (
+      Array.isArray(groups) &&
+      groups.some((group) => (group as { name?: unknown } | null)?.name === stylesheetChunkName)
+    );
+  });
+}
+
 function sameSource(a: string | Uint8Array, b: string | Uint8Array): boolean {
   if (typeof a === "string" || typeof b === "string") {
     const decoder = new TextDecoder();
@@ -181,6 +194,9 @@ export function createStylesheetChunksPlugin(): Plugin {
     generateBundle: {
       order: "pre",
       handler(_options, bundle) {
+        // Only builds whose output splits stylesheets (App Router builds),
+        // however the App Router was found.
+        if (!usesStylesheetChunks(this.environment.config.build.rolldownOptions.output)) return;
         orderStylesheets(bundle, (moduleId) => this.getModuleInfo(moduleId)?.importedIds ?? []);
 
         if (this.environment.name === "rsc") {

@@ -31,19 +31,17 @@ const SERVER_STYLESHEET_PRECEDENCE = "vite-rsc/importer-resources";
  */
 export function RouteStylesheets({
   hrefs,
+  crossOrigin,
   children,
 }: {
   hrefs: readonly string[];
+  /** next.config's crossOrigin, anonymous when unset: React keeps the first props it sees for a href. */
+  crossOrigin: "anonymous" | "use-credentials";
   children?: ReactNode;
 }) {
   if (typeof window !== "undefined") {
     for (const href of hrefs) {
-      preinit(href, {
-        as: "style",
-        precedence: SERVER_STYLESHEET_PRECEDENCE,
-        // As plugin-rsc's links: React keeps the first props it sees for a href.
-        crossOrigin: "anonymous",
-      });
+      preinit(href, { as: "style", precedence: SERVER_STYLESHEET_PRECEDENCE, crossOrigin });
     }
   }
   return children;

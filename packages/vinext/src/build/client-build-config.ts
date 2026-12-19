@@ -416,8 +416,10 @@ export function findUnsupportedClientOutputFileNames(
   return unsupported;
 }
 
-// Stylesheet languages Vite's CSS plugin compiles (its `CSS_LANGS_RE`).
-const STYLESHEET_ID_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
+// The ids Vite's CSS plugin compiles (its `CSS_LANGS_RE`), tested on the whole
+// id: a stylesheet extension before the query, or ending a query (a plugin's
+// `Component.vue?vue&type=style&lang.css`).
+const STYLESHEET_ID_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)(?:$|\?)/;
 // The queries with which Vite's CSS plugin emits no stylesheet: its
 // `SPECIAL_QUERY_RE` (`?raw`, `?url`, workers), `?inline`, CommonJS proxies,
 // and `?transform-only`, the module a build loads a `?url` import's stylesheet
@@ -432,9 +434,7 @@ const NON_STYLESHEET_QUERY_RE =
  * imports (plugins/css-data-url.ts).
  */
 export function isEmittedStylesheet(moduleId: string): boolean {
-  if (NON_STYLESHEET_QUERY_RE.test(moduleId)) return false;
-  const [filePath = moduleId] = moduleId.split("?", 1);
-  return STYLESHEET_ID_RE.test(filePath);
+  return !NON_STYLESHEET_QUERY_RE.test(moduleId) && STYLESHEET_ID_RE.test(moduleId);
 }
 
 /**
