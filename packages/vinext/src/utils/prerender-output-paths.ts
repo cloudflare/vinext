@@ -74,6 +74,16 @@ export function getRscOutputPath(
 }
 
 /** Determine the binary artifact path for a prerendered App Route response. */
+/**
+ * Next.js exports a Route Handler's body as a file at its own path, with no
+ * extension or index file even with trailingSlash, and `/` as `index`.
+ * Ported from Next.js: packages/next/src/export/index.ts (`handlerDest`)
+ */
+export function getExportedRouteHandlerOutputPath(urlPath: string, basePath = ""): string {
+  const outputUrlPath = urlPath === "/" ? "/index" : toOutputUrlPath(urlPath);
+  return `${basePath}${outputUrlPath}`.replace(/^\//, "");
+}
+
 export function getAppRouteOutputPath(urlPath: string): string {
   if (urlPath === "/") return "index.route";
   return toOutputUrlPath(urlPath).replace(/^\//, "") + ".route";

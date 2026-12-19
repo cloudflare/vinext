@@ -29,7 +29,12 @@ import {
   staticPathsFromJson,
 } from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
-import { classifyPagesRoute, classifyAppRoute, getAppRouteRenderEntryPath } from "./report.js";
+import {
+  classifyPagesRoute,
+  classifyAppRoute,
+  classifyAppRouteHandler,
+  getAppRouteRenderEntryPath,
+} from "./report.js";
 import {
   concatUint8Arrays,
   decodeRscEmbeddedChunk,
@@ -81,6 +86,7 @@ import { readPrerenderSecret } from "./server-manifest.js";
 import {
   assertNormalizedPagePath,
   getAppRouteOutputPath,
+  getExportedRouteHandlerOutputPath,
   getOutputPath,
   getRscOutputPath,
   PagePathMismatchError,
@@ -192,7 +198,7 @@ export type PrerenderRouteResult =
        */
       path?: string;
       /** Which router produced this route. Used by cache seeding. */
-      router: "app" | "pages" | "metadata";
+      router: "app" | "pages" | "metadata" | "route";
       /** Response headers that must be replayed with the prerendered artifact. */
       headers?: Record<string, string | string[]>;
       /** Original HTTP status for prerendered route responses. */
@@ -573,6 +579,17 @@ function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean
   }
 
   return outputFiles;
+}
+
+/**
+ * A static export writes a Route Handler when it has GET and opts into static
+ * generation: `dynamic` is "force-static" or "error", `revalidate` is false or
+ * positive, or it has generateStaticParams.
+ * Ported from Next.js: packages/next/src/export/routes/app-route.ts
+ */
+function isExportableRouteHandler(routePath: string): boolean {
+  const { hasGet, staticGenerationEnabled } = classifyAppRouteHandler(routePath);
+  return hasGet && staticGenerationEnabled;
 }
 
 /** Map of route patterns to generateStaticParams functions (or null/undefined). */
@@ -1680,7 +1697,7 @@ export async function prerenderApp({
 
     // ── Collect URLs to render ────────────────────────────────────────────────
     type UrlToRender = {
-      kind?: "page" | "metadata";
+      kind?: "page" | "metadata" | "route";
       metadataRouteSegments?: string[];
       urlPath: string;
       /** The file-system route pattern this URL was expanded from (e.g. `/blog/:slug`). */
@@ -1694,23 +1711,31 @@ export async function prerenderApp({
 
     for (const route of routes) {
       const renderEntryPath = getAppRouteRenderEntryPath(route);
+      // A static export writes the body of each GET Route Handler that opts
+      // into static generation as a file, and each of its generated params.
+      // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+      // (isStaticGenEnabled) and packages/next/src/export/index.ts.
+      const exportsRouteHandler =
+        mode === "export" &&
+        !renderEntryPath &&
+        route.routePath !== null &&
+        isExportableRouteHandler(route.routePath);
+      const kind = exportsRouteHandler ? ("route" as const) : undefined;
 
-      if (!renderEntryPath && route.routePath) {
+      if (!renderEntryPath && route.routePath && !exportsRouteHandler) {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
       }
 
-      if (!renderEntryPath) continue;
+      if (!renderEntryPath && !exportsRouteHandler) continue;
 
       // Use static analysis classification, but note its limitations for dynamic URLs:
       // classifyAppRoute() returns 'ssr' for dynamic URLs with no explicit config,
       // meaning "unknown — could have generateStaticParams". We must check
       // generateStaticParams first before applying the ssr skip/error logic.
-      const { type, revalidate: classifiedRevalidate } = classifyAppRoute(
-        renderEntryPath,
-        route.routePath,
-        route.isDynamic,
-      );
+      const { type, revalidate: classifiedRevalidate } = exportsRouteHandler
+        ? { type: "static" as const, revalidate: undefined }
+        : classifyAppRoute(renderEntryPath, route.routePath, route.isDynamic);
       if (type === "api") {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
@@ -1874,6 +1899,7 @@ export async function prerenderApp({
             if (queuedRouteUrls.has(urlPath)) continue;
             queuedRouteUrls.add(urlPath);
             urlsToRender.push({
+              kind,
               urlPath,
               routePattern: route.pattern,
               prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
@@ -1886,6 +1912,7 @@ export async function prerenderApp({
             // implements that resume lifecycle; serving one as complete HTML
             // causes hydration to fall into the global error boundary.
             if (
+              !exportsRouteHandler &&
               config.cacheComponents === true &&
               isExperimentalPprFallbackShellGenerationEnabled()
             ) {
@@ -1937,6 +1964,7 @@ export async function prerenderApp({
       } else {
         // Static or ISR
         urlsToRender.push({
+          kind,
           urlPath: route.pattern,
           routePattern: route.pattern,
           prerenderRouteParams: null,
@@ -2069,6 +2097,43 @@ export async function prerenderApp({
             responseStatus: cacheValue.status,
             routeSegments: metadataRouteSegments ?? [],
             tags: collectedTags,
+          };
+        }
+
+        if (kind === "route") {
+          // Like a page, request the canonical trailing-slash form.
+          const routeRequestPath =
+            config.trailingSlash && urlPath !== "/" && !urlPath.endsWith("/")
+              ? `${urlPath}/`
+              : urlPath;
+          const request = new Request(
+            `http://localhost${config.basePath ?? ""}${routeRequestPath}`,
+          );
+          const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
+            rscHandler(request),
+          );
+          // Next.js writes the body of a successful or 404 response as is.
+          if (response.status >= 400 && response.status !== 404) {
+            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
+            await response.body?.cancel();
+            return {
+              route: routePattern,
+              status: "error",
+              error: `Route handler returned ${response.status}`,
+              ...(fatal ? { fatal: true as const } : {}),
+            };
+          }
+          const outputPath = getExportedRouteHandlerOutputPath(urlPath, config.basePath ?? "");
+          const fullPath = path.join(outDir, outputPath);
+          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+          fs.writeFileSync(fullPath, new Uint8Array(await response.arrayBuffer()));
+          return {
+            route: routePattern,
+            ...(urlPath === routePattern ? {} : { path: urlPath }),
+            status: "rendered",
+            outputFiles: [outputPath],
+            revalidate: false,
+            router: "route",
           };
         }
 
