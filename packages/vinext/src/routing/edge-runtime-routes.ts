@@ -18,7 +18,7 @@ import fs from "node:fs";
 import path, { toSlash } from "pathslash";
 import { extractExportConstObjectString, extractExportConstString } from "../build/report.js";
 import { isProxyFile } from "../server/middleware.js";
-import { findFileWithExts, type ValidFileMatcher } from "./file-matcher.js";
+import { findFileWithExts, skipsDeclarationFiles, type ValidFileMatcher } from "./file-matcher.js";
 
 export type EdgeRuntimeSourceKind = "pages" | "app" | "middleware";
 
@@ -54,13 +54,19 @@ function readStaticRuntime(filePath: string, kind: EdgeRuntimeSourceKind): strin
   }
 }
 
-/** The files under `dir`, as slash-separated relative paths, outside node_modules. */
-function listFiles(dir: string): string[] {
+/**
+ * The files under `dir`, as slash-separated relative paths. As in route
+ * discovery (`scanWithExtensions`), declaration files aren't page or route
+ * files when `ts` is a page extension; layouts resolve through
+ * `findFileWithExts`, which keeps them.
+ */
+function listFiles(dir: string, fileMatcher: ValidFileMatcher): string[] {
+  const skipDeclarations = skipsDeclarationFiles(fileMatcher.extensions);
   try {
     return fs
       .readdirSync(dir, { recursive: true, encoding: "utf8" })
       .map((entry) => toSlash(entry))
-      .filter((entry) => !entry.split("/").includes("node_modules"));
+      .filter((entry) => !(skipDeclarations && entry.endsWith(".d.ts")));
   } catch {
     return [];
   }
@@ -77,7 +83,7 @@ function pagesEntryPage(entry: string, fileMatcher: ValidFileMatcher): string {
 }
 
 function hasEdgePagesRoute(pagesDir: string, fileMatcher: ValidFileMatcher): boolean {
-  for (const entry of listFiles(pagesDir)) {
+  for (const entry of listFiles(pagesDir, fileMatcher)) {
     if (!fileMatcher.isPageFile(entry)) continue;
     if (NODE_ONLY_PAGES_ENTRIES.has(pagesEntryPage(entry, fileMatcher))) continue;
     if (isEdgeRuntime(readStaticRuntime(path.join(pagesDir, entry), "pages"))) return true;
@@ -87,7 +93,7 @@ function hasEdgePagesRoute(pagesDir: string, fileMatcher: ValidFileMatcher): boo
 
 function hasEdgeAppRoute(appDir: string, fileMatcher: ValidFileMatcher): boolean {
   // Route discovery leaves out private folders (`_name`).
-  const entries = listFiles(appDir).filter(
+  const entries = listFiles(appDir, fileMatcher).filter(
     (entry) => !entry.split("/").some((segment) => segment.startsWith("_")),
   );
   const layoutRuntimes = new Map<string, string | null>();
@@ -96,7 +102,7 @@ function hasEdgeAppRoute(appDir: string, fileMatcher: ValidFileMatcher): boolean
     const dir = path.dirname(entry);
     if (fileMatcher.isAppLayoutFile(entry)) {
       if (layoutRuntimes.has(dir)) continue;
-      // The layout the route graph uses: the first in \`pageExtensions\` order,
+      // The layout the route graph uses: the first in `pageExtensions` order,
       // whatever order the directory lists them in.
       const layout = findFileWithExts(path.join(appDir, dir), "layout", fileMatcher);
       layoutRuntimes.set(dir, layout === null ? null : readStaticRuntime(layout, "app"));

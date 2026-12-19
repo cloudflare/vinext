@@ -284,6 +284,8 @@ describe("edge runtime detection", () => {
     ["app-page-override", false, 'an edge layout over a page with runtime = "nodejs"'],
     ["pages-node-only-entries", false, "edge _app, _document, _error, 404 and 500"],
     ["pages-node-only-index-entries", false, "edge _app/index and 404/index"],
+    ["pages-declaration-file", false, 'a declaration file declaring runtime = "edge"'],
+    ["pages-node-modules-route", true, "an edge page under a route directory named node_modules"],
   ])("tests/fixtures/edge-runtime-scan/%s → %s (%s)", (name, expected) => {
     const appRoot = path.resolve(import.meta.dirname, "fixtures/edge-runtime-scan", name);
     const dir = (sub: string) =>
