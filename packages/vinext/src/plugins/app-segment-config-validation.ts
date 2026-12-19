@@ -33,8 +33,17 @@ function staticLiteral(node: ESTree.Node | null | undefined): StaticLiteral | nu
   const expression = unwrapExpression(node);
   if (!expression) return null;
   if (expression.type === "Literal") {
-    // A RegExp or BigInt literal is not a config value Next.js extracts.
-    if ("regex" in expression && expression.regex) return null;
+    // Next.js extracts a RegExp literal (and so rejects it as a value), but
+    // not a BigInt literal, which it leaves out of its config.
+    if ("regex" in expression && expression.regex) {
+      const { pattern, flags } = expression.regex;
+      try {
+        return { value: new RegExp(pattern, flags) };
+      } catch {
+        // Flags this runtime doesn't know: still an invalid value.
+        return { value: {} };
+      }
+    }
     if (typeof expression.value === "bigint") return null;
     return { value: expression.value };
   }

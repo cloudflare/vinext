@@ -223,6 +223,23 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // Next.js's extractExportedConstValue extracts a RegExp literal
+  // (packages/next/src/build/analysis/extract-const-value.ts), so the schema
+  // rejects it, formatted with JSON.stringify.
+  it("rejects a RegExp literal prefetch value", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/regex-value`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value {} on "/regex-value", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // Next.js analyses dynamic metadata files during route discovery
   // (createPagesMapping in packages/next/src/build/route-discovery.ts) with
   // an empty config, so `prefetch` there fails even with cacheComponents.
