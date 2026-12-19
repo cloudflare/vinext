@@ -6,6 +6,8 @@ export function GET() {
     headers: {
       "X-Config-Collision": "handler",
       "WWW-Authenticate": "Basic realm=handler",
+      // A sentinel multi-stage-http-edge.test.ts looks for in built chunks.
+      "X-Route-Module": "multi-stage-http-edge:node-route-module",
     },
   });
 }
