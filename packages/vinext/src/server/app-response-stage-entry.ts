@@ -38,6 +38,19 @@ import {
   captureFrameworkRequestRoute,
   clearFrameworkRequestError,
 } from "./request-tracing.js";
+import { memoizeImport, memoizeProductionImport } from "../utils/memoize-import.js";
+
+// Loaded on request paths: import once, not per request. The RSC entry bundles
+// application code, so it is memoized in production only.
+const loadPluginRscCore = /* @__PURE__ */ memoizeImport(
+  () => import("@vitejs/plugin-rsc/core/rsc"),
+);
+const loadCacheCallableRuntime = /* @__PURE__ */ memoizeImport(
+  () => import("vinext/shims/cache-callable-runtime"),
+);
+const loadRscEntry = /* @__PURE__ */ memoizeProductionImport(
+  () => import("virtual:vinext-rsc-entry"),
+);
 
 type AppResponseStageEnv = Record<string, unknown>;
 
@@ -50,10 +63,7 @@ export async function invokeCacheFunction(
 ): Promise<void> {
   await __ensureInstrumentation(platformCtx);
   const [{ loadServerAction }, { invokeCacheFunction: invokeRegisteredCacheFunction }] =
-    await Promise.all([
-      import("@vitejs/plugin-rsc/core/rsc"),
-      import("vinext/shims/cache-callable-runtime"),
-    ]);
+    await Promise.all([loadPluginRscCore(platformCtx), loadCacheCallableRuntime(platformCtx)]);
   registerConfiguredCacheAdapters(env);
   ensureFetchPatch();
   const executionContext = createWorkerRevalidationContext(
@@ -167,7 +177,7 @@ export async function handleResponseStage(
             return (await validateCdnRequest(request)) ?? readinessResponse;
           }
         }
-        const fullEntry = await import("virtual:vinext-rsc-entry");
+        const fullEntry = await loadRscEntry(cacheabilityContext);
         const render = () =>
           fullEntry.default(
             request,

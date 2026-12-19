@@ -1,4 +1,8 @@
 import { Buffer } from "node:buffer";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Loaded on request paths: import once, not per request.
+const loadIconv = /* @__PURE__ */ memoizeImport(() => import("iconv-lite"));
 
 /**
  * Shared media-type helpers and body-parse error for Pages API routes.
@@ -99,7 +103,7 @@ export async function createPagesBodyDecoder(contentType: string | null | undefi
     return { mediaType: parsed.mediaType, decoder: new TextDecoder() };
   }
   // iconv-lite 0.4's typings omit getDecoder(), the streaming API raw-body uses.
-  const iconv = (await import("iconv-lite")).default as typeof import("iconv-lite") & {
+  const iconv = (await loadIconv()).default as typeof import("iconv-lite") & {
     getDecoder(encoding: string): IconvDecoder;
   };
   let decoder: IconvDecoder;

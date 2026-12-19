@@ -209,10 +209,9 @@ async function invokeRequestStage(
   env: VinextResponseStoreEnv,
   ctx: WorkerExecutionContext,
 ): Promise<Response> {
-  const { handleRequestStage } = await loadVinextRequestStage<
-    VinextResponseStoreEnv,
-    StageContext
-  >();
+  const { handleRequestStage } = await loadVinextRequestStage<VinextResponseStoreEnv, StageContext>(
+    ctx,
+  );
   return handleRequestStage(request, env, stageContext(ctx, env), (request, props, options) =>
     invokeResponseStage(request, props, env, ctx, { cache: options.cache }),
   );
@@ -236,7 +235,7 @@ async function invokeResponseStage(
   const { handleResponseStage } = await loadVinextResponseStage<
     VinextResponseStoreEnv,
     StageContext
-  >();
+  >(ctx);
   const storedInvocation = invocation ?? {
     replayable: isReplayableInvocation(request, props),
     serialized: serializeInvocation(request, props),
@@ -334,10 +333,9 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
           softTags: parsed.softTags,
         };
         return captureResponseStoreDataRegeneration(input.args[0], async () => {
-          const responseStage = await loadVinextResponseStage<
-            VinextResponseStoreEnv,
-            StageContext
-          >();
+          const responseStage = await loadVinextResponseStage<VinextResponseStoreEnv, StageContext>(
+            ctx,
+          );
           if (!responseStage.invokeCacheFunction) {
             throw new Error("The vinext response stage cannot invoke cache functions");
           }
@@ -936,7 +934,7 @@ const handler = {
     const { handleRequestStage } = await loadVinextRequestStage<
       VinextResponseStoreEnv,
       StageContext
-    >();
+    >(context);
     const sharedResponses = new Map<string, SharedResponseStage>();
     const dispatch: VinextResponseStageTransport = async (stageRequest, props, options) => {
       const response = await dispatchResponseStage(stageRequest, props, options);

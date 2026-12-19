@@ -115,6 +115,13 @@ describe("production server dynamic imports", () => {
       const response = await fetch(new URL(route, baseUrl));
       await response.arrayBuffer();
     }
+    // A Pages API body in a non-UTF-8 charset is decoded with iconv-lite.
+    const latin1 = await fetch(new URL("/api/echo", baseUrl), {
+      body: new Uint8Array([0x63, 0x61, 0x66, 0xe9]),
+      headers: { "content-type": "text/plain; charset=latin1" },
+      method: "POST",
+    });
+    expect(await latin1.json()).toEqual({ body: "café" });
   }
 
   it("does not call import() again for warmed-up requests", async () => {
@@ -132,7 +139,7 @@ describe("production server dynamic imports", () => {
       .sort((a, b) => b[1] - a[1])
       .map(([entry, count]) => `${count}x ${entry}`)
       .join("\n");
-    const requests = iterations * ROUTES.length;
+    const requests = iterations * (ROUTES.length + 1);
     expect(total, `${total} import() calls over ${requests} warmed-up requests:\n${summary}`).toBe(
       0,
     );

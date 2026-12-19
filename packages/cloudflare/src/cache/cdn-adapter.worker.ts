@@ -815,10 +815,14 @@ async function invokeResponseStage(
       requestUrl: stageRequest.url,
     });
   const dispatchRequestStage: VinextRequestStageTransport = async (stageRequest) => {
-    const { handleRequestStage } = await loadVinextRequestStage<unknown, CloudflareStageContext>();
+    const { handleRequestStage } = await loadVinextRequestStage<unknown, CloudflareStageContext>(
+      context,
+    );
     return handleRequestStage(stageRequest, env, context, dispatchResponseStage);
   };
-  const { handleResponseStage } = await loadVinextResponseStage<unknown, CloudflareStageContext>();
+  const { handleResponseStage } = await loadVinextResponseStage<unknown, CloudflareStageContext>(
+    context,
+  );
   return handleResponseStage(
     request,
     env,
@@ -1096,7 +1100,9 @@ export default {
         throw error;
       }
     };
-    const { handleRequestStage } = await loadVinextRequestStage<unknown, CloudflareStageContext>();
+    const { handleRequestStage } = await loadVinextRequestStage<unknown, CloudflareStageContext>(
+      stageContext,
+    );
     return finalizeGatewayResponse(
       await handleRequestStage(request, env, stageContext, dispatchResponseStage),
       sharedResponses,

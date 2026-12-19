@@ -38,3 +38,13 @@ export function memoizeImport<T>(load: () => Promise<T>): (ctx?: WaitUntilContex
     return promise;
   };
 }
+
+/**
+ * `memoizeImport()` in production only, for modules that bundle application
+ * code: dev keeps a fresh import on every call so HMR reaches them.
+ */
+export function memoizeProductionImport<T>(
+  load: () => Promise<T>,
+): (ctx?: WaitUntilContext) => Promise<T> {
+  return process.env.NODE_ENV === "production" ? memoizeImport(load) : () => load();
+}

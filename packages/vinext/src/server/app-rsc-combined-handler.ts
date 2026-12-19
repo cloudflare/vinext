@@ -11,7 +11,17 @@ import type { VinextResponseStageDispatchOptions } from "./multi-stage.js";
 import { resolveSrvxMiddlewareOrigin } from "./srvx-middleware-origin.js";
 import { serveStaticFileSignalOnNodeHost } from "./static-file-signal.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
-import { getRequestExecutionContext, runWithExecutionContext } from "vinext/shims/request-context";
+import {
+  getRequestExecutionContext,
+  runWithExecutionContext,
+  type ExecutionContextLike,
+} from "vinext/shims/request-context";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Loaded on request paths: import once, not per request.
+const loadAppRscResponseStage = /* @__PURE__ */ memoizeImport(
+  () => import("./app-rsc-response-stage.js"),
+);
 
 export type AppRscHandler = AppRscRequestHandler & {
   handleResponseStage(
@@ -56,7 +66,9 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
       props: AppWorkerResponseStageProps,
       stageOptions?: VinextResponseStageDispatchOptions,
     ) {
-      return import("./app-rsc-response-stage.js").then(({ renderAppWorkerResponseStage }) =>
+      return loadAppRscResponseStage(
+        typeof ctx === "object" && ctx !== null ? (ctx as ExecutionContextLike) : undefined,
+      ).then(({ renderAppWorkerResponseStage }) =>
         renderAppWorkerResponseStage(options, request, ctx, props, stageOptions),
       );
     },
