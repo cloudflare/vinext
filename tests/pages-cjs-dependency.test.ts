@@ -171,6 +171,9 @@ describe.each([
 
   it("converts parenthesized and optional require calls", () => {
     expect(html).toMatch(/<p id="require-forms">require forms: (<!-- -->)?form form form<\/p>/);
+    expect(html).toMatch(
+      /<p id="require-forms-dual">dual require forms: (<!-- -->)?require require<\/p>/,
+    );
   });
 
   it("keeps the require condition in a linked package's .cjs file outside the root", () => {

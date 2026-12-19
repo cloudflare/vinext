@@ -24,7 +24,7 @@ import {
   style as guardedStyle,
 } from "cjs-guarded-import-only";
 import hashbang from "cjs-hashbang";
-import { forms } from "cjs-require-forms";
+import { forms, dualForms } from "cjs-require-forms";
 import { linkedCondition } from "cjs-linked";
 import generatedNames from "cjs-generated-names";
 import { condition as topLevelReturnCondition } from "cjs-top-level-return";
@@ -71,6 +71,7 @@ export default function HomePage() {
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="require-forms">require forms: {forms}</p>
+      <p id="require-forms-dual">dual require forms: {dualForms}</p>
       <p id="local-condition">in-root require condition: {localCondition}</p>
       <p id="linked-condition">linked require condition: {linkedCondition}</p>
       <p id="generated-names">

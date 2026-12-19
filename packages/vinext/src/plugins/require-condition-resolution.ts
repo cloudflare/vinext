@@ -25,7 +25,9 @@ import {
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
-const LITERAL_REQUIRE_RE = /\brequire\s*\(/;
+// A call of `require`, plain, parenthesized (`(require)(x)`) or optional
+// (`require?.(x)`): the forms vinext:commonjs-module-runner converts.
+const LITERAL_REQUIRE_RE = /\brequire\b[\s)]*(?:\?\.\s*)?\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
 type LiteralRequire = {
   argument: ESTree.Node;
