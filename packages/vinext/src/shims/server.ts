@@ -263,16 +263,16 @@ export class NextRequest extends Request {
       : undefined;
     const urlConfig: NextURLConfig | undefined = _nextConfig
       ? {
-          basePath: _nextConfig.basePath,
           headers: requestHost === undefined ? undefined : { host: requestHost },
           nextConfig: {
+            basePath: _nextConfig.basePath,
             i18n,
             trailingSlash: _nextConfig.trailingSlash,
             skipTrailingSlashRedirect: _nextConfig.skipTrailingSlashRedirect,
           },
         }
       : undefined;
-    this._nextUrl = new NextURL(url, undefined, urlConfig);
+    this._nextUrl = new NextURL(url, urlConfig);
     this._url = process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE
       ? url.toString()
       : this._nextUrl.toString();
@@ -464,14 +464,25 @@ export class NextResponse<_Body = unknown> extends Response {
 // NextURL — lightweight URL wrapper with pathname helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * NextURL's options, as in Next.js's `next-url.ts`. They are passed as the
+ * second argument, or as the third after a base URL.
+ */
 export type NextURLConfig = {
-  basePath?: string;
+  /** The base the input is resolved against, when no base argument is given. */
+  base?: string | URL;
   /**
    * Request headers. As in Next.js's `getHostname`, a Host header decides the
    * domain locale before the URL's own hostname.
    */
   headers?: Record<string, string | string[] | undefined>;
+  /**
+   * Format the locale into the pathname even when it is the default locale,
+   * as Next.js does for middleware rewrite destinations.
+   */
+  forceLocale?: boolean;
   nextConfig?: {
+    basePath?: string;
     i18n?: {
       locales: string[];
       defaultLocale: string;
@@ -525,24 +536,44 @@ export class NextURL {
     | NonNullable<NonNullable<NonNullable<NextURLConfig["nextConfig"]>["i18n"]>["domains"]>[number]
     | undefined;
   private _headers: NextURLConfig["headers"];
+  private _forceLocale: boolean;
   private _buildId: string | undefined;
   /** First page segment of a raw data pathname, where its locale sits. */
   private _dataPathSegment: string | undefined;
   /** The locale parsed from that segment, if it is one. */
   private _dataPathLocale: string | undefined;
 
-  constructor(input: string | URL, base?: string | URL, config?: NextURLConfig) {
-    this._url = parseLocalhostURL(input, base);
-    this._headers = config?.headers;
-    this._configBasePath = config?.basePath ?? "";
+  constructor(input: string | URL, base?: string | URL, opts?: NextURLConfig);
+  constructor(input: string | URL, opts?: NextURLConfig);
+  constructor(
+    input: string | URL,
+    baseOrOpts?: string | URL | NextURLConfig,
+    opts?: NextURLConfig,
+  ) {
+    // Next.js tells a base from options by a string or a `pathname` property.
+    let base: string | URL | undefined;
+    let config: NextURLConfig;
+    if (
+      typeof baseOrOpts === "string" ||
+      (typeof baseOrOpts === "object" && "pathname" in baseOrOpts)
+    ) {
+      base = baseOrOpts;
+      config = opts ?? {};
+    } else {
+      config = opts ?? baseOrOpts ?? {};
+    }
+    this._url = parseLocalhostURL(input, base ?? config.base);
+    this._headers = config.headers;
+    this._forceLocale = config.forceLocale === true;
+    this._configBasePath = config.nextConfig?.basePath ?? "";
     this._basePath = this._configBasePath;
-    this._configTrailingSlash = config?.nextConfig?.trailingSlash ?? false;
-    this._manualTrailingSlash = config?.nextConfig?.skipTrailingSlashRedirect === true;
+    this._configTrailingSlash = config.nextConfig?.trailingSlash ?? false;
+    this._manualTrailingSlash = config.nextConfig?.skipTrailingSlashRedirect === true;
     this._trailingSlash = this._configTrailingSlash;
     this._analyzeTrailingSlash();
     this._stripBasePath();
     this._parseBuildId();
-    const i18n = config?.nextConfig?.i18n;
+    const i18n = config.nextConfig?.i18n;
     if (i18n) {
       this._locales = [...i18n.locales];
       this._domains = i18n.domains?.map((domain) => ({
@@ -672,7 +703,7 @@ export class NextURL {
       !isApiPath &&
       !isRawDataPathname(inner) &&
       this._locale &&
-      this._locale !== this._defaultLocale
+      (this._forceLocale || this._locale !== this._defaultLocale)
     ) {
       prefix += "/" + this._locale;
     }
@@ -832,7 +863,12 @@ export class NextURL {
   }
 
   clone(): NextURL {
-    const nextConfig: NonNullable<NextURLConfig["nextConfig"]> = {};
+    const nextConfig: NonNullable<NextURLConfig["nextConfig"]> = {
+      // Preserve the configured basePath even when it is not active for the
+      // current pathname. Next.js retains the original constructor options in
+      // clone(), allowing a later href assignment to re-activate the prefix.
+      basePath: this._configBasePath || undefined,
+    };
     if (this._locales) {
       nextConfig.i18n = {
         locales: [...this._locales],
@@ -852,16 +888,15 @@ export class NextURL {
       nextConfig.trailingSlash = true;
     }
     const config: NextURLConfig = {
-      // Preserve the configured basePath even when it is not active for the
-      // current pathname. Next.js retains the original constructor options in
-      // clone(), allowing a later href assignment to re-activate the prefix.
-      basePath: this._configBasePath,
       headers: this._headers,
-      nextConfig: Object.keys(nextConfig).length > 0 ? nextConfig : undefined,
+      forceLocale: this._forceLocale || undefined,
+      nextConfig: Object.values(nextConfig).some((value) => value !== undefined)
+        ? nextConfig
+        : undefined,
     };
     // Pass the full href (with locale/basePath re-added) so the constructor
     // can re-analyze and extract locale correctly.
-    return new NextURL(this.href, undefined, config);
+    return new NextURL(this.href, config);
   }
 
   toString(): string {
