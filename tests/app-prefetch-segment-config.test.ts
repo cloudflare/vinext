@@ -439,6 +439,17 @@ describe("App Router prefetch segment config", () => {
     },
   );
 
+  // A transform runs once, whatever route loaded the module, so a default
+  // that a static route also renders isn't checked in dev, where Next checks
+  // it only while handling the dynamic route.
+  it("doesn't check a default shared with a static route in dev", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/shared-default`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("Shared default static page");
+  });
+
   it("skips a prefetch value it can't read statically, as Next.js does", async () => {
     const baseUrl = await start(INVALID_FIXTURE_DIR, false);
 
@@ -498,8 +509,6 @@ describe("App Router prefetch segment config", () => {
   it.each([
     ["slot-default", "/slot-default"],
     ["mdx-value", "/mdx-value"],
-    // A whole intercepting route renders its owner's default as children.
-    ["intercept-owner", "/intercept-owner/(.)photo"],
   ])(
     "fails the build on an invalid prefetch value in %s",
     async (dir, route) => {
@@ -511,9 +520,10 @@ describe("App Router prefetch segment config", () => {
   );
 
   // That parse skips Client Components.
-  // That parse skips Client Components, and a default no loader tree selects
-  // (its slot has a page on every route).
-  it.each(["client-default", "inactive-default"])(
+  // That parse skips Client Components, a default no loader tree selects (its
+  // slot has a page on every route), and an interception host's owner
+  // default, which next-app-loader replaces with a synthetic null default.
+  it.each(["client-default", "inactive-default", "intercept-owner"])(
     "builds with an invalid prefetch value in %s",
     async (dir) => {
       await expect(buildCase(dir)).resolves.toBeUndefined();
