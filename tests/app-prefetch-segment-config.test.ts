@@ -31,6 +31,11 @@ const NOT_FOUND_FIXTURE_DIR = path.resolve(
   "fixtures/app-prefetch-segment-config-not-found",
 );
 
+const GLOBAL_NOT_FOUND_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-prefetch-segment-config-global-not-found",
+);
+
 const PARENT_INLINED_INTO_SELF = 0b100000;
 const INLINED_INTO_CHILD = 0b1000000;
 const PREFETCH_DISABLED = 0b10000000000;
@@ -96,10 +101,36 @@ describe("App Router prefetch segment config", () => {
     const body = await response.text();
     expect(body).toContain(
       escaped(
-        'Invalid prefetch value "not-a-prefetch-value" on "/not-found", must be "auto", "partial", or "force-disabled". at "prefetch"',
+        'Invalid segment configuration options detected for "/_not-found". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: ' +
+          'Invalid prefetch value "not-a-prefetch-value" on "/_not-found", must be "auto", "partial", or "force-disabled". at "prefetch"',
       ),
     );
     expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // Next.js skips global-not-found when it parses the global 404's segment
+  // config (parse_segment_config_from_loader_tree_internal in
+  // crates/next-core/src/segment_config.rs): it is not a route segment module.
+  it("ignores prefetch in global-not-found", async () => {
+    const started = await startFixtureServer(GLOBAL_NOT_FOUND_FIXTURE_DIR, {
+      nextConfig: { cacheComponents: true, experimental: { globalNotFound: true } },
+    });
+    server = started.server;
+
+    const response = await fetch(`${started.baseUrl}/does-not-exist`);
+    expect(response.status).toBe(404);
+    expect(await response.text()).toContain("Global not found with a prefetch export");
+  });
+
+  // Next.js inherits layout config only for page routes
+  // (getStaticInfoIncludingLayouts checks isAppPageRoute), and parses a route
+  // handler's config from the handler alone.
+  it("ignores prefetch in a layout that only a route handler sits under", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/route-handler`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("Route handler below an unused layout");
   });
 
   // Ported from Next.js: "instant false passthrough" in
@@ -167,7 +198,7 @@ describe("App Router prefetch segment config", () => {
     expect(layout.status).toBe(500);
     expect(await layout.text()).toContain(
       escaped(
-        'Route "/disabled/layout" cannot use `export const prefetch = ...` without enabling `cacheComponents`.',
+        'Route "/disabled/inner/page" cannot use `export const prefetch = ...` without enabling `cacheComponents`.',
       ),
     );
   });
@@ -222,7 +253,7 @@ describe("App Router prefetch segment config", () => {
     });
     try {
       await expect(builder.buildApp()).rejects.toThrow(
-        /Route "\/(auto\/page|partial\/page|disabled\/layout)" cannot use `export const prefetch = \.\.\.` without enabling `cacheComponents`\./,
+        /Route "\/(auto\/page|partial\/page|disabled\/inner\/page)" cannot use `export const prefetch = \.\.\.` without enabling `cacheComponents`\./,
       );
     } finally {
       await fs.rm(root, { recursive: true, force: true });
