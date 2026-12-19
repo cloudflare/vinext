@@ -7,6 +7,7 @@ import { server } from "./_msw/server.js";
 import vinext from "../packages/vinext/src/index.js";
 import {
   createGoogleFontsPlugin,
+  createLocalFontsPlugin,
   generateGoogleFontsVirtualModule,
   parseStaticObjectLiteral,
   _rewriteCachedFontCssToServedUrls as rewriteCachedFontCssToServedUrls,
@@ -1710,6 +1711,52 @@ describe("Google font CSS modules", () => {
     const inter = css.indexOf("__font_inter_");
     expect(mono).toBeGreaterThan(-1);
     expect(inter).toBeGreaterThan(mono);
+  });
+
+  it("keeps every call of an owner with the runtime when one call's CSS can't be fetched", async () => {
+    // A linked stylesheet and the runtime's inline rules don't keep the
+    // calls' order between them, so an owner whose Google call falls back to
+    // the runtime keeps its other calls, local ones too, there as well.
+    const store = createFontCssStore();
+    const fontCss = { store, runtimeOwners: new Set<string>() };
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", fontCss);
+    initPlugin(plugin, { command: "build", root });
+    server.use(
+      http.get("https://fonts.googleapis.com/*", ({ request }) =>
+        request.url.includes("Roboto")
+          ? HttpResponse.error()
+          : new HttpResponse("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }", {
+              headers: { "content-type": "text/css" },
+            }),
+      ),
+    );
+
+    const owner = "app/layout.tsx";
+    const ownerFile = path.join(root, owner);
+    const environment = { name: "rsc", config: { root, build: {} } };
+    const result = await unwrapHook(plugin.transform).call(
+      { environment },
+      [
+        `import { Inter, Roboto_Mono } from 'next/font/google';`,
+        `const inter = Inter({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+        `const mono = Roboto_Mono({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+      ].join("\n"),
+      ownerFile,
+    );
+    expect(result?.code).toContain("selfHostedCSS");
+    expect(result?.code).not.toContain("cssModule");
+    expect(store.has(toSlash(ownerFile))).toBe(false);
+
+    const local = await unwrapHook(createLocalFontsPlugin("/shims/", fontCss).transform).call(
+      { environment },
+      [
+        `import localFont from 'next/font/local';`,
+        `const brand = localFont({ src: './brand.woff2', _vinextOwner: ${JSON.stringify(owner)} });`,
+      ].join("\n"),
+      ownerFile,
+    );
+    expect(local?.code).not.toContain("cssModule");
+    expect(store.has(toSlash(ownerFile))).toBe(false);
   });
 
   it("names its generated bindings apart from the owner's own", async () => {
