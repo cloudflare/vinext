@@ -98,6 +98,28 @@ export default defineConfig({
         },
       },
       {
+        // Server runtime modules. The browser-only modules in server/ are
+        // exempt below; tests/oxlint-vinext-rules.test.ts checks that every
+        // module only the app-browser-* modules import is on that list.
+        files: ["packages/vinext/src/server/**/*.{ts,tsx}"],
+        rules: {
+          "vinext/no-client-hooks-in-server-runtime": "error",
+        },
+      },
+      {
+        files: [
+          "packages/vinext/src/server/app-browser-*.{ts,tsx}",
+          "packages/vinext/src/server/app-hydration-cache-publication.ts",
+          "packages/vinext/src/server/app-inline-css-client.ts",
+          "packages/vinext/src/server/app-optimistic-routing.ts",
+          "packages/vinext/src/server/app-retained-elements.ts",
+          "packages/vinext/src/server/app-visited-response-cache.ts",
+        ],
+        rules: {
+          "vinext/no-client-hooks-in-server-runtime": "off",
+        },
+      },
+      {
         files: ["**.spec.ts", "**.test.ts"],
         rules: {
           // Tests use `void` to mark Playwright fixtures and type assertions as used.
