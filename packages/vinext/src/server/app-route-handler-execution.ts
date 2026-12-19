@@ -435,6 +435,18 @@ async function executeAppRouteHandlerImpl(
     // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     const prerenderReadsBody =
       isBuildPrerender() && (response.status < 400 || response.status === 404);
+    // The build reaches this handler through an HTTP server, which would
+    // stream the body before the exporter sees the status, so drop it here.
+    if (isBuildPrerender() && !prerenderReadsBody && response.body !== null) {
+      void response.body.cancel().catch(() => {});
+      const bodiless = new Response(null, {
+        headers: response.headers,
+        status: response.status,
+        statusText: response.statusText,
+      });
+      copyLinkHeaderProvenance(response.headers, bodiless.headers);
+      response = bodiless;
+    }
     if (
       (!isBuildPrerender() || prerenderReadsBody) &&
       shouldCompleteAppRouteHandlerResponse({
