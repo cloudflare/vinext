@@ -216,6 +216,44 @@ test.describe("next-dynamic-css (vinext)", () => {
     await expect(page.locator("body")).toHaveCSS("background-color", "rgb(1, 2, 3)");
   });
 
+  test("applies a route's stylesheets only once its navigation commits", async ({ page }) => {
+    // /i's layout streams at once and its page 2 seconds later, so React
+    // renders the layout while /a stays on screen.
+    await page.goto(`${baseUrl}/a`);
+    await expect(page.locator("#a")).toHaveText("Hello A");
+    await waitForAppRouterHydration(page);
+    const layoutStreamed = page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/i" && response.ok(),
+    );
+    await page.click("#to-i");
+    await layoutStreamed;
+    await page.waitForTimeout(1000);
+    const pending = await page.evaluate(() => ({
+      onA: document.querySelector("#a") !== null,
+      background: getComputedStyle(document.body).backgroundColor,
+    }));
+    expect(pending.onA).toBe(true);
+    expect(pending.background).not.toBe("rgb(4, 5, 6)");
+
+    await expect(page.locator("#i")).toHaveText("Hello I");
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(4, 5, 6)");
+  });
+
+  test("keeps the order in a layout rendered around a not-found fallback", async ({ page }) => {
+    // /j's page calls notFound(). Its layout's CSS module overrides
+    // j-global.css, which the layout's next/dynamic component also imports.
+    await page.goto(`${baseUrl}/j`);
+    await expect(page.locator("#j-component")).toHaveText("Hello J component");
+    await expect(page.locator("#j-server")).toHaveCSS("background-color", "rgb(0, 128, 0)");
+
+    await page.goto(`${baseUrl}/a`);
+    await expect(page.locator("#a")).toHaveText("Hello A");
+    await waitForAppRouterHydration(page);
+    await page.click("#to-j");
+    await expect(page.locator("#j-component")).toHaveText("Hello J component");
+    await expect(page.locator("#j-server")).toHaveCSS("background-color", "rgb(0, 128, 0)");
+  });
+
   test("requests no missing assets", async ({ page }) => {
     const failed: string[] = [];
     page.on("response", (response) => {

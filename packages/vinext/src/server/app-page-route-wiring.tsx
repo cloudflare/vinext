@@ -52,7 +52,6 @@ import {
 import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
 import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
-import { wrapSegmentStylesheets } from "./app-route-stylesheets.js";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
 import { createInlineScriptTag, escapeHtmlAttr } from "./html.js";
@@ -1600,19 +1599,16 @@ export function buildAppPageElements<
     }
     const TemplateComponent = templateComponent;
     const templateDependency = templateDependenciesById.get(templateEntry.id);
-    let templateElement: ReactNode = wrapSegmentStylesheets(
-      templateDependency ? (
-        renderAppComponentWithDependencyBarrier(
-          TemplateComponent,
-          { children: <Children /> },
-          templateDependency,
-        )
-      ) : (
-        <TemplateComponent>
-          <Children />
-        </TemplateComponent>
-      ),
-      templateEntry.templateModule,
+    let templateElement: ReactNode = templateDependency ? (
+      renderAppComponentWithDependencyBarrier(
+        TemplateComponent,
+        { children: <Children /> },
+        templateDependency,
+      )
+    ) : (
+      <TemplateComponent>
+        <Children />
+      </TemplateComponent>
     );
     const ancestorLoadingEntry = findNearestAncestorLoadingEntry(templateEntry.treePosition);
     const ancestorLoadingComponent = getDefaultExport(ancestorLoadingEntry?.loadingModule);
@@ -1689,7 +1685,7 @@ export function buildAppPageElements<
     // committed, with the layouts above still mounted.
     layoutElement = (
       <RedirectBoundary resetKey={resolveRouteSegmentResetKey(layoutEntry.treePosition)}>
-        {wrapSegmentStylesheets(layoutElement, layoutEntry.layoutModule)}
+        {layoutElement}
       </RedirectBoundary>
     );
     const ancestorLoadingComponent = getDefaultExport(ancestorLoadingEntry?.loadingModule);
@@ -1881,24 +1877,17 @@ export function buildAppPageElements<
       // are caught above the layout that renders it (a root layout re-renders
       // around its own boundary instead, for not-found or when it is a client
       // component), so the fallback needs to know which layout.
-      slotElement = wrapSegmentStylesheets(
-        options.createPageElement
-          ? options.createPageElement(
-              slotComponent!,
-              slotProps,
-              targetIndex >= 0 ? targetIndex : undefined,
-              resolveSlotNotFoundBoundary(Number.POSITIVE_INFINITY),
-            )
-          : (() => {
-              const SlotComponent = slotComponent!;
-              return <SlotComponent {...slotProps} />;
-            })(),
-        resolvedOverrideOrPageComponent
-          ? getDefaultExport(slotOverride?.pageModule)
-            ? slotOverride?.pageModule
-            : slot.page
-          : slot.default,
-      );
+      slotElement = options.createPageElement
+        ? options.createPageElement(
+            slotComponent!,
+            slotProps,
+            targetIndex >= 0 ? targetIndex : undefined,
+            resolveSlotNotFoundBoundary(Number.POSITIVE_INFINITY),
+          )
+        : (() => {
+            const SlotComponent = slotComponent!;
+            return <SlotComponent {...slotProps} />;
+          })();
       if (overrideOrPageComponent) {
         // Named parallel-slot entries flatten the slot page and its layout
         // chain into one wire element. Key only the page leaf so dynamic
@@ -1925,11 +1914,11 @@ export function buildAppPageElements<
     }
     const branchLayouts = new Map<
       number,
-      { component: AppPageComponent; params: AppPageParams; module: unknown }[]
+      { component: AppPageComponent; params: AppPageParams }[]
     >();
     const addBranchLayout = (
       treePosition: number,
-      entry: { component: AppPageComponent; params: AppPageParams; module: unknown },
+      entry: { component: AppPageComponent; params: AppPageParams },
     ) => {
       const entries = branchLayouts.get(treePosition) ?? [];
       entries.push(entry);
@@ -1949,7 +1938,6 @@ export function buildAppPageElements<
         addBranchLayout(treePosition, {
           component,
           params: resolveSlotLayoutParams(branchSegments, treePosition, slotParams),
-          module: layoutModule,
         });
       }
     } else {
@@ -1967,7 +1955,6 @@ export function buildAppPageElements<
             ...slotOwnerParams,
             ...resolveSlotLayoutParams(slotRouteSegments, treePosition, slotParams),
           },
-          module: layoutModule,
         });
       }
     }
@@ -1979,7 +1966,7 @@ export function buildAppPageElements<
     if (slotLayoutComponent) {
       const rootEntries = branchLayouts.get(0) ?? [];
       branchLayouts.set(0, [
-        { component: slotLayoutComponent, params: slotOwnerParams, module: slot.layout },
+        { component: slotLayoutComponent, params: slotOwnerParams },
         ...rootEntries,
       ]);
     }
@@ -2097,17 +2084,14 @@ export function buildAppPageElements<
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
-        const layoutElement: ReactNode = wrapSegmentStylesheets(
-          createSlotLayoutElement(
-            layoutEntry.component,
-            withUseCacheLayoutMarker(layoutEntry.component, {
-              params: options.makeThenableParams(layoutEntry.params),
-              children: slotElement,
-            }),
-            targetIndex >= 0 ? targetIndex : undefined,
-            prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
-          ),
-          layoutEntry.module,
+        const layoutElement = createSlotLayoutElement(
+          layoutEntry.component,
+          withUseCacheLayoutMarker(layoutEntry.component, {
+            params: options.makeThenableParams(layoutEntry.params),
+            children: slotElement,
+          }),
+          targetIndex >= 0 ? targetIndex : undefined,
+          prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
         );
         // Each layout inside the outermost one reports when SSR reaches it for
         // its stylesheets, as the page does, since an outer one may still be

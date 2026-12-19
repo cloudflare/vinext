@@ -20,6 +20,7 @@ import { flushSync } from "react-dom";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import "../client/instrumentation-client.js";
 import { AppRouterAnnouncer } from "../client/app-router-announcer.js";
+import { installRouteStylesheetDedupe } from "../client/dedupe-route-stylesheets.js";
 import { notifyAppRouterTransitionStart } from "../client/instrumentation-client-state.js";
 import {
   __basePath,
@@ -2118,6 +2119,8 @@ async function main(): Promise<void> {
   // in the entry chunk. Navigations and prefetches wait for it before reading it.
   void loadNavigationRuntimeRouteManifest();
 
+  // Before hydration and any client render, which can load dynamic chunks.
+  if (!import.meta.env.DEV) installRouteStylesheetDedupe();
   if (hasServerActions) registerServerActionCallback();
   installAppNavigationFailureListeners();
   if (HAS_CLIENT_REWRITES) await preloadHybridClientRouteOwner();

@@ -12,12 +12,6 @@ import {
 } from "../routing/app-route-graph.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
-import { resolveEntryPath } from "./runtime-entry-module.js";
-
-const routeStylesheetHintsPath = resolveEntryPath(
-  "../server/app-route-stylesheets.js",
-  import.meta.url,
-);
 
 type AppRscManifestCode = {
   imports: string[];
@@ -73,13 +67,6 @@ type BuildAppRscManifestCodeOptions = {
   globalNotFoundPath?: string | null;
   /** Optional `app/not-found.tsx` path, which renders without `app/layout`. */
   appNotFoundPath?: string | null;
-  /**
-   * Production builds only: the key a module's stylesheets are listed under in
-   * the build's `routeStylesheets` (plugin-rsc's `serverResources` key). Each
-   * lazily loaded route module records its key as it loads, for the route's
-   * stylesheets (see server/app-route-stylesheets.ts).
-   */
-  stylesheetKey?: ((filePath: string) => string) | null;
 };
 
 function findRootBoundaryRoute(routes: readonly AppRoute[]): AppRoute | undefined {
@@ -174,16 +161,8 @@ type ImportAllocator = {
   importInitializers: string[];
 };
 
-function createImportAllocator(
-  deferEagerImports: boolean,
-  stylesheetKey: ((filePath: string) => string) | null,
-): ImportAllocator {
+function createImportAllocator(deferEagerImports: boolean): ImportAllocator {
   const imports: string[] = [];
-  if (stylesheetKey) {
-    imports.push(
-      `import { registerRouteModuleStylesheetKey as __vinextRegisterRouteModuleStylesheetKey } from ${JSON.stringify(routeStylesheetHintsPath)};`,
-    );
-  }
   const importInitializers: string[] = [];
   const importMap = new Map<string, string>();
   const lazyMap = new Map<string, string>();
@@ -221,11 +200,7 @@ function createImportAllocator(
       // above. CodeQL flags the `import()` form as dynamic code construction,
       // but this is a build-time codegen template with a JSON-encoded absolute
       // path, not runtime-attacker-controlled input — a false positive.
-      imports.push(
-        stylesheetKey
-          ? `const ${varName} = () => import(${JSON.stringify(absPath)}).then((m) => __vinextRegisterRouteModuleStylesheetKey(m, ${JSON.stringify(stylesheetKey(filePath))}));`
-          : `const ${varName} = () => import(${JSON.stringify(absPath)});`,
-      );
+      imports.push(`const ${varName} = () => import(${JSON.stringify(absPath)});`);
       lazyMap.set(filePath, varName);
       return varName;
     },
@@ -718,10 +693,7 @@ function buildRootParamNameEntries(namesByPattern: Map<string, string[]>): strin
 export function buildAppRscManifestCode(
   options: BuildAppRscManifestCodeOptions,
 ): AppRscManifestCode {
-  const imports = createImportAllocator(
-    options.deferEagerImports === true,
-    options.stylesheetKey ?? null,
-  );
+  const imports = createImportAllocator(options.deferEagerImports === true);
   const metadataRoutes = options.metadataRoutes ?? [];
 
   registerRouteModules(options.routes, imports);

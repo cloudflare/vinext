@@ -2723,33 +2723,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     });
   }
 
-  /**
-   * The stylesheets plugin-rsc links for each server module (its assets
-   * manifest's `serverResources`, complete once the client build has
-   * generated its bundle), for the App Router's route stylesheets (see server/app-route-stylesheets.ts).
-   */
-  async function collectRouteStylesheets(
-    config: Pick<ResolvedConfig, "command" | "plugins">,
-  ): Promise<Record<string, string[]> | undefined> {
-    if (!rscPluginModulePromise) return undefined;
-    const { getPluginApi } = await rscPluginModulePromise;
-    const assetsManifest = getPluginApi(config)?.manager.buildAssetsManifest;
-    // Without a precedence, plugin-rsc's links aren't hoisted stylesheets, so
-    // there is no order for hints to keep.
-    if (!assetsManifest?.serverResources || assetsManifest.cssLinkPrecedence === false) {
-      return undefined;
-    }
-    const serverResources = assetsManifest.serverResources;
-    const routeStylesheets: Record<string, string[]> = {};
-    for (const [key, resources] of Object.entries(serverResources)) {
-      // A `renderBuiltUrl` runtime expression can't be serialized; those
-      // stylesheets keep only plugin-rsc's links.
-      const css = resources.css.filter((href): href is string => typeof href === "string");
-      if (css.length > 0) routeStylesheets[key] = css;
-    }
-    return Object.keys(routeStylesheets).length > 0 ? routeStylesheets : undefined;
-  }
-
   async function resolveHasServerActions(
     config: Pick<ResolvedConfig, "command" | "plugins">,
   ): Promise<boolean> {
@@ -6331,20 +6304,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 hasServerActions,
                 actionOwners: this.environment.config.command === "build" ? undefined : null,
                 devFontOwners: this.environment.config.command !== "build",
-                // plugin-rsc lists a module's stylesheets under its resolved id
-                // relative to the root (RscPluginManager.toRelativeId).
-                stylesheetKey:
-                  this.environment.config.command === "build"
-                    ? (filePath: string) =>
-                        toSlash(
-                          path.relative(
-                            this.environment.config.root,
-                            this.environment.config.resolve.preserveSymlinks
-                              ? toSlash(filePath)
-                              : canonicalize(filePath),
-                          ),
-                        )
-                    : null,
                 i18n: nextConfig?.i18n,
                 imageConfig: {
                   deviceSizes: nextConfig?.images?.deviceSizes,
@@ -10063,7 +10022,7 @@ export const loadServerActionClient = ${
       closeBundle: {
         sequential: true,
         order: "post",
-        async handler() {
+        handler() {
           const envConfig = this.environment.config;
           if (this.environment.name === "client") {
             const buildRoot = envConfig.root ?? process.cwd();
@@ -10096,7 +10055,6 @@ export const loadServerActionClient = ${
               sharedChunks: runtimeMetadata.sharedChunks,
               lazyChunks: runtimeMetadata.lazyChunks ?? undefined,
               dynamicPreloads: runtimeMetadata.dynamicPreloads ?? undefined,
-              routeStylesheets: await collectRouteStylesheets(envConfig),
               crossOrigin: nextConfig.crossOrigin ?? "",
               clientBuildFiles: clientBuildFiles.length > 0 ? clientBuildFiles : undefined,
             });

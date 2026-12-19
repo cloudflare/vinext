@@ -23,6 +23,12 @@ export default function APage() {
       <Link href="/h/nested" id="to-h">
         To H
       </Link>
+      <Link href="/i" id="to-i" prefetch={false}>
+        To I
+      </Link>
+      <Link href="/j" id="to-j">
+        To J
+      </Link>
     </>
   );
 }

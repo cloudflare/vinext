@@ -448,9 +448,9 @@ export function isEmittedStylesheet(moduleId: string): boolean {
  * import (for example through `next/dynamic`) has the same URL in both builds.
  * The browser then loads it once, where the route first linked it: React
  * dedupes `<link rel="stylesheet">` resources by href, and so does Vite's
- * preload helper for stylesheets already in the document (the route's
- * RouteStylesheets links them before a client render loads any chunk; see
- * shims/route-stylesheets.tsx). Bundled with other CSS, each build's copy has a
+ * preload helper for stylesheets already in the document (and once React links
+ * one a client render's chunk appended first, the browser entry removes that
+ * copy; see client/dedupe-route-stylesheets.ts). Bundled with other CSS, each build's copy has a
  * different hash, and the copy a dynamic chunk appends at the end of `<head>`
  * overrides the CSS modules linked before it. With every stylesheet in a file
  * of its own, each chunk links them in import order (see

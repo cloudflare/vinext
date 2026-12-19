@@ -1,6 +1,5 @@
 import { Fragment, Suspense, cache, createElement } from "react";
 import { makeThenableParams } from "vinext/shims/thenable-params";
-import { wrapSegmentStylesheets } from "./app-route-stylesheets.js";
 import {
   withUseCachePageMarker,
   withUseCacheLayoutMarker,
@@ -999,12 +998,9 @@ export async function buildPageElements<
     let element: ReturnType<typeof createElement> = createElement(
       Fragment,
       null,
-      wrapSegmentStylesheets(
-        pageSlot
-          ? createElement(pageSlot.Outlet)
-          : createPageElement(EffectivePageComponent, pageProps, pageRenderDependency),
-        effectivePageModule,
-      ),
+      pageSlot
+        ? createElement(pageSlot.Outlet)
+        : createPageElement(EffectivePageComponent, pageProps, pageRenderDependency),
       metadataOutlet,
     );
 
@@ -1124,15 +1120,12 @@ export async function buildPageElements<
           interceptLayoutSegments,
           effectiveParams,
         );
-        element = wrapSegmentStylesheets(
-          createElement(
-            LayoutComponent,
-            withUseCacheLayoutMarker(LayoutComponent, {
-              params: makeThenableParams(interceptLayoutParams),
-            }),
-            element,
-          ),
-          layoutModule,
+        element = createElement(
+          LayoutComponent,
+          withUseCacheLayoutMarker(LayoutComponent, {
+            params: makeThenableParams(interceptLayoutParams),
+          }),
+          element,
         );
       }
     }
@@ -1148,14 +1141,11 @@ export async function buildPageElements<
     return buildAppPageElements({
       element:
         !isSiblingIntercept && !retainsInterceptionSource && EffectivePageComponent
-          ? wrapSegmentStylesheets(
-              createPageElement(
-                EffectivePageComponent,
-                pageProps,
-                pageRenderDependency,
-                tagAppPagePageError,
-              ),
-              effectivePageModule,
+          ? createPageElement(
+              EffectivePageComponent,
+              pageProps,
+              pageRenderDependency,
+              tagAppPagePageError,
             )
           : rendersWholeInterceptingRoute
             ? // Without a `default`, Next.js renders nothing in the

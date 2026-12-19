@@ -18,12 +18,6 @@ export type PagesClientAssets = {
   cssGraph?: Record<string, { imports?: string[]; css?: string[] }>;
   lazyChunks?: string[];
   dynamicPreloads?: Record<string, string[]>;
-  /**
-   * App Router: the stylesheets @vitejs/plugin-rsc links for each server
-   * module, by its path from the root (its `serverResources`), for the route's
-   * stylesheets (see app-route-stylesheets.ts).
-   */
-  routeStylesheets?: Record<string, string[]>;
   /** next.config crossOrigin, defaulting to anonymous for Vite's CORS-fetched assets. */
   crossOrigin?: AssetCrossOrigin;
   /** Client bundle files outside `_next/static`, as URL pathnames. */
