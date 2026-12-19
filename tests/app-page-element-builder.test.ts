@@ -761,44 +761,51 @@ describe("buildPageElements", () => {
     expect(html).not.toContain("layout:en");
   });
 
-  it("waits for a sync use() page before a synchronous layout without loading UI", async () => {
-    let resolveLocale!: (locale: string) => void;
-    const localePromise = new Promise<string>((resolve) => {
-      resolveLocale = resolve;
+  // Ported from Next.js: test/e2e/app-dir/app-rendering/rendering.test.ts
+  // ("should run data fetch in parallel", app/ssr-only/slow, no loading UI).
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-rendering/rendering.test.ts
+  it("renders a layout while its sync use() page suspends without loading UI", async () => {
+    let resolvePageData!: (message: string) => void;
+    const pageData = new Promise<string>((resolve) => {
+      resolvePageData = resolve;
     });
-    let requestLocale = "en";
+    let resolveLayoutData!: (message: string) => void;
+    let layoutData: Promise<string> | undefined;
 
-    function LocalePage() {
-      requestLocale = React.use(localePromise);
-      return React.createElement("main", null, `page:${requestLocale}`);
+    function SlowPage() {
+      return React.createElement("main", null, React.use(pageData));
     }
 
-    function LocaleLayout(props: Record<string, unknown>) {
+    function SlowLayout(props: Record<string, unknown>) {
+      layoutData ??= new Promise<string>((resolve) => {
+        resolveLayoutData = resolve;
+      });
       return React.createElement(
         "section",
         null,
-        `layout:${requestLocale}`,
+        React.use(layoutData),
         props.children as React.ReactNode,
       );
     }
 
     const route = createSyntheticRoute({
-      page: createSyntheticPageModule(LocalePage),
-      layouts: [createSyntheticPageModule(LocaleLayout)],
+      page: createSyntheticPageModule(SlowPage),
+      layouts: [createSyntheticPageModule(SlowLayout)],
       layoutTreePositions: [0],
-      routeSegments: ["sync-use"],
-      pattern: "/sync-use",
+      routeSegments: ["slow"],
+      pattern: "/slow",
     });
 
-    const result = await buildPageElements(createBaseOptions({ route, routePath: "/sync-use" }));
+    const result = await buildPageElements(createBaseOptions({ route, routePath: "/slow" }));
     const htmlPromise = renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
-    await Promise.resolve();
-    resolveLocale("de");
+    // The layout starts its data while the page's is still pending.
+    await vi.waitFor(() => expect(layoutData).toBeDefined());
+    resolveLayoutData("hello from slow layout");
+    resolvePageData("hello from slow page");
     const html = await htmlPromise;
 
-    expect(html).toContain("layout:de");
-    expect(html).toContain("page:de");
-    expect(html).not.toContain("layout:en");
+    expect(html).toContain("hello from slow layout");
+    expect(html).toContain("hello from slow page");
   });
 
   it("does not wait for an omitted page during loading-shell prefetches", async () => {
