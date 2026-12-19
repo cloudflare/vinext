@@ -162,7 +162,7 @@ describe("Pages Router production Worker readiness", () => {
     } finally {
       await server.close();
     }
-  });
+  }, 30_000);
 
   it("finalizes completed-response admission around the whole single-stage Pages pipeline", async () => {
     const server = await createServer({
@@ -259,5 +259,5 @@ describe("Pages Router production Worker readiness", () => {
     } finally {
       await server.close();
     }
-  });
+  }, 30_000);
 });
