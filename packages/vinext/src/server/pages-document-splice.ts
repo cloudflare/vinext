@@ -66,6 +66,22 @@ export function insertBeforeRootContainer(prefix: string, insertion: string): st
 }
 
 /**
+ * Replace the marker `insertBeforeRootContainer` put in a shell that HTML
+ * transforms rewrote since, which may have changed the container's tag. If a
+ * transform dropped the marker, `insertion` goes right before the body.
+ */
+export function spliceRootContainerMarker(
+  prefix: string,
+  marker: string,
+  insertion: string,
+): string {
+  if (!marker) return prefix + insertion;
+  const index = prefix.indexOf(marker);
+  if (index === -1) return prefix + insertion;
+  return prefix.slice(0, index) + insertion + prefix.slice(index + marker.length);
+}
+
+/**
  * Split the Document where `<Main />` rendered. Like Next.js, a Document
  * without `<Main />` gets the page body after its own markup.
  */

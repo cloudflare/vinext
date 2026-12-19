@@ -255,6 +255,42 @@ describe.each(targetsFor(RENDER_PAGE_FIXTURE_DIR))(
   },
 );
 
+// Vite's HTML transforms run on the dev shell and may rewrite the root
+// container's tag; the rules still go ahead of it.
+describe("Pages Router: styled-jsx under ctx.renderPage() with an HTML transform (dev)", () => {
+  let target: Target;
+
+  beforeAll(async () => {
+    const { server, baseUrl } = await startFixtureServer(RENDER_PAGE_FIXTURE_DIR, {
+      prependPlugins: [
+        {
+          name: "test:transform-root-container",
+          transformIndexHtml: {
+            order: "post",
+            handler: (html) =>
+              html.replace('<div id="__next">', '<div id="__next" data-transformed="">'),
+          },
+        },
+      ],
+    });
+    target = { baseUrl, close: () => server.close() };
+  }, 120_000);
+
+  afterAll(async () => {
+    await target?.close();
+  });
+
+  it("writes the rules the document didn't return ahead of the transformed root container", async () => {
+    const { status, body } = await render(target, "/");
+    expect(status).toBe(200);
+    expect(body).toMatch(
+      new RegExp(
+        `${STYLED_JSX_RULE("p", "purple").source}<div id="__next" data-transformed=""><div class=`,
+      ),
+    );
+  });
+});
+
 describe.each(targetsFor(APP_TREE_FIXTURE_DIR))(
   "Pages Router: styled-jsx in the AppTree of _app.getInitialProps (%s)",
   (_name, start) => {

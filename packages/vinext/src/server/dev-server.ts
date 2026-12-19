@@ -37,6 +37,7 @@ import {
   spliceDocumentHeadClose,
   spliceDocumentHeadOpen,
   spliceDocumentScripts,
+  spliceRootContainerMarker,
   splitDocumentAtMain,
 } from "./pages-document-splice.js";
 import {
@@ -502,6 +503,14 @@ async function streamPageToResponseImpl(
   const ssrHeadEndMarker = `<!--VINEXT_SSR_HEAD_END:${ssrHeadMarkerId}-->`;
   // Body placeholder used to split the transformed shell for streaming.
   const streamBodyMarker = `<!--VINEXT_STREAM_BODY:${ssrHeadMarkerId}-->`;
+  // styled-jsx rules a `_document` render left unreturned go ahead of the
+  // root container, as in Next.js. The marker keeps that place while Vite's
+  // HTML transforms run, since they may rewrite the container's tag.
+  const styledJsxInsertedHTML =
+    documentRenderPage.status === "rendered" ? documentRenderPage.styledJsxInsertedHTML : "";
+  const rootContainerMarker = styledJsxInsertedHTML
+    ? `<!--VINEXT_ROOT_CONTAINER:${ssrHeadMarkerId}-->`
+    : "";
   const documentToken = createDocumentPlaceholderToken();
   let tailHeadHTML = getTailHeadHTML?.() ?? "";
   const stylesHTML =
@@ -576,7 +585,8 @@ async function streamPageToResponseImpl(
     );
     docHtml = spliceDocumentScripts(docHtml, documentToken, generatedScripts);
     const main = splitDocumentAtMain(docHtml, documentToken);
-    shellTemplate = main.prefix + streamBodyMarker + main.suffix;
+    shellTemplate =
+      insertBeforeRootContainer(main.prefix, rootContainerMarker) + streamBodyMarker + main.suffix;
   } else {
     // charset + viewport are emitted via getSSRHeadHTML() (next/head's
     // defaultHead seeds them with data-next-head=""), matching Next.js's
@@ -592,7 +602,7 @@ async function streamPageToResponseImpl(
   ${protectAssetTags(tailHeadHTML)}
 </head>
 <body>
-  <div id="__next">${streamBodyMarker}</div>
+  ${rootContainerMarker}<div id="__next">${streamBodyMarker}</div>
   ${generatedScripts}
 </body>
 </html>`;
@@ -633,11 +643,10 @@ async function streamPageToResponseImpl(
   }
   transformedShell = spliceDocumentHeadOpen(transformedShell, documentToken, transformedHeadHTML);
   const markerIdx = transformedShell.indexOf(streamBodyMarker);
-  // styled-jsx rules a `_document` render left unreturned go ahead of the
-  // root container, as in Next.js.
-  const prefix = insertBeforeRootContainer(
+  const prefix = spliceRootContainerMarker(
     transformedShell.slice(0, markerIdx),
-    documentRenderPage.status === "rendered" ? documentRenderPage.styledJsxInsertedHTML : "",
+    rootContainerMarker,
+    styledJsxInsertedHTML,
   );
   const suffix = transformedShell.slice(markerIdx + streamBodyMarker.length);
   const bufferedBody = bufferBodyBeforeHeaders ? await new Response(bodyStream).text() : null;
