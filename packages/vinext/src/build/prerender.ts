@@ -2229,11 +2229,14 @@ export async function prerenderApp({
           // write only what this route's handler answered; another answer,
           // even another handler's error, leaves the handler unwritten, as
           // before Route Handlers exported.
-          const answeredByHandler =
-            response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) ===
-            encodePrerenderRouteHandlerMarker(routePattern);
+          const handlerMarker = response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
+          const answeredByHandler = handlerMarker === encodePrerenderRouteHandlerMarker(routePattern);
+          // An error before any handler ran, such as the route module throwing
+          // while it loads, has no marker: it fails the build, as Next.js
+          // imports each route module during the build. Only an error that
+          // names another handler (a rewrite's target) isn't this route's.
           if (
-            answeredByHandler &&
+            (handlerMarker === null || answeredByHandler) &&
             response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
           ) {
             await response.body?.cancel();
