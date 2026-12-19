@@ -1210,6 +1210,40 @@ test.describe("BFCache Activity effects", () => {
     await expect(page.getByTestId("panel-slot-error")).toBeHidden();
   });
 
+  // Next.js's loader puts a virtual `(__SLOT__)` segment above the slot's own
+  // segments, and OuterLayoutRouter renders the owner's error boundary in that
+  // segment's entry, outside the slot's [id] entries. An error it catches
+  // replaces them all, hidden ones included.
+  test("unmounts a slot's hidden entries when its owner's error boundary catches", async ({
+    page,
+  }) => {
+    await page.goto(`${EFFECTS_ROUTE}/owned-panels/b`);
+    await waitForAppRouterHydration(page);
+    const panelsOpen = ["shell#1", "owned-panels-layout#1"];
+    await incrementEffect(page, "owned-panel:b", 3);
+    await clickEffectsLink(page, "/owned-panels/a", "Owned panels a");
+    await expectEffects(
+      page,
+      [
+        ...setupEffects(panelsOpen, true),
+        ...setupEffects(["owned-main:b#1", "owned-panel:b#1"], true),
+        "cleanup owned-main:b#1",
+        "cleanup owned-panel:b#1",
+        ...setupEffects(["owned-main:a#1", "owned-panel:a#1"], true),
+      ],
+      [...panelsOpen, "owned-main:a#1", "owned-panel:a#1"],
+    );
+    await expectHiddenEffectState(page, "owned-panel:b", "Count: 3");
+
+    await page.locator('[data-testid="throw-owned-panel:a"]:visible').click();
+    await expect(page.getByTestId("owned-panels-error")).toBeVisible();
+    await disableDevErrorOverlay(page);
+    await expectEffects(page, ["cleanup owned-panel:a#1"], [...panelsOpen, "owned-main:a#1"]);
+    await expect(effectCount(page, "owned-panel:b")).toHaveCount(0);
+    // The page beside the slot keeps its hidden entry.
+    await expectHiddenEffectState(page, "owned-main:b", "Count: 0");
+  });
+
   test("keeps a slot's hidden entries when a nested error boundary catches", async ({ page }) => {
     await page.goto(`${EFFECTS_ROUTE}/panels/a`);
     await waitForAppRouterHydration(page);
