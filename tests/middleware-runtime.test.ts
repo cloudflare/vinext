@@ -1333,6 +1333,34 @@ describe("middleware on a loopback host", () => {
 
     expect(result.rewriteUrl).toBe("http://127.0.0.1:4000/target");
   });
+
+  // The host the request was made to still picks the i18n domain, as the
+  // request's headers do for Next.js's NextURL, though the URL reports
+  // `localhost`:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/request.ts
+  it("picks a loopback i18n domain from the requested host", async () => {
+    const seen: Array<{ hostname: string; locale: string; domain?: string }> = [];
+    await executeMiddleware({
+      i18nConfig: {
+        locales: ["en", "fr"],
+        defaultLocale: "en",
+        domains: [{ domain: "127.0.0.1", defaultLocale: "fr" }],
+      },
+      isProxy: false,
+      module: {
+        default(request: NextRequest) {
+          seen.push({
+            hostname: request.nextUrl.hostname,
+            locale: request.nextUrl.locale,
+            domain: request.nextUrl.domainLocale?.domain,
+          });
+        },
+      },
+      request: new Request("http://127.0.0.1:39063/start"),
+    });
+
+    expect(seen).toEqual([{ hostname: "localhost", locale: "fr", domain: "127.0.0.1" }]);
+  });
 });
 
 describe("middleware rewrite carrying x-middleware-next", () => {
