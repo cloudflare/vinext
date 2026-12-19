@@ -344,6 +344,38 @@ export async function createIsolatedFixture(
 }
 
 /**
+ * Removal options for an isolated fixture's temp directory. `force` ignores a
+ * directory that is already gone; `maxRetries` retries a removal that fails
+ * with ENOTEMPTY, EBUSY or EPERM, as when a file lands in the directory while
+ * it is being removed.
+ */
+const ISOLATED_FIXTURE_RM_OPTIONS = {
+  recursive: true,
+  force: true,
+  maxRetries: 3,
+  retryDelay: 100,
+} as const;
+
+/**
+ * Remove a temp directory made by {@link createIsolatedFixture}, retrying a
+ * removal that races a late write, so cleanup can't fail a test whose
+ * assertions passed.
+ *
+ * A server's `close()` is expected to wait for its own writers (as dev route
+ * type generation does), so cleanup isn't the place to catch one that
+ * doesn't: give that writer a targeted test with a strict `rm`, like the
+ * route type generation test in tests/typegen.test.ts.
+ */
+export async function removeIsolatedFixture(dir: string): Promise<void> {
+  await fs.rm(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+}
+
+/** Synchronous {@link removeIsolatedFixture}, for cleanups that run synchronously. */
+export function removeIsolatedFixtureSync(dir: string): void {
+  fsSync.rmSync(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+}
+
+/**
  * The bare imports of vinext's Worker runtime that only exist when vinext runs
  * from source, as every test here does. The published `dist` inlines these
  * packages (`bundledDependencies` in packages/vinext/vite.config.ts), so an

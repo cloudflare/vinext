@@ -20,7 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { resolveConfig, type InlineConfig, type Plugin, type UserConfig } from "vite";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 type CssTarget = NonNullable<UserConfig["build"]>["cssTarget"];
 
@@ -77,7 +77,7 @@ describe("CSS media-query syntax preservation in production build", () => {
       // still gate them (sanity check: the build did emit the rule).
       expect(css).toMatch(/@media[^{]*max-width[^{]*768px/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeIsolatedFixture(tmpDir);
       await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 60_000);
@@ -260,7 +260,7 @@ describe("CSS media-query syntax preservation in production build", () => {
 
       expect(await findBuiltCss(path.join(outDir, "client"))).toMatch(/width\s*<=\s*768px/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeIsolatedFixture(tmpDir);
       await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 60_000);
@@ -284,7 +284,7 @@ describe("CSS media-query syntax preservation in production build", () => {
 
       expect(await findBuiltCss(path.join(outDir, "client"))).toMatch(/@media[^{]*768px/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeIsolatedFixture(tmpDir);
       await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 60_000);

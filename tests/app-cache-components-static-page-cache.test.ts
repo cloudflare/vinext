@@ -5,12 +5,11 @@
  * cache HIT, even when its middleware made uncached fetches. A page that
  * reads a request API or makes an uncached fetch itself is still never stored.
  */
-import fs from "node:fs";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-cache-components-static");
 
@@ -40,7 +39,7 @@ describe("cacheComponents static page without cacheLife", () => {
 
   afterAll(() => {
     server?.close();
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    if (root) removeIsolatedFixtureSync(root);
   });
 
   async function twice(pathname: string, init?: RequestInit) {

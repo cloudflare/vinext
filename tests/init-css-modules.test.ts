@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createBuilder, createServer } from "vite";
 import { generateViteConfig } from "../packages/vinext/src/init.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const fixture = path.resolve(import.meta.dirname, "fixtures/init-css-modules");
 let root: string;
@@ -27,7 +27,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (root) await fs.rm(root, { recursive: true, force: true });
+  if (root) await removeIsolatedFixture(root);
 });
 
 // Adapted from Next.js: test/e2e/app-dir/scss/loader-order/loader-order.test.ts

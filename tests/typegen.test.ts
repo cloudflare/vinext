@@ -17,7 +17,12 @@ import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
-import { createIsolatedFixture, PAGES_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  PAGES_FIXTURE_DIR,
+  startFixtureServer,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const EMPTY_PAGE = "export default function Page() { return null; }\n";
 const EMPTY_LAYOUT = "export default function Layout({ children }: any) { return children; }\n";
@@ -776,7 +781,7 @@ describe("dev route type generation on server close", () => {
       writeFileSpy.mockRestore();
       // Only the cleanup retries: a released generation may still be writing
       // when an assertion above has failed.
-      await rm(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 30_000);
 });

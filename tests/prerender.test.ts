@@ -18,6 +18,7 @@ import {
   buildAppFixture,
   buildCloudflareAppFixture,
   createIsolatedFixture,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 import {
   extractRscPayloadFromPrerenderedHtml,
@@ -3228,7 +3229,7 @@ describe("runPrerender — output: 'export' wiring", () => {
   }, 120_000);
 
   afterAll(() => {
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("throws when next.config output: 'export' and SSR routes exist", async () => {
