@@ -715,9 +715,10 @@ describe("middleware", () => {
         expect(result.response.headers.get("cache-control")).toBe(
           "private, no-cache, no-store, max-age=0, must-revalidate",
         );
-        // Next.js's check only overwrites the status, Cache-Control and
-        // Content-Type; the no-store plain-text 404 is never revalidated.
-        expect(result.response.headers.get("etag")).toBe('"html-404"');
+        // Next.js answers before the page renders (base-server.ts), so the
+        // stored 404 page's validators don't carry over.
+        expect(result.response.headers.has("etag")).toBe(false);
+        expect(result.response.headers.has("last-modified")).toBe(false);
       }
       await expect(result.response.text()).resolves.toBe(body);
     },

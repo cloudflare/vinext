@@ -93,7 +93,7 @@ import {
 import {
   pagesSubresourceNotFoundResponse,
   takePagesNotFoundRenderMarker,
-  withoutStoredPagesRedirectHeaders,
+  withoutStoredPagesRenderHeaders,
 } from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
@@ -1417,7 +1417,10 @@ export async function runPagesRequest(
         response.status === 404 &&
         isNonHtmlSubresourceRequest(request.method, secFetchDest))
     ) {
-      const merged = mergeHeaders(withoutStoredPagesRedirectHeaders(response), middlewareHeaders);
+      const merged = mergeHeaders(
+        withoutStoredPagesRenderHeaders(response, notFoundRender.notFoundRender),
+        middlewareHeaders,
+      );
       merged.body?.cancel().catch(() => {});
       return {
         type: "response",

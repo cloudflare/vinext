@@ -113,21 +113,38 @@ export function takePagesNotFoundRenderMarker(response: Response): {
 }
 
 /**
- * `response`, about to become the plain-text 404 for a subresource request,
- * without a stored redirect's target (`Location`, `Refresh`): Next.js makes
- * the `is404Page` check before the page runs, so it never redirects. Every
- * other header stays, as Next.js's check only overwrites the status,
- * `Cache-Control` and `Content-Type`. Validators a stored 404 page carried
- * stay too: the plain-text 404 is `no-store`, so nothing revalidates it.
+ * `response`, a render marked as `notFoundRender` and about to become the
+ * plain-text 404 for a subresource request, without what only the page render
+ * produced. Next.js makes the `is404Page` check before the page runs and
+ * answers with `res.body('Not Found').send()` (base-server.ts), so a stored
+ * `page` render loses its validators (`ETag`, `Last-Modified`) and a stored
+ * redirect's target (`Location`, `Refresh`). Every other header stays, as
+ * Next.js's check only overwrites the status, `Cache-Control` and
+ * `Content-Type`. The page handler's own `plain-text` 404 already holds only
+ * what Next.js sends, and a route miss's 404 was never a page render.
  */
-export function withoutStoredPagesRedirectHeaders(response: Response): Response {
+export function withoutStoredPagesRenderHeaders(
+  response: Response,
+  notFoundRender: PagesNotFoundRenderKind | null,
+): Response {
+  if (notFoundRender !== "page") return response;
   const isRedirect = response.status >= 300 && response.status < 400 && response.status !== 304;
-  if (!isRedirect || !(response.headers.has("location") || response.headers.has("refresh"))) {
+  const hasRedirectTarget =
+    isRedirect && (response.headers.has("location") || response.headers.has("refresh"));
+  if (
+    !hasRedirectTarget &&
+    !response.headers.has("etag") &&
+    !response.headers.has("last-modified")
+  ) {
     return response;
   }
   return withHeaders(response, (headers) => {
-    headers.delete("location");
-    headers.delete("refresh");
+    if (hasRedirectTarget) {
+      headers.delete("location");
+      headers.delete("refresh");
+    }
+    headers.delete("etag");
+    headers.delete("last-modified");
   });
 }
 

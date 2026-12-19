@@ -22,7 +22,7 @@ import {
   pagesSubresourceNotFoundResponse,
   readPagesNotFoundRender,
   takePagesNotFoundRenderMarker,
-  withoutStoredPagesRedirectHeaders,
+  withoutStoredPagesRenderHeaders,
 } from "./pages-not-found-render.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
@@ -455,8 +455,9 @@ export async function renderPagesFallback(
     // it answers a conditional request, so a marked render becomes the
     // plain-text 404 whatever the cache stored (its 304, or a stored redirect,
     // without its target).
+    const notFoundRender = readPagesNotFoundRender(pagesRes);
     if (
-      readPagesNotFoundRender(pagesRes) !== null &&
+      notFoundRender !== null &&
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
@@ -464,10 +465,13 @@ export async function renderPagesFallback(
         false,
       )
     ) {
-      const merged = applyPagesMiddlewareContext(withoutStoredPagesRedirectHeaders(pagesRes), {
-        ...middlewareContext,
-        status: null,
-      });
+      const merged = applyPagesMiddlewareContext(
+        withoutStoredPagesRenderHeaders(pagesRes, notFoundRender),
+        {
+          ...middlewareContext,
+          status: null,
+        },
+      );
       merged.body?.cancel().catch(() => {});
       // The App request handler strips the marker; `plain-text` tells it the
       // no-store Cache-Control is final, as Next.js sets it after middleware's.

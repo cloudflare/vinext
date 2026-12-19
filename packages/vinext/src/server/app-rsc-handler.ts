@@ -119,7 +119,6 @@ import {
 } from "./app-rsc-response-finalizer.js";
 import type { RouteHandlerRuntime } from "./config-headers.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
-import { takePagesNotFoundRenderMarker } from "./pages-not-found-render.js";
 import { normalizeRscRequest } from "./app-rsc-request-normalization.js";
 import { isAppRouteHandlerRoute } from "./app-rsc-route-matching.js";
 import {
@@ -2924,8 +2923,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // The bridge has made the `is404Page` check on a marked render, here or
     // in the response stage that rendered it; drop the marker. Next.js sets
     // the plain-text 404's no-store Cache-Control after middleware's
-    // (base-server.ts), so the request stage's policy stays off it.
-    const { notFoundRender, response } = takePagesNotFoundRenderMarker(pagesFallbackResponse);
+    // (base-server.ts), so the request stage's policy stays off it. Only a
+    // marked render loads the marker helpers.
+    const { notFoundRender, response } = pagesFallbackResponse.headers.has(
+      VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
+    )
+      ? (await import("./pages-not-found-render.js")).takePagesNotFoundRenderMarker(
+          pagesFallbackResponse,
+        )
+      : { notFoundRender: null, response: pagesFallbackResponse };
     if (sharedOuterPolicyNeedsReconciliation && notFoundRender !== "plain-text") {
       reconcileCdnResponseHeadersAfterOuterPolicy(
         response.headers,

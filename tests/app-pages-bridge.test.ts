@@ -477,9 +477,10 @@ describe("renderPagesFallback", () => {
   // render404(), whose base-server.ts `is404Page` check sets the status after
   // middleware's. The page handler's marker names that 404, a stored one too;
   // the App request handler strips it later.
-  // The plain-text 404 keeps the headers already set (getServerSideProps's
-  // own, a stored page's validators), as Next.js's `is404Page` branch only
-  // overwrites the status, Cache-Control and Content-Type.
+  // Next.js's `is404Page` branch answers before the page renders and only
+  // overwrites the status, Cache-Control and Content-Type: the page handler's
+  // plain-text 404 keeps the headers it set (getServerSideProps's own), and
+  // a stored 404 page's validators don't carry over.
   it.each([
     ["page", 404, 404, "Not Found"],
     [null, 404, 201, "<html>404</html>"],
@@ -543,8 +544,9 @@ describe("renderPagesFallback", () => {
       expect(response?.headers.get("x-mw-seen")).toBe("1");
       if (status === 404) {
         expect(response?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-        expect(response?.headers.get("etag")).toBe('"etag"');
-        expect(response?.headers.has("last-modified")).toBe(true);
+        const keepsValidators = marker === "plain-text";
+        expect(response?.headers.get("etag")).toBe(keepsValidators ? '"etag"' : null);
+        expect(response?.headers.has("last-modified")).toBe(keepsValidators);
       }
       expect(await response!.text()).toBe(body);
     },
