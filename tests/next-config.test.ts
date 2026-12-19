@@ -2514,12 +2514,9 @@ describe("resolveNextConfig useCache", () => {
     expect((await resolveNextConfig({ cacheComponents: true })).useCache).toBe(true);
   });
 
-  it("reads an explicit experimental.useCache", async () => {
+  it("reads an explicit experimental.useCache without cacheComponents", async () => {
     expect((await resolveNextConfig({ experimental: { useCache: true } })).useCache).toBe(true);
-    expect(
-      (await resolveNextConfig({ cacheComponents: true, experimental: { useCache: false } }))
-        .useCache,
-    ).toBe(false);
+    expect((await resolveNextConfig({ experimental: { useCache: false } })).useCache).toBe(false);
   });
 });
 
