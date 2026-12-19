@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vite-plus/test";
 import { createLogger, createServer, type ViteDevServer } from "vite-plus";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
+import { createIsolatedFixture, PAGES_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
 
 const EMPTY_PAGE = "export default function Page() { return null; }\n";
 const EMPTY_LAYOUT = "export default function Layout({ children }: any) { return children; }\n";
@@ -684,4 +686,40 @@ describe("generateRouteTypes", () => {
       }
     });
   });
+});
+
+describe("dev route type generation on server close", () => {
+  // The dev server starts route type generation in the background. Once
+  // server.close() resolves it must have finished writing into the project,
+  // or removing the project right afterwards races it and fails with
+  // ENOTEMPTY when `.next/types` is recreated mid-removal.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 500));
+
+  it("does not write route types into the project after server.close() resolves", async () => {
+    const tmpDir = await createIsolatedFixture(PAGES_FIXTURE_DIR, "vinext-close-typegen-");
+    try {
+      await rm(path.join(tmpDir, ".next"), { recursive: true, force: true });
+      const { server } = await startFixtureServer(tmpDir, { appDir: null, listen: false });
+      await server.close();
+      const writtenByClose = existsSync(path.join(tmpDir, ".next"));
+      await settle();
+      expect(existsSync(path.join(tmpDir, ".next"))).toBe(writtenByClose);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("lets the project be removed right after server.close() resolves", async () => {
+    const tmpDir = await createIsolatedFixture(PAGES_FIXTURE_DIR, "vinext-close-typegen-");
+    try {
+      const { server } = await startFixtureServer(tmpDir, { appDir: null, listen: false });
+      await server.close();
+      // No retries: a write still in flight makes this fail with ENOTEMPTY.
+      await rm(tmpDir, { recursive: true });
+      await settle();
+      expect(existsSync(tmpDir)).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
