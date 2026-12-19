@@ -618,6 +618,15 @@ type PrivateCacheEntry<TResult> = {
 };
 
 /**
+ * What a "use cache: private" invocation left in the request's private cache:
+ * its entry, or, while it is still shared with concurrent callers, its error
+ * with the life it resolved before failing.
+ */
+type PrivateCacheOutcome<TResult> =
+  | { entry: PrivateCacheEntry<TResult> }
+  | { error: unknown; life: CacheLifeConfig | undefined };
+
+/**
  * Hand a retained private result's metadata to the enclosing cache scope, like
  * Next.js's `serveJoinedCacheEntry` for a completed invocation: a private
  * parent that reuses it then records the tags, root params and life its first
@@ -1158,11 +1167,20 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // (use-cache-wrapper.ts, ResolvableSharedCacheResult).
         const privateCache = _getPrivateState()._privateCache!;
         const privateKey = cacheKey;
-        const privateEntry = forceRevalidateDevPrivate
+        const privateSlot = forceRevalidateDevPrivate
           ? undefined
-          : (privateCache.get(privateKey) as Promise<PrivateCacheEntry<TResult>> | undefined);
-        if (privateEntry !== undefined) {
-          const privateHit = await privateEntry;
+          : (privateCache.get(privateKey) as Promise<PrivateCacheOutcome<TResult>> | undefined);
+        if (privateSlot !== undefined) {
+          const outcome = await privateSlot;
+          if ("error" in outcome) {
+            // A failed invocation still hands its life to the enclosing cache
+            // (runCachedFunctionWithContext's `finally`), so a private parent
+            // that joined it records the life its own execution would have.
+            const parentCtx = cacheContextStorage.getStore();
+            if (parentCtx && outcome.life) propagateCacheLife(parentCtx, outcome.life);
+            throw outcome.error;
+          }
+          const privateHit = outcome.entry;
           replayPrivateCacheMetadata(privateHit);
           // The private cache is heterogeneous across cached functions; the key
           // includes this function's stable id, so a hit belongs to this TResult.
@@ -1178,35 +1196,36 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
         // Like Next.js, a draft mode request neither reads nor writes the dev store.
         if (!isDevPrivate || isDraftModeEnabled()) {
-          const pending = executeWithContext(callFn, callArgs, cacheVariant, rsc).then(
+          let rejectedLife: CacheLifeConfig | undefined;
+          const pending = executeWithContext(callFn, callArgs, cacheVariant, rsc, (life) => {
+            rejectedLife = life;
+          });
+          const slot: Promise<PrivateCacheOutcome<TResult>> = pending.then(
             (execution) => ({
-              execution,
               entry: {
                 result: execution.result,
                 serialized: execution.serialized,
                 tags: execution.ctx.tags,
                 readRootParamNames: execution.ctx.readRootParamNames,
                 life: execution.effectiveLife,
-              } satisfies PrivateCacheEntry<TResult>,
+              },
             }),
+            (error: unknown) => ({ error, life: rejectedLife }),
           );
-          const pendingEntry = pending.then(({ entry }) => entry);
-          // Unless a concurrent call joins it, the leader surfaces the error.
-          pendingEntry.catch(() => {});
-          privateCache.set(privateKey, pendingEntry);
+          privateCache.set(privateKey, slot);
           // A failed or unserializable invocation leaves nothing for a later
           // call to reuse: drop it so the next call runs again. Callers that
           // joined while it was pending share its outcome.
           const dropPending = () => {
-            if (privateCache.get(privateKey) === pendingEntry) privateCache.delete(privateKey);
+            if (privateCache.get(privateKey) === slot) privateCache.delete(privateKey);
           };
-          pending.then(({ execution }) => {
+          pending.then((execution) => {
             if (!execution.cacheable) dropPending();
           }, dropPending);
-          return (await pending).execution.result;
+          return (await pending).result;
         }
         retainPrivateResult = (entry) => {
-          if (entry.serialized) privateCache.set(privateKey, Promise.resolve(entry));
+          if (entry.serialized) privateCache.set(privateKey, Promise.resolve({ entry }));
         };
       }
 

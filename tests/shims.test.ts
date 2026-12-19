@@ -8990,6 +8990,49 @@ describe('"use cache" runtime', () => {
     expect(r3).toEqual({ count: 2 });
   });
 
+  it("hands a failed private invocation's life to each parent that joined it", async () => {
+    const { registerCachedFunction, clearPrivateCache, getCacheContext } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
+    clearPrivateCache();
+
+    let childRuns = 0;
+    const child = registerCachedFunction(
+      async () => {
+        childRuns++;
+        cacheLife({ stale: 30, revalidate: 60, expire: 120 });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new Error("child failed");
+      },
+      "test:private-failing-child",
+      "private",
+    );
+    // Differently keyed parents, so both execute and call the child concurrently.
+    const parent = registerCachedFunction(
+      async (id: string) => {
+        const error = await child().then(
+          () => undefined,
+          (reason: Error) => reason.message,
+        );
+        return {
+          id,
+          error,
+          nestedRevalidate: getCacheContext()!.nestedLifeConfigs.map((life) => life.revalidate),
+        };
+      },
+      "test:private-joining-parent",
+      "private",
+    );
+
+    const [a, b] = await Promise.all([parent("a"), parent("b")]);
+    // The second parent joined the first one's pending child invocation.
+    expect(childRuns).toBe(1);
+    expect(a.error).toBe("child failed");
+    expect(b.error).toBe("child failed");
+    expect(a.nestedRevalidate).toEqual([60]);
+    expect(b.nestedRevalidate).toEqual([60]);
+  });
+
   it("private variant suspends prerendering before user code", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
