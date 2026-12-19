@@ -21,12 +21,18 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+// The main image: the <img> with data-nimg. next/legacy/image's intrinsic
+// layout also renders an SVG sizer <img> before it, without data-nimg.
+function mainImg(html: string): string | undefined {
+  return /<img\b[^>]*\sdata-nimg="[^"]*"[^>]*>/.exec(html)?.[0];
+}
+
 function imgSrc(html: string): string | undefined {
-  return /<img[^>]*\ssrc="([^"]*)"/.exec(html)?.[1]?.replace(/&amp;/g, "&");
+  return /\ssrc="([^"]*)"/.exec(mainImg(html) ?? "")?.[1]?.replace(/&amp;/g, "&");
 }
 
 function imgSrcSet(html: string): string | undefined {
-  return /<img[^>]*\ssrcSet="([^"]*)"/.exec(html)?.[1]?.replace(/&amp;/g, "&");
+  return /\ssrcSet="([^"]*)"/.exec(mainImg(html) ?? "")?.[1]?.replace(/&amp;/g, "&");
 }
 
 describe("getImageProps: unoptimized local src with a deployment ID", () => {

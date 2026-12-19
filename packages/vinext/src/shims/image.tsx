@@ -19,6 +19,7 @@
 import React, { forwardRef, useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as ReactDOM from "react-dom";
 import { Image as UnpicImage } from "@unpic/react";
+import { getProviderForUrl, getTransformerForCdn } from "unpic";
 import type {
   ImageLoader,
   ImageProps as UpstreamImageProps,
@@ -47,6 +48,84 @@ import { useMergedRef } from "./use-merged-ref.js";
 export type { ImageLoader, StaticImageData, StaticRequire };
 export type ImageLoaderProps = Parameters<ImageLoader>[0];
 export type ImageProps = UpstreamImageProps;
+
+/**
+ * The src, srcSet and sizes of an optimized image, computed by the caller.
+ * Only next/legacy/image passes them: it picks its widths with the legacy
+ * rules (`getWidths` in packages/next/src/client/legacy/image.tsx), which
+ * differ from the ones `generateImageAttributes` ports.
+ */
+export type LegacyImageAttributes = {
+  src: string;
+  srcSet: string | undefined;
+  sizes: string | undefined;
+};
+
+/** The `layout` values of next/legacy/image. */
+export type LegacyImageLayout = "fill" | "fixed" | "intrinsic" | "responsive";
+
+/**
+ * Props only the next/legacy/image shim passes; they are not part of the
+ * public `next/image` props.
+ *
+ * `__legacyLayout` renders the `<img>` as Next.js's legacy `ImageElement`
+ * does (packages/next/src/client/legacy/image.tsx): `data-nimg={layout}`,
+ * the given `style` as is (the legacy shim's `imgStyle`), and no `width` or
+ * `height` attributes, since the wrapper `<span>`s size the image.
+ *
+ * `__legacyWidths` are the srcSet widths Next.js's legacy `getWidths` picks
+ * for a responsive remote image (Unpic's breakpoints), from the configured
+ * device and image sizes.
+ *
+ * `legacySvg` serves an SVG as-is, like next/legacy/image's default loader,
+ * instead of treating it as unoptimized. Unoptimized sources get the
+ * deployment ID.
+ *
+ * `legacyAttributes` are next/legacy/image's precomputed src, srcSet and
+ * sizes for a local image or one with a custom loader.
+ */
+export type InternalImageProps = ImageProps & {
+  __legacyLayout?: LegacyImageLayout;
+  __legacyWidths?: number[];
+  legacySvg?: boolean;
+  legacyAttributes?: LegacyImageAttributes;
+};
+
+/** Every style key @unpic/react generates for an image (`getStyle` in @unpic/core). */
+const UNPIC_STYLE_KEYS = [
+  "objectFit",
+  "background",
+  "backgroundImage",
+  "backgroundSize",
+  "backgroundRepeat",
+  "width",
+  "height",
+  "maxWidth",
+  "maxHeight",
+  "aspectRatio",
+] as const;
+
+/**
+ * `style`, with each key Unpic generates that it lacks set to undefined.
+ * Unpic puts the caller's `style` after its own, so those keys clear its
+ * styles, and React renders no undefined value. The keys `style` has keep
+ * their order.
+ */
+function withoutUnpicStyles(style: React.CSSProperties): React.CSSProperties {
+  const result: Record<string, unknown> = { ...style };
+  for (const key of UNPIC_STYLE_KEYS) {
+    if (!(key in result)) result[key] = undefined;
+  }
+  return result;
+}
+
+/**
+ * Whether @unpic/react transforms `src`: the CDN check of `transformProps` in
+ * @unpic/core. For any other URL it passes its props through to the `<img>`.
+ */
+function isUnpicTransformed(src: string): boolean {
+  return getTransformerForCdn(getProviderForUrl(src)) !== undefined;
+}
 
 export { getImageProps, imageOptimizationUrl } from "./image-props.js";
 
@@ -143,32 +222,6 @@ function preloadImageResource(input: {
   });
 }
 
-/**
- * The src, srcSet and sizes of an optimized image, computed by the caller.
- * Only next/legacy/image passes them: it picks its widths with the legacy
- * rules (`getWidths` in packages/next/src/client/legacy/image.tsx), which
- * differ from the ones `generateImageAttributes` ports.
- */
-export type LegacyImageAttributes = {
-  src: string;
-  srcSet: string | undefined;
-  sizes: string | undefined;
-};
-
-/**
- * Props the next/legacy/image shim passes to this component on top of the
- * public ones. Never part of the public `next/image` API.
- */
-export type InternalImageProps = ImageProps & {
-  /**
-   * Serve an SVG as-is, like next/legacy/image's default loader, instead of
-   * treating it as unoptimized. Unoptimized sources get the deployment ID.
-   */
-  legacySvg?: boolean;
-  /** next/legacy/image's precomputed src, srcSet and sizes. */
-  legacyAttributes?: LegacyImageAttributes;
-};
-
 const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Image(
   {
     src: srcProp,
@@ -194,6 +247,8 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
+    __legacyLayout: legacyLayout,
+    __legacyWidths: legacyWidths,
     legacySvg,
     legacyAttributes,
     ...rest
@@ -249,6 +304,14 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     blurDataURL: imgBlurDataURL,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
   const shouldPreload = preload === true || priority === true;
+  const nimg = legacyLayout ?? (fill ? "fill" : "1");
+  // A legacy image's size comes from its wrapper <span>s, not attributes.
+  const attrWidth = fill || legacyLayout ? undefined : imgWidth;
+  const attrHeight = fill || legacyLayout ? undefined : imgHeight;
+  const imageStyle = (backgroundStyle: React.CSSProperties | undefined): React.CSSProperties =>
+    legacyLayout
+      ? { ...style, ...backgroundStyle }
+      : getImageStyle(fill, style, backgroundStyle, legacyFill, showAltText);
   const priorityFetchPriority = priority ? "high" : undefined;
   // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
   const isInlineSrc = isDataOrBlobUrl(src);
@@ -385,17 +448,17 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         ref={mergedRef}
         src={renderedSrc}
         alt={alt}
-        width={fill ? undefined : imgWidth}
-        height={fill ? undefined : imgHeight}
+        width={attrWidth}
+        height={attrHeight}
         loading={imageLoading}
         fetchPriority={priorityFetchPriority}
         decoding="async"
         className={className}
         onLoad={handleLoad}
         onError={handleError}
-        style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
+        style={imageStyle(blurStyle)}
         {...rest}
-        data-nimg={fill ? "fill" : "1"}
+        data-nimg={nimg}
       />
     );
   }
@@ -416,17 +479,17 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         ref={mergedRef}
         src={resolvedSrc}
         alt={alt}
-        width={fill ? undefined : imgWidth}
-        height={fill ? undefined : imgHeight}
+        width={attrWidth}
+        height={attrHeight}
         loading={imageLoading}
         decoding="async"
         sizes={sizes}
         className={className}
         onLoad={handleLoad}
         onError={handleError}
-        style={getImageStyle(fill, style, undefined, legacyFill, showAltText)}
+        style={imageStyle(undefined)}
         {...rest}
-        data-nimg={fill ? "fill" : "1"}
+        data-nimg={nimg}
       />
     );
   }
@@ -483,9 +546,44 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           className={className}
           onLoad={handleLoad}
           onError={handleError}
-          style={getImageStyle(true, style, blurStyle, legacyFill, showAltText)}
+          style={imageStyle(blurStyle)}
           {...rest}
-          data-nimg="fill"
+          data-nimg={nimg}
+        />
+      );
+    }
+    // A legacy image on a host Unpic doesn't transform renders a plain <img>:
+    // Unpic would pass its width, height, layout and breakpoints through as
+    // attributes, which Next.js's legacy <img> never has. An explicit zero
+    // size, which next/legacy/image keeps, counts; without a size, the image
+    // takes the fallback below, as it would without this check.
+    if (
+      legacyLayout &&
+      imgWidth !== undefined &&
+      imgHeight !== undefined &&
+      !isUnpicTransformed(src)
+    ) {
+      preloadImageResource({
+        shouldPreload,
+        src,
+        sizes,
+        fetchPriority: priorityFetchPriority,
+      });
+      return (
+        <img
+          ref={mergedRef}
+          src={src}
+          alt={alt}
+          loading={imageLoading}
+          fetchPriority={priorityFetchPriority}
+          decoding="async"
+          sizes={sizes}
+          className={className}
+          onLoad={handleLoad}
+          onError={handleError}
+          style={imageStyle(blurStyle)}
+          {...rest}
+          data-nimg={nimg}
         />
       );
     }
@@ -494,9 +592,26 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       // @unpic/react forwards additional image props through transformProps and
       // merges `style` with generated layout styles at runtime, but its public
       // React type omits `style`.
+      //
+      // A legacy image keeps Unpic's CDN src/srcSet but not its layout styles,
+      // which would fight the legacy wrapper <span>s. Its style resets every
+      // key Unpic generates, so none reaches the DOM (Unpic's own `unstyled`
+      // option would itself reach the DOM for a host Unpic doesn't transform).
       const unpicRuntimeStyleProps: { style?: React.CSSProperties } = {
-        style: getImageStyle(false, style, undefined, undefined, showAltText),
+        style: legacyLayout
+          ? withoutUnpicStyles(imageStyle(blurStyle))
+          : getImageStyle(false, style, undefined, undefined, showAltText),
       };
+      // A responsive legacy image fills its container, so it takes Unpic's
+      // full-width layout (`sizes` defaults to 100vw) with Next.js's legacy
+      // srcSet widths, rather than the srcSet capped at twice its width.
+      // Unpic's types forbid `width` with `fullWidth`, but its runtime uses it
+      // for the transformed src and the srcSet heights.
+      const unpicLayoutProps = (
+        legacyLayout === "responsive"
+          ? { layout: "fullWidth", breakpoints: legacyWidths }
+          : { layout: "constrained" }
+      ) as { layout: "constrained"; breakpoints?: number[] };
       preloadImageResource({
         shouldPreload,
         src,
@@ -509,15 +624,16 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           alt={alt}
           width={imgWidth}
           height={imgHeight}
-          layout="constrained"
+          {...unpicLayoutProps}
           // Same translation as above — never pass `priority` to the DOM.
           loading={imageLoading}
           fetchPriority={priorityFetchPriority}
           sizes={sizes}
           className={className}
-          data-nimg="1"
+          data-nimg={nimg}
           {...unpicRuntimeStyleProps}
-          background={bg}
+          // A legacy image's style carries the blur.
+          background={legacyLayout ? undefined : bg}
           onLoad={handleLoad}
           onError={handleError}
           ref={mergedRef}
@@ -601,15 +717,15 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     <img
       ref={mergedRef}
       alt={alt}
-      width={fill ? undefined : imgWidth}
-      height={fill ? undefined : imgHeight}
+      width={attrWidth}
+      height={attrHeight}
       loading={imageLoading}
       fetchPriority={priorityFetchPriority}
       decoding="async"
       className={className}
       onLoad={handleLoad}
       onError={handleError}
-      style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
+      style={imageStyle(blurStyle)}
       // Keep the remaining props (`crossOrigin`, `referrerPolicy`, ...),
       // `sizes` and `srcSet` before `src`, as Next.js does: React sets
       // attributes in order, and Safari would otherwise start fetching `src`
@@ -618,7 +734,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       sizes={imageSizes}
       srcSet={srcSet}
       src={optimizedSrc}
-      data-nimg={fill ? "fill" : "1"}
+      data-nimg={nimg}
     />
   );
 });

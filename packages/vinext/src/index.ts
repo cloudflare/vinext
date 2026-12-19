@@ -617,7 +617,7 @@ function reactServerDomNodeEntry(
 }
 
 // vinext's cache runtime lazily imports plugin-rsc's React serializer, and the
-// next/image shim imports @unpic/react and ipaddr.js. The Worker scan never
+// next/image shim imports @unpic/react, unpic and ipaddr.js. The Worker scan never
 // crawls vinext's own server modules, so without these the optimizer discovers
 // them while the Worker entry is loading and rewrites the deps directory
 // mid-import. Nested through vinext because apps need not depend on them
@@ -627,6 +627,7 @@ const PAGES_CLOUDFLARE_WORKER_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
   "vinext > @vitejs/plugin-rsc/react/rsc",
   "vinext > @unpic/react",
   "vinext > ipaddr.js",
+  "vinext > unpic",
 ]);
 
 // In dev, @vitejs/plugin-rsc can serve "use client" modules nested inside a
@@ -653,6 +654,7 @@ const APP_CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
 const CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
   "vinext > @unpic/react",
   "vinext > ipaddr.js",
+  "vinext > unpic",
   "vinext > web-vitals",
 ]);
 
