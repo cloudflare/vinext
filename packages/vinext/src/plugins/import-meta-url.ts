@@ -75,6 +75,12 @@ export type ImportMetaUrlCapability = {
   optimizeDepsPlugin: Plugin;
   /** Cached dependency identity/format classifier shared by both plugin pipelines. */
   isBundledCommonJsDependencyId: (id: string) => boolean;
+  /**
+   * Whether `id` (or the file a synthetic `require`-condition id loads) is a
+   * dependency module, whatever its format: in `node_modules` or outside the
+   * project root.
+   */
+  isDependencyModuleId: (id: string) => boolean;
 };
 
 export type EmittedModuleFileNameResolver = (
@@ -100,6 +106,11 @@ const SOURCE_IDENTITY_FILTER_RE = new RegExp(
 );
 export function createImportMetaUrlPlugin(options: {
   getRoot: () => string | undefined;
+  /**
+   * The file a synthetic `require`-condition id loads, or undefined for any
+   * other id (see ConditionalRequireTargets).
+   */
+  conditionalRequireTargetFile?: (id: string) => string | undefined;
   createEmittedModuleFileNameResolver?: (
     config: ResolvedConfig,
   ) => EmittedModuleFileNameResolver | undefined;
@@ -124,14 +135,27 @@ export function createImportMetaUrlPlugin(options: {
   // The fixed-size provenance state stays valid for cached transforms and every
   // output of the capability.
   const emittedModuleIdentity = createEmittedModuleIdentity();
-  function dependencyModule(id: string): DependencyModuleCacheEntry["value"] {
+  // A synthetic `require`-condition id has the identity and format of the
+  // file it loads.
+  function moduleFile(id: string): string {
     const cleanId = stripViteModuleQuery(id);
+    return options.conditionalRequireTargetFile?.(cleanId) ?? cleanId;
+  }
+  function dependencyModule(id: string): DependencyModuleCacheEntry["value"] {
+    const requestedId = stripViteModuleQuery(id);
+    const cleanId = moduleFile(id);
     const paths = getRootPaths();
-    const cached = dependencyModuleCache.get(cleanId);
+    // Keyed by the id asked about: a synthetic id and the file it loads may
+    // classify differently (below).
+    const cached = dependencyModuleCache.get(requestedId);
     if (cached && cached.canonicalRoot === paths?.canonicalRoot) {
       return cached.value;
     }
-    const dependency = canonicalDependencyModuleId(cleanId, paths);
+    // A synthetic id is a script by its own suffix, the format its loader
+    // gives the file, so a script target without an extension (a valid
+    // `exports` target Node loads) still classifies.
+    const isScriptTarget = cleanId !== requestedId && scriptParserLanguage(requestedId) !== null;
+    const dependency = canonicalDependencyModuleId(cleanId, paths, isScriptTarget);
     const result =
       dependency === null
         ? null
@@ -141,7 +165,7 @@ export function createImportMetaUrlPlugin(options: {
           };
     setBoundedCacheEntry(
       dependencyModuleCache,
-      cleanId,
+      requestedId,
       { canonicalRoot: paths?.canonicalRoot, value: result },
       MAX_DEPENDENCY_FORMAT_CACHE_ENTRIES,
     );
@@ -195,10 +219,10 @@ export function createImportMetaUrlPlugin(options: {
         // direct hook callers and older Vite versions on the same cheap path.
         if (!mayContainSourceIdentityToken(code)) return null;
 
-        const cleanId = stripViteModuleQuery(id);
+        const cleanId = moduleFile(id);
         const isServer = this.environment?.config?.consumer !== "client";
         if (isServer) {
-          const dependency = dependencyModule(cleanId);
+          const dependency = dependencyModule(id);
           if (dependency) {
             const importMetaUrlReplacement = mayContainImportMetaUrl(code)
               ? this.environment.mode === "dev"
@@ -336,6 +360,7 @@ export function createImportMetaUrlPlugin(options: {
     vitePlugin,
     optimizeDepsPlugin,
     isBundledCommonJsDependencyId: (id) => commonJsDependencyCanonicalId(id) !== null,
+    isDependencyModuleId: (id) => dependencyModule(id) !== null,
   };
 }
 
@@ -581,6 +606,7 @@ function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, limit: n
 function canonicalDependencyModuleId(
   id: string,
   rootPaths: RootPaths | undefined,
+  isScriptTarget = false,
 ): { canonicalId: string; allowUnpackaged: boolean } | null {
   const cleanId = stripViteModuleQuery(id);
   if (!cleanId || cleanId.startsWith(VIRTUAL_PREFIX)) return null;
@@ -593,7 +619,7 @@ function canonicalDependencyModuleId(
   }
 
   if (!path.isAbsolute(filePath)) return null;
-  if (scriptParserLanguage(filePath) === null) return null;
+  if (!isScriptTarget && scriptParserLanguage(filePath) === null) return null;
   const canonicalId = canonicalizeFilePath(filePath);
   if (isNodeModulesId(filePath)) return { canonicalId, allowUnpackaged: true };
   if (!rootPaths || isPathInsideOrEqual(rootPaths.canonicalRoot, canonicalId)) return null;

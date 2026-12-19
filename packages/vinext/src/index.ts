@@ -2,6 +2,7 @@ import type {
   Alias,
   CSSModulesOptions,
   DevEnvironment,
+  Environment,
   ESTree,
   HotUpdateOptions,
   Logger,
@@ -439,9 +440,15 @@ import {
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
+import {
+  createCommonJsModuleRunnerPlugin,
+  createConvertedCommonJsModules,
+  runsOnModuleRunner,
+} from "./plugins/commonjs-module-runner.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
 import {
+  createConditionalRequireTargets,
   createRequireConditionResolutionPlugin,
   isConditionalRequireScriptModuleId,
 } from "./plugins/require-condition-resolution.js";
@@ -2402,8 +2409,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let buildLifecycleInvocation: BuildLifecycleInvocation | undefined;
   let reactVersionChecked = false;
   let pagesOptimizeEntries: string[] = [];
+  // Synthetic `require`-condition ids, shared so the plugins below take a
+  // synthetic module's identity and format from the file it loads.
+  const conditionalRequireTargets = createConditionalRequireTargets();
   const importMetaUrlCapability = createImportMetaUrlPlugin({
     getRoot: () => root,
+    conditionalRequireTargetFile: conditionalRequireTargets.targetFile,
     createEmittedModuleFileNameResolver(config) {
       if (!hasCloudflarePlugin || !hasAppDir) return undefined;
       // The Cloudflare Worker module registry mounts every emitted server
@@ -2980,6 +2991,39 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     },
   });
   const commonJsTransform = commonJsPlugin.transform;
+  // Server environments inline every dependency into Vite's ESM module
+  // runner, where `module`, `exports` and `require` don't exist. The App
+  // Router's @vitejs/plugin-rsc converts CommonJS dependencies there;
+  // Pages-only apps don't load it, so vinext:commonjs-module-runner converts
+  // them. Any app with an app/ directory loads plugin-rsc, which converts them
+  // in every server environment, the Pages routes' `ssr` one included, so
+  // those are left to it. A synthetic `require`-condition target has the
+  // format of the file it loads (`isBundledCommonJsDependencyId` classifies
+  // that file), so a `require` condition pointing at an ES module stays ESM.
+  const convertsCommonJsInEnvironment = (environment: Environment): boolean =>
+    !hasAppDir && environment.mode === "dev" && runsOnModuleRunner(environment);
+  // It owns the synthetic `require`-condition targets of dependencies in the
+  // environments it converts in. One it leaves unconverted is an ES module: by
+  // its extension or package scope, or because it doesn't parse as CommonJS
+  // (it has ESM syntax, so Node's syntax detection loads it as an ES module).
+  // Either way `require` and `module` aren't defined in it, so
+  // vite-plugin-commonjs mustn't rewrite it as CommonJS and its `require`
+  // calls aren't pre-resolved. Only ids the registry handed out (a real file
+  // named like one is converted as before), and only dependencies: a target
+  // inside the project (a linked or self-referenced package) is left to
+  // vite-plugin-commonjs, as before.
+  const ownsRequireTarget = (environment: Environment, id: string): boolean =>
+    convertsCommonJsInEnvironment(environment) &&
+    conditionalRequireTargets.targetFile(id) !== undefined &&
+    importMetaUrlCapability.isDependencyModuleId(id);
+  const convertedCommonJsModules = createConvertedCommonJsModules();
+  const convertsCommonJsOnModuleRunner = (environment: Environment, id: string): boolean => {
+    if (!convertsCommonJsInEnvironment(environment)) return false;
+    return (
+      !isPathInside(__dirname, toSlash(stripViteModuleQuery(id))) &&
+      importMetaUrlCapability.isBundledCommonJsDependencyId(id)
+    );
+  };
   if (typeof commonJsTransform === "function") {
     const environmentAwareCommonJsTransform: typeof commonJsTransform = function (
       code,
@@ -3000,6 +3044,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // node_modules, where vite-plugin-commonjs would otherwise process them
       // again and can append a duplicate default export.
       if (isPathInside(__dirname, toSlash(stripViteModuleQuery(id)))) return null;
+
+      // vinext:commonjs-module-runner already converted this dependency.
+      if (convertedCommonJsModules.has(this.environment, id)) return null;
+      if (ownsRequireTarget(this.environment, normalizedId)) return null;
 
       // The independent optimizeDeps Rolldown build already converted these
       // files to ESM. Running vite-plugin-commonjs over its output would append
@@ -3373,7 +3421,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
     // Preserve the `require` package-export condition before the CommonJS
     // transform below turns literal require() calls into static imports.
-    createRequireConditionResolutionPlugin(createIdResolver, commonjsTransformFilter),
+    // A module vinext:commonjs-module-runner converts is pre-resolved even
+    // where the filter's extension rule says no (a linked `.cjs` dependency
+    // outside the root).
+    createRequireConditionResolutionPlugin(
+      createIdResolver,
+      (id, environment) => {
+        if (convertsCommonJsOnModuleRunner(environment, id)) return true;
+        if (ownsRequireTarget(environment, id)) return false;
+        return commonjsTransformFilter(id, false, false);
+      },
+      conditionalRequireTargets,
+      // A failing resolution throws where the `require()` runs only in the
+      // modules vinext:commonjs-module-runner converts, as Node's `require`
+      // does. Elsewhere it fails the transform, as before.
+      (id, environment) => convertsCommonJsOnModuleRunner(environment, id),
+    ),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)
     //
@@ -3392,6 +3455,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // For dependencies that Node identifies as CommonJS, return true so the
     // files actually loaded through a bundled SSR graph are converted on
     // demand instead of requiring Vite's environment-wide dependency crawl.
+    //
+    // Pages-only dev server environments convert CommonJS dependencies for
+    // the module runner first (see convertsCommonJsOnModuleRunner).
+    createCommonJsModuleRunnerPlugin({
+      shouldConvert: convertsCommonJsOnModuleRunner,
+      converted: convertedCommonJsModules,
+    }),
     commonJsPlugin,
     // Keep a converted module's hashbang and directives ahead of the blocks
     // vite-plugin-commonjs prepends. Runs right after it.
