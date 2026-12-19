@@ -3880,6 +3880,7 @@ export const config = { matcher: "${matcher}" };
         `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
       );
       expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
       expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       expect(await noContent.text()).toBe("");
     });
@@ -9541,6 +9542,7 @@ describe("Production server middleware (Pages Router)", () => {
         `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
       );
       expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
       expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       expect(await noContent.text()).toBe("");
 
