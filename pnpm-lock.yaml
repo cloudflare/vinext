@@ -253,6 +253,9 @@ catalogs:
     ua-parser-js:
       specifier: 1.0.35
       version: 1.0.35
+    unpic:
+      specifier: ^4.2.2
+      version: 4.2.2
     use-count-up:
       specifier: 3.0.1
       version: 3.0.1
@@ -1292,6 +1295,9 @@ importers:
       magic-string:
         specifier: 'catalog:'
         version: 0.30.21
+      unpic:
+        specifier: 'catalog:'
+        version: 4.2.2
       vite:
         specifier: npm:@voidzero-dev/vite-plus-core@8.4.2000
         version: '@voidzero-dev/vite-plus-core@8.4.2000(@types/node@25.9.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)'

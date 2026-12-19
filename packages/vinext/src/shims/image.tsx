@@ -19,6 +19,7 @@
 import React, { forwardRef, useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as ReactDOM from "react-dom";
 import { Image as UnpicImage } from "@unpic/react";
+import { getProviderForUrl, getTransformerForCdn } from "unpic";
 import type {
   ImageLoader,
   ImageProps as UpstreamImageProps,
@@ -116,6 +117,14 @@ function withoutUnpicStyles(style: React.CSSProperties): React.CSSProperties {
     if (!(key in result)) result[key] = undefined;
   }
   return result;
+}
+
+/**
+ * Whether @unpic/react transforms `src`: the CDN check of `transformProps` in
+ * @unpic/core. For any other URL it passes its props through to the `<img>`.
+ */
+function isUnpicTransformed(src: string): boolean {
+  return getTransformerForCdn(getProviderForUrl(src)) !== undefined;
 }
 
 export { getImageProps, imageOptimizationUrl } from "./image-props.js";
@@ -534,6 +543,35 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           fetchPriority={priorityFetchPriority}
           decoding="async"
           sizes={imageSizes}
+          className={className}
+          onLoad={handleLoad}
+          onError={handleError}
+          style={imageStyle(blurStyle)}
+          {...rest}
+          data-nimg={nimg}
+        />
+      );
+    }
+    // A legacy image on a host Unpic doesn't transform renders a plain <img>:
+    // Unpic would pass its width, height, layout and breakpoints through as
+    // attributes, which Next.js's legacy <img> never has. Without a size, the
+    // image takes the fallback below, as it would without this check.
+    if (legacyLayout && imgWidth && imgHeight && !isUnpicTransformed(src)) {
+      preloadImageResource({
+        shouldPreload,
+        src,
+        sizes,
+        fetchPriority: priorityFetchPriority,
+      });
+      return (
+        <img
+          ref={mergedRef}
+          src={src}
+          alt={alt}
+          loading={imageLoading}
+          fetchPriority={priorityFetchPriority}
+          decoding="async"
+          sizes={sizes}
           className={className}
           onLoad={handleLoad}
           onError={handleError}

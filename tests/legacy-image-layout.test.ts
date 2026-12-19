@@ -139,16 +139,25 @@ describe("next/legacy/image layout markup matches Next.js", () => {
     expect(images(html).map((tag) => attr(tag, "style"))).toEqual([expected, expected]);
   });
 
-  // example.com is no CDN Unpic knows, so Unpic passes its props through to
-  // the <img> untransformed.
-  it("renders a remote image with the legacy markup", () => {
+  // example.com is no CDN Unpic knows. Unpic would pass its props through to
+  // the <img>, so the image renders without it, with the attributes of
+  // Next.js's legacy <img> (no width, height, layout or breakpoints).
+  it("renders a remote image on a host Unpic doesn't know with the legacy markup", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const [image] = images(render({ src: "https://example.com/photo.jpg", loading: "eager" }));
-      expect(attr(image, "data-nimg")).toBe("intrinsic");
-      expect(attr(image, "style")).toBe(LAYOUT_STYLE);
-      expect(image).not.toContain("unstyled");
+      for (const layout of ["intrinsic", "fixed", "responsive"] as const) {
+        const [image] = images(
+          render({ src: "https://example.com/photo.jpg", layout, loading: "eager" }),
+        );
+        expect(image).toBe(
+          `<img src="https://example.com/photo.jpg" alt="Photo" loading="eager" decoding="async" style="${LAYOUT_STYLE}" data-nimg="${layout}"/>`,
+        );
+      }
+      const [sized] = images(
+        render({ src: "https://example.com/photo.jpg", layout: "responsive", sizes: "50vw" }),
+      );
+      expect(attr(sized, "sizes")).toBe("50vw");
       expect(error).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
