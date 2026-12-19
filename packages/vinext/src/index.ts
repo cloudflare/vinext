@@ -2597,9 +2597,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     };
     const addEntry = (filePath: string | null | undefined, metadata = false): string | null => {
       if (!filePath) return null;
-      const page = fileMatcher.stripExtension(
-        canonicalizePageTransformPath(filePath).slice(canonicalAppDir.length),
-      );
+      // Next's createPagesMapping decodes `%5F` to `_` in the page key.
+      const page = fileMatcher
+        .stripExtension(canonicalizePageTransformPath(filePath).slice(canonicalAppDir.length))
+        .replace(/%5F/g, "_");
       add(filePath, page, metadata);
       return page;
     };

@@ -247,6 +247,22 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // Next.js decodes `%5F` to `_` in the page key it analyses
+  // (createPagesMapping in packages/next/src/build/route-discovery.ts).
+  it("names a route under a %5F folder with its underscore", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/_escaped`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "allow-runtime" on "/_escaped", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // Next.js's extractExportedConstValue extracts a RegExp literal
   // (packages/next/src/build/analysis/extract-const-value.ts), so the schema
   // rejects it, formatted with JSON.stringify.
