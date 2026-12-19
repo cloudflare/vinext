@@ -119,6 +119,48 @@ function createDynamicUsageState(): {
 }
 
 describe("app route handler execution helpers", () => {
+  // A route pattern keeps decoded static segments, which a header value can't
+  // hold, so the build's handler marker is percent-encoded.
+  it("names a non-Latin-1 route pattern in the build prerender marker", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const dynamicUsage = createDynamicUsageState();
+      const response = await executeAppRouteHandler({
+        buildPageCacheTags: (pathname) => [pathname],
+        cleanPathname: "/日本",
+        clearRequestContext() {},
+        consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+        executionContext: null,
+        getAndClearPendingCookies: () => [],
+        getCollectedFetchTags: () => [],
+        getDraftModeCookieHeader: () => null,
+        handler: { dynamic: "force-static" },
+        handlerFn: () => new Response("japan"),
+        isAutoHead: false,
+        isProduction: true,
+        isrRouteKey: (pathname) => "route:" + pathname,
+        async isrSet() {},
+        markDynamicUsage: dynamicUsage.markDynamicUsage,
+        method: "GET",
+        middlewareContext: { headers: null, status: null },
+        params: {},
+        reportRequestError() {},
+        request: new Request("https://example.com/%E6%97%A5%E6%9C%AC"),
+        revalidateSeconds: null,
+        routePattern: "/日本",
+        setHeadersAccessPhase: () => "render",
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-vinext-prerender-route-handler")).toBe(
+        encodeURIComponent("/日本"),
+      );
+      await expect(response.text()).resolves.toBe("japan");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("runs route handlers with tracked requests and returns dynamic usage", async () => {
     const dynamicUsage = createDynamicUsageState();
     let receivedParams: Record<string, string | string[]> | null = null;

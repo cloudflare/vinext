@@ -67,6 +67,7 @@ import {
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  encodePrerenderRouteHandlerMarker,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -2204,7 +2205,8 @@ export async function prerenderApp({
           // write only what this route's handler answered; another answer
           // leaves the handler unwritten, as before Route Handlers exported.
           const answeredByHandler =
-            response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) === routePattern;
+            response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) ===
+            encodePrerenderRouteHandlerMarker(routePattern);
           if (
             !answeredByHandler ||
             (response.status >= 400 && response.status !== 404) ||

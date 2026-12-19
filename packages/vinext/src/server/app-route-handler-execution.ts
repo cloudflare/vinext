@@ -36,6 +36,7 @@ import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js"
 import {
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+  encodePrerenderRouteHandlerMarker,
 } from "./headers.js";
 import {
   applyRouteHandlerMiddlewareContext,
@@ -691,7 +692,11 @@ async function executeAppRouteHandlerImpl(
       Boolean(
         options.handler.dynamic === "force-dynamic" ||
         dynamicUsedInHandler ||
-        requestCacheabilityVeto,
+        requestCacheabilityVeto ||
+        // Next.js's draftMode().enable()/disable() throws DynamicServerError
+        // in a build prerender, even under force-static.
+        // Ported from Next.js: packages/next/src/server/request/draft-mode.ts
+        handlerDraftCookie != null,
       );
     if (applyNeverCache || isBuildPrerender()) {
       const headers = new Headers(finalized.headers);
@@ -701,7 +706,10 @@ async function executeAppRouteHandlerImpl(
       // and rewrites never replace its body. Name the handler that answered,
       // so the build can tell its response from a custom route's.
       if (isBuildPrerender()) {
-        headers.set(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER, options.routePattern);
+        headers.set(
+          VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+          encodePrerenderRouteHandlerMarker(options.routePattern),
+        );
       }
       finalized = new Response(finalized.body, {
         headers,
@@ -755,8 +763,11 @@ async function executeAppRouteHandlerImpl(
       const markSpecialResponse = (specialResponse: Response): Response => {
         if (!isBuildPrerender()) return specialResponse;
         const headers = new Headers(specialResponse.headers);
-        headers.set(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER, options.routePattern);
-        if (dynamicUsedBeforeSpecialError || prerenderReadingBody) {
+        headers.set(
+          VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+          encodePrerenderRouteHandlerMarker(options.routePattern),
+        );
+        if (dynamicUsedBeforeSpecialError || prerenderReadingBody || handlerDraftCookie != null) {
           applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
         }
         return new Response(specialResponse.body, {

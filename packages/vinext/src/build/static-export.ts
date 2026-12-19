@@ -72,9 +72,14 @@ function toStaticExportResult(
       // `files` counts .html output artifacts, so auxiliary files such as
       // trailing-slash 404/index.html can make files.length exceed pageCount.
       result.pageCount++;
-      // Only add .html files (not .json or .rsc) from route entries.
+      // Only add .html files (not .json or .rsc) from page entries. A Route
+      // Handler's file is its whole artifact, with no extension.
       // Static metadata files are route-adjacent assets and are appended below.
-      result.files.push(...r.outputFiles.filter((f) => f.endsWith(".html")));
+      result.files.push(
+        ...(r.router === "route"
+          ? r.outputFiles
+          : r.outputFiles.filter((f) => f.endsWith(".html"))),
+      );
     } else if (r.status === "skipped") {
       if (r.reason === "api") {
         result.warnings.push(

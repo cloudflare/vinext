@@ -115,6 +115,8 @@ describe("static export: Route Handlers", () => {
     "/api/stream-headers",
     // Calls redirect() only when its body stream is pulled.
     "/api/stream-redirect",
+    // Enables draft mode under force-static.
+    "/api/draft-mode",
   ])("writes no file for %s, which is dynamic", async (route) => {
     await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
