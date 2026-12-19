@@ -1445,27 +1445,49 @@ function discoverSlotSubRoutes(
       ];
 
       // Build parallel slots for this sub-route: matching slots get the sub-page,
-      // non-matching slots get null pagePath (rendering falls back to defaultPath)
+      // the others a page that covers it or null pagePath (rendering falls back
+      // to defaultPath)
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
         const slotPage = slotPages.get(slot.key);
-        const subPage = slotPage?.pagePath;
-        const configLayoutPaths = findSlotConfigLayoutPaths(
-          slot.ownerDir,
-          subPage ?? null,
-          matcher,
-        );
+        if (!slotPage) {
+          // A slot with no page at exactly this sub-path matches it as it
+          // would a real route here: through a sub-page that covers the URL
+          // below the slot's owner, such as a catch-all. Next.js adds those
+          // catch-alls to every matcher below their base path
+          // (normalize-catchall-routes.ts), whether the slot is an ancestor's
+          // (@sidebar/[...slug] for content/@left/[...slug], from
+          // test/e2e/app-dir/explicit-parallel-route-children-detection) or a
+          // sibling of the slot that made this route (@catchall/[...slug] for
+          // @specific/foo, from test/e2e/app-dir/parallel-routes-pruned-matchers).
+          const ownerToParent = path
+            .relative(path.dirname(slot.ownerDir), parentPageDir)
+            .split(path.sep)
+            .filter(Boolean);
+          const ownerSegments = parentRoute.routeSegments.slice(
+            0,
+            parentRoute.routeSegments.length - ownerToParent.length,
+          );
+          return inheritSlotFromMirror(
+            slot,
+            ownerSegments,
+            [...ownerToParent, ...rawSegments],
+            matcher,
+          );
+        }
+        const subPage = slotPage.pagePath;
+        const configLayoutPaths = findSlotConfigLayoutPaths(slot.ownerDir, subPage, matcher);
         return withSlotLoadingEntries(
           {
             ...slot,
-            pagePath: subPage || null,
+            pagePath: subPage,
             configLayoutPaths,
             configLayoutTreePositions: findSlotConfigLayoutTreePositions(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
+            routeSegments: toSlotRouteSegments(slotPage.rawSegments),
           },
-          subPage ?? null,
+          subPage,
           matcher,
         );
       });
@@ -2396,47 +2418,68 @@ function discoverInheritedParallelSlots(
         // default.tsx when no mirror exists. The mirror search also accepts
         // pattern-compatible matches (e.g. slot's [name] for route's [id]) so
         // the runtime can extract slot-specific params via slotPatternParts.
-        const mirror = findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher);
+        const inheritedSlot = inheritSlotFromMirror(
+          { ...slot, layoutIndex: slotLayoutIdx },
+          segments.slice(0, segmentIndex),
+          segmentsBelow,
+          matcher,
+        );
         const isNestedOnlySlot =
           !slot.hasPage && !slot.defaultPath && slot.interceptingRoutes.length === 0;
-        if (isNestedOnlySlot && !mirror) continue;
-        let slotPatternParts: string[] | undefined;
-        let slotParamNames: string[] | undefined;
-        if (mirror) {
-          const ownerSegments = segments.slice(0, segmentIndex);
-          const ownerUrl = convertSegmentsToRouteParts([...ownerSegments]);
-          slotPatternParts = [...(ownerUrl?.urlSegments ?? []), ...mirror.slotUrlSegments];
-          slotParamNames = [...(ownerUrl?.params ?? []), ...mirror.slotParamNames];
-        }
-        const configLayoutPaths = findSlotConfigLayoutPaths(
-          slot.ownerDir,
-          mirror?.pagePath ?? null,
-          matcher,
-        );
-        const inheritedSlot = withSlotLoadingEntries(
-          {
-            ...slot,
-            pagePath: mirror?.pagePath ?? null,
-            configLayoutPaths,
-            configLayoutTreePositions: findSlotConfigLayoutTreePositions(
-              slot.ownerDir,
-              configLayoutPaths,
-            ),
-            layoutIndex: slotLayoutIdx,
-            routeSegments: mirror ? toSlotRouteSegments(mirror.segments) : null,
-            slotPatternParts,
-            slotParamNames,
-            // defaultPath, loadingPath, errorPath, interceptingRoutes remain
-          },
-          mirror?.pagePath ?? null,
-          matcher,
-        );
+        if (isNestedOnlySlot && !inheritedSlot.pagePath) continue;
         slotMap.set(slot.key, inheritedSlot);
       }
     }
   }
 
   return Array.from(slotMap.values());
+}
+
+/**
+ * An ancestor's slot as a descendant route inherits it: the slot's page is the
+ * sub-page that mirrors the route's segments below the slot's owner
+ * (`findMirroredSlotPage`), or none, so it renders its default. The slot's own
+ * root page belongs to the owner's route, never the descendant's.
+ *
+ * `ownerSegments` are the route's raw segments down to the directory that
+ * owns the slot, and `segmentsBelow` the rest of them.
+ */
+function inheritSlotFromMirror(
+  slot: AppRouteGraphParallelSlot,
+  ownerSegments: readonly string[],
+  segmentsBelow: readonly string[],
+  matcher: ValidFileMatcher,
+): AppRouteGraphParallelSlot {
+  const mirror = findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher);
+  let slotPatternParts: string[] | undefined;
+  let slotParamNames: string[] | undefined;
+  if (mirror) {
+    const ownerUrl = convertSegmentsToRouteParts(ownerSegments);
+    slotPatternParts = [...(ownerUrl?.urlSegments ?? []), ...mirror.slotUrlSegments];
+    slotParamNames = [...(ownerUrl?.params ?? []), ...mirror.slotParamNames];
+  }
+  const configLayoutPaths = findSlotConfigLayoutPaths(
+    slot.ownerDir,
+    mirror?.pagePath ?? null,
+    matcher,
+  );
+  return withSlotLoadingEntries(
+    {
+      ...slot,
+      pagePath: mirror?.pagePath ?? null,
+      configLayoutPaths,
+      configLayoutTreePositions: findSlotConfigLayoutTreePositions(
+        slot.ownerDir,
+        configLayoutPaths,
+      ),
+      routeSegments: mirror ? toSlotRouteSegments(mirror.segments) : null,
+      slotPatternParts,
+      slotParamNames,
+      // defaultPath, loadingPath, errorPath, interceptingRoutes remain
+    },
+    mirror?.pagePath ?? null,
+    matcher,
+  );
 }
 
 /**

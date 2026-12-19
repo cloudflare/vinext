@@ -811,6 +811,56 @@ describe("App Router route graph builder", () => {
     });
   });
 
+  // Ported from Next.js:
+  // test/e2e/app-dir/explicit-parallel-route-children-detection
+  // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/explicit-parallel-route-children-detection
+  describe("ancestor slots on a synthetic slot sub-route", () => {
+    const appDir = path.resolve(import.meta.dirname, "fixtures/app-explicit-parallel-children/app");
+
+    it("mirrors an ancestor slot's catch-all for a route made from a child layout's slots", async () => {
+      // /nested/content/:slug+ only exists through content/@left and
+      // content/@right. The /nested/@sidebar catch-all covers it too.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const route = findRoute(graph.routes, "/nested/content/:slug+");
+      const slot = (name: string) =>
+        route.parallelSlots.find((candidate) => candidate.name === name);
+      expect(slot("left")?.pagePath).toBe(
+        canonical(appDir, "nested/content/@left/[...slug]/page.tsx"),
+      );
+      expect(slot("right")?.pagePath).toBe(
+        canonical(appDir, "nested/content/@right/[...slug]/page.tsx"),
+      );
+      expect(slot("sidebar")).toMatchObject({
+        pagePath: canonical(appDir, "nested/@sidebar/[...slug]/page.tsx"),
+        routeSegments: ["[...slug]"],
+        // The sidebar's own slug is everything below /nested.
+        slotPatternParts: ["nested", ":slug+"],
+        slotParamNames: ["slug"],
+      });
+    });
+
+    // Ported from Next.js:
+    // test/e2e/app-dir/parallel-routes-pruned-matchers ("keeps a named-only matcher when every declared slot matches")
+    // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers/app/named-catchall
+    it("mirrors a sibling slot's catch-all for a route made from another slot's page", async () => {
+      // /named-catchall/foo only exists through @specific/foo. The sibling
+      // @catchall catch-all covers it.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const route = findRoute(graph.routes, "/named-catchall/foo");
+      expect(route.parallelSlots.find((slot) => slot.name === "specific")?.pagePath).toBe(
+        canonical(appDir, "named-catchall/@specific/foo/page.tsx"),
+      );
+      expect(route.parallelSlots.find((slot) => slot.name === "catchall")).toMatchObject({
+        pagePath: canonical(appDir, "named-catchall/@catchall/[...slug]/page.tsx"),
+        routeSegments: ["[...slug]"],
+        slotPatternParts: ["named-catchall", ":slug+"],
+        slotParamNames: ["slug"],
+      });
+    });
+  });
+
   // Regression for https://github.com/cloudflare/vinext/issues/1535
   // Ported from Next.js: test/e2e/app-dir/parallel-routes-catchall/
   // ("should match correctly when defining an explicit slot but no page").
