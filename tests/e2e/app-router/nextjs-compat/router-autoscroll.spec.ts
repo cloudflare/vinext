@@ -91,10 +91,10 @@ async function expectActiveElementId(page: Page, id: string) {
   await expect.poll(() => page.evaluate(() => document.activeElement?.id ?? null)).toBe(id);
 }
 
-async function expectActiveElementTestId(page: Page, testId: string) {
-  await expect
-    .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? null))
-    .toBe(testId);
+// Next.js' App Router scroll handler leaves focus untouched after a navigation,
+// so a programmatic router.push() keeps focus on the document body.
+async function expectFocusOnBody(page: Page) {
+  await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
 }
 
 async function expectActiveElementHref(page: Page, href: string) {
@@ -277,9 +277,7 @@ test.describe("Next.js compat: App Router autoscroll", () => {
     ["fixed", "position: fixed"],
     ["sticky", "position: sticky"],
   ] as const) {
-    test(`skips first child ${label} and targets the first renderable sibling`, async ({
-      page,
-    }) => {
+    test(`scrolls to the top of the layout when the first child is ${label}`, async ({ page }) => {
       await page.goto(`${ROUTE_BASE}`);
       await waitForControls(page);
 
@@ -289,7 +287,7 @@ test.describe("Next.js compat: App Router autoscroll", () => {
         `Selected target: ${kind}`,
       );
       await expectScroll(page, { x: 1000, y: 0 });
-      await expectActiveElementTestId(page, "selected-scroll-target");
+      await expectFocusOnBody(page);
     });
   }
 
@@ -363,26 +361,24 @@ test.describe("Next.js compat: App Router autoscroll", () => {
 
   // Ported from Next.js:
   // test/e2e/app-dir/navigation-focus/navigation-focus.test.ts
-  test("focuses the interactive navigated segment", async ({ page }) => {
+  test("keeps focus on the source link for an interactive segment", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}`);
     await waitForControls(page);
 
-    await push(page, "/nextjs-compat/router-autoscroll/focus-target");
+    await page.locator("#to-interactive-segment").click();
     await expect(page.locator('[data-testid="segment-container"]')).toBeVisible();
-    await expect
-      .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? null))
-      .toBe("segment-container");
+    await expectActiveElementHref(page, "/nextjs-compat/router-autoscroll/focus-target");
   });
 
   // Ported from Next.js:
   // test/e2e/app-dir/navigation-focus/navigation-focus.test.ts
-  test("focuses a scrollable navigated segment", async ({ page }) => {
+  test("keeps focus on the source link for a scrollable segment", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}`);
     await waitForControls(page);
 
     await page.locator("#to-scrollable-segment").click();
     await expect(page.locator('[data-testid="segment-container"]')).toBeVisible();
-    await expectActiveElementTestId(page, "segment-container");
+    await expectActiveElementHref(page, "/nextjs-compat/router-autoscroll/scrollable-segment");
   });
 
   // Ported from Next.js:
@@ -425,18 +421,23 @@ test.describe("Next.js compat: App Router autoscroll", () => {
     await expectActiveElementHref(page, "#section-1");
   });
 
-  // Ported from Next.js:
-  // test/e2e/app-dir/navigation/navigation.test.ts
-  test("falls back to the navigated segment for a missing cross-route fragment", async ({
-    page,
-  }) => {
+  // Next.js' InnerScrollHandler drops the scroll intent when the leaf segment
+  // has no rendered hash target, rather than scrolling to the route content:
+  // packages/next/src/client/components/layout-router.tsx
+  test("drops the scroll intent for a missing cross-route fragment", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}`);
     await waitForControls(page);
+    // Keep the document tall enough after navigating, so the browser does not
+    // clamp the scroll position itself.
+    await page.evaluate(() => {
+      document.body.style.minHeight = "20000px";
+    });
     await scrollTo(page, { x: 0, y: 500 });
 
     await push(page, "/nextjs-compat/router-autoscroll/uri-fragments#missing");
     await expect(page).toHaveURL(`${ROUTE_BASE}/uri-fragments#missing`);
-    await expectScroll(page, { x: 0, y: 0 });
+    await expect(page.locator("#section-1")).toBeVisible();
+    await expectScroll(page, { x: 0, y: 500 });
   });
 
   // Ported from Next.js:
@@ -454,13 +455,20 @@ test.describe("Next.js compat: App Router autoscroll", () => {
     await expectScroll(page, { x: 0, y: 0 });
   });
 
-  test("uses the next HTML sibling for a non-HTML hash target", async ({ page }) => {
+  // Next.js' InnerScrollHandler scrolls any rendered hash target into view,
+  // HTML or not, and leaves focus untouched:
+  // packages/next/src/client/components/layout-router.tsx
+  test("scrolls a non-HTML hash target into view without moving focus", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}`);
     await waitForControls(page);
 
     await push(page, "/nextjs-compat/router-autoscroll/uri-fragments#svg-target");
     await expect(page).toHaveURL(`${ROUTE_BASE}/uri-fragments#svg-target`);
-    await expectActiveElementId(page, "after-svg-target");
+    await expect
+      .poll(() => page.locator("article").evaluate((article) => article.scrollTop))
+      .toBeGreaterThan(0);
+    await expect(page.locator("#svg-target")).toBeInViewport();
+    await expectFocusOnBody(page);
   });
 
   // Ported from Next.js:
@@ -479,17 +487,15 @@ test.describe("Next.js compat: App Router autoscroll", () => {
     await expectScroll(page, { x: 0, y: 0 });
   });
 
-  test("allows native focus scrolling after focusing the navigated segment", async ({ page }) => {
+  test("does not focus an interactive segment or reset horizontal scroll", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}/0/0/10000/10000/page1`);
     await waitForControls(page);
 
     await scrollTo(page, { x: 1000, y: 1000 });
     await push(page, "/nextjs-compat/router-autoscroll/focus-target");
     await expect(page.locator('[data-testid="segment-container"]')).toHaveCount(1);
-    await expect
-      .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? null))
-      .toBe("segment-container");
-    await expectScroll(page, { x: 0, y: 0 });
+    await expectScroll(page, { x: 1000, y: 0 });
+    await expectFocusOnBody(page);
   });
 
   // Ported from Next.js:
@@ -522,11 +528,11 @@ test.describe("Next.js compat: App Router autoscroll", () => {
 
     await expect(page.locator('[data-testid="race-target"]')).toHaveText("Race target c");
     await expectScroll(page, { x: 1000, y: 0 });
-    await expectActiveElementTestId(page, "race-target");
+    await expectFocusOnBody(page);
 
     await expect.poll(() => page.url(), { timeout: 1500 }).toBe(`${ROUTE_BASE}/race/c`);
     await expect(page.locator('[data-testid="race-target"]')).toHaveText("Race target c");
     await expectScroll(page, { x: 1000, y: 0 });
-    await expectActiveElementTestId(page, "race-target");
+    await expectFocusOnBody(page);
   });
 });

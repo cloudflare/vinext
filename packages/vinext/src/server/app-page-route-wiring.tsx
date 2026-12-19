@@ -2174,7 +2174,7 @@ export function buildAppPageElements<
 
   if (isPrefetchLoadingShell) {
     // A prefetch loading shell is a cached payload, not a committed navigation,
-    // so it intentionally does not mount AppRouterScrollTarget — the scroll/focus
+    // so it intentionally does not mount AppRouterScrollTarget — the scroll
     // effect belongs to the real render that replaces this shell (handled in the
     // else branch below).
     if (prefetchLoadingComponent === null) {
@@ -2220,8 +2220,8 @@ export function buildAppPageElements<
       );
     }
 
-    // Mount the scroll/focus target *outside* the loading Suspense so it does
-    // not suspend with the page content. Next.js places ScrollAndMaybeFocusHandler
+    // Mount the scroll target *outside* the loading Suspense so it does
+    // not suspend with the page content. Next.js places its ScrollHandler
     // above the LoadingBoundary for the same reason: the handler must stay
     // committed while the loading.js fallback renders, so the default-navigation
     // scroll fires against the loading boundary's DOM (`should apply scroll when

@@ -1,53 +1,39 @@
 "use client";
 
+/// <reference types="react/canary" />
+/// <reference types="react-dom/canary" />
+
 import * as React from "react";
-import * as ReactDOM from "react-dom";
 import {
   consumeAppRouterScrollIntent,
   getPendingAppRouterScrollIntent,
-  markAppRouterScrollIntentHeadHoisted,
 } from "./app-router-scroll-state.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
 import { decodeHashFragment } from "./hash-scroll.js";
 
 const AppRouterScrollCommitContext = React.createContext<number | null>(null);
-const reactDomInternalsKey = "__DOM_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE";
-const rectProperties = ["bottom", "height", "left", "right", "top", "width", "x", "y"] as const;
 
-function readFindDOMNode(): ((instance: React.ReactInstance | null | undefined) => unknown) | null {
-  const internals = Reflect.get(ReactDOM, reactDomInternalsKey);
-  if (typeof internals !== "object" || internals === null) {
-    return null;
-  }
+// Ported from Next.js (InnerScrollHandler and its helpers):
+// packages/next/src/client/components/layout-router.tsx
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/layout-router.tsx
+//
+// vercel/next.js#95602 removed the legacy findDOMNode-based handler
+// (InnerScrollAndFocusHandlerOld). The Fragment-ref handler below is the only
+// App Router scroll handler in Next.js: it measures the route content through
+// a Fragment ref, skips nothing by position, and leaves focus untouched.
 
-  const findDOMNode = Reflect.get(internals, "findDOMNode");
-  return typeof findDOMNode === "function" ? findDOMNode : null;
-}
+type ScrollTargetState = "no-client-rects" | "in-viewport" | "out-of-viewport";
 
-function findDOMNode(instance: React.ReactInstance | null | undefined): Element | Text | null {
-  if (typeof window === "undefined") return null;
-
-  const findDOMNodeImpl = readFindDOMNode();
-  if (!findDOMNodeImpl) return null;
-
-  const node = findDOMNodeImpl(instance);
-  return node instanceof Element || node instanceof Text ? node : null;
-}
-
-function shouldSkipElement(element: HTMLElement): boolean {
-  const position = getComputedStyle(element).position;
-  if (position === "fixed" || position === "sticky") {
-    return true;
-  }
-
-  const rect = element.getBoundingClientRect();
-  return rectProperties.every((property) => rect[property] === 0);
-}
-
-function topOfElementInViewport(element: HTMLElement, viewportHeight: number): boolean {
-  const rects = element.getClientRects();
+/**
+ * Check where the top edge of the route content is relative to the viewport.
+ */
+function getScrollTargetState(
+  instance: React.FragmentInstance,
+  viewportHeight: number,
+): ScrollTargetState {
+  const rects = instance.getClientRects();
   if (rects.length === 0) {
-    return false;
+    return "no-client-rects";
   }
 
   let elementTop = Number.POSITIVE_INFINITY;
@@ -57,147 +43,142 @@ function topOfElementInViewport(element: HTMLElement, viewportHeight: number): b
     }
   }
 
-  return elementTop >= 0 && elementTop <= viewportHeight;
+  return elementTop >= 0 && elementTop <= viewportHeight ? "in-viewport" : "out-of-viewport";
 }
 
-function getHashFragmentDomNode(hash: string): Element | null {
-  const fragment = decodeHashFragment(hash.startsWith("#") ? hash.slice(1) : hash);
-  if (fragment === "top") {
+function isRenderedHashTarget(element: Element): boolean {
+  // A segment kept in a hidden <Activity> is `display: none`. Prefer
+  // `checkVisibility()` so empty inline anchors (`<a id="section" />`) still
+  // match while hidden subtrees are skipped.
+  if (typeof element.checkVisibility === "function") {
+    return element.checkVisibility();
+  }
+  return element.getClientRects().length > 0;
+}
+
+/**
+ * Find the rendered DOM node for a decoded hash fragment: `top` is the top of
+ * the page, otherwise the first rendered element with that id, then the first
+ * rendered element with that name.
+ */
+function getHashFragmentDomNode(hashFragment: string): Element | null {
+  if (hashFragment === "top") {
     return document.body;
   }
 
-  return document.getElementById(fragment) ?? document.getElementsByName(fragment)[0] ?? null;
-}
-
-function isInDocumentHead(node: Element | Text): boolean {
-  const head = node.ownerDocument?.head;
-  return head != null && head.contains(node);
-}
-
-type NextScrollTarget = { kind: "element"; element: HTMLElement } | null;
-
-function findNextScrollTarget(node: Element | Text | null): NextScrollTarget {
-  if (!(node instanceof Element)) {
-    return null;
-  }
-
-  if (isInDocumentHead(node)) {
-    return null;
-  }
-
-  let target: Element = node;
-  while (!(target instanceof HTMLElement) || shouldSkipElement(target)) {
-    if (target.nextElementSibling === null) {
-      return null;
+  const byId = document.getElementById(hashFragment);
+  if (byId !== null) {
+    if (isRenderedHashTarget(byId)) {
+      return byId;
     }
-    target = target.nextElementSibling;
-  }
-
-  return { kind: "element", element: target };
-}
-
-function scrollToElement(target: HTMLElement, hash: string | null): void {
-  if (hash !== null) {
-    target.scrollIntoView({ behavior: "auto" });
-    return;
-  }
-
-  const htmlElement = document.documentElement;
-  const viewportHeight = htmlElement.clientHeight;
-
-  if (topOfElementInViewport(target, viewportHeight)) {
-    return;
-  }
-
-  htmlElement.scrollTop = 0;
-
-  if (!topOfElementInViewport(target, viewportHeight)) {
-    target.scrollIntoView({ behavior: "auto", block: "start", inline: "nearest" });
-  }
-}
-
-// The inner component must stay a class: findDOMNode() needs a mounted
-// class instance to locate the first DOM node rendered by the children
-// without introducing a wrapper element. The outer AppRouterScrollTarget
-// function component reads context and delegates here; only the inner
-// class retains wrapperless targeting.
-export class AppRouterScrollTargetInner extends React.Component<{
-  children: React.ReactNode;
-  commitId: number | null;
-}> {
-  scheduledCommitId: number | null = null;
-
-  schedulePotentialScroll = () => {
-    const commitId = this.props.commitId;
-    this.scheduledCommitId = commitId;
-    queueMicrotask(() => {
-      if (this.scheduledCommitId !== commitId) return;
-      this.handlePotentialScroll();
-    });
-  };
-
-  handlePotentialScroll = () => {
-    const intent = getPendingAppRouterScrollIntent();
-    if (intent === null) return;
-    if (this.props.commitId === null || intent.commitId !== this.props.commitId) return;
-
-    let node: Element | Text | null;
-    if (intent.hash !== null) {
-      node = getHashFragmentDomNode(intent.hash);
-    } else {
-      node = null;
-    }
-    if (node === null) {
-      // oxlint-disable-next-line react/no-find-dom-node -- Next's default App Router scroll handler targets wrapperless route content after commit.
-      node = findDOMNode(this);
-
-      const headElement = node instanceof Element ? node : node?.parentElement;
-      if (
-        node !== null &&
-        headElement != null &&
-        isInDocumentHead(node) &&
-        !intent.headElements?.has(headElement)
-      ) {
-        // React hoisted this navigation's first route DOM node into <head>
-        // (e.g. a newly introduced precedence-ordered stylesheet rendered as
-        // the page's first child). Next's old App Router scroll handler walks
-        // the head siblings, finds nothing scrollable, and gives up without
-        // scrolling. A stylesheet that was already present before navigation
-        // is not the target route's newly hoisted child, so let the document-top
-        // fallback handle that case.
-        markAppRouterScrollIntentHeadHoisted(intent, this.props.commitId);
-        return;
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      const matches = document.querySelectorAll(`#${CSS.escape(hashFragment)}`);
+      for (const match of matches) {
+        if (isRenderedHashTarget(match)) {
+          return match;
+        }
       }
     }
+  }
 
-    const next = findNextScrollTarget(node);
-    if (next === null) return;
-    const target = next.element;
+  for (const match of document.getElementsByName(hashFragment)) {
+    if (isRenderedHashTarget(match)) {
+      return match;
+    }
+  }
 
-    const consumed = consumeAppRouterScrollIntent(intent, this.props.commitId);
-    if (consumed === null) return;
+  return null;
+}
 
-    disableSmoothScrollDuringRouteTransition(() => {
-      scrollToElement(target, consumed.hash);
+function handlePotentialScroll(
+  instance: React.FragmentInstance | null,
+  commitId: number | null,
+): void {
+  const intent = getPendingAppRouterScrollIntent();
+  if (intent === null) return;
+  if (commitId === null || intent.commitId !== commitId) return;
+
+  const hashFragment =
+    intent.hash === null
+      ? ""
+      : decodeHashFragment(intent.hash.startsWith("#") ? intent.hash.slice(1) : intent.hash);
+
+  if (hashFragment !== "") {
+    const hashTarget = getHashFragmentDomNode(hashFragment);
+    // This target wraps the page segment, which is Next.js' leaf segment. When
+    // no rendered hash target exists there, Next.js drops the scroll intent
+    // instead of falling back to the route content.
+    if (consumeAppRouterScrollIntent(intent, commitId) === null) return;
+    if (hashTarget !== null) {
+      disableSmoothScrollDuringRouteTransition(() => {
+        hashTarget.scrollIntoView();
+      });
+    }
+    return;
+  }
+
+  if (instance === null) return;
+
+  disableSmoothScrollDuringRouteTransition(() => {
+    const htmlElement = document.documentElement;
+    // Reading `clientHeight` forces a reflow, and it won't change here.
+    const viewportHeight = htmlElement.clientHeight;
+    const initialTargetState = getScrollTargetState(instance, viewportHeight);
+
+    // An empty Fragment is not a scroll target. Leave the intent pending so
+    // the post-navigation fallback in next/navigation handles it.
+    if (initialTargetState === "no-client-rects") {
+      return;
+    }
+
+    // Mark as scrolled so nothing else scrolls for this navigation. Like
+    // Next.js, focus is intentionally left untouched.
+    if (consumeAppRouterScrollIntent(intent, commitId) === null) return;
+
+    if (initialTargetState === "in-viewport") {
+      return;
+    }
+
+    // Scroll to the top of the document first. `scrollIntoView()` on <html>
+    // would also scroll horizontally, so only reset the vertical position.
+    htmlElement.scrollTop = 0;
+
+    if (getScrollTargetState(instance, viewportHeight) === "out-of-viewport") {
+      instance.scrollIntoView();
+    }
+  });
+}
+
+function AppRouterScrollTargetInner({
+  children,
+  commitId,
+}: {
+  children: React.ReactNode;
+  commitId: number | null;
+}) {
+  const childrenRef = React.useRef<React.FragmentInstance>(null);
+  const scheduledRef = React.useRef<object | null>(null);
+
+  // Runs on every commit, like Next.js. The scroll itself waits for a
+  // microtask so it runs once the whole navigation commit has been applied,
+  // and only for the latest commit this target saw.
+  React.useLayoutEffect(() => {
+    const scheduled = {};
+    scheduledRef.current = scheduled;
+    queueMicrotask(() => {
+      if (scheduledRef.current !== scheduled) return;
+      handlePotentialScroll(childrenRef.current, commitId);
     });
-    target.focus();
-  };
+  });
 
-  componentDidMount() {
-    this.schedulePotentialScroll();
-  }
+  React.useLayoutEffect(
+    () => () => {
+      scheduledRef.current = null;
+    },
+    [],
+  );
 
-  componentDidUpdate() {
-    this.schedulePotentialScroll();
-  }
-
-  componentWillUnmount() {
-    this.scheduledCommitId = null;
-  }
-
-  render() {
-    return this.props.children;
-  }
+  return <React.Fragment ref={childrenRef}>{children}</React.Fragment>;
 }
 
 export function AppRouterScrollCommitProvider({
