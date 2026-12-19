@@ -262,8 +262,12 @@ export function createRequireConditionResolutionPlugin(
       const failure = failedRequires.get(id);
       if (failure) {
         const code = failure.code ? `error.code = ${JSON.stringify(failure.code)};\n` : "";
+        // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
+        // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
+        const errorClass =
+          failure.code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
         return {
-          code: `const error = new Error(${JSON.stringify(failure.message)});\n${code}throw error;\n`,
+          code: `const error = new ${errorClass}(${JSON.stringify(failure.message)});\n${code}throw error;\n`,
           moduleType: "js",
         };
       }

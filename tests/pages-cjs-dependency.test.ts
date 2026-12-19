@@ -161,13 +161,19 @@ describe.each([
 
   it("lets a try around a require of an import-only package catch Node's error", () => {
     expect(html).toMatch(
-      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)? (<!-- -->)?style-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_IMPORT_NOT_DEFINED(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)?<\/p>/,
+      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)? (<!-- -->)?style-fallback(<!-- -->)? (<!-- -->)?TypeError:ERR_PACKAGE_IMPORT_NOT_DEFINED(<!-- -->)? (<!-- -->)?Error:ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)?<\/p>/,
+    );
+  });
+
+  it("converts a CommonJS file written with unicode-escaped identifiers", () => {
+    expect(html).toMatch(
+      /<p id="escaped-identifiers">escaped identifiers: (<!-- -->)?escaped<\/p>/,
     );
   });
 
   it("gives a converted module a require function, so feature detection takes Node's branch", () => {
     expect(html).toMatch(
-      /<p id="typeof-require">typeof require: (<!-- -->)?function(<!-- -->)? (<!-- -->)?require<\/p>/,
+      /<p id="typeof-require">typeof require: (<!-- -->)?function(<!-- -->)? (<!-- -->)?require(<!-- -->)? (<!-- -->)?function<\/p>/,
     );
   });
 

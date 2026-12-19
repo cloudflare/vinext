@@ -199,6 +199,7 @@ describe("vinext:require-condition-resolution", () => {
       message: 'No known conditions for "#internal" specifier in "dep" package',
       code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
       otherCode: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      errorClass: "TypeError",
     },
     {
       // `"#internal": "import-only"` resolves; the package it names then has
@@ -208,10 +209,11 @@ describe("vinext:require-condition-resolution", () => {
         '"." is not exported under the conditions ["node", "require"] from package /node_modules/import-only',
       code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
       otherCode: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+      errorClass: "Error",
     },
   ])(
-    "gives a failing # require through $name Node's $code",
-    async ({ message, code, otherCode }) => {
+    "gives a failing # require through $name Node's $code, as a $errorClass",
+    async ({ message, code, otherCode, errorClass }) => {
       const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) => {
         if (isRequire) throw new Error(message);
         return "/node_modules/dep/internal.js";
@@ -232,6 +234,9 @@ describe("vinext:require-condition-resolution", () => {
       const loaded = await loadTarget(plugin, JSON.parse(failureLiteral ?? '""') as string);
       expect(JSON.stringify(loaded)).toContain(code);
       expect(JSON.stringify(loaded)).not.toContain(otherCode);
+      expect(loaded).toMatchObject({
+        code: expect.stringContaining(`const error = new ${errorClass}(`),
+      });
     },
   );
 

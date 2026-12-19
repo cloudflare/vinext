@@ -27,6 +27,7 @@ import {
 } from "cjs-guarded-import-only";
 import hashbang from "cjs-hashbang";
 import typeofRequire from "cjs-typeof-require";
+import escapedIdentifiers from "cjs-escaped-identifiers";
 import { forms, dualForms } from "cjs-require-forms";
 import { linkedCondition } from "cjs-linked";
 import generatedNames from "cjs-generated-names";
@@ -75,8 +76,9 @@ export default function HomePage() {
         {guardedImportCode} {guardedAliasCode}
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
+      <p id="escaped-identifiers">escaped identifiers: {escapedIdentifiers.kind}</p>
       <p id="typeof-require">
-        typeof require: {typeofRequire.type} {typeofRequire.condition}
+        typeof require: {typeofRequire.type} {typeofRequire.condition} {typeofRequire.redeclared}
       </p>
       <p id="require-forms">require forms: {forms}</p>
       <p id="require-forms-dual">dual require forms: {dualForms}</p>

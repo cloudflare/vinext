@@ -97,21 +97,20 @@ export default module.exports;
 export { ${moduleExportsBinding} as "module.exports" };
 `;
 
-// The module's code runs in a function, as Node's CommonJS wrapper runs it:
-// its `exports` and `module` are parameters a `var` may redeclare, a
-// top-level `return` is legal, and top-level `this` is the exports object.
-// Async, so a top-level `require` can await its import in place.
-const WRAPPER_START = "await (async function (exports, module) {\n";
-const WRAPPER_END = "\n}).call(module.exports, module.exports, module);";
-
 // The `require` a converted module sees, so feature detection
 // (`typeof require === "function"`) takes the branch it takes under Node and
 // Next.js. Every `require()` the transform can turn into an import no longer
 // calls it. It throws only for one it can't (a non-literal specifier inside a
-// function), which can't load a module synchronously. Declared beside
-// `module`, outside the wrapper, so the module's own `require` binding, even
-// a `let`, shadows it.
-const REQUIRE_FACADE = `const require = function require(id) { throw new Error("Cannot require(" + JSON.stringify(id) + ") synchronously in Vite's module runner: vinext converts a require() inside a function to an import only when its specifier is a string literal."); };\n`;
+// function), which can't load a module synchronously.
+const REQUIRE_FACADE = `function require(id) { throw new Error("Cannot require(" + JSON.stringify(id) + ") synchronously in Vite's module runner: vinext converts a require() inside a function to an import only when its specifier is a string literal."); }`;
+
+// The module's code runs in a function, as Node's CommonJS wrapper runs it:
+// its `exports`, `require` and `module` are parameters a `var` may redeclare
+// (keeping their values), a top-level `return` is legal, and top-level `this`
+// is the exports object. Async, so a top-level `require` can await its import
+// in place.
+const WRAPPER_START = "await (async function (exports, require, module) {\n";
+const WRAPPER_END = `\n}).call(module.exports, module.exports, ${REQUIRE_FACADE}, module);`;
 
 // A hashbang comment runs to the first line terminator.
 const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
@@ -207,7 +206,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   };
   for (const statement of ast.body) visit(statement, true);
 
-  let prelude = `const module = { exports: {} };\n${REQUIRE_FACADE}var ${moduleExportsBinding} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n`;
+  let prelude = `const module = { exports: {} };\nvar ${moduleExportsBinding} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n`;
   if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.
@@ -244,7 +243,11 @@ export function createCommonJsModuleRunnerPlugin(options: {
     apply: "serve",
     applyToEnvironment: runsOnModuleRunner,
     transform: {
-      filter: { code: /\b(?:require|module|exports|this)\b/ },
+      // Every module vite-plugin-commonjs may see after it
+      // (COMMONJS_SYNTAX_CODE_FILTER) reaches the handler, so its entry in
+      // `converted` is set or cleared on each transform: `\u` admits
+      // identifiers written with unicode escapes (`\u006dodule.exports`).
+      filter: { code: { include: [/\b(?:require|module|exports|this)\b/, "\\u"] } },
       async handler(code, id) {
         options.converted.set(this.environment, id, false);
         // The dependency optimizer's output is ESM already.
