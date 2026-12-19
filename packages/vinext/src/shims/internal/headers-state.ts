@@ -223,12 +223,15 @@ type UseCacheGuardContext = {
   variant?: unknown;
   invalidDynamicUsageError?: unknown;
   requestCookies?: Map<string, string>;
+  requestHeaders?: Headers;
 };
 
 /** A "use cache: private" execution's context, as the request APIs read it. */
 export type PrivateUseCacheScope = {
   /** The request's cookies, copied when the invocation began. */
   requestCookies?: Map<string, string>;
+  /** The request's headers, as `headers()` reads them, taken with the cookies. */
+  requestHeaders?: Headers;
 };
 
 function _getGlobalCacheScopeStore(key: symbol): unknown {

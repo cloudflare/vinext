@@ -1,5 +1,9 @@
 import { createElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type {
+  CacheHandler,
+  CacheHandlerValue,
+} from "../packages/vinext/src/shims/cache-handler.js";
 
 vi.mock("@vitejs/plugin-rsc/react/rsc", () => {
   const encoder = new TextEncoder();
@@ -555,5 +559,107 @@ describe('"use cache" root-param entry generation', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("waits for a regeneration that takes the key after the one a read observed", async () => {
+    // A request observes regeneration P writing its key, and its read misses
+    // (P's redirect write evicted the entry). P settles, then regeneration Q
+    // takes the key and evicts the entry again. The request's re-read misses
+    // while Q writes: it must wait for Q, not run the function again.
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { setCacheHandler } = await import("../packages/vinext/src/shims/cache.js");
+    const { getRootParam, runWithRootParamsScope } =
+      await import("../packages/vinext/src/shims/root-params.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => (resolve = done));
+      return { promise, resolve };
+    };
+    let writeGate: ReturnType<typeof deferred> | undefined;
+    let writeStarted = deferred();
+    let evicted = false;
+    let readHold: ReturnType<typeof deferred> | undefined;
+    const readHeld = deferred();
+    let missed = deferred();
+    // Serves every entry stale. Once armed, a redirect write evicts the
+    // specific entry, and the specific write waits for the gate it started with.
+    const entries = new Map<string, CacheHandlerValue>();
+    const handler: CacheHandler = {
+      async get(key) {
+        if (!key.includes(":root-params:")) return entries.get(key) ?? null;
+        const hold = readHold;
+        readHold = undefined;
+        const entry = evicted ? null : (entries.get(key) ?? null);
+        if (hold) {
+          readHeld.resolve();
+          await hold.promise;
+        } else if (!entry) {
+          missed.resolve();
+        }
+        return entry;
+      },
+      async set(key, data) {
+        const gate = writeGate;
+        if (gate && !key.includes(":root-params:")) evicted = true;
+        if (gate && key.includes(":root-params:")) {
+          writeStarted.resolve();
+          await gate.promise;
+          evicted = false;
+        }
+        if (data) entries.set(key, { lastModified: Date.now(), value: data, cacheState: "stale" });
+      },
+      async revalidateTag() {},
+    };
+    setCacheHandler(handler);
+
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => `${String(await getRootParam("lang"))}:${++runs}`,
+      "test:remote-regeneration-replaced-write",
+      "remote",
+    );
+    const pending: Promise<unknown>[] = [];
+    const request = () =>
+      runWithRequestContext(
+        createRequestContext({
+          unstableCacheRevalidation: "background",
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        }),
+        () => runWithRootParamsScope({ lang: "en" }, () => cached()),
+      );
+
+    await expect(request()).resolves.toBe("en:1");
+    await Promise.all(pending);
+
+    // P: regenerates the stale entry; its specific write waits.
+    const pGate = (writeGate = deferred());
+    await expect(request()).resolves.toBe("en:1");
+    await writeStarted.promise;
+    const regenerationP = [...pending];
+
+    // The request observes P; its read misses and is held.
+    const hold = (readHold = deferred());
+    const third = request();
+    await readHeld.promise;
+
+    // P settles. Q regenerates P's entry; its redirect write evicts it again.
+    writeStarted = deferred();
+    const qGate = (writeGate = deferred());
+    pGate.resolve();
+    await Promise.all(regenerationP);
+    await expect(request()).resolves.toBe("en:2");
+    await writeStarted.promise;
+
+    missed = deferred();
+    hold.resolve();
+    await missed.promise;
+    qGate.resolve();
+    await expect(third).resolves.toBe("en:3");
+    await Promise.all(pending);
+    expect(runs).toBe(3);
   });
 });

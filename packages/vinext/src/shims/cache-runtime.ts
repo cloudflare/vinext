@@ -293,6 +293,12 @@ export type CacheContext = {
    * unit with its fresh copy of the request's cookies.
    */
   requestCookies?: Map<string, string>;
+  /**
+   * Its request headers, as `headers()` reads them, taken with the cookies.
+   * `headers()` reads them there, like Next.js's private-cache work unit with
+   * `HeadersAdapter.fresh(outerWorkUnitStore.headers)`.
+   */
+  requestHeaders?: Headers;
 };
 
 // Store on globalThis via Symbol so headers.ts can detect "use cache" scope
@@ -643,17 +649,17 @@ function isDevNoCacheRequest(): boolean {
 
 /**
  * The headers and cookies a private scope starting here reads. Like Next.js,
- * which creates a nested private store from `outerWorkUnitStore.cookies`, a
- * private scope inside a private parent takes the parent's cookie copy, not
- * the live request's, which a Server Action may have changed since.
+ * which creates a nested private store from `outerWorkUnitStore.cookies` and
+ * `.headers`, a private scope inside a private parent takes the parent's
+ * copies, not the live request's, whose cookies a Server Action may have
+ * changed since.
  */
 function getPrivateScopeRequest(): ReturnType<typeof getRequestHeadersAndCookies> {
-  const request = getRequestHeadersAndCookies();
   const parent = cacheContextStorage.getStore();
-  if (request && parent?.variant === "private" && parent.requestCookies) {
-    return { headers: request.headers, cookies: parent.requestCookies };
+  if (parent?.variant === "private" && parent.requestCookies && parent.requestHeaders) {
+    return { headers: parent.requestHeaders, cookies: parent.requestCookies };
   }
-  return request;
+  return getRequestHeadersAndCookies();
 }
 
 // Ported from Next.js (server/use-cache/use-cache-wrapper.ts). Next-internal
@@ -1400,10 +1406,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       // A background regeneration still writing this root-param key already
       // ran the function: a miss waits for its write instead of running it again.
-      const pendingRegenerationWrite =
+      // Another regeneration may take the key while it waits or re-reads (its
+      // redirect write can evict the entry again): wait for that one too.
+      let pendingRegenerationWrite =
         observedRegenerationWrite ?? getPendingRegenerationWrites().get(cacheKey);
-      if (readsHandler && !existing && pendingRegenerationWrite) {
-        await pendingRegenerationWrite;
+      while (readsHandler && !existing && pendingRegenerationWrite) {
+        const settledWrite = pendingRegenerationWrite;
+        await settledWrite;
+        const writeBeforeRead = getPendingRegenerationWrites().get(cacheKey);
         try {
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
@@ -1414,6 +1424,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         } catch (error) {
           console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
         }
+        // Observed before the read, like the first: it may settle during it.
+        const nextWrite = writeBeforeRead ?? getPendingRegenerationWrites().get(cacheKey);
+        pendingRegenerationWrite = nextWrite === settledWrite ? undefined : nextWrite;
       }
       // A private cache is never left out of a render as a short-stale entry,
       // including a dev private entry, which is the only private one here.
@@ -1435,7 +1448,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             cacheVariant,
             (value) => serializeCacheResult(value, rsc),
             onRejected,
-            devPrivateRequest?.cookies,
+            devPrivateRequest ?? undefined,
           );
         // A background regeneration doesn't feed the request that served the stale value.
         const { result, ctx, effectiveLife, collectedResult } = await (propagate &&
@@ -1921,8 +1934,8 @@ async function runCachedFunctionWithContext<
   ) => Promise<TCollected>,
   /** Called with the resolved life when `fn` rejects, before the rejection propagates. */
   onRejected?: (life: CacheLifeConfig) => void,
-  // A private scope's request cookies, when the caller already copied them.
-  requestCookies?: Map<string, string>,
+  // A private scope's request headers and cookies, when the caller already took them.
+  privateRequest?: ReturnType<typeof getRequestHeadersAndCookies>,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
   const parentCtx = cacheContextStorage.getStore();
 
@@ -1964,7 +1977,9 @@ async function runCachedFunctionWithContext<
     invalidDynamicUsageError: undefined,
   };
   if (variant === "private") {
-    ctx.requestCookies = requestCookies ?? getPrivateScopeRequest()?.cookies;
+    const request = privateRequest ?? getPrivateScopeRequest();
+    ctx.requestCookies = request?.cookies;
+    ctx.requestHeaders = request?.headers;
   }
 
   let collectedResult: TCollected | undefined;

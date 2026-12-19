@@ -33295,6 +33295,52 @@ describe("cache scope guards for dynamic APIs", () => {
     }
   });
 
+  it('gives each "use cache: private" execution its own readonly headers', async () => {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { headers, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");
+
+    // Ported from Next.js: use-cache-wrapper.ts creates each private-cache work
+    // unit with `HeadersAdapter.fresh(outerWorkUnitStore.headers)`.
+    const privateScope = <T>(fn: () => Promise<T>) =>
+      cacheContextStorage.run(
+        {
+          tags: [],
+          lifeConfigs: [],
+          nestedLifeConfigs: [],
+          variant: "private",
+          hasExplicitRevalidate: false,
+          hasExplicitExpire: false,
+          dynamicNestedCacheError: undefined,
+        },
+        fn,
+      );
+    try {
+      setHeadersContext({
+        headers: new Headers({ "x-tenant": "t1" }),
+        cookies: new Map(),
+      });
+
+      const outer = headers();
+      const [firstA, firstB] = await privateScope(async () => [headers(), headers()]);
+      const [second] = await privateScope(async () => [headers()]);
+
+      // One execution reuses its own promise...
+      expect(firstA).toBe(firstB);
+      // ...but no other execution, or the request, shares it or its object.
+      expect(second).not.toBe(firstA);
+      expect(outer).not.toBe(firstA);
+      expect(await second).not.toBe(await firstA);
+      expect(await outer).not.toBe(await firstA);
+      // Each reads the same request headers, read-only.
+      expect((await firstA).get("x-tenant")).toBe("t1");
+      expect((await second).get("x-tenant")).toBe("t1");
+      const secondHeaders = await second;
+      expect(() => secondHeaders.set("a", "b")).toThrow();
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
   it('cookies() sync access throws the "use cache" error instead of a TypeError', async () => {
     const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
     const { cookies, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");

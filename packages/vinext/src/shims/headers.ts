@@ -792,13 +792,30 @@ function _getReadonlyCookies(ctx: HeadersContext): RequestCookies {
 // regeneration, say) reads.
 const _privateScopeCookies = new WeakMap<PrivateUseCacheScope, RequestCookies>();
 
-function _getPrivateScopeCookies(ctx: HeadersContext, scope: PrivateUseCacheScope): RequestCookies {
+function _getPrivateScopeCookies(
+  ctx: HeadersContext | null,
+  scope: PrivateUseCacheScope,
+): RequestCookies {
   let cookies = _privateScopeCookies.get(scope);
   if (!cookies) {
-    cookies = _sealCookies(new RequestCookies(scope.requestCookies ?? new Map(ctx.cookies)));
+    cookies = _sealCookies(new RequestCookies(scope.requestCookies ?? new Map(ctx!.cookies)));
     _privateScopeCookies.set(scope, cookies);
   }
   return cookies;
+}
+
+// Likewise, like Next.js's `HeadersAdapter.fresh()` for each private-cache work
+// unit, every "use cache: private" execution gets its own readonly headers (and
+// `headers()` promise), over the headers taken when its invocation began.
+const _privateScopeHeaders = new WeakMap<PrivateUseCacheScope, Headers>();
+
+function _getPrivateScopeHeaders(ctx: HeadersContext | null, scope: PrivateUseCacheScope): Headers {
+  let headers = _privateScopeHeaders.get(scope);
+  if (!headers) {
+    headers = _sealHeaders(new Headers(scope.requestHeaders ?? _getReadonlyHeaders(ctx!)));
+    _privateScopeHeaders.set(scope, headers);
+  }
+  return headers;
 }
 
 function _getReadonlyHeaders(ctx: HeadersContext): Headers {
@@ -914,7 +931,11 @@ export function headers(): Promise<Headers> & Headers {
   }
 
   const state = _getState();
-  if (!state.headersContext) {
+  // A "use cache: private" scope reads the headers taken when its invocation
+  // began, like the cookies below.
+  const privateScope = getPrivateUseCacheScope();
+  const headersContext = state.headersContext;
+  if (!headersContext && !privateScope?.requestHeaders) {
     return _decorateRejectedRequestApiPromise<Headers>(
       new Error(
         "headers() can only be called from a Server Component, Route Handler, " +
@@ -923,8 +944,8 @@ export function headers(): Promise<Headers> & Headers {
     );
   }
 
-  if (state.headersContext.accessError) {
-    return _decorateRejectedRequestApiPromise<Headers>(state.headersContext.accessError);
+  if (headersContext?.accessError) {
+    return _decorateRejectedRequestApiPromise<Headers>(headersContext.accessError);
   }
 
   markDynamicUsage();
@@ -933,7 +954,9 @@ export function headers(): Promise<Headers> & Headers {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
 
-  const readonlyHeaders = _getReadonlyHeaders(state.headersContext);
+  const readonlyHeaders = privateScope
+    ? _getPrivateScopeHeaders(headersContext, privateScope)
+    : _getReadonlyHeaders(headersContext!);
   return _getOrCreateDecoratedRequestApiPromise(_decoratedHeadersPromises, readonlyHeaders);
 }
 
@@ -950,7 +973,9 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   }
 
   const state = _getState();
-  if (!state.headersContext) {
+  const privateScope = getPrivateUseCacheScope();
+  const headersContext = state.headersContext;
+  if (!headersContext && !privateScope?.requestCookies) {
     return _decorateRejectedRequestApiPromise<RequestCookies>(
       new Error(
         "cookies() can only be called from a Server Component, Route Handler, or Server Action.",
@@ -958,8 +983,8 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
     );
   }
 
-  if (state.headersContext.accessError) {
-    return _decorateRejectedRequestApiPromise<RequestCookies>(state.headersContext.accessError);
+  if (headersContext?.accessError) {
+    return _decorateRejectedRequestApiPromise<RequestCookies>(headersContext.accessError);
   }
 
   markDynamicUsage();
@@ -971,12 +996,11 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   // Like Next.js, a "use cache: private" scope reads the request's cookies
   // read-only, even in a Server Action or Route Handler: development's
   // persisted private entries are keyed by these same cookies.
-  const privateScope = getPrivateUseCacheScope();
   const cookieStore = privateScope
-    ? _getPrivateScopeCookies(state.headersContext, privateScope)
+    ? _getPrivateScopeCookies(headersContext, privateScope)
     : _areCookiesMutableInCurrentPhase()
-      ? _getMutableCookies(state.headersContext)
-      : _getReadonlyCookies(state.headersContext);
+      ? _getMutableCookies(headersContext!)
+      : _getReadonlyCookies(headersContext!);
 
   return _getOrCreateDecoratedRequestApiPromise(_decoratedCookiesPromises, cookieStore);
 }
