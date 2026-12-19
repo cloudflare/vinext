@@ -459,12 +459,7 @@ import commonjs from "vite-plugin-commonjs";
 import { createIgnoreDynamicRequestsPlugin } from "./plugins/ignore-dynamic-requests.js";
 import { createTransformCache } from "./plugins/transform-cache.js";
 import { omitUnusedBuildSourcemap } from "./plugins/transform-result.js";
-import {
-  findPagesCloudflareServerEnvironment,
-  isServerEnvironment,
-  serverEnvironmentNames,
-} from "./plugins/environment.js";
-import { readCloudflareEntryWorkerConfig } from "./plugins/cloudflare-entry-worker.js";
+import { isServerEnvironment } from "./plugins/environment.js";
 import {
   BUILD_VALUES_MODULE,
   buildValuesModuleSource,
@@ -2318,26 +2313,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let hasCloudflarePlugin = false;
   let matchedMultiStageOutput: VinextMultiStageOutput | undefined;
   let selectedMultiStageOutput: VinextMultiStageOutput | undefined;
-  // The Pages Router's Cloudflare entry Worker environment, once every
-  // plugin's `config` hook has run: the one named after the entry Worker, or
-  // `ssr` (set with `cloudflare({ viteEnvironment: { name: "ssr" } })`).
-  // `undefined` without the Cloudflare plugin or when the config doesn't say
-  // (see `findPagesCloudflareServerEnvironment`).
-  let pagesCloudflareWorkerEnvironmentName: string | undefined;
-  // Whether a server environment bundles vinext's server: `rsc` for the App
-  // Router; for the Pages Router, the Cloudflare entry Worker's environment
-  // when it can be told apart, else every server environment (Vite's `ssr`,
-  // Nitro's). Auxiliary Workers are server environments too, but must keep
-  // only their own code.
-  const isVinextServerEnvironment = (environment: {
-    config: { consumer?: string };
-    name: string;
-  }): boolean =>
-    hasAppDir
-      ? environment.name === "rsc"
-      : isServerEnvironment(environment) &&
-        (pagesCloudflareWorkerEnvironmentName === undefined ||
-          environment.name === pagesCloudflareWorkerEnvironmentName);
   const isMultiStageServerEnvironment = (environment: {
     config: { build: { ssr?: unknown }; consumer?: string };
     name: string;
@@ -2346,12 +2321,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // createBuilder().buildApp(), but it still bundles for the browser beside
     // the real `ssr` environment. Legacy `vite build --ssr` names its sole
     // environment `ssr`, so only server consumers ever own stage entries.
-    isServerEnvironment(environment) && isVinextServerEnvironment(environment);
+    // In App Router builds only `rsc` owns the app's request/response stages;
+    // auxiliary Workers are also server environments but must keep their own entries.
+    isServerEnvironment(environment) && (!hasAppDir || environment.name === "rsc");
   // The environment whose output directory gets vinext-server.json. App Router
   // metadata belongs to its RSC build. Pages Router may use Vite's `ssr`
-  // environment or a platform-owned server environment such as the Cloudflare
-  // Vite plugin's entry Worker.
-  const writesServerManifest = isVinextServerEnvironment;
+  // environment or a platform-owned server environment such as the one
+  // created by the Cloudflare Vite plugin.
+  const writesServerManifest = (environment: Parameters<typeof isServerEnvironment>[0]): boolean =>
+    hasAppDir ? environment.name === "rsc" : isServerEnvironment(environment);
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
@@ -6002,8 +5980,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // App Router virtual modules
           if (cleanId === VIRTUAL_RSC_ENTRY) return RESOLVED_RSC_ENTRY;
           if (cleanId === VIRTUAL_CACHEABILITY_MANIFEST) {
-            const isWorkerBuildEnvironment =
-              this.environment !== undefined && isVinextServerEnvironment(this.environment);
+            const isWorkerBuildEnvironment = hasAppDir
+              ? this.environment?.name === "rsc"
+              : this.environment !== undefined && isServerEnvironment(this.environment);
             if (isWorkerBuildEnvironment && this.environment.config?.command === "build") {
               return { id: VIRTUAL_CACHEABILITY_MANIFEST, external: true };
             }
@@ -6020,8 +5999,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             return RESOLVED_CACHEABILITY_REQUEST_PROJECTION;
           }
           if (cleanId === VIRTUAL_PREGENERATED_CONCRETE_PATHS) {
-            const isWorkerBuildEnvironment =
-              this.environment !== undefined && isVinextServerEnvironment(this.environment);
+            const isWorkerBuildEnvironment = hasAppDir
+              ? this.environment?.name === "rsc"
+              : this.environment !== undefined && isServerEnvironment(this.environment);
             if (isWorkerBuildEnvironment && this.environment.config?.command === "build") {
               return { id: VIRTUAL_PREGENERATED_CONCRETE_PATHS, external: true };
             }
@@ -6813,11 +6793,10 @@ export const loadServerActionClient = ${
         (hasCloudflarePlugin ? hasAppDir && name === "ssr" : name === "rsc" || name === "ssr"),
       // The App Router's server is its `rsc` environment and the `ssr` one it
       // imports; any other server environment (a Cloudflare auxiliary Worker)
-      // isn't vinext's output.
+      // isn't vinext's output. The Pages Router can't tell its Cloudflare
+      // entry Worker from auxiliary ones, so it keeps every server environment.
       ownsOutput: (environment) =>
-        hasAppDir
-          ? environment.name === "rsc" || environment.name === "ssr"
-          : isVinextServerEnvironment(environment),
+        !hasAppDir || environment.name === "rsc" || environment.name === "ssr",
       getModuleOutputDirs: () => pagesClientAssetsOutputDirs,
     }),
     {
@@ -6862,9 +6841,8 @@ export const loadServerActionClient = ${
       // the App handler when a custom Worker entry owns index.js.
       // @cloudflare/vite-plugin 1.x and the 2.0 betas enabled it for the entry
       // Worker; 2.0 (from rc.9) no longer does, so vinext sets it itself. Only the
-      // Worker environment gets it: `rsc` for the App Router, the entry Worker's
-      // (or, when it can't be told apart, every server environment) for the
-      // Pages Router. An
+      // Worker environment gets it: `rsc` for the App Router, the Worker
+      // environment the Cloudflare plugin names for the Pages Router. An
       // explicit user or plugin choice is kept.
       name: "vinext:cloudflare-worker-manifest",
       apply: "build",
@@ -6872,41 +6850,9 @@ export const loadServerActionClient = ${
       configEnvironment(name, config) {
         if (!hasCloudflarePlugin) return null;
         if (name === "client" || config.consumer === "client") return null;
-        if (!isVinextServerEnvironment({ name, config })) return null;
+        if (hasAppDir && name !== "rsc") return null;
         if (config.build?.manifest !== undefined) return null;
         return { build: { manifest: true } };
-      },
-    },
-    {
-      // Find the Pages Router's Cloudflare Worker environment, in dev
-      // and build alike: `vite dev` transforms each Worker's
-      // `virtual:cloudflare/worker-entry` too, and an auxiliary Worker's must
-      // keep only its own code there as well.
-      name: "vinext:cloudflare-entry-worker",
-
-      // The Cloudflare plugin adds its Worker environments in its own `config`
-      // hook, so they are only all known after every plugin's `config` hook
-      // has run.
-      config: {
-        order: "post",
-        handler(config) {
-          pagesCloudflareWorkerEnvironmentName = undefined;
-          if (!hasCloudflarePlugin || hasAppDir) return;
-          const environments = config.environments ?? {};
-          pagesCloudflareWorkerEnvironmentName = findPagesCloudflareServerEnvironment(
-            environments,
-            readCloudflareEntryWorkerConfig(root),
-          );
-          if (pagesCloudflareWorkerEnvironmentName === undefined) {
-            const serverNames = serverEnvironmentNames(environments);
-            if (serverNames.length > 1) {
-              console.warn(
-                `[vinext] The Cloudflare Worker environments ${serverNames.map((name) => JSON.stringify(name)).join(", ")} don't say which one is the Pages Router's entry Worker, so vinext adds its server to all of them, auxiliary Workers included. ` +
-                  'Name the entry Worker\'s environment "ssr" with cloudflare({ viteEnvironment: { name: "ssr" } }), keep its config at the project root (wrangler.jsonc, wrangler.json, wrangler.toml with a "name", or cloudflare.config.ts), and name no other environment "rsc".',
-              );
-            }
-          }
-        },
       },
     },
     {
@@ -6943,7 +6889,10 @@ export const loadServerActionClient = ${
       },
 
       generateBundle() {
-        if (!this.environment || !isVinextServerEnvironment(this.environment)) return;
+        const isWorkerBuildEnvironment = hasAppDir
+          ? this.environment?.name === "rsc"
+          : this.environment !== undefined && isServerEnvironment(this.environment);
+        if (!isWorkerBuildEnvironment) return;
         this.emitFile({
           type: "asset",
           fileName: CACHEABILITY_MANIFEST_MODULE,

@@ -443,8 +443,6 @@ export default defineConfig({
 });
 ```
 
-For the Pages Router, use `cloudflare({ viteEnvironment: { name: "ssr" } })`. vinext adds the Pages Router server only to the entry Worker's environment (the one named after the Worker in the root Wrangler config, or else `ssr`), which keeps it out of auxiliary Workers (`auxiliaryWorkers`).
-
 > **Do not register `@vitejs/plugin-rsc` yourself.** It is an optional peer dependency, so it must be
 > _installed_ in your project, but vinext auto-registers it whenever an `app/` directory is detected.
 > Adding an explicit `rsc()` call fails the build with `[vinext] Duplicate @vitejs/plugin-rsc detected`.

@@ -173,8 +173,6 @@ cloudflare({
 });
 ```
 
-With the Pages Router, vinext adds its server only to the application Worker's environment, so the Response Store Worker keeps just its own code. That environment is the one named after the Worker in the root Wrangler config, or else `ssr`, which `viteEnvironment: { name: "ssr" }` sets (as `vinext init` does). When the config doesn't say which Worker is the application's (another `viteEnvironment.name`, an `rsc` environment beside `ssr`, or a Worker config vinext can't read at the project root), vinext adds its server to every Worker and prints a warning.
-
 Metadata sharding is opt-in and works in either deployment mode:
 
 ```ts
