@@ -1632,26 +1632,17 @@ function BrowserRoot({
     };
   }, [hydrationCachePublication, setTreeStateValue]);
 
-  // Next.js replays a missed traversal from the Router's effect, after its
-  // popstate listener exists and after descendant effects ran, so a history
-  // write they make lands first and is never overwritten. The listener here is
-  // installed before hydration starts; this effect is the matching point. The
-  // popstate path tries its snapshot restore under flushSync, which can't run
-  // inside React's commit, so the replay itself waits for a microtask.
-  // Next.js replays synchronously, so a navigation that a descendant effect
-  // queued in a microtask starts after the replay and wins. Here that microtask
-  // runs first, so the replay is skipped when a newer navigation has begun.
+  // Next.js replays a missed traversal synchronously from the Router's effect,
+  // after its popstate listener exists and after descendant effects ran. A
+  // history write those effects make lands first and turns the replay off; a
+  // navigation or history write they queue in a microtask lands after it. The
+  // listener here is installed before hydration starts; this effect is the
+  // matching point.
   useEffect(() => {
     if (checkedMissedTraversalBeforeReplay) return;
     checkedMissedTraversalBeforeReplay = true;
     if (hasMissedTraversal()) {
-      const navigationIdBeforeReplay = browserNavigationController.getActiveNavigationId();
-      queueMicrotask(() => {
-        if (browserNavigationController.getActiveNavigationId() !== navigationIdBeforeReplay) {
-          return;
-        }
-        replayMissedTraversal?.();
-      });
+      replayMissedTraversal?.();
     }
   }, []);
 
@@ -3613,7 +3604,7 @@ function bootstrapHydration(
 
   // Handles a popstate event, or a traversal the listener missed before it was
   // installed, like Next.js's handlePopState(state).
-  const handleAppRouterPopstate = (historyState: unknown): void => {
+  const handleAppRouterPopstate = (historyState: unknown, canRestoreSnapshot = true): void => {
     // The browser has already applied the history entry by the time popstate
     // fires. App Router state does not include hashes, so matching the
     // committed pathname/search proves this traversal does not need a new RSC
@@ -3635,34 +3626,36 @@ function bootstrapHydration(
       restorePopstateScrollPosition(historyState);
       return;
     }
-    const snapshotNavigationId = browserNavigationController.beginNavigation();
-    if (
-      restoreHistoryStateSnapshot(
-        historyState,
-        snapshotNavigationId,
-        () => {
-          navigationAbortCoordinator.abortActive();
-          notifyAppRouterTransitionStart(href, "traverse");
-        },
-        isExternalHistoryEntry,
-      )
-    ) {
-      window.__VINEXT_RSC_PENDING__ = null;
-      restoreSynchronousPopstateScrollPosition(
-        {
-          getActiveNavigationId: () => browserNavigationController.getActiveNavigationId(),
-          isCurrentNavigation: (navId) => browserNavigationController.isCurrentNavigation(navId),
-          markScrollRestoreConsumed: (navId) => {
-            synchronousPopstateScrollRestoreNavigationId = navId;
+    if (canRestoreSnapshot) {
+      const snapshotNavigationId = browserNavigationController.beginNavigation();
+      if (
+        restoreHistoryStateSnapshot(
+          historyState,
+          snapshotNavigationId,
+          () => {
+            navigationAbortCoordinator.abortActive();
+            notifyAppRouterTransitionStart(href, "traverse");
           },
-          restorePopstateScrollPosition,
-        },
-        historyState,
-      );
+          isExternalHistoryEntry,
+        )
+      ) {
+        window.__VINEXT_RSC_PENDING__ = null;
+        restoreSynchronousPopstateScrollPosition(
+          {
+            getActiveNavigationId: () => browserNavigationController.getActiveNavigationId(),
+            isCurrentNavigation: (navId) => browserNavigationController.isCurrentNavigation(navId),
+            markScrollRestoreConsumed: (navId) => {
+              synchronousPopstateScrollRestoreNavigationId = navId;
+            },
+            restorePopstateScrollPosition,
+          },
+          historyState,
+        );
+        browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
+        return;
+      }
       browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
-      return;
     }
-    browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
     handlePopstate(historyState);
   };
 
@@ -3670,8 +3663,13 @@ function bootstrapHydration(
     checkedMissedTraversalBeforeReplay = true;
     handleAppRouterPopstate(event.state);
   });
+  // Runs inside BrowserRoot's passive effect, where React rejects the
+  // snapshot restore's flushSync. A missed traversal lands on an entry this
+  // document never rendered, and tree snapshots are kept per document, so
+  // there is no snapshot to restore: the replay goes straight to the RSC
+  // traversal, synchronously, like Next.js's.
   replayMissedTraversal = () => {
-    handleAppRouterPopstate(window.history.state);
+    handleAppRouterPopstate(window.history.state, false);
   };
 
   if (import.meta.env.DEV && import.meta.hot) {
