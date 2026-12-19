@@ -22,6 +22,7 @@ import { buildPagesFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow");
 const OPTIONS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-options");
+const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-ignore");
 const buildDirs: string[] = [];
 
 afterAll(() => {
@@ -102,6 +103,53 @@ describe("project Babel config", () => {
 
     expect((await transformIn("client", "client"))?.code).toContain('const target = "web"');
     expect((await transformIn("ssr", "server"))?.code).toContain('const target = "node"');
+  });
+
+  it("resolves a root babel.config.* against Next's placeholder file name", async () => {
+    // Next's loader resolves the config once against `basename.<ext>`
+    // (get-config.ts `getFreshConfig`), so a root config's `ignore: ["./src/**"]`
+    // doesn't leave out a file under src/.
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    configResolved({
+      root: ROOT_IGNORE_FIXTURE,
+      command: "serve",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const file = path.join(ROOT_IGNORE_FIXTURE, "src/target.js");
+    const result = await transform.handler.call(
+      { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
+      fs.readFileSync(file, "utf-8"),
+      file,
+    );
+    expect(result?.code).toContain('const target = "web"');
+  });
+
+  it("names the optimizer pass after the Babel config's content", () => {
+    // Vite hashes only optimizer plugin names into its prebundle cache key.
+    const optimizerPluginName = (root: string) => {
+      const plugin = createBabelConfigPlugin({
+        getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+      });
+      (plugin.config as (config: { root: string }) => void)({ root });
+      const config: {
+        consumer: string;
+        optimizeDeps?: { rolldownOptions?: { plugins?: unknown } };
+      } = { consumer: "client" };
+      (plugin.configEnvironment as (name: string, config: unknown) => void)("client", config);
+      const plugins = config.optimizeDeps?.rolldownOptions?.plugins as { name: string }[];
+      return plugins.at(-1)!.name;
+    };
+
+    const name = optimizerPluginName(FIXTURE);
+    expect(name).toMatch(/^vinext:babel-optimize-deps:[0-9a-f]+$/);
+    expect(optimizerPluginName(FIXTURE)).toBe(name);
+    expect(optimizerPluginName(OPTIONS_FIXTURE)).not.toBe(name);
   });
 
   it("asks for @babel/core when a Babel config is found without it", () => {

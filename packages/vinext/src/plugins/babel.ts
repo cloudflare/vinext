@@ -18,11 +18,15 @@
  * Like Next's loader, this reads the config file itself and hands Babel only
  * its `plugins`, `presets`, `env` and `target` (get-config.ts
  * `getCustomBabelConfig` and `getFreshConfig`), with `babelrc: false`. Babel
- * still finds a root `babel.config.*` on its own, as it does under Next.
+ * still finds a root `babel.config.*` on its own, as it does under Next, and
+ * as there the options are resolved once per file extension, against the
+ * placeholder file name `basename.<ext>`, before each file is transformed
+ * with its real name (`updateBabelConfigWithFileDetails`).
  *
  * Next.js bundles Babel. vinext loads the project's `@babel/core` (an optional
  * peer dependency), and asks for it when a config is found without it.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -117,6 +121,7 @@ type BabelTransformResult = { code?: string | null; map?: BabelSourceMap | null 
 type BabelPluginResult = { code: string; map: BabelSourceMap | null } | null;
 
 type BabelCore = {
+  loadOptionsAsync(options: Record<string, unknown>): Promise<Record<string, unknown> | null>;
   transformAsync(code: string, options: Record<string, unknown>): Promise<BabelTransformResult>;
 };
 
@@ -143,6 +148,23 @@ export function findBabelConfigFile(root: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * A hash of the Babel config files in the root, for the dev optimizer's cache
+ * key: Vite hashes only the names of `optimizeDeps` plugins into it.
+ */
+function babelConfigHash(root: string): string {
+  const hash = createHash("sha256");
+  for (const name of BABEL_CONFIG_FILES) {
+    try {
+      const content = fs.readFileSync(path.join(root, name));
+      hash.update(`${name}\0`).update(content).update("\0");
+    } catch {
+      // Not there.
+    }
+  }
+  return hash.digest("hex").slice(0, 16);
 }
 
 /**
@@ -177,7 +199,13 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
   let babelCorePath: string | null = null;
   let babelCore: Promise<BabelCore> | null = null;
   let transpilePackages: readonly string[] = [];
-  let customConfig: { mtimeMs: number; options: Record<string, unknown> } | null = null;
+  // The options resolved from the config file, per file extension and target,
+  // as Next's loader caches them (get-config.ts `getCacheKey`).
+  let customConfig: {
+    mtimeMs: number;
+    options: Record<string, unknown>;
+    resolved: Map<string, Promise<Record<string, unknown> | null>>;
+  } | null = null;
   // A build feeds the same module through the transforms of several passes
   // and environments; Babel's output only depends on the source and target.
   let buildCache: ReturnType<
@@ -191,15 +219,52 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
     return babelCore;
   }
 
-  function loadStandaloneOptions(file: string): Record<string, unknown> {
+  /**
+   * The Babel options for files with this extension and target, resolved
+   * against `basename.<ext>` as in get-config.ts `getFreshConfig`, so a root
+   * `babel.config.*`'s `ignore`, `only` and `overrides` see that placeholder,
+   * not each file's own path. Null when they leave the placeholder out.
+   */
+  function loadResolvedOptions(
+    file: string,
+    fileExt: string,
+    target: BabelTarget,
+  ): Promise<Record<string, unknown> | null> {
     const { mtimeMs } = fs.statSync(file);
     if (customConfig?.mtimeMs !== mtimeMs) {
       customConfig = {
         mtimeMs,
         options: standaloneOptions(readCustomBabelConfig(file, babelCorePath!)),
+        resolved: new Map(),
       };
     }
-    return customConfig.options;
+    const key = `${fileExt}\0${target}`;
+    const cache = customConfig.resolved;
+    let resolved = cache.get(key);
+    if (!resolved) {
+      const placeholder = `basename.${fileExt}`;
+      const standalone = customConfig.options;
+      const loading = loadBabelCore().then((babel) =>
+        babel.loadOptionsAsync({
+          ...standalone,
+          babelrc: false,
+          cloneInputAst: false,
+          cwd: root,
+          root,
+          filename: placeholder,
+          sourceFileName: placeholder,
+          sourceMaps: true,
+          caller: babelCaller(target),
+        }),
+      );
+      // Don't keep a failed load: the next transform reports it again.
+      loading.catch(() => {
+        if (cache.get(key) === loading) cache.delete(key);
+      });
+      cache.set(key, loading);
+      resolved = loading;
+    }
+    return resolved;
   }
 
   /** Whether a module gets the project's Babel config. */
@@ -218,19 +283,18 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
   ): Promise<BabelPluginResult> {
     const currentConfigFile = configFile!;
     const run = async (): Promise<BabelPluginResult> => {
+      const fileExt = path.extname(filename).slice(1) || "unknown";
+      const resolved = await loadResolvedOptions(currentConfigFile, fileExt, target);
+      // A root babel.config.*'s `ignore`/`only` left the placeholder out.
+      if (!resolved) return null;
       const babel = await loadBabelCore();
+      // The resolved options carry `configFile: false`, so Babel doesn't look
+      // up the root config again for the real file name.
       const result = await babel.transformAsync(code, {
-        ...loadStandaloneOptions(currentConfigFile),
-        babelrc: false,
-        cwd: root,
-        root,
+        ...resolved,
         filename,
         sourceFileName: filename,
-        sourceMaps: true,
-        cloneInputAst: false,
-        caller: babelCaller(target),
       });
-      // Null when a root babel.config.*'s `ignore`/`only` leaves the file out.
       if (result?.code == null) return null;
       return { code: result.code, map: result.map ?? null };
     };
@@ -260,6 +324,7 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       // Dev prebundles dependencies in its own Rolldown pipeline, outside
       // Vite's plugins: give `transpilePackages` the same Babel pass there.
       const target = environmentTarget({ name, config: { consumer: config.consumer } });
+      const configHash = babelConfigHash(configRoot);
       config.optimizeDeps ??= {};
       config.optimizeDeps.rolldownOptions ??= {};
       const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
@@ -270,7 +335,9 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
             ? [configuredPlugins]
             : []),
         {
-          name: "vinext:babel-optimize-deps",
+          // The config's hash in the name makes Vite prebundle again when the
+          // config changes.
+          name: `vinext:babel-optimize-deps:${configHash}`,
           transform: {
             filter: { id: { include: BABEL_SOURCE_RE, exclude: /^\0/ } },
             handler(code: string, id: string) {
