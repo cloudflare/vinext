@@ -145,6 +145,7 @@ describe("Next.js compat: global-not-found (basic)", () => {
     // protection that this PR introduces.
     const { res, html } = await fetchHtml(baseUrl, "/call-not-found");
     expect(res.status).toBe(404);
+    expect(res.headers.get("cache-control")).toBe("no-store");
     // global-not-found document must NOT be used for page-call notFound().
     expect(html).not.toContain('data-global-not-found="true"');
     expect(html).not.toContain('id="global-error-title"');

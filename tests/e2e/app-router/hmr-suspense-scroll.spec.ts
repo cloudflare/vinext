@@ -40,6 +40,29 @@ async function restorePage(original: string): Promise<void> {
     .toContain("before edit");
 }
 
+// Ported from Next.js: test/development/dev-cache-control/dev-cache-control.test.ts
+// https://github.com/vercel/next.js/pull/97505
+test("browser Back loads the edited development document", async ({ page }) => {
+  const original = await readOriginalPage();
+  const url = `${BASE}/hmr-suspense-scroll`;
+
+  try {
+    const document = await page.goto(url);
+    expect(document?.headers()["cache-control"]).toBe("no-store");
+    const marker = page.getByTestId("hmr-suspense-scroll-marker");
+    await expect(marker).toHaveText("before edit");
+    await page.goto(`${BASE}/about`);
+
+    await fs.writeFile(pagePath, original.replace(BEFORE_MARKER, AFTER_MARKER));
+    await expect.poll(async () => (await fetch(url)).text()).toContain("after edit");
+
+    await page.goBack({ waitUntil: "commit" });
+    await expect(marker).toHaveText("after edit");
+  } finally {
+    await restorePage(original);
+  }
+});
+
 test("a server-component HMR update keeps revealed content and the scroll position", async ({
   page,
 }) => {

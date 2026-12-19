@@ -589,7 +589,7 @@ describe("ISR (Pages Router)", () => {
   function expectDevCacheHeaders(response: Response): void {
     expect(response.headers.get("x-nextjs-cache")).toBe("HIT");
     expect(response.headers.get("x-vinext-cache")).toBeNull();
-    expect(response.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(response.headers.get("cache-control")).toBe("no-store");
   }
 
   beforeAll(async () => {
@@ -599,6 +599,16 @@ describe("ISR (Pages Router)", () => {
   afterAll(async () => {
     await server?.close();
   });
+
+  // Next.js dev Cache-Control coverage: https://github.com/vercel/next.js/pull/97505
+  it.each(["/isr-test", "/_next/data/test-build-id/isr-test.json"])(
+    "prevents browser storage for the dev representation at %s",
+    async (pathname) => {
+      const response = await fetch(`${baseUrl}${pathname}`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    },
+  );
 
   it("renders a GSP page with the Next.js development cache boundary", async () => {
     const res = await fetch(`${baseUrl}/isr-test`);
@@ -672,7 +682,7 @@ describe("ISR (Pages Router)", () => {
     const res = await fetch(`${baseUrl}/about`);
     expect(res.status).toBe(200);
     expect(res.headers.get("x-vinext-cache")).toBeNull();
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 });
 
@@ -692,6 +702,34 @@ describe("ISR (App Router)", () => {
     await server?.close();
   });
 
+  // Next.js dev Cache-Control coverage: https://github.com/vercel/next.js/pull/97505
+  it.each(["/", "/isr-test"])(
+    "prevents browser storage for dev HTML and Flight at %s",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`);
+      const flight = await fetchRsc(baseUrl, pathname);
+
+      expect(res.status).toBe(200);
+      expect(flight.status).toBe(200);
+      expect(flight.headers.get("content-type")).toContain("text/x-component");
+      expect.soft(res.headers.get("cache-control")).toBe("no-store");
+      expect(flight.headers.get("cache-control")).toBe("no-store");
+    },
+  );
+
+  it("keeps a dev public asset revalidatable by ETag", async () => {
+    const url = `${baseUrl}/logo/logo.svg`;
+    const response = await fetch(url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-cache");
+    const etag = response.headers.get("etag");
+    expect(etag).toBeTruthy();
+    await response.arrayBuffer();
+
+    const revalidated = await fetch(url, { headers: { "If-None-Match": etag! } });
+    expect(revalidated.status).toBe(304);
+  });
+
   // ── Dev mode ──────────────────────────────────────────────────────────────
   // NOTE: The Vite plugin statically replaces `process.env.NODE_ENV` at
   // transform time using `define`, so it cannot be mutated at runtime in
@@ -699,14 +737,13 @@ describe("ISR (App Router)", () => {
   // covered by Playwright E2E tests. These integration tests verify dev-mode
   // behavior: correct headers emitted, no ISR cache reads/writes.
 
-  it("dev: renders ISR page and emits Cache-Control header", async () => {
+  it("dev: renders an ISR page with no-store", async () => {
     const res = await fetch(`${baseUrl}/isr-test`);
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain("App Router ISR Test");
     expect(html).toContain("Hello from ISR");
-    expect(res.headers.get("cache-control")).toContain("s-maxage=1");
-    expect(res.headers.get("cache-control")).toContain("stale-while-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("dev: does NOT write to or read from ISR cache (no X-Vinext-Cache header)", async () => {
@@ -725,9 +762,7 @@ describe("ISR (App Router)", () => {
     expect(res.headers.get("content-type")).toContain("text/x-component");
     // ISR cache reads/writes are prod-only, so no X-Vinext-Cache in dev
     expect(res.headers.get("x-vinext-cache")).toBeNull();
-    // Cache-Control IS still emitted for RSC responses on ISR pages
-    expect(res.headers.get("cache-control")).toContain("s-maxage=1");
-    expect(res.headers.get("cache-control")).toContain("stale-while-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("dev: RSC prefetch requests (Next-Router-Prefetch header) return RSC stream with Cache-Control", async () => {
@@ -736,18 +771,15 @@ describe("ISR (App Router)", () => {
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
-    // Prefetch RSC requests should also get Cache-Control (no X-Vinext-Cache in dev)
-    expect(res.headers.get("cache-control")).toContain("s-maxage=1");
+    expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("x-vinext-cache")).toBeNull();
   });
 
-  it("dev: pages without revalidate export emit no Cache-Control or X-Vinext-Cache headers", async () => {
-    // The home page does not export `revalidate`, so it is treated as dynamic
+  it("dev: a page without revalidate uses no-store without an ISR marker", async () => {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);
     expect(res.headers.get("x-vinext-cache")).toBeNull();
-    // No ISR Cache-Control on dynamic pages
-    expect(res.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 });
 

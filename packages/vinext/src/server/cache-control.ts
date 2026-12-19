@@ -8,6 +8,10 @@ import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 export { isNonCacheableCacheControl } from "vinext/shims/cdn-cache";
 
+// Browsers can restore a stored document on history navigation without
+// revalidating it. Dev page responses must always reflect the latest edit.
+export const DEV_PAGE_CACHE_CONTROL = "no-store";
+
 export const NEVER_CACHE_CONTROL = "private, no-cache, no-store, max-age=0, must-revalidate";
 
 /** The policy Next.js sends on every Server Action response. */
