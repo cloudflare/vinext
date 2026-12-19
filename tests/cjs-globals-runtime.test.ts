@@ -1136,6 +1136,10 @@ describe("bundled module identity on the Cloudflare development runtime", () => 
     );
     server = await createServer({
       root,
+      // node_modules is a symlink to cf-app-basic's, shared with other dev
+      // servers; the default cacheDir would let them overwrite each other's
+      // optimized deps mid-request.
+      cacheDir: path.join(root, ".vite-cache"),
       configFile: false,
       plugins: [
         vinext({ appDir: root }),

@@ -2202,7 +2202,12 @@ export type VinextOptions = {
    */
   experimental?: {
     /**
-     * Dedup client references emitted from RSC proxy modules in dev.
+     * Dedup client references emitted from RSC proxy modules in dev, by
+     * importing a package's `"use client"` files through the specifier its
+     * `exports` map them to, so the browser loads the pre-bundled copy.
+     * Files no `exports` entry maps fall back to the package root. Packages
+     * in `optimizeDeps.exclude` are left alone; excluding a package is the
+     * recommended fix (see docs/reference/differences.mdx).
      * Disabled by default until the behavior is better proven across
      * ecosystem apps.
      * @default false
@@ -4304,6 +4309,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             "vinext/dev-error-overlay": path.resolve(__dirname, "client", "dev-error-overlay"),
             "vinext/route-announcer": path.resolve(__dirname, "client", "route-announcer"),
             "vinext/html": path.resolve(__dirname, "server", "html"),
+            "vinext/pages-dev-react": path.resolve(__dirname, "server", "pages-dev-react"),
             ...(clientInjectModule === null
               ? {
                   "private-next-instrumentation-client":

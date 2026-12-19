@@ -18,6 +18,7 @@ import {
   resolveActiveParallelRouteHeadInputs,
   resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
+  resolveSiblingInterceptDirectories,
   resolveSiblingInterceptNotFoundSegments,
   resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
@@ -559,9 +560,14 @@ export async function buildPageElements<
     slotParams: slotParamOverrides,
     slots: route.slots ?? null,
   });
+  const siblingInterceptDirectories = resolveSiblingInterceptDirectories({
+    layoutSegments: opts?.interceptLayoutSegments,
+    sourcePageSegments: opts?.interceptSourcePageSegments,
+  });
   const primaryParallelRouteHeadInput = isSiblingIntercept
     ? {
         head: {
+          layoutDirectories: siblingInterceptDirectories.layoutDirectories,
           layoutModules: opts?.interceptLayouts ?? [],
           layoutParams: (opts?.interceptLayoutSegments ?? []).map((segments) =>
             resolveInterceptLayoutParams(
@@ -574,6 +580,7 @@ export async function buildPageElements<
             opts?.interceptLayoutSegments,
             opts?.interceptBranchSegments,
           ),
+          pageDirectory: siblingInterceptDirectories.pageDirectory,
           pageModule: effectivePageModule ?? null,
           params: effectiveParams,
           routeSegments: opts?.interceptSourcePageSegments ?? route.routeSegments ?? [],
