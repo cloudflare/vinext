@@ -7916,6 +7916,92 @@ describe("next/cache shim", () => {
     }
   });
 
+  // Like Next.js's unstable_cache in a work store: the request's foreground reads of a
+  // stale entry await one shared refresh (`workStore.pendingRevalidates`), whose failure
+  // is logged and falls back to the stale value. Without a work store (Pages Router),
+  // the refresh runs on its own and its failure propagates.
+  // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+  it.each([
+    ["inside an enclosing cache in an App Router request", true],
+    ["in a Pages Router request", false],
+  ] as const)(
+    "unstable_cache refreshes a stale entry in the foreground %s, when the refresh fails",
+    async (_name, appRouter) => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const { runInWorkStoreScope } =
+        await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+
+      const memory = new MemoryCacheHandler();
+      const unstableCacheWrites: string[] = [];
+      setCacheHandler({
+        async get(key, ctx) {
+          if (!key.startsWith("unstable_cache:")) return memory.get(key, ctx);
+          return {
+            lastModified: Date.now() - 2_000,
+            cacheState: "stale",
+            value: {
+              kind: "FETCH",
+              data: { headers: {}, body: JSON.stringify({ v: "stale-value" }), url: key },
+              tags: [],
+              revalidate: 1,
+            },
+          };
+        },
+        async set(key, data, ctx) {
+          if (key.startsWith("unstable_cache:")) unstableCacheWrites.push(key);
+          else await memory.set(key, data, ctx);
+        },
+        async revalidateTag() {},
+      });
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      let callCount = 0;
+      const cached = unstable_cache(
+        async (): Promise<string> => {
+          callCount++;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("refresh failed");
+        },
+        [`foreground-refresh-failure-${appRouter ? "app" : "pages"}`],
+        { revalidate: 1 },
+      );
+      const readOuter = registerCachedFunction(
+        async (key: string) => `${key}:${await cached()}`,
+        "test:foreground-refresh-failure:outer",
+      );
+
+      try {
+        if (appRouter) {
+          const values = await runWithRequestContext(
+            createRequestContext({ unstableCacheRevalidation: "background" }),
+            () => runInWorkStoreScope(() => Promise.all([readOuter("a"), readOuter("b")])),
+          );
+          expect(values).toEqual(["a:stale-value", "b:stale-value"]);
+          // The two outer caches waited for one refresh.
+          expect(callCount).toBe(1);
+          expect(consoleError).toHaveBeenCalledWith(
+            expect.stringContaining("unstable_cache revalidation failed"),
+            expect.objectContaining({ message: "refresh failed" }),
+          );
+        } else {
+          await expect(
+            runWithRequestContext(createRequestContext(), () => cached()),
+          ).rejects.toThrow("refresh failed");
+          expect(callCount).toBe(1);
+        }
+        expect(unstableCacheWrites).toEqual([]);
+      } finally {
+        consoleError.mockRestore();
+        setCacheHandler(new MemoryCacheHandler());
+      }
+    },
+  );
+
   it("unstable_cache with no revalidate option caches indefinitely", async () => {
     const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
       await import("../packages/vinext/src/shims/cache.js");

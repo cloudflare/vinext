@@ -26,6 +26,7 @@ import {
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { sha256Hex } from "../utils/hash.js";
 import { isInsideUnifiedScope, getRequestContext } from "./unified-request-context.js";
+import { cacheForRequest } from "./cache-for-request.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
@@ -654,6 +655,39 @@ function scheduleUnstableCacheBackgroundRevalidation(
   waitUntilUnstableCacheRevalidation(trackedRevalidation);
 }
 
+// The request's foreground refreshes of stale unstable_cache entries, by key,
+// like Next.js's `workStore.pendingRevalidates`.
+const getPendingForegroundUnstableCacheRefreshes = cacheForRequest(
+  () => new Map<string, Promise<unknown>>(),
+);
+
+/**
+ * Refresh a stale entry before returning it, as Next.js does inside a work
+ * store when the entry's consumer will persist the result: the request's
+ * reads of the entry share one refresh, and if it fails they get the stale
+ * value, with the error logged.
+ * Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+ */
+function refreshStaleUnstableCacheEntryInForeground(
+  cacheKey: string,
+  staleValue: unknown,
+  refresh: () => Promise<unknown>,
+): Promise<unknown> {
+  const pending = getPendingForegroundUnstableCacheRefreshes();
+  let refreshing = pending.get(cacheKey);
+  if (!refreshing) {
+    refreshing = refresh().catch((err: unknown) => {
+      console.error(
+        `[vinext] unstable_cache revalidation failed for ${cacheKey}; using the stale value:`,
+        err,
+      );
+      return staleValue;
+    });
+    pending.set(cacheKey, refreshing);
+  }
+  return refreshing;
+}
+
 function runUnstableCacheCallback<Args extends unknown[], Result>(
   fn: (...args: Args) => Promise<Result>,
   args: Args,
@@ -818,6 +852,24 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
               );
               return cached.value;
             }
+            if (isInsideWorkStoreScope()) {
+              return await refreshStaleUnstableCacheEntryInForeground(cacheKey, cached.value, () =>
+                refreshUnstableCacheResult(
+                  fn,
+                  args,
+                  keyedArgs,
+                  cacheKey,
+                  tags,
+                  revalidateSeconds,
+                  staleEntry,
+                  cacheRead,
+                  false,
+                ),
+              );
+            }
+            // Like Next.js without a work store (Pages Router, outside a
+            // render), the refresh below runs on its own and its failure
+            // propagates.
           } else {
             return cached.value;
           }
