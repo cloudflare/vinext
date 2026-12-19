@@ -15,6 +15,14 @@ export const metadata = {
 
 Development, bundling, and production builds run on Vite 8 instead of the Next.js compiler toolchain. Vite plugins can extend the build, while webpack plugins and framework-specific build internals do not carry over automatically.
 
+### Babel
+
+As with Turbopack, vinext looks for a Babel config file in the project root (`.babelrc`, `.babelrc.json`, `.babelrc.js`, `.babelrc.mjs`, `.babelrc.cjs`, `babel.config.js`, `babel.config.json`, `babel.config.mjs` or `babel.config.cjs`, the first found in that order). A `.babelrc`, `.babelrc.json`, `.babelrc.js`, `babel.config.js` or `babel.config.json` runs over your app's own JS and TS files in dev and build, before Vite's transforms. The four `.mjs` and `.cjs` names stop dev and build with an error, as the Next.js Babel loader does with both bundlers. Dependencies in `node_modules` are left out, except those in `transpilePackages`, which also get it when dev prebundles them. `next/babel` in the config loads the preset from the `next` package in your project, which then only enables syntax, and Vite still compiles JSX, TypeScript and Next.js features afterwards.
+
+As in Next.js, Babel gets only the config's `plugins`, `presets`, `env` and `target`, and `api.caller((caller) => caller.target)` is `"web"` for browser code and `"node"` for server code. Babel still reads a root `babel.config.*` in full on its own, and as in Next.js, its `ignore`, `only` and `overrides` are matched against a placeholder file in the project root with the file's extension (`basename.js`), not against each file's own path. vinext builds every route into one server bundle, so routes with `export const runtime = "edge"` also see `"node"`, where Next.js gives them `"web"`.
+
+Next.js bundles Babel, but vinext uses the one installed in your project, so add `@babel/core` to your devDependencies, along with the presets and plugins your config names, such as `@babel/preset-flow`. To keep a Babel config that is only meant for another tool, such as Jest, set `experimental.turbopackUseBuiltinBabel: false` in `next.config` and vinext ignores it.
+
 ## Build output file names
 
 Production client JS, CSS, and Web Worker files use hash-only names, so component and source file names never appear in public asset URLs:

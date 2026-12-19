@@ -8,6 +8,7 @@
 import { detectPackageManager, findDir, findViteConfigPath } from "./utils/project.js";
 import { normalizePageExtensions } from "./routing/file-matcher.js";
 import { POSTCSS_CONFIG_FILES } from "./plugins/postcss.js";
+import { findBabelConfigFile } from "./plugins/babel.js";
 import { parseProgram, unwrapExpression } from "./plugins/ast-utils.js";
 import type { ESTree } from "vite";
 import fs from "node:fs";
@@ -328,6 +329,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.clientTraceMetadata": { status: "supported" },
   "experimental.useLightningcss": { status: "supported" },
   "experimental.lightningCssFeatures": { status: "supported" },
+  "experimental.turbopackUseBuiltinBabel": { status: "supported" },
   "experimental.disableOptimizedLoading": { status: "supported" },
   "experimental.gestureTransition": { status: "supported" },
   "experimental.appNavFailHandling": { status: "supported" },
@@ -933,6 +935,11 @@ type ConfigKeys = {
    * set by an unresolved spread) or differs between phase branches.
    */
   pageExtensionsUnresolved?: boolean;
+  /**
+   * Whether every phase branch sets `experimental.turbopackUseBuiltinBabel`
+   * to the literal `false`.
+   */
+  builtinBabelDisabled?: boolean;
 };
 
 /** The property key name of an object property, or null for spreads/computed keys. */
@@ -1126,9 +1133,11 @@ function collectConfigKeys(source: string): ConfigKeys {
       return spread.length === 1 ? expandSpreads(spread[0], depth + 1) : [prop];
     });
   let pageExtensionsUnresolved = false;
+  let builtinBabelDisabled = configObjs.length > 0;
   for (const configObj of configObjs) {
     let branchExts: string[] | undefined;
     let branchUnresolved = false;
+    let branchBabelDisabled = false;
     // Within one object a later property replaces an earlier one (including
     // one from a spread), so child keys are tracked per branch, then merged.
     const branchNested = new Map<string, Set<string>>();
@@ -1148,6 +1157,7 @@ function collectConfigKeys(source: string): ConfigKeys {
         branchUnresolved = branchExts === undefined;
       }
       branchNested.delete(name);
+      if (name === "experimental") branchBabelDisabled = false;
       const childObjs = resolveObjects(value);
       if (!childObjs.length) continue;
       const children = new Set<string>();
@@ -1155,6 +1165,10 @@ function collectConfigKeys(source: string): ConfigKeys {
         for (const childProp of childObj.properties) {
           const childName = propertyKeyName(childProp);
           if (childName) children.add(childName);
+          if (name === "experimental" && childName === "turbopackUseBuiltinBabel") {
+            const childValue = unwrapExpression((childProp as ESTree.ObjectProperty).value);
+            branchBabelDisabled = childValue?.type === "Literal" && childValue.value === false;
+          }
         }
       }
       branchNested.set(name, children);
@@ -1164,6 +1178,7 @@ function collectConfigKeys(source: string): ConfigKeys {
     }
     branchExtensions.push(branchExts);
     if (branchUnresolved) pageExtensionsUnresolved = true;
+    if (!branchBabelDisabled) builtinBabelDisabled = false;
   }
   if (!pageExtensionsUnresolved && branchExtensions.some(Boolean)) {
     const sets = branchExtensions.map((e) => normalizePageExtensions(e));
@@ -1171,7 +1186,7 @@ function collectConfigKeys(source: string): ConfigKeys {
     else pageExtensionsUnresolved = true;
   }
 
-  return { top, nested, pageExtensions, pageExtensionsUnresolved };
+  return { top, nested, pageExtensions, pageExtensionsUnresolved, builtinBabelDisabled };
 }
 
 function findNextConfigPath(root: string): string | null {
@@ -1635,6 +1650,33 @@ export function checkConventions(root: string): CheckItem[] {
       }
       break; // Only check the first config file found
     }
+  }
+
+  const babelConfigFile = findBabelConfigFile(root);
+  const nextConfigPath = babelConfigFile ? findNextConfigPath(root) : null;
+  const builtinBabelDisabled =
+    nextConfigPath !== null &&
+    collectConfigKeys(fs.readFileSync(nextConfigPath, "utf-8")).builtinBabelDisabled === true;
+  if (babelConfigFile && builtinBabelDisabled) {
+    items.push({
+      name: `Babel config (${path.basename(babelConfigFile)})`,
+      status: "supported",
+      detail: "ignored, as experimental.turbopackUseBuiltinBabel is false",
+    });
+  } else if (babelConfigFile && /\.[cm]js$/.test(babelConfigFile)) {
+    items.push({
+      name: `Babel config (${path.basename(babelConfigFile)})`,
+      status: "unsupported",
+      detail:
+        "the Next.js Babel loader does not support .mjs or .cjs config files; rename it to .babelrc.js, babel.config.js or a JSON config",
+    });
+  } else if (babelConfigFile) {
+    items.push({
+      name: `Babel config (${path.basename(babelConfigFile)})`,
+      status: "supported",
+      detail:
+        "runs over your app's own files before Vite's transforms, as with Turbopack; install @babel/core, or set experimental.turbopackUseBuiltinBabel: false to ignore it",
+    });
   }
 
   if (cjsGlobalFiles.length > 0) {

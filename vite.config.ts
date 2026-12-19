@@ -42,6 +42,8 @@ export default defineConfig({
       "tests/e2e/cloudflare-next-intl-example/**",
       "examples/**",
       "packages/types/next/upstream/**",
+      // Flow syntax, which only the fixture's Babel config can parse.
+      "tests/fixtures/pages-babel-flow/lib/mycomponent.js",
       // Keeps an escaped identifier that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
     ],
@@ -299,6 +301,7 @@ export default defineConfig({
             "tests/metadata-page-extensions.test.ts",
             "tests/metadata-parent-file-image.test.ts",
             "tests/jsconfig-base-url.test.ts",
+            "tests/babel-config.test.ts",
             "tests/middleware-matcher-auth.test.ts",
             "tests/middleware-status-redirect.test.ts",
             "tests/next-image-alias.test.ts",
@@ -432,6 +435,7 @@ export default defineConfig({
             "tests/metadata-empty-social-images.test.ts",
             "tests/metadata-page-extensions.test.ts",
             "tests/jsconfig-base-url.test.ts",
+            "tests/babel-config.test.ts",
             "tests/kv-cache-handler.test.ts",
             "tests/metadata-hidden-image-error.test.ts",
             "tests/metadata-parent-file-image.test.ts",

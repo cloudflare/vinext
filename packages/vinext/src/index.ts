@@ -423,6 +423,7 @@ import {
   stripServerExports,
   validatePageExports,
 } from "./plugins/strip-server-exports.js";
+import { createBabelConfigPlugin } from "./plugins/babel.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
 import {
   createImportMetaUrlPlugin,
@@ -3328,6 +3329,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
     },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
+    // A project Babel config runs first, as Turbopack's Babel loader does
+    // ahead of SWC, so syntax only it understands (Flow, a plugin's output)
+    // reaches every later transform as plain JS/TS.
+    createBabelConfigPlugin({ getNextConfig: () => nextConfig, vinextRuntimeDir: __dirname }),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
