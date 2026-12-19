@@ -5,9 +5,11 @@
  * elsewhere (another route, a Pages Router page, an external package) still
  * applies.
  *
- * /page holds the cases of Next.js's test/e2e/app-dir/next-dynamic-css
+ * /next-dynamic-css is Next.js's test/e2e/app-dir/next-dynamic-css fixture
  * (https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/app-dir/next-dynamic-css/next-dynamic-css.test.ts),
- * extended with the cases where the client copy has to stay. Issue #1515.
+ * with its checks. /page extends the same cases (a helper module, a template,
+ * a component outside app/), and the other routes hold the cases where the
+ * client copy has to stay. Issue #1515.
  * Fixture: tests/fixtures/app-layout-owned-css.
  */
 import fs from "node:fs/promises";
@@ -68,6 +70,27 @@ test.describe("layout-owned global CSS (dev)", () => {
   test.afterAll(async () => {
     if (devServer) await devServer.close();
     if (fixtureRoot) await fs.rm(fixtureRoot, { recursive: true, force: true });
+  });
+
+  // Next.js's own fixture and checks, unchanged: app/next-dynamic-css is its
+  // app/page. The #inner2 check is an it.todo in Next.js's dev mode.
+  test("orders styles as Next.js's next-dynamic-css test checks", async ({ page }) => {
+    await page.goto(`${baseUrl}/next-dynamic-css`);
+
+    const server = page.locator("#server");
+    await expect(server).toHaveText("Hello Server");
+    await expect(server).toHaveCSS("background-color", "rgb(0, 128, 0)");
+    await expect(server).toHaveCSS("color", "rgb(0, 0, 0)");
+
+    const component = page.locator("#component");
+    await expect(component).toHaveText("Hello Component");
+    await expect(component).toHaveCSS("background-color", "rgb(0, 128, 0)");
+    await expect(component).toHaveCSS("color", "rgb(0, 0, 0)");
+
+    await expect(page.locator("#global")).toHaveText("Hello Global");
+    await expect(page.locator("#global")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(page.locator("#global")).toHaveCSS("color", "rgb(0, 0, 0)");
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(255, 255, 255)");
   });
 
   test("keeps the layout's global CSS before the styles that override it", async ({ page }) => {
