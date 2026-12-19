@@ -2704,10 +2704,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     await generateRouteTypes({
       root,
       appDir: hasAppDir ? appDir : null,
+      pagesDir: hasPagesDir ? pagesDir : null,
       pageExtensions: nextConfig.pageExtensions,
       typedRoutes: nextConfig.typedRoutes,
-      redirects: nextConfig.redirects,
-      rewrites: nextConfig.rewrites,
+      redirects: nextConfig.unprocessedCustomRoutes.redirects,
+      rewrites: nextConfig.unprocessedCustomRoutes.rewrites,
     });
   }
 

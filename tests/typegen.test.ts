@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import {
   loadNextConfig,
+  loadProjectNextConfig,
   PHASE_PRODUCTION_BUILD,
   resolveNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
@@ -213,6 +214,10 @@ void [Boundary, LegacyBoundary, InferredBoundary, ErrorPage, errorProps, info];
   return result.status === 0 ? "" : `${result.stdout ?? ""}${result.stderr ?? ""}`;
 }
 
+const TYPED_ROUTES_INLINE_CONFIG_FIXTURE = fileURLToPath(
+  new URL("./fixtures/app-typed-routes-inline-config", import.meta.url),
+);
+
 const TYPED_ROUTES_FIXTURE = fileURLToPath(new URL("./fixtures/app-typed-routes", import.meta.url));
 
 async function withTypedRoutesProject<T>(run: (root: string) => Promise<T>): Promise<T> {
@@ -229,8 +234,8 @@ async function generateTypesFromNextConfig(root: string) {
     root,
     pageExtensions: config.pageExtensions,
     typedRoutes: config.typedRoutes,
-    redirects: config.redirects,
-    rewrites: config.rewrites,
+    redirects: config.unprocessedCustomRoutes.redirects,
+    rewrites: config.unprocessedCustomRoutes.rewrites,
   });
 }
 
@@ -781,19 +786,25 @@ describe("generateRouteTypes with typedRoutes", () => {
         dts.indexOf("type DynamicRoutes"),
         dts.indexOf("type RouteImpl"),
       );
-      // Static routes: App Router pages (route groups and slots dropped, %5F
-      // decoded), Pages Router pages, App route handlers and, as in Next.js,
-      // Pages Router API routes by file path.
+      // Static routes: App Router pages (route groups and slots dropped, only
+      // %5F decoded, so app/x/%5Bslug%5D stays a literal static route),
+      // Pages Router pages, App route handlers and, as in Next.js, Pages
+      // Router API routes by file path. Like Next.js, app/legacy/page.jsx
+      // (not a page.ts(x) or .md(x) file) and pages/api/index.ts (the
+      // reserved /api page) are left out.
       expect(staticRoutes).toBe(`type StaticRoutes = 
     | \`/\` // app/page.tsx
     | \`/about\` // pages/about.tsx
     | \`/api-test\` // app/api-test/route.ts
     | \`/dashboard\` // app/dashboard/page.tsx
     | \`/dashboard/settings\` // app/dashboard/settings/page.tsx
+    | \`/feed\` // app/feed/page.tsx
+    | \`/x/%5Bslug%5D\` // app/x/%5Bslug%5D/page.tsx
     | \`pages/api/hello.ts\` // pages/api/hello.ts
   `);
       // Dynamic routes, including redirect and rewrite sources converted from
-      // path-to-regexp syntax.
+      // path-to-regexp syntax, and the route app/feed/(.)item/[id] intercepts,
+      // which has no page of its own.
       expect(dynamicRoutes).toBe(`type DynamicRoutes<T extends string = string> = 
     | \`/_shop/\${OptionalCatchAllSlug<T>}\` // app/%5Fshop/[[...category]]/page.tsx
     | \`/api-legacy/\${SafeSlug<T>}/\${OptionalCatchAllSlug<T>}\` // /api-legacy/[version]/[[...endpoint]]
@@ -803,6 +814,7 @@ describe("generateRouteTypes with typedRoutes", () => {
     | \`/blog/\${SafeSlug<T>}/\${OptionalCatchAllSlug<T>}\` // /blog/[category]/[[...slug]]
     | \`/docs-old/\${CatchAllSlug<T>}\` // /docs-old/[...path]
     | \`/docs/\${CatchAllSlug<T>}\` // app/docs/[...slug]/page.tsx
+    | \`/feed/item/\${SafeSlug<T>}\` // app/feed/(.)item/[id]/page.tsx
     | \`/gallery/photo/\${SafeSlug<T>}\` // app/gallery/photo/[id]/page.tsx
     | \`/project/\${SafeSlug<T>}\` // app/(logged-in)/project/[slug]/page.tsx
     | \`/users/\${SafeSlug<T>}\` // pages/users/[id].tsx
@@ -864,6 +876,64 @@ describe("generateRouteTypes with typedRoutes", () => {
     });
   });
 
+  // Next.js's typegen calls the redirects() and rewrites() callbacks itself
+  // (createRouteTypesManifest), so it never sees the locale-prefixed copies
+  // its router adds for i18n.
+  it("types redirect and rewrite sources as written, without i18n locale prefixes", async () => {
+    await withTempProject(async (root) => {
+      const config = await resolveNextConfig(
+        {
+          typedRoutes: true,
+          i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+          redirects: async () => [
+            { source: "/old/:slug", destination: "/new/:slug", permanent: false },
+          ],
+          rewrites: async () => [{ source: "/legacy/:path+", destination: "/docs/:path+" }],
+        },
+        root,
+      );
+      // The runtime redirects carry the locale-prefixed copies.
+      expect(config.redirects.map((redirect) => redirect.source)).toContain("/en/old/:slug");
+
+      await generateRouteTypes({
+        root,
+        typedRoutes: config.typedRoutes,
+        redirects: config.unprocessedCustomRoutes.redirects,
+        rewrites: config.unprocessedCustomRoutes.rewrites,
+      });
+      const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
+      expect(dts).toContain("| `/old/${SafeSlug<T>}` // /old/[slug]");
+      expect(dts).toContain("| `/legacy/${CatchAllSlug<T>}` // /legacy/[...path]");
+      expect(dts).not.toContain("/en/");
+      expect(dts).not.toContain("/fr/");
+    });
+  });
+
+  it("takes Pages Router routes only from the given pagesDir", async () => {
+    await withTypedRoutesProject(async (root) => {
+      await generateRouteTypes({ root, pagesDir: null, typedRoutes: true });
+      const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
+      expect(dts).toContain("| `/dashboard` // app/dashboard/page.tsx");
+      expect(dts).not.toContain("pages/");
+    });
+  });
+
+  it("reads typedRoutes from an inline vinext({ nextConfig }) like the plugin", async () => {
+    await withTempProject(async (root) => {
+      await cp(TYPED_ROUTES_INLINE_CONFIG_FIXTURE, root, { recursive: true });
+      await linkPackage(root, "vinext");
+
+      const config = await resolveNextConfig(
+        await loadProjectNextConfig(root, PHASE_PRODUCTION_BUILD),
+        root,
+      );
+      expect(config.typedRoutes).toBe(true);
+
+      const result = await generateRouteTypes({ root, typedRoutes: config.typedRoutes });
+      expect(await readFile(result.linkTypesPath!, "utf-8")).toContain("| `/` // app/page.tsx");
+    });
+  }, 30_000);
+
   it("does not write link.d.ts when typedRoutes is off, and removes a stale one", async () => {
     await withTypedRoutesProject(async (root) => {
       await generateTypesFromNextConfig(root);
@@ -916,6 +986,31 @@ describe("generateRouteTypes with typedRoutes", () => {
       });
     }, 30_000);
   }
+
+  it("types the Pages Router routes of the directory the plugin resolved in dev", async () => {
+    await withTempProject(async (root) => {
+      // vinext({ appDir }) names the directory holding app/ and pages/.
+      const baseDir = path.join(root, "frontend");
+      await cp(TYPED_ROUTES_FIXTURE, baseDir, { recursive: true });
+
+      let server: ViteDevServer | null = null;
+      try {
+        server = await createServer({
+          root,
+          logLevel: "silent",
+          plugins: [vinext({ appDir: baseDir, nextConfig: { typedRoutes: true } })],
+        });
+
+        await eventually(async () => {
+          const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
+          expect(dts).toContain("| `/about` // frontend/pages/about.tsx");
+          expect(dts).toContain("| `/dashboard` // frontend/app/dashboard/page.tsx");
+        });
+      } finally {
+        await server?.close();
+      }
+    });
+  }, 30_000);
 
   it("updates typed links when Pages Router files are added in dev", async () => {
     await withTypedRoutesProject(async (root) => {

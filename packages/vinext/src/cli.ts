@@ -26,7 +26,11 @@ import { runCheck, formatReport } from "./check.js";
 import { init as runInit } from "./init.js";
 import { resolveInitOptions } from "./init-platform.js";
 import { loadDotenv } from "./config/dotenv.js";
-import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
+import {
+  loadProjectNextConfig,
+  resolveNextConfig,
+  PHASE_PRODUCTION_BUILD,
+} from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
 import { generateRouteTypes } from "./typegen.js";
 import { isUnknownRecord } from "./utils/record.js";
@@ -284,16 +288,17 @@ async function typegen() {
     root,
     mode: "production",
   });
+  // Like the plugin, an inline vinext({ nextConfig }) replaces next.config.*.
   const resolvedNextConfig = await resolveNextConfig(
-    await loadNextConfig(root, PHASE_PRODUCTION_BUILD),
+    await loadProjectNextConfig(root, PHASE_PRODUCTION_BUILD),
     root,
   );
   const result = await generateRouteTypes({
     root,
     pageExtensions: resolvedNextConfig.pageExtensions,
     typedRoutes: resolvedNextConfig.typedRoutes,
-    redirects: resolvedNextConfig.redirects,
-    rewrites: resolvedNextConfig.rewrites,
+    redirects: resolvedNextConfig.unprocessedCustomRoutes.redirects,
+    rewrites: resolvedNextConfig.unprocessedCustomRoutes.rewrites,
   });
   const nextEnvMessage =
     result.nextEnvStatus === "unchanged"

@@ -21,6 +21,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
+import { findViteConfigPath } from "../utils/project.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
@@ -563,6 +564,39 @@ export async function findVinextNextConfigInPlugins(
 }
 
 /**
+ * The next.config a project's vinext plugin uses, for CLI commands that run
+ * outside Vite: an inline `vinext({ nextConfig })` in its Vite config, which
+ * replaces next.config.*, or else next.config.* itself.
+ */
+export async function loadProjectNextConfig(
+  root: string,
+  phase: string,
+): Promise<NextConfig | null> {
+  const viteConfigPath = findViteConfigPath(root);
+  let inline: NextConfigInput | null = null;
+  if (viteConfigPath) {
+    try {
+      const { loadConfigFromFile } = await import("vite");
+      const loaded = await loadConfigFromFile(
+        {
+          command: phase === PHASE_DEVELOPMENT_SERVER ? "serve" : "build",
+          mode: "production",
+          isSsrBuild: false,
+          isPreview: false,
+        },
+        viteConfigPath,
+        root,
+        "silent",
+      );
+      inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
+    } catch {
+      // A Vite config whose plugins can't load here: next.config decides.
+    }
+  }
+  return inline ? await resolveNextConfigInput(inline, phase) : await loadNextConfig(root, phase);
+}
+
+/**
  * Resolved configuration with all async values awaited.
  */
 export type ResolvedNextConfig = {
@@ -630,6 +664,15 @@ export type ResolvedNextConfig = {
     beforeFiles: NextRewrite[];
     afterFiles: NextRewrite[];
     fallback: NextRewrite[];
+  };
+  /**
+   * `redirects` and `rewrites` as next.config returned them, before i18n
+   * locale prefixing. Typed links accept these sources: Next.js's typegen
+   * calls the config callbacks itself.
+   */
+  unprocessedCustomRoutes: {
+    redirects: NextRedirect[];
+    rewrites: ResolvedNextConfig["rewrites"];
   };
   headers: NextHeader[];
   images: NextConfig["images"];
@@ -2141,6 +2184,10 @@ export async function resolveNextConfig(
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      unprocessedCustomRoutes: {
+        redirects: [],
+        rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      },
       headers: [],
       images: undefined,
       i18n: null,
@@ -2529,6 +2576,8 @@ export async function resolveNextConfig(
   const cacheMaxMemorySize: number | undefined =
     typeof config.cacheMaxMemorySize === "number" ? config.cacheMaxMemorySize : undefined;
 
+  const unprocessedCustomRoutes = { redirects, rewrites };
+
   // Apply Next.js i18n locale-prefix transformation to redirects, rewrites,
   // and headers.
   // When i18n is configured and a rule does NOT carry `locale: false`, the
@@ -2604,6 +2653,7 @@ export async function resolveNextConfig(
     prefetchInlining,
     redirects,
     rewrites,
+    unprocessedCustomRoutes,
     headers,
     images,
     i18n,

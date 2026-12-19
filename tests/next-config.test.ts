@@ -227,6 +227,28 @@ describe("deprecated config warnings", () => {
     ]);
   });
 
+  it("keeps redirect and rewrite sources as written apart from the locale-prefixed ones", async () => {
+    const config = await resolveNextConfig({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+      redirects: async () => [{ source: "/old/:slug", destination: "/new", permanent: false }],
+      rewrites: async () => ({
+        beforeFiles: [{ source: "/before", destination: "/x" }],
+        afterFiles: [],
+        fallback: [{ source: "/fallback", destination: "/y" }],
+      }),
+    });
+
+    expect(config.redirects.map((redirect) => redirect.source)).toContain("/en/old/:slug");
+    expect(config.unprocessedCustomRoutes).toEqual({
+      redirects: [{ source: "/old/:slug", destination: "/new", permanent: false }],
+      rewrites: {
+        beforeFiles: [{ source: "/before", destination: "/x" }],
+        afterFiles: [],
+        fallback: [{ source: "/fallback", destination: "/y" }],
+      },
+    });
+  });
+
   it("resolves typedRoutes", async () => {
     await expect(resolveNextConfig({})).resolves.toMatchObject({ typedRoutes: false });
     await expect(resolveNextConfig(null)).resolves.toMatchObject({ typedRoutes: false });
@@ -3071,6 +3093,10 @@ describe("detectNextIntlConfig", () => {
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      unprocessedCustomRoutes: {
+        redirects: [],
+        rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      },
       headers: [],
       images: undefined,
       i18n: null,

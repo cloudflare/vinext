@@ -7,6 +7,7 @@ import { appRouteGraph } from "./routing/app-router.js";
 import { apiRouter, pagesRouter } from "./routing/pages-router.js";
 import { patternToNextFormat } from "./routing/route-validation.js";
 import { decodeRouteSegment } from "./routing/utils.js";
+import { normalizePageExtensions } from "./routing/file-matcher.js";
 import { compareStrings } from "./utils/compare.js";
 import {
   normalizePathTokens,
@@ -22,12 +23,14 @@ type CustomRouteSource = { source: string };
 type GenerateRouteTypesOptions = {
   root: string;
   appDir?: string | null;
+  /** The Pages Router directory, or null for none. Found under `root` when omitted. */
+  pagesDir?: string | null;
   pageExtensions?: readonly string[];
   /** next.config `typedRoutes`: also write `.next/types/link.d.ts`. */
   typedRoutes?: boolean;
-  /** Resolved next.config redirects, whose sources typed links accept. */
+  /** next.config redirects, before i18n locale prefixing: typed links accept their sources. */
   redirects?: readonly CustomRouteSource[];
-  /** Resolved next.config rewrites, whose sources typed links accept. */
+  /** next.config rewrites, before i18n locale prefixing: typed links accept their sources. */
   rewrites?: {
     beforeFiles: readonly CustomRouteSource[];
     afterFiles: readonly CustomRouteSource[];
@@ -82,7 +85,12 @@ export async function generateRouteTypes(
         : findDir(root, "app", "src/app");
   const outPath = path.join(root, ".next", "types", "routes.d.ts");
   const linkTypesPath = path.join(root, ".next", "types", "link.d.ts");
-  const pagesDir = findDir(root, "pages", "src/pages");
+  const pagesDir =
+    options.pagesDir === null
+      ? null
+      : options.pagesDir
+        ? path.resolve(options.pagesDir)
+        : findDir(root, "pages", "src/pages");
   const typedRoutes = options.typedRoutes === true;
 
   const model = appDir
@@ -173,8 +181,10 @@ type RouteTypeModel = {
   routeHandlerRoutes: string[];
   params: Map<string, ParamShape>;
   layoutSlots: Map<string, string[]>;
-  /** Absolute file of each page and route handler route, for link.d.ts comments. */
-  routeFiles: Map<string, string>;
+  /** App Router pages typed links accept, as [Next.js route, absolute file]. */
+  linkPages: LinkRoute[];
+  /** App Router route handlers typed links accept, as [Next.js route, absolute file]. */
+  linkRouteHandlers: LinkRoute[];
 };
 
 function emptyRouteTypeModel(): RouteTypeModel {
@@ -184,7 +194,8 @@ function emptyRouteTypeModel(): RouteTypeModel {
     routeHandlerRoutes: [],
     params: new Map(),
     layoutSlots: new Map(),
-    routeFiles: new Map(),
+    linkPages: [],
+    linkRouteHandlers: [],
   };
 }
 
@@ -200,10 +211,30 @@ async function collectRouteTypeModel(
   const layoutRouteSet = new Set<string>();
   const routeHandlerRouteSet = new Set<string>();
 
+  // Typed links take App Router routes the way Next.js maps app files to
+  // routes (createPagesMapping, processAppRoutes and createRouteTypesManifest
+  // in packages/next/src/build/route-discovery.ts and route-types-utils.ts):
+  // the raw directory names, with only `%5F` decoded; intercepting pages
+  // resolved to the route they intercept; and pages only from `page.ts`,
+  // `page.tsx`, `.mdx` and `.md` files.
+  const addLinkPage = (route: string, file: string) => {
+    if (NEXT_TYPED_PAGE_FILE_RE.test(file)) model.linkPages.push([route, file]);
+  };
   for (const route of graph.routes) {
-    const file = route.pagePath ?? route.routePath;
-    const nextRoute = patternToNextFormat(route.pattern);
-    if (file && !model.routeFiles.has(nextRoute)) model.routeFiles.set(nextRoute, file);
+    const linkRoute = nextAppRoute(route.routeSegments);
+    if (route.routePath) model.linkRouteHandlers.push([linkRoute, route.routePath]);
+    // A synthetic slot sub-route's page is a fallback from another route;
+    // its own pages are the slot pages below.
+    if (route.pagePath && !route.childrenSlot?.synthetic) addLinkPage(linkRoute, route.pagePath);
+    for (const slot of route.parallelSlots) {
+      if (slot.pagePath) addLinkPage(linkRoute, slot.pagePath);
+      for (const intercept of slot.interceptingRoutes) {
+        addLinkPage(patternToNextFormat(intercept.targetPattern), intercept.pagePath);
+      }
+    }
+    for (const intercept of route.siblingIntercepts) {
+      addLinkPage(patternToNextFormat(intercept.targetPattern), intercept.pagePath);
+    }
   }
 
   for (const route of segmentGraph.pages.values()) {
@@ -517,38 +548,42 @@ async function collectLinkRoutes(
   options: GenerateRouteTypesOptions,
 ): Promise<LinkRoute[]> {
   const relativeFile = (file: string) => path.relative(root, file);
-  const appRouteEntry = (route: string): LinkRoute => {
-    const file = model.routeFiles.get(route);
-    return [route, file ? relativeFile(file) : route];
-  };
+  const appEntries = (entries: readonly LinkRoute[]): LinkRoute[] =>
+    entries.map(([route, file]) => [route, relativeFile(file)]);
   const customRouteEntries = (sources: readonly CustomRouteSource[]): LinkRoute[] =>
     sources.flatMap(({ source }) =>
       convertCustomRouteSource(source).map((route): LinkRoute => [route, route]),
     );
 
-  const [pageRoutes, apiRoutes] = pagesDir
-    ? await Promise.all([
-        pagesRouter(pagesDir, options.pageExtensions),
-        apiRouter(pagesDir, options.pageExtensions),
-      ])
-    : [[], []];
+  // Next.js splits Pages Router files by their page key: `/api/*` are API
+  // routes, listed by file path; the other reserved pages are skipped.
+  // processPageRoutes in packages/next/src/build/route-discovery.ts.
+  const pageRoutes: LinkRoute[] = [];
+  const apiRoutes: LinkRoute[] = [];
+  if (pagesDir) {
+    const [pages, apis] = await Promise.all([
+      pagesRouter(pagesDir, options.pageExtensions),
+      apiRouter(pagesDir, options.pageExtensions),
+    ]);
+    const extensions = normalizePageExtensions(options.pageExtensions);
+    for (const { filePath } of [...pages, ...apis]) {
+      const page = getPageFromPath(`/${path.relative(pagesDir, filePath)}`, extensions);
+      const file = relativeFile(filePath);
+      if (page.startsWith("/api/")) apiRoutes.push([file, file]);
+      else if (!RESERVED_PAGE.test(page)) pageRoutes.push([page, file]);
+    }
+  }
   const rewrites = options.rewrites;
 
   const routes: LinkRoute[] = [
-    ...model.pageRoutes.map(appRouteEntry),
-    ...pageRoutes.map((route): LinkRoute => [
-      patternToNextFormat(route.pattern),
-      relativeFile(route.filePath),
-    ]),
+    ...appEntries(model.linkPages),
+    ...pageRoutes,
     ...customRouteEntries(options.redirects ?? []),
     ...customRouteEntries(
       rewrites ? [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback] : [],
     ),
-    ...model.routeHandlerRoutes.map(appRouteEntry),
-    ...apiRoutes.map((route): LinkRoute => {
-      const file = relativeFile(route.filePath);
-      return [file, file];
-    }),
+    ...appEntries(model.linkRouteHandlers),
+    ...apiRoutes,
   ];
 
   const visited = new Set<string>();
@@ -557,6 +592,44 @@ async function collectLinkRoutes(
     visited.add(route);
     return true;
   });
+}
+
+// Pages Next.js keeps out of the Pages Router routes: packages/next/src/build/utils.ts
+const RESERVED_PAGE = /^\/(_app|_error|_document|api(\/|$))/;
+
+// App files whose routes Next.js types as pages (createRouteTypesManifest).
+const NEXT_TYPED_PAGE_FILE_RE = /(?:page\.ts|page\.tsx|\.mdx|\.md)$/;
+
+/**
+ * A route's raw directory segments as a Next.js app route: route groups and
+ * `@slot` segments dropped, `%5F` decoded to `_` (normalizeAppPath and
+ * createPagesMapping in Next.js).
+ */
+function nextAppRoute(routeSegments: readonly string[]): string {
+  const segments = routeSegments.filter(
+    (segment) =>
+      segment !== "" && !(segment.startsWith("(") && segment.endsWith(")")) && segment[0] !== "@",
+  );
+  return `/${segments.join("/")}`.replace(/%5F/g, "_");
+}
+
+/**
+ * A Pages Router file's page key: its path from the pages directory without
+ * the page extension (longest first) or a trailing `/index`.
+ *
+ * Ported from Next.js: getPageFromPath in packages/next/src/build/route-discovery.ts
+ */
+function getPageFromPath(pagePath: string, pageExtensions: readonly string[]): string {
+  let page = pagePath;
+  const sorted = [...pageExtensions].sort((a, b) => b.length - a.length);
+  for (const extension of sorted) {
+    if (page.endsWith(`.${extension}`)) {
+      page = page.slice(0, -(extension.length + 1));
+      break;
+    }
+  }
+  if (page.endsWith("/index")) page = page.slice(0, -"/index".length);
+  return page === "" ? "/" : page;
 }
 
 /**
