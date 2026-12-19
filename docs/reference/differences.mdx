@@ -17,9 +17,9 @@ Development, bundling, and production builds run on Vite 8 instead of the Next.j
 
 ## CommonJS default imports
 
-As with Turbopack, a default import of a CommonJS package that sets `exports.__esModule` and puts its export on `exports.default`, such as `use-media` or `react-player`, gives you `exports.default`. That holds in production builds and in the browser during development, whether or not your `package.json` has `"type": "module"`. vinext sets Vite's `legacy.inconsistentCjsInterop` to get this behaviour. Set it to `false` yourself to get Node's behaviour, which gives you `module.exports`.
+As with Turbopack, in a production build a default import of a CommonJS package that sets `exports.__esModule` and puts its export on `exports.default`, such as `use-media` or `react-player`, gives you `exports.default`, whether or not your `package.json` has `"type": "module"`. A package that sets `exports.__esModule` without a `default` still gives you `module.exports`. vinext sets Vite's `legacy.inconsistentCjsInterop` for builds to get this behaviour. Set it to `false` yourself to get Node's behaviour, which gives you `module.exports`.
 
-In `vinext dev`, Server Components and server rendering still give you `module.exports` for such a package, because `@vitejs/plugin-rsc` loads it there as Node would. If a page fails only in development with an error such as `useMedia is not a function` or `Element type is invalid ... but got: object`, use the package's named export (`import { useMedia } from "use-media"`), or unwrap it yourself: `import * as mod from "react-player"` and then `mod.default?.default ?? mod.default`.
+In `vinext dev`, an app with `"type": "module"` (which `vinext init` adds) still gives you `module.exports` for such a package, in the browser, in Server Components and in server rendering. vinext doesn't set `legacy.inconsistentCjsInterop` in dev, because Vite's dev interop would then give `undefined` for a default import of a package that sets `exports.__esModule` without a `default`. If a page fails only in development with an error such as `useMedia is not a function` or `Element type is invalid ... but got: object`, use the package's named export (`import { useMedia } from "use-media"`), or unwrap it yourself: `import * as mod from "react-player"` and then `mod.default?.default ?? mod.default`.
 
 ## Build output file names
 
