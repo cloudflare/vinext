@@ -63,6 +63,7 @@ export default defineConfig({
     jsPlugins: [
       "./oxlint-plugins/prefer-import-alias.ts",
       "./oxlint-plugins/prefer-shared-utils.ts",
+      "./oxlint-plugins/vinext.ts",
     ],
     rules: {
       "@typescript-eslint/no-explicit-any": "error",
@@ -86,6 +87,7 @@ export default defineConfig({
       "react/rules-of-hooks": "error",
       "react/self-closing-comp": "error",
       "vinext-utils/prefer-shared-utils": "error",
+      "vinext/no-shell-true": "error",
     },
     overrides: [
       {

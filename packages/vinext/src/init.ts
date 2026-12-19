@@ -855,6 +855,11 @@ export async function init(options: InitOptions): Promise<InitResult> {
       new Promise<string>((resolve, reject) => {
         const child = spawn(cmd, {
           cwd: opts.cwd,
+          // `exec` takes the install command as one string (the detected
+          // package manager plus JSON-quoted dependency specs), and on Windows
+          // package managers are `.cmd` shims, which Node only spawns through
+          // a shell.
+          // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
           stdio: ["inherit", "pipe", "pipe"],
         });
