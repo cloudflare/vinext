@@ -35,6 +35,7 @@ import {
   parseProgram,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
+  staticStringValue,
   stringLiteralValue,
   unwrapExpression,
   walkAst,
@@ -1451,21 +1452,30 @@ export function createFontOwnerPlugin(options: {
           if (!callee) return;
           let local: string | null = null;
           let google: boolean | undefined;
+          // A member read with a key that isn't a static name
+          // (`fonts[name]`), which may name any loader of the proxy.
+          let dynamicMember = false;
           if (callee.type === "Identifier") {
             local = callee.name;
             google = loaderLocals.get(local);
-          } else if (
-            callee.type === "MemberExpression" &&
-            !callee.computed &&
-            callee.object.type === "Identifier" &&
-            callee.property.type === "Identifier"
-          ) {
+          } else if (callee.type === "MemberExpression" && callee.object.type === "Identifier") {
             local = callee.object.name;
-            google = loaderObjectLocals.has(local)
-              ? GOOGLE_FONT_UTILITY_EXPORTS.has(callee.property.name)
-                ? undefined
-                : true
-              : loaderLocals.get(`${local}.${callee.property.name}`);
+            // `fonts.Inter` and `fonts["Inter"]` name the same member; the
+            // font transforms rewrite only the first, so a computed call stays
+            // with the runtime (`cssModuleCall` below).
+            const property = callee.computed
+              ? staticStringValue(callee.property)
+              : getAstName(callee.property);
+            if (property !== null) {
+              google = loaderObjectLocals.has(local)
+                ? GOOGLE_FONT_UTILITY_EXPORTS.has(property)
+                  ? undefined
+                  : true
+                : loaderLocals.get(`${local}.${property}`);
+            } else if (loaderObjectLocals.has(local)) {
+              google = true;
+              dynamicMember = true;
+            }
           }
           // Only a name that resolves to the module scope is the import: a
           // parameter or local of the same name shadows it.
@@ -1476,6 +1486,7 @@ export function createFontOwnerPlugin(options: {
           const cssModuleCall = google
             ? transformedLocals.has(local!) &&
               node.callee === callee &&
+              !(callee.type === "MemberExpression" && callee.computed) &&
               node.arguments[0]?.type === "ObjectExpression" &&
               extractStaticValue(node.arguments[0]) !== undefined
             : callee.type === "Identifier" &&
@@ -1486,11 +1497,13 @@ export function createFontOwnerPlugin(options: {
           if (!cssModuleCall) runtimeCall = true;
           if (firstArgument?.type === "ObjectExpression") {
             s.appendLeft(firstArgument.start + 1, `_vinextOwner: ${quotedKey}, `);
-          } else if (google && node.arguments.length === 0) {
+          } else if (google && !dynamicMember && node.arguments.length === 0) {
             // Parenthesized, so `vinext:google-fonts` (which parses with
             // `preserveParens` and takes only an object-literal first
             // argument) leaves the call to the runtime as it did without
-            // options. The call ends at its `)`.
+            // options. The call ends at its `)`. A dynamic key may name one
+            // of the shims' utilities, whose parameter is not options, so its
+            // call is left as it is.
             s.appendLeft(node.end - 1, `({ _vinextOwner: ${quotedKey} })`);
           }
         });

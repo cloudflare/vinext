@@ -1224,6 +1224,44 @@ describe("vinext:font-owner plugin", () => {
         `const other2 = other({ src: "./c.woff2" });`,
       ]),
     ).toBe(true);
+    // `vinext:google-fonts` rewrites `fonts.Inter(...)` but not a computed
+    // member of the proxy, which the runtime loads.
+    const proxy = [`import * as fonts from "next/font/google";`];
+    expect(runtimeOwner([...statics, ...proxy, `const a = fonts.Inter({});`])).toBe(false);
+    expect(runtimeOwner([...statics, ...proxy, `const a = fonts["Roboto"]({});`])).toBe(true);
+    expect(runtimeOwner([...statics, ...proxy, "const a = fonts[`Roboto`]();"])).toBe(true);
+    expect(runtimeOwner([...statics, ...proxy, `const a = fonts[name]({});`])).toBe(true);
+    expect(runtimeOwner([...statics, ...proxy, `const s = fonts["getSSRFontStyles"]();`])).toBe(
+      false,
+    );
+  });
+
+  // The runtime loads a computed member of the proxy like `fonts.Roboto`, so
+  // its call carries the owner too, or its CSS reaches every route.
+  it("passes the key to computed calls on a Google proxy", () => {
+    const transform = getFontOwnerTransform("/project");
+    const code = [
+      `import * as fonts from "next/font/google";`,
+      `import googleFonts from "next/font/google";`,
+      `import * as local from "next/font/local";`,
+      `const a = fonts["Roboto"]({ subsets: ["latin"] });`,
+      "const b = googleFonts[`Roboto_Mono`]();",
+      `const c = fonts[name]({ weight: "400" });`,
+      `const d = fonts[name]();`,
+      `const e = local["default"]({ src: "./e.woff2" });`,
+      `const f = fonts["getSSRFontStyles"]();`,
+    ].join("\n");
+    const result = transform(code, "/project/app/layout.tsx");
+    const owner = `_vinextOwner: "app/layout.tsx", `;
+    expect(result.code).toContain(`const a = fonts["Roboto"]({${owner} subsets: ["latin"] });`);
+    expect(result.code).toContain(
+      'const b = googleFonts[`Roboto_Mono`](({ _vinextOwner: "app/layout.tsx" }));',
+    );
+    expect(result.code).toContain(`const c = fonts[name]({${owner} weight: "400" });`);
+    // A dynamic key may name a utility, whose parameter is not options.
+    expect(result.code).toContain(`const d = fonts[name]();`);
+    expect(result.code).toContain(`const e = local["default"]({${owner} src: "./e.woff2" });`);
+    expect(result.code).toContain(`const f = fonts["getSSRFontStyles"]();`);
   });
 
   it("passes the key to loader calls in every script module extension", () => {
