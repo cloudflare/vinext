@@ -3702,6 +3702,94 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // A shared response stage can answer an image request with the 404 page a
+  // document request stored. Next.js answers it before the page renders
+  // (base-server.ts `is404Page`), so the stored page's validators and font
+  // preload Link don't carry over, while those next.config headers set,
+  // which Next.js staged before the check, still do.
+  it.each([
+    ["sets them", '"config"', "Wed, 17 Dec 2026 00:00:00 GMT", "</config.css>; rel=preload"],
+    ["doesn't set them", null, null, null],
+  ] as const)(
+    "keeps only next.config validators and Link on a stored hybrid Pages 404 page's plain-text 404 (config %s)",
+    async (_name, etag, lastModified, link) => {
+      const pagesEntry: PagesEntry = {
+        matchPageRoute: () => ({ route: { isDynamic: true, pattern: "/items/:id" } }),
+        renderPage: () => new Response("unexpected render", { status: 500 }),
+      };
+      const handler = createHandler({
+        configHeaders: [
+          {
+            source: "/items/:id",
+            headers: [
+              { key: "x-config", value: "1" },
+              ...(etag === null
+                ? []
+                : [
+                    { key: "ETag", value: etag },
+                    { key: "Last-Modified", value: lastModified },
+                    { key: "Link", value: link },
+                  ]),
+            ],
+          },
+        ],
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            buildRequestHeaders: () => null,
+            applyRouteHandlerMiddlewareContext: (response: Response) => response,
+            getDraftModeCookieHeader: () => null,
+            loadPagesEntry: () => ({
+              ...pagesEntry,
+              renderPage(stageRequest: Request) {
+                return fallbackOptions.dispatchPagesResponseStage!(
+                  stageRequest,
+                  "page",
+                  "static",
+                  false,
+                  false,
+                  undefined,
+                );
+              },
+            }),
+          }),
+      });
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        async () =>
+          new Response("<html>404</html>", {
+            status: 404,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              etag: '"stored"',
+              "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+              link: "</font.woff2>; rel=preload; as=font",
+              "x-vinext-pages-not-found-render": "page",
+            },
+          }),
+      );
+
+      const response = await handler(
+        new Request("https://example.test/docs/items/1", {
+          headers: { "sec-fetch-dest": "image" },
+        }),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+
+      expect(dispatchResponseStage).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(404);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-config")).toBe("1");
+      expect(response.headers.get("etag")).toBe(etag);
+      expect(response.headers.get("last-modified")).toBe(lastModified);
+      expect(response.headers.get("link")).toBe(link);
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      await expect(response.text()).resolves.toBe("Not Found");
+    },
+  );
+
   // Only the page handler marks a /404 or `notFound` render. A copy of the
   // marker that a Pages API route or middleware sets on an API response must
   // not replace the response's own Cache-Control with the plain-text 404's.

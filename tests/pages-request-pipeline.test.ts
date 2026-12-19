@@ -684,6 +684,7 @@ describe("middleware", () => {
             status: 201,
             responseHeaders: [
               ["content-type", "image/png"],
+              ["link", "</mw.css>; rel=preload; as=style"],
               ["x-mw-seen", "1"],
             ],
           }),
@@ -698,6 +699,7 @@ describe("middleware", () => {
                   ...(renderStatus === 304 ? {} : { "content-type": "text/html; charset=utf-8" }),
                   etag: '"html-404"',
                   "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+                  link: "</font.woff2>; rel=preload; as=font",
                   "x-nextjs-cache": "HIT",
                   ...(marked ? { "x-vinext-pages-not-found-render": marked } : {}),
                 },
@@ -716,9 +718,11 @@ describe("middleware", () => {
           "private, no-cache, no-store, max-age=0, must-revalidate",
         );
         // Next.js answers before the page renders (base-server.ts), so the
-        // stored 404 page's validators don't carry over.
+        // stored 404 page's validators and font preload Link don't carry
+        // over; middleware's Link does.
         expect(result.response.headers.has("etag")).toBe(false);
         expect(result.response.headers.has("last-modified")).toBe(false);
+        expect(result.response.headers.get("link")).toBe("</mw.css>; rel=preload; as=style");
       }
       await expect(result.response.text()).resolves.toBe(body);
     },

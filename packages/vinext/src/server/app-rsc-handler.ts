@@ -135,6 +135,7 @@ import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import {
   badRequestResponse,
   isNonHtmlSubresourceRequest,
+  isPages404SubresourceRequest,
   notFoundResponse,
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
@@ -2880,7 +2881,27 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           // Only the page handler marks a /404 or `notFound` render for the
           // bridge's `is404Page` check; a next.config header of the same name
           // must not mark one, nor change the page handler's marker.
-          const pagesNotFoundRender = response.headers.get(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
+          let pagesNotFoundRender = response.headers.get(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
+          // A `page` render here, for a request the bridge answers with the
+          // plain-text 404, came from the response-stage cache. Drop what only
+          // the page render produced before next.config headers apply, so
+          // values they set stay, as Next.js sets them before its `is404Page`
+          // check (base-server.ts). What is left holds only what Next.js
+          // sends, so the bridge treats it as the page handler's own
+          // `plain-text` 404.
+          if (
+            pagesNotFoundRender === "page" &&
+            isPages404SubresourceRequest(
+              stageRequest.method,
+              stageRequest.headers.get("sec-fetch-dest"),
+              isRscRequest || stageRequest.headers.get("rsc") === "1",
+              false,
+            )
+          ) {
+            const { withoutStoredPagesRenderHeaders } = await import("./pages-not-found-render.js");
+            response = withoutStoredPagesRenderHeaders(response, "page");
+            pagesNotFoundRender = "plain-text";
+          }
           response = await applyConfigHeadersToResponseStage(
             response,
             resourceKind === "api" || requestTimePolicyOwner,

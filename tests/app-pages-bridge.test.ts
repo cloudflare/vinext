@@ -480,7 +480,7 @@ describe("renderPagesFallback", () => {
   // Next.js's `is404Page` branch answers before the page renders and only
   // overwrites the status, Cache-Control and Content-Type: the page handler's
   // plain-text 404 keeps the headers it set (getServerSideProps's own), and
-  // a stored 404 page's validators don't carry over.
+  // a stored 404 page's validators and font preload Link don't carry over.
   it.each([
     ["page", 404, 404, "Not Found"],
     [null, 404, 201, "<html>404</html>"],
@@ -532,6 +532,7 @@ describe("renderPagesFallback", () => {
                         }),
                     etag: '"etag"',
                     "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+                    link: "</font.woff2>; rel=preload; as=font",
                     ...(marker ? { "x-vinext-pages-not-found-render": marker } : {}),
                   },
                 },
@@ -547,6 +548,7 @@ describe("renderPagesFallback", () => {
         const keepsValidators = marker === "plain-text";
         expect(response?.headers.get("etag")).toBe(keepsValidators ? '"etag"' : null);
         expect(response?.headers.has("last-modified")).toBe(keepsValidators);
+        expect(response?.headers.has("link")).toBe(keepsValidators);
       }
       expect(await response!.text()).toBe(body);
     },
