@@ -18,6 +18,8 @@ const outputRootGroups = new Map<string, readonly string[]>();
 let inThreadHooksRegistered = false;
 /** The port the off-thread hook reads the groups from, once it is registered. */
 let offThreadPort: MessagePort | undefined;
+/** Whether Node's permission model refused to register the off-thread hook. */
+let offThreadHookRefused = false;
 
 function withTrailingSlash(href: string): string {
   return href.endsWith("/") ? href : `${href}/`;
@@ -108,11 +110,14 @@ function propagateRebuildQuery(url: string, parentURL: string | undefined): stri
  * synchronously before each resolution: `postMessage` has queued a snapshot
  * by the time it returns, so an import started after a group is recorded is
  * resolved with it.
+ *
+ * Returns false when Node's permission model refuses `module.register`
+ * (`--permission` without `--allow-worker`), so there is no hook.
  */
-function registerRebuildHook(): void {
+function registerRebuildHook(): boolean {
   const registerHooks = (nodeModule as Partial<typeof nodeModule>).registerHooks;
   if (typeof registerHooks === "function") {
-    if (inThreadHooksRegistered) return;
+    if (inThreadHooksRegistered) return true;
     registerHooks({
       resolve(specifier, context, nextResolve) {
         const result = nextResolve(specifier, context);
@@ -121,9 +126,10 @@ function registerRebuildHook(): void {
       },
     });
     inThreadHooksRegistered = true;
-    return;
+    return true;
   }
-  if (offThreadPort) return;
+  if (offThreadPort) return true;
+  if (offThreadHookRefused) return false;
   const source = `
     import { receiveMessageOnPort } from "node:worker_threads";
     const propagate = ${propagateRebuildQueryWithin.toString()};
@@ -141,13 +147,21 @@ function registerRebuildHook(): void {
     }
   `;
   const { port1, port2 } = new MessageChannel();
-  nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`, {
-    data: { port: port2, groups: [...outputRootGroups.values()] },
-    transferList: [port2],
-  });
+  try {
+    nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`, {
+      data: { port: port2, groups: [...outputRootGroups.values()] },
+      transferList: [port2],
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ERR_ACCESS_DENIED") throw error;
+    port1.close();
+    offThreadHookRefused = true;
+    return false;
+  }
   // Read synchronously by the hook, never listened to here.
   port1.unref();
   offThreadPort = port1;
+  return true;
 }
 
 /**
@@ -175,15 +189,14 @@ function registerRebuildHook(): void {
  * `require.cache` does not clear. For the same reason, an `import()` that an
  * output-local CommonJS module starts is not scoped either.
  */
-function enableRebuildImportScope(...outputRoots: string[]): readonly string[] {
+function enableRebuildImportScope(...outputRoots: string[]): readonly string[] | undefined {
   const scopes = [...new Set(outputRoots.flatMap(scopeHrefs))].sort();
   const key = JSON.stringify(scopes);
   if (!outputRootGroups.has(key)) {
     outputRootGroups.set(key, scopes);
     offThreadPort?.postMessage([...outputRootGroups.values()]);
   }
-  registerRebuildHook();
-  return scopes;
+  return registerRebuildHook() ? scopes : undefined;
 }
 
 /**
@@ -219,6 +232,11 @@ const rebuiltEntryImports = new Map<string, Promise<unknown>>();
  * Done once per rebuilt entry URL: a later import of the same URL gets the
  * same module, and leaves the CommonJS modules its graph loaded in the cache,
  * so the entry and a later `require()` share them.
+ *
+ * When Node's permission model refuses the hook (Node 22.0 to 22.14 under
+ * `--permission` without `--allow-worker`), the entry is only loaded, as it
+ * was before the scope existed: under its cache-busted URL, with the previous
+ * build's other modules and CommonJS.
  */
 export function importRebuiltServerEntry<T>(
   entryUrl: string,
@@ -228,7 +246,9 @@ export function importRebuiltServerEntry<T>(
 ): Promise<T> {
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
-  evictRebuiltCommonJs(cache, enableRebuildImportScope(...outputRoots));
+  const scopes = enableRebuildImportScope(...outputRoots);
+  if (!scopes) return load();
+  evictRebuiltCommonJs(cache, scopes);
   const imported = load();
   rebuiltEntryImports.set(entryUrl, imported);
   return imported;

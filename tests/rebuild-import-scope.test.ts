@@ -139,4 +139,40 @@ describe("rebuild import scope", () => {
     },
     30_000,
   );
+
+  // Node 22.0 to 22.14 under the permission model without --allow-worker
+  // refuse module.register. The rebuilt entry is then loaded as it was before
+  // the scope existed: re-evaluated under its own URL, with the previous
+  // build's other modules and CommonJS kept.
+  it("loads a rebuilt entry as before when the permission model refuses the hook", async () => {
+    const graphDir = path.join(fixture, "graph");
+    const graphEntry = pathToFileURL(path.join(graphDir, "index.mjs")).href;
+    const cachedCommonJs = path.join(graphDir, "cached.cjs");
+    const script = `
+      const scope = await import(${JSON.stringify(scopeModule)});
+      const first = await import(${JSON.stringify(graphEntry)});
+      const rebuiltUrl = ${JSON.stringify(`${graphEntry}?vinext-rebuild=2`)};
+      const cache = { [${JSON.stringify(cachedCommonJs)}]: {} };
+      const rebuilt = await scope.importRebuiltServerEntry(rebuiltUrl, [${JSON.stringify(graphDir)}], cache, () => import(rebuiltUrl));
+      console.log(JSON.stringify({
+        freshEntry: rebuilt.marker !== first.marker,
+        sharedKept: rebuilt.instance === first.instance,
+        commonJsKept: Object.keys(cache),
+      }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, [
+      "--permission",
+      "--allow-fs-read=*",
+      "--import",
+      WITHOUT_REGISTER_HOOKS,
+      "--input-type=module",
+      "-e",
+      script,
+    ]);
+    expect(JSON.parse(stdout)).toEqual({
+      freshEntry: true,
+      sharedKept: true,
+      commonJsKept: [cachedCommonJs],
+    });
+  }, 30_000);
 });
