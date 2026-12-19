@@ -9144,9 +9144,12 @@ export const loadServerActionClient = ${
     // pages and layouts: its value, that the module is a Server Component,
     // and that cacheComponents is enabled. Every App segment module reaches
     // the RSC environment, so checking there reports each module once.
-    {
+    // Script sources are checked before any transform, as Next reads their
+    // source; other sources (MDX) after every transform, once whichever MDX
+    // plugin owns the file has compiled it to the module Next loads.
+    ...(["pre", "post"] as const).map((stage): Plugin => ({
       name: "vinext:validate-app-segment-config",
-      enforce: "pre",
+      enforce: stage,
       transform: {
         filter: {
           id: { exclude: VIRTUAL_MODULE_ID_RE },
@@ -9155,6 +9158,8 @@ export const loadServerActionClient = ${
         async handler(code, id) {
           if (!hasAppDir || this.environment?.name !== "rsc") return null;
           const modulePath = stripViteModuleQuery(id);
+          const scriptSource = isAppSegmentScriptSource(modulePath);
+          if (scriptSource !== (stage === "pre")) return null;
           const canonicalId = canonicalizePageTransformPath(modulePath);
           if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
           // Only the segment files route discovery found: an ordinary module
@@ -9164,7 +9169,7 @@ export const loadServerActionClient = ${
           // Defaults, and sources Next.js doesn't statically analyse (MDX),
           // are checked only by Next's parse of each route's loaded modules:
           // in every build, and in dev only for dynamic routes.
-          const valueOnly = segmentFile.valueOnly === true || !isAppSegmentScriptSource(modulePath);
+          const valueOnly = segmentFile.valueOnly === true || !scriptSource;
           if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
           validateAppSegmentConfig(code, {
             cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
@@ -9176,7 +9181,7 @@ export const loadServerActionClient = ${
           return null;
         },
       },
-    },
+    })),
     {
       name: "vinext:validate-middleware-exports",
       enforce: "pre",

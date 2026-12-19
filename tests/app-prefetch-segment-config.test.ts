@@ -14,7 +14,8 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ViteDevServer } from "vite";
+import mdx from "@mdx-js/rollup";
+import type { PluginOption, ViteDevServer } from "vite";
 import { createBuilder } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -476,7 +477,7 @@ describe("App Router prefetch segment config", () => {
   }, 120_000);
 
   /** Builds the build fixture with its root files and only `dir`'s case. */
-  async function buildCase(dir: string): Promise<void> {
+  async function buildCase(dir: string, plugins: PluginOption[] = []): Promise<void> {
     const root = await createIsolatedFixture(BUILD_FIXTURE_DIR, "vinext-prefetch-build-", (src) => {
       const rel = path.relative(BUILD_FIXTURE_DIR, src).split(path.sep);
       return rel[0] !== "app" || rel.length < 2 || !rel[1].includes("-") || rel[1] === dir;
@@ -492,6 +493,7 @@ describe("App Router prefetch segment config", () => {
             pageExtensions: ["tsx", "ts", "jsx", "js", "mdx"],
           },
         }),
+        ...plugins,
       ],
       logLevel: "silent",
     });
@@ -520,6 +522,14 @@ describe("App Router prefetch segment config", () => {
   );
 
   // That parse skips Client Components.
+  // The app's own MDX plugin, listed after vinext's, compiles the page after
+  // vinext's pre-transforms: the check reads its compiled output.
+  it("fails the build on an invalid prefetch value in MDX compiled by the app's plugin", async () => {
+    await expect(buildCase("mdx-value", [mdx()])).rejects.toThrow(
+      'Invalid prefetch value "allow-runtime" on "/mdx-value", must be "auto", "partial", or "force-disabled".',
+    );
+  }, 120_000);
+
   // That parse skips Client Components, a default no loader tree selects (its
   // slot has a page on every route), and an interception host's owner
   // default, which next-app-loader replaces with a synthetic null default.

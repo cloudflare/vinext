@@ -42,6 +42,8 @@ type AppRouteTreePrefetchSlot = {
   layout?: unknown;
   layoutIndex?: number;
   name: string;
+  /** Route segments from the root to the folder that owns the slot. */
+  ownerTreePosition?: number | null;
   page?: unknown;
   /**
    * The folders from the slot root to its active page, route groups and
@@ -283,10 +285,16 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
   );
 
   for (const slot of Object.values(route.slots ?? {})) {
+    // The slot hangs from the segment of the folder that owns it, which may
+    // have no layout of its own (an `@panel` beside `dashboard/page.tsx`
+    // under only the root layout), so the owner's position wins over its
+    // nearest layout's.
     const ownerPosition =
-      slot.layoutIndex === undefined || slot.layoutIndex < 0
-        ? route.routeSegments.length
-        : (route.layoutTreePositions?.[slot.layoutIndex] ?? route.routeSegments.length);
+      typeof slot.ownerTreePosition === "number"
+        ? slot.ownerTreePosition
+        : slot.layoutIndex === undefined || slot.layoutIndex < 0
+          ? route.routeSegments.length
+          : (route.layoutTreePositions?.[slot.layoutIndex] ?? route.routeSegments.length);
     const owner = nodesByPosition.get(ownerPosition) ?? current;
     // An unmatched slot is Next.js's lone `__DEFAULT__` node, holding only
     // its default (next-app-loader's setSyntheticDefault), so the slot's

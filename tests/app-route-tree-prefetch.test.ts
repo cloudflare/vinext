@@ -393,6 +393,39 @@ describe("App Router route tree prefetch", () => {
     expect((page?.prefetchHints ?? 0) & (SubtreeHasPartialPrefetching | PrefetchDisabled)).toBe(0);
   });
 
+  // `app/dashboard/@panel/page.tsx` under only `app/layout.tsx`: the slot's
+  // nearest layout is the root, but Next's loader tree nests it at
+  // `dashboard`, so the partial bit reaches both ancestors.
+  it("hangs a slot from its owner segment, not its nearest layout", async () => {
+    const data = await readTree(
+      await routeTreeResponse({
+        layoutTreePositions: [0],
+        layouts: [smallModule],
+        page: smallModule,
+        routeSegments: ["dashboard"],
+        slots: {
+          panel: {
+            layoutIndex: 0,
+            name: "panel",
+            ownerTreePosition: 1,
+            page: { default() {}, prefetch: "partial" },
+          },
+        },
+      }),
+    );
+
+    const dashboard = data.tree.slots?.children;
+    expect(dashboard?.name).toBe("dashboard");
+    expect(dashboard?.slots?.panel).toBeDefined();
+    expect(data.tree.slots?.panel).toBeUndefined();
+    expect((dashboard?.prefetchHints ?? 0) & SubtreeHasPartialPrefetching).toBe(
+      SubtreeHasPartialPrefetching,
+    );
+    expect(data.tree.prefetchHints & SubtreeHasPartialPrefetching).toBe(
+      SubtreeHasPartialPrefetching,
+    );
+  });
+
   it("uses configured prefetchInlining thresholds for route-tree hints", async () => {
     const data = await readTree(
       await routeTreeResponse(
