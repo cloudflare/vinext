@@ -3872,6 +3872,16 @@ export const config = { matcher: "${matcher}" };
       expect(data.headers.get("content-type")).toContain("application/json");
       expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
     });
 
     it("returns { pageProps } JSON for a getStaticProps page", async () => {
@@ -9523,6 +9533,16 @@ describe("Production server middleware (Pages Router)", () => {
       expect(data.headers.get("content-type")).toContain("application/json");
       expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {
