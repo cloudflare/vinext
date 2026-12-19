@@ -912,26 +912,45 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
       // "use cache: private" uses per-request in-memory cache
       if (cacheVariant === "private") {
+        // Each entry is the invocation's promise, registered before it runs,
+        // so a concurrent call with the same key in this request joins the
+        // pending invocation and a later one reuses the completed entry, like
+        // Next.js's request-scoped pending and completed invocation maps
+        // (use-cache-wrapper.ts, ResolvableSharedCacheResult).
         const privateCache = _getPrivateState()._privateCache!;
-        const privateHit = privateCache.get(cacheKey) as
-          | { result: TResult; serialized?: SerializedCacheResult["cacheEntry"] }
+        // The private cache is heterogeneous across cached functions; the key
+        // includes this function's stable id, so an entry belongs to this TResult.
+        const privateEntry = privateCache.get(cacheKey) as
+          | Promise<{ result: TResult; serialized?: SerializedCacheResult["cacheEntry"] }>
           | undefined;
-        if (privateHit !== undefined) {
-          // The private cache is heterogeneous across cached functions; the key
-          // includes this function's stable id, so a hit belongs to this TResult.
-          if (privateHit.serialized) {
+        if (privateEntry !== undefined) {
+          const joined = await privateEntry;
+          if (joined.serialized) {
             return rsc.createFromReadableStream<TResult>(
-              uint8ToStream(base64ToUint8(privateHit.serialized.body)),
+              uint8ToStream(base64ToUint8(joined.serialized.body)),
               {},
               { preserveServerReferences: true },
             );
           }
-          return privateHit.result;
+          return joined.result;
         }
 
-        const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
-        if (execution.cacheable) privateCache.set(cacheKey, execution);
-        return execution.result;
+        const pending = executeWithContext(callFn, callArgs, cacheVariant, rsc);
+        privateCache.set(cacheKey, pending);
+        // A failed or unserializable invocation leaves nothing for a later call
+        // to reuse: drop it so the next call runs again. Callers that joined
+        // while it was pending share its outcome.
+        pending.then(
+          (execution) => {
+            if (!execution.cacheable && privateCache.get(cacheKey) === pending) {
+              privateCache.delete(cacheKey);
+            }
+          },
+          () => {
+            if (privateCache.get(cacheKey) === pending) privateCache.delete(cacheKey);
+          },
+        );
+        return (await pending).result;
       }
 
       // Draft mode joins dev in skipping shared cache lookup/storage: the key

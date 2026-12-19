@@ -1632,6 +1632,8 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/vinext
 
+  tests/fixtures/app-use-cache-private-route-handler: {}
+
   tests/fixtures/app-with-src:
     dependencies:
       '@vitejs/plugin-rsc':
