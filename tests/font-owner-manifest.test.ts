@@ -1,9 +1,15 @@
+import fs from "node:fs";
+import os from "node:os";
+import { pathToFileURL } from "node:url";
+import path from "pathslash";
 import { describe, expect, it } from "vite-plus/test";
+import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import {
   buildFontOwnerManifest,
   fontInterceptFiles,
   fontRouteFiles,
 } from "../packages/vinext/src/build/font-owner-manifest.js";
+import { createFontOwnerManifestPlugin } from "../packages/vinext/src/plugins/font-owner-manifest.js";
 
 // Issue #4810: the route font manifest lists, for each App Router route, the
 // modules whose fonts its render carries, like Next.js' next-font-manifest.
@@ -244,5 +250,70 @@ describe("fontInterceptFiles", () => {
       "interception:slot:modal:/:/->/video": ["/app/@modal/(.)video/page.tsx"],
       "interception:sibling": ["/app/@modal/(.)sibling/page.tsx"],
     });
+  });
+});
+
+describe("createFontOwnerManifestPlugin stylesheets", () => {
+  type Hook = (this: unknown, ...args: unknown[]) => unknown;
+
+  // A build's font owner manifest, written by the plugin's own hooks for an RSC
+  // bundle holding `app/layout.tsx`'s font CSS chunk.
+  async function writeManifest(renderBuiltUrl: unknown): Promise<string> {
+    const root = "/srv/app";
+    const plugin = createFontOwnerManifestPlugin({
+      canonicalizeModuleId: (id) => id,
+      getManager: async () =>
+        ({ isScanBuild: false, clientReferenceMetaMap: {} }) as unknown as RscPluginManager,
+      getRoutes: () => [],
+      getAlwaysRenderedFiles: () => [],
+      getRoutelessFiles: () => [],
+      getGlobalNotFoundFiles: () => [],
+      ownerKeys: new Set(["app/layout.tsx"]),
+    });
+    (plugin.configResolved as Hook)({ root, base: "/", experimental: { renderBuiltUrl } });
+    await (plugin.generateBundle as Hook).call(
+      {
+        environment: { name: "rsc" },
+        getModuleIds: () => [],
+        getModuleInfo: () => null,
+      },
+      {},
+      {
+        "font.js": {
+          type: "chunk",
+          facadeModuleId: `${root}/app/layout.tsx.__vinext_font.js`,
+          viteMetadata: { importedCss: new Set(["assets/layout-font.css"]) },
+        },
+      },
+    );
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-font-manifest-"));
+    const buildApp = plugin.buildApp as { handler: Hook };
+    await buildApp.handler({ config: { environments: { rsc: { build: { outDir } } } } });
+    return path.join(outDir, "__vinext_font_owner_manifest.js");
+  }
+
+  it("links a renderBuiltUrl string as the href", async () => {
+    const file = await writeManifest((url: string) => `https://cdn.example/${url}`);
+    const { default: manifest } = await import(pathToFileURL(file).href);
+    expect(manifest.stylesheets).toEqual({
+      "app/layout.tsx": ["https://cdn.example/assets/layout-font.css"],
+    });
+  });
+
+  it("evaluates a renderBuiltUrl runtime expression in the manifest module", async () => {
+    // As @vitejs/plugin-rsc serializes its server resource manifest's hrefs.
+    const file = await writeManifest((url: string) => ({
+      runtime: `globalThis.__vinextFontCdn + ${JSON.stringify(url)}`,
+    }));
+    const global = globalThis as { __vinextFontCdn?: string };
+    global.__vinextFontCdn = "https://runtime.example/";
+    try {
+      const { default: manifest } = await import(pathToFileURL(file).href);
+      expect(manifest.stylesheets).toEqual({
+        "app/layout.tsx": ["https://runtime.example/assets/layout-font.css"],
+      });
+    } finally {
+      delete global.__vinextFontCdn;
+    }
   });
 });

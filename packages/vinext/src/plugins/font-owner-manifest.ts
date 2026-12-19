@@ -114,6 +114,9 @@ export function createFontOwnerManifestPlugin(options: {
   let ssrBuild: { graph: ModuleGraphSnapshot; clientReferences: Map<string, string> } | null = null;
   // The hrefs of each server owner's font stylesheet in the RSC build.
   let fontStylesheets: Record<string, string[]> = {};
+  // The `renderBuiltUrl` runtime expressions those hrefs stand for, by the
+  // placeholder string that holds each one's place in the manifest.
+  let runtimeHrefs = new Map<string, string>();
   const rscOutputDirs = new Set<string>();
 
   const isOwner = (id: string) => options.ownerKeys.has(fontOwnerKey(config.root, id));
@@ -146,7 +149,10 @@ export function createFontOwnerManifestPlugin(options: {
   };
 
   // The URL of a built server CSS file, as @vitejs/plugin-rsc links server
-  // CSS: through `renderBuiltUrl` when one is set, else under `base`.
+  // CSS (`assetsURL`): through `renderBuiltUrl` when one is set, else under
+  // `base`. A `{ runtime }` result is a JavaScript expression the manifest
+  // module evaluates, as plugin-rsc's server resource manifest does: a
+  // placeholder holds its place until `serializeManifest` writes it.
   const builtCssUrl = (file: string): string => {
     const rendered = config.experimental?.renderBuiltUrl?.(file, {
       type: "asset",
@@ -154,7 +160,22 @@ export function createFontOwnerManifestPlugin(options: {
       ssr: true,
       hostId: "",
     });
-    return typeof rendered === "string" ? rendered : config.base + file;
+    if (typeof rendered === "object" && rendered.runtime) {
+      const placeholder = `__vinext_runtime_href_${runtimeHrefs.size}__`;
+      runtimeHrefs.set(placeholder, rendered.runtime);
+      return placeholder;
+    }
+    return typeof rendered === "string" && rendered ? rendered : config.base + file;
+  };
+
+  // The manifest module's source, with each runtime href's expression in
+  // place of its placeholder.
+  const serializeManifest = (manifest: FontOwnerManifest | null): string => {
+    let json = safeJsonStringify(manifest);
+    for (const [placeholder, runtime] of runtimeHrefs) {
+      json = json.replaceAll(JSON.stringify(placeholder), () => `(${runtime})`);
+    }
+    return `export default ${json};\n`;
   };
 
   const resolveManifest = (): FontOwnerManifest | null => {
@@ -302,6 +323,7 @@ export function createFontOwnerManifestPlugin(options: {
         // @vitejs/plugin-rsc copies to the client output with the other
         // server CSS (see `plugins/font-css.ts`).
         fontStylesheets = {};
+        runtimeHrefs = new Map();
         for (const output of Object.values(bundle)) {
           if (output.type !== "chunk") continue;
           const owner = fontCssChunkOwner(output.facadeModuleId);
@@ -372,13 +394,14 @@ export function createFontOwnerManifestPlugin(options: {
             await fs.promises.mkdir(outDir, { recursive: true });
             await fs.promises.writeFile(
               path.join(outDir, FONT_OWNER_MANIFEST_FILE),
-              `export default ${safeJsonStringify(manifest)};\n`,
+              serializeManifest(manifest),
             );
           }),
         );
         rscBuild = null;
         ssrBuild = null;
         fontStylesheets = {};
+        runtimeHrefs = new Map();
         rscOutputDirs.clear();
       },
     },

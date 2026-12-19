@@ -82,6 +82,12 @@ export function canUseFontCssModule(environmentName: string | undefined, code: s
   return environmentName === "rsc" && !hasUseClientDirective(code);
 }
 
+// ECMAScript's line terminators, which end a line comment and, by automatic
+// semicolon insertion, a directive.
+const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
+const isLineTerminator = (char: string) =>
+  char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029";
+
 // The index after the whitespace and comments at `index`, and whether they
 // held a line break, or null in an unterminated comment.
 function skipTrivia(code: string, index: number): { index: number; newline: boolean } | null {
@@ -89,16 +95,16 @@ function skipTrivia(code: string, index: number): { index: number; newline: bool
   while (index < code.length) {
     const char = code[index] ?? "";
     if (/\s/.test(char)) {
-      if (char === "\n" || char === "\r") newline = true;
+      if (isLineTerminator(char)) newline = true;
       index++;
     } else if (code.startsWith("//", index)) {
-      const end = code.indexOf("\n", index + 2);
-      if (end === -1) return { index: code.length, newline };
-      index = end;
+      // The terminator stays, for the whitespace branch to count.
+      index += 2;
+      while (index < code.length && !isLineTerminator(code[index] ?? "")) index++;
     } else if (code.startsWith("/*", index)) {
       const end = code.indexOf("*/", index + 2);
       if (end === -1) return null;
-      if (/[\n\r]/.test(code.slice(index, end))) newline = true;
+      if (LINE_TERMINATOR_RE.test(code.slice(index, end))) newline = true;
       index = end + 2;
     } else {
       break;
@@ -117,9 +123,10 @@ function hasUseClientDirective(code: string): boolean {
   while (trivia) {
     const quote = code[trivia.index];
     if (quote !== '"' && quote !== "'") return false;
-    // The string literal, up to its closing quote.
+    // The string literal, up to its closing quote. `\u2028` and `\u2029` may
+    // stand in a string literal unescaped; `\n` and `\r` may not.
     let end = trivia.index + 1;
-    while (end < code.length && code[end] !== quote && code[end] !== "\n") {
+    while (end < code.length && code[end] !== quote && code[end] !== "\n" && code[end] !== "\r") {
       end += code[end] === "\\" ? 2 : 1;
     }
     if (code[end] !== quote) return false;

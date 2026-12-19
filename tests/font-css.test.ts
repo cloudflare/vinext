@@ -288,6 +288,18 @@ describe("canUseFontCssModule", () => {
     expect(canUseFontCssModule("rsc", '"use strict"; /* a */ "use client"')).toBe(false);
   });
 
+  it("ends a directive at any ECMAScript line terminator", () => {
+    // U+2028 and U+2029 end a statement by automatic semicolon insertion.
+    expect(canUseFontCssModule("rsc", '"use strict"\u2028"use client"')).toBe(false);
+    expect(canUseFontCssModule("rsc", '"use strict"\u2029"use client"')).toBe(false);
+    expect(canUseFontCssModule("rsc", '"use strict"\r"use client"')).toBe(false);
+    // ...and a line comment.
+    expect(canUseFontCssModule("rsc", '"use strict" // a\u2028"use client"')).toBe(false);
+    expect(canUseFontCssModule("rsc", '// a\u2029"use client"')).toBe(false);
+    // A string literal may hold them unescaped.
+    expect(canUseFontCssModule("rsc", '"a\u2028b"; "use client"')).toBe(false);
+  });
+
   it('accepts "use client" outside the directive prologue', () => {
     expect(canUseFontCssModule("rsc", '"use strict"; const a = "use client";')).toBe(true);
     expect(canUseFontCssModule("rsc", '"use client" + suffix;')).toBe(true);
