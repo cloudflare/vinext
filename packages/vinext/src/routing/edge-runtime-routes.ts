@@ -18,7 +18,12 @@ import fs from "node:fs";
 import path, { toSlash } from "pathslash";
 import { extractExportConstObjectString, extractExportConstString } from "../build/report.js";
 import { isProxyFile } from "../server/middleware.js";
-import { findFileWithExts, skipsDeclarationFiles, type ValidFileMatcher } from "./file-matcher.js";
+import {
+  findFileWithExts,
+  findRouteFileWithExts,
+  skipsDeclarationFiles,
+  type ValidFileMatcher,
+} from "./file-matcher.js";
 
 export type EdgeRuntimeSourceKind = "pages" | "app" | "middleware";
 
@@ -82,11 +87,37 @@ function pagesEntryPage(entry: string, fileMatcher: ValidFileMatcher): string {
   return page === "" ? "/" : page;
 }
 
+/**
+ * The page or route files route discovery uses among `entries`: one per stem,
+ * the first in `pageExtensions` order (`findRouteFileWithExts`), whatever order
+ * the directory lists them in.
+ */
+function selectRouteFiles(
+  baseDir: string,
+  entries: string[],
+  fileMatcher: ValidFileMatcher,
+): Array<{ entry: string; filePath: string }> {
+  const stems = new Set<string>();
+  const selected: Array<{ entry: string; filePath: string }> = [];
+  for (const entry of entries) {
+    const stem = fileMatcher.stripExtension(entry);
+    if (stems.has(stem)) continue;
+    stems.add(stem);
+    const filePath = findRouteFileWithExts(
+      path.join(baseDir, path.dirname(stem)),
+      path.basename(stem),
+      fileMatcher,
+    );
+    if (filePath !== null) selected.push({ entry, filePath });
+  }
+  return selected;
+}
+
 function hasEdgePagesRoute(pagesDir: string, fileMatcher: ValidFileMatcher): boolean {
-  for (const entry of listFiles(pagesDir, fileMatcher)) {
-    if (!fileMatcher.isPageFile(entry)) continue;
+  const entries = listFiles(pagesDir, fileMatcher).filter((entry) => fileMatcher.isPageFile(entry));
+  for (const { entry, filePath } of selectRouteFiles(pagesDir, entries, fileMatcher)) {
     if (NODE_ONLY_PAGES_ENTRIES.has(pagesEntryPage(entry, fileMatcher))) continue;
-    if (isEdgeRuntime(readStaticRuntime(path.join(pagesDir, entry), "pages"))) return true;
+    if (isEdgeRuntime(readStaticRuntime(filePath, "pages"))) return true;
   }
   return false;
 }
@@ -100,16 +131,19 @@ function hasEdgeAppRoute(appDir: string, fileMatcher: ValidFileMatcher): boolean
   const pages: Array<{ dir: string; runtime: string | null }> = [];
   for (const entry of entries) {
     const dir = path.dirname(entry);
-    if (fileMatcher.isAppLayoutFile(entry)) {
-      if (layoutRuntimes.has(dir)) continue;
-      // The layout the route graph uses: the first in `pageExtensions` order,
-      // whatever order the directory lists them in.
-      const layout = findFileWithExts(path.join(appDir, dir), "layout", fileMatcher);
-      layoutRuntimes.set(dir, layout === null ? null : readStaticRuntime(layout, "app"));
-    } else if (fileMatcher.isAppRouterRoute(entry)) {
-      if (isEdgeRuntime(readStaticRuntime(path.join(appDir, entry), "app"))) return true;
-    } else if (fileMatcher.isAppRouterPage(entry)) {
-      pages.push({ dir, runtime: readStaticRuntime(path.join(appDir, entry), "app") });
+    if (!fileMatcher.isAppLayoutFile(entry) || layoutRuntimes.has(dir)) continue;
+    // The layout the route graph uses: the first in `pageExtensions` order,
+    // whatever order the directory lists them in.
+    const layout = findFileWithExts(path.join(appDir, dir), "layout", fileMatcher);
+    layoutRuntimes.set(dir, layout === null ? null : readStaticRuntime(layout, "app"));
+  }
+  const routeEntries = entries.filter((entry) => fileMatcher.isAppRouterPage(entry));
+  for (const { entry, filePath } of selectRouteFiles(appDir, routeEntries, fileMatcher)) {
+    const runtime = readStaticRuntime(filePath, "app");
+    if (fileMatcher.isAppRouterRoute(entry)) {
+      if (isEdgeRuntime(runtime)) return true;
+    } else {
+      pages.push({ dir: path.dirname(entry), runtime });
     }
   }
   for (const page of pages) {

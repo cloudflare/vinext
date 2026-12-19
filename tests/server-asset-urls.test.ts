@@ -300,22 +300,26 @@ describe("edge runtime detection", () => {
     ).toBe(expected);
   });
 
-  // A segment with a layout in two page extensions uses the first in
-  // `pageExtensions` order, as the route graph does (`findFileWithExts`),
-  // whatever order the directory lists them in.
+  // A layout, page or route in two page extensions: route discovery uses the
+  // first in `pageExtensions` order (`findFileWithExts`,
+  // `findRouteFileWithExts`), whatever order the directory lists them in.
   it.each([
-    [["js", "tsx"], false, "layout.js, without a runtime"],
-    [["tsx", "js"], true, 'layout.tsx, with runtime = "edge"'],
+    ["app-layout-extension-order", ["js", "tsx"], false, "layout.js, without a runtime"],
+    ["app-layout-extension-order", ["tsx", "js"], true, 'layout.tsx, with runtime = "edge"'],
+    ["app-page-extension-order", ["tsx", "js"], false, "page.tsx, without a runtime"],
+    ["app-page-extension-order", ["js", "tsx"], true, 'page.js, with runtime = "edge"'],
+    ["pages-extension-order", ["tsx", "js"], false, "index.tsx, without a runtime"],
+    ["pages-extension-order", ["js", "tsx"], true, 'index.js, with runtime: "edge"'],
   ])(
-    "tests/fixtures/edge-runtime-scan/app-layout-extension-order with pageExtensions %j → %s (%s)",
-    (pageExtensions, expected) => {
+    "tests/fixtures/edge-runtime-scan/%s with pageExtensions %j → %s (%s)",
+    (name, pageExtensions, expected) => {
+      const appRoot = path.resolve(import.meta.dirname, "fixtures/edge-runtime-scan", name);
+      const dir = (sub: string) =>
+        fs.existsSync(path.join(appRoot, sub)) ? path.join(appRoot, sub) : null;
       expect(
         hasEdgeRuntimeRoutes({
-          pagesDir: null,
-          appDir: path.resolve(
-            import.meta.dirname,
-            "fixtures/edge-runtime-scan/app-layout-extension-order/app",
-          ),
+          pagesDir: dir("pages"),
+          appDir: dir("app"),
           middlewarePath: null,
           fileMatcher: createValidFileMatcher(pageExtensions),
         }),
