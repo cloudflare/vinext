@@ -2606,13 +2606,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       addPage(intercept.pagePath, intercept.layoutPaths);
     };
     for (const route of routes) {
-      addPage(route.pagePath, route.layouts);
+      // A synthetic slot sub-route's children page is a fallback (a default
+      // or a sibling catch-all, which is its own route), not a page entry.
+      if (!route.childrenSlot?.synthetic) addPage(route.pagePath, route.layouts);
       addEntry(route.routePath);
       route.siblingIntercepts.forEach(addIntercept);
       for (const slot of route.parallelSlots) {
-        const slotLayouts = [slot.layoutPath, ...(slot.configLayoutPaths ?? [])].filter(
-          (layoutPath): layoutPath is string => !!layoutPath,
-        );
+        // A slot page owns every layout above it, the route's included.
+        const slotLayouts = [
+          slot.layoutPath,
+          ...(slot.configLayoutPaths ?? []),
+          ...route.layouts,
+        ].filter((layoutPath): layoutPath is string => !!layoutPath);
         addPage(slot.pagePath, slotLayouts);
         slot.interceptingRoutes.forEach(addIntercept);
       }

@@ -12,10 +12,11 @@ export const APP_SEGMENT_PREFETCH_VALUES = ["auto", "partial", "force-disabled"]
 export type AppSegmentPrefetch = (typeof APP_SEGMENT_PREFETCH_VALUES)[number];
 
 /**
- * Cheap pre-parse gate: only modules that mention `prefetch` can export it.
+ * Cheap pre-parse gate: only modules that mention `prefetch`, or hold a
+ * `\u` escape that may spell it (`pre\u0066etch`), can export it.
  * Usable as a Rolldown `transform.filter.code` regex.
  */
-export const APP_SEGMENT_PREFETCH_CANDIDATE_RE = /\bprefetch\b/;
+export const APP_SEGMENT_PREFETCH_CANDIDATE_RE = /\bprefetch\b|\\u/;
 
 export function isAppSegmentPrefetch(value: unknown): value is AppSegmentPrefetch {
   return (APP_SEGMENT_PREFETCH_VALUES as readonly unknown[]).includes(value);

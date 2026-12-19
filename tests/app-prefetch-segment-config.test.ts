@@ -218,6 +218,49 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // Next.js compares the decoded export name, so an escaped identifier counts.
+  it("rejects an invalid prefetch value exported under an escaped identifier", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/escaped-identifier`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "allow-runtime" on "/escaped-identifier", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // getStaticInfoIncludingLayouts walks up every layout from a slot page, so
+  // a layout whose only page sits in a nested slot is analysed with that page.
+  it("checks a layout whose only page is in a nested parallel slot", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/slot-owner/nested`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "allow-runtime" on "/slot-owner/nested", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // A slot sub-route's children render the parent's default.tsx, which Next.js
+  // never analyses as a page entry.
+  it("ignores prefetch in the default a slot sub-route renders as its children", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/synthetic/members`);
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain("Synthetic children default");
+    expect(body).toContain("Team members slot page");
+  });
+
   it.each([
     ["page", "/client-page", "client-page/page.tsx"],
     ["layout", "/client-layout/inner", "client-layout/layout.tsx"],
