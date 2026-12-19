@@ -617,7 +617,17 @@ function prefetchUrl(
             shellHeaders.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
           }
           const ownerLeaveCount = owner?.leaveCount;
-          const shellRscUrl = await createRscRequestUrl(fullHref, shellHeaders);
+          // This runs detached from, or after, the main setup, which may have
+          // settled and released its token already. Register its own so a
+          // cache invalidation or a navigation here still cancels it.
+          const shellSetup = beginPrefetchSetup(destination);
+          let shellRscUrl: string;
+          try {
+            shellRscUrl = await createRscRequestUrl(fullHref, shellHeaders);
+          } finally {
+            endPrefetchSetup(shellSetup);
+          }
+          if (shellSetup.cancelled) return;
           // The Link left meanwhile, so this prefetch was dropped.
           if (owner && owner.leaveCount !== ownerLeaveCount) return;
           const shellCacheKey = AppElementsWire.encodeCacheKey(shellRscUrl, interceptionContext);

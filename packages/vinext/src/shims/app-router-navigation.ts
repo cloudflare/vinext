@@ -1419,7 +1419,19 @@ export async function fetchRouteTreeGatedPrefetch(options: {
   const routeTreeHeaders = new Headers(headers);
   routeTreeHeaders.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
   routeTreeHeaders.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
-  const routeTreeRscUrl = await createRscRequestUrl(fullHref, routeTreeHeaders);
+  // The caller's setup has already registered the payload entry and may have
+  // released its token, so this step registers its own: a cache invalidation
+  // must not let it insert a route-tree entry afterwards. Once cancelled, the
+  // payload request still goes ahead, since a navigation may be waiting on it.
+  const destination = toAppPrefetchDestination(fullHref);
+  const setup = destination === null ? null : beginPrefetchSetup(destination);
+  let routeTreeRscUrl: string;
+  try {
+    routeTreeRscUrl = await createRscRequestUrl(fullHref, routeTreeHeaders);
+  } finally {
+    if (setup !== null) endPrefetchSetup(setup);
+  }
+  if (setup?.cancelled) return fetchFullRscPayload();
   const routeTreeCacheKey = AppElementsWire.encodeCacheKey(routeTreeRscUrl, interceptionContext);
   let routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
   if (routeTreeEntry === undefined) {
