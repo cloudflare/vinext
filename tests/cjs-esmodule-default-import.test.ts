@@ -15,10 +15,12 @@
  * build, Rolldown's `__toESM` then honours `__esModule`, and still falls back
  * to `module.exports` for a module without an own `default`
  * (`fake-named-only`), as Turbopack's `interopEsm` does. Vite's dev import
- * analysis has no such fallback, so dev keeps Node's interop.
+ * analysis has no such fallback, so dev keeps Node's interop, and the dev test
+ * checks only that a module without an own default isn't undefined.
  *
- * Known limitation: in `vinext dev`, a default import of such a package still
- * gives `module.exports`, in the browser and in Server Components and SSR.
+ * Known limitation, not asserted here: in `vinext dev`, a default import of a
+ * `fake-use-media`-shaped package still gives `module.exports`, in the browser
+ * and in Server Components and SSR, where Turbopack gives `exports.default`.
  *
  * The fixture's packages live in `__test_packages__` and are copied into the
  * isolated fixture's node_modules, so they are resolved and pre-bundled like
@@ -28,6 +30,7 @@
 import fs from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
+import vm from "node:vm";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -78,27 +81,24 @@ describe('default import of an __esModule CommonJS package in a "type": "module"
       if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
     });
 
-    it("keeps Node's interop, so a package without an own default is not undefined", async () => {
-      expect(server!.config.legacy?.inconsistentCjsInterop).toBeFalsy();
+    it("gives module.exports for a package flagged __esModule without an own default", async () => {
       const result = await server!.environments.client.transformRequest(
         "/app/sidebar-provider.tsx",
       );
       const code = result?.code ?? "";
-      // Each import comes from the pre-bundled dependency, whose default
+      // The import comes from the pre-bundled dependency, whose default
       // export is the package's module.exports.
-      for (const [pkg, local] of [
-        ["fake-use-media", "useMedia"],
-        ["fake-named-only", "namedOnly"],
-      ]) {
-        const optimizedImport = new RegExp(`import (\\w+) from "[^"]*/deps/${pkg}\\.js`);
-        expect(code).toMatch(optimizedImport);
-        const cjsModule = optimizedImport.exec(code)![1];
-        // Node's interop binds module.exports. Vite's legacy interop would
-        // emit `!m.__esModule ? m : m.default`, which is undefined for a
-        // module without an own default.
-        expect(code).toContain(`const ${local} = ${cjsModule};`);
-        expect(code).not.toContain(`${cjsModule}.__esModule`);
-      }
+      const optimizedImport = /import (\w+) from "[^"]*\/deps\/fake-named-only\.js/;
+      expect(code).toMatch(optimizedImport);
+      const cjsModule = optimizedImport.exec(code)![1];
+      const binding = new RegExp(`const namedOnly = ([^;]+);`).exec(code);
+      expect(binding).not.toBeNull();
+      // Evaluate the binding Vite emits against the package's module.exports.
+      // Turbopack's interopEsm falls back to module.exports when there is no
+      // own default; Vite's legacy dev interop (`!m.__esModule ? m : m.default`)
+      // would give undefined.
+      const moduleExports = { __esModule: true, namedValue: "named-only" };
+      expect(vm.runInNewContext(binding![1], { [cjsModule]: moduleExports })).toBe(moduleExports);
     }, 60_000);
   });
 
