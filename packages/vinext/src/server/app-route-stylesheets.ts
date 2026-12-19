@@ -1,9 +1,11 @@
 /**
- * The stylesheets of the route segments a render includes, which the payload
+ * The stylesheets of each route segment a render includes, which the payload
  * carries for `RouteStylesheets` (shims/route-stylesheets.tsx) to link in the
- * browser before the route's segments render.
+ * browser as that segment renders.
  */
+import { createElement, type ReactElement, type ReactNode } from "react";
 import { getPagesClientAssets } from "vinext/server/pages-client-assets";
+import { RouteStylesheets } from "vinext/shims/route-stylesheets";
 
 const routeModuleStylesheetKeys = new WeakMap<object, string>();
 
@@ -23,20 +25,37 @@ export function registerRouteModuleStylesheetKey<TModule>(module: TModule, key: 
  * links client stylesheets (server/app-streamed-client-references.ts), and
  * anonymous when that's unset, as plugin-rsc and Vite's preload helper do.
  */
-export function routeStylesheetCrossOrigin(): "anonymous" | "use-credentials" {
+function routeStylesheetCrossOrigin(): "anonymous" | "use-credentials" {
   return getPagesClientAssets().crossOrigin || "anonymous";
 }
 
-/** The stylesheets of `modules`, in order, each once. */
-export function collectRouteModuleStylesheets(modules: Iterable<unknown>): string[] {
+/** The stylesheets of a route segment's module. */
+function routeModuleStylesheets(module: unknown): readonly string[] {
   const routeStylesheets = getPagesClientAssets().routeStylesheets;
-  if (!routeStylesheets) return [];
-  const hrefs = new Set<string>();
-  for (const module of modules) {
-    if (typeof module !== "object" || module === null) continue;
-    const key = routeModuleStylesheetKeys.get(module);
-    if (key === undefined) continue;
-    for (const href of routeStylesheets[key] ?? []) hrefs.add(href);
-  }
-  return [...hrefs];
+  if (!routeStylesheets || typeof module !== "object" || module === null) return [];
+  const key = routeModuleStylesheetKeys.get(module);
+  return key === undefined ? [] : (routeStylesheets[key] ?? []);
+}
+
+/**
+ * Wraps the element a route segment renders (a layout, a template, a page or a
+ * slot's default) in the `RouteStylesheets` that links its module's
+ * stylesheets, where the segment renders: in the order the layouts above it
+ * render it, and only when they do. A segment with none (any segment in dev)
+ * renders as it is.
+ */
+export function wrapSegmentStylesheets(
+  element: ReactElement,
+  module: unknown,
+): ReturnType<typeof createElement>;
+export function wrapSegmentStylesheets(element: ReactNode, module: unknown): ReactNode;
+export function wrapSegmentStylesheets(element: ReactNode, module: unknown): ReactNode {
+  if (element == null) return element;
+  const hrefs = routeModuleStylesheets(module);
+  if (hrefs.length === 0) return element;
+  return createElement(
+    RouteStylesheets,
+    { hrefs, crossOrigin: routeStylesheetCrossOrigin() },
+    element,
+  );
 }

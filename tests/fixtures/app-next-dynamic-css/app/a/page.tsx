@@ -17,6 +17,12 @@ export default function APage() {
       <Link href="/f" id="to-f">
         To F
       </Link>
+      <Link href="/g/nested" id="to-g">
+        To G
+      </Link>
+      <Link href="/h/nested" id="to-h">
+        To H
+      </Link>
     </>
   );
 }

@@ -137,6 +137,38 @@ test.describe("next-dynamic-css (vinext)", () => {
     await expect(page.locator("#f")).toHaveCSS("color", "rgb(0, 128, 0)");
   });
 
+  test("links a nested layout's stylesheets after a slot its parent renders first", async ({
+    page,
+  }) => {
+    // /g's layout renders its slot before its children, a nested layout, so
+    // g-nested.css comes after g-slot.css.
+    await page.goto(`${baseUrl}/g/nested`);
+    await expect(page.locator("#g-slot")).toHaveText("Hello G slot");
+    await expect(page.locator("#g")).toHaveCSS("color", "rgb(0, 128, 0)");
+
+    await page.goto(`${baseUrl}/a`);
+    await expect(page.locator("#a")).toHaveText("Hello A");
+    await waitForAppRouterHydration(page);
+    await page.click("#to-g");
+    await expect(page.locator("#g-slot")).toHaveText("Hello G slot");
+    await expect(page.locator("#g")).toHaveCSS("color", "rgb(0, 128, 0)");
+  });
+
+  test("links no stylesheets for segments a layout doesn't render", async ({ page }) => {
+    // /h's layout never renders its children, so h-nested.css doesn't apply.
+    await page.goto(`${baseUrl}/h/nested`);
+    await expect(page.locator("#h")).toHaveText("Hello H");
+    await waitForAppRouterHydration(page);
+    await expect(page.locator("#h")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+
+    await page.goto(`${baseUrl}/a`);
+    await expect(page.locator("#a")).toHaveText("Hello A");
+    await waitForAppRouterHydration(page);
+    await page.click("#to-h");
+    await expect(page.locator("#h")).toHaveText("Hello H");
+    await expect(page.locator("#h")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  });
+
   test("loads a stylesheet that only a next/dynamic import brings to the route", async ({
     page,
   }) => {

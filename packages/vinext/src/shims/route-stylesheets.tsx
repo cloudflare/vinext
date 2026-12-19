@@ -8,7 +8,8 @@ const SERVER_STYLESHEET_PRECEDENCE = "vite-rsc/importer-resources";
 
 /**
  * Renders its children. In the browser, first links the stylesheets of the
- * route segments it wraps, in the route's order, as React renders them.
+ * route segment it wraps (a layout, a template, a page or a slot's default),
+ * as React renders that segment.
  *
  * @vitejs/plugin-rsc links a server component's CSS with `<link
  * rel="stylesheet" precedence>` elements, which React inserts only as it
@@ -19,10 +20,11 @@ const SERVER_STYLESHEET_PRECEDENCE = "vite-rsc/importer-resources";
  * land after the route's CSS modules and override them. Linking the route's
  * stylesheets first lets that helper find them in the document and skip them.
  *
- * The segments are its children, so none of them renders before it: while its
- * own module loads, React can't render (or prerender) what it wraps. Each
- * parallel branch (the page, each slot) has one where the layout renders it,
- * so the branches link their stylesheets in the order the layout renders them.
+ * The segment is its child, so nothing in it renders before it: while its own
+ * module loads, React can't render (or prerender) what it wraps. Each segment
+ * has its own (see server/app-route-stylesheets.ts), so segments link their
+ * stylesheets in the order the layouts above them render them (a slot before
+ * `children`, or after), and a segment that doesn't render links none.
  *
  * It runs only when React renders the payload for a committing render. A
  * Flight hint would apply them as soon as any payload is decoded, a prefetch's
