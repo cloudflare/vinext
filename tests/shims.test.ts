@@ -30939,7 +30939,9 @@ describe("handleImageOptimization", () => {
     expect(response.status).toBe(400);
   });
 
-  it("returns 400 when fetchAsset fails", async () => {
+  // Ported from Next.js: test/unit/image-optimizer/fetch-internal-image.test.ts
+  // ("should throw error when the internal response is a 404")
+  it("keeps a missing source's 404", async () => {
     const { handleImageOptimization } =
       await import("../packages/vinext/src/server/image-optimization.js");
     const request = new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75");
@@ -30947,8 +30949,8 @@ describe("handleImageOptimization", () => {
       fetchAsset: async () => new Response("", { status: 404 }),
     };
     const response = await handleImageOptimization(request, handlers);
-    expect(response.status).toBe(400);
-    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
   it("returns original image when no transformImage handler", async () => {
@@ -31050,7 +31052,7 @@ describe("handleImageOptimization", () => {
         fetchAsset: source("image/svg+xml"),
       }),
     ];
-    expect(errors.map((response) => response.status)).toEqual([400, 400, 400]);
+    expect(errors.map((response) => response.status)).toEqual([400, 404, 400]);
     for (const response of errors) {
       expect(response.headers.get("x-nextjs-cache")).toBeNull();
       expect(response.headers.get("x-vinext-cache")).toBeNull();
@@ -31134,7 +31136,7 @@ describe("handleImageOptimization", () => {
     expect(response.headers.get("Vary")).toBe("Accept");
   });
 
-  it("returns 400 when refetch fallback cannot reload the source image", async () => {
+  it("keeps the status of a refetch fallback that cannot reload the source image", async () => {
     const { handleImageOptimization } =
       await import("../packages/vinext/src/server/image-optimization.js");
     const request = new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75");
@@ -31157,8 +31159,8 @@ describe("handleImageOptimization", () => {
     };
     const response = await handleImageOptimization(request, handlers);
     expect(fetchCount).toBe(2);
-    expect(response.status).toBe(400);
-    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
   it("returns 400 when refetch fallback reloads an unsafe content type", async () => {

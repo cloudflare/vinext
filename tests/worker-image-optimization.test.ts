@@ -144,16 +144,36 @@ describe("fetchWorkerImageSource", () => {
     expect(Reflect.get(fetchPublicFile.mock.calls[0][0], "cf")).toBe(cf);
   });
 
-  it("answers 400 when the pipeline selects no public file or a non-2xx or no-body outcome", async () => {
-    const cancel = vi.fn();
-    const denied = new Response(new ReadableStream({ cancel }), { status: 403 });
-    for (const result of [null, denied, new Response(null, { status: 204 })]) {
+  it("answers 400 when the pipeline selects no public file or a no-body outcome", async () => {
+    for (const result of [null, new Response(null, { status: 204 })]) {
       const { options } = sourceOptions({ fetchPublicFile: async () => result });
 
       const response = await fetchWorkerImageSource("/a.png", callerRequest(), options);
 
       expect(response.status).toBe(400);
       expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    }
+  });
+
+  // Next.js rejects a local source whose internal response is outside 200-299
+  // with that status (fetchInternalImage in
+  // packages/next/src/server/image-optimizer.ts), so the pipeline's status
+  // reaches the image handler without the body.
+  it("keeps the status of a non-2xx pipeline outcome without its body", async () => {
+    const cancel = vi.fn();
+    const denied = new Response(new ReadableStream({ cancel }), { status: 403 });
+    for (const [result, status] of [
+      [denied, 403],
+      [new Response("missing", { status: 404 }), 404],
+      [new Response(null, { status: 307, headers: { Location: "/b.png" } }), 307],
+    ] as const) {
+      const { options } = sourceOptions({ fetchPublicFile: async () => result });
+
+      const response = await fetchWorkerImageSource("/a.png", callerRequest(), options);
+
+      expect(response.status).toBe(status);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("location")).toBeNull();
     }
     expect(cancel).toHaveBeenCalledOnce();
   });
@@ -241,16 +261,32 @@ describe("fetchSignalledPublicFile", () => {
     expect([...assetRequest.headers]).toEqual([["x-from-middleware", "1"]]);
   });
 
-  it("returns null for a non-2xx or no-body signal or a response that is not a signal", async () => {
+  it("returns null for a no-body signal or a 2xx response that is not a signal", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
     for (const response of [
-      createStaticFileSignal("/a.png", { headers: null, status: 404 }),
       createStaticFileSignal("/a.png", { headers: null, status: 204 }),
       new Response("rendered by middleware"),
     ]) {
       expect(fetchSignalledPublicFile(response, sourceRequest, assets)).toBeNull();
+    }
+    expect(assets.fetch).not.toHaveBeenCalled();
+  });
+
+  it("returns only the status of a non-2xx signal or response", async () => {
+    const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
+    const sourceRequest = new Request("https://example.com/a.png");
+
+    for (const [response, status] of [
+      [createStaticFileSignal("/a.png", { headers: null, status: 404 }), 404],
+      [new Response("blocked by middleware", { status: 403 }), 403],
+      [Response.redirect("https://example.com/b.png", 307), 307],
+    ] as const) {
+      const result = await fetchSignalledPublicFile(response, sourceRequest, assets);
+      expect(result?.status).toBe(status);
+      expect(result?.body).toBeNull();
+      expect(result?.headers.get("location")).toBeNull();
     }
     expect(assets.fetch).not.toHaveBeenCalled();
   });

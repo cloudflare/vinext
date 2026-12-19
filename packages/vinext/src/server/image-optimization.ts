@@ -275,13 +275,58 @@ export function isImageSourceBodyStatus(status: number): boolean {
 }
 
 /**
- * Body Next.js answers, with a 400, for a local source that yields no image:
- * a missing file, or anything middleware or routing answers in its place.
+ * Body Next.js answers, with a 400, for a local source that answers 2xx with
+ * no image: a page, or anything else that is not an image file.
  */
 export const INVALID_IMAGE_SOURCE_MESSAGE = "The requested resource isn't a valid image.";
 
+const INVALID_IMAGE_SOURCE = Symbol.for("vinext.invalidImageSource");
+
+/**
+ * The invalid-image 400. A source fetcher can return it for a source that
+ * answers 2xx without an image file, and the image handler sends it as is.
+ */
 export function invalidImageSourceResponse(): Response {
-  return new Response(INVALID_IMAGE_SOURCE_MESSAGE, { status: 400 });
+  const response = new Response(INVALID_IMAGE_SOURCE_MESSAGE, { status: 400 });
+  Reflect.set(response, INVALID_IMAGE_SOURCE, true);
+  return response;
+}
+
+/**
+ * Body Next.js answers for a local source whose internal response is not
+ * usable: a status outside 200-299, or a body past the size limit.
+ */
+export const INTERNAL_RESPONSE_INVALID_MESSAGE =
+  '"url" parameter is valid but internal response is invalid';
+
+/**
+ * The status Next.js answers a local source's non-2xx status with: the
+ * source's own status from 400 up, and 500 below it, such as for a redirect
+ * (`ImageError` in packages/next/src/server/image-optimizer/image-error.ts).
+ */
+export function internalResponseErrorStatus(sourceStatus: number): number {
+  return sourceStatus >= 400 ? sourceStatus : 500;
+}
+
+/**
+ * Next.js rejects a local source whose internal response status is outside
+ * 200-299 before reading it as an image (fetchInternalImage in
+ * packages/next/src/server/image-optimizer.ts).
+ */
+function invalidInternalResponse(sourceStatus: number): Response {
+  return new Response(INTERNAL_RESPONSE_INVALID_MESSAGE, {
+    status: internalResponseErrorStatus(sourceStatus),
+  });
+}
+
+/**
+ * Answer a local source that yields no image: its status when that is
+ * outside 200-299, otherwise the invalid-image 400.
+ */
+function rejectedImageSourceResponse(source: Response): Response {
+  if (Reflect.get(source, INVALID_IMAGE_SOURCE) === true) return source;
+  source.body?.cancel().catch(() => {});
+  return source.ok ? invalidImageSourceResponse() : invalidInternalResponse(source.status);
 }
 
 const RECURSIVE_IMAGE_URL_RE = /\/_(?:next|vinext)\/image(?:$|\/)/;
@@ -677,9 +722,7 @@ function declaresMoreThan(source: Response, limit: number): boolean {
 
 /** Next.js's 413 for a source larger than `images.maximumResponseBody`. */
 function sourceTooLargeResponse(): Response {
-  return new Response('"url" parameter is valid but internal response is invalid', {
-    status: 413,
-  });
+  return new Response(INTERNAL_RESPONSE_INVALID_MESSAGE, { status: 413 });
 }
 
 /**
@@ -724,9 +767,7 @@ export async function handleImageOptimization(
   const fetchedSource = await handlers.fetchAsset(imageUrl, request);
   const isBuildAsset = isImageBuildAsset(fetchedSource);
   const source = await withSniffedImageContentType(fetchedSource);
-  if (!source.ok || !source.body) {
-    return invalidImageSourceResponse();
-  }
+  if (!source.ok || !source.body) return rejectedImageSourceResponse(source);
 
   // Negotiate output format from Accept header
   const format = negotiateImageFormat(request.headers.get("Accept"));
@@ -783,7 +824,7 @@ export async function handleImageOptimization(
         if (!sourceBody) {
           reader.cancel();
           const refetched = await handlers.fetchAsset(imageUrl, request);
-          if (!refetched.ok || !refetched.body) return invalidImageSourceResponse();
+          if (!refetched.ok || !refetched.body) return rejectedImageSourceResponse(refetched);
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;
         }
@@ -845,7 +886,7 @@ export async function handleImageOptimization(
       await handlers.fetchAsset(imageUrl, request),
     );
     if (!refetchedSource.ok || !refetchedSource.body) {
-      return invalidImageSourceResponse();
+      return rejectedImageSourceResponse(refetchedSource);
     }
 
     const refetchedContentType = refetchedSource.headers.get("Content-Type");

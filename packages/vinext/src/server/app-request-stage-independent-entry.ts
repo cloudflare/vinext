@@ -61,8 +61,11 @@ const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 
 // An image source is served only as a public file, so it never renders a page.
-const rejectResponseStage: DispatchAppWorkerResponseStage = () =>
-  Promise.resolve(new Response(null, { status: 404 }));
+// A miss keeps the 404 its not-found page answers, which the image endpoint
+// reports; any route it reaches answers as a 2xx that is not a public file,
+// which the image endpoint rejects as an invalid image.
+const rejectResponseStage: DispatchAppWorkerResponseStage = (_request, props) =>
+  Promise.resolve(new Response(null, { status: props.kind === "app-not-found" ? 404 : 200 }));
 
 export function handleRequestStage(
   request: Request,

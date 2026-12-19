@@ -5,8 +5,10 @@ const BASE = "http://localhost:4175";
 const imageQuery = (source: string) => `/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`;
 const imagePath = (source: string) => `${BASE}${imageQuery(source)}`;
 
-// Next.js answers a local source that yields no image with this 400.
-const INVALID_IMAGE = "The requested resource isn't a valid image.";
+// Next.js answers a local source whose internal response is outside 200-299
+// with this body and that status, 500 below 400 (fetchInternalImage in
+// packages/next/src/server/image-optimizer.ts).
+const INTERNAL_RESPONSE_INVALID = '"url" parameter is valid but internal response is invalid';
 
 async function readPng(request: APIRequestContext, path: string, cookie?: string): Promise<Buffer> {
   const response = await request.get(
@@ -33,17 +35,18 @@ test.describe("image optimization source behind middleware", () => {
         imagePath("/members only/private.png"),
         cookie ? { headers: { cookie } } : undefined,
       );
-      expect(image.status(), cookie).toBe(400);
-      expect(await image.text(), cookie).toBe(INVALID_IMAGE);
+      expect(image.status(), cookie).toBe(403);
+      expect(await image.text(), cookie).toBe(INTERNAL_RESPONSE_INVALID);
       expect(image.headers()["content-type"] ?? "", cookie).not.toContain("image/");
       expect(Buffer.from(await image.body()).includes(privatePng), cookie).toBe(false);
     }
   });
 
+  // A redirect is outside 200-299, which Next.js answers with a 500.
   test("does not follow a redirect middleware answers the source with", async ({ request }) => {
     const image = await request.get(imagePath("/image-source-redirect.png"));
-    expect(image.status()).toBe(400);
-    expect(await image.text()).toBe(INVALID_IMAGE);
+    expect(image.status()).toBe(500);
+    expect(await image.text()).toBe(INTERNAL_RESPONSE_INVALID);
     expect(image.headers()["content-type"] ?? "").not.toContain("image/");
   });
 
@@ -65,11 +68,18 @@ test.describe("image optimization source behind middleware", () => {
   });
 
   test("keeps rejecting missing, recursive, and SVG sources", async ({ request }) => {
-    // Ported from Next.js: test/integration/image-optimizer/test/util.ts
-    // https://github.com/vercel/next.js/blob/canary/test/integration/image-optimizer/test/util.ts
+    // Ported from Next.js: test/e2e/image-optimizer/util.ts
+    // ("should error if the image file does not exist")
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
     const missing = await request.get(imagePath("/missing.png"));
-    expect(missing.status()).toBe(400);
-    expect(await missing.text()).toBe(INVALID_IMAGE);
+    expect(missing.status()).toBe(404);
+    expect(await missing.text()).toBe(INTERNAL_RESPONSE_INVALID);
+    // A page answers this source with a 200 that is not an image.
+    // Ported from Next.js: test/e2e/image-optimizer/util.ts
+    // ("should error if the resource isn't a valid image")
+    const page = await request.get(imagePath("/docs/photo.png"));
+    expect(page.status()).toBe(400);
+    expect(await page.text()).toBe("The requested resource isn't a valid image.");
     // Next.js rejects a source that is itself the image endpoint.
     expect((await request.get(imagePath(imageQuery("/heart.png")))).status()).toBe(400);
 

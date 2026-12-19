@@ -41,7 +41,9 @@ import {
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
   IMAGE_RESPONSE_CACHE_STATE,
+  INTERNAL_RESPONSE_INVALID_MESSAGE,
   INVALID_IMAGE_SOURCE_MESSAGE,
+  internalResponseErrorStatus,
   parseImageParams,
   isImageSourceBodyStatus,
   IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
@@ -66,6 +68,7 @@ import {
 import { notFoundResponse } from "./http-error-responses.js";
 import {
   isServableFilesystemRoute,
+  pagesPipelineResultStatus,
   runPagesRequest,
   wrapMiddlewareWithBasePath,
   type PagesPipelineDeps,
@@ -2154,14 +2157,15 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     }
     // Next.js sets config and middleware headers before the image handler, so
     // only an image replaces their Content-Type and Content-Encoding.
-    const sendBadRequest = (body: string) => {
+    const sendImageError = (status: number, body: string) => {
       for (const name of IMAGE_ERROR_SIGNAL_HEADERS) {
         const value = signalHeaders[name];
         if (value !== undefined) res.setHeader(name, value);
       }
-      res.writeHead(400);
+      res.writeHead(status);
       res.end(body);
     };
+    const sendBadRequest = (body: string) => sendImageError(400, body);
     // The query middleware and rewrites selected, which the handler validated.
     const parsedUrl = new URL(`/${signal.search}`, "http://localhost");
     const params = parseImageParams(parsedUrl, appImageAllowedWidths, imageConfig?.qualities, {
@@ -2240,6 +2244,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         : null;
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
+      if (!sourceResponse.ok) {
+        sendImageError(
+          internalResponseErrorStatus(sourceResponse.status),
+          INTERNAL_RESPONSE_INVALID_MESSAGE,
+        );
+        return;
+      }
       if (sourceSignal !== null) {
         // Middleware can rewrite the source to a file of another type.
         if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
@@ -2993,11 +3004,12 @@ async function createPagesRouterRequestHandler(
           : null;
 
       // The public file the pipeline serves for an anonymous GET of an image
-      // source, or null when middleware, a redirect, or a route answers it.
-      /** The public file a source resolves to, with the Cache-Control staged for it. */
+      // source, with the Cache-Control staged for it; the pipeline's status
+      // when that is outside 200-299; or null when it answers 2xx without a
+      // public file.
       const resolvePublicImageSource = async (
         sourceUrl: URL,
-      ): Promise<{ path: string; cacheControl: string | null } | null> => {
+      ): Promise<{ path: string; cacheControl: string | null } | { status: number } | null> => {
         const rawSourcePathname = sourceUrl.pathname;
         if (
           getRepeatedSlashRedirect(rawSourcePathname) ||
@@ -3070,9 +3082,11 @@ async function createPagesRouterRequestHandler(
             },
           },
         );
-        if (result.type !== "response") return null;
-        cancelResponseBody(result.response);
-        return isImageSourceBodyStatus(result.response.status) ? source : null;
+        if (result.type === "response") cancelResponseBody(result.response);
+        const status = pagesPipelineResultStatus(result);
+        if (status === null) return null;
+        if (status < 200 || status > 299) return { status };
+        return isImageSourceBodyStatus(status) ? source : null;
       };
 
       // ── Delegate steps 3–11 to the shared Pages Router pipeline ──
@@ -3259,6 +3273,11 @@ async function createPagesRouterRequestHandler(
             const source =
               sourcePathname !== null ? await resolvePublicImageSource(sourceUrl) : null;
             if (webRequest.signal.aborted) return true;
+            if (source !== null && "status" in source) {
+              res.writeHead(internalResponseErrorStatus(source.status));
+              res.end(INTERNAL_RESPONSE_INVALID_MESSAGE);
+              return true;
+            }
             if (source !== null) {
               // Middleware can rewrite the source to a file of another type.
               if (!isSafeSourcePath(staticCacheLookupPath(source.path) ?? source.path)) {

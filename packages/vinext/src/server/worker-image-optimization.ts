@@ -28,7 +28,8 @@ export type WorkerImageSourceOptions = {
   /**
    * Run `sourceRequest`, a GET without the caller's headers, through the
    * application pipeline and return the public file it selects with a 2xx
-   * outcome, or null.
+   * outcome, a response carrying the pipeline's status when that is outside
+   * 200-299, or null when it answers 2xx without a public file.
    */
   fetchPublicFile(sourceRequest: Request): Promise<Response | null>;
 };
@@ -113,6 +114,11 @@ export async function fetchWorkerImageSource(
   );
   if (sourceResponse && isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
   if (sourceResponse) cancelResponseBody(sourceResponse);
+  // A status outside 200-299 is the pipeline's own answer, which the image
+  // handler reports with that status.
+  if (sourceResponse && !sourceResponse.ok) {
+    return new Response(null, { status: sourceResponse.status });
+  }
   return invalidImageSourceResponse();
 }
 
@@ -136,17 +142,19 @@ export function withStagedCacheControl(asset: Response, cacheControl: string | n
  * Return the public file a framework static-file signal selects, provided the
  * pipeline answered with a body-bearing 2xx outcome. The file is fetched with middleware's
  * request header overrides, as resolveStaticAssetSignal fetches it, and keeps
- * the Cache-Control the pipeline staged.
+ * the Cache-Control the pipeline staged. A status outside 200-299 is returned
+ * as a bodiless response with that status.
  */
 export function fetchSignalledPublicFile(
   response: Response,
   sourceRequest: Request,
   assets: VinextAssetFetcher,
-): Promise<Response> | null {
+): Promise<Response> | Response | null {
   const signal = isImageSourceBodyStatus(response.status) ? readStaticFileSignal(response) : null;
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);
+  if (!response.ok) return new Response(null, { status: response.status });
   if (signal === null) return null;
   return Promise.resolve(
     assets.fetch(createStaticAssetRequest(signal, sourceRequest, requestHeaders)),

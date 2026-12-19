@@ -7,6 +7,7 @@
 
 import {
   fetchWorkerFilesystemRoute,
+  pagesPipelineResultStatus,
   runPagesRequest,
   wrapMiddlewareWithBasePath,
 } from "./pages-request-pipeline.js";
@@ -857,7 +858,8 @@ async function handleRequestImpl(
 
     // Run an image source through the pipeline as a direct request without the
     // caller's headers, like Next.js' fetchInternalImage, so middleware admits
-    // it. Only a public file the pipeline selects with a 2xx outcome is served.
+    // it. Only a public file the pipeline selects with a 2xx outcome is served;
+    // a status outside 200-299 is returned for the image handler to report.
     const resolvePublicImageSource = async (
       sourceRequest: Request,
       sourceAssets: AssetFetcher,
@@ -922,9 +924,20 @@ async function handleRequestImpl(
           },
         },
       );
-      if (sourceResult.type !== "response") return null;
-      await sourceResult.response.body?.cancel().catch(() => {});
-      if (isImageSourceBodyStatus(sourceResult.response.status) && sourceAsset !== null) {
+      if (sourceResult.type === "response") {
+        await sourceResult.response.body?.cancel().catch(() => {});
+      }
+      const sourceStatus = pagesPipelineResultStatus(sourceResult);
+      if (sourceStatus !== null && (sourceStatus < 200 || sourceStatus > 299)) {
+        await sourceAsset?.body?.cancel().catch(() => {});
+        // The image handler reports a status outside 200-299 as the source's.
+        return new Response(null, { status: sourceStatus });
+      }
+      if (
+        sourceResult.type === "response" &&
+        isImageSourceBodyStatus(sourceResult.response.status) &&
+        sourceAsset !== null
+      ) {
         // The pipeline staged middleware and `headers()` values on its response.
         const { withStagedCacheControl } = await import("./worker-image-optimization.js");
         return withStagedCacheControl(
