@@ -10,6 +10,10 @@
  * edge (packages/next/src/build/create-compiler-aliases.ts,
  * crates/next-core/src/next_import_map.rs), with a client build of React for
  * Fizz to render with.
+ *
+ * Only dependencies get the Fizz build: Next.js fails the build when app code
+ * imports react-dom/server in a server file, so app code keeps the error. The
+ * fixture's library sits under deps/node_modules for that reason.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -29,6 +33,8 @@ import {
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-route-react-dom-server");
 const WORKERS_ONLY_FILES = new Set(["wrangler.jsonc", "worker"]);
+// createIsolatedFixture skips every node_modules directory when copying.
+const FIXTURE_DEPS_DIR = path.join(FIXTURE_DIR, "deps");
 const CLOUDFLARE_NODE_MODULES = path.resolve(
   import.meta.dirname,
   "./fixtures/cf-app-basic/node_modules",
@@ -63,6 +69,21 @@ async function expectRenderedRoutes(baseUrl: string): Promise<void> {
   expect(explicitBody).not.toContain("is not supported in React Server Components");
   expect(explicit.status).toBe(200);
   expect(explicitBody).toBe("<p>Hello Build</p>".repeat(4));
+
+  // App code importing react-dom/server, react-dom/static and
+  // react-dom/server.edge keeps react-dom's react-server stubs.
+  const appCode = await fetch(`${baseUrl}/api/app-code-render`);
+  expect(appCode.status).toBe(200);
+  expect(await appCode.json()).toEqual([
+    "react-dom/server is not supported in React Server Components.",
+    "react-dom/static is not supported in React Server Components.",
+    "react-dom/server is not supported in React Server Components.",
+  ]);
+}
+
+/** Copies the fixture's dependencies, which createIsolatedFixture leaves out. */
+function copyFixtureDeps(root: string): void {
+  fs.cpSync(FIXTURE_DEPS_DIR, path.join(root, "deps"), { recursive: true });
 }
 
 describe("App Router route handlers rendering with react-dom/server", () => {
@@ -78,7 +99,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
       await server?.close();
     });
 
-    it("renders HTML with react-dom/server and react-dom/static", async () => {
+    it("renders HTML with react-dom/server and react-dom/static from dependencies, not app code", async () => {
       await expectRenderedRoutes(baseUrl);
     }, 60_000);
   });
@@ -95,6 +116,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
         undefined,
         CLOUDFLARE_NODE_MODULES,
       );
+      copyFixtureDeps(root);
       const { cloudflare } = await importCloudflarePlugin(root);
       server = await createServer({
         root,
@@ -119,7 +141,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
       if (root) fs.rmSync(root, { recursive: true, force: true });
     });
 
-    it("renders HTML with react-dom/server and react-dom/static", async () => {
+    it("renders HTML with react-dom/server and react-dom/static from dependencies, not app code", async () => {
       await expectRenderedRoutes(baseUrl);
     }, 60_000);
   });
@@ -136,6 +158,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
         "vinext-route-react-dom-server-",
         (src) => !WORKERS_ONLY_FILES.has(path.relative(FIXTURE_DIR, src)),
       );
+      copyFixtureDeps(root);
       fs.writeFileSync(path.join(root, "package.json"), '{"private":true,"type":"module"}');
       const builder = await createBuilder({
         root,
@@ -163,7 +186,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
       if (root) fs.rmSync(root, { recursive: true, force: true });
     });
 
-    it("renders HTML with react-dom/server and react-dom/static", async () => {
+    it("renders HTML with react-dom/server and react-dom/static from dependencies, not app code", async () => {
       await expectRenderedRoutes(baseUrl);
     });
   });
@@ -179,6 +202,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
         undefined,
         CLOUDFLARE_NODE_MODULES,
       );
+      copyFixtureDeps(root);
       const { cloudflare } = await importCloudflarePlugin(root);
       const builder = await createBuilder({
         root,
@@ -199,7 +223,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
       if (root) fs.rmSync(root, { recursive: true, force: true });
     });
 
-    it("renders HTML with react-dom/server and react-dom/static", async () => {
+    it("renders HTML with react-dom/server and react-dom/static from dependencies, not app code", async () => {
       await expectRenderedRoutes(worker!.baseUrl);
     });
   });

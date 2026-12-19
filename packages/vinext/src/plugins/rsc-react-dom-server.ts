@@ -19,6 +19,13 @@ import { stripViteModuleQuery } from "../utils/path.js";
  * make `react-dom/server` work"). This does the same: the Fizz files, and the
  * `react` and `react-dom` they load, resolve without the `react-server`
  * condition, as a separate React instance inside the RSC module graph.
+ *
+ * Only dependencies get the Fizz build. Next.js fails the build when app code
+ * imports `react-dom/server` in a server file, and skips that check for files
+ * under `node_modules` (crates/next-custom-transforms/src/transforms/
+ * react_server_components.rs, `invalid_server_imports` and
+ * `is_from_node_modules`). vinext has no such build error, so app code keeps
+ * react-dom's `react-server` stubs, which throw when loaded.
  */
 
 type ReactDomFizzEntry = "server" | "static";
@@ -32,9 +39,6 @@ type ReactDomFizzEntry = "server" | "static";
  */
 const FIZZ_REQUEST_RE = /^react-dom\/(server|static)(?:\.(edge|browser))?$/;
 
-/** {@link FIZZ_REQUEST_RE}'s requests with an explicit build. */
-const FIZZ_EXPLICIT_BUILD_REQUEST_RE = /^react-dom\/(server|static)\.(?:edge|browser)$/;
-
 /**
  * The `react-server` stubs those requests resolve to, by file name. The
  * dependency optimizer resolves its `include` entries before its Rolldown
@@ -47,6 +51,14 @@ const FIZZ_STUB_RE = /[\\/](server|static)\.react-server\.js$/;
  * the package's root: its entries sit at the root and its builds in `cjs/`.
  */
 const REACT_DOM_CLIENT_FILE_RE = /^(?:cjs\/)?(?![^/]*react-server)[^/]+$/;
+
+/**
+ * Whether `importer` is a dependency's file, by the test Next.js uses
+ * (`is_from_node_modules` in react_server_components.rs).
+ */
+function isDependencyFile(importer: string | undefined): boolean {
+  return importer !== undefined && /node_modules[\\/]/.test(importer);
+}
 
 /** Matches every request {@link resolveRscFizzRequest} may redirect. */
 const RSC_FIZZ_RESOLVE_FILTER = new RegExp(
@@ -93,7 +105,8 @@ function createReactDomRootOf(): ReactDomRootOf {
 
 /**
  * Where a request in the RSC environment resolves when it belongs to React's
- * Fizz renderer, or `undefined` to leave it to the normal resolution.
+ * Fizz renderer, or `undefined` to leave it to the normal resolution. A Fizz
+ * entry requested by app code is left to it, which gives the stub.
  *
  * `fizzBuild` names the build a bare `react-dom/server` or `react-dom/static`
  * loads (`node`, `edge`, ...); `resolvePackageJson` resolves a package's
@@ -117,6 +130,7 @@ async function resolveRscFizzRequest(
 
   const request = FIZZ_REQUEST_RE.exec(id);
   if (request) {
+    if (!isDependencyFile(importer)) return undefined;
     const packageJson = await resolvePackageJson("react-dom", importer);
     if (!packageJson) return undefined;
     const entry = request[1] as ReactDomFizzEntry;
@@ -178,13 +192,17 @@ export function createRscFizzResolvePlugin(
 }
 
 /**
- * Explicit `.edge` and `.browser` requests in RSC dev. The dependency
- * optimizer pre-bundles only the bare entries, as it resolves its `include`
- * entries without vinext's plugins and every spelling to the same
- * `react-server` stub, so it cannot keep the build a spelling names. These
- * load the bare entry's pre-bundled build instead: the Node build exports
- * everything the edge and browser builds do, and Workers dev already uses the
- * edge build.
+ * Fizz requests in RSC dev, where the dependency optimizer pre-bundles the
+ * bare entries with the real build, and Vite resolves a bare entry to that
+ * pre-bundle whoever imports it.
+ *
+ * - A dependency's explicit `.edge` and `.browser` requests load the bare
+ *   entry's pre-bundled build. The optimizer resolves its `include` entries
+ *   without vinext's plugins and every spelling to the same `react-server`
+ *   stub, so it cannot keep the build a spelling names; the Node build exports
+ *   everything the edge and browser builds do, and Workers dev already uses
+ *   the edge build.
+ * - App code's requests load react-dom's `react-server` stub, as in builds.
  */
 export function createRscFizzDevPlugin(): Plugin {
   return {
@@ -192,11 +210,20 @@ export function createRscFizzDevPlugin(): Plugin {
     apply: "serve",
     enforce: "pre",
     resolveId: {
-      filter: { id: FIZZ_EXPLICIT_BUILD_REQUEST_RE },
+      filter: { id: FIZZ_REQUEST_RE },
       async handler(id, importer, options) {
         if (this.environment?.name !== "rsc") return;
-        const entry = FIZZ_EXPLICIT_BUILD_REQUEST_RE.exec(id)![1];
-        return this.resolve(`react-dom/${entry}`, importer, { ...options, skipSelf: true });
+        const [, entry, build] = FIZZ_REQUEST_RE.exec(id)!;
+        if (isDependencyFile(importer)) {
+          if (!build) return;
+          return this.resolve(`react-dom/${entry}`, importer, { ...options, skipSelf: true });
+        }
+        const packageJson = await this.resolve("react-dom/package.json", importer, {
+          ...options,
+          skipSelf: true,
+        });
+        if (!packageJson) return;
+        return existingFile(path.join(path.dirname(packageJson.id), `${entry}.react-server.js`));
       },
     },
   };

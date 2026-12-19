@@ -1,6 +1,6 @@
 // Prerenders HTML with a library that uses react-dom/static.
 import { createElement } from "react";
-import { Email, prerender } from "../../../__test_packages__/fake-email-render/index.js";
+import { Email, prerender } from "../../../deps/node_modules/fake-email-render/index.js";
 
 export const dynamic = "force-dynamic";
 

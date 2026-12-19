@@ -4,7 +4,7 @@ import { createElement } from "react";
 import {
   Email,
   renderWithExplicitBuilds,
-} from "../../../__test_packages__/fake-email-render/index.js";
+} from "../../../deps/node_modules/fake-email-render/index.js";
 
 export const dynamic = "force-dynamic";
 
