@@ -33,6 +33,7 @@ import {
   classifyPagesRoute,
   classifyAppRoute,
   classifyAppRouteHandler,
+  extractExportConstString,
   getAppRouteRenderEntryPath,
   readExportedBoolean,
 } from "./report.js";
@@ -599,12 +600,22 @@ function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean
 /**
  * A static export writes a Route Handler when it has GET and opts into static
  * generation: `dynamic` is "force-static" or "error", `revalidate` is false or
- * positive, or it has generateStaticParams.
- * Ported from Next.js: packages/next/src/export/routes/app-route.ts
+ * positive, or it has generateStaticParams. An Edge runtime handler never
+ * is: Next.js disables static generation for it ("Using edge runtime on a
+ * page currently disables static generation"), so it isn't in `out/`.
+ * Ported from Next.js: packages/next/src/export/routes/app-route.ts and
+ * packages/next/src/build/utils.ts (isPageStatic)
  */
 function isExportableRouteHandler(routePath: string): boolean {
   const { hasGet, staticGenerationEnabled } = classifyAppRouteHandler(routePath);
-  return hasGet && staticGenerationEnabled;
+  if (!hasGet || !staticGenerationEnabled) return false;
+  let runtime: string | null = null;
+  try {
+    runtime = extractExportConstString(fs.readFileSync(routePath, "utf8"), "runtime");
+  } catch {
+    return false;
+  }
+  return runtime !== "edge" && runtime !== "experimental-edge";
 }
 
 /**
