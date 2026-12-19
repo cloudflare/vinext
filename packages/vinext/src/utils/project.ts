@@ -452,6 +452,7 @@ function scanTreeForDetection(
     try {
       entries = fs.readdirSync(current, { withFileTypes: true });
     } catch {
+      // An unreadable directory contributes nothing to detection.
       return;
     }
     for (const entry of entries) {

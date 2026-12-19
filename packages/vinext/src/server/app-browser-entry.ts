@@ -1866,12 +1866,16 @@ function readReloadFlag(): string | null {
 function writeReloadFlag(path: string): void {
   try {
     sessionStorage.setItem(RSC_RELOAD_KEY, path);
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip the flag.
+  }
 }
 function clearReloadFlag(): void {
   try {
     sessionStorage.removeItem(RSC_RELOAD_KEY);
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip the flag.
+  }
 }
 
 // A non-ok or wrong-content-type RSC response during initial hydration means

@@ -805,12 +805,16 @@ function resolveOptionalDependency(projectRoot: string, specifier: string): stri
   try {
     const projectRequire = createRequire(path.join(projectRoot, "package.json"));
     return projectRequire.resolve(specifier);
-  } catch {}
+  } catch {
+    // Not installed in the project; fall back to vinext's own copy.
+  }
 
   try {
     const selfRequire = createRequire(import.meta.url);
     return selfRequire.resolve(specifier);
-  } catch {}
+  } catch {
+    // Not installed at all; the caller handles null.
+  }
 
   return null;
 }
@@ -989,7 +993,11 @@ function runtimeStaticDependencySpecifiers(
     let program: ESTree.Program | null = null;
     try {
       program = parseProgram(code, { lang });
-    } catch {}
+    } catch {
+      // The prescan matched, but this fallback can't collect `export {}`
+      // statements from code it can't parse. The invalid module fails
+      // elsewhere, so skip it here.
+    }
     for (const statement of program?.body ?? []) {
       if (statement.type !== "ExportNamedDeclaration" || !statement.source) continue;
       if (statement.specifiers.length > 0 || statement.exportKind === "type") continue;
@@ -1147,7 +1155,9 @@ function resolveTsconfigExtends(configPath: string, specifier: string): string |
   for (const item of candidates) {
     try {
       return requireFromConfig.resolve(item);
-    } catch {}
+    } catch {
+      // Not resolvable as this candidate; try the next one.
+    }
   }
 
   return null;
@@ -5075,7 +5085,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               try {
                 projectRequire.resolve(id);
                 additionalRscOptimizeIncludes.push(id);
-              } catch {}
+              } catch {
+                // Not installed in the project: nothing to prebundle.
+              }
             }
           }
           const additionalClientOptimizeIncludes: string[] = [];
@@ -5091,7 +5103,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 "optionalDependencies",
                 "peerDependencies",
               ].some((field) => Object.hasOwn(pkg[field] ?? {}, "next-intl"));
-            } catch {}
+            } catch {
+              // A missing or invalid package.json declares no next-intl.
+            }
           }
           if (
             env.command === "serve" &&
@@ -5128,9 +5142,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 try {
                   packageRequire.resolve(id);
                   additionalClientOptimizeIncludes.push(include);
-                } catch {}
+                } catch {
+                  // This use-intl entry point isn't in the installed version.
+                }
               }
-            } catch {}
+            } catch {
+              // next-intl isn't resolvable from the project: nothing to prebundle.
+            }
           }
           const appClientInput: Record<string, string> = { index: VIRTUAL_APP_BROWSER_ENTRY };
           if (hasPagesDir) {

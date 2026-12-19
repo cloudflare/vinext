@@ -9,10 +9,12 @@
 import { definePlugin } from "vite-plus/lint/plugins";
 
 import { noShellTrue } from "./vinext/no-shell-true.ts";
+import { noSilentCatch } from "./vinext/no-silent-catch.ts";
 
 export default definePlugin({
   meta: { name: "vinext" },
   rules: {
     "no-shell-true": noShellTrue,
+    "no-silent-catch": noSilentCatch,
   },
 });

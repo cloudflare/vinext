@@ -7,6 +7,7 @@ import { describe, it } from "vite-plus/test";
 import { RuleTester } from "vite-plus/lint/plugins-dev";
 
 import { noShellTrue } from "../oxlint-plugins/vinext/no-shell-true.ts";
+import { noSilentCatch } from "../oxlint-plugins/vinext/no-silent-catch.ts";
 
 RuleTester.describe = describe;
 RuleTester.it = it;
@@ -44,5 +45,43 @@ ruleTester.run("vinext/no-shell-true", noShellTrue, {
     { code: "spawn(cmd, { shell: <true>true });", errors: 1 },
     { code: "spawn(cmd, { shell: (true as const)! });", errors: 1 },
     { code: "spawn(cmd, { shell: (true) });", errors: 1 },
+  ],
+});
+
+ruleTester.run("vinext/no-silent-catch", noSilentCatch, {
+  valid: [
+    "try { run(); } catch (error) { console.warn(error); }",
+    "try { run(); } catch (error) { throw new Error('failed', { cause: error }); }",
+    "function read() { try { return load(); } catch { return null; } }",
+    "try { run(); } catch {\n  // The file is optional; a missing file means no overrides.\n}",
+    "try { run(); } catch { /* best effort: the socket may already be closed */ }",
+    "function stop() { try { run(); } catch {\n  // Already stopped.\n  return;\n} }",
+    "let failed = false;\ntry { run(); } catch { failed = true; }",
+  ],
+  invalid: [
+    {
+      code: "try { run(); } catch {}",
+      errors: [{ message: /silently swallows the error/, line: 1, column: 15 }],
+    },
+    {
+      code: "try { run(); } catch (error) {\n}",
+      errors: 1,
+    },
+    {
+      code: "function stop() { try { run(); } catch { return; } }",
+      errors: 1,
+    },
+    {
+      // A comment outside the block doesn't explain the catch.
+      code: "// best effort\ntry { run(); } catch {}",
+      errors: 1,
+    },
+    {
+      code: "try { run(); } catch (outer) { try { cleanup(); } catch {} throw outer; }",
+      errors: 1,
+    },
+    // Empty statements don't handle the error.
+    { code: "try { run(); } catch { ; }", errors: 1 },
+    { code: "function stop() { try { run(); } catch { ; return; } }", errors: 1 },
   ],
 });

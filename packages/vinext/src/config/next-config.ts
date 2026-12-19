@@ -3065,6 +3065,8 @@ function invokeLoaderSideEffects(rules: any[], root: string): void {
           loaderFn = (loaderFn as any).default;
         }
       } catch {
+        // Best effort: a loader that fails to load outside webpack is skipped,
+        // not invoked. Env vars its top-level code set before throwing stay set.
         return;
       }
     }

@@ -886,6 +886,7 @@ async function promotePrefetchEntriesForNavigation(href: string): Promise<void> 
   try {
     target = new URL(fullHref, window.location.href);
   } catch {
+    // An unparseable href has nothing to prefetch.
     return;
   }
   // Only the variants this Link's navigation would consume.
