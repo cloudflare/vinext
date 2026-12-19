@@ -2993,6 +2993,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
 
       // vinext:commonjs-module-runner already converted this dependency.
       if (code.includes(COMMONJS_MODULE_RUNNER_MARKER)) return null;
+      // It owns synthetic `require`-condition targets in this environment. One
+      // it left unconverted doesn't parse as CommonJS (it has ESM syntax), so
+      // Node's syntax detection loads it as an ES module, where `require`
+      // isn't defined: vite-plugin-commonjs mustn't turn its guarded
+      // `require` calls into imports either.
+      if (
+        isConditionalRequireScriptModuleId(normalizedId) &&
+        convertsCommonJsOnModuleRunner(this.environment, id)
+      ) {
+        return null;
+      }
 
       // The independent optimizeDeps Rolldown build already converted these
       // files to ESM. Running vite-plugin-commonjs over its output would append

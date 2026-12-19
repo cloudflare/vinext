@@ -11,23 +11,29 @@ import { magicStringTransformResult } from "./transform-result.js";
 // Vite's ESM module runner in App Router apps. Pages-only apps don't load
 // plugin-rsc, so vinext runs the same conversion for them.
 
-// Picks what `require()` returns from an imported module's namespace: a module
-// converted here returns its `module.exports`, read through the marker
-// function, so a `require()` back into a module that is still running (a
-// cycle) gets its partial exports, as in Node. A
+// Every converted module's marker function, in a registry private to vinext,
+// so only a module converted here is recognised by it: an ES module that
+// exports a function of the same name is never called.
+const CONVERTED_MODULE_REGISTRY = `globalThis[Symbol.for("vinext.commonjs-module-runner")]`;
+
+// Picks what `require()` returns from an imported module's namespace. A
 // namespace with a `"module.exports"` export returns that, as Node's
 // `require(esm)` does and as Node's own namespace of a CommonJS module has it.
-// So does the default of a namespace whose other exports all mirror it (an
-// optimized CommonJS module). Anything else returns the namespace.
+// A module converted here returns its `module.exports`, read through its
+// registered marker function, so a `require()` back into a module that is
+// still running (a cycle) gets its partial exports, as in Node. So does the
+// default of a namespace whose other exports all mirror it (an optimized
+// CommonJS module). Anything else returns the namespace.
 const cjsInteropHelper = (name: string): string =>
-  `function ${name}(m) { return typeof m.__cjs_module_runner_transform === "function" ? m.__cjs_module_runner_transform() : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
+  `function ${name}(m) { return "module.exports" in m ? m["module.exports"] : ${CONVERTED_MODULE_REGISTRY}?.has(m.__cjs_module_runner_transform) ? m.__cjs_module_runner_transform() : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
 /**
  * The export every module converted here ends with; marks it as converted.
  * A function declaration, so it is hoisted: in a cycle, the module runner
  * gives the importer the namespace of a module that is still running, whose
  * other exports aren't initialized yet, and this returns its `module.exports`
- * as it is so far.
+ * as it is so far. The prelude registers it (see
+ * {@link CONVERTED_MODULE_REGISTRY}) before the module's code runs.
  */
 export const COMMONJS_MODULE_RUNNER_MARKER =
   "export function __cjs_module_runner_transform() { return module.exports; }";
@@ -154,7 +160,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   };
   for (const statement of ast.body) visit(statement, true);
 
-  let prelude = "const module = { exports: {} };\n";
+  let prelude = `const module = { exports: {} };\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakSet()).add(__cjs_module_runner_transform);\n`;
   if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.

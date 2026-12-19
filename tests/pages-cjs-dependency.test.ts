@@ -115,7 +115,9 @@ describe.each([
   });
 
   it("loads a require-condition target that is an ES module without ESM syntax as ESM, even with module.exports in it", () => {
-    expect(html).toMatch(/<p id="esm-require-target">esm require target: (<!-- -->)?esm esm<\/p>/);
+    expect(html).toMatch(
+      /<p id="esm-require-target">esm require target: (<!-- -->)?esm esm esm<\/p>/,
+    );
   });
 
   it("resolves a package whose exports map has only a require condition", () => {
