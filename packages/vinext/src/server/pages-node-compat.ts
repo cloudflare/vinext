@@ -189,7 +189,7 @@ export async function parsePagesApiBody(
     if (err instanceof PagesBodyParseError) {
       throw err;
     }
-    throw new PagesBodyParseError("Request body too large", 413);
+    throw new PagesBodyParseError("Invalid body", 400);
   }
 
   if (!rawBody) {
