@@ -309,6 +309,7 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import {
+  APP_ENTRY_BASENAME_RE,
   CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
   createAppEntryFileRegex,
   isScriptEntry,
@@ -2537,13 +2538,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     pageTransformCanonicalPaths.set(modulePath, canonicalPath);
     return canonicalPath;
   };
-  const isCacheComponentsAppEntry = (
-    environmentName: string | undefined,
-    modulePath: string,
-  ): boolean =>
-    !!nextConfig?.cacheComponents &&
-    hasAppDir &&
-    environmentName === "rsc" &&
+  // The cacheComponents segment config check runs only in the RSC
+  // environment of an App Router build with cacheComponents on.
+  const appliesCacheComponentsSegmentConfigCheck = (environment: { name: string }): boolean =>
+    environment.name === "rsc" && hasAppDir && !!nextConfig?.cacheComponents;
+  const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
   const isWithinPagesDirectory = (modulePath: string): boolean =>
@@ -8989,12 +8988,17 @@ export const loadServerActionClient = ${
     {
       name: "vinext:validate-cache-components-source-entries",
       enforce: "pre",
+      applyToEnvironment: appliesCacheComponentsSegmentConfigCheck,
       transform: {
-        filter: { id: { exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/] } },
+        filter: {
+          id: {
+            include: APP_ENTRY_BASENAME_RE,
+            exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/],
+          },
+        },
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
-          if (!isScriptEntry(modulePath)) return null;
-          if (!isCacheComponentsAppEntry(this.environment?.name, modulePath)) return null;
+          if (!isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
           validateCacheComponentsSourceEntry(code, modulePath);
           return null;
         },
@@ -9006,15 +9010,18 @@ export const loadServerActionClient = ${
     {
       name: "vinext:validate-cache-components-compiled-entries",
       enforce: "post",
+      applyToEnvironment: appliesCacheComponentsSegmentConfigCheck,
       transform: {
         filter: {
-          id: { exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/] },
+          id: {
+            include: APP_ENTRY_BASENAME_RE,
+            exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/],
+          },
           code: CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
         },
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
-          if (isScriptEntry(modulePath)) return null;
-          if (!isCacheComponentsAppEntry(this.environment?.name, modulePath)) return null;
+          if (isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
           validateCacheComponentsCompiledEntry(code);
           return null;
         },

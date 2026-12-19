@@ -23,6 +23,15 @@ export const CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE =
   /\b(?:dynamic|dynamicParams|fetchCache|revalidate|experimental_ppr|runtime)\b/;
 
 /**
+ * Static `id.include` filter for the check's transform hooks: the basenames of
+ * the App Router entries Next.js checks, with any extension, so other modules
+ * are rejected before the hook is called. `createAppEntryFileRegex` then
+ * applies the configured page extensions.
+ */
+export const APP_ENTRY_BASENAME_RE =
+  /[\\/](?:page|layout|route|icon\d?|apple-icon\d?|opengraph-image\d?|twitter-image\d?|sitemap|robots|manifest)\.[^\\/?#]+(?:[?#].*)?$/;
+
+/**
  * Matches the App Router entries Next.js checks: pages, layouts, route
  * handlers and the metadata convention files that compile to route handlers.
  */
