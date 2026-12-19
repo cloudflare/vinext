@@ -2901,6 +2901,7 @@ describe("detectNextIntlConfig", () => {
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: ["geist"],
+      turbopackRules: [],
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
