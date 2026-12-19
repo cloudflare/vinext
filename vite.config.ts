@@ -40,9 +40,6 @@ export default defineConfig({
       "tests/e2e/cloudflare-next-intl/**",
       "tests/fixtures/cf-next-intl-example/**",
       "tests/e2e/cloudflare-next-intl-example/**",
-      // Byte-for-byte inputs for layout-owned CSS scanning: an intentionally
-      // unparsable module and MDX fence/comment edge cases formatting would alter.
-      "tests/fixtures/layout-owned-global-css/**",
       "examples/**",
       "packages/types/next/upstream/**",
     ],
@@ -304,7 +301,6 @@ export default defineConfig({
             "tests/nextjs-compat/**/*.test.ts",
             // Flaky under parallelism due to 1 MiB buffer allocation pressure.
             "tests/kv-cache-handler.test.ts",
-            "tests/layout-owned-global-css-build.test.ts",
           ],
         },
       },
@@ -395,7 +391,6 @@ export default defineConfig({
             "tests/metadata-page-extensions.test.ts",
             "tests/jsconfig-base-url.test.ts",
             "tests/kv-cache-handler.test.ts",
-            "tests/layout-owned-global-css-build.test.ts",
             "tests/metadata-hidden-image-error.test.ts",
             "tests/metadata-parent-file-image.test.ts",
             "tests/middleware-matcher-auth.test.ts",

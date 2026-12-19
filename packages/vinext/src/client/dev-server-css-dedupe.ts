@@ -16,9 +16,6 @@
  * for the same file is in the document, the client copy gets `media="not all"`:
  * kept in place, so Vite's HMR updates still reach it, but not applied. It
  * applies again if the server link goes away.
- *
- * The production build doesn't emit the client copy at all (see
- * plugins/layout-owned-global-css.ts).
  */
 
 const DUPLICATE_ATTRIBUTE = "data-vinext-server-css-duplicate";

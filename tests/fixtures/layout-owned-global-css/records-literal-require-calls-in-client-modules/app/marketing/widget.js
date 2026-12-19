@@ -1,1 +1,0 @@
-require("../dashboard/shared-client");

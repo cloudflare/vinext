@@ -15,10 +15,6 @@ tests/fixtures/cf-app-basic/node_modules/*
 tests/fixtures/app-layout-owned-css/node_modules/*
 !tests/fixtures/app-layout-owned-css/node_modules/dynamic-css-package/
 !tests/fixtures/app-layout-owned-css/node_modules/dynamic-css-package/**
-!tests/fixtures/layout-owned-global-css/uses-cloudflare-server-conditions-when-scanning-pages-consumers/node_modules/
-tests/fixtures/layout-owned-global-css/uses-cloudflare-server-conditions-when-scanning-pages-consumers/node_modules/*
-!tests/fixtures/layout-owned-global-css/uses-cloudflare-server-conditions-when-scanning-pages-consumers/node_modules/conditional-package/
-!tests/fixtures/layout-owned-global-css/uses-cloudflare-server-conditions-when-scanning-pages-consumers/node_modules/conditional-package/**
 !tests/fixtures/optimize-imports-node-cjs/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/
@@ -26,8 +22,6 @@ dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**
 !tests/fixtures/optimize-imports-node-cjs/node_modules/*/dist/
-!tests/fixtures/layout-owned-global-css/classifies-bare-package-exports-from-their-resolved-css-paths/packages/theme-package/dist/
-!tests/fixtures/layout-owned-global-css/classifies-bare-package-exports-from-their-resolved-css-paths/packages/theme-package/dist/**
 out/
 *.tsbuildinfo
 .vite/
