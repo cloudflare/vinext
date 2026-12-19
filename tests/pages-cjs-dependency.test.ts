@@ -193,6 +193,12 @@ describe.each([
     expect(html).toMatch(/<p id="esm-entry">module entry: (<!-- -->)?esm<\/p>/);
   });
 
+  it("requires a CommonJS module as its whole module.exports, even with a module.exports key", () => {
+    expect(html).toMatch(
+      /<p id="module-exports-key">module\.exports key: (<!-- -->)?\{&quot;module\.exports&quot;:&quot;nested&quot;,&quot;value&quot;:1\}<\/p>/,
+    );
+  });
+
   it("gives a require() back into a running module its partial exports, as Node does", () => {
     expect(html).toMatch(
       /<p id="cjs-cycle">cycle: (<!-- -->)?\{&quot;before&quot;:&quot;before&quot;,&quot;seenByB&quot;:&quot;before&quot;,&quot;fromB&quot;:&quot;before&quot;\}<\/p>/,

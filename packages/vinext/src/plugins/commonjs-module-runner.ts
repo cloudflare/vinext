@@ -17,15 +17,17 @@ import { magicStringTransformResult } from "./transform-result.js";
 const CONVERTED_MODULE_REGISTRY = `globalThis[Symbol.for("vinext.commonjs-module-runner")]`;
 
 // Picks what `require()` returns from an imported module's namespace. A
-// namespace with a `"module.exports"` export returns that, as Node's
-// `require(esm)` does and as Node's own namespace of a CommonJS module has it.
-// A module converted here returns its `module.exports`, read through its
+// module converted here returns its whole `module.exports`, read through its
 // registered marker function, so a `require()` back into a module that is
-// still running (a cycle) gets its partial exports, as in Node. So does the
-// default of a namespace whose other exports all mirror it (an optimized
-// CommonJS module). Anything else returns the namespace.
+// still running (a cycle) gets its partial exports, as in Node. Checked first:
+// its named exports include every key of `module.exports`, which may be
+// `"module.exports"` itself. Another namespace with a `"module.exports"`
+// export returns that, as Node's `require(esm)` does and as Node's own
+// namespace of a CommonJS module has it. So does the default of a namespace
+// whose other exports all mirror it (an optimized CommonJS module). Anything
+// else returns the namespace.
 const cjsInteropHelper = (name: string): string =>
-  `function ${name}(m) { return "module.exports" in m ? m["module.exports"] : ${CONVERTED_MODULE_REGISTRY}?.has(m.__cjs_module_runner_transform) ? m.__cjs_module_runner_transform() : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
+  `function ${name}(m) { return ${CONVERTED_MODULE_REGISTRY}?.has(m.__cjs_module_runner_transform) ? m.__cjs_module_runner_transform() : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
 /**
  * The export every module converted here ends with; marks it as converted.
