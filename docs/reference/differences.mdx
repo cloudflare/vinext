@@ -67,7 +67,7 @@ export default defineConfig({
 });
 ```
 
-`vinext({ experimental: { clientReferenceDedup: true } })` is an opt-in alternative. In development, it points those file imports at the package's own import specifier, so the browser loads the pre-bundled copy. It finds the specifier in the package's `exports`. A file that no `exports` entry maps falls back to the package root, which doesn't export that file's components, and fails to resolve in a package without a root export. It leaves packages listed in `optimizeDeps.exclude` alone, so use the exclusion above for those packages.
+`vinext({ experimental: { clientReferenceDedup: true } })` is an opt-in alternative. In development, it points those file imports at the package's own import specifier, so the browser loads the pre-bundled copy. It finds the specifier in the package's `exports`, or uses the file's deep import path in a package without `exports`. A file that no `exports` entry maps keeps its original path, so a package that keeps its client components in unexported files still loads two copies: use the exclusion above for those packages. It leaves packages listed in `optimizeDeps.exclude` alone.
 
 ## Deployment
 
