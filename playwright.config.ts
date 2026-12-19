@@ -430,6 +430,7 @@ const projectServers = {
   },
   "cloudflare-pages-router-dev": {
     testDir: "./tests/e2e",
+    isolatedTestMatch: ["**/cloudflare-pages-router-dev/hmr.spec.ts"],
     testMatch: [
       "**/cloudflare-pages-router-dev/**/*.spec.ts",
       "**/cloudflare-pages-router/middleware-data-guard.spec.ts",

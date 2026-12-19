@@ -52,6 +52,7 @@ import {
   evictPagesDataCache,
   fetchCachedPagesData,
   fetchStaticPagesData,
+  fetchUncachedPagesData,
   getPagesStaticDataCache,
 } from "./internal/pages-data-fetch-dedup.js";
 import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-route-owner-direct.js";
@@ -391,6 +392,7 @@ export type NextRouter = {
 
 type TransitionOptions = {
   _h?: 1;
+  _vinextHmrRefresh?: true;
   shallow?: boolean;
   scroll?: boolean;
   locale?: string | false;
@@ -1578,7 +1580,16 @@ function isPagesRouterDocumentActive(): boolean {
 function markPagesRouterReady(): boolean {
   if (typeof window === "undefined" || routerRuntimeState.pagesRouterReady) return false;
   routerRuntimeState.pagesRouterReady = true;
+  window.dispatchEvent(new Event("vinext:pages-router-ready"));
   return true;
+}
+
+/** Wait for a deferred initial router snapshot before replaying development HMR. */
+export function _waitForPagesRouterReady(): void | Promise<void> {
+  if (isPagesRouterReady()) return;
+  return new Promise<void>((resolve) => {
+    window.addEventListener("vinext:pages-router-ready", () => resolve(), { once: true });
+  });
 }
 
 function initializePagesRouterReadyFromNextData(
@@ -1743,6 +1754,7 @@ function scheduleHardNavigationAndThrow(url: string, message: string): never {
 
 type NavigateClientOptions = {
   allowNotFoundResponse?: boolean;
+  refreshData?: boolean;
   locale?: string;
   isHydrationQueryUpdate?: boolean;
   /** Document href the hydration query update started on (set only for `_h: 1`). */
@@ -2204,6 +2216,7 @@ async function resolveMiddlewareDataEffect(
   signal: AbortSignal,
   dataTarget?: PagesDataTarget | null,
   routeUrl = browserUrl,
+  refreshData = false,
 ): Promise<MiddlewareDataEffect | null> {
   const dataUrl = getMiddlewarePagesDataFetchUrl(browserUrl, dataTarget, routeUrl);
   if (!dataUrl) return null;
@@ -2216,12 +2229,15 @@ async function resolveMiddlewareDataEffect(
   }
 
   try {
-    const res = await fetchCachedPagesData(dataUrl, {
+    if (refreshData) evictPagesDataCache(dataUrl);
+    const fetchData = refreshData ? fetchUncachedPagesData : fetchCachedPagesData;
+    const res = await fetchData(dataUrl, {
       headers: {
         Accept: "application/json",
         "x-nextjs-data": "1",
       },
       signal,
+      cache: refreshData ? "no-store" : undefined,
     });
     return {
       dataHref: getPagesDataCacheHref(dataUrl),
@@ -2508,13 +2524,16 @@ async function navigateClientData(
       };
       const deploymentId = getDeploymentId();
       if (deploymentId) headers[NEXT_DEPLOYMENT_ID_HEADER] = deploymentId;
-      const dataFetch =
-        initialTarget.dataKind === "static" && singletonRouter.isPreview !== true
+      if (options.refreshData) evictPagesDataCache(initialTarget.dataHref);
+      const dataFetch = options.refreshData
+        ? fetchUncachedPagesData
+        : initialTarget.dataKind === "static" && singletonRouter.isPreview !== true
           ? fetchStaticPagesData
           : dedupedPagesDataFetch;
       res = await dataFetch(initialTarget.dataHref, {
         headers,
         signal: controller.signal,
+        cache: options.refreshData ? "no-store" : undefined,
       });
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -3061,6 +3080,7 @@ async function navigateClient(
             controller.signal,
             dataTarget,
             routeUrl,
+            options.refreshData,
           );
         } catch (err: unknown) {
           if (err instanceof DOMException && err.name === "AbortError") {
@@ -3701,6 +3721,7 @@ async function performNavigation(
   const scrollTarget = doScroll ? { x: 0, y: 0 } : null;
   const navigateOptions: NavigateClientOptions = {
     allowNotFoundResponse: errorRouteHtmlFetchUrl !== null,
+    refreshData: options?._vinextHmrRefresh === true,
     locale: navigationLocale,
     mode,
     scroll: scrollTarget,
@@ -3719,7 +3740,8 @@ async function performNavigation(
       stripHash(routeIdentityHref).split("?", 1)[0],
     );
   }
-  const isHashOnlyNavigation = options?._h !== 1 && isHashOnlyChange(full);
+  const isHashOnlyNavigation =
+    !navigateOptions.refreshData && options?._h !== 1 && isHashOnlyChange(full);
 
   // History state metadata — surfaces the active locale to popstate and the
   // Safari-replay filter. Next.js stores basePath-prefixed `url` and `as`

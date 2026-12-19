@@ -14,7 +14,8 @@ interface ViteHotData {
 interface ViteHotContext {
   readonly data: ViteHotData;
   accept(): void;
-  on(event: string, cb: (...args: unknown[]) => void): void;
+  on(event: string, cb: (...args: unknown[]) => void | Promise<void>): void;
+  send(event: string, data: unknown): void;
 }
 
 interface ImportMeta {

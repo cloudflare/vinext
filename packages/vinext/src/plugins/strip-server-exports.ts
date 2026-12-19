@@ -1,7 +1,7 @@
 import type { ESTree } from "vite";
 import MagicString from "magic-string";
 import { findAstBindingScope, walkAstScopes } from "./ast-scope.js";
-import { getAstName, parseProgram } from "./ast-utils.js";
+import { getAstName, parseProgram, type ScriptParserLanguage } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 
 type ParsedAst = ESTree.Program;
@@ -202,6 +202,31 @@ function isReferenceIdentifier(node: PositionedNode, parent?: PositionedNode): b
   return true;
 }
 
+function isTypeOnlyNode(node: PositionedNode): boolean {
+  return (
+    node.type === "TSInterfaceDeclaration" ||
+    node.type === "TSTypeAliasDeclaration" ||
+    node.type === "TSDeclareFunction" ||
+    node.declare === true ||
+    node.importKind === "type" ||
+    node.exportKind === "type"
+  );
+}
+
+const NON_RUNTIME_AST_KEYS = new Set([
+  "parent",
+  "loc",
+  "start",
+  "end",
+  "typeAnnotation",
+  "returnType",
+  "typeParameters",
+  "typeArguments",
+  "superTypeArguments",
+  "superTypeParameters",
+  "implements",
+]);
+
 function walkAstWithAncestors(
   node: unknown,
   visit: (node: PositionedNode, parent?: PositionedNode, ancestors?: PositionedNode[]) => void,
@@ -215,11 +240,13 @@ function walkAstWithAncestors(
   }
 
   const current = node as PositionedNode;
-  if (typeof current.type !== "string") return;
+  // TypeScript syntax erased from the browser cannot keep a value binding live.
+  // Visit the runtime children of nodes such as `value satisfies Type`.
+  if (typeof current.type !== "string" || isTypeOnlyNode(current)) return;
   visit(current, parent, ancestors);
   const childAncestors = [...ancestors, current];
   for (const [key, value] of Object.entries(current)) {
-    if (key === "parent" || key === "loc" || key === "start" || key === "end") continue;
+    if (NON_RUNTIME_AST_KEYS.has(key)) continue;
     if (Array.isArray(value)) {
       for (const child of value) walkAstWithAncestors(child, visit, current, childAncestors);
     } else if (value && typeof value === "object") {
@@ -432,6 +459,7 @@ export function validatePageExports(code: string): void {
 type StripServerExportsResult = {
   code: string;
   map: ReturnType<MagicString["generateMap"]>;
+  serverCode?: string;
 };
 
 /**
@@ -442,20 +470,32 @@ type StripServerExportsResult = {
  * - test/unit/babel-plugin-next-ssg-transform.test.ts
  * - crates/next-custom-transforms/src/transforms/strip_page_exports.rs
  */
-export function stripServerExports(code: string): StripServerExportsResult | null {
-  if (!hasServerExportCandidate(code) && !hasExportAllCandidate(code)) {
-    return null;
-  }
+export function stripServerExports(
+  code: string,
+  sourceLanguage?: ScriptParserLanguage,
+): StripServerExportsResult | null {
+  const mayHaveServerExports = hasServerExportCandidate(code) || hasExportAllCandidate(code);
+  if (!mayHaveServerExports && !sourceLanguage) return null;
 
   let ast: ParsedAst;
   try {
-    ast = parseProgram(code);
-  } catch {
+    ast = parseProgram(code, sourceLanguage ? { lang: sourceLanguage } : undefined);
+  } catch (error) {
+    // HMR compares on-disk snapshots and must retain the last valid one while
+    // an edit is syntactically invalid. The transform leaves errors to Vite.
+    if (sourceLanguage) throw error;
     return null;
   }
+  if (!mayHaveServerExports) return null;
 
   const statements = ast.body as PositionedNode[];
-  validatePageExports(code);
+  if (
+    statements.some(
+      (statement) => statement.type === "ExportAllDeclaration" && !isTypeOnlyNode(statement),
+    )
+  ) {
+    throw new Error(EXPORT_ALL_IN_PAGE_ERROR);
+  }
 
   const edits: Edit[] = [];
   const deadRanges: Array<{ start: number; end: number }> = [];
@@ -540,6 +580,7 @@ export function stripServerExports(code: string): StripServerExportsResult | nul
   for (const statement of statements) {
     const declaration =
       statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+    if (isTypeOnlyNode(statement) || (declaration && isTypeOnlyNode(declaration))) continue;
     if (declaration?.type === "FunctionDeclaration" && declaration.id) {
       bindingPositions.add(declaration.id.start);
       bindings.set(declaration.id.name, {
@@ -579,6 +620,7 @@ export function stripServerExports(code: string): StripServerExportsResult | nul
       }
     } else if (statement.type === "ImportDeclaration") {
       for (const specifier of statement.specifiers as PositionedNode[]) {
+        if (isTypeOnlyNode(specifier)) continue;
         const name = getAstName(specifier.local);
         if (!name) continue;
         bindingPositions.add(specifier.local.start);
@@ -747,7 +789,13 @@ export function stripServerExports(code: string): StripServerExportsResult | nul
   };
 
   for (const statement of statements) {
-    if (statement.type !== "ExportNamedDeclaration") continue;
+    if (
+      statement.type !== "ExportNamedDeclaration" ||
+      isTypeOnlyNode(statement) ||
+      (statement.declaration && isTypeOnlyNode(statement.declaration))
+    ) {
+      continue;
+    }
 
     if (statement.declaration?.type === "FunctionDeclaration" && statement.declaration.id) {
       const name = statement.declaration.id.name;
@@ -777,6 +825,7 @@ export function stripServerExports(code: string): StripServerExportsResult | nul
 
     const removed = new Set<PositionedNode>();
     for (const specifier of statement.specifiers as PositionedNode[]) {
+      if (isTypeOnlyNode(specifier)) continue;
       const exportedName = getAstName(specifier.exported);
       if (exportedName && SERVER_EXPORTS.has(exportedName)) {
         noteDataExport(exportedName);
@@ -1092,5 +1141,27 @@ export function stripServerExports(code: string): StripServerExportsResult | nul
   // The MagicString already tracks every overwrite, so emit its sourcemap
   // instead of dropping it — removing whole statements shifts line numbers for
   // the rest of the module, which would otherwise break client-build debugging.
-  return magicStringTransformResult(string);
+  const result: StripServerExportsResult = magicStringTransformResult(string);
+  if (sourceLanguage) {
+    // Use the same binding analysis as the client transform. Comparing entire
+    // edited statements would include unrelated bindings in mixed declarations.
+    const removedSpecifiers = [
+      ...[...importRemovals].flatMap(([statement, specifiers]) =>
+        [...specifiers].map((specifier) => [statement.source, specifier] as const),
+      ),
+      ...[...exportSpecifierRemovals].flatMap(([statement, specifiers]) =>
+        [...specifiers].map((specifier) => [statement.source, specifier] as const),
+      ),
+    ].sort(([, a], [, b]) => a.start - b.start);
+    result.serverCode = JSON.stringify([
+      deadRanges
+        .sort((a, b) => a.start - b.start || b.end - a.end)
+        .map(({ start, end }) => code.slice(start, end)),
+      removedSpecifiers.map(([source, specifier]) => [
+        source && code.slice(source.start, source.end),
+        code.slice(specifier.start, specifier.end),
+      ]),
+    ]);
+  }
+  return result;
 }
