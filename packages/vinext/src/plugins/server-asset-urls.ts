@@ -50,6 +50,7 @@ import { type AstScope, findAstBindingScope, walkAstScopes } from "./ast-scope.j
 import {
   isIdentifierNamed,
   parseProgram,
+  walkAst,
   scriptParserLanguage,
   staticStringValue,
 } from "./ast-utils.js";
@@ -153,7 +154,7 @@ export function createServerAssetUrlsPlugin(options: {
         if (references.length === 0) return null;
 
         const output = new MagicString(code);
-        const bindingPrefix = uniqueBindingPrefix(code);
+        const bindingPrefix = uniqueBindingPrefix(ast);
         const bindings = new Map<string, string>();
         for (const reference of references) {
           const filePath = await resolveAssetFile(reference.url, modulePath, (source) =>
@@ -193,12 +194,17 @@ export function createServerAssetUrlsPlugin(options: {
 
 /**
  * A prefix for the generated import bindings that no identifier in the module
- * starts with: it doesn't occur anywhere in the source text, so neither does
- * any `<prefix><n>`, and no binding of the module's own can share a name.
+ * starts with, so no binding of the module's own can share a `<prefix><n>`
+ * name. Identifier names are read from the AST, where a Unicode escape in the
+ * source (`ass\u0065t`) is already decoded.
  */
-function uniqueBindingPrefix(code: string): string {
+function uniqueBindingPrefix(ast: ESTree.Program): string {
+  const names: string[] = [];
+  walkAst(ast, (node) => {
+    if (node.type === "Identifier" || node.type === "JSXIdentifier") names.push(node.name);
+  });
   let prefix = "__vinext_server_asset_";
-  while (code.includes(prefix)) prefix = `_${prefix}`;
+  while (names.some((name) => name.startsWith(prefix))) prefix = `_${prefix}`;
   return prefix;
 }
 

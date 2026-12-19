@@ -109,6 +109,16 @@ describe("vinext:server-asset-urls global constructors", () => {
     expect(await transformOrNull(code)).toBeNull();
   });
 
+  // An identifier spelled with a Unicode escape still names the binding the
+  // transform would otherwise generate.
+  it("picks a binding prefix no identifier uses, escapes included", async () => {
+    const code = await transformOrNull(
+      `const __vinext_server_ass\\u0065t_0 = 1;\nexport const url = ${ASSET_EXPRESSION};\n`,
+    );
+    expect(code).toMatch(/^import ___vinext_server_asset_0 from /);
+    expect(code).toContain("export const url = new URL(___vinext_server_asset_0);");
+  });
+
   it("rewrites the global URL next to a shadowed one in another scope", async () => {
     const code = await transformOrNull(
       `function make(URL) {\n  return ${ASSET_EXPRESSION};\n}\nexport const url = ${ASSET_EXPRESSION};\n`,
@@ -218,16 +228,29 @@ describe("edge runtime detection", () => {
     ).toBe(true);
   });
 
-  // Next.js reads segment config only from a segment's files, not from a
-  // colocated helper that happens to export `runtime`.
-  it('ignores a colocated App Router helper exporting runtime = "edge"', () => {
-    const appDir = path.resolve(import.meta.dirname, "fixtures/app-edge-runtime-helper/app");
+  // One small app per case, ported from how Next.js assigns a runtime: segment
+  // config is read from a segment's files only, private folders aren't routes,
+  // a page inherits the nearest layout's runtime unless it sets its own, a
+  // route handler doesn't inherit, and some Pages entries always run on Node.js.
+  it.each([
+    ["app-helper", false, 'a colocated helper exporting runtime = "edge"'],
+    ["app-private", false, "an edge page in a private folder"],
+    ["app-layout-route-handler", false, "an edge layout over a route handler only"],
+    ["app-layout-page", true, "an edge nested layout over a page"],
+    ["app-page-override", false, 'an edge layout over a page with runtime = "nodejs"'],
+    ["pages-node-only-entries", false, "edge _app, _document, _error, 404 and 500"],
+  ])("tests/fixtures/edge-runtime-scan/%s → %s (%s)", (name, expected) => {
+    const appRoot = path.resolve(import.meta.dirname, "fixtures/edge-runtime-scan", name);
+    const dir = (sub: string) =>
+      fs.existsSync(path.join(appRoot, sub)) ? path.join(appRoot, sub) : null;
     expect(
-      isEdgeRuntimeSource(fs.readFileSync(path.join(appDir, "runtime-label.ts"), "utf8"), "app"),
-    ).toBe(true);
-    expect(
-      hasEdgeRuntimeRoutes({ pagesDir: null, appDir, middlewarePath: null, fileMatcher }),
-    ).toBe(false);
+      hasEdgeRuntimeRoutes({
+        pagesDir: dir("pages"),
+        appDir: dir("app"),
+        middlewarePath: null,
+        fileMatcher,
+      }),
+    ).toBe(expected);
   });
 
   // Without a runtime config, a middleware file is edge code; a proxy file,

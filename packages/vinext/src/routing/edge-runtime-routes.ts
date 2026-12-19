@@ -1,6 +1,6 @@
 /**
  * Whether an app has code that Next.js compiles for the edge runtime: a Pages
- * page or API route, or an App Router segment, whose static config selects
+ * page or API route, or an App Router page or route handler, whose runtime is
  * `edge` (or `experimental-edge`), or a `middleware` file that doesn't select
  * `nodejs`. A `proxy` file always runs on Node.js.
  *
@@ -8,52 +8,97 @@
  * which compiler a page goes to, from the runtime `getPageStaticInfo` reads in
  * build/analysis/get-page-static-info.ts (`runtime ?? config.runtime` for Pages
  * and middleware, `runtime` for App Router segments), and `isEdgeRuntime` in
- * lib/is-edge-runtime.ts.
+ * lib/is-edge-runtime.ts. An App page inherits the runtime of the nearest
+ * layout above it that sets one, unless it sets its own; a route handler uses
+ * its own only (`getStaticInfoIncludingLayouts` in
+ * build/get-static-info-including-layouts.ts, `reduceAppConfig` in
+ * build/utils.ts).
  */
 import fs from "node:fs";
-import path from "pathslash";
+import path, { toSlash } from "pathslash";
 import { extractExportConstObjectString, extractExportConstString } from "../build/report.js";
 import { isProxyFile } from "../server/middleware.js";
 import type { ValidFileMatcher } from "./file-matcher.js";
 
 export type EdgeRuntimeSourceKind = "pages" | "app" | "middleware";
 
+// Pages entries `runDependingOnPageType` always sends to the Node.js server,
+// whatever runtime they export.
+const NODE_ONLY_PAGES_ENTRIES = new Set(["_app", "_document", "_error", "404", "500"]);
+
 /** `isEdgeRuntime` in Next.js's lib/is-edge-runtime.ts. */
 function isEdgeRuntime(runtime: string | null): boolean {
   return runtime === "edge" || runtime === "experimental-edge";
 }
 
+/** The runtime a source file's static config names, or null. */
+function staticRuntime(code: string, kind: EdgeRuntimeSourceKind): string | null {
+  if (!code.includes("runtime")) return null;
+  return (
+    extractExportConstString(code, "runtime") ??
+    (kind === "app" ? null : extractExportConstObjectString(code, "config", "runtime"))
+  );
+}
+
 /** Whether a source file's static config makes Next.js compile it for the edge runtime. */
 export function isEdgeRuntimeSource(code: string, kind: EdgeRuntimeSourceKind): boolean {
-  if (!code.includes("runtime")) return kind === "middleware";
-  const runtime =
-    extractExportConstString(code, "runtime") ??
-    (kind === "app" ? null : extractExportConstObjectString(code, "config", "runtime"));
+  const runtime = staticRuntime(code, kind);
   return kind === "middleware" ? runtime !== "nodejs" : isEdgeRuntime(runtime);
 }
 
-function hasEdgeRuntimeFileIn(
-  dir: string | null,
-  kind: EdgeRuntimeSourceKind,
-  isRouteFile: (file: string) => boolean,
-): boolean {
-  if (dir === null) return false;
-  let entries: string[];
+function readStaticRuntime(filePath: string, kind: EdgeRuntimeSourceKind): string | null {
   try {
-    entries = fs.readdirSync(dir, { recursive: true, encoding: "utf8" });
+    return staticRuntime(fs.readFileSync(filePath, "utf8"), kind);
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** The files under `dir`, as slash-separated relative paths, outside node_modules. */
+function listFiles(dir: string): string[] {
+  try {
+    return fs
+      .readdirSync(dir, { recursive: true, encoding: "utf8" })
+      .map((entry) => toSlash(entry))
+      .filter((entry) => !entry.split("/").includes("node_modules"));
+  } catch {
+    return [];
+  }
+}
+
+function hasEdgePagesRoute(pagesDir: string, fileMatcher: ValidFileMatcher): boolean {
+  for (const entry of listFiles(pagesDir)) {
+    if (!fileMatcher.isPageFile(entry)) continue;
+    if (NODE_ONLY_PAGES_ENTRIES.has(fileMatcher.stripExtension(entry))) continue;
+    if (isEdgeRuntime(readStaticRuntime(path.join(pagesDir, entry), "pages"))) return true;
+  }
+  return false;
+}
+
+function hasEdgeAppRoute(appDir: string, fileMatcher: ValidFileMatcher): boolean {
+  // Route discovery leaves out private folders (`_name`).
+  const entries = listFiles(appDir).filter(
+    (entry) => !entry.split("/").some((segment) => segment.startsWith("_")),
+  );
+  const layoutRuntimes = new Map<string, string | null>();
+  const pages: Array<{ dir: string; runtime: string | null }> = [];
   for (const entry of entries) {
-    if (!isRouteFile(entry) || entry.split(/[\\/]/).includes("node_modules")) continue;
-    let code: string;
-    try {
-      code = fs.readFileSync(path.join(dir, entry), "utf8");
-    } catch {
-      continue;
+    const dir = path.dirname(entry);
+    if (fileMatcher.isAppLayoutFile(entry)) {
+      layoutRuntimes.set(dir, readStaticRuntime(path.join(appDir, entry), "app"));
+    } else if (fileMatcher.isAppRouterRoute(entry)) {
+      if (isEdgeRuntime(readStaticRuntime(path.join(appDir, entry), "app"))) return true;
+    } else if (fileMatcher.isAppRouterPage(entry)) {
+      pages.push({ dir, runtime: readStaticRuntime(path.join(appDir, entry), "app") });
     }
-    // Cheap pre-filter: an edge runtime is a string literal naming "edge".
-    if (code.includes("edge") && isEdgeRuntimeSource(code, kind)) return true;
+  }
+  for (const page of pages) {
+    let runtime = page.runtime;
+    for (let dir = page.dir; runtime === null; dir = path.dirname(dir)) {
+      runtime = layoutRuntimes.get(dir) ?? null;
+      if (dir === ".") break;
+    }
+    if (isEdgeRuntime(runtime)) return true;
   }
   return false;
 }
@@ -65,7 +110,7 @@ export function hasEdgeRuntimeRoutes(options: {
   middlewarePath: string | null;
   fileMatcher: ValidFileMatcher;
 }): boolean {
-  const { middlewarePath, fileMatcher } = options;
+  const { pagesDir, appDir, middlewarePath, fileMatcher } = options;
   if (middlewarePath !== null && !isProxyFile(middlewarePath)) {
     try {
       if (isEdgeRuntimeSource(fs.readFileSync(middlewarePath, "utf8"), "middleware")) return true;
@@ -73,15 +118,8 @@ export function hasEdgeRuntimeRoutes(options: {
       // A middleware file that can't be read is reported where it is loaded.
     }
   }
-  // Every file under pages/ is a route. Under app/, Next.js reads segment
-  // config only from the files of a segment, so a colocated helper doesn't
-  // count; a layout's runtime applies to the routes below it.
   return (
-    hasEdgeRuntimeFileIn(options.pagesDir, "pages", (file) => fileMatcher.isPageFile(file)) ||
-    hasEdgeRuntimeFileIn(
-      options.appDir,
-      "app",
-      (file) => fileMatcher.isAppRouterPage(file) || fileMatcher.isAppLayoutFile(file),
-    )
+    (pagesDir !== null && hasEdgePagesRoute(pagesDir, fileMatcher)) ||
+    (appDir !== null && hasEdgeAppRoute(appDir, fileMatcher))
   );
 }
