@@ -38,6 +38,25 @@ class ValueOnlyAdapter implements CacheHandler {
   async revalidateTag(): Promise<void> {}
 }
 
+// One that returns only part of `ctx.cacheControl`, which is valid: its
+// `expire` and `stale` are optional.
+class PartialCacheControlAdapter implements CacheHandler {
+  private readonly store = new Map<string, CacheHandlerValue>();
+  async get(key: string): Promise<CacheHandlerValue | null> {
+    return this.store.get(key) ?? null;
+  }
+  async set(
+    key: string,
+    data: IncrementalCacheValue | null,
+    ctx?: { cacheControl?: { revalidate: number | false } },
+  ): Promise<void> {
+    if (!data || !ctx?.cacheControl) return;
+    const cacheControl = { revalidate: ctx.cacheControl.revalidate };
+    this.store.set(key, { lastModified: Date.now(), value: data, cacheControl });
+  }
+  async revalidateTag(): Promise<void> {}
+}
+
 // The same, storing the value as JSON, as a remote store would: an infinite
 // lifetime comes back as `null`.
 class JsonValueOnlyAdapter implements CacheHandler {
@@ -102,5 +121,23 @@ describe('"use cache: remote" HIT from a handler that drops cacheControl', () =>
     const hitLife = await requestLife(() => cached());
     expect(runs).toBe(1);
     expect(hitLife).toEqual({ stale: 60, revalidate: 120 });
+  });
+
+  it("takes the fields a partial cacheControl leaves out from the value", async () => {
+    setDataCacheHandler(new PartialCacheControlAdapter());
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheLife({ stale: 60, revalidate: 120, expire: 3600 });
+        return `value-${++runs}`;
+      },
+      "test:partial-cache-control",
+      "remote",
+    );
+
+    const missLife = await requestLife(() => cached());
+    const hitLife = await requestLife(() => cached());
+    expect(runs).toBe(1);
+    expect(hitLife).toEqual(missLife);
   });
 });

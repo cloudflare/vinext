@@ -1196,9 +1196,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       ) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));
-          // A custom handler may return the value without `cacheControl`; the
-          // value carries the same lifetime claim.
-          const cacheControl = existing.cacheControl ?? cacheControlFromFetchValue(existing.value);
+          // A custom handler may return the value without `cacheControl`, or
+          // with only part of it; the value carries the same lifetime claim.
+          const cacheControl = hitCacheControl(existing.cacheControl, existing.value);
           // An entry the render leaves out contributes neither tags nor life.
           const omitted = isOmittedFromRender(cacheControl.stale);
           // Surface the cached entry's tags to the surrounding request so the
@@ -1309,16 +1309,20 @@ function throwPrivateUseCacheOutsideRequestError(): never {
 }
 
 /**
- * The lifetime claim a `"use cache"` entry stores in its value. A handler that
- * serializes the value as JSON turns an infinite lifetime into `null`, which
- * reads as no claim: like `Infinity`, it doesn't lower the enclosing minimum.
+ * A `"use cache"` hit's lifetime claim: each field the handler's `cacheControl`
+ * defines, else the one stored in the value. A handler that serializes the
+ * value as JSON turns an infinite lifetime into `null`, which reads as no
+ * claim: like `Infinity`, it doesn't lower the enclosing minimum.
  */
-function cacheControlFromFetchValue(value: CachedFetchValue): CacheControlMetadata {
+function hitCacheControl(
+  cacheControl: CacheControlMetadata | undefined,
+  value: CachedFetchValue,
+): CacheControlMetadata {
   const seconds = (field: unknown) => (typeof field === "number" ? field : undefined);
   return {
-    revalidate: seconds(value.revalidate) ?? false,
-    expire: seconds(value.expire),
-    stale: seconds(value.stale),
+    revalidate: cacheControl?.revalidate ?? seconds(value.revalidate) ?? false,
+    expire: cacheControl?.expire ?? seconds(value.expire),
+    stale: cacheControl?.stale ?? seconds(value.stale),
   };
 }
 
