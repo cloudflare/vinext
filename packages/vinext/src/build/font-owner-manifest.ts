@@ -295,40 +295,40 @@ export function buildFontOwnerManifest(options: {
     }
   }
   // The server owners `files` reach, in the order their modules evaluate:
-  // depth first in import order, each module after its static imports and
-  // before its dynamic ones, which load as it renders. Their stylesheets are
-  // linked in this order, as Next.js orders the CSS a route's modules import,
-  // so a later font's rule still wins the cascade.
+  // depth first in import order, each module after its static imports. The
+  // files' static graphs all load before a render, which then loads the
+  // dynamic imports, so those come once every file's static graph has, in the
+  // order their importers evaluate. Their stylesheets are linked in this
+  // order, as Next.js orders the CSS a route's modules import, so a later
+  // font's rule still wins the cascade.
   const evaluationOrder = (files: readonly string[]) => {
     const order = new Map<string, number>();
     const visited = new Set<string>();
-    const frames: { id: string; imports: readonly string[]; next: number; evaluated: boolean }[] =
-      [];
+    const frames: { id: string; next: number }[] = [];
+    const pending: string[] = [];
     const enter = (id: string) => {
       if (visited.has(id) || !reachesServerOwner.has(id)) return;
       visited.add(id);
-      frames.push({ id, imports: options.rsc.get(id)?.imported ?? [], next: 0, evaluated: false });
+      frames.push({ id, next: 0 });
     };
-    for (const file of files) {
-      enter(file);
+    const walk = (root: string) => {
+      enter(root);
       while (frames.length > 0) {
         const frame = frames[frames.length - 1]!;
-        if (frame.next < frame.imports.length) {
-          enter(frame.imports[frame.next++]!);
-          continue;
-        }
-        if (!frame.evaluated) {
-          frame.evaluated = true;
-          for (const key of serverOwnersByRscModule.get(frame.id) ?? []) {
-            if (!order.has(key)) order.set(key, order.size);
-          }
-          frame.imports = options.rsc.get(frame.id)?.dynamic ?? [];
-          frame.next = 0;
+        const imported = options.rsc.get(frame.id)?.imported ?? [];
+        if (frame.next < imported.length) {
+          enter(imported[frame.next++]!);
           continue;
         }
         frames.pop();
+        for (const key of serverOwnersByRscModule.get(frame.id) ?? []) {
+          if (!order.has(key)) order.set(key, order.size);
+        }
+        pending.push(...(options.rsc.get(frame.id)?.dynamic ?? []));
       }
-    }
+    };
+    for (const file of files) walk(file);
+    for (let index = 0; index < pending.length; index++) walk(pending[index]!);
     return order;
   };
   const ownersByFile = (ownersByModule: ReadonlyMap<string, ReadonlySet<string>>) => {

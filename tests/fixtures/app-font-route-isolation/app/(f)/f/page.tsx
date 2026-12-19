@@ -12,6 +12,9 @@ const LazyFont = nextDynamic(() => import("./lazy-font"));
 export const dynamic = "force-dynamic";
 
 export default function Page() {
+  // Imported statically above too, so it still evaluates with the page's
+  // static imports.
+  void import("./z-font");
   return (
     <div className={`${zFont.variable} ${aFont.variable} ${pageFont.variable}`}>
       <h1>Page F</h1>

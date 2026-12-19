@@ -177,15 +177,16 @@ async function coldDynamicOwnerCss(baseUrl: string) {
 
 // Next.js links a route's font CSS in the order its modules evaluate: the
 // layouts' around the page, outermost first, each module's after the modules
-// it imports, and a `next/dynamic` component's after the module that renders
-// it. On `/f`, every font but the root layout's sets `--font-order`, so the
+// it imports, and a `next/dynamic` component's once every route module has
+// loaded, in the order the modules that render them do. A module imported
+// both statically and dynamically loads with the static imports. On `/f`, every font but the root layout's sets `--font-order`, so the
 // last one linked wins the cascade, as it did when vinext carried the rules
 // inline in registration order. Their owner keys sort another way, and the
 // route's files list its page first.
 async function fontStylesheetOrder(baseUrl: string) {
   const families = async (hrefs: string[]) =>
     (await Promise.all(hrefs.map((href) => stylesheet(baseUrl, href)))).flatMap(
-      (css) => css.match(/\b(?:root|layout|z|a|page|lazy)Font\b/)?.[0] ?? [],
+      (css) => css.match(/\b(?:root|layoutLazy|layout|z|a|page|lazy)Font\b/)?.[0] ?? [],
     );
   const html = await (await fetch(`${baseUrl}/f`)).text();
   expect(html).toContain("Lazy F");
@@ -196,7 +197,15 @@ async function fontStylesheetOrder(baseUrl: string) {
   };
 }
 
-const FONT_ORDER = ["rootFont", "layoutFont", "zFont", "aFont", "pageFont", "lazyFont"];
+const FONT_ORDER = [
+  "rootFont",
+  "layoutFont",
+  "zFont",
+  "aFont",
+  "pageFont",
+  "layoutLazyFont",
+  "lazyFont",
+];
 const EXPECTED_FONT_STYLESHEET_ORDER = { document: FONT_ORDER, payload: FONT_ORDER };
 
 // `/g`'s page has a font call whose options vinext can only read at runtime,

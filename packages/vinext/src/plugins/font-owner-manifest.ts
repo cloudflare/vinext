@@ -453,16 +453,13 @@ async function walkDevModuleGraph(
 ): Promise<void> {
   const visited = new Set<string>();
   // Depth first in import order: `leave` sees each module it walked through
-  // after its static imports and before its dynamic ones, which load as it
-  // renders, in the order they evaluate. A module runner's transform lists
-  // the URLs of a module's dynamic imports (`dynamicDeps`).
-  const frames: {
-    id: string;
-    imports: string[];
-    dynamic: string[];
-    next: number;
-    left: boolean;
-  }[] = [];
+  // after its static imports, in the order they evaluate. The roots' static
+  // graphs all load before a render, which then loads the dynamic imports, so
+  // those are walked once every root's static graph is, in the order their
+  // importers evaluate. A module runner's transform lists the URLs of a
+  // module's dynamic imports (`dynamicDeps`).
+  const frames: { id: string; imports: string[]; dynamic: string[]; next: number }[] = [];
+  const pending: string[] = [];
   const enter = async (id: string) => {
     if (visited.has(id) || id.startsWith("\0")) return;
     visited.add(id);
@@ -477,17 +474,21 @@ async function walkDevModuleGraph(
     }
     if (!module) return;
     if (!visit(id, module.file)) return;
+    // A module it imports both ways evaluates with its static imports.
+    const staticUrls = new Set((module.transformResult?.deps ?? []).map(withoutTimestampQuery));
     const dynamicUrls = new Set(
-      (module.transformResult?.dynamicDeps ?? []).map(withoutTimestampQuery),
+      (module.transformResult?.dynamicDeps ?? [])
+        .map(withoutTimestampQuery)
+        .filter((url) => !staticUrls.has(url)),
     );
     const imports: string[] = [];
     const dynamic: string[] = [];
     for (const imported of module.importedModules) {
       if (imported.id) (dynamicUrls.has(imported.url) ? dynamic : imports).push(imported.id);
     }
-    frames.push({ id, imports, dynamic, next: 0, left: false });
+    frames.push({ id, imports, dynamic, next: 0 });
   };
-  for (const root of roots) {
+  const walk = async (root: string) => {
     await enter(root);
     while (frames.length > 0) {
       const frame = frames[frames.length - 1]!;
@@ -495,16 +496,13 @@ async function walkDevModuleGraph(
         await enter(frame.imports[frame.next++]!);
         continue;
       }
-      if (!frame.left) {
-        frame.left = true;
-        leave?.(frame.id);
-        frame.imports = frame.dynamic;
-        frame.next = 0;
-        continue;
-      }
       frames.pop();
+      leave?.(frame.id);
+      pending.push(...frame.dynamic);
     }
-  }
+  };
+  for (const root of roots) await walk(root);
+  for (let index = 0; index < pending.length; index++) await walk(pending[index]!);
 }
 
 // A URL without the `t` query Vite adds to one it reloaded, as the module
