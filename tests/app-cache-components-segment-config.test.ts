@@ -157,7 +157,8 @@ describe("cacheComponents rejects incompatible route segment config", () => {
 
   it("builds an app whose entries export none of them", async () => {
     // app/_lib exports `dynamic` and `revalidate`, but it is not an entry, and
-    // app/client-export-as-config's "use client" page exports `value as runtime`.
+    // app/client-export-as-config's "use client" page exports `value as runtime`,
+    // and app/ts-import-equals's page has `export import runtime = require(...)`.
     const root = await isolate(null);
     try {
       expect(await build(root)).toBeUndefined();

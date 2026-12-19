@@ -90,33 +90,29 @@ function throwIfIncompatible(ast: Program): void {
   throw new Error(exports.map(createIncompatibleSegmentConfigMessage).join("\n"));
 }
 
-function hasUseClientDirective(ast: Program): boolean {
-  for (const statement of ast.body) {
-    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {
-      return false;
-    }
-    if (statement.directive === "use client") return true;
-  }
-  return false;
+/** Whether the entry is a script module, checked on its source. */
+export function isScriptEntry(id: string): boolean {
+  return scriptParserLanguage(id) !== null;
 }
 
 /**
- * Validates a `"use client"` entry on its source, before the RSC plugin turns
- * it into client reference proxies that rename its exports: Next.js checks the
- * client module itself. Returns whether the module is a `"use client"` entry,
- * which the check on compiled output then skips.
+ * Validates a script entry on its source, as Next.js checks the module before
+ * TypeScript is stripped and before the RSC plugin replaces a "use client"
+ * module's exports with client reference proxies: neither the exports those
+ * synthesize nor the names they rename are the module's own.
  */
-export function validateCacheComponentsClientEntry(source: string, id: string): boolean {
+export function validateCacheComponentsSourceEntry(source: string, id: string): void {
   const lang = scriptParserLanguage(id);
-  if (!lang) return false;
+  if (!lang) return;
   const ast = parse(source, { lang });
-  if (!ast || !hasUseClientDirective(ast)) return false;
-  throwIfIncompatible(ast);
-  return true;
+  if (ast) throwIfIncompatible(ast);
 }
 
-/** Validates the compiled entry: MDX and other extensions arrive as JavaScript. */
-export function validateCacheComponentsSegmentConfig(source: string, id: string): void {
-  const ast = parse(source, { lang: scriptParserLanguage(id) ?? "jsx" });
+/**
+ * Validates an entry that only becomes JavaScript when compiled, such as MDX,
+ * on the compiled module.
+ */
+export function validateCacheComponentsCompiledEntry(source: string): void {
+  const ast = parse(source, { lang: "jsx" });
   if (ast) throwIfIncompatible(ast);
 }
