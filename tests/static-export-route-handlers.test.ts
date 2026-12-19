@@ -262,14 +262,11 @@ describe("static export: root Route Handler under basePath", () => {
     "/api/rewritten",
     // Rewritten to another handler, which throws: not this handler's error.
     "/api/rewritten-to-throws",
-  ])(
-    "writes no other route's answer for %s",
-    async (route) => {
-      await expect(fs.access(path.join(root, "dist/client/docs", route))).rejects.toThrow();
-      expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
-        status: "skipped",
-        reason: "dynamic",
-      });
-    },
-  );
+  ])("writes no other route's answer for %s", async (route) => {
+    await expect(fs.access(path.join(root, "dist/client/docs", route))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
 });
