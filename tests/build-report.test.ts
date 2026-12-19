@@ -693,14 +693,19 @@ describe("buildReportRows", () => {
       },
     });
 
-    expect(rows.find((row) => row.pattern === "/api/json")).toMatchObject({
+    expect(rows.find((row) => row.pattern === "/api/json")).toEqual({
+      pattern: "/api/json",
       type: "static",
-      prerendered: true,
     });
     // Not written: still a server route.
     expect(rows.find((row) => row.pattern === "/api/request-headers")).toMatchObject({
       type: "api",
     });
+    // The export wrote it, not a speculative render, so the report doesn't
+    // say a speculative prerender confirmed it.
+    const report = formatBuildReport(rows, "app");
+    expect(report).toContain("○ /api/json");
+    expect(report).not.toContain("speculative prerender");
   });
 });
 
