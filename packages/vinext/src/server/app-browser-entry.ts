@@ -138,6 +138,7 @@ import {
   resolveFetchedHydrationLocation,
 } from "./app-browser-hydration.js";
 import { stripBasePath } from "../utils/base-path.js";
+import { isUnknownRecord } from "../utils/record.js";
 import {
   AppElementsWire,
   bindAppElementsSlotRefreshPathname,
@@ -451,17 +452,28 @@ function syncServerActionHttpFallbackHead(status: number | null): void {
 }
 const BfcacheIdMapContext = getBfcacheIdMapContext();
 
-// Parses a URI-encoded JSON value carried in a response header (e.g.
-// `X-Vinext-Params`). Returns `null` on missing or malformed input so callers
+function isRouteParams(value: unknown): value is Record<string, string | string[]> {
+  if (!isUnknownRecord(value)) return false;
+  return Object.values(value).every(
+    (entry) =>
+      typeof entry === "string" ||
+      (Array.isArray(entry) && entry.every((part) => typeof part === "string")),
+  );
+}
+
+// Parses the URI-encoded JSON route params carried in the `X-Vinext-Params`
+// response header. Returns `null` on missing or malformed input so callers
 // can fall back to their own defaults. Silent by design — these headers are
 // best-effort hydration data and a parse failure should not break navigation.
-function parseEncodedJsonHeader<T>(value: string | null): T | null {
+function parseEncodedParamsHeader(value: string | null): Record<string, string | string[]> | null {
   if (!value) return null;
+  let params: unknown;
   try {
-    return JSON.parse(decodeURIComponent(value)) as T;
+    params = JSON.parse(decodeURIComponent(value));
   } catch {
     return null;
   }
+  return isRouteParams(params) ? params : null;
 }
 
 function isRouterStatePromise(
@@ -1866,12 +1878,16 @@ function readReloadFlag(): string | null {
 function writeReloadFlag(path: string): void {
   try {
     sessionStorage.setItem(RSC_RELOAD_KEY, path);
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip the flag.
+  }
 }
 function clearReloadFlag(): void {
   try {
     sessionStorage.removeItem(RSC_RELOAD_KEY);
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip the flag.
+  }
 }
 
 // A non-ok or wrong-content-type RSC response during initial hydration means
@@ -1978,9 +1994,7 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
 
   // Ignore malformed param headers and continue with hydration. The original
   // try/catch also swallowed errors from applyClientParams; preserve that.
-  const parsedParams = parseEncodedJsonHeader<Record<string, string | string[]>>(
-    rscResponse.headers.get(VINEXT_PARAMS_HEADER),
-  );
+  const parsedParams = parseEncodedParamsHeader(rscResponse.headers.get(VINEXT_PARAMS_HEADER));
   const params: Record<string, string | string[]> = parsedParams ?? {};
   if (parsedParams) {
     try {
@@ -3042,7 +3056,7 @@ function bootstrapHydration(
         }
 
         // navParams falls back to {} on a missing or malformed header.
-        const responseParams = parseEncodedJsonHeader<Record<string, string | string[]>>(
+        const responseParams = parseEncodedParamsHeader(
           navResponse.headers.get(VINEXT_PARAMS_HEADER),
         );
         const navParams: Record<string, string | string[]> =

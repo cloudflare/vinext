@@ -135,6 +135,7 @@ export default function Document() {
 
     devServer = await createServer({
       root,
+      cacheDir: path.join(root, ".vite-cache"),
       configFile: false,
       plugins: [vinext({ disableAppRouter: true })],
       server: { host: "127.0.0.1", port: 0 },
@@ -226,6 +227,7 @@ export default function Document() {
 
       noDocumentServer = await createServer({
         root: noDocumentRoot,
+        cacheDir: path.join(noDocumentRoot, ".vite-cache"),
         configFile: false,
         plugins: [vinext({ disableAppRouter: true })],
         server: { host: "127.0.0.1", port: 0 },
@@ -301,6 +303,7 @@ export default function Document() {
 
         errorServer = await createServer({
           root: errorRoot,
+          cacheDir: path.join(errorRoot, ".vite-cache"),
           configFile: false,
           plugins: [vinext({ disableAppRouter: true })],
           server: { host: "127.0.0.1", port: 0 },

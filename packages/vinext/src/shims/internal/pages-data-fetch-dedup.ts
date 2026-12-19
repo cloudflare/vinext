@@ -143,7 +143,9 @@ function getInflightKey(dataHref: string, init?: RequestInit): string {
   if (typeof window !== "undefined") {
     try {
       resolvedHref = new URL(dataHref, window.location.href).href;
-    } catch {}
+    } catch {
+      // An unparseable href is keyed as given.
+    }
   }
 
   const deploymentId = new Headers(init?.headers).get(NEXT_DEPLOYMENT_ID_HEADER) ?? "";

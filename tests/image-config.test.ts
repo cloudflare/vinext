@@ -32,11 +32,10 @@ describe("matchRemotePattern hostname", () => {
     expect(matchRemotePattern(pattern, new URL("https://images.example.com/img.png"))).toBe(true);
   });
 
-  it("single wildcard does not match deep subdomains", () => {
+  it("single wildcard also matches deep subdomains, like Next.js's picomatch", () => {
+    // picomatch only treats `/` as a separator, so a hostname `*` crosses dots.
     const pattern: RemotePattern = { hostname: "*.example.com" };
-    expect(matchRemotePattern(pattern, new URL("https://deep.cdn.example.com/img.png"))).toBe(
-      false,
-    );
+    expect(matchRemotePattern(pattern, new URL("https://deep.cdn.example.com/img.png"))).toBe(true);
   });
 
   it("matches double-star wildcard (**) for deep subdomains", () => {

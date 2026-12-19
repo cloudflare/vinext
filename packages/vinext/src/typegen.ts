@@ -8,6 +8,7 @@ import { patternToNextFormat } from "./routing/route-validation.js";
 import { decodeRouteSegment } from "./routing/utils.js";
 import { compareStrings } from "./utils/compare.js";
 import { findDir } from "./utils/project.js";
+import { isUnknownRecord } from "./utils/record.js";
 
 type GenerateRouteTypesOptions = {
   root: string;
@@ -94,10 +95,8 @@ async function hasNextPackage(root: string): Promise<boolean> {
   const manifestPath = path.join(root, "package.json");
   let declaresNext: boolean | undefined;
   try {
-    const manifest = JSON.parse(await fs.readFile(manifestPath, "utf-8")) as Record<
-      string,
-      unknown
-    >;
+    const parsed: unknown = JSON.parse(await fs.readFile(manifestPath, "utf-8"));
+    const manifest: Record<string, unknown> = isUnknownRecord(parsed) ? parsed : {};
     declaresNext = [
       "dependencies",
       "devDependencies",

@@ -129,9 +129,9 @@ describe("extractPackageImportSpecifier", () => {
     });
   });
 
-  it("keeps private package internals on the package root when exports block deep imports", async () => {
+  it("maps a file exported as the package root to the bare package name", async () => {
     const result = await extractPackageImportSpecifier(
-      "/project/node_modules/fake-context-lib/internal/context.js",
+      "/project/node_modules/fake-context-lib/index.js",
       async () =>
         JSON.stringify({
           name: "fake-context-lib",
@@ -145,6 +145,50 @@ describe("extractPackageImportSpecifier", () => {
       packageName: "fake-context-lib",
       specifier: "fake-context-lib",
     });
+  });
+
+  // The package root has its own exports, not the internal file's, so
+  // redirecting an unexported internal there would change what the client
+  // reference resolves to.
+  it("does not map unexported package internals to the package root", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/fake-context-lib/internal/context.js",
+      async () =>
+        JSON.stringify({
+          name: "fake-context-lib",
+          exports: {
+            ".": "./index.js",
+          },
+        }),
+    );
+
+    expect(result).toBeNull();
+  });
+
+  it("does not map unexported internals of a package without a root export", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/subpath-only-lib/dist/layouts/docs/client.js",
+      async () =>
+        JSON.stringify({
+          name: "subpath-only-lib",
+          exports: {
+            "./layouts/docs": { import: "./dist/layouts/docs/index.js" },
+          },
+        }),
+    );
+
+    expect(result).toBeNull();
+  });
+
+  it("does not guess a specifier when package.json can't be read", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/unreadable-lib/internal/context.js",
+      async () => {
+        throw new Error("ENOENT");
+      },
+    );
+
+    expect(result).toBeNull();
   });
 
   it("preserves legacy deep imports when package exports do not restrict subpaths", async () => {
@@ -181,7 +225,15 @@ describe("extractPackageImportSpecifier", () => {
 });
 
 describe("clientReferenceDedupPlugin", () => {
-  const plugin = clientReferenceDedupPlugin();
+  const plugin = clientReferenceDedupPlugin({
+    readFile: async () =>
+      JSON.stringify({
+        exports: {
+          ".": "./esm/index.mjs",
+          "./*": "./esm/*.mjs",
+        },
+      }),
+  });
   const resolveId = (plugin.resolveId as any).handler;
   const load = (plugin.load as any).handler;
 
@@ -197,7 +249,7 @@ describe("clientReferenceDedupPlugin", () => {
         "/project/node_modules/@mantine/core/esm/MantineProvider.mjs",
         "\0virtual:vite-rsc/client-in-server-package-proxy/abc123",
       );
-      expect(result).toBe("\0vinext:dedup/@mantine/core");
+      expect(result).toBe("\0vinext:dedup/@mantine/core/MantineProvider");
     });
 
     it.runIf(process.platform === "win32")(
@@ -217,7 +269,7 @@ describe("clientReferenceDedupPlugin", () => {
           viteId,
           "\0virtual:vite-rsc/client-in-server-package-proxy/abc123",
         );
-        expect(result).toBe("\0vinext:dedup/@testmodule/core");
+        expect(result).toBe("\0vinext:dedup/@testmodule/core/test");
       },
     );
 
@@ -243,7 +295,7 @@ describe("clientReferenceDedupPlugin", () => {
       expect(result).toBe("\0vinext:dedup/widget-lib/client/button");
     });
 
-    it("keeps blocked private internals on the package root", async () => {
+    it("keeps unexported private internals on their original path", async () => {
       const privateInternalPlugin = clientReferenceDedupPlugin({
         readFile: async () =>
           JSON.stringify({
@@ -261,7 +313,7 @@ describe("clientReferenceDedupPlugin", () => {
         "\0virtual:vite-rsc/client-in-server-package-proxy/abc123",
       );
 
-      expect(result).toBe("\0vinext:dedup/fake-context-lib");
+      expect(result).toBeUndefined();
     });
 
     it("skips non-client environments", async () => {

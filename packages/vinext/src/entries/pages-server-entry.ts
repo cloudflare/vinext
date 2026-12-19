@@ -564,6 +564,7 @@ import { renderToReadableStream } from "react-dom/server";
 import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";
 import { flushPreloads } from "next/dynamic";
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
+import __DefaultPagesApp from "next/app";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -822,7 +823,9 @@ function __createRenderPage() {
       : {};
     let FinalApp = AppComponent;
     let FinalComp = PageComponent;
-    if (opts && typeof opts.enhanceApp === "function" && FinalApp) FinalApp = opts.enhanceApp(FinalApp);
+    // Next.js always hands enhanceApp an App: the built-in next/app default
+    // when the app has no custom pages/_app.
+    if (opts && typeof opts.enhanceApp === "function") FinalApp = opts.enhanceApp(FinalApp ?? __DefaultPagesApp);
     if (opts && typeof opts.enhanceComponent === "function") FinalComp = opts.enhanceComponent(FinalComp);
     return FinalApp
       ? React.createElement(FinalApp, {

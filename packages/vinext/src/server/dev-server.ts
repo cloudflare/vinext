@@ -46,8 +46,16 @@ import { getClientTraceMetadataHTML } from "./client-trace-metadata.js";
 import { getScriptNonceFromNodeHeaderSources } from "./csp.js";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { stripViteModuleQuery } from "../utils/path.js";
-import React from "react";
-import { renderToReadableStream } from "react-dom/server";
+import type React from "react";
+// Rendering uses the app's React from `loadPagesDevReact()`. This import only
+// keeps loading `react-dom/server` natively when the plugin loads, as `react`
+// is by the modules imported here. Node picks both packages' CommonJS builds
+// from NODE_ENV at that moment. `vite build` sets NODE_ENV=production after
+// the plugin has loaded, so a renderer first loaded later (by a prerender or
+// the production server in the same process) would be the production build
+// next to a development `react`, and React fails ("dispatcher.getOwner is
+// not a function").
+import "react-dom/server";
 import { logRequest, now } from "./request-log.js";
 import {
   createValidFileMatcher,
@@ -84,6 +92,7 @@ import {
 } from "./pages-dev-hydration.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
+import DefaultPagesApp from "vinext/shims/app";
 import {
   loadUserDocumentInitialProps,
   type RenderPageEnhancers,
@@ -112,6 +121,20 @@ import {
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 
+type PagesDevReact = typeof import("./pages-dev-react.js");
+type RenderToReadableStream = PagesDevReact["renderToReadableStream"];
+
+/**
+ * Load React and `react-dom/server` through the dev module runner, the way
+ * pages, `_app`, `_document` and the shims get them. A native import here
+ * would resolve vinext's own copy, which differs from the app's when the
+ * install holds several, and leave the app's hooks without a dispatcher.
+ * `runner.import()` caches the module, so later calls are a lookup.
+ */
+function loadPagesDevReact(runner: ModuleImporter): Promise<PagesDevReact> {
+  return runner.import("vinext/pages-dev-react") as Promise<PagesDevReact>;
+}
+
 /**
  * Render a React element to a string using renderToReadableStream.
  *
@@ -119,7 +142,10 @@ import type { FontOwners } from "vinext/shims/font-utils";
  * boundaries to resolve via stream.allReady before collecting output.
  * Used for _document rendering and error pages (small, non-streaming).
  */
-async function renderToStringAsync(element: React.ReactElement): Promise<string> {
+async function renderToStringAsync(
+  renderToReadableStream: RenderToReadableStream,
+  element: React.ReactElement,
+): Promise<string> {
   const stream = await renderToReadableStream(element);
   await stream.allReady;
   return new Response(stream).text();
@@ -373,6 +399,7 @@ async function streamPageToResponseImpl(
     preserveExistingContentType = false,
     onDocumentBody,
   } = options;
+  const { React, renderToReadableStream } = await loadPagesDevReact(runner);
 
   // Custom `_document.getInitialProps()` may opt in to wrapping the page tree
   // via `ctx.renderPage({ enhanceApp, enhanceComponent })` (e.g. styled-
@@ -386,7 +413,7 @@ async function streamPageToResponseImpl(
       DocumentComponent,
       enhancePageElement,
       renderToReadableStream,
-      renderStylesToString: renderToStringAsync,
+      renderStylesToString: (styles) => renderToStringAsync(renderToReadableStream, styles),
       scriptNonce,
       context: documentContext,
     });
@@ -478,7 +505,10 @@ async function streamPageToResponseImpl(
       "vinext/document-placeholders",
     )) as typeof import("vinext/shims/document-placeholders");
     const renderedDocument = extractDocumentAssetProps(
-      await renderToStringAsync(withDocumentPlaceholders(docElement, documentToken)),
+      await renderToStringAsync(
+        renderToReadableStream,
+        withDocumentPlaceholders(docElement, documentToken),
+      ),
       documentToken,
     );
     documentAssetProps = renderedDocument.props;
@@ -1214,6 +1244,7 @@ export function createSSRHandler(
           if (!hasAppGetInitialProps) {
             return false;
           }
+          const { React } = await loadPagesDevReact(runner);
           const appResult = await loadDevAppInitialProps({
             appComponent: AppComponent,
             appTree: (appTreeProps: Record<string, unknown>) => {
@@ -1619,9 +1650,7 @@ export function createSSRHandler(
           return;
         }
 
-        // React and ReactDOMServer are imported at the top level as native Node
-        // modules. They must NOT go through Vite's SSR module runner because
-        // React is CJS and the ESModulesEvaluator doesn't define `module`.
+        const { React } = await loadPagesDevReact(runner);
         const createElement = React.createElement;
         let element: React.ReactElement;
 
@@ -1843,8 +1872,10 @@ export function createSSRHandler(
             let FinalApp: any = AppComponent;
             // oxlint-disable-next-line @typescript-eslint/no-explicit-any
             let FinalComp: any = PageComponent;
-            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function" && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function") {
+              // Next.js always hands enhanceApp an App: the built-in
+              // `next/app` default when the app has no custom `pages/_app`.
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts && typeof renderPageOpts.enhanceComponent === "function") {
               FinalComp = renderPageOpts.enhanceComponent(FinalComp);
@@ -2023,6 +2054,7 @@ async function renderErrorPage(
       const ErrorComponent = errorModule.default;
       if (!ErrorComponent) continue;
 
+      const { React, renderToReadableStream } = await loadPagesDevReact(runner);
       const createElement = React.createElement;
       res.statusCode = statusCode;
       const renderUrl =
@@ -2231,8 +2263,8 @@ async function renderErrorPage(
           enhancePageElement: (renderPageOpts) => {
             let FinalApp = AppComponent;
             let FinalComponent = ErrorComponent;
-            if (renderPageOpts.enhanceApp && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts.enhanceApp) {
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts.enhanceComponent) {
               FinalComponent = renderPageOpts.enhanceComponent(FinalComponent);
@@ -2253,7 +2285,9 @@ async function renderErrorPage(
             : undefined,
         });
       } else {
-        const bodyHtml = await tracePagesDocument(errorPage, () => renderToStringAsync(element));
+        const bodyHtml = await tracePagesDocument(errorPage, () =>
+          renderToStringAsync(renderToReadableStream, element),
+        );
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
