@@ -119,6 +119,12 @@ function hasEdgePagesRoute(pagesDir: string, fileMatcher: ValidFileMatcher): boo
   return false;
 }
 
+/** Whether `dir` is a parallel route slot (`@name`, other than `@children`). */
+function isSlotDir(dir: string): boolean {
+  const name = path.basename(dir);
+  return name.startsWith("@") && name !== "@children";
+}
+
 function hasEdgeAppRoute(appDir: string, fileMatcher: ValidFileMatcher): boolean {
   // Route discovery leaves out private folders (`_name`).
   const entries = listFiles(appDir, fileMatcher).filter(
@@ -143,11 +149,17 @@ function hasEdgeAppRoute(appDir: string, fileMatcher: ValidFileMatcher): boolean
       pages.push({ dir: path.dirname(entry), runtime });
     }
   }
+  // Next.js merges the runtimes of a node's parallel branches first, and lets
+  // the node's layout fill only an unset result
+  // (`collectAppPageStaticGenerationRuntimes` in server/app-segment-config.ts).
+  // So a slot page inherits layouts only inside its slot: one above the slot
+  // applies to the route only when the main page leaves the runtime unset too,
+  // and then the main page inherits it and is counted itself.
   for (const page of pages) {
     let runtime = page.runtime;
     for (let dir = page.dir; runtime === null; dir = path.dirname(dir)) {
       runtime = layoutRuntimes.get(dir) ?? null;
-      if (dir === ".") break;
+      if (dir === "." || isSlotDir(dir)) break;
     }
     if (isEdgeRuntime(runtime)) return true;
   }

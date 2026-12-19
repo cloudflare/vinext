@@ -308,6 +308,12 @@ describe("edge runtime detection", () => {
     ["app-layout-route-handler", false, "an edge layout over a route handler only"],
     ["app-layout-page", true, "an edge nested layout over a page"],
     ["app-page-override", false, 'an edge layout over a page with runtime = "nodejs"'],
+    [
+      "app-parallel-slot",
+      false,
+      'an edge layout over a runtime = "nodejs" page and a slot page without a runtime',
+    ],
+    ["app-parallel-slot-layout", true, "an edge layout inside a slot, over the slot's page"],
     ["pages-node-only-entries", false, "edge _app, _document, _error, 404 and 500"],
     ["pages-node-only-index-entries", false, "edge _app/index and 404/index"],
     ["pages-declaration-file", false, 'a declaration file declaring runtime = "edge"'],
