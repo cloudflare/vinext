@@ -3388,14 +3388,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createBabelConfigPlugin({
       getNextConfig: () => nextConfig,
       vinextRuntimeDir: __dirname,
-      isRouteFile: (file) =>
-        (hasPagesDir && isPathInside(pagesDir, file) && fileMatcher.isPageFile(file)) ||
-        (hasAppDir &&
-          isPathInside(appDir, file) &&
-          (fileMatcher.isAppRouterPage(file) ||
-            fileMatcher.isAppLayoutFile(file) ||
-            fileMatcher.isAppDefaultFile(file))) ||
-        (middlewarePath !== null && toSlash(middlewarePath) === file),
+      // Module ids are real paths: compare them with the canonical
+      // directories, as the route transforms do, so a symlinked pages/ or
+      // app/ is recognised.
+      isRouteFile: (file) => {
+        const canonicalFile = canonicalizePageTransformPath(file);
+        return (
+          (hasPagesDir &&
+            isPathInside(canonicalPagesDir, canonicalFile) &&
+            fileMatcher.isPageFile(canonicalFile)) ||
+          (hasAppDir &&
+            isPathInside(canonicalAppDir, canonicalFile) &&
+            (fileMatcher.isAppRouterPage(canonicalFile) ||
+              fileMatcher.isAppLayoutFile(canonicalFile) ||
+              fileMatcher.isAppDefaultFile(canonicalFile))) ||
+          (canonicalMiddlewarePath !== null && canonicalMiddlewarePath === canonicalFile)
+        );
+      },
     }),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.

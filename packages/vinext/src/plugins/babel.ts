@@ -31,7 +31,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import path, { toSlash } from "pathslash";
-import type { Plugin } from "vite";
+import type { DevEnvironment, Plugin } from "vite";
 import { canAnalyzeRouteSource } from "../build/report.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
@@ -410,6 +410,11 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       filter: { id: { include: BABEL_SOURCE_RE, exclude: /^\0/ } },
       async handler(code, id) {
         if (!configFile) return null;
+        // Prebundled dependencies had the optimizer's Babel pass already, and
+        // may hold foreign code: a cacheDir outside node_modules isn't foreign.
+        if ((this.environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) {
+          return null;
+        }
         const filename = toSlash(stripViteModuleQuery(id));
         if (!isEligible(filename)) return null;
         this.addWatchFile(configFile);

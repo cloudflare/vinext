@@ -46,6 +46,7 @@ export default defineConfig({
       "tests/fixtures/pages-babel-flow/lib/mycomponent.js",
       "tests/fixtures/pages-babel-flow/linked/flow-linked-lib/index.js",
       "tests/fixtures/pages-babel-flow-route/pages/index.js",
+      "tests/fixtures/pages-babel-flow-linked-route/real-pages/index.js",
       // Keeps an escaped identifier that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
     ],

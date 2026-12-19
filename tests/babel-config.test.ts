@@ -30,6 +30,10 @@ const MAYBE_DISABLED_FIXTURES = [
   path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-unresolved"),
 ];
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
+const LINKED_FLOW_ROUTE_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-babel-flow-linked-route",
+);
 const buildDirs: string[] = [];
 
 afterAll(() => {
@@ -101,6 +105,43 @@ describe("project Babel config", () => {
       /Can't read the exports of pages\/index\.js: it uses syntax that only your Babel config can parse/,
     );
   }, 120_000);
+
+  it("stops the build for such a page in a symlinked pages directory", async () => {
+    // pages/ links to real-pages/, and Rolldown transforms the real path.
+    await expect(buildPagesFixture(LINKED_FLOW_ROUTE_FIXTURE)).rejects.toThrow(
+      /Can't read the exports of real-pages\/index\.js: it uses syntax that only your Babel config can parse/,
+    );
+  }, 120_000);
+
+  it("leaves prebundled dependencies to the optimizer's Babel pass", async () => {
+    // With a cacheDir outside node_modules, a prebundle isn't foreign code.
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    configResolved({
+      root: OPTIONS_FIXTURE,
+      command: "serve",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const prebundle = path.join(OPTIONS_FIXTURE, ".vite/deps/dep.js");
+    const result = await transform.handler.call(
+      {
+        addWatchFile() {},
+        environment: {
+          name: "client",
+          config: { consumer: "client" },
+          depsOptimizer: { isOptimizedDepFile: (id: string) => id === prebundle },
+        },
+      },
+      "export const target = __BABEL_TARGET__;",
+      prebundle,
+    );
+    expect(result).toBeNull();
+  });
 
   it("ignores the Babel config when experimental.turbopackUseBuiltinBabel is false", async () => {
     await expect(
