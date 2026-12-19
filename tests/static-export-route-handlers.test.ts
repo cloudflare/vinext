@@ -87,6 +87,25 @@ describe("static export: Route Handlers", () => {
     expect(JSON.parse(await read("api/items/a%2Fb"))).toEqual({ id: "a/b" });
   });
 
+  // Next.js's collectAppRouteSegments attaches no layouts to an App Route, so
+  // a same-pattern layout's empty generateStaticParams doesn't apply.
+  it("expands a handler's params from its own generateStaticParams only", async () => {
+    expect(JSON.parse(await read("api/layout-params/own"))).toEqual({ id: "own" });
+  });
+
+  // `%2F` and `%252F` request different URLs but name the same file. Next.js
+  // keys prerendered routes by that decoded pathname, keeping the last params.
+  it("renders a handler file shared by two params once, with the last", async () => {
+    expect(JSON.parse(await read("api/collapsed/%252F"))).toEqual({ id: "%252F" });
+    expect(result?.routes.filter((entry) => entry.route === "/api/collapsed/:id")).toMatchObject([
+      { status: "rendered", path: "/api/collapsed/%25252F" },
+    ]);
+  });
+
+  it("writes the empty body of a handler that returns Response.error()", async () => {
+    expect(await read("api/network-error")).toBe("");
+  });
+
   it("writes a handler that exports dynamicParams = false under an alias", async () => {
     expect(JSON.parse(await read("api/aliased/first"))).toEqual({ id: "first" });
   });
@@ -146,11 +165,14 @@ describe("static export: Route Handlers", () => {
     expect(rendered?.map((route) => ("path" in route && route.path) || route.route).sort()).toEqual(
       [
         "/api/aliased/first",
+        "/api/collapsed/%25252F",
         "/api/items/a%2Fb",
         "/api/items/first",
         "/api/items/second",
         "/api/items/with%20space",
         "/api/json",
+        "/api/layout-params/own",
+        "/api/network-error",
         "/api/txt",
       ],
     );

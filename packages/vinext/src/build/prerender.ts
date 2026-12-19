@@ -1951,6 +1951,7 @@ export async function prerenderApp({
           }
 
           const queuedRouteUrls = new Set<string>();
+          const queuedRouteHandlerOutputs = new Map<string, number>();
           for (const params of paramSets) {
             // Defensively guard against a generateStaticParams() that returns
             // entries with no params object. Next.js's app static-paths code
@@ -1964,6 +1965,32 @@ export async function prerenderApp({
               );
             }
             const urlPath = buildUrlFromParams(route.pattern, params);
+            if (exportsRouteHandler) {
+              // A handler's file is named by its decoded path, which distinct
+              // request URLs can share (`%2F` and `%252F` both name `%252F`).
+              // Next.js keys its prerendered routes by that pathname, the last
+              // params winning, so render each file once.
+              // Ported from Next.js: packages/next/src/build/static-paths/app.ts
+              // (prerenderedRoutesByPathname)
+              const outputUrlPath = buildUrlFromParams(route.pattern, params, escapePathDelimiters);
+              const entry: UrlToRender = {
+                kind,
+                urlPath,
+                outputUrlPath,
+                routePattern: route.pattern,
+                prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
+                revalidate,
+                isSpeculative: false,
+              };
+              const queuedIndex = queuedRouteHandlerOutputs.get(outputUrlPath);
+              if (queuedIndex === undefined) {
+                queuedRouteHandlerOutputs.set(outputUrlPath, urlsToRender.length);
+                urlsToRender.push(entry);
+              } else {
+                urlsToRender[queuedIndex] = entry;
+              }
+              continue;
+            }
             // Dedup concrete URLs from duplicate generateStaticParams entries.
             // (see https://github.com/vercel/next.js/blob/canary/packages/next/src/build/static-paths/app.ts
             // filterUniqueParams + prerenderedRoutesByPathname).
@@ -1972,11 +1999,7 @@ export async function prerenderApp({
             if (queuedRouteUrls.has(urlPath)) continue;
             queuedRouteUrls.add(urlPath);
             urlsToRender.push({
-              kind,
               urlPath,
-              ...(exportsRouteHandler
-                ? { outputUrlPath: buildUrlFromParams(route.pattern, params, escapePathDelimiters) }
-                : {}),
               routePattern: route.pattern,
               prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
               revalidate,
@@ -1988,7 +2011,6 @@ export async function prerenderApp({
             // implements that resume lifecycle; serving one as complete HTML
             // causes hydration to fall into the global error boundary.
             if (
-              !exportsRouteHandler &&
               config.cacheComponents === true &&
               isExperimentalPprFallbackShellGenerationEnabled()
             ) {
