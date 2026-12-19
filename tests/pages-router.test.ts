@@ -1107,6 +1107,14 @@ describe("Pages Router integration", () => {
     // Cookie set via res.setHeader("set-cookie", ...)
     const setCookie = res.headers.get("set-cookie");
     expect(setCookie).toContain("gssp_token=abc123");
+
+    // The page's data response keeps gSSP's status too.
+    const data = await fetch(`${baseUrl}/_next/data/test-build-id/ssr-headers.json`);
+    expect(data.status).toBe(201);
+    expect(data.headers.get("x-custom-header")).toBe("hello-from-gssp");
+    await expect(data.json()).resolves.toMatchObject({
+      pageProps: { greeting: "Headers were set" },
+    });
   });
 
   // Regression for #1461: gSSP responses must carry the default Cache-Control

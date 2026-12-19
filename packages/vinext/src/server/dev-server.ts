@@ -1012,13 +1012,12 @@ export function createSSRHandler(
         // Next.js's `isNextDataRequest` needs getStaticProps or
         // getServerSideProps (base-server.ts), so a data request for a /404
         // page without them still gets the direct /404 render's status.
-        const dataStatusCode =
-          statusCode ??
-          (route.pattern === "/404" &&
+        // The status is chosen when the data response is written, after
+        // getServerSideProps may have set one.
+        const isPages404DataRender =
+          route.pattern === "/404" &&
           typeof pageModule.getStaticProps !== "function" &&
-          typeof pageModule.getServerSideProps !== "function"
-            ? 404
-            : 200);
+          typeof pageModule.getServerSideProps !== "function";
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";
@@ -1671,7 +1670,7 @@ export function createSSRHandler(
               dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
             }
           }
-          res.writeHead(dataStatusCode, dataHeaders);
+          res.writeHead(statusCode ?? (isPages404DataRender ? 404 : 200), dataHeaders);
           res.end(JSON.stringify(renderProps));
           _renderEnd = now();
           return;
