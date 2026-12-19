@@ -40,7 +40,9 @@ export function fontCssChunkOwner(facadeModuleId: string | null | undefined): st
 
 /**
  * The dev URL of the CSS module of `ownerFile`, as Vite names a module: by its
- * path under the root, or by `/@fs/` and its absolute path outside it.
+ * path under the root, or by `/@fs/` and its absolute path outside it. The
+ * path is URI-encoded, as Vite decodes a request's URL: a `%` in a file name
+ * would not decode otherwise.
  */
 export function devFontCssUrl(root: string, base: string, ownerFile: string): string {
   const file = toSlash(ownerFile) + FONT_CSS_SUFFIX;
@@ -48,7 +50,7 @@ export function devFontCssUrl(root: string, base: string, ownerFile: string): st
   const url = file.startsWith(`${normalizedRoot}/`)
     ? file.slice(normalizedRoot.length)
     : `/@fs/${file.replace(/^\//, "")}`;
-  return base.replace(/\/$/, "") + url;
+  return base.replace(/\/$/, "") + encodeURI(url);
 }
 
 /**

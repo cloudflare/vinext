@@ -223,6 +223,13 @@ describe("devFontCssUrl", () => {
       "/@fs/D:/shared/fonts.ts.__vinext_font.css",
     );
   });
+
+  // Vite decodes a request's URL, so a raw `%` would not decode.
+  it("URI-encodes the path, as Vite decodes a request's URL", () => {
+    const url = devFontCssUrl("/srv/app", "/", "/srv/app/app/(shop)/font%brand [id].tsx");
+    expect(url).toBe("/app/(shop)/font%25brand%20%5Bid%5D.tsx.__vinext_font.css");
+    expect(decodeURI(url)).toBe("/app/(shop)/font%brand [id].tsx.__vinext_font.css");
+  });
 });
 
 describe("relativeFontCssUrl", () => {
