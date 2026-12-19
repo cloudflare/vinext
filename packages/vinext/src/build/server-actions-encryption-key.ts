@@ -39,12 +39,16 @@ function isDocker(): boolean {
     try {
       fs.statSync("/.dockerenv");
       hasDockerEnv = true;
-    } catch {}
+    } catch {
+      // No /.dockerenv: not a Docker container by this test.
+    }
     let hasDockerCGroup = false;
     if (!hasDockerEnv) {
       try {
         hasDockerCGroup = fs.readFileSync("/proc/self/cgroup", "utf8").includes("docker");
-      } catch {}
+      } catch {
+        // No readable cgroup file (not Linux): not a Docker container by this test.
+      }
     }
     isDockerResult = hasDockerEnv || hasDockerCGroup;
   }

@@ -25,7 +25,9 @@ import {
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
-const LITERAL_REQUIRE_RE = /\brequire\s*\(/;
+// A call of `require`, plain, parenthesized (`(require)(x)`) or optional
+// (`require?.(x)`): the forms vinext:commonjs-module-runner converts.
+const LITERAL_REQUIRE_RE = /\brequire\b[\s)]*(?:\?\.\s*)?\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
 type LiteralRequire = {
   argument: ESTree.Node;
@@ -36,6 +38,52 @@ type SyntheticModuleType = "js" | "jsx" | "json" | "ts" | "tsx";
 
 export function isConditionalRequireScriptModuleId(id: string): boolean {
   return CONDITIONAL_REQUIRE_SCRIPT_ID_RE.test(stripViteModuleQuery(id));
+}
+
+type ConditionalRequireTarget = { file: string; moduleType: SyntheticModuleType };
+
+/**
+ * The synthetic `require`-condition ids vinext:require-condition-resolution
+ * creates, each with the file it loads. Shared with the plugins that need a
+ * synthetic module's identity and format, so they recognise only ids this
+ * registry handed out, never a real file whose name ends the same way.
+ */
+export type ConditionalRequireTargets = {
+  get: (id: string) => ConditionalRequireTarget | undefined;
+  set: (id: string, target: ConditionalRequireTarget) => void;
+  /** The file a registered synthetic id loads, or undefined for any other id. */
+  targetFile: (id: string) => string | undefined;
+};
+
+export function createConditionalRequireTargets(): ConditionalRequireTargets {
+  // Keyed by the synthetic id, which is the query-free resolved file path plus
+  // a suffix, so bounded by the distinct conditional package targets seen by
+  // the app.
+  const targets = new Map<string, ConditionalRequireTarget>();
+  return {
+    get: (id) => targets.get(id),
+    set: (id, target) => void targets.set(id, target),
+    targetFile: (id) => targets.get(stripViteModuleQuery(id))?.file,
+  };
+}
+
+// Vite's resolver reports a package whose exports map doesn't export the
+// subpath under the `require` conditions with one of these messages. Node's
+// `require` throws ERR_PACKAGE_PATH_NOT_EXPORTED for it.
+const PACKAGE_PATH_NOT_EXPORTED_RE =
+  /\bis not exported under\b|^(?:Missing|No known conditions for) "/;
+// It reports a `#` key its package's imports map doesn't define under the
+// `require` conditions in the same form, naming the `#` key, for which Node
+// throws ERR_PACKAGE_IMPORT_NOT_DEFINED. An imports entry that resolves to a
+// package whose exports map then fails names that package's own subpath
+// (`"."`, `"./x"`), an ERR_PACKAGE_PATH_NOT_EXPORTED.
+const PACKAGE_IMPORT_NOT_DEFINED_RE = /^(?:Missing|No known conditions for) "#/;
+
+/** The Node error code for a `require` resolution failure Vite reported. */
+function nodeResolutionErrorCode(message: string): string | undefined {
+  if (PACKAGE_IMPORT_NOT_DEFINED_RE.test(message)) return "ERR_PACKAGE_IMPORT_NOT_DEFINED";
+  if (PACKAGE_PATH_NOT_EXPORTED_RE.test(message)) return "ERR_PACKAGE_PATH_NOT_EXPORTED";
+  return undefined;
 }
 
 function syntheticModuleType(id: string): SyntheticModuleType {
@@ -63,11 +111,18 @@ function isPackageSpecifier(specifier: string): boolean {
 }
 
 function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+  const lang = scriptParserLanguage(id) ?? "jsx";
   let ast: ESTree.Program;
   try {
-    ast = parseProgram(code, { lang: scriptParserLanguage(id) ?? "jsx" });
+    ast = parseProgram(code, { lang });
   } catch {
-    return [];
+    // CommonJS grammar admits what a CommonJS file may have and ESM may not,
+    // such as a top-level `return`, as vinext:commonjs-module-runner parses it.
+    try {
+      ast = parseProgram(code, { lang, sourceType: "commonjs" });
+    } catch {
+      return [];
+    }
   }
 
   const root = ast;
@@ -161,7 +216,8 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
 /**
  * Resolve literal package `require()` calls while Vite still knows they are
  * CommonJS references. `vite-plugin-commonjs` subsequently hoists each call
- * into a static import; without this pre-resolution, Vite sees an
+ * into a static import (`vinext:commonjs-module-runner` into an `import()`);
+ * without this pre-resolution, Vite sees an
  * `import-statement` and selects the package's `import` export condition. Use
  * Vite's explicit `isRequire` resolver because the dev plugin container does
  * not preserve a synthetic `kind: "require-call"` passed through `this.resolve`.
@@ -187,13 +243,24 @@ type RequireConditionRewriteListener = (
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
   commonjsTransformFilter?: CommonJsTransformFilter,
-  onRewrite?: RequireConditionRewriteListener,
-): Plugin {
   // Vite reuses this plugin instance across its RSC, SSR, and client
   // environments, so the synthetic identity has to resolve in each graph.
-  // Entries are keyed by the query-free resolved file path and are therefore
-  // bounded by the distinct conditional package targets seen by the app.
-  const virtualTargets = new Map<string, { file: string; moduleType: SyntheticModuleType }>();
+  virtualTargets: ConditionalRequireTargets = createConditionalRequireTargets(),
+  // Modules whose failing `require()` resolutions are deferred to where the
+  // call runs (see `failedRequires`). In any other module a resolution error
+  // fails the transform.
+  defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
+  onRewrite?: RequireConditionRewriteListener,
+): Plugin {
+  // A `require()` that Node would reject (an exports map without a `require`
+  // condition) points at a module that throws the resolution error when it is
+  // evaluated, so the error surfaces where the `require()` runs and a `try`
+  // around it can catch it. The id is opaque and ends in `.js`, whatever the
+  // specifier's extension, so the module is always evaluated as JavaScript
+  // (a `.css` id would go through Vite's CSS pipeline instead). One per
+  // importer and specifier, so bounded by the app's failing requires.
+  const failedRequires = new Map<string, { message: string; code: string | undefined }>();
+  const failedRequireIds = new Map<string, string>();
   let resolveImport: ReturnType<IdResolverFactory> | undefined;
   let resolveRequire: ReturnType<IdResolverFactory> | undefined;
 
@@ -205,9 +272,21 @@ export function createRequireConditionResolutionPlugin(
       resolveRequire = createResolver(config, { isRequire: true });
     },
     resolveId(source) {
-      if (virtualTargets.has(source)) return source;
+      if (virtualTargets.get(source) || failedRequires.has(source)) return source;
     },
     async load(id) {
+      const failure = failedRequires.get(id);
+      if (failure) {
+        const code = failure.code ? `error.code = ${JSON.stringify(failure.code)};\n` : "";
+        // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
+        // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
+        const errorClass =
+          failure.code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
+        return {
+          code: `const error = new ${errorClass}(${JSON.stringify(failure.message)});\n${code}throw error;\n`,
+          moduleType: "js",
+        };
+      }
       const target = virtualTargets.get(id);
       if (!target) return;
       this.addWatchFile(target.file);
@@ -232,8 +311,9 @@ export function createRequireConditionResolutionPlugin(
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
         const commonjsDisposition = commonjsTransformFilter?.(cleanId, code, this.environment);
-        // Only pre-resolve calls that the following vite-plugin-commonjs pass
-        // will turn into static imports. Ordinary dependencies and project
+        // Only pre-resolve calls that the following CommonJS transforms
+        // (vite-plugin-commonjs, vinext:commonjs-module-runner) will turn into
+        // imports. Ordinary dependencies and project
         // .cjs/.cts files are left to Vite/Rolldown, which already preserves
         // require conditions. Synthetic targets and CommonJS client modules
         // from dependencies return true from the shared filter, so their
@@ -247,15 +327,43 @@ export function createRequireConditionResolutionPlugin(
         const requires = collectLiteralRequires(code, id);
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 
+        const defersErrors = defersResolutionErrors(cleanId, this.environment);
         const output = new MagicString(code);
         let changed = false;
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
         for (const { argument, specifier } of requires) {
-          const [requireResolution, importResolution] = await Promise.all([
-            resolveRequire(this.environment, specifier, id),
-            resolveImport(this.environment, specifier, id),
+          // Where errors are deferred, an import branch that doesn't resolve
+          // is absent: an exports map with only a `require` condition throws
+          // on the import side. A require-side error stays an error where the
+          // `require()` runs, as Node's `require` throws, rather than falling
+          // back to the import branch.
+          const [requireResult, importResolution] = await Promise.all([
+            defersErrors
+              ? resolveRequire(this.environment, specifier, id).then(
+                  (resolved) => ({ resolved }),
+                  (error: unknown) => ({ error }),
+                )
+              : resolveRequire(this.environment, specifier, id).then((resolved) => ({ resolved })),
+            defersErrors
+              ? resolveImport(this.environment, specifier, id).catch(() => undefined)
+              : resolveImport(this.environment, specifier, id),
           ]);
+          if ("error" in requireResult) {
+            const { error } = requireResult;
+            const failureKey = `${cleanId}\0${specifier}`;
+            let failureId = failedRequireIds.get(failureKey);
+            if (failureId === undefined) {
+              failureId = `\0vinext-require-error:${failedRequireIds.size}.js`;
+              failedRequireIds.set(failureKey, failureId);
+            }
+            const message = error instanceof Error ? error.message : String(error);
+            failedRequires.set(failureId, { message, code: nodeResolutionErrorCode(message) });
+            output.overwrite(argument.start, argument.end, JSON.stringify(failureId));
+            changed = true;
+            continue;
+          }
+          const requireResolution = requireResult.resolved;
           if (
             !requireResolution ||
             requireResolution === specifier ||

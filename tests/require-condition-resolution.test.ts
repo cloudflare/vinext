@@ -20,14 +20,21 @@ type TestFilter = (id: string, code: string) => boolean | undefined;
 function createPlugin(
   resolve: TestResolve,
   filter: TestFilter = (id) => (isConditionalRequireScriptModuleId(id) ? true : undefined),
-  onRewrite?: Parameters<typeof createRequireConditionResolutionPlugin>[2],
+  defersResolutionErrors?: (id: string) => boolean,
+  onRewrite?: Parameters<typeof createRequireConditionResolutionPlugin>[4],
 ) {
   const createResolver = vi.fn(
     (_config: unknown, options?: { isRequire?: boolean }) =>
       (_environment: unknown, specifier: string, importer?: string) =>
         resolve(specifier, importer ?? "", options?.isRequire === true),
   );
-  const plugin = createRequireConditionResolutionPlugin(createResolver as never, filter, onRewrite);
+  const plugin = createRequireConditionResolutionPlugin(
+    createResolver as never,
+    filter,
+    undefined,
+    defersResolutionErrors,
+    onRewrite,
+  );
   const configResolved = plugin.configResolved;
   if (typeof configResolved !== "function") throw new Error("missing configResolved hook");
   void configResolved.call({} as never, {} as never);
@@ -137,7 +144,7 @@ describe("vinext:require-condition-resolution", () => {
       isRequire ? "/app/node_modules/library/index.cjs" : "/app/node_modules/library/index.mjs",
     );
     const onRewrite = vi.fn();
-    const transform = getTransform(createPlugin(resolve, () => true, onRewrite));
+    const transform = getTransform(createPlugin(resolve, () => true, undefined, onRewrite));
     const id = "/app/node_modules/client-package/client.js";
 
     expect(await transform(`exports.Path = require("node:path");`, id)).toBeNull();
@@ -197,6 +204,83 @@ describe("vinext:require-condition-resolution", () => {
     expect(result).toBeNull();
     expect(resolve).toHaveBeenCalledTimes(4);
   });
+
+  it("defers a failing require resolution only in modules the caller defers errors for", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+      if (isRequire) throw new Error(`Missing "." specifier in "${specifier}" package`);
+      return "/node_modules/import-only/index.js";
+    });
+    const code = `try { require("import-only"); } catch {}`;
+
+    // Elsewhere (builds, the client) the transform fails, as before.
+    await expect(createTransform(resolve, () => true)(code, "/app/page.cjs")).rejects.toThrow(
+      'Missing "." specifier',
+    );
+
+    // Where vinext:commonjs-module-runner converts the module, the call
+    // points at a module that throws the error where the require() runs.
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+    );
+    const result = await getTransform(plugin)(code, "/node_modules/dep/index.js");
+    const failureLiteral = /require\(("[^"]*vinext-require-error:\d+\.js")\)/.exec(
+      String(result?.code ?? ""),
+    )?.[1];
+    expect(failureLiteral).toBeDefined();
+    const loaded = await loadTarget(plugin, JSON.parse(failureLiteral ?? '""') as string);
+    expect(loaded).toMatchObject({ code: expect.stringContaining("throw error;") });
+    expect(JSON.stringify(loaded)).toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
+  });
+
+  it.each([
+    {
+      // The imports map defines `#internal` without a `require` condition.
+      name: "an imports entry without a require condition",
+      message: 'No known conditions for "#internal" specifier in "dep" package',
+      code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+      otherCode: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      errorClass: "TypeError",
+    },
+    {
+      // `"#internal": "import-only"` resolves; the package it names then has
+      // no `require` export, as Node's require reports it.
+      name: "an imports alias of an import-only package",
+      message:
+        '"." is not exported under the conditions ["node", "require"] from package /node_modules/import-only',
+      code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      otherCode: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+      errorClass: "Error",
+    },
+  ])(
+    "gives a failing # require through $name Node's $code, as a $errorClass",
+    async ({ message, code, otherCode, errorClass }) => {
+      const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) => {
+        if (isRequire) throw new Error(message);
+        return "/node_modules/dep/internal.js";
+      });
+      const plugin = createPlugin(
+        resolve,
+        () => true,
+        () => true,
+      );
+      const result = await getTransform(plugin)(
+        `try { require("#internal"); } catch {}`,
+        "/node_modules/dep/index.js",
+      );
+      const failureLiteral = /require\(("[^"]*vinext-require-error:\d+\.js")\)/.exec(
+        String(result?.code ?? ""),
+      )?.[1];
+      expect(failureLiteral).toBeDefined();
+      const loaded = await loadTarget(plugin, JSON.parse(failureLiteral ?? '""') as string);
+      expect(JSON.stringify(loaded)).toContain(code);
+      expect(JSON.stringify(loaded)).not.toContain(otherCode);
+      expect(loaded).toMatchObject({
+        code: expect.stringContaining(`const error = new ${errorClass}(`),
+      });
+    },
+  );
 
   it("leaves packages with the same import and require entry untouched", async () => {
     const resolve = vi.fn(async () => "/app/node_modules/library/index.js");

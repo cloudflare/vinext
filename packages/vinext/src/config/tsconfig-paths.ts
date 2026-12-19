@@ -84,7 +84,9 @@ function resolveTsconfigExtends(configPath: string, specifier: string): string |
   for (const item of candidates) {
     try {
       return toSlash(requireFromConfig.resolve(item));
-    } catch {}
+    } catch {
+      // Not resolvable as this candidate; try the next one.
+    }
   }
 
   return null;

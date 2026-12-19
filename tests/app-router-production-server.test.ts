@@ -3463,11 +3463,30 @@ describe("App Router Production server (startProdServer)", () => {
       );
 
       try {
+        // As Next.js builds this case with `--debug-build-paths '!app/legacy/**/*'`,
+        // copy only the App Router routes it requests: the rest of app-basic
+        // exports route segment config that cacheComponents rejects.
+        const cacheComponentsAppDirs = new Set([
+          "api",
+          "api/revalidate",
+          "cache-components",
+          "components",
+        ]);
         fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, {
           recursive: true,
           filter: (src) => {
             const rel = path.relative(APP_FIXTURE_DIR, src);
-            return rel !== "dist" && !rel.startsWith(`dist${path.sep}`);
+            if (rel === "dist" || rel.startsWith(`dist${path.sep}`)) return false;
+            const parts = rel.split(path.sep);
+            if (parts[0] !== "app" || parts.length < 2) return true;
+            if (parts.length === 2 && fs.statSync(src).isFile()) return true;
+            const appRel = parts.slice(1).join("/");
+            return (
+              cacheComponentsAppDirs.has(appRel) ||
+              appRel.startsWith("api/revalidate/") ||
+              appRel.startsWith("cache-components/") ||
+              appRel.startsWith("components/")
+            );
           },
         });
         fs.rmSync(ccOutDir, { recursive: true, force: true });

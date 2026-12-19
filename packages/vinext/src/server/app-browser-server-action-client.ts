@@ -149,7 +149,9 @@ class ServerActionRedirectError extends Error {
             redirectUrl.search +
             redirectUrl.hash
           : redirectUrl.href;
-    } catch {}
+    } catch {
+      // An unparseable href is kept as the server sent it.
+    }
     const redirectType = target.type === "push" ? "push" : "replace";
     this.digest = `NEXT_REDIRECT;${redirectType};${redirectHref};307;`;
   }

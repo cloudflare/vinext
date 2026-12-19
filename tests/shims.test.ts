@@ -30257,8 +30257,8 @@ describe("image remote pattern matching", () => {
     const pattern = { hostname: "*.example.com" };
     expect(matchRemotePattern(pattern, new URL("https://cdn.example.com/img.jpg"))).toBe(true);
     expect(matchRemotePattern(pattern, new URL("https://images.example.com/img.jpg"))).toBe(true);
-    // Single * should NOT match nested subdomains
-    expect(matchRemotePattern(pattern, new URL("https://a.b.example.com/img.jpg"))).toBe(false);
+    // Like Next.js's picomatch, a hostname * also matches nested subdomains
+    expect(matchRemotePattern(pattern, new URL("https://a.b.example.com/img.jpg"))).toBe(true);
     // Should not match bare domain
     expect(matchRemotePattern(pattern, new URL("https://example.com/img.jpg"))).toBe(false);
   });

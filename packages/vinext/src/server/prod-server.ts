@@ -134,7 +134,7 @@ import { evaluateStaticPreconditions } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
-import { readStaticFileSignal } from "./static-file-signal.js";
+import { readStaticFileSignal, type NodeStaticFileHost } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
@@ -511,10 +511,12 @@ const IMAGE_REPRESENTATION_HEADERS = buildCacheStateHeaders(IMAGE_RESPONSE_CACHE
 // scope so the Set allocation happens once at module load instead of per response.
 // All entries must be lowercase.
 const OMIT_BODY_HEADERS: ReadonlySet<string> = new Set(["content-length", "content-type"]);
+// A configured Content-Range is kept: Next.js copies routing headers onto the
+// response, and its `send` only replaces or removes Content-Range for 206, 416
+// and 304 responses (see `omitContentRange`).
 const OMIT_STATIC_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   "content-encoding",
   "content-length",
-  "content-range",
   "content-type",
   // Only a page's recorded special error carries it; see markPrerenderSpecialError.
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -533,6 +535,19 @@ function omitHeadersCaseInsensitive(
     filtered[key] = value;
   }
   return filtered;
+}
+
+const OMIT_CONTENT_RANGE_HEADERS: ReadonlySet<string> = new Set(["content-range"]);
+
+/**
+ * Drop an application Content-Range from a static file's 206, 416 or 304
+ * response, which Next.js's `send` replaces with the file's own range (206,
+ * 416) or removes (304).
+ */
+function omitContentRange(
+  headersRecord: Record<string, string | string[]> | undefined,
+): Record<string, string | string[]> | undefined {
+  return headersRecord && omitHeadersCaseInsensitive(headersRecord, OMIT_CONTENT_RANGE_HEADERS);
 }
 
 function readHeaderCaseInsensitive(
@@ -859,6 +874,24 @@ function withImageSourceCacheControl(
 }
 
 /**
+ * Node frames a 204 or 205 with whatever Content-Length it is given, but the
+ * file's length doesn't apply to them: a 204 carries none and a 205 an empty
+ * body (RFC 9110, sections 15.3.5 and 15.3.6). Other statuses are unchanged.
+ */
+function withNoBodyStatusFraming(
+  status: number,
+  headers: Record<string, string | string[]>,
+): Record<string, string | string[]> {
+  if (status !== 204 && status !== 205) return headers;
+  const framed: Record<string, string | string[]> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "content-length") framed[name] = value;
+  }
+  if (status === 205) framed["Content-Length"] = "0";
+  return framed;
+}
+
+/**
  * Try to serve a static file from the client build directory.
  *
  * When a `StaticFileCache` is provided, lookups are pure in-memory Map.get()
@@ -982,9 +1015,13 @@ async function tryServeStatic(
     }
 
     if (preconditionResult === "not-modified") {
+      const notModifiedExtraHeaders = omitContentRange(extraHeaders);
       const notModifiedHeaders = variesByEncoding
-        ? mergeVaryHeader({ ...notModifiedBaseHeaders, ...extraHeaders }, "Accept-Encoding")
-        : { ...notModifiedBaseHeaders, ...extraHeaders };
+        ? mergeVaryHeader(
+            { ...notModifiedBaseHeaders, ...notModifiedExtraHeaders },
+            "Accept-Encoding",
+          )
+        : { ...notModifiedBaseHeaders, ...notModifiedExtraHeaders };
       if (selected !== "identity") notModifiedHeaders["Content-Encoding"] = selected;
       res.writeHead(304, notModifiedHeaders);
       res.end();
@@ -1003,7 +1040,7 @@ async function tryServeStatic(
     if (range.kind === "unsatisfiable") {
       res.writeHead(416, {
         ...notModifiedBaseHeaders,
-        ...extraHeaders,
+        ...omitContentRange(extraHeaders),
         "Content-Type": entry.original.headers["Content-Type"],
         "Accept-Ranges": "bytes",
         "Content-Range": `bytes */${entry.original.size}`,
@@ -1018,7 +1055,7 @@ async function tryServeStatic(
       const length = range.end - range.start + 1;
       const rangeHeaders = {
         ...originalHeaders,
-        ...extraHeaders,
+        ...omitContentRange(extraHeaders),
         ...representationHeaders,
         "Accept-Ranges": "bytes",
         "Content-Length": String(length),
@@ -1048,7 +1085,10 @@ async function tryServeStatic(
     };
     res.writeHead(
       responseStatus,
-      variesByEncoding ? mergeVaryHeader(responseHeaders, "Accept-Encoding") : responseHeaders,
+      withNoBodyStatusFraming(
+        responseStatus,
+        variesByEncoding ? mergeVaryHeader(responseHeaders, "Accept-Encoding") : responseHeaders,
+      ),
     );
 
     if (omitBody || req.method === "HEAD") {
@@ -1150,7 +1190,7 @@ async function tryServeStatic(
       "Cache-Control": cacheControl,
       ETag: etag,
       "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
-      ...extraHeaders,
+      ...omitContentRange(extraHeaders),
     };
     const notModifiedHeaders = isCompressible
       ? mergeVaryHeader(notModifiedBaseHeaders, "Accept-Encoding")
@@ -1172,7 +1212,7 @@ async function tryServeStatic(
 
   if (range.kind === "unsatisfiable") {
     res.writeHead(416, {
-      ...baseHeaders,
+      ...omitContentRange(baseHeaders),
       "Content-Range": `bytes */${resolved.size}`,
     });
     res.end();
@@ -1182,7 +1222,7 @@ async function tryServeStatic(
   if (range.kind === "range") {
     const length = range.end - range.start + 1;
     const rangeHeaders = {
-      ...baseHeaders,
+      ...omitContentRange(baseHeaders),
       ...representationHeaders,
       "Content-Length": String(length),
       "Content-Range": `bytes ${range.start}-${range.end}/${resolved.size}`,
@@ -1204,9 +1244,12 @@ async function tryServeStatic(
     // ahead of time, so Node.js uses chunked transfer encoding.
     res.writeHead(
       responseStatus,
-      mergeVaryHeader(
-        { ...baseHeaders, ...representationHeaders, "Content-Encoding": encoding },
-        "Accept-Encoding",
+      withNoBodyStatusFraming(
+        responseStatus,
+        mergeVaryHeader(
+          { ...baseHeaders, ...representationHeaders, "Content-Encoding": encoding },
+          "Accept-Encoding",
+        ),
       ),
     );
     if (omitBody || req.method === "HEAD") {
@@ -1232,7 +1275,10 @@ async function tryServeStatic(
   };
   res.writeHead(
     responseStatus,
-    isCompressible ? mergeVaryHeader(identityHeaders, "Accept-Encoding") : identityHeaders,
+    withNoBodyStatusFraming(
+      responseStatus,
+      isCompressible ? mergeVaryHeader(identityHeaders, "Accept-Encoding") : identityHeaders,
+    ),
   );
   if (omitBody || req.method === "HEAD") {
     res.end();
@@ -2528,6 +2574,57 @@ export async function createPagesPreviewHandler(options: {
     prerenderServerDir: options.prerenderServerDir && path.resolve(options.prerenderServerDir),
     compress: false,
   });
+}
+
+/**
+ * Serve the public files that static-file signals name from `dir`, as
+ * `vinext start` serves them. @vitejs/plugin-rsc's dev and preview handlers
+ * write the App entry's response as is, so the Vite dev server (with public/)
+ * and `vite preview` (with the client build output, which doesn't change, so
+ * `cache` reads it once) attach this to each request. Compression is left to
+ * Vite, as in the Pages preview handler.
+ */
+export async function createNodeStaticFileHost(
+  dir: string,
+  { cache = false }: { cache?: boolean } = {},
+): Promise<NodeStaticFileHost> {
+  const resolvedDir = path.resolve(dir);
+  const staticCache = cache ? await StaticFileCache.create(resolvedDir) : undefined;
+  return async (req, res, file) => {
+    const originalRequestHeaders = req.headers;
+    // Middleware's request-header overrides replace the request's headers,
+    // as in the Workers asset fetch.
+    if (file.requestHeaders) req.headers = toIncomingHttpHeaders(file.requestHeaders);
+    let served: boolean;
+    try {
+      served = await tryServeStatic(
+        req,
+        res,
+        resolvedDir,
+        // The signal is the file's URL pathname, which tryServeStatic decodes.
+        file.urlPathname,
+        false,
+        staticCache,
+        omitHeadersCaseInsensitive(
+          mergeResponseHeaders({}, new Response(null, { headers: file.headers })),
+          OMIT_STATIC_RESPONSE_HEADERS,
+        ),
+        file.status,
+      );
+    } finally {
+      req.headers = originalRequestHeaders;
+    }
+    // tryServeStatic resolves once a stream starts; the caller ends the
+    // response when this resolves.
+    if (served) await waitForNodeResponseCompletion(res);
+    return served;
+  };
+}
+
+function toIncomingHttpHeaders(headers: Headers): IncomingMessage["headers"] {
+  const incoming: IncomingMessage["headers"] = {};
+  for (const [name, value] of headers) incoming[name] = value;
+  return incoming;
 }
 
 async function createPagesRouterRequestHandler(
