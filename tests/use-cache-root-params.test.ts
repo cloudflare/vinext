@@ -377,4 +377,183 @@ describe('"use cache" root-param entry generation', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("waits for a regeneration of its own root-param key whose redirect write evicted the entry", async () => {
+    // A regeneration registered under the specific key writes the coarse
+    // redirect first. A bounded handler that can keep one entry evicts the
+    // stale specific entry then: a request missing it there must wait for the
+    // regeneration's write, not run the function again.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const { getDevPrivateCacheHandler } =
+        await import("../packages/vinext/src/shims/internal/dev-private-cache-handler.js");
+
+      // Once armed, the coarse write evicts the specific entry, and the
+      // specific write is held until released.
+      const store = getDevPrivateCacheHandler();
+      const get = store.get.bind(store);
+      const set = store.set.bind(store);
+      let holdSpecificWrite: Promise<void> | undefined;
+      let evicted = false;
+      let missedEvicted!: () => void;
+      const missed = new Promise<void>((resolve) => (missedEvicted = resolve));
+      let specificWriteStarted!: () => void;
+      const writing = new Promise<void>((resolve) => (specificWriteStarted = resolve));
+      const getSpy = vi.spyOn(store, "get").mockImplementation(async (...args) => {
+        if (!evicted || !args[0].includes(":root-params:")) return get(...args);
+        missedEvicted();
+        return null;
+      });
+      const setSpy = vi.spyOn(store, "set").mockImplementation(async (...args) => {
+        if (holdSpecificWrite) {
+          if (!args[0].includes(":root-params:")) {
+            evicted = true;
+          } else {
+            specificWriteStarted();
+            await holdSpecificWrite;
+            evicted = false;
+          }
+        }
+        return set(...args);
+      });
+      try {
+        let runs = 0;
+        const cached = registerCachedFunction(
+          async () => `${String(await getRootParam("lang"))}:${++runs}`,
+          "test:dev-private-regeneration-own-specific-key",
+          "private",
+        );
+        const pending: Promise<unknown>[] = [];
+        const request = () =>
+          runWithRequestContext(
+            createRequestContext({
+              unstableCacheRevalidation: "background",
+              executionContext: { waitUntil: (promise) => void pending.push(promise) },
+            }),
+            () => runWithRootParamsScope({ lang: "en" }, () => cached()),
+          );
+
+        await expect(request()).resolves.toBe("en:1");
+        await Promise.all(pending);
+
+        let release!: () => void;
+        holdSpecificWrite = new Promise<void>((resolve) => (release = resolve));
+        // Serves the stale specific entry and regenerates it in the background.
+        await expect(request()).resolves.toBe("en:1");
+        await writing;
+
+        const third = request();
+        await missed;
+        release();
+        await expect(third).resolves.toBe("en:2");
+        await Promise.all(pending);
+        expect(runs).toBe(2);
+      } finally {
+        getSpy.mockRestore();
+        setSpy.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("waits for a regeneration write it observed before a read that finished after it", async () => {
+    // A read that began while a regeneration was writing its key returns a
+    // miss only after that regeneration settled and left the pending writes.
+    // The request must still re-read, not run the function again.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const { getDevPrivateCacheHandler } =
+        await import("../packages/vinext/src/shims/internal/dev-private-cache-handler.js");
+
+      const store = getDevPrivateCacheHandler();
+      const get = store.get.bind(store);
+      const set = store.set.bind(store);
+      // Hold the regeneration's specific write until released.
+      let holdSpecificWrite: Promise<void> | undefined;
+      let specificWriteStarted!: () => void;
+      const writing = new Promise<void>((resolve) => (specificWriteStarted = resolve));
+      const setSpy = vi.spyOn(store, "set").mockImplementation(async (...args) => {
+        if (holdSpecificWrite && args[0].includes(":root-params:")) {
+          specificWriteStarted();
+          await holdSpecificWrite;
+        }
+        return set(...args);
+      });
+      // Hold one specific-key read's result (a miss) until released.
+      let holdRead: Promise<void> | undefined;
+      let readSnapshotted!: () => void;
+      const snapshotted = new Promise<void>((resolve) => (readSnapshotted = resolve));
+      const getSpy = vi.spyOn(store, "get").mockImplementation(async (...args) => {
+        const hold = args[0].includes(":root-params:") ? holdRead : undefined;
+        if (hold) holdRead = undefined;
+        const result = await get(...args);
+        if (hold) {
+          readSnapshotted();
+          await hold;
+        }
+        return result;
+      });
+      try {
+        let runs = 0;
+        let readLang = false;
+        const cached = registerCachedFunction(
+          async () => {
+            const run = ++runs;
+            return `${readLang ? String(await getRootParam("lang")) : "none"}:${run}`;
+          },
+          "test:dev-private-regeneration-observed-write",
+          "private",
+        );
+        const pending: Promise<unknown>[] = [];
+        const request = () =>
+          runWithRequestContext(
+            createRequestContext({
+              unstableCacheRevalidation: "background",
+              executionContext: { waitUntil: (promise) => void pending.push(promise) },
+            }),
+            () => runWithRootParamsScope({ lang: "en" }, () => cached()),
+          );
+
+        await expect(request()).resolves.toBe("none:1");
+        await Promise.all(pending);
+
+        readLang = true;
+        let releaseWrite!: () => void;
+        holdSpecificWrite = new Promise<void>((resolve) => (releaseWrite = resolve));
+        // Serves the stale coarse entry and regenerates it in the background.
+        await expect(request()).resolves.toBe("none:1");
+        await writing;
+        const regeneration = [...pending];
+
+        let releaseRead!: () => void;
+        holdRead = new Promise<void>((resolve) => (releaseRead = resolve));
+        const third = request();
+        await snapshotted;
+        releaseWrite();
+        await Promise.all(regeneration);
+        releaseRead();
+        await expect(third).resolves.toBe("en:2");
+        await Promise.all(pending);
+        expect(runs).toBe(2);
+      } finally {
+        getSpy.mockRestore();
+        setSpy.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

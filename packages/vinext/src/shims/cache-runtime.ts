@@ -867,7 +867,8 @@ function getPendingRegenerationWrites(): Map<string, Promise<void>> {
 //
 // A regeneration that finds the root params it read writes the coarse redirect
 // first, then the specific entry. Until those writes settle, it is registered
-// under its specific key too (`aliasWrites`), and listed in the pending writes:
+// under its specific key too (`aliasWrites`), and that key is listed in the
+// pending writes, even when it is the regeneration's own key:
 // a request that computes that key, or follows the new redirect to it, observes
 // it there, and on a miss waits for the write, as Next.js's handler `get`
 // waits for a pending `set` it started first.
@@ -882,10 +883,17 @@ function regenerateInBackground(
   const aliases: string[] = [];
   let regeneration: Promise<void> | undefined;
   const aliasWrites = (key: string) => {
-    if (!regeneration || pending.has(key)) return;
-    pending.set(key, regeneration);
+    if (!regeneration) return;
+    const registered = pending.get(key);
+    // Another regeneration owns this key.
+    if (registered && registered !== regeneration) return;
+    if (!registered) {
+      pending.set(key, regeneration);
+      aliases.push(key);
+    }
+    // Its own key too: the coarse redirect, written first, can evict the
+    // stale specific entry from a bounded handler.
     writes.set(key, regeneration);
-    aliases.push(key);
   };
   regeneration = runWithDetachedCacheObservations(() =>
     runWithDetachedFetchObservations(() => cacheContextStorage.exit(() => regenerate(aliasWrites))),
@@ -1343,6 +1351,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // is running when the lookup begins already refreshes what it returns,
       // even if it finishes first: a stale result doesn't start another one.
       let regenerationObserved = getPendingRegenerations().has(cacheKey);
+      // Likewise a regeneration writing this key when the lookup begins: a miss
+      // waits for its write, even if it settled and left the map meanwhile.
+      let observedRegenerationWrite = getPendingRegenerationWrites().get(cacheKey);
       const readsHandler =
         !_hasPendingRevalidatedTag(softTags) &&
         !_isOnDemandRevalidate() &&
@@ -1373,6 +1384,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const combinedNames = addKnownRootParamNames(id, redirectNames);
         cacheKey = coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, combinedNames);
         regenerationObserved = getPendingRegenerations().has(cacheKey);
+        observedRegenerationWrite = getPendingRegenerationWrites().get(cacheKey);
         if (existing?.cacheState) staleRedirect = existing;
         try {
           existing = await handler.get(cacheKey, {
@@ -1388,7 +1400,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       // A background regeneration still writing this root-param key already
       // ran the function: a miss waits for its write instead of running it again.
-      const pendingRegenerationWrite = getPendingRegenerationWrites().get(cacheKey);
+      const pendingRegenerationWrite =
+        observedRegenerationWrite ?? getPendingRegenerationWrites().get(cacheKey);
       if (readsHandler && !existing && pendingRegenerationWrite) {
         await pendingRegenerationWrite;
         try {
