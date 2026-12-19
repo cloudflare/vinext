@@ -15,7 +15,17 @@ import {
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import { getDevPrivateCacheHandler } from "../packages/vinext/src/shims/internal/dev-private-cache-handler.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import {
+  cookies,
+  headersContextFromRequest,
+  setHeadersAccessPhase,
+} from "../packages/vinext/src/shims/headers.js";
+import {
+  getDevHmrGeneration,
+  trackDevHmrGeneration,
+} from "../packages/vinext/src/shims/internal/dev-hmr-generation.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -242,6 +252,302 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(await handler.get("b".repeat(600))).not.toBeNull();
     } finally {
       configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    }
+  });
+
+  // The dev "use cache: private" store's 50 MB LRU counts the key once too.
+  it("counts cache keys toward the dev private store's size once", async () => {
+    const handler = getDevPrivateCacheHandler();
+    const value = (key: string): IncrementalCacheValue => ({
+      kind: "FETCH",
+      data: { headers: {}, body: "x", url: key },
+      tags: [],
+      revalidate: 0,
+    });
+    const set = (key: string) => handler.set(key, value(key), { revalidate: 0, expire: 300 });
+    const size = 30 * 1024 * 1024;
+    const keyA = `dev-private-size-a:${"a".repeat(size)}`;
+    const keyB = `dev-private-size-b:${"b".repeat(size)}`;
+
+    // A 30 MB key fits once, not twice; two of them don't fit.
+    await set(keyA);
+    expect(await handler.get(keyA)).not.toBeNull();
+    await set(keyB);
+    expect(await handler.get(keyA)).toBeNull();
+    expect(await handler.get(keyB)).not.toBeNull();
+  });
+
+  // Like Next.js's `LRUCache.set()`, an oversized value is rejected before the
+  // existing entry is touched.
+  it("keeps the dev private store's entry when an oversized replacement is rejected", async () => {
+    const handler = getDevPrivateCacheHandler();
+    const key = "dev-private-oversized-replacement";
+    const value = (body: string): IncrementalCacheValue => ({
+      kind: "FETCH",
+      data: { headers: {}, body, url: key },
+      tags: [],
+      revalidate: 0,
+    });
+    await handler.set(key, value("small"), { revalidate: 0, expire: 300 });
+    // 70 MB of base64: a 52.5 MB payload.
+    await handler.set(key, value("A".repeat(70 * 1024 * 1024)), { revalidate: 0, expire: 300 });
+    const entry = await handler.get(key);
+    expect(entry?.value?.kind === "FETCH" && entry.value.data.body).toBe("small");
+  });
+
+  // Like Next.js, which charges the buffered entry's `byteLength`, the store
+  // counts a body by the payload its base64 encodes, not the encoded string.
+  it("counts a dev private body by its decoded size", async () => {
+    const handler = getDevPrivateCacheHandler();
+    const key = "dev-private-decoded-size";
+    // 64 MB of base64: a 48 MB payload, which fits in 50 MB.
+    const body = "A".repeat(64 * 1024 * 1024);
+    await handler.set(
+      key,
+      { kind: "FETCH", data: { headers: {}, body, url: key }, tags: [], revalidate: 0 },
+      { revalidate: 0, expire: 300 },
+    );
+    const entry = await handler.get(key);
+    expect(entry?.value?.kind === "FETCH" && entry.value.data.body.length).toBe(body.length);
+  });
+
+  // Like Next.js's `areTagsExpired` (`expiredAt > timestamp`), an expiration in
+  // the entry's own millisecond doesn't expire it.
+  it("expires a dev private entry only by a tag expired after it was written", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const handler = getDevPrivateCacheHandler();
+      const value: IncrementalCacheValue = {
+        kind: "FETCH",
+        data: { headers: {}, body: "x", url: "" },
+        tags: [],
+        revalidate: 0,
+      };
+      const ctx = { revalidate: 0, expire: 300, tags: ["dev-private-same-ms"] };
+      await handler.set("dev-private-earlier", value, ctx);
+      vi.setSystemTime(1_000_001);
+      await handler.set("dev-private-same-ms", value, ctx);
+      await handler.revalidateTag("dev-private-same-ms");
+
+      expect(await handler.get("dev-private-earlier")).toBeNull();
+      expect(await handler.get("dev-private-same-ms")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Like Next.js, where each private-cache work unit reads a fresh copy of the
+  // request's cookies taken when it starts, and an action's cookie writes
+  // replace the request's cookies instead of changing that copy: a background
+  // regeneration started by a Server Action reads the cookies its key was
+  // built from, even after the action sets a cookie and moves on to render.
+  it("regenerates a dev private entry from the cookies its key was built from", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      let runs = 0;
+      let readCookies: Promise<void> | undefined;
+      const cached = registerCachedFunction(
+        async () => {
+          const run = ++runs;
+          if (readCookies) await readCookies;
+          return `${String((await cookies()).get("session")?.value)}:${run}`;
+        },
+        "test:dev-private-regeneration-cookies",
+        "private",
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = <T>(fn: () => Promise<T>) =>
+        runWithRequestContext(
+          createRequestContext({
+            headersContext: headersContextFromRequest(
+              new Request("http://localhost/", { headers: { cookie: "session=a" } }),
+            ),
+            unstableCacheRevalidation: "background",
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          fn,
+        );
+
+      expect(await request(() => cached())).toBe("a:1");
+
+      let release!: () => void;
+      readCookies = new Promise<void>((resolve) => (release = resolve));
+      // A Server Action reads the stale entry, which starts a regeneration,
+      // then sets the cookie and renders.
+      expect(
+        await request(async () => {
+          setHeadersAccessPhase("action");
+          const value = await cached();
+          (await cookies()).set("session", "b");
+          setHeadersAccessPhase("render");
+          return value;
+        }),
+      ).toBe("a:1");
+      release();
+      await Promise.all(pending);
+      readCookies = undefined;
+
+      // The entry under `session=a` holds what the function read with `session=a`.
+      expect(await request(() => cached())).toBe("a:2");
+      await Promise.all(pending);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Like Next.js, which creates a nested private store from
+  // `outerWorkUnitStore.cookies`: a private child reads, and in dev is keyed
+  // by, its private parent's cookie copy, even after a Server Action sets a
+  // cookie and moves on to render while the parent runs.
+  it.each(["development", "production"])(
+    "gives a nested private cache its private parent's cookies (%s)",
+    async (env) => {
+      vi.stubEnv("NODE_ENV", env);
+      try {
+        const child = registerCachedFunction(
+          async () => String((await cookies()).get("session")?.value),
+          `test:${env}-private-nested-cookies-child`,
+          "private",
+        );
+        let started!: () => void;
+        const parentStarted = new Promise<void>((resolve) => (started = resolve));
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        const parent = registerCachedFunction(
+          async () => {
+            const own = String((await cookies()).get("session")?.value);
+            started();
+            await gate;
+            return `${own}|${await child()}`;
+          },
+          `test:${env}-private-nested-cookies-parent`,
+          "private",
+        );
+        const request = <T>(fn: () => Promise<T>) =>
+          runWithRequestContext(
+            createRequestContext({
+              headersContext: headersContextFromRequest(
+                new Request("http://localhost/", { headers: { cookie: "session=a" } }),
+              ),
+            }),
+            fn,
+          );
+
+        await expect(
+          request(async () => {
+            setHeadersAccessPhase("action");
+            const value = parent();
+            await parentStarted;
+            (await cookies()).set("session", "b");
+            // The action's cookie writes reach the request's cookies here.
+            setHeadersAccessPhase("render");
+            release();
+            return value;
+          }),
+        ).resolves.toBe("a|a");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  // The App Router RSC entry passes its `import.meta.hot` here. Vite's module
+  // runner notifies `vite:beforeUpdate`, applies the update, then notifies
+  // `vite:afterUpdate`: a fill that starts in between runs the old code, so no
+  // request after the update may compute its key.
+  it("gives requests after an applied update another dev HMR generation than requests during it", () => {
+    const listeners = new Map<string, Array<() => void>>();
+    trackDevHmrGeneration({
+      on: (event: string, listener: () => void) =>
+        void listeners.set(event, [...(listeners.get(event) ?? []), listener]),
+    });
+    const notify = (event: string) => {
+      for (const listener of listeners.get(event) ?? []) listener();
+    };
+
+    const before = getDevHmrGeneration();
+    notify("vite:beforeUpdate");
+    const duringUpdate = getDevHmrGeneration();
+    notify("vite:afterUpdate");
+    const afterUpdate = getDevHmrGeneration();
+
+    expect(duringUpdate).not.toBe(before);
+    expect(afterUpdate).not.toBe(duringUpdate);
+  });
+
+  // Like Next.js's `crossRequestPendingCacheInvocations`, which it skips for
+  // private caches only in production: concurrent dev requests with the same
+  // private key share one fill, and requests with other cookies don't.
+  it("shares one dev private fill between concurrent requests with the same key", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          const run = ++runs;
+          await gate;
+          return `value-${run}`;
+        },
+        "test:dev-private-cross-request-fill",
+        "private",
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = (cookie: string) =>
+        runWithRequestContext(
+          createRequestContext({
+            headersContext: headersContextFromRequest(
+              new Request("http://localhost/", { headers: { cookie } }),
+            ),
+            unstableCacheRevalidation: "background",
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          () => cached(),
+        );
+
+      const first = request("session=a");
+      const joiner = request("session=a");
+      const otherCookie = request("session=b");
+      release();
+      await expect(Promise.all([first, joiner, otherCookie])).resolves.toEqual([
+        "value-1",
+        "value-1",
+        "value-2",
+      ]);
+      expect(runs).toBe(2);
+      await Promise.all(pending);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("fails the joiners of a failed dev private fill with the leader's error", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          runs++;
+          await gate;
+          throw new Error("fill failed");
+        },
+        "test:dev-private-cross-request-fill-error",
+        "private",
+      );
+      const request = () => runWithRequestContext(createRequestContext(), () => cached());
+
+      const first = request();
+      const joiner = request();
+      release();
+      await expect(first).rejects.toThrow("fill failed");
+      await expect(joiner).rejects.toThrow("fill failed");
+      expect(runs).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
