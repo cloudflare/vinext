@@ -212,6 +212,10 @@ export class NextRequest extends Request {
     // Strip nextConfig and requestHost before passing to super() — they're
     // vinext-internal, not valid RequestInit properties.
     const { nextConfig: _nextConfig, requestHost, ...plainInit } = init ?? {};
+    // Node's Request rejects a body without `duplex: 'half'`. Next.js sets it
+    // outside the edge runtime, which is every vinext server; a Request passed
+    // as input or init already carries its own.
+    if (plainInit.body && plainInit.duplex !== "half") plainInit.duplex = "half";
     // A Request passed as init (e.g. `new NextRequest(url, request)`) keeps its
     // method, headers and body on Request.prototype, so the spread above copies
     // none of them. Hand it to super() as-is, like Next.js does.
