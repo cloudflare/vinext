@@ -23,6 +23,7 @@ import {
 import type { AppPageParams } from "../packages/vinext/src/server/app-page-boundary.js";
 import type { AppPagePreparedRouteHead } from "../packages/vinext/src/server/app-page-head.js";
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
+import { RouteStylesheets } from "../packages/vinext/src/shims/route-stylesheets.js";
 import { readStreamAsText } from "../packages/vinext/src/utils/text-stream.js";
 import { useSelectedLayoutSegments } from "../packages/vinext/src/shims/navigation.js";
 import {
@@ -2064,7 +2065,12 @@ describe("buildPageElements", () => {
     const result = await buildPageElements(
       createBaseOptions({ route, routePath: "/client-boundary", searchParams: null }),
     );
-    const pageElement = (result as Record<string, React.ReactNode>)["page:/client-boundary"];
+    const pageEntry = (result as Record<string, React.ReactNode>)["page:/client-boundary"];
+    // The entry's RouteStylesheets links the page's stylesheets, then renders it.
+    expect(React.isValidElement(pageEntry) && pageEntry.type).toBe(RouteStylesheets);
+    const pageElement = React.isValidElement<{ children?: React.ReactNode }>(pageEntry)
+      ? pageEntry.props.children
+      : null;
 
     expect(React.isValidElement(pageElement) && pageElement.type).toBe(ClientPage);
     expect(findElementOfType(pageElement, ClientPageRoot)).toBeNull();

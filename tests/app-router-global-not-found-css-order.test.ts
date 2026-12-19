@@ -27,7 +27,7 @@
  *   - layout.tsx imports red.css then green.css -> green wins (matched routes)
  *   - global-not-found.tsx imports the same red.css plus its own gnf-a.css and
  *     gnf-b.css -> red must win on route-miss 404s, including the literal /404
- *     path, and global-not-found-only assets must not leak onto matched routes.
+ *     path, and global-not-found-only CSS must not leak onto matched routes.
  *
  * Assertions mirror upstream: the 404 document must link ONLY
  * global-not-found's stylesheet and must NOT carry the root layout's green
@@ -214,10 +214,17 @@ describe("App Router: global-not-found CSS order (production, #1549)", () => {
       )?.[0];
       expect(isolatedSharedRedHref).toBeDefined();
 
+      // Each global stylesheet is emitted as a file of its own, so the root
+      // layout's red.css may share the 404's red-only file (same content, same
+      // hash). What must not reach matched routes is global-not-found's own CSS.
       const matchedRes = await fetch(`${baseUrl}/`);
       expect(matchedRes.status).toBe(200);
-      const matchedLinks = extractCssLinks(await matchedRes.text());
-      expect(matchedLinks).not.toContain(isolatedSharedRedHref);
+      const matchedCss = extractCssLinks(await matchedRes.text())
+        .map((h) => readCssAsset(clientDir, h))
+        .join("\n");
+      expect(matchedCss).toContain("--layout-green-css");
+      expect(matchedCss).not.toContain("--global-not-found-a-css");
+      expect(matchedCss).not.toContain("--global-not-found-b-css");
     }
   });
 

@@ -89,6 +89,7 @@ export default {
         "src/server/app-prerender-static-params.ts",
         "src/server/app-route-handler-dispatch.ts",
         "src/server/app-route-module-loader.ts",
+        "src/server/app-route-stylesheets.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
         // Loaded by the Pages Router dev server through the dev module runner

@@ -25,10 +25,14 @@ import {
   createRscFrameworkChunkOutputConfig,
   createMultiStageCodeSplittingConfig,
   createMultiStageChunkFileNames,
+  STYLESHEET_CHUNK_GROUP,
+  stylesheetChunkName,
   RSC_FRAMEWORK_CHUNK_TEST,
   sanitizeRscChunkFileName,
   isRscFrameworkModule,
+  createClientCodeSplittingConfig,
 } from "../packages/vinext/src/build/client-build-config.js";
+import { usesStylesheetChunks } from "../packages/vinext/src/plugins/stylesheet-chunks.js";
 import {
   computeDynamicImportPreloads,
   computeLazyChunks,
@@ -6775,6 +6779,81 @@ describe("getClientTreeshakeConfig", () => {
   });
 });
 
+// ─── stylesheetChunkName ──────────────────────────────────────────────────────
+
+describe("stylesheetChunkName", () => {
+  it("names one chunk per stylesheet, CSS modules included, the same in every build", () => {
+    const name = stylesheetChunkName("/app/page/global.css");
+    expect(name).toMatch(/^css-[0-9a-f]{12}$/);
+    expect(stylesheetChunkName("/app/page/global.css")).toBe(name);
+    expect(stylesheetChunkName("/app/page/global2.css")).not.toBe(name);
+    expect(stylesheetChunkName("/app/styles.scss")).toMatch(/^css-/);
+    expect(stylesheetChunkName("/app/page/server.module.css")).toMatch(/^css-/);
+    expect(stylesheetChunkName("/app/page/styles.module.scss")).toMatch(/^css-/);
+    // Vite still emits a stylesheet imported with any other query.
+    const themed = stylesheetChunkName("/app/page/global.css?theme=dark");
+    expect(themed).toMatch(/^css-/);
+    expect(themed).not.toBe(name);
+    expect(stylesheetChunkName("/app/page/server.module.css?theme=dark")).toMatch(/^css-/);
+    // Vite compiles a virtual module with a stylesheet extension too, such as
+    // a `data:text/css` import's.
+    expect(stylesheetChunkName("\0vinext-data-css/0123456789abcdef.css")).toMatch(/^css-/);
+    expect(stylesheetChunkName("\0vinext-data-css/0123456789abcdef.module.css")).toMatch(/^css-/);
+    // As Vite's CSS_LANGS_RE: an id whose query ends in a stylesheet extension.
+    expect(stylesheetChunkName("/app/Component.vue?vue&type=style&index=0&lang.css")).toMatch(
+      /^css-/,
+    );
+  });
+
+  it("leaves non-emitting queries and other modules alone", () => {
+    expect(stylesheetChunkName("/app/page/global.css?inline")).toBeNull();
+    expect(stylesheetChunkName("/app/page/global.css?url")).toBeNull();
+    // The module a build loads a `?url` import's stylesheet through.
+    expect(stylesheetChunkName("/app/page/global.css?transform-only")).toBeNull();
+    expect(stylesheetChunkName("/app/page/global.css?raw")).toBeNull();
+    expect(stylesheetChunkName("/app/page/server.module.css?inline")).toBeNull();
+    expect(stylesheetChunkName("\0virtual:styles")).toBeNull();
+    expect(stylesheetChunkName("/app/page/page.tsx")).toBeNull();
+  });
+});
+
+// ─── stylesheet chunks plugin ─────────────────────────────────────────────────
+
+describe("usesStylesheetChunks", () => {
+  it("is true only for an output that splits stylesheets", () => {
+    const chunks = createClientManualChunks("/shims", true);
+    expect(
+      usesStylesheetChunks({ codeSplitting: createClientCodeSplittingConfig(chunks, true) }),
+    ).toBe(true);
+    expect(usesStylesheetChunks([createRscFrameworkChunkOutputConfig()])).toBe(true);
+    expect(
+      usesStylesheetChunks({
+        codeSplitting: createMultiStageCodeSplittingConfig(
+          createRscFrameworkChunkOutputConfig().codeSplitting,
+        ),
+      }),
+    ).toBe(true);
+    // Pages-only builds keep their chunks.
+    expect(
+      usesStylesheetChunks({ codeSplitting: createClientCodeSplittingConfig(chunks, false) }),
+    ).toBe(false);
+    expect(usesStylesheetChunks(undefined)).toBe(false);
+  });
+
+  it("is registered when the early App Router check sees no app directory", async () => {
+    // As with a programmatic root outside the working directory: vinext finds
+    // the app directory from the resolved root, after this early check.
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-no-app-"));
+    try {
+      const plugins = vinext({ appDir: root, rsc: false }) as Array<{ name?: string }>;
+      expect(plugins.some((plugin) => plugin?.name === "vinext:stylesheet-chunks")).toBe(true);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // ─── createRscFrameworkChunkOutputConfig ──────────────────────────────────────
 
 describe("createRscFrameworkChunkOutputConfig", () => {
@@ -6786,6 +6865,7 @@ describe("createRscFrameworkChunkOutputConfig", () => {
       sanitizeFileName: sanitizeRscChunkFileName,
       codeSplitting: {
         groups: [
+          STYLESHEET_CHUNK_GROUP,
           {
             name: "framework",
             test: RSC_FRAMEWORK_CHUNK_TEST,
