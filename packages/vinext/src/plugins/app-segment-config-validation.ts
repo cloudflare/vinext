@@ -22,6 +22,8 @@ function isAppSegmentPrefetch(value: unknown): value is AppSegmentPrefetch {
   return (APP_SEGMENT_PREFETCH_VALUES as readonly unknown[]).includes(value);
 }
 
+const SCRIPT_SOURCE_RE = /\.(?:js|jsx|ts|tsx)$/;
+
 type StaticLiteral = { value: unknown };
 
 /**
@@ -123,6 +125,11 @@ export type ValidateAppSegmentConfigOptions = {
  * packages/next/src/build/segment-config/app/app-segment-config.ts
  */
 export function validateAppSegmentConfig(code: string, options: ValidateAppSegmentConfigOptions) {
+  // Next.js reads segment config only from script sources. Turbopack returns
+  // the default config for any other extension (MDX included), and webpack's
+  // parse of a raw MDX source fails and is ignored. Ported from Turbopack's
+  // parse_segment_config_from_source in crates/next-core/src/segment_config.rs.
+  if (!SCRIPT_SOURCE_RE.test(options.id) || options.id.endsWith(".d.ts")) return;
   if (!APP_SEGMENT_PREFETCH_CANDIDATE_RE.test(code)) return;
 
   let program: ESTree.Program;

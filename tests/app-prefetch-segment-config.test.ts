@@ -355,6 +355,20 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // Turbopack reads segment config only from .js/.jsx/.ts/.tsx sources
+  // (parse_segment_config_from_source), and webpack ignores its failed parse
+  // of the raw MDX, so a prefetch export in MDX is never checked.
+  it("ignores prefetch in an MDX page", async () => {
+    const started = await startFixtureServer(INVALID_FIXTURE_DIR, {
+      nextConfig: { cacheComponents: true, pageExtensions: ["tsx", "ts", "jsx", "js", "mdx"] },
+    });
+    server = started.server;
+
+    const response = await fetch(`${started.baseUrl}/mdx-page`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("MDX page with a prefetch export");
+  });
+
   it("skips a prefetch value it can't read statically, as Next.js does", async () => {
     const baseUrl = await start(INVALID_FIXTURE_DIR, false);
 

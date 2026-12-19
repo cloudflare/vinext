@@ -277,6 +277,28 @@ describe("App Router route tree prefetch", () => {
     expect(page!.prefetchHints & PrefetchDisabled).toBe(0);
   });
 
+  // An unmatched slot is Next.js's lone `__DEFAULT__` node, without the
+  // slot's layout, so a force-disabled `@modal/layout.tsx` sets no hint there.
+  it("ignores a slot layout's prefetch while the slot shows its default", async () => {
+    const route = (page: unknown): AppRouteTreePrefetchRoute => ({
+      layoutTreePositions: [0],
+      layouts: [smallModule],
+      page: smallModule,
+      routeSegments: [],
+      slots: {
+        modal: { default: smallModule, layout: prefetchDisabledModule, name: "modal", page },
+      },
+    });
+
+    const unmatched = await readTree(await routeTreeResponse(route(null)));
+    expect((unmatched.tree.slots?.modal?.prefetchHints ?? 0) & PrefetchDisabled).toBe(0);
+
+    const matched = await readTree(await routeTreeResponse(route(smallModule)));
+    expect((matched.tree.slots?.modal?.prefetchHints ?? 0) & PrefetchDisabled).toBe(
+      PrefetchDisabled,
+    );
+  });
+
   it("ignores prefetch values that don't disable prefetching", async () => {
     const data = await readTree(
       await routeTreeResponse({

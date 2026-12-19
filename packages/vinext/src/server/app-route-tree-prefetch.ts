@@ -251,7 +251,11 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
         ? route.routeSegments.length
         : (route.layoutTreePositions?.[slot.layoutIndex] ?? route.routeSegments.length);
     const owner = nodesByPosition.get(ownerPosition) ?? current;
-    const slotRoot = createNode(SLOT_SEGMENT, slot.layout);
+    // An unmatched slot is Next.js's lone `__DEFAULT__` node, holding only
+    // its default (next-app-loader's setSyntheticDefault), so the slot's
+    // layout sets no hints there.
+    const slotIsActive = slot.page !== null && slot.page !== undefined;
+    const slotRoot = createNode(SLOT_SEGMENT, slot.layout, slotIsActive ? slot.layout : null);
     let slotCurrent = slotRoot;
     const slotConfigLayoutsByPosition = modulesByTreePosition(
       slot.configLayouts,
