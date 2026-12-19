@@ -1,12 +1,13 @@
 // "use cache: private" in an App Router route handler, ported from Next.js
 // test/e2e/app-dir/use-cache-private/use-cache-private.test.ts
 // ("dedupes private caches within a route handler request",
-//  "does not share a route handler private cache entry across requests"),
+//  "does not share a route handler private cache entry across requests",
+//  with its dev branch),
 // added in vercel/next.js 40188b5.
 import fs from "node:fs";
 import path from "node:path";
 import { createBuilder, createServer, preview, type ViteDevServer } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 
 const FIXTURE_DIR = path.resolve(
@@ -112,6 +113,30 @@ describe('"use cache: private" in a route handler (dev)', () => {
   });
 
   sharedCases(() => baseUrl);
+
+  it("serves a route handler's persisted private entry stale, then the warmed one", async () => {
+    const fetchValue = async () => {
+      const { body } = await get(baseUrl, "/route-handler?id=cross-request-dev");
+      expect(body.error).toBeUndefined();
+      return body.concurrentA;
+    };
+
+    const initialValue = await fetchValue();
+    expect(initialValue).toMatch(/^cross-request-dev:<empty>:/);
+
+    // In dev the private entry is persisted and forced to `revalidate: 0`, so
+    // it is always stale and served immediately on the next request while a
+    // fresh entry warms in the background.
+    expect(await fetchValue()).toBe(initialValue);
+
+    // A subsequent request reflects the freshly warmed value.
+    await vi.waitFor(
+      async () => {
+        expect(await fetchValue()).not.toBe(initialValue);
+      },
+      { timeout: 10_000, interval: 250 },
+    );
+  });
 
   // Like Next.js's `shouldForceRevalidate`, a dev request sent with
   // `cache-control: no-cache` bypasses completed entries, but concurrent calls
