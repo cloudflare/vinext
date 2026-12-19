@@ -213,6 +213,34 @@ describe("fontRouteFiles", () => {
     expect(files).not.toContain("/app/@side/layout.tsx");
     expect(files.some((file) => file.includes("(.)item"))).toBe(false);
   });
+
+  // The files' order is the order their fonts' CSS is linked in, so a later
+  // font's rule wins the cascade as in the rendered tree:
+  // Layout > Template > ... > page, and a slot's layout around its page.
+  it("lists the files in the order the route renders them", () => {
+    const files = fontRouteFiles({
+      errorPath: null,
+      layouts: ["/app/layout.tsx", "/app/blog/layout.tsx"],
+      layoutTreePositions: [0, 1],
+      loadingPath: null,
+      notFoundPath: null,
+      pagePath: "/app/blog/page.tsx",
+      parallelSlots: [slot("modal", "/app/@modal/page.tsx")],
+      pattern: "/blog",
+      siblingIntercepts: [],
+      templates: ["/app/template.tsx", "/app/blog/template.tsx"],
+      templateTreePositions: [0, 1],
+    } as unknown as Parameters<typeof fontRouteFiles>[0]);
+    expect(files.slice(0, 7)).toEqual([
+      "/app/layout.tsx",
+      "/app/template.tsx",
+      "/app/blog/layout.tsx",
+      "/app/blog/template.tsx",
+      "/app/blog/page.tsx",
+      "/app/@modal/layout.tsx",
+      "/app/@modal/page.tsx",
+    ]);
+  });
 });
 
 describe("fontInterceptFiles", () => {

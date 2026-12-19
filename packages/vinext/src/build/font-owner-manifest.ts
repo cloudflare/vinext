@@ -3,8 +3,10 @@ import type { Rollup } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { createAppRouteGraphInterceptionId } from "../routing/app-route-ids.js";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
+import type { AppRoute } from "../routing/app-route-graph.js";
 
-type FontOwnerRoute = Parameters<typeof actionOwnerRouteEntryIds>[0];
+type FontOwnerRoute = Parameters<typeof actionOwnerRouteEntryIds>[0] &
+  Partial<Pick<AppRoute, "layoutTreePositions" | "templateTreePositions">>;
 
 type ModuleGraphInfo = Pick<Rollup.ModuleInfo, "dynamicallyImportedIds" | "importedIds">;
 
@@ -54,13 +56,34 @@ export function fontOwnerKey(root: string, id: string): string {
  * when it has no page, its default without that layout. Intercepting routes are left out. They render only on
  * a soft navigation, as entries of their own in Next.js.
  *
- * The layouts and templates come first, outermost first, as they render
- * around the page: the order of the files is the order their fonts' CSS is
- * linked in.
+ * The files come in the order the route renders them, which is the order their
+ * fonts' CSS is linked in: its layouts and templates from the root down, each
+ * layout around the template of its segment, then its page, then each slot's
+ * layouts and page.
  */
 export function fontRouteFiles(route: FontOwnerRoute): string[] {
-  return layoutsFirst(
-    [...route.layouts, ...route.templates],
+  const wrappers = [
+    ...route.layouts.map((file, index) => ({
+      file,
+      position: route.layoutTreePositions?.[index] ?? index,
+      template: 0,
+    })),
+    ...route.templates.map((file, index) => ({
+      file,
+      position: route.templateTreePositions?.[index] ?? Number.MAX_SAFE_INTEGER,
+      template: 1,
+    })),
+  ].sort((a, b) => a.position - b.position || a.template - b.template);
+  return inRenderOrder(
+    [
+      ...wrappers.map(({ file }) => file),
+      route.pagePath,
+      ...route.parallelSlots.flatMap((slot) =>
+        slot.pagePath
+          ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath]
+          : [slot.defaultPath],
+      ),
+    ],
     actionOwnerRouteEntryIds({
       ...route,
       parallelSlots: route.parallelSlots.map((slot) => ({
@@ -75,14 +98,15 @@ export function fontRouteFiles(route: FontOwnerRoute): string[] {
   );
 }
 
-function layoutsFirst(
-  layouts: readonly (string | null | undefined)[],
+/** `files` with those of `order` first, in its order. */
+function inRenderOrder(
+  order: readonly (string | null | undefined)[],
   files: readonly string[],
 ): string[] {
   const present = new Set(files);
   return [
     ...new Set([
-      ...layouts.filter((file): file is string => typeof file === "string" && present.has(file)),
+      ...order.filter((file): file is string => typeof file === "string" && present.has(file)),
       ...files,
     ]),
   ];
@@ -96,9 +120,9 @@ function layoutsFirst(
 export function fontInterceptFiles(route: FontOwnerRoute): Map<string, string[]> {
   const own = new Set(fontRouteFiles(route));
   // The entries of the route with only this intercept left in it.
-  const filesOf = (only: { layoutPaths: readonly (string | null)[] }) =>
-    layoutsFirst(
-      only.layoutPaths,
+  const filesOf = (only: { layoutPaths: readonly (string | null)[]; pagePath: string | null }) =>
+    inRenderOrder(
+      [...only.layoutPaths, only.pagePath],
       actionOwnerRouteEntryIds({
         ...route,
         parallelSlots: route.parallelSlots.map((slot) => ({
