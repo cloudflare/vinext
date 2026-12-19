@@ -2506,6 +2506,53 @@ describe("resolveNextConfig cachedNavigations", () => {
   });
 });
 
+describe("resolveNextConfig useCache", () => {
+  // Next.js copies cacheComponents into an unset experimental.useCache
+  // (packages/next/src/server/config.ts).
+  it("defaults experimental.useCache to cacheComponents", async () => {
+    expect((await resolveNextConfig({})).useCache).toBe(false);
+    expect((await resolveNextConfig({ cacheComponents: true })).useCache).toBe(true);
+  });
+
+  it("reads an explicit experimental.useCache and warns that it is deprecated", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await resolveNextConfig({ experimental: { useCache: true } })).useCache).toBe(true);
+      expect((await resolveNextConfig({ experimental: { useCache: false } })).useCache).toBe(false);
+      expect(warn).toHaveBeenCalledWith(
+        "`experimental.useCache` is deprecated. Please use the top-level `cacheComponents` option instead in next.config.js.",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns that experimental.useCache is not needed with cacheComponents", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const resolved = await resolveNextConfig({
+        cacheComponents: true,
+        experimental: { useCache: true },
+      });
+      expect(resolved.useCache).toBe(true);
+      expect(warn).toHaveBeenCalledWith(
+        '`experimental.useCache` is no longer needed, because `cacheComponents` already enables the `"use cache"` directive. You can remove it from next.config.js.',
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // Next.js test: test/unit/isolated/config.test.ts, "experimental.useCache config"
+  it("rejects disabling experimental.useCache with cacheComponents", async () => {
+    await expect(
+      resolveNextConfig({ cacheComponents: true, experimental: { useCache: false } }),
+    ).rejects.toThrow(
+      '`experimental.useCache` cannot be disabled when `cacheComponents` is enabled, because Cache Components relies on the `"use cache"` directive. Please remove it from next.config.js.',
+    );
+  });
+});
+
 describe("resolveNextConfig appNavFailHandling", () => {
   it("defaults experimental.appNavFailHandling to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2991,6 +3038,7 @@ describe("detectNextIntlConfig", () => {
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
