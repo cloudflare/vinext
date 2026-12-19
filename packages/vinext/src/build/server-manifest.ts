@@ -7,6 +7,7 @@
  */
 
 import path, { toSlash } from "pathslash";
+import { isUnknownRecord } from "../utils/record.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
 
 /**
@@ -18,8 +19,9 @@ import { readJsonFile } from "../utils/safe-json-file.js";
  */
 export function readPrerenderSecret(serverDir: string): string | undefined {
   const manifestPath = path.join(serverDir, "vinext-server.json");
-  const manifest = readJsonFile<{ prerenderSecret?: string }>(manifestPath);
-  return manifest?.prerenderSecret;
+  const manifest = readJsonFile(manifestPath);
+  if (!isUnknownRecord(manifest) || typeof manifest.prerenderSecret !== "string") return undefined;
+  return manifest.prerenderSecret;
 }
 
 /**
@@ -30,8 +32,8 @@ export function readPrerenderSecret(serverDir: string): string | undefined {
  */
 export function readServerCompress(serverDir: string): boolean {
   const manifestPath = path.join(serverDir, "vinext-server.json");
-  const manifest = readJsonFile<{ compress?: unknown }>(manifestPath);
-  return manifest?.compress !== false;
+  const manifest = readJsonFile(manifestPath);
+  return !isUnknownRecord(manifest) || manifest.compress !== false;
 }
 
 /**
@@ -41,8 +43,8 @@ export function readServerCompress(serverDir: string): boolean {
  */
 export function readServerRuntimeOutputDirs(serverDir: string, root: string): string[] {
   const manifestPath = path.join(serverDir, "vinext-server.json");
-  const manifest = readJsonFile<{ runtimeOutputDirs?: unknown }>(manifestPath);
-  if (!Array.isArray(manifest?.runtimeOutputDirs)) return [];
+  const manifest = readJsonFile(manifestPath);
+  if (!isUnknownRecord(manifest) || !Array.isArray(manifest.runtimeOutputDirs)) return [];
   return manifest.runtimeOutputDirs
     .filter((outputDir): outputDir is string => typeof outputDir === "string")
     .map((outputDir) => path.resolve(root, outputDir));
@@ -95,10 +97,8 @@ export function serverManifestViteManifestField(manifest: boolean | string | und
  */
 export function resolveBuiltViteManifestPath(serverDir: string): string {
   const defaultPath = path.join(serverDir, DEFAULT_VITE_MANIFEST_FILE);
-  const manifest = readJsonFile<{ viteManifest?: unknown }>(
-    path.join(serverDir, SERVER_MANIFEST_FILE),
-  );
-  const recorded = manifest?.viteManifest;
+  const manifest = readJsonFile(path.join(serverDir, SERVER_MANIFEST_FILE));
+  const recorded = isUnknownRecord(manifest) ? manifest.viteManifest : undefined;
   if (typeof recorded !== "string" || recorded.length === 0) return defaultPath;
   const manifestPath = path.resolve(serverDir, recorded);
   const relativePath = path.relative(serverDir, manifestPath);

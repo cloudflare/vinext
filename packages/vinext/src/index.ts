@@ -1500,12 +1500,21 @@ function getVinextVersion(): string {
   if (_vinextVersionCache !== null) return _vinextVersionCache;
   try {
     const pkgUrl = new URL("../package.json", import.meta.url);
-    const pkg = JSON.parse(fs.readFileSync(pkgUrl, "utf-8")) as { version?: unknown };
-    _vinextVersionCache = typeof pkg.version === "string" ? pkg.version : "vinext";
+    const pkg: unknown = JSON.parse(fs.readFileSync(pkgUrl, "utf-8"));
+    _vinextVersionCache = isRecord(pkg) && typeof pkg.version === "string" ? pkg.version : "vinext";
   } catch {
     _vinextVersionCache = "vinext";
   }
   return _vinextVersionCache;
+}
+
+function isSsrManifest(value: unknown): value is Record<string, string[]> {
+  return (
+    isRecord(value) &&
+    Object.values(value).every(
+      (files) => Array.isArray(files) && files.every((file) => typeof file === "string"),
+    )
+  );
 }
 
 type UserResolveConfigWithTsconfigPaths = NonNullable<UserConfig["resolve"]> & {
@@ -9901,10 +9910,8 @@ export const loadServerActionClient = ${
           if (!fs.existsSync(ssrManifestPath)) return;
 
           try {
-            const ssrManifest = JSON.parse(fs.readFileSync(ssrManifestPath, "utf-8")) as Record<
-              string,
-              string[]
-            >;
+            const ssrManifest: unknown = JSON.parse(fs.readFileSync(ssrManifestPath, "utf-8"));
+            if (!isSsrManifest(ssrManifest)) return;
             const buildRoot = this.environment?.config.root ?? process.cwd();
             const buildBase = this.environment?.config.base ?? "/";
             const augmentedManifest = augmentSsrManifestFromBundle(

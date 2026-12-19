@@ -94,6 +94,7 @@ export default defineConfig({
         // Repository rails for package source (tests and scripts are exempt).
         files: ["packages/*/src/**/*.{ts,tsx}"],
         rules: {
+          "vinext/no-json-parse-assertion": "error",
           "vinext/no-silent-catch": "error",
         },
       },
