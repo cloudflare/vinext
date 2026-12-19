@@ -11,6 +11,11 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/cf-app-basic/node_modules/module-identity-dependency/**
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/**
+!tests/fixtures/pages-edge-blob-assets/node_modules/
+tests/fixtures/pages-edge-blob-assets/node_modules/*
+!tests/fixtures/pages-edge-blob-assets/node_modules/my-pkg/
+!tests/fixtures/pages-edge-blob-assets/node_modules/my-pkg/**
+!tests/fixtures/edge-runtime-scan/pages-node-modules-route/pages/node_modules/
 !tests/fixtures/optimize-imports-node-cjs/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/

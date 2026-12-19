@@ -766,6 +766,15 @@ const _gFetch = globalThis as unknown as Record<PropertyKey, unknown>;
 const originalFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
   globalThis.fetch) as typeof globalThis.fetch;
 
+// The fetch the patch sends requests to. It is the runtime's own fetch until
+// an app with edge routes loads a server asset (`registerServerAssetUrl`
+// below), which puts an asset-aware fetch in this slot. Read on each call,
+// with no wrapper, and shared across Vite's module instances like the patch.
+const _ORIGIN_FETCH_KEY = Symbol.for("vinext.fetchCache.originFetch");
+function originFetch(): typeof globalThis.fetch {
+  return (_gFetch[_ORIGIN_FETCH_KEY] as typeof globalThis.fetch | undefined) ?? originalFetch;
+}
+
 // workerd's fetch() and Request reject every `cache` mode except "no-store"
 // and "no-cache" with `TypeError: Unsupported cache mode`, but a Next.js app
 // passes "force-cache" (and others) to steer the data cache. Next.js deletes
@@ -1369,12 +1378,12 @@ function dedupeFetch(
   // work that outlives the response, like after() callbacks, fetches without
   // memoization: an entry kept now would have nothing left to release it.
   if (!state.isFetchDedupeActive || afterContext?.fetchDedupeMaps === null) {
-    return originalFetch(input, init);
+    return originFetch()(input, init);
   }
 
   const candidate = createFetchDedupeCandidate(input, init);
   if (!candidate) {
-    return originalFetch(input, init);
+    return originFetch()(input, init);
   }
 
   const entriesByUrl = state.currentFetchDedupeEntries;
@@ -1410,7 +1419,7 @@ function dedupeFetch(
     });
   }
 
-  const promise = originalFetch(input, init);
+  const promise = originFetch()(input, init);
   const entry: FetchDedupeEntry = {
     key: candidate.key,
     promise,
@@ -1768,7 +1777,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
         // Background refetch — deduped so only one in-flight refetch runs
         // per cache key, preventing thundering herd on popular endpoints.
         if (!pendingRefetches.has(cacheKey)) {
-          const refetchPromise = originalFetch(input, toRuntimeFetchInit(fetchInit))
+          const refetchPromise = originFetch()(input, toRuntimeFetchInit(fetchInit))
             .then(async (freshResp) => {
               await writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
                 cloneForReturn: false,
@@ -1820,7 +1829,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     // Cache miss — fetch from network
     const response = await (mustBypassPendingRevalidation
-      ? originalFetch(input, toRuntimeFetchInit(fetchInit))
+      ? originFetch()(input, toRuntimeFetchInit(fetchInit))
       : dedupeFetch(input, fetchInit));
 
     const cacheValue = await buildFetchCacheValue(response, tags, revalidateSeconds);
@@ -1846,7 +1855,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
   return ((input: string | URL | Request, init?: RequestInit) => {
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
-      return originalFetch(input, init);
+      return originFetch()(input, init);
     }
     const run = () => traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
     return tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run();
@@ -1895,6 +1904,75 @@ function _ensurePatchInstalled(): void {
   if (_g[_PATCH_KEY]) return;
   _g[_PATCH_KEY] = true;
   globalThis.fetch = createPatchedFetch();
+}
+
+// ---------------------------------------------------------------------------
+// Server asset URLs: `fetch(new URL("./file", import.meta.url))`
+// ---------------------------------------------------------------------------
+
+// The `vinext:server-asset-urls` plugin, which only runs in apps with edge
+// routes, rewrites `new URL("<file>", import.meta.url)` in server modules to
+// the file's URL, with a content hash in its query, and registers the file's
+// bytes, inlined in the bundle, under that URL. Keyed by the URL without its
+// query, so that a file's registration replaces the one before it: in dev,
+// editing the file re-evaluates its module with a new hash. Shared across
+// Vite's module instances like the patch itself, since the asset module and
+// the installed patch can come from different instances of this file.
+type ServerAsset = { href: string; base64: string };
+const _SERVER_ASSET_URLS_KEY = Symbol.for("vinext.fetchCache.serverAssetUrls");
+
+function serverAssetUrls(): Map<string, ServerAsset> {
+  return (_gFetch[_SERVER_ASSET_URLS_KEY] ??= new Map<string, ServerAsset>()) as Map<
+    string,
+    ServerAsset
+  >;
+}
+
+function serverAssetKey(href: string): string {
+  const queryStart = href.indexOf("?");
+  return queryStart === -1 ? href : href.slice(0, queryStart);
+}
+
+/**
+ * The origin fetch once a server asset is registered: answers the registered
+ * asset URLs, and sends every other request to the runtime's own fetch. Like
+ * Next.js's edge sandbox, which serves them from the origin fetch underneath
+ * its fetch patch (`fetchInlineAsset` in
+ * server/web/sandbox/fetch-inline-assets.ts), the patch's caching, dedupe and
+ * dynamic-usage tracking still apply to them.
+ */
+function serverAssetFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const assetResponse = fetchServerAsset(input);
+  return assetResponse ? Promise.resolve(assetResponse) : originalFetch(input, init);
+}
+
+/**
+ * Register an asset that server code references with
+ * `new URL("<file>", import.meta.url)`, so `fetch()` of its URL returns its
+ * bytes, as Next.js's edge runtime does (`fetchInlineAsset` in
+ * server/web/sandbox/fetch-inline-assets.ts). Called when an asset module
+ * loads: it switches the patch's origin fetch to `serverAssetFetch` and
+ * installs the patch, since an edge API route can fetch the asset before any
+ * render installed it.
+ *
+ * @param href The asset's URL, as `new URL()` returns it.
+ * @param base64 The asset's bytes.
+ * @returns `href`.
+ */
+export function registerServerAssetUrl(href: string, base64: string): string {
+  serverAssetUrls().set(serverAssetKey(href), { href, base64 });
+  _gFetch[_ORIGIN_FETCH_KEY] ??= serverAssetFetch;
+  _ensurePatchInstalled();
+  return href;
+}
+
+function fetchServerAsset(input: string | URL | Request): Response | undefined {
+  // Like Next.js, only a string or URL input names an asset; `init` is ignored.
+  if (typeof input !== "string" && !(input instanceof URL)) return undefined;
+  const href = String(input);
+  const asset = serverAssetUrls().get(serverAssetKey(href));
+  if (asset === undefined || asset.href !== href) return undefined;
+  return new Response(Buffer.from(asset.base64, "base64"));
 }
 
 /**
