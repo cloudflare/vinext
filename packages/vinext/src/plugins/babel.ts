@@ -59,6 +59,10 @@ const BABEL_CONFIG_FILES = [
 // Turbopack's rule glob: `*.{js,jsx,ts,tsx,cjs,mjs,mts,cts}`.
 const BABEL_SOURCE_RE = /\.(?:[cm]?[jt]s|[jt]sx)(?:[?#]|$)/;
 
+// `?raw`, `?url` and worker imports load as wrappers Vite generates: leave
+// them to Vite, as vite:json does.
+const SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|raw|url)\b/;
+
 // get-config.ts: the config files Next's loader can read, and how.
 const JSON_CONFIG_RE = /\.(json|babelrc)$/;
 const JS_CONFIG_RE = /\.js$/;
@@ -398,16 +402,20 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       config.logger.info(`[vinext] Using external babel configuration from ${configFile}`);
     },
 
-    watchChange(id) {
+    watchChange(id, change) {
+      if (!configFile || toSlash(id) !== configFile) return;
       // `build --watch` keeps the build cache across rebuilds: drop the output
       // of the old config.
-      if (buildCache && configFile && toSlash(id) === configFile) {
-        buildCache = createTransformCache();
+      if (buildCache) buildCache = createTransformCache();
+      // A deleted config no longer applies. Adding one needs a restart.
+      if (change.event === "delete") {
+        configFile = null;
+        customConfig = null;
       }
     },
 
     transform: {
-      filter: { id: { include: BABEL_SOURCE_RE, exclude: /^\0/ } },
+      filter: { id: { include: BABEL_SOURCE_RE, exclude: [/^\0/, SPECIAL_QUERY_RE] } },
       async handler(code, id) {
         if (!configFile) return null;
         // Prebundled dependencies had the optimizer's Babel pass already, and

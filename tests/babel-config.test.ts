@@ -13,8 +13,9 @@
  * workspace doesn't install.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import type { ResolvedConfig } from "vite";
+import { createServer, type ResolvedConfig } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import { checkConventions } from "../packages/vinext/src/check.js";
 import { createBabelConfigPlugin } from "../packages/vinext/src/plugins/babel.js";
@@ -28,6 +29,8 @@ const MAYBE_DISABLED_FIXTURES = [
   path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-conditional"),
   path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-spread"),
   path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-unresolved"),
+  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-mutated"),
+  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-inline"),
 ];
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
 const LINKED_FLOW_ROUTE_FIXTURE = path.resolve(
@@ -112,6 +115,69 @@ describe("project Babel config", () => {
       /Can't read the exports of real-pages\/index\.js: it uses syntax that only your Babel config can parse/,
     );
   }, 120_000);
+
+  it("stops applying a config that build --watch sees deleted", async () => {
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    configResolved({
+      root: OPTIONS_FIXTURE,
+      command: "build",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const file = path.join(OPTIONS_FIXTURE, "src/target.js");
+    const code = fs.readFileSync(file, "utf-8");
+    const run = () =>
+      transform.handler.call(
+        { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
+        code,
+        file,
+      );
+
+    expect((await run())?.code).toContain('const target = "web"');
+    (plugin.watchChange as (id: string, change: { event: string }) => void)(
+      path.join(OPTIONS_FIXTURE, ".babelrc"),
+      { event: "delete" },
+    );
+    expect(await run()).toBeNull();
+  });
+
+  it("leaves ?raw, ?url and worker imports to Vite", async () => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-babel-raw-"));
+    buildDirs.push(cacheDir);
+    const server = await createServer({
+      root: OPTIONS_FIXTURE,
+      cacheDir,
+      configFile: false,
+      logLevel: "silent",
+      optimizeDeps: { noDiscovery: true },
+      plugins: [
+        createBabelConfigPlugin({
+          getNextConfig: () => ({
+            turbopackUseBuiltinBabel: true,
+            turbopackTranspilePackages: [],
+          }),
+        }),
+      ],
+      server: { middlewareMode: true, ws: false },
+    });
+    try {
+      const client = server.environments.client;
+      // The module itself gets the config...
+      expect((await client.transformRequest("/src/target.js"))?.code).toContain(
+        'const target = "web"',
+      );
+      // ...but ?raw stays the file's own text.
+      const raw = await client.transformRequest("/src/target.js?raw");
+      expect(raw?.code).toContain("__BABEL_TARGET__");
+    } finally {
+      await server.close();
+    }
+  });
 
   it("leaves prebundled dependencies to the optimizer's Babel pass", async () => {
     // With a cacheDir outside node_modules, a prebundle isn't foreign code.
@@ -255,7 +321,10 @@ describe("project Babel config", () => {
     // The repeated build passes share one result...
     expect(await run()).toBe(first);
     // ...until the watched config changes.
-    (plugin.watchChange as (id: string) => void)(path.join(OPTIONS_FIXTURE, ".babelrc"));
+    (plugin.watchChange as (id: string, change: { event: string }) => void)(
+      path.join(OPTIONS_FIXTURE, ".babelrc"),
+      { event: "update" },
+    );
     const rebuilt = await run();
     expect(rebuilt).not.toBe(first);
     expect(rebuilt?.code).toBe(first?.code);
@@ -295,8 +364,9 @@ describe("project Babel config", () => {
   it.each(MAYBE_DISABLED_FIXTURES)(
     "isn't reported as ignored by vinext check when the off switch may not apply (%s)",
     (root) => {
-      // A ternary arm, an arm vinext can't read or a later spread may leave
-      // the Babel config in use.
+      // A ternary arm, an arm vinext can't read, a later spread, a later
+      // write or an inline vinext({ nextConfig }) may leave the Babel config
+      // in use.
       expect(checkConventions(root)).toContainEqual(
         expect.objectContaining({ name: "Babel config (babel.config.mjs)", status: "unsupported" }),
       );

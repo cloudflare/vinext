@@ -1186,8 +1186,9 @@ function collectConfigKeys(source: string): ConfigKeys {
   // `experimental.turbopackUseBuiltinBabel` counts as off only when it is
   // certainly the literal `false`. Only plain objects are read, through
   // variables, `as`/`satisfies`, parentheses and spreads of such objects: a
-  // wrapper call, a conditional, a function config or an unresolved spread on
-  // the way leaves it unknown.
+  // wrapper call, a conditional, a function config, an unresolved spread or a
+  // binding written to after its declaration leaves it unknown.
+  const mutated = collectMutatedBindings(program);
   function exactObject(
     node: ESTree.Node | null | undefined,
     depth = 0,
@@ -1195,7 +1196,9 @@ function collectConfigKeys(source: string): ConfigKeys {
     const value = unwrapExpression(node);
     if (!value || depth > 10) return null;
     if (value.type === "ObjectExpression") return value;
-    if (value.type === "Identifier") return exactObject(vars.get(value.name), depth + 1);
+    if (value.type === "Identifier") {
+      return mutated.has(value.name) ? null : exactObject(vars.get(value.name), depth + 1);
+    }
     return null;
   }
   // The value `key` ends with: undefined when it isn't set, null when unknown.
@@ -1273,6 +1276,35 @@ function isNextConfigWithCjsGlobals(rel: string, content: string): boolean {
  * directly or via a variable — the shape vinext's string-plugin resolver keeps
  * intact (it replaces the config with `{ plugins }`).
  */
+/**
+ * Top-level bindings modified after their declaration (`config.parser = …`,
+ * `config.experimental.x = …`, `Object.assign(config, …)`), whose initializer
+ * isn't the value they end with.
+ */
+function collectMutatedBindings(program: ESTree.Program): Set<string> {
+  const mutated = new Set<string>();
+  for (const node of program.body) {
+    if (node.type !== "ExpressionStatement") continue;
+    const expr = node.expression;
+    if (expr.type === "AssignmentExpression" && expr.left.type === "MemberExpression") {
+      let target: ESTree.Node = expr.left;
+      while (target.type === "MemberExpression") target = target.object;
+      if (target.type === "Identifier") mutated.add(target.name);
+    } else if (
+      expr.type === "CallExpression" &&
+      expr.callee.type === "MemberExpression" &&
+      expr.callee.object.type === "Identifier" &&
+      expr.callee.object.name === "Object" &&
+      expr.callee.property.type === "Identifier" &&
+      ["assign", "defineProperty", "defineProperties"].includes(expr.callee.property.name) &&
+      expr.arguments[0]?.type === "Identifier"
+    ) {
+      mutated.add(expr.arguments[0].name);
+    }
+  }
+  return mutated;
+}
+
 function exportsPostcssPluginsOnlyObject(content: string): boolean {
   let program: ESTree.Program;
   try {
@@ -1281,31 +1313,9 @@ function exportsPostcssPluginsOnlyObject(content: string): boolean {
     return false;
   }
   const vars = new Map<string, ESTree.Expression>();
-  // Bindings modified after their declaration (`config.parser = …`,
-  // `Object.assign(config, …)`), whose initializer isn't the exported shape.
-  const mutated = new Set<string>();
+  const mutated = collectMutatedBindings(program);
   let exported: ESTree.Expression | undefined;
   for (const node of program.body) {
-    if (node.type === "ExpressionStatement") {
-      const expr = node.expression;
-      if (
-        expr.type === "AssignmentExpression" &&
-        expr.left.type === "MemberExpression" &&
-        expr.left.object.type === "Identifier"
-      ) {
-        mutated.add(expr.left.object.name);
-      } else if (
-        expr.type === "CallExpression" &&
-        expr.callee.type === "MemberExpression" &&
-        expr.callee.object.type === "Identifier" &&
-        expr.callee.object.name === "Object" &&
-        expr.callee.property.type === "Identifier" &&
-        ["assign", "defineProperty", "defineProperties"].includes(expr.callee.property.name) &&
-        expr.arguments[0]?.type === "Identifier"
-      ) {
-        mutated.add(expr.arguments[0].name);
-      }
-    }
     if (node.type === "VariableDeclaration") {
       for (const decl of node.declarations) {
         if (decl.id.type === "Identifier" && decl.init) vars.set(decl.id.name, decl.init);
@@ -1693,7 +1703,10 @@ export function checkConventions(root: string): CheckItem[] {
 
   const babelConfigFile = findBabelConfigFile(root);
   const nextConfigPath = babelConfigFile ? findNextConfigPath(root) : null;
+  // An inline `vinext({ nextConfig })` replaces next.config.* on disk, and
+  // isn't evaluated here.
   const builtinBabelDisabled =
+    !setsInlineNextConfig &&
     nextConfigPath !== null &&
     collectConfigKeys(fs.readFileSync(nextConfigPath, "utf-8")).builtinBabelDisabled === true;
   if (babelConfigFile && builtinBabelDisabled) {
