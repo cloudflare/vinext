@@ -8946,6 +8946,18 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.headers.get("location")).toContain("/gssp-redirect-target");
   });
 
+  it("does not answer an image source with middleware's status when a matched page can override it", async () => {
+    // The image handler doesn't render the page, so its own 307 is unknown
+    // here. Middleware's 404 is not final and must not be sent; the source
+    // keeps the generic invalid-image 400.
+    const res = await fetch(
+      `${prodUrl}/_next/image?url=${encodeURIComponent("/middleware-status-gssp-redirect.png")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-rewrites/test/index.test.ts
   it("preserves upstream status for external middleware rewrites in production", async () => {

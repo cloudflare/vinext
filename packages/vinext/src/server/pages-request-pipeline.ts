@@ -506,15 +506,15 @@ export type PagesPipelineResult =
 
 /**
  * The status a pipeline result answers with, when it is known without running
- * a page or API route: a response's own status, middleware's status on a page
- * render, or the 404 a render answers when no page matches. Null when a
- * matched page, an API route or the adapter decides it.
+ * a page or API route: a response's own status, or, for a render no page
+ * matches, middleware's status or else the 404 it answers. Null when a matched
+ * page, an API route or the adapter decides it: a matched page can override
+ * middleware's status (a getServerSideProps redirect keeps its 307).
  */
 export function pagesPipelineResultStatus(result: PagesPipelineResult): number | null {
   if (result.type === "response") return result.response.status;
-  if (result.type !== "render") return null;
-  if (result.middlewareStatus !== undefined) return result.middlewareStatus;
-  return result.pageMatched === false ? 404 : null;
+  if (result.type !== "render" || result.pageMatched !== false) return null;
+  return result.middlewareStatus ?? 404;
 }
 
 /**
