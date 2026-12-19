@@ -1590,6 +1590,59 @@ describe("fetch cache shim", () => {
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
+  it("shares a failed foreground refresh's retry instead of retrying per reader", async () => {
+    await fetch("https://api.example.com/foreground-concurrent-failure", {
+      next: { revalidate: 1 },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const set = vi.spyOn(handler, "set");
+    const get = vi.spyOn(handler, "get");
+    let releaseUpstream!: () => void;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = resolve;
+    });
+    const upstreamError = new Error("upstream down");
+    fetchMock.mockImplementation(async () => {
+      await upstreamGate;
+      throw upstreamError;
+    });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const reads = runWithRequestContext(createRequestContext(), () =>
+        Promise.allSettled(
+          Array.from({ length: 3 }, () =>
+            fetch("https://api.example.com/foreground-concurrent-failure", {
+              next: { revalidate: 1 },
+            }),
+          ),
+        ),
+      );
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
+      await Promise.all(get.mock.results.map((result) => result.value));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      releaseUpstream();
+      const results = await reads;
+
+      expect(results).toEqual([
+        { status: "rejected", reason: upstreamError },
+        { status: "rejected", reason: upstreamError },
+        { status: "rejected", reason: upstreamError },
+      ]);
+      // The populating miss, the shared refresh and its one retry.
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(set).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it("a miss passes the token its read was given to the write filling it", async () => {
     const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
     const get = vi.spyOn(handler, "get");

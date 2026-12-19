@@ -1331,6 +1331,13 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
   return [buildDedupeClone(body1, response), buildDedupeClone(body2, response)];
 }
 
+/** Carries a shared foreground refresh's origin error past the cache-read fallback. */
+class SharedFetchRefreshError extends Error {
+  constructor(cause: unknown) {
+    super("[vinext] fetch cache foreground refresh failed", { cause });
+  }
+}
+
 // Like Next.js's patch-fetch, whose stale revalidation (`doOriginalFetch(true)`)
 // doesn't pass the caller's `signal` through: the refresh is shared by every
 // reader of the key, so no single reader's abort may cancel it.
@@ -1794,16 +1801,20 @@ function createPatchedFetch(): typeof globalThis.fetch {
         staleEntry = cached;
         if (shouldRefreshStaleFetchInForeground()) {
           // Like Next.js's `workStore.pendingRevalidates`, concurrent reads of
-          // this stale entry in the request share one refresh. A failed refresh
-          // rejects every reader, which then takes the miss path below.
+          // this stale entry in the request share one refresh, its retry
+          // included: a refresh whose origin request fails tries once more, and
+          // only then rejects every reader with the origin's error.
           const pendingRefreshes = _getState().pendingForegroundFetchRefreshes;
           let refresh = pendingRefreshes.get(cacheKey);
           if (!refresh) {
             const staleForWrite = cached;
             const ownRefresh = (async () => {
-              const buffered = await bufferFetchResponse(
-                await dedupeFetch(...withoutAbortSignal(input, fetchInit)),
-              );
+              const fetchFresh = () => dedupeFetch(...withoutAbortSignal(input, fetchInit));
+              const fresh = await fetchFresh().catch((err: unknown) => {
+                console.error("[vinext] fetch cache foreground refresh failed, retrying:", err);
+                return fetchFresh();
+              });
+              const buffered = await bufferFetchResponse(fresh);
               // A failed write keeps the fresh response rather than fetching again.
               await writeFetchCacheResponse(
                 handler,
@@ -1822,7 +1833,10 @@ function createPatchedFetch(): typeof globalThis.fetch {
             refresh = ownRefresh;
             pendingRefreshes.set(cacheKey, refresh);
           }
-          return recordFetchOutcome(responseFromBuffer(await refresh), "miss", cacheReason);
+          const buffered = await refresh.catch((err: unknown) => {
+            throw new SharedFetchRefreshError(err);
+          });
+          return recordFetchOutcome(responseFromBuffer(buffered), "miss", cacheReason);
         }
 
         const staleData = cached.value.data;
@@ -1876,6 +1890,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
         return recordFetchOutcome(buildCachedFetchResponse(staleData, input), "hit", cacheReason);
       }
     } catch (cacheErr) {
+      // A failed shared refresh already retried: its readers get the origin's
+      // error instead of each fetching again.
+      if (cacheErr instanceof SharedFetchRefreshError) throw cacheErr.cause;
       // Cache read failed — fall through to network
       console.error("[vinext] fetch cache read error:", cacheErr);
     }
