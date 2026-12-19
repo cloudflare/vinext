@@ -256,8 +256,10 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
     current = child;
   }
 
-  // A slot sub-route's children can render a default rather than a page.
-  const childrenIsDefault = route.childrenSlot?.state === "default";
+  // A slot sub-route's children render a default, or nothing at all when
+  // unmatched (Next.js's builtin default): neither is a page.
+  const childrenIsDefault =
+    route.childrenSlot?.state === "default" || route.childrenSlot?.state === "unmatched";
   addChild(
     current,
     "children",

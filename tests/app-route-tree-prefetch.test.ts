@@ -339,6 +339,25 @@ describe("App Router route tree prefetch", () => {
     const childrenLeaf = childrenDefault.tree.slots?.children;
     expect((childrenLeaf?.prefetchHints ?? 0) & HeadInlinedIntoSelf).toBe(0);
     expect(childrenDefault.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
+
+    // A layout-only slot owner with no children default or catch-all: its
+    // unmatched children leaf has no page module at all.
+    const childrenUnmatched = await readTree(
+      await routeTreeResponse(
+        {
+          childrenSlot: { state: "unmatched" },
+          layoutTreePositions: [0],
+          layouts: [smallModule],
+          page: null,
+          routeSegments: [],
+          slots: { team: { name: "team", page: prefetchDisabledModule } },
+        },
+        inlining,
+      ),
+    );
+    const unmatchedLeaf = childrenUnmatched.tree.slots?.children;
+    expect((unmatchedLeaf?.prefetchHints ?? 0) & HeadInlinedIntoSelf).toBe(0);
+    expect(childrenUnmatched.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
   });
 
   it("ignores prefetch values that don't disable prefetching", async () => {
