@@ -32,7 +32,7 @@ import { createTransformCache } from "./transform-cache.js";
  * The files Turbopack checks, in its order (babel.rs `BABEL_CONFIG_FILES`).
  * A `babel` key in package.json isn't read, as in Turbopack.
  */
-export const BABEL_CONFIG_FILES = [
+const BABEL_CONFIG_FILES = [
   ".babelrc",
   ".babelrc.json",
   ".babelrc.js",
