@@ -18,12 +18,6 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
-import {
-  pagesSubresourceNotFoundResponse,
-  readPagesNotFoundRender,
-  takePagesNotFoundRenderMarker,
-  withoutStoredPagesRenderHeaders,
-} from "./pages-not-found-render.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -302,18 +296,20 @@ export async function renderPagesFallback(
     const draftCookie = getDraftModeCookieHeader();
     // Only the page handler marks a /404 or `notFound` render; a copy the API
     // route or middleware set must not make the App request handler treat
-    // this response as the plain-text 404.
-    return takePagesNotFoundRenderMarker(
-      applyDraftModeCookie(
-        // A Node-runtime Pages API handler in Next.js writes to the response that
-        // already holds middleware's headers, so its challenges replace
-        // middleware's rather than joining them.
-        applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext, {
-          appendResponseChallenges: false,
-        }),
-        draftCookie,
-      ),
-    ).response;
+    // this response as the plain-text 404. Only a response carrying a copy
+    // loads the marker helpers.
+    const apiResponse = applyDraftModeCookie(
+      // A Node-runtime Pages API handler in Next.js writes to the response that
+      // already holds middleware's headers, so its challenges replace
+      // middleware's rather than joining them.
+      applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext, {
+        appendResponseChallenges: false,
+      }),
+      draftCookie,
+    );
+    if (!apiResponse.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER)) return apiResponse;
+    const { takePagesNotFoundRenderMarker } = await import("./pages-not-found-render.js");
+    return takePagesNotFoundRenderMarker(apiResponse).response;
   }
 
   if (typeof pagesEntry.renderPage !== "function") return null;
@@ -454,17 +450,22 @@ export async function renderPagesFallback(
     // bridge runs in. Next.js makes the check before the page runs and before
     // it answers a conditional request, so a marked render becomes the
     // plain-text 404 whatever the cache stored (its 304, or a stored redirect,
-    // without its target).
-    const notFoundRender = readPagesNotFoundRender(pagesRes);
-    if (
-      notFoundRender !== null &&
+    // without its target). Only a marked render for a subresource request
+    // loads the marker helpers.
+    const notFoundRenderHelpers =
+      pagesRes.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER) &&
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
         pages404IsRscRequest,
         false,
       )
-    ) {
+        ? await import("./pages-not-found-render.js")
+        : null;
+    const notFoundRender = notFoundRenderHelpers?.readPagesNotFoundRender(pagesRes) ?? null;
+    if (notFoundRenderHelpers && notFoundRender !== null) {
+      const { pagesSubresourceNotFoundResponse, withoutStoredPagesRenderHeaders } =
+        notFoundRenderHelpers;
       const merged = applyPagesMiddlewareContext(
         withoutStoredPagesRenderHeaders(pagesRes, notFoundRender),
         {
