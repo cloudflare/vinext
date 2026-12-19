@@ -179,9 +179,15 @@ describe.each([
     );
   });
 
+  it("converts the require branch of a package inside the app root", () => {
+    expect(html).toMatch(
+      /<p id="local-condition">in-root require condition: (<!-- -->)?require<\/p>/,
+    );
+  });
+
   it("keeps the source's own bindings named like the generated helpers", () => {
     expect(html).toMatch(
-      /<p id="generated-names">generated names: (<!-- -->)?own(<!-- -->)? (<!-- -->)?own captured(<!-- -->)? (<!-- -->)?captured<\/p>/,
+      /<p id="generated-names">generated names: (<!-- -->)?own(<!-- -->)? (<!-- -->)?own captured(<!-- -->)? (<!-- -->)?captured(<!-- -->)? (<!-- -->)?undefined<\/p>/,
     );
   });
 

@@ -12,7 +12,7 @@ import * as memberNamespace from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
 import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
-import { condition, file, requireOnly } from "cjs-require-condition";
+import { condition, file, requireOnly, localCondition } from "cjs-require-condition";
 import { field, block, instance } from "cjs-class-require";
 import thisExports from "cjs-this-exports";
 import wrapperScope from "cjs-wrapper-scope";
@@ -71,9 +71,11 @@ export default function HomePage() {
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="require-forms">require forms: {forms}</p>
+      <p id="local-condition">in-root require condition: {localCondition}</p>
       <p id="linked-condition">linked require condition: {linkedCondition}</p>
       <p id="generated-names">
-        generated names: {generatedNames.eager} {generatedNames.lazy} {generatedNames.local}
+        generated names: {generatedNames.eager} {generatedNames.lazy} {generatedNames.local}{" "}
+        {generatedNames.binding}
       </p>
       <p id="top-level-return">top-level return: {topLevelReturnCondition}</p>
       <p id="esm-entry">module entry: {format}</p>

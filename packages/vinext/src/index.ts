@@ -2962,6 +2962,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     environment.mode === "dev" &&
     runsOnModuleRunner(environment) &&
     !(hasAppDir && (!hasPagesDir || environment.name === "rsc"));
+  // It owns the synthetic `require`-condition targets of dependencies in the
+  // environments it converts in. One it leaves unconverted is an ES module: by
+  // its extension or package scope, or because it doesn't parse as CommonJS
+  // (it has ESM syntax, so Node's syntax detection loads it as an ES module).
+  // Either way `require` and `module` aren't defined in it, so
+  // vite-plugin-commonjs mustn't rewrite it as CommonJS and its `require`
+  // calls aren't pre-resolved. Only ids the registry handed out (a real file
+  // named like one is converted as before), and only dependencies: a target
+  // inside the project (a linked or self-referenced package) is left to
+  // vite-plugin-commonjs, as before.
+  const ownsRequireTarget = (environment: Environment, id: string): boolean =>
+    convertsCommonJsInEnvironment(environment) &&
+    conditionalRequireTargets.targetFile(id) !== undefined &&
+    importMetaUrlCapability.isDependencyModuleId(id);
   const convertsCommonJsOnModuleRunner = (environment: Environment, id: string): boolean => {
     if (!convertsCommonJsInEnvironment(environment)) return false;
     return (
@@ -2992,20 +3006,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
 
       // vinext:commonjs-module-runner already converted this dependency.
       if (code.includes(COMMONJS_MODULE_RUNNER_MARKER)) return null;
-      // It owns synthetic `require`-condition targets in the environments it
-      // converts in. One it left unconverted is an ES module: by its extension
-      // or package scope, or because it doesn't parse as CommonJS (it has ESM
-      // syntax, so Node's syntax detection loads it as an ES module). Either
-      // way `require` and `module` aren't defined in it, and
-      // vite-plugin-commonjs mustn't rewrite it as CommonJS.
-      // Only ids the registry handed out: a real file named like one is
-      // converted as before.
-      if (
-        conditionalRequireTargets.targetFile(normalizedId) !== undefined &&
-        convertsCommonJsInEnvironment(this.environment)
-      ) {
-        return null;
-      }
+      if (ownsRequireTarget(this.environment, normalizedId)) return null;
 
       // The independent optimizeDeps Rolldown build already converted these
       // files to ESM. Running vite-plugin-commonjs over its output would append
@@ -3386,14 +3387,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       createIdResolver,
       (id, environment) => {
         if (convertsCommonJsOnModuleRunner(environment, id)) return true;
-        // A synthetic target it leaves unconverted stays an ES module, whose
-        // `require` calls nothing turns into imports.
-        if (
-          convertsCommonJsInEnvironment(environment) &&
-          conditionalRequireTargets.targetFile(id) !== undefined
-        ) {
-          return false;
-        }
+        if (ownsRequireTarget(environment, id)) return false;
         return commonjsTransformFilter(id, false, false);
       },
       conditionalRequireTargets,

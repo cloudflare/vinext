@@ -22,7 +22,8 @@ const CONVERTED_MODULE_REGISTRY = `globalThis[Symbol.for("vinext.commonjs-module
 const SSR_MODULE_EXPORTS_KEY: typeof ssrModuleExportsKey = "__vite_ssr_exports__";
 
 // The binding a converted module's `"module.exports"` export reads: its
-// `module.exports`, set again once the module's code has run.
+// `module.exports`, set again once the module's code has run. Extended, like
+// the other generated names, until the source doesn't contain it.
 const MODULE_EXPORTS_BINDING = "__vinext_commonjs_module_exports";
 
 // Picks what `require()` returns from an imported module's namespace, as
@@ -40,13 +41,14 @@ const cjsInteropHelper = (name: string): string =>
   `function ${name}(m) { const r = ${CONVERTED_MODULE_REGISTRY}; if (r?.has(m)) return r.get(m).exports; if ("module.exports" in m) return m["module.exports"]; return "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
 /**
- * The export every module converted here ends with, and that marks it as
- * converted: its whole `module.exports` under the name `"module.exports"`, as
- * Node's own namespace of a CommonJS module has it. Node reserves the name,
- * so a `module.exports` key of the same name isn't a named export there
- * either; no other name is taken from the module's own exports.
+ * The comment every module converted here ends with; marks it as converted.
+ * Beside it, the module exports its whole `module.exports` under the name
+ * `"module.exports"`, as Node's own namespace of a CommonJS module has it.
+ * Node reserves that name, so a `module.exports` key of the same name isn't
+ * a named export there either; no other name is taken from the module's own
+ * exports.
  */
-export const COMMONJS_MODULE_RUNNER_MARKER = `export { ${MODULE_EXPORTS_BINDING} as "module.exports" };`;
+export const COMMONJS_MODULE_RUNNER_MARKER = "/* vinext:commonjs-module-runner */";
 
 // The module runner's `export *` helper, in scope of every module it
 // evaluates. It re-exports each enumerable key (own or inherited) of an
@@ -64,11 +66,12 @@ const SSR_EXPORT_ALL_KEY: typeof ssrExportAllKey = "__vite_ssr_exportAll__";
 // make it thenable and the import would resolve to whatever `then` gives.
 const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "object" && e !== null) || typeof e === "function") && !Array.isArray(e) && !(e instanceof Promise)) for (const k of Object.getOwnPropertyNames(e)) if (k !== "then") Object.defineProperty(v, k, { enumerable: true, get: () => e[k] }); return v; })(module.exports)`;
 
-const MODULE_RUNNER_FOOTER = `
-;${MODULE_EXPORTS_BINDING} = module.exports;
+const moduleRunnerFooter = (moduleExportsBinding: string): string => `
+;${moduleExportsBinding} = module.exports;
 ${SSR_EXPORT_ALL_KEY}(module.exports);
 ${SSR_EXPORT_ALL_KEY}(${OWN_PROPERTY_NAMES_VIEW});
 export default module.exports;
+export { ${moduleExportsBinding} as "module.exports" };
 ${COMMONJS_MODULE_RUNNER_MARKER}
 `;
 
@@ -122,11 +125,13 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   let unique = "";
   while (
     code.includes(`__cjs_interop__${unique}`) ||
-    code.includes(`__cjs_to_esm_hoist${unique}_`)
+    code.includes(`__cjs_to_esm_hoist${unique}_`) ||
+    code.includes(`${MODULE_EXPORTS_BINDING}${unique}`)
   ) {
     unique += "$";
   }
   const interop = `__cjs_interop__${unique}`;
+  const moduleExportsBinding = `${MODULE_EXPORTS_BINDING}${unique}`;
 
   const output = new MagicString(code);
   const hoisted: string[] = [];
@@ -171,14 +176,14 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   };
   for (const statement of ast.body) visit(statement, true);
 
-  let prelude = `const module = { exports: {} };\nvar ${MODULE_EXPORTS_BINDING} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n`;
+  let prelude = `const module = { exports: {} };\nvar ${moduleExportsBinding} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n`;
   if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.
   const hashbangEnd = HASHBANG_RE.exec(code)?.[0].length ?? 0;
   if (hashbangEnd > 0) output.appendLeft(hashbangEnd, `\n${prelude}`);
   else output.prepend(prelude);
-  output.append(WRAPPER_END + MODULE_RUNNER_FOOTER);
+  output.append(WRAPPER_END + moduleRunnerFooter(moduleExportsBinding));
   return output;
 }
 
