@@ -318,6 +318,10 @@ import {
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import {
+  APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+  validateAppSegmentConfig,
+} from "./plugins/app-segment-config-validation.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
@@ -2560,6 +2564,76 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     const canonicalPath = canonicalize(modulePath);
     pageTransformCanonicalPaths.set(modulePath, canonicalPath);
     return canonicalPath;
+  };
+  // The App files Next.js statically analyses for route segment config, each
+  // with the page key it is analysed under: page and route entries (including
+  // parallel slot and intercepting pages, dynamic metadata routes and the root
+  // not-found as `/_not-found/page`) under their own key, and the layouts of
+  // page entries under the key of the page that owns them, as in Next's
+  // getStaticInfoIncludingLayouts. Route handlers inherit no layouts, and
+  // global-not-found is not a route segment module. Dynamic metadata files are
+  // flagged: Next's route discovery analyses them with an empty config
+  // (createPagesMapping), so they never count as having cacheComponents.
+  // Memoized on the route scans, which are cached until the app tree changes.
+  type AppSegmentConfigFile = { page: string; metadata: boolean };
+  let appSegmentConfigFilesCache:
+    | {
+        metadataRoutes: unknown;
+        routes: unknown;
+        files: ReadonlyMap<string, AppSegmentConfigFile>;
+      }
+    | undefined;
+  const getAppSegmentConfigFiles = async (): Promise<ReadonlyMap<string, AppSegmentConfigFile>> => {
+    const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+    const metadataRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
+    if (
+      appSegmentConfigFilesCache?.routes === routes &&
+      appSegmentConfigFilesCache.metadataRoutes === metadataRoutes
+    ) {
+      return appSegmentConfigFilesCache.files;
+    }
+    const files = new Map<string, AppSegmentConfigFile>();
+    const add = (filePath: string | null | undefined, page: string, metadata = false) => {
+      if (!filePath) return;
+      const canonicalPath = canonicalizePageTransformPath(filePath);
+      if (!files.has(canonicalPath)) files.set(canonicalPath, { page, metadata });
+    };
+    const addEntry = (filePath: string | null | undefined, metadata = false): string | null => {
+      if (!filePath) return null;
+      const page = fileMatcher.stripExtension(
+        canonicalizePageTransformPath(filePath).slice(canonicalAppDir.length),
+      );
+      add(filePath, page, metadata);
+      return page;
+    };
+    const addPage = (pagePath: string | null | undefined, layoutPaths: readonly string[]) => {
+      const page = addEntry(pagePath);
+      if (page) for (const layoutPath of layoutPaths) add(layoutPath, page);
+    };
+    add(findFileWithExts(appDir, "not-found", fileMatcher), "/_not-found/page");
+    for (const route of metadataRoutes) if (route.isDynamic) addEntry(route.filePath, true);
+    const addIntercept = (intercept: { layoutPaths: string[]; pagePath: string }) => {
+      addPage(intercept.pagePath, intercept.layoutPaths);
+    };
+    for (const route of routes) {
+      // A synthetic slot sub-route's children page is a fallback (a default
+      // or a sibling catch-all, which is its own route), not a page entry.
+      if (!route.childrenSlot?.synthetic) addPage(route.pagePath, route.layouts);
+      addEntry(route.routePath);
+      route.siblingIntercepts.forEach(addIntercept);
+      for (const slot of route.parallelSlots) {
+        // A slot page owns every layout above it, the route's included.
+        const slotLayouts = [
+          slot.layoutPath,
+          ...(slot.configLayoutPaths ?? []),
+          ...route.layouts,
+        ].filter((layoutPath): layoutPath is string => !!layoutPath);
+        addPage(slot.pagePath, slotLayouts);
+        slot.interceptingRoutes.forEach(addIntercept);
+      }
+    }
+    appSegmentConfigFilesCache = { metadataRoutes, routes, files };
+    return files;
   };
   // The cacheComponents segment config check runs only in the RSC
   // environment of an App Router build with cacheComponents on.
@@ -9011,6 +9085,37 @@ export const loadServerActionClient = ${
             void handlePagesMiddleware!(req, res, next).catch(next);
           });
         };
+      },
+    },
+    // Next.js statically checks the `prefetch` route segment config of App
+    // pages and layouts: its value, that the module is a Server Component,
+    // and that cacheComponents is enabled. Every App segment module reaches
+    // the RSC environment, so checking there reports each module once.
+    {
+      name: "vinext:validate-app-segment-config",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { exclude: VIRTUAL_MODULE_ID_RE },
+          code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+        },
+        async handler(code, id) {
+          if (!hasAppDir || this.environment?.name !== "rsc") return null;
+          const modulePath = stripViteModuleQuery(id);
+          const canonicalId = canonicalizePageTransformPath(modulePath);
+          if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
+          // Only the segment files route discovery found: an ordinary module
+          // named like one (`app/_components/page.tsx`) is never analysed.
+          const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
+          if (segmentFile === undefined) return null;
+          validateAppSegmentConfig(code, {
+            cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
+            filePath: modulePath,
+            id: modulePath,
+            page: segmentFile.page,
+          });
+          return null;
+        },
       },
     },
     {

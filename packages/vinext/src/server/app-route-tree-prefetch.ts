@@ -14,6 +14,8 @@ import { getDeploymentId } from "../utils/deployment-id.js";
 const PARENT_INLINED_INTO_SELF = 0b100000;
 const INLINED_INTO_CHILD = 0b1000000;
 const HEAD_INLINED_INTO_SELF = 0b10000000;
+const HEAD_OUTLINED = 0b100000000;
+const PREFETCH_DISABLED = 0b10000000000;
 
 const PAGE_SEGMENT = "__PAGE__";
 const SLOT_SEGMENT = "(__SLOT__)";
@@ -97,9 +99,23 @@ function createNode(segment: string, module: unknown): MutableTreePrefetch {
     name,
     param,
     prefetchSize: measuredSize ?? virtualSegmentSize,
-    prefetchHints: 0,
+    prefetchHints: segmentConfigPrefetchHints(module),
     slots: null,
   };
+}
+
+/**
+ * Hints that come from the segment's own module config.
+ *
+ * Ported from Next.js: computeSegmentPrefetchHints in
+ * packages/next/src/server/app-render/create-transport-tree-from-loader-tree.ts.
+ * `prefetch = "force-disabled"` marks this segment only; its descendants
+ * prefetch normally. `"partial"` (Partial Prefetching) has no hint here, as
+ * vinext prefetches it statically like `"auto"`.
+ */
+function segmentConfigPrefetchHints(module: unknown): number {
+  if (typeof module !== "object" || module === null) return 0;
+  return (module as { prefetch?: unknown }).prefetch === "force-disabled" ? PREFETCH_DISABLED : 0;
 }
 
 function ensureSlots(node: MutableTreePrefetch): Record<string, MutableTreePrefetch> {
@@ -243,9 +259,16 @@ function computePrefetchHints(
   headInlineState: { inlined: boolean },
   config: ResolvedPrefetchInliningConfig,
 ): number {
-  const currentGzipSize = node.prefetchSize;
+  // A segment with static prefetching disabled has no static response of its
+  // own. It contributes no bytes and passes its parent's offer through to its
+  // children, but can't end a bundle chain itself. Ported from Next.js:
+  // collectPrefetchHintsImpl in
+  // packages/next/src/server/app-render/collect-segment-data.tsx
+  const isStaticPrefetchDisabled = (node.prefetchHints & PREFETCH_DISABLED) !== 0;
+  const currentGzipSize = isStaticPrefetchDisabled ? null : node.prefetchSize;
   const sizeToInline =
     currentGzipSize !== null && currentGzipSize < config.maxSize ? currentGzipSize : null;
+  const sizeToOfferChild = isStaticPrefetchDisabled ? parentGzipSize : sizeToInline;
 
   let didInlineIntoChild = false;
   let acceptingChildInlinedBytes = 0;
@@ -254,7 +277,7 @@ function computePrefetchHints(
 
   for (const child of Object.values(node.slots ?? {})) {
     hasChildren = true;
-    const childParentSize = didInlineIntoChild ? null : sizeToInline;
+    const childParentSize = didInlineIntoChild ? null : sizeToOfferChild;
     const childInlinedBytes = computePrefetchHints(child, childParentSize, headInlineState, config);
 
     if ((child.prefetchHints & PARENT_INLINED_INTO_SELF) !== 0) {
@@ -275,7 +298,7 @@ function computePrefetchHints(
   }
 
   let inlinedBytes = didInlineIntoChild ? acceptingChildInlinedBytes : smallestChildInlinedBytes;
-  const isBundleTerminal = !didInlineIntoChild;
+  const isBundleTerminal = !didInlineIntoChild && !isStaticPrefetchDisabled;
   if (
     !headInlineState.inlined &&
     isBundleTerminal &&
@@ -288,7 +311,10 @@ function computePrefetchHints(
   }
 
   if (parentGzipSize !== null) {
-    if (inlinedBytes + parentGzipSize < config.maxBundleSize) {
+    // A disabled segment only passes its parent through: a child must have
+    // accepted the data for it to count as inlined here.
+    const canAcceptParent = !isStaticPrefetchDisabled || didInlineIntoChild;
+    if (canAcceptParent && inlinedBytes + parentGzipSize < config.maxBundleSize) {
       hints |= PARENT_INLINED_INTO_SELF;
       inlinedBytes += parentGzipSize;
     }
@@ -328,12 +354,20 @@ export async function createRouteTreePrefetchResponse(
   options: RouteTreePrefetchResponseOptions = {},
 ): Promise<Response> {
   const tree = await buildTree(route);
+  const headInlineState = { inlined: false };
   computePrefetchHints(
     tree,
     null,
-    { inlined: false },
+    headInlineState,
     resolvePrefetchInliningConfig(options.prefetchInlining),
   );
+  if (options.prefetchInlining && !headInlineState.inlined) {
+    // No page could take the head (e.g. every page has prefetching
+    // disabled), so the client fetches it separately, as in Next.js's
+    // collectPrefetchHints. Next.js computes head hints only with
+    // prefetch inlining enabled.
+    tree.prefetchHints |= HEAD_OUTLINED;
+  }
   const headers = new Headers({
     "Cache-Control": "no-store",
     "Content-Type": VINEXT_RSC_CONTENT_TYPE,
