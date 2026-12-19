@@ -1486,6 +1486,79 @@ describe("fetch cache shim", () => {
     });
   });
 
+  it("keeps a null body on a foreground-refreshed HEAD response", async () => {
+    fetchMock.mockImplementation(async () => new Response(null, { status: 200 }));
+    await fetch("https://api.example.com/foreground-head", {
+      method: "HEAD",
+      next: { revalidate: 1 },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      const response = await fetch("https://api.example.com/foreground-head", {
+        method: "HEAD",
+        next: { revalidate: 1 },
+      });
+      expect(response.status).toBe(200);
+      expect(response.body).toBeNull();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // Next.js's patch-fetch doesn't pass the caller's signal to a stale
+  // revalidation (`doOriginalFetch(true)` in server/lib/patch-fetch.ts).
+  it("doesn't let one reader's abort signal cancel a shared foreground refresh", async () => {
+    await fetch("https://api.example.com/foreground-signal", { next: { revalidate: 1 } });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    let releaseUpstream!: () => void;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = resolve;
+    });
+    const upstreamSignals: Array<AbortSignal | null | undefined> = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      upstreamSignals.push(init?.signal);
+      await upstreamGate;
+      return defaultFetchMockImplementation(input, init);
+    });
+    const get = vi.spyOn(handler, "get");
+    const controller = new AbortController();
+
+    const reads = runWithRequestContext(createRequestContext(), () =>
+      Promise.all([
+        fetch("https://api.example.com/foreground-signal", {
+          next: { revalidate: 1 },
+          signal: controller.signal,
+        }),
+        fetch("https://api.example.com/foreground-signal", { next: { revalidate: 1 } }),
+      ]),
+    );
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await Promise.all(get.mock.results.map((result) => result.value));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    releaseUpstream();
+    const responses = await reads;
+
+    expect(upstreamSignals).toEqual([null]);
+    expect(
+      await Promise.all(
+        responses.map(async (response) => ((await response.json()) as { count: number }).count),
+      ),
+    ).toEqual([2, 2]);
+  });
+
   it("a failed foreground fetch refresh still passes the stale entry to the fallback write", async () => {
     await fetch("https://api.example.com/foreground-stale-retry", {
       next: { revalidate: 1 },

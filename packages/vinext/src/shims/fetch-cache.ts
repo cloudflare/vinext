@@ -1331,9 +1331,22 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
   return [buildDedupeClone(body1, response), buildDedupeClone(body2, response)];
 }
 
+// Like Next.js's patch-fetch, whose stale revalidation (`doOriginalFetch(true)`)
+// doesn't pass the caller's `signal` through: the refresh is shared by every
+// reader of the key, so no single reader's abort may cancel it.
+function withoutAbortSignal(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+): [string | URL | Request, RequestInit | undefined] {
+  return [
+    input instanceof Request ? new Request(input, { signal: null }) : input,
+    init?.signal ? { ...init, signal: null } : init,
+  ];
+}
+
 async function bufferFetchResponse(response: Response): Promise<BufferedFetchResponse> {
   return {
-    body: await response.arrayBuffer(),
+    body: response.body === null ? null : await response.arrayBuffer(),
     headers: [...response.headers],
     status: response.status,
     statusText: response.statusText,
@@ -1342,9 +1355,7 @@ async function bufferFetchResponse(response: Response): Promise<BufferedFetchRes
 }
 
 function responseFromBuffer(buffered: BufferedFetchResponse): Response {
-  // A null-body status can't be constructed with a body.
-  const hasBody = buffered.status !== 204 && buffered.status !== 205 && buffered.status !== 304;
-  const response = new Response(hasBody ? buffered.body.slice(0) : null, {
+  const response = new Response(buffered.body === null ? null : buffered.body.slice(0), {
     headers: buffered.headers,
     status: buffered.status,
     statusText: buffered.statusText,
@@ -1790,7 +1801,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
           if (!refresh) {
             const staleForWrite = cached;
             const ownRefresh = (async () => {
-              const buffered = await bufferFetchResponse(await dedupeFetch(input, fetchInit));
+              const buffered = await bufferFetchResponse(
+                await dedupeFetch(...withoutAbortSignal(input, fetchInit)),
+              );
               // A failed write keeps the fresh response rather than fetching again.
               await writeFetchCacheResponse(
                 handler,

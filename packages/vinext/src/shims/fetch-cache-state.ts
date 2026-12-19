@@ -22,7 +22,8 @@ export type FetchDedupeEntry = {
 
 /** A fetch response read into memory, so each caller that shares it gets its own copy. */
 export type BufferedFetchResponse = {
-  body: ArrayBuffer;
+  /** `null` for a response without a body, such as a HEAD response. */
+  body: ArrayBuffer | null;
   headers: [string, string][];
   status: number;
   statusText: string;
