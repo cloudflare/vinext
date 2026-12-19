@@ -1638,11 +1638,20 @@ function BrowserRoot({
   // installed before hydration starts; this effect is the matching point. The
   // popstate path tries its snapshot restore under flushSync, which can't run
   // inside React's commit, so the replay itself waits for a microtask.
+  // Next.js replays synchronously, so a navigation that a descendant effect
+  // queued in a microtask starts after the replay and wins. Here that microtask
+  // runs first, so the replay is skipped when a newer navigation has begun.
   useEffect(() => {
     if (checkedMissedTraversalBeforeReplay) return;
     checkedMissedTraversalBeforeReplay = true;
     if (hasMissedTraversal()) {
-      queueMicrotask(() => replayMissedTraversal?.());
+      const navigationIdBeforeReplay = browserNavigationController.getActiveNavigationId();
+      queueMicrotask(() => {
+        if (browserNavigationController.getActiveNavigationId() !== navigationIdBeforeReplay) {
+          return;
+        }
+        replayMissedTraversal?.();
+      });
     }
   }, []);
 

@@ -146,6 +146,33 @@ for (const { label, prefix } of [
       expect(currentUrl(page).search).toBe("?page=2");
     });
 
+    // Not ported from Next.js. In Next.js, the Router effect replays the missed
+    // traversal synchronously, so a router navigation that a descendant queued
+    // in a microtask during hydration starts after the replay and wins.
+    test("lets a router navigation queued in a microtask during hydration win over the replay", async ({
+      page,
+    }) => {
+      const releaseScripts = await clickThenReloadStalled(page, homePath, "to-post", "#post");
+
+      await page.goBack({ waitUntil: "commit" });
+      expect(currentUrl(page).pathname).toBe(homePath);
+
+      // Arms an effect in the fixture that queues router.push() in a microtask.
+      await page.evaluate((href) => {
+        (window as Window & { __injectMicrotaskRouterPush?: string }).__injectMicrotaskRouterPush =
+          href;
+      }, `${searchPath}?page=7`);
+      releaseScripts();
+
+      await waitForPage(page, "#page-7");
+      await expect(async () => {
+        expect(await readStayed(page)).toBe(true);
+        expect(currentUrl(page).pathname).toBe(searchPath);
+        expect(currentUrl(page).search).toBe("?page=7");
+        expect(await page.locator("h1").textContent()).toBe("Page 7");
+      }).toPass();
+    });
+
     // History changes before hydration that are NOT missed traversals must
     // not trigger any recovery: the router adopts the current entry on its
     // first history write, and in particular never causes a full reload.
