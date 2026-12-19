@@ -775,12 +775,14 @@ export function createPagesPageHandler(
     // Every other top-level /404 render is marked (the returned wrapper), so
     // the request pipeline makes the same check, past any response-stage
     // cache, on what a document request stored, and keeps the plain-text
-    // 404's status over middleware's.
-    if (
+    // 404's status over middleware's. Such a render answers 404, a
+    // `_next/data` request's JSON included, as Next.js's `isNextDataRequest`
+    // needs getStaticProps or getServerSideProps (base-server.ts).
+    const isPages404Render =
       isTopLevelPageRoute &&
       route.pattern === "/404" &&
-      !(isDataReq && (isStaticPropsRoute || typeof pageModule.getServerSideProps === "function"))
-    ) {
+      !(isDataReq && (isStaticPropsRoute || typeof pageModule.getServerSideProps === "function"));
+    if (isPages404Render) {
       if (
         isPages404SubresourceRequest(
           request.method,
@@ -1611,7 +1613,12 @@ export function createPagesPageHandler(
           }
           return finalizePagesPreviewResponse(
             withBrowserPolicy(
-              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, { headers }),
+              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
+                headers,
+                // A /404 page without data methods isn't a page data request
+                // to Next.js, so its direct render keeps the 404 status.
+                ...(isPages404Render ? { status: 404 } : {}),
+              }),
             ),
             preview,
           );

@@ -901,8 +901,9 @@ export function createSSRHandler(
 
     const { route, params } = match;
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
-    // with that status. Next exempts only /404 data requests. As in the prod
-    // handler, a middleware rewrite status wins.
+    // with that status. Next exempts only /404 data requests, and only for a
+    // page with data methods (decided once the page module loads, below). As
+    // in the prod handler, a middleware rewrite status wins.
     if (statusCode === undefined) {
       if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
       else if (route.pattern === "/500") res.statusCode = 500;
@@ -1008,6 +1009,16 @@ export function createSSRHandler(
           sendSubresourceNotFound(res);
           return;
         }
+        // Next.js's `isNextDataRequest` needs getStaticProps or
+        // getServerSideProps (base-server.ts), so a data request for a /404
+        // page without them still gets the direct /404 render's status.
+        const dataStatusCode =
+          statusCode ??
+          (route.pattern === "/404" &&
+          typeof pageModule.getStaticProps !== "function" &&
+          typeof pageModule.getServerSideProps !== "function"
+            ? 404
+            : 200);
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";
@@ -1635,7 +1646,7 @@ export function createSSRHandler(
             dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
           }
-          if ((statusCode ?? 200) === 200) {
+          if (dataStatusCode === 200) {
             const matchedPathname = `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`;
             dataHeaders["x-nextjs-matched-path"] = matchedPathname;
           }
@@ -1658,7 +1669,7 @@ export function createSSRHandler(
               dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
             }
           }
-          res.writeHead(statusCode ?? 200, dataHeaders);
+          res.writeHead(dataStatusCode, dataHeaders);
           res.end(JSON.stringify(renderProps));
           _renderEnd = now();
           return;
