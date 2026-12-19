@@ -6345,8 +6345,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // shim keeps its directive even where the RSC optimizer runs with
             // discovery (Cloudflare dev). The bare vinext/shims/image import
             // gives plugin-rsc a package client reference, like vinext's other
-            // client shims.
+            // client shims. `__esModule` is a plain server value here, as React's
+            // client module proxy answers it in Next.js, so a CommonJS
+            // dependency's `__importDefault(require("next/image")).default` is
+            // the Image client reference.
             return [
+              `export const __esModule = true;`,
               `export { getImageProps, imageOptimizationUrl } from "vinext/shims/image-props";`,
               `export { default } from "vinext/shims/image";`,
               "",

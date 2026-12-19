@@ -198,6 +198,7 @@ export default defineConfig({
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
             "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-cjs-next-default-import.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
@@ -330,6 +331,7 @@ export default defineConfig({
           // `setupServer` rather than reverting this exclusion.
           include: [
             "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-cjs-next-default-import.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",

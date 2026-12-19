@@ -1517,6 +1517,8 @@ importers:
 
   tests/fixtures/app-cjs-nested-module-scope: {}
 
+  tests/fixtures/app-cjs-next-default-import: {}
+
   tests/fixtures/app-cjs-output-scope: {}
 
   tests/fixtures/app-cjs-package-scope: {}

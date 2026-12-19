@@ -495,4 +495,9 @@ export function noSSR<P = {}>(
   return NoSSR;
 }
 
+// `next/dynamic` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/shared/lib/dynamic.js), so a CommonJS dependency's
+// `__importDefault(require("next/dynamic")).default` is `dynamic`.
+export const __esModule = true;
+
 export default dynamic;
