@@ -660,6 +660,8 @@ async function runAppPageRevalidationContext<
     currentForceDynamicFetchDefault: options.dynamicConfig === "force-dynamic",
     executionContext: getRequestExecutionContext(),
     rootParams: options.rootParams ?? null,
+    // The route cache-scope errors name, as Next.js restores its work store's.
+    routePattern: options.routePattern,
     unstableCacheRevalidation: "foreground",
   });
 

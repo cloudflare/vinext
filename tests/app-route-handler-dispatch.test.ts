@@ -1706,6 +1706,53 @@ describe("app route handler dispatch", () => {
     expect(receivedParams).toBeNull();
   });
 
+  it("names the route in cache-scope errors during stale regeneration, as Next.js does", async () => {
+    // Next.js restores the route's work store for the regeneration, so its
+    // cache-scope errors name the route: use-cache-messages.ts.
+    const connectInCache = registerCachedFunction(async () => {
+      await connection();
+      return "connected";
+    }, "test:route-handler-regeneration-connection");
+    let message = "";
+    let scheduledRender: (() => Promise<void>) | undefined;
+    await dispatchAppRouteHandler({
+      cleanPathname: "/api/posts/1",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      isDevelopment: false,
+      isProduction: true,
+      isrGet: async () => buildISRCacheEntry(buildCachedRouteValue("stale"), true),
+      isrRouteKey: (path) => path,
+      async isrSet() {},
+      middlewareContext: { headers: null, status: null },
+      params: { id: "1" },
+      request: new Request("https://example.com/api/posts/1"),
+      route: {
+        pattern: "/api/posts/:id",
+        routeSegments: ["api", "posts", "[id]"],
+        routeHandler: {
+          revalidate: 60,
+          async GET() {
+            message = await connectInCache().then(
+              () => "stored",
+              (error: Error) => error.message,
+            );
+            return new Response("regenerated");
+          },
+        },
+      },
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+      searchParams: new URLSearchParams(),
+    });
+    expect(message).toBe("");
+    await scheduledRender?.();
+    expect(message).toBe(
+      'Route "/api/posts/[id]": `connection()` can\'t be called inside `"use cache"` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+  });
+
   it("attaches App Router route context when stale route handler cache schedules regeneration", async () => {
     const handlerSpy = vi.fn(() => new Response("regenerated"));
     let scheduledContext:

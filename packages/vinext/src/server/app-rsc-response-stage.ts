@@ -256,6 +256,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       params: {},
     });
     setRootParams({});
+    setRequestRoutePattern(null);
     return (
       (await traceAppPageRender("/404", "render", () =>
         options.renderNotFound({

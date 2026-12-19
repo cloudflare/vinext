@@ -3550,6 +3550,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             params: {},
           });
           setRootParams({});
+          setRequestRoutePattern(null);
           return renderUnmatchedRoute();
         },
         request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),

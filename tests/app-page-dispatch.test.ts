@@ -29,7 +29,8 @@ import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
-import { after } from "../packages/vinext/src/shims/server.js";
+import { after, connection } from "../packages/vinext/src/shims/server.js";
+import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 import { validateAppPageRouteDynamicParams } from "../packages/vinext/src/server/app-page-request.js";
 import type { AppPageMiddlewareContext } from "../packages/vinext/src/server/app-page-response.js";
@@ -6460,6 +6461,64 @@ describe("app page dispatch", () => {
         ),
       ).toBe(true);
     }
+  });
+
+  it("names the route in cache-scope errors during stale regeneration, as Next.js does", async () => {
+    // Next.js restores the route's work store for the regeneration, so its
+    // cache-scope errors name the route: use-cache-messages.ts.
+    const connectInCache = registerCachedFunction(async () => {
+      await connection();
+      return "connected";
+    }, "test:page-regeneration-connection");
+    const messages: string[] = [];
+    let scheduledRender: unknown = null;
+    const { options } = createDispatchOptions({
+      buildPageElement: async () => {
+        messages.push(
+          await connectInCache().then(
+            () => "stored",
+            (error: Error) => error.message,
+          ),
+        );
+        return React.createElement("main", null, "page");
+      },
+      isProduction: true,
+      isrGet: vi.fn(async () =>
+        buildISRCacheEntry(
+          buildCachedAppPageValue(
+            "<html>stale</html>",
+            new TextEncoder().encode("stale-flight").buffer,
+          ),
+          true,
+        ),
+      ),
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef) {
+            captureOptions.capturedRscDataRef.value = Promise.resolve(
+              new TextEncoder().encode("fresh-flight").buffer,
+            );
+          }
+          void captureOptions?.sideStream?.cancel().catch(() => {});
+          return createStream(["<html>fresh</html>"]);
+        },
+      }),
+      revalidateSeconds: 60,
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+    });
+
+    const response = await dispatchAppPage(options);
+    await response.text();
+    if (typeof scheduledRender !== "function") {
+      throw new Error("expected the stale entry to schedule regeneration");
+    }
+    expect(messages).toEqual([]);
+    await scheduledRender();
+    expect(messages).toEqual([
+      'Route "/posts/[slug]": `connection()` can\'t be called inside `"use cache"` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    ]);
   });
 
   // app/shots/[id]/page.tsx is force-static with revalidate = 3600;

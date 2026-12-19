@@ -70,6 +70,7 @@ import {
   hasDraftModeCookieHeader,
   getHeadersContext,
   replaceHeadersContext,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
 import { completeAppRouteHandlerResponse } from "./app-route-handler-execution.js";
 import { buildAppRouteMissIsrCacheControl } from "./isr-decision.js";
@@ -237,10 +238,30 @@ function beginMetadataRouteCacheability(route: MetadataRuntimeRoute): void {
     replaceHeadersContext(staticContext);
   }
   beginRouteCacheability("app-route", metadataRouteCacheabilityPattern(route));
+  // The route cache-scope errors name, as Next.js names the route's work store.
+  const functions = getMetadataRouteFunctions(route);
+  const generatesIds =
+    route.type === "sitemap"
+      ? functions.generateSitemaps !== null
+      : functions.generateImageMetadata !== null;
+  setRequestRoutePattern(metadataRouteWorkStoreRoute(route, generatesIds));
 }
 
 function metadataRouteCacheabilityPattern(route: MetadataRuntimeRoute): string {
   return route.patternParts ? `/${route.patternParts.join("/")}` : route.servedUrl;
+}
+
+/**
+ * The route Next.js names a metadata route's work store, and so its errors.
+ * A route whose generateSitemaps or generateImageMetadata makes ids is served
+ * as a route handler below the metadata route's page: /sitemap.xml as
+ * /sitemap/[__metadata_id__]
+ * (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
+ */
+function metadataRouteWorkStoreRoute(route: MetadataRuntimeRoute, generatesIds: boolean): string {
+  const pattern = metadataRouteCacheabilityPattern(route);
+  if (!generatesIds) return pattern;
+  return `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`;
 }
 
 function getMetadataRouteFunctions(route: MetadataRuntimeRoute): MetadataRouteFunctions {
@@ -388,13 +409,7 @@ function runMetadataRouteGenerator<T>(
     pattern,
     route.routeSegments ?? [],
     fn,
-    // Next.js serves a route whose generateSitemaps or generateImageMetadata
-    // makes ids as a route handler below the metadata route's page, which its
-    // errors name: /sitemap.xml as /sitemap/[__metadata_id__]
-    // (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
-    generatesIds
-      ? `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`
-      : pattern,
+    metadataRouteWorkStoreRoute(route, generatesIds),
   );
 }
 

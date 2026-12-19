@@ -25,6 +25,7 @@ import {
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { connection } from "../packages/vinext/src/shims/server.js";
 import { createWorkerCacheabilityAdmissionContext } from "../packages/vinext/src/server/cacheability-request.js";
 import {
   CACHEABILITY_REQUEST_STATE,
@@ -1897,6 +1898,61 @@ describe("handleMetadataRouteRequest", () => {
     expect(receivedPrimitiveId).toBe("0");
     expect(response?.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
     expect(await response?.text()).toContain("https://example.com/products/0");
+  });
+
+  it("names the metadata route in cache-scope errors, as Next.js names its work store", async () => {
+    // Next.js: use-cache-messages.ts, with the route a metadata route's work
+    // store gets from normalizeMetadataPageToRoute (get-metadata-route.ts).
+    const connectInCache = registerCachedFunction(async () => {
+      await connection();
+      return "connected";
+    }, "test:metadata-route-connection");
+    const messages: string[] = [];
+    const readConnection = async () => {
+      messages.push(
+        await connectInCache().then(
+          () => "stored",
+          (error: Error) => error.message,
+        ),
+      );
+      return [{ url: "https://example.com/" }];
+    };
+    const plain = {
+      type: "sitemap",
+      isDynamic: true,
+      filePath: "/tmp/app/blog/sitemap.ts",
+      routePrefix: "/blog",
+      routeSegments: ["blog"],
+      servedUrl: "/blog/sitemap.xml",
+      contentType: "application/xml",
+      module: { default: readConnection },
+    } satisfies MetadataFileRoute;
+    const generated = {
+      ...plain,
+      filePath: "/tmp/app/products/sitemap.ts",
+      routePrefix: "/products",
+      routeSegments: ["products"],
+      servedUrl: "/products/sitemap.xml",
+      module: { generateSitemaps: () => [{ id: 0 }], default: readConnection },
+    } satisfies MetadataFileRoute;
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      for (const cleanPathname of ["/blog/sitemap.xml", "/products/sitemap/0.xml"]) {
+        const response = await handleMetadataRouteRequest({
+          metadataRoutes: [plain, generated],
+          cleanPathname,
+          makeThenableParams,
+        });
+        expect(response?.status).toBe(200);
+      }
+    });
+
+    const message = (route: string) =>
+      `Route "${route}": \`connection()\` can't be called inside \`"use cache"\` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache`;
+    expect(messages).toEqual([
+      message("/blog/sitemap.xml"),
+      message("/products/sitemap/[__metadata_id__]"),
+    ]);
   });
 
   it("throws when matched static metadata route data is missing", async () => {

@@ -448,13 +448,17 @@ describe("createAppRscHandler", () => {
           routeHandler: { GET: () => new Response("route") },
         });
         const setNavigationContext = vi.fn();
+        const { getCacheScopeRoute } =
+          await import("../packages/vinext/src/shims/internal/headers-state.js");
         let renderContext: unknown = null;
+        let handlerCacheScopeRoute: string | undefined;
         const handler = createHandler({
           configHeaders: [
             ...cacheableConfigHeaders,
             { source: "/:path*", headers: [{ key: "Set-Cookie", value: "config=1" }] },
           ],
           async dispatchMatchedRouteHandler({ renderNotFound }) {
+            handlerCacheScopeRoute = getCacheScopeRoute();
             // Dispatch marks the 404 it rebuilds as a routing-level miss.
             return markRouteMissResponse(await renderNotFound());
           },
@@ -464,6 +468,8 @@ describe("createAppRscHandler", () => {
             const { getCurrentRootParams } =
               await import("../packages/vinext/src/shims/root-params.js");
             renderContext = {
+              // Cache-scope errors in the 404 tree don't name the rejected handler.
+              cacheScopeRoute: getCacheScopeRoute(),
               navigationParams: setNavigationContext.mock.lastCall?.[0].params,
               rootParams: getCurrentRootParams(),
             };
@@ -491,7 +497,12 @@ describe("createAppRscHandler", () => {
         // Traced as the unmatched route, not the rejected route handler.
         expect(tracedRoute).toBe("/404");
         expect(await response.text()).toBe("rendered not found");
-        expect(renderContext).toEqual({ navigationParams: {}, rootParams: {} });
+        expect(handlerCacheScopeRoute).toBe("/[slug]");
+        expect(renderContext).toEqual({
+          cacheScopeRoute: undefined,
+          navigationParams: {},
+          rootParams: {},
+        });
       },
     );
 
