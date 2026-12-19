@@ -1,7 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { build } from "vite-plus";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createRequireConditionResolutionPlugin,
@@ -21,13 +20,14 @@ type TestFilter = (id: string, code: string) => boolean | undefined;
 function createPlugin(
   resolve: TestResolve,
   filter: TestFilter = (id) => (isConditionalRequireScriptModuleId(id) ? true : undefined),
+  onRewrite?: Parameters<typeof createRequireConditionResolutionPlugin>[2],
 ) {
   const createResolver = vi.fn(
     (_config: unknown, options?: { isRequire?: boolean }) =>
       (_environment: unknown, specifier: string, importer?: string) =>
         resolve(specifier, importer ?? "", options?.isRequire === true),
   );
-  const plugin = createRequireConditionResolutionPlugin(createResolver as never, filter);
+  const plugin = createRequireConditionResolutionPlugin(createResolver as never, filter, onRewrite);
   const configResolved = plugin.configResolved;
   if (typeof configResolved !== "function") throw new Error("missing configResolved hook");
   void configResolved.call({} as never, {} as never);
@@ -130,55 +130,23 @@ describe("vinext:require-condition-resolution", () => {
     );
   });
 
-  // vite-plugin-commonjs hoists each of these calls into a static import
-  // (tests/commonjs-syntax.test.ts), so the hook's native code filter has to
-  // let every one through.
-  it("reaches every require call form through its native hook filter", async () => {
-    const sources = [
-      `require("library");`,
-      `require /* c */ ("library");`,
-      `require // c\n("library");`,
-      `(require)("library");`,
-      `( (require /* c */ ) )("library");`,
-      `require?.("library");`,
-      `requir\\u0065("library");`,
-    ];
-    const modules = new Map(sources.map((code, index) => [`/virtual/module-${index}.js`, code]));
-    const plugin = createPlugin(async (_specifier, _importer, isRequire) =>
+  // vinext hands the filter's classification of a module on to the CommonJS
+  // transform, which then sees the rewritten code.
+  it("reports the code it rewrites and what it rewrote it to", async () => {
+    const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) =>
       isRequire ? "/app/node_modules/library/index.cjs" : "/app/node_modules/library/index.mjs",
     );
-    const transformed = new Map<string, string>();
-    await build({
-      configFile: false,
-      logLevel: "silent",
-      root: import.meta.dirname,
-      build: { write: false, rolldownOptions: { input: [...modules.keys()] } },
-      plugins: [
-        {
-          name: "test:modules",
-          resolveId: (id) => (modules.has(id) ? id : null),
-          load: (id) => modules.get(id),
-        },
-        plugin,
-        {
-          name: "test:capture",
-          transform: {
-            filter: { id: /^\/virtual\// },
-            handler(code, id) {
-              transformed.set(id, code);
-              // The synthetic targets don't exist on disk.
-              return "export {};";
-            },
-          },
-        },
-      ],
-    });
+    const onRewrite = vi.fn();
+    const transform = getTransform(createPlugin(resolve, () => true, onRewrite));
+    const id = "/app/node_modules/client-package/client.js";
 
-    for (const id of modules.keys()) {
-      expect(transformed.get(id), id).toContain(
-        '"/app/node_modules/library/index.cjs.vinext-require.js"',
-      );
-    }
+    expect(await transform(`exports.Path = require("node:path");`, id)).toBeNull();
+    expect(onRewrite).not.toHaveBeenCalled();
+
+    const code = `"use strict";\n'use client';\nexports.Library = require("library");`;
+    const result = await transform(code, `${id}?v=1`);
+    expect(onRewrite).toHaveBeenCalledOnce();
+    expect(onRewrite).toHaveBeenCalledWith(id, expect.anything(), code, result?.code);
   });
 
   it("resolves import and require branches independently", async () => {

@@ -1,5 +1,5 @@
 import { parseSync, type ESTree } from "vite";
-import { scriptParserLanguage, TRIVIA_PATTERN, walkAst } from "./ast-utils.js";
+import { scriptParserLanguage, walkAst } from "./ast-utils.js";
 
 // `require` as a whole identifier followed, through closing parentheses, by a
 // call, an optional call, or a comment before either.
@@ -11,13 +11,6 @@ const COMMONJS_REQUIRE_CALL_RE = /(?<![\w$])require(?![\w$])[\s)]*(?:\/[*/]|\(|\
 const COMMONJS_MEMBER_BASE_RE =
   /(?<![\w$]|(?<!\.)\.)(?:module|exports)(?![\w$])[\s)]*(?:\/[*/]|\??\.|\[)/;
 
-// `defineProperty` called, through comments, on the identifier `exports`: the
-// export getter vinext declares for a client module (`module.exports` already
-// matches the member pattern above).
-const COMMONJS_EXPORTS_DEFINE_PROPERTY_RE = new RegExp(
-  String.raw`defineProperty${TRIVIA_PATTERN}*\(${TRIVIA_PATTERN}*exports(?![\w$])`,
-);
-
 /**
  * Conservative source-level superset of what vite-plugin-commonjs rewrites,
  * as a transform `filter.code.include` list (a module matches when any
@@ -25,26 +18,15 @@ const COMMONJS_EXPORTS_DEFINE_PROPERTY_RE = new RegExp(
  *
  * Its analyzer only acts on calls whose callee is the identifier `require` and
  * on assignments to a member of the identifiers `module` / `exports`, and the
- * transform returns nothing when neither is present. A client module's export
- * getters also count: vinext declares them to it with such an assignment
- * ({@link declareCommonJsGetterExports}). Text inside strings or comments can
- * produce false positives (the module is then analyzed as before), and
- * identifiers written with unicode escapes are never ruled out.
+ * transform returns nothing when neither is present. Text inside strings or
+ * comments can produce false positives (the module is then analyzed as
+ * before), and identifiers written with unicode escapes are never ruled out.
  */
 export const COMMONJS_SYNTAX_CODE_FILTER = [
   COMMONJS_REQUIRE_CALL_RE,
   "\\u",
   COMMONJS_MEMBER_BASE_RE,
-  COMMONJS_EXPORTS_DEFINE_PROPERTY_RE,
 ];
-
-/**
- * The `require()` part of {@link COMMONJS_SYNTAX_CODE_FILTER}: a conservative
- * source-level superset of the `require` calls vite-plugin-commonjs hoists into
- * static imports (`require /* c *\/ (…)`, `(require)(…)` and `require?.(…)`
- * included), for transforms that act on those calls before it.
- */
-export const COMMONJS_REQUIRE_CODE_FILTER = [COMMONJS_REQUIRE_CALL_RE, "\\u"];
 
 /** Whether `code` passes {@link COMMONJS_SYNTAX_CODE_FILTER}. */
 export function mayContainCommonJsSyntax(code: string): boolean {

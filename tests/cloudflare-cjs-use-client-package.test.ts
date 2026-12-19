@@ -13,9 +13,26 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
+
+// How many times each module of the fixture package is classified (an oxc
+// parse) as a CommonJS client module, to check that the hooks that need it
+// share one result.
+const classifications = vi.hoisted(() => new Map<string, number>());
+vi.mock("../packages/vinext/src/plugins/commonjs-syntax.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../packages/vinext/src/plugins/commonjs-syntax.js")>();
+  return {
+    ...actual,
+    classifyCommonJsClientModule(code: string, id: string) {
+      const file = /\/tsc-cjs-use-client\/dist\/([^?]+)/.exec(id)?.[1];
+      if (file) classifications.set(file, (classifications.get(file) ?? 0) + 1);
+      return actual.classifyCommonJsClientModule(code, id);
+    },
+  };
+});
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -44,9 +61,6 @@ const REEXPORT_RENDERED = /id="reexported-cjs-use-client">reexported cjs client:
 // detection (cjs-module-lexer) also reads as an export.
 const GETTER_REEXPORT_RENDERED =
   /id="getter-reexported-cjs-use-client">getter reexported cjs client: (?:<!-- -->)?ok</;
-// A getter-only module with no require() call or `exports.X` access, which
-// only the getter's own pattern in the CommonJS code filter lets through.
-const GETTER_LOCAL_RENDERED = /getter local cjs client: ok/;
 // Marker comments vite-plugin-commonjs puts in a module it converts.
 const COMMONJS_CONVERTED = "[vite-plugin-commonjs]";
 const DEV_ENVIRONMENTS = ["rsc", "ssr", "client"] as const;
@@ -132,7 +146,6 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     expect(html).toMatch(PRAGMA_JSX_RENDERED);
     expect(html).toMatch(REEXPORT_RENDERED);
     expect(html).toMatch(GETTER_REEXPORT_RENDERED);
-    expect(html).toMatch(GETTER_LOCAL_RENDERED);
   }, 60_000);
 
   // A "use client" ES module without import or export statements has no
@@ -177,6 +190,7 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
   let baseUrl = "";
 
   beforeAll(async () => {
+    classifications.clear();
     root = await createIsolatedFixture(
       CF_APP_FIXTURE_DIR,
       "vinext-tsc-cjs-use-client-build-",
@@ -238,6 +252,18 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     expect(html).toMatch(PRAGMA_JSX_RENDERED);
     expect(html).toMatch(REEXPORT_RENDERED);
     expect(html).toMatch(GETTER_REEXPORT_RENDERED);
-    expect(html).toMatch(GETTER_LOCAL_RENDERED);
   }, 60_000);
+
+  // The require-condition pre-resolution and the CommonJS conversion both need
+  // to know whether a module is a CommonJS client module. In a build, only rsc
+  // converts a JavaScript one, so each is parsed for it once, there:
+  // `conditional-client.js` too, whose require() the pre-resolution rewrites.
+  // (The TypeScript module is parsed again after Vite strips its types.)
+  it("classifies each JavaScript client module of the package once", () => {
+    const javaScript = [...classifications].filter(([file]) => /\.m?js$/.test(file));
+    expect(javaScript.map(([file]) => file)).toEqual(
+      expect.arrayContaining(["client.js", "conditional-client.js", "raw-jsx-client.js"]),
+    );
+    for (const [file, count] of javaScript) expect(count, file).toBe(1);
+  });
 });

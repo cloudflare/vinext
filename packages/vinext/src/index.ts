@@ -27,6 +27,7 @@ import {
   isTypeOnlyImport,
   parseModuleRecord,
   parseProgram,
+  scriptParserLanguage,
   TRIVIA_PATTERN,
   type ModuleRecord,
 } from "./plugins/ast-utils.js";
@@ -2948,16 +2949,57 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     ) {
       return null;
     }
-    const module = classifyCommonJsClientModule(code, id);
+    const convertsCommonJs = environment.mode === "dev" || environment.name === "rsc";
+    // Only TypeScript can have erased module syntax, so a JavaScript module is
+    // never converted in a build's ssr or client environment: skip its parse.
+    if (!convertsCommonJs) {
+      const lang = scriptParserLanguage(id);
+      if (lang !== "ts" && lang !== "tsx") return null;
+    }
+    const module = classifyClientModuleOnce(environment, code, id);
     return module?.kind === "erased-module-syntax" ||
-      (module?.kind === "commonjs" && (environment.mode === "dev" || environment.name === "rsc"))
+      (module?.kind === "commonjs" && convertsCommonJs)
       ? module
       : null;
+  }
+  // Classifying is an oxc parse, and both the require-condition pre-resolution
+  // and the CommonJS wrapper need it for the same module: the first to classify
+  // it in an environment keeps the result for the code it classified, and the
+  // pre-resolution moves it to its rewrite, which changes only require
+  // specifiers. Any other plugin's change in between (Vite compiling JSX in a
+  // `.jsx` file) makes the wrapper classify the new code itself. One entry per
+  // environment and module, replaced as the module changes.
+  const classifiedClientModules = new Map<
+    string,
+    { code: string; module: CommonJsClientModule | null }
+  >();
+  const classifiedClientModuleKey = (environment: Environment, id: string) =>
+    `${environment.name}\0${toSlash(stripViteModuleQuery(id))}`;
+  function classifyClientModuleOnce(
+    environment: Environment,
+    code: string,
+    id: string,
+  ): CommonJsClientModule | null {
+    const key = classifiedClientModuleKey(environment, id);
+    const classified = classifiedClientModules.get(key);
+    if (classified?.code === code) return classified.module;
+    const module = classifyCommonJsClientModule(code, id);
+    classifiedClientModules.set(key, { code, module });
+    return module;
   }
   // vite-plugin-commonjs converts these modules, so the require-condition
   // pre-resolution has to see them too.
   const requireConditionCommonJsFilter = (id: string, code: string, environment: Environment) =>
     clientReferenceCommonJsModule(environment, code, id) !== null || commonjsTransformFilter(id);
+  const moveClientModuleClassification = (
+    id: string,
+    environment: Environment,
+    code: string,
+    rewritten: string,
+  ) => {
+    const classified = classifiedClientModules.get(classifiedClientModuleKey(environment, id));
+    if (classified?.code === code) classified.code = rewritten;
+  };
 
   // vite-plugin-commonjs calls its user filter synchronously, before its first
   // async boundary, but the filter itself receives only an id. Bridge the
@@ -3514,7 +3556,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // turns literal require() calls into static imports. Runs after
     // `vinext:jsx-in-js`, whose compiled JSX in a CommonJS module require()s
     // the JSX runtime, which may be a package with its own `require` branch.
-    createRequireConditionResolutionPlugin(createIdResolver, requireConditionCommonJsFilter),
+    createRequireConditionResolutionPlugin(
+      createIdResolver,
+      requireConditionCommonJsFilter,
+      moveClientModuleClassification,
+    ),
     // Runs after `vinext:jsx-in-js` so JSX in plain `.js` files has already
     // been compiled: `vite:react-compiler` infers the source language from the
     // file extension and cannot parse JSX inside a `.js` file.

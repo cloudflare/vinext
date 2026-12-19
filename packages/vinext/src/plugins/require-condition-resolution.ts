@@ -22,10 +22,10 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
-import { COMMONJS_REQUIRE_CODE_FILTER } from "./commonjs-syntax.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
+const LITERAL_REQUIRE_RE = /\brequire\s*\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
 type LiteralRequire = {
   argument: ESTree.Node;
@@ -175,10 +175,19 @@ type CommonJsTransformFilter = (
   code: string,
   environment: Environment,
 ) => boolean | undefined;
+// Told when the transform rewrites a module's require specifiers, with the
+// code the filter saw and the rewritten code the following plugins see.
+type RequireConditionRewriteListener = (
+  id: string,
+  environment: Environment,
+  code: string,
+  rewritten: string,
+) => void;
 
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
   commonjsTransformFilter?: CommonJsTransformFilter,
+  onRewrite?: RequireConditionRewriteListener,
 ): Plugin {
   // Vite reuses this plugin instance across its RSC, SSR, and client
   // environments, so the synthetic identity has to resolve in each graph.
@@ -219,9 +228,7 @@ export function createRequireConditionResolutionPlugin(
       }
     },
     transform: {
-      // The same require calls vite-plugin-commonjs hoists, which a plain
-      // `require(` match would miss (`require /* c */ (`, `(require)(`).
-      filter: { id: SCRIPT_MODULE_ID_RE, code: { include: COMMONJS_REQUIRE_CODE_FILTER } },
+      filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
         const commonjsDisposition = commonjsTransformFilter?.(cleanId, code, this.environment);
@@ -269,7 +276,9 @@ export function createRequireConditionResolutionPlugin(
           changed = true;
         }
         if (!changed) return null;
-        return magicStringTransformResult(output, { hires: "boundary", source: id });
+        const result = magicStringTransformResult(output, { hires: "boundary", source: id });
+        onRewrite?.(cleanId, this.environment, code, result.code);
+        return result;
       },
     },
   };

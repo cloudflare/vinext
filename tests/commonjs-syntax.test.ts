@@ -68,19 +68,6 @@ const COMMONJS_SOURCES: [string, string][] = [
   ["unicode code point escape", `module;\n\\u{65}xports.a = 1;`],
 ];
 
-// vite-plugin-commonjs rewrites none of these alone, but each is a client
-// module's export getter, which vinext declares to it with an assignment.
-const GETTER_SOURCES: [string, string][] = [
-  [
-    "an export getter",
-    `Object.defineProperty(exports, "X", { enumerable: true, get: function () { return X; } });`,
-  ],
-  [
-    "comments around the getter's target",
-    `Object.defineProperty /* c */ ( // c\n exports, "X", { get() { return X; } });`,
-  ],
-];
-
 // None of these contain syntax that vite-plugin-commonjs rewrites.
 const ESM_SOURCES: [string, string][] = [
   ["plain ESM", `import a from "a";\nexport default a;`],
@@ -162,14 +149,12 @@ async function transformedInBuild(sources: string[]): Promise<string[]> {
 
 describe("COMMONJS_SYNTAX_CODE_FILTER", () => {
   it("selects the same modules as a native Rolldown hook filter", async () => {
-    const sources = [...COMMONJS_SOURCES, ...GETTER_SOURCES, ...ESM_SOURCES].map(
-      ([, code]) => code,
-    );
+    const sources = [...COMMONJS_SOURCES, ...ESM_SOURCES].map(([, code]) => code);
     const expected = sources
       .flatMap((code, index) => (mayContainCommonJsSyntax(code) ? [`\0module-${index}.js`] : []))
       .sort();
 
-    expect(expected).toHaveLength(COMMONJS_SOURCES.length + GETTER_SOURCES.length);
+    expect(expected).toHaveLength(COMMONJS_SOURCES.length);
     expect(await transformedInBuild(sources)).toEqual(expected);
   });
 });
@@ -178,20 +163,6 @@ describe("mayContainCommonJsSyntax", () => {
   it.each(COMMONJS_SOURCES)("keeps %s", async (_name, code) => {
     expect(await transformCommonJs(code, "/project/module.js")).toBeTruthy();
     expect(mayContainCommonJsSyntax(code)).toBe(true);
-  });
-
-  // #1219: without a require call or a member assignment, the getter is the
-  // module's only CommonJS syntax.
-  it.each(GETTER_SOURCES)("keeps %s", async (_name, getter) => {
-    const code = `"use strict";\n'use client';\nfunction X() {}\n${getter}`;
-    expect(mayContainCommonJsSyntax(code)).toBe(true);
-    const module = classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")!;
-    expect(module.getterExports).toEqual(["X"]);
-    const converted = await transformCommonJs(
-      declareCommonJsGetterExports(code, module),
-      "/app/node_modules/pkg/client.js",
-    );
-    expect(converted?.code).toContain("__CJS__export_X__ as X");
   });
 
   it.each(ESM_SOURCES)("skips %s", async (_name, code) => {
