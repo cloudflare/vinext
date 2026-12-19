@@ -628,7 +628,7 @@ function withRouteMissCacheControl(
       markAppRscResponseConfigHeadersApplied(unmarkedResponse);
     }
   }
-  return withUnmatchedRouteCacheControl(unmarkedResponse);
+  return withRenderedUnmatchedRouteCacheControl(unmarkedResponse);
 }
 
 type DispatchMatchedPageOptions<TRoute> = {
@@ -1179,6 +1179,19 @@ const unmatchedRouteResponses = new WeakSet<Response>();
 function withUnmatchedRouteCacheControl(response: Response): Response {
   const markedResponse = withNeverCacheControl(response);
   unmatchedRouteResponses.add(markedResponse);
+  return markedResponse;
+}
+
+// Next.js renders an unmatched route's 404 document or RSC payload through
+// base-server.ts `pipe()`, whose development branch sends `no-store` over
+// router-server.ts's never-cache policy. A plain-text 404 router-server.ts
+// answers before any render keeps that policy.
+const renderedUnmatchedRouteResponses = new WeakSet<Response>();
+
+/** Send an unmatched route's rendered 404, as {@link withUnmatchedRouteCacheControl}. */
+function withRenderedUnmatchedRouteCacheControl(response: Response): Response {
+  const markedResponse = withUnmatchedRouteCacheControl(response);
+  renderedUnmatchedRouteResponses.add(markedResponse);
   return markedResponse;
 }
 
@@ -3325,7 +3338,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           scriptNonce: scriptNonce ?? null,
         });
         // As in Next.js, an unmatched route's 404 is never cached.
-        return withUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
+        return withRenderedUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
       }
 
       const renderedNotFoundResponse = await traceAppPageRender("/404", "render", () =>
@@ -3340,7 +3353,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       if (renderedNotFoundResponse) {
         // The root layout can redirect() during this render.
         return markAppRscApplicationResponse(
-          withUnmatchedRouteCacheControl(renderedNotFoundResponse),
+          withRenderedUnmatchedRouteCacheControl(renderedNotFoundResponse),
         );
       }
 
@@ -4006,6 +4019,9 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
             requestContext: preMiddlewareRequestContext,
           });
           if (serverActionResponses.has(response)) return withServerActionCacheControl(response);
+          if (options.isDev && renderedUnmatchedRouteResponses.has(response)) {
+            return withDevPageCacheControl(response);
+          }
           if (interceptionResponseUncacheable || unmatchedRouteResponses.has(response)) {
             return withNeverCacheControl(response);
           }

@@ -416,6 +416,8 @@ describe("createAppRscHandler", () => {
       },
     ])("sends the $name with the never-cache policy", async ({ renderNotFound, url }) => {
       const handler = createHandler({
+        // Production's never-cache policy; dev renders the 404 with no-store.
+        isDev: false,
         configHeaders: cacheableConfigHeaders,
         configRewrites: {
           beforeFiles: [
@@ -431,6 +433,30 @@ describe("createAppRscHandler", () => {
 
       expect(response.status).toBe(404);
       expect(response.headers.get("cache-control")).toBe(NEVER_CACHE);
+      await response.text();
+    });
+
+    // Next.js renders the 404 through base-server.ts `pipe()`, whose
+    // development branch sends `no-store`, also over a config Cache-Control.
+    // A 404 answered without a render keeps the never-cache policy.
+    it.each([
+      {
+        name: "rendered not-found page",
+        renderNotFound: async () => new Response("rendered not found", { status: 404 }),
+        cacheControl: "no-store",
+      },
+      { name: "plain fallback", renderNotFound: async () => null, cacheControl: NEVER_CACHE },
+    ])("sends the $name with $cacheControl in development", async (testCase) => {
+      const handler = createHandler({
+        isDev: true,
+        configHeaders: cacheableConfigHeaders,
+        renderNotFound: testCase.renderNotFound,
+      });
+
+      const response = await handler(new Request("https://example.test/docs/missing"), null);
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("cache-control")).toBe(testCase.cacheControl);
       await response.text();
     });
 
@@ -450,6 +476,8 @@ describe("createAppRscHandler", () => {
         const setNavigationContext = vi.fn();
         let renderContext: unknown = null;
         const handler = createHandler({
+          // Production's never-cache policy; dev renders the 404 with no-store.
+          isDev: false,
           configHeaders: [
             ...cacheableConfigHeaders,
             { source: "/:path*", headers: [{ key: "Set-Cookie", value: "config=1" }] },
@@ -537,6 +565,8 @@ describe("createAppRscHandler", () => {
 
     it("sends a staged not-found page with the never-cache policy", async () => {
       const handler = createHandler({
+        // Production's never-cache policy; dev renders the 404 with no-store.
+        isDev: false,
         configHeaders: cacheableConfigHeaders,
         renderNotFound: async () => new Response("styled-not-found", { status: 404 }),
       });
@@ -5976,6 +6006,8 @@ describe("createAppRscHandler", () => {
       const renderNotFound = vi.fn(async () => new Response("not found", { status: 404 }));
       const dispatchMatchedPage = vi.fn(async () => new Response("page"));
       const handler = createHandler({
+        // Production's never-cache policy; dev renders the 404 with no-store.
+        isDev: false,
         configHeaders,
         configRewrites: unclaimedFallbackRewrites,
         dispatchMatchedPage,
@@ -6503,6 +6535,8 @@ describe("createAppRscHandler", () => {
 
     it("keeps the never-cache policy of the page render's not-found over config headers", async () => {
       const handler = createHandler({
+        // Production's never-cache policy; dev renders the 404 with no-store.
+        isDev: false,
         configHeaders,
         dispatchMatchedPage: async () =>
           new Response("not found", {
@@ -6564,6 +6598,8 @@ describe("createAppRscHandler", () => {
 
     it("applies config headers once to a staged page render's not-found", async () => {
       const handler = createHandler({
+        // Production's never-cache policy; dev renders the 404 with no-store.
+        isDev: false,
         configHeaders: [
           {
             source: "/products/:slug",
@@ -8781,7 +8817,8 @@ describe("createAppRscHandler", () => {
         async () =>
           new Response("stage", { headers: { "Cache-Control": "public, s-maxage=3600" } }),
       );
-      const handler = createHandler({ configHeaders: [], ...overrides });
+      // Response stages only run in production, with its never-cache policies.
+      const handler = createHandler({ isDev: false, configHeaders: [], ...overrides });
       const headers = createRscRequestHeaders({ interceptionContext });
       const rscUrl = await createRscRequestUrl(pathname, headers);
       const response = await handler(

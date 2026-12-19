@@ -2016,11 +2016,17 @@ async function renderErrorPage(
     requestPathname?: string;
     /** Original Pages route that produced this development-only notFound render. */
     notFoundSrcPage?: string;
-    /** Cache-Control written after error-page and custom App initial props run. */
+    /**
+     * Cache-Control written after error-page and custom App initial props run,
+     * by default the development document policy.
+     */
     cacheControl?: string;
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
+  // Next.js renders error documents through base-server.ts `pipe()`, whose
+  // development branch sends `no-store` over renderError()'s own policy.
+  const cacheControl = context.cacheControl ?? DEV_PAGES_CACHE_CONTROL;
   const matcher = fileMatcher ?? createValidFileMatcher();
   // Try specific status page first, then _error, then fallback
   const candidates = statusCode === 404 ? ["404", "_error"] : ["_error"];
@@ -2281,9 +2287,7 @@ async function renderErrorPage(
               : undefined,
           crossOrigin: context.crossOrigin,
           preserveExistingContentType: statusCode === 404,
-          extraHeaders: context.cacheControl
-            ? { "Cache-Control": context.cacheControl }
-            : undefined,
+          extraHeaders: { "Cache-Control": cacheControl },
         });
       } else {
         const bodyHtml = await tracePagesDocument(errorPage, () =>
@@ -2326,7 +2330,7 @@ async function renderErrorPage(
           ),
           protectedAssetMarker,
         );
-        if (context.cacheControl) res.setHeader("Cache-Control", context.cacheControl);
+        res.setHeader("Cache-Control", cacheControl);
         res.writeHead(
           statusCode,
           statusCode === 404 && res.hasHeader("Content-Type")
@@ -2358,11 +2362,11 @@ async function renderErrorPage(
     defaultResponse.headers.forEach((value, key) => {
       headers[key] = value;
     });
-    if (context.cacheControl) headers["cache-control"] = context.cacheControl;
+    headers["cache-control"] = cacheControl;
     res.writeHead(defaultResponse.status, headers);
     res.end(await defaultResponse.text());
     return;
   }
-  res.writeHead(statusCode, { "Content-Type": "text/plain" });
+  res.writeHead(statusCode, { "Content-Type": "text/plain", "Cache-Control": cacheControl });
   res.end(`${statusCode} - Internal Server Error`);
 }

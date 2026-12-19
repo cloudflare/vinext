@@ -61,6 +61,24 @@ describe("dev Cache-Control (Pages Router)", () => {
       TIMEOUT,
     );
   }
+
+  // Next.js renders error documents through the same base-server.ts `pipe()`,
+  // whose development branch sends `no-store` over renderError()'s policy.
+  for (const [route, status] of [
+    ["/does-not-exist", 404],
+    ["/gssp-throw", 500],
+  ] as const) {
+    it(
+      `sends no-store for the ${status} document of ${route}`,
+      async () => {
+        const res = await fetch(`${baseUrl}${route}`);
+        await res.text();
+        expect(res.status).toBe(status);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+      },
+      TIMEOUT,
+    );
+  }
 });
 
 describe("dev Cache-Control (App Router)", () => {
@@ -100,6 +118,50 @@ describe("dev Cache-Control (App Router)", () => {
       TIMEOUT,
     );
   }
+
+  // Next.js renders an unmatched route's 404, and a `dynamicParams = false`
+  // miss, through base-server.ts `pipe()`, whose development branch sends
+  // `no-store` over router-server.ts's never-cache policy.
+  for (const route of ["/does-not-exist", "/encoded-parity/static/unlisted"]) {
+    it(
+      `sends no-store for the ${route} 404 document`,
+      async () => {
+        const res = await fetch(`${baseUrl}${route}`, { redirect: "manual" });
+        await res.text();
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+      },
+      TIMEOUT,
+    );
+
+    it(
+      `sends no-store for the ${route} 404 RSC response`,
+      async () => {
+        const res = await fetchRsc(baseUrl, route, { redirect: "manual" });
+        await res.arrayBuffer();
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+      },
+      TIMEOUT,
+    );
+  }
+
+  // router-server.ts answers a subresource's 404 in plain text before any
+  // render, so it keeps the never-cache policy in development too.
+  it(
+    "keeps the never-cache policy on a subresource's plain-text 404",
+    async () => {
+      const res = await fetch(`${baseUrl}/does-not-exist.png`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      await res.text();
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    },
+    TIMEOUT,
+  );
 
   // Next.js keeps development assets revalidatable, so the browser answers a
   // page load with a conditional request and reuses the stored body on 304.
