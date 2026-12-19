@@ -345,6 +345,11 @@ import {
   createGoogleFontsPlugin,
   createLocalFontsPlugin,
 } from "./plugins/fonts.js";
+import {
+  createFontCssPlugin,
+  createFontCssStore,
+  FONT_CSS_MODULE_ID_RE,
+} from "./plugins/font-css.js";
 import { computeClientRuntimeMetadata } from "./utils/client-runtime-metadata.js";
 import {
   VINEXT_CLIENT_ENTRY_MANIFEST,
@@ -2519,6 +2524,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let fontOwnerRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
   let fontOwnerGlobalNotFoundFiles: string[] = [];
   const fontOwnerKeys = new Set<string>();
+  // The CSS modules of the App Router's server font calls — see src/plugins/font-css.ts
+  const fontCss = { store: createFontCssStore() };
   const serverEntryKindsByEnvironment = new Map<string, Set<string>>();
   const serverRuntimeOutputDirs = new Set<string>();
 
@@ -6673,7 +6680,11 @@ export const loadServerActionClient = ${
 
       transform: {
         filter: {
-          id: /\.(?:css|scss|sass|less|styl|stylus)(?:\?|$)/i,
+          id: {
+            include: /\.(?:css|scss|sass|less|styl|stylus)(?:\?|$)/i,
+            // A font CSS module names the files its preloads import.
+            exclude: FONT_CSS_MODULE_ID_RE,
+          },
           code: "url(",
         },
         handler(code, id) {
@@ -9660,9 +9671,10 @@ export const loadServerActionClient = ${
       ownerKeys: fontOwnerKeys,
     }),
     // Google Fonts import rewrite + self-hosting — see src/plugins/fonts.ts
-    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir),
+    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir, fontCss),
     // Local font path resolution — see src/plugins/fonts.ts
-    createLocalFontsPlugin(_shimsDir),
+    createLocalFontsPlugin(_shimsDir, fontCss),
+    createFontCssPlugin(fontCss.store),
     // Barrel import optimization:
     // Rewrites `import { Slot } from "radix-ui"` → `import * as Slot from "@radix-ui/react-slot"`
     // for packages listed in optimizePackageImports or DEFAULT_OPTIMIZE_PACKAGES.
@@ -10559,6 +10571,7 @@ export const loadServerActionClient = ${
         getRoutelessFiles: () => clientReferenceRoutelessFiles,
         getGlobalNotFoundFiles: () => fontOwnerGlobalNotFoundFiles,
         ownerKeys: fontOwnerKeys,
+        fontCssStore: fontCss.store,
       }),
     );
     plugins.push(createScanBuildCssPlugin());

@@ -33,6 +33,12 @@ export type FontOwnerManifest = {
    * 404, which skips the root layouts (Next.js' `/_global-not-found` entry).
    */
   globalNotFound: string[];
+  /**
+   * The hrefs of each server owner's font stylesheet, its CSS module (see
+   * `plugins/font-css.ts`), by owner key. A render links those of the owners
+   * it carries, whatever modules the server has run.
+   */
+  stylesheets?: Record<string, string[]>;
 };
 
 type FontNavigationOwners = { route?: string[]; intercepts?: Record<string, string[]> };

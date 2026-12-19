@@ -145,6 +145,20 @@ describe("renderVinextBuiltUrl", () => {
     ).toBe("/_next/static/test-image.png?dpl=dpl_123");
   });
 
+  it("names font files in stylesheets with the deployment ID", () => {
+    // Next.js adds `?dpl=` to next/font file URLs and CSS `url()`s:
+    // packages/next/src/build/webpack/loaders/next-font-loader/index.ts
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/media/geist.B1a2C3d4.woff2",
+        "",
+        "dpl_123",
+        "css",
+        "layout.tsx.__vinext_font.css",
+      ),
+    ).toBe("/_next/static/media/geist.B1a2C3d4.woff2?dpl=dpl_123");
+  });
+
   it("combines path asset prefixes and deployment IDs", () => {
     expect(renderVinextBuiltUrl("cdn/_next/static/chunk.js", "/cdn", "dpl_123")).toBe(
       "/cdn/_next/static/chunk.js?dpl=dpl_123",
