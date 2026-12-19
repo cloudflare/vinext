@@ -1459,11 +1459,15 @@ export function createFontOwnerPlugin(options: {
           // A member read with a key that isn't a static name
           // (`fonts[name]`), which may name any loader of the proxy.
           let dynamicMember = false;
+          // The proxy read through syntax-only wrappers too (`(fonts).Inter`),
+          // which `vinext:google-fonts` leaves to the runtime (`cssModuleCall`).
+          const object =
+            callee.type === "MemberExpression" ? unwrapExpression(callee.object) : null;
           if (callee.type === "Identifier") {
             local = callee.name;
             google = loaderLocals.get(local);
-          } else if (callee.type === "MemberExpression" && callee.object.type === "Identifier") {
-            local = callee.object.name;
+          } else if (callee.type === "MemberExpression" && object?.type === "Identifier") {
+            local = object.name;
             // `fonts.Inter` and `fonts["Inter"]` name the same member; the
             // font transforms rewrite only the first, so a computed call stays
             // with the runtime (`cssModuleCall` below).
@@ -1490,7 +1494,10 @@ export function createFontOwnerPlugin(options: {
           const cssModuleCall = google
             ? transformedLocals.has(local!) &&
               node.callee === callee &&
-              !(callee.type === "MemberExpression" && callee.computed) &&
+              !(
+                callee.type === "MemberExpression" &&
+                (callee.computed || callee.object !== object)
+              ) &&
               node.arguments[0]?.type === "ObjectExpression" &&
               extractStaticValue(node.arguments[0]) !== undefined
             : callee.type === "Identifier" &&

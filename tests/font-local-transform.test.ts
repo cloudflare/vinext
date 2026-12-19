@@ -1239,6 +1239,8 @@ describe("vinext:font-owner plugin", () => {
     expect(runtimeOwner([...statics, `const a = (Inter)({ variable: "--a" });`])).toBe(true);
     expect(runtimeOwner([...statics, `const a = Inter(({ variable: "--a" }));`])).toBe(true);
     expect(runtimeOwner([...statics, `const a = (fonts.Inter)({});`, ...proxy])).toBe(true);
+    expect(runtimeOwner([...statics, `const a = (fonts).Inter({});`, ...proxy])).toBe(true);
+    expect(runtimeOwner([...statics, `const a = (fonts)["Inter"]();`, ...proxy])).toBe(true);
     expect(runtimeOwner([...statics, `const a = (localFont)(({ src: "./a.woff2" }));`])).toBe(
       false,
     );
@@ -1252,12 +1254,22 @@ describe("vinext:font-owner plugin", () => {
       `const a = (Inter)({ variable: "--a" });`,
       `const b = Inter(({ variable: "--b" }));`,
       `const c = (localFont)(({ src: "./c.woff2" }));`,
+      `import * as fonts from "next/font/google";`,
+      `import * as local from "next/font/local";`,
+      `const d = (fonts).Roboto({ variable: "--d" });`,
+      `const e = (fonts)["Roboto_Mono"]();`,
+      `const f = (local).default({ src: "./f.woff2" });`,
     ].join("\n");
     const result = transform(code, "/project/app/layout.tsx");
     const owner = `_vinextOwner: "app/layout.tsx", `;
     expect(result.code).toContain(`const a = (Inter)({${owner} variable: "--a" });`);
     expect(result.code).toContain(`const b = Inter(({${owner} variable: "--b" }));`);
     expect(result.code).toContain(`const c = (localFont)(({${owner} src: "./c.woff2" }));`);
+    expect(result.code).toContain(`const d = (fonts).Roboto({${owner} variable: "--d" });`);
+    expect(result.code).toContain(
+      `const e = (fonts)["Roboto_Mono"](({ _vinextOwner: "app/layout.tsx" }));`,
+    );
+    expect(result.code).toContain(`const f = (local).default({${owner} src: "./f.woff2" });`);
   });
 
   // The runtime loads a computed member of the proxy like `fonts.Roboto`, so
