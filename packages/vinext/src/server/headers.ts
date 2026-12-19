@@ -137,6 +137,12 @@ export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 
 /**
+ * Prerender-only marker naming the Route Handler pattern that produced the
+ * response, so a static export writes only the handler's own body.
+ */
+export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.

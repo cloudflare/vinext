@@ -33,6 +33,7 @@ import {
   classifyPagesRoute,
   classifyAppRoute,
   classifyAppRouteHandler,
+  extractExportConstBoolean,
   getAppRouteRenderEntryPath,
 } from "./report.js";
 import {
@@ -64,6 +65,7 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
@@ -602,6 +604,21 @@ function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean
 function isExportableRouteHandler(routePath: string): boolean {
   const { hasGet, staticGenerationEnabled } = classifyAppRouteHandler(routePath);
   return hasGet && staticGenerationEnabled;
+}
+
+/**
+ * Next.js fails a static export when a dynamic route sets `dynamicParams =
+ * true`. For a Route Handler, only the route file's own config counts.
+ * Ported from Next.js: packages/next/src/build/static-paths/app.ts
+ * (buildAppStaticPaths) and build/segment-config/app/app-segments.ts
+ * (collectAppRouteSegments).
+ */
+function routeHandlerSetsDynamicParams(routePath: string): boolean {
+  try {
+    return extractExportConstBoolean(fs.readFileSync(routePath, "utf8"), "dynamicParams") === true;
+  } catch {
+    return false;
+  }
 }
 
 /** Map of route patterns to generateStaticParams functions (or null/undefined). */
@@ -1747,6 +1764,21 @@ export async function prerenderApp({
 
       if (!renderEntryPath && !exportsRouteHandler) continue;
 
+      if (
+        exportsRouteHandler &&
+        route.isDynamic &&
+        route.routePath !== null &&
+        routeHandlerSetsDynamicParams(route.routePath)
+      ) {
+        results.push({
+          route: route.pattern,
+          status: "error",
+          error:
+            '"dynamicParams: true" cannot be used with "output: export". See more info here: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
+        });
+        continue;
+      }
+
       // Use static analysis classification, but note its limitations for dynamic URLs:
       // classifyAppRoute() returns 'ssr' for dynamic URLs with no explicit config,
       // meaning "unknown — could have generateStaticParams". We must check
@@ -2156,7 +2188,14 @@ export async function prerenderApp({
               fatal: true,
             };
           }
+          // Next.js's export calls the handler directly, past next.config
+          // redirects and rewrites. This render goes through the router, so
+          // write only what this route's handler answered; another answer
+          // leaves the handler unwritten, as before Route Handlers exported.
+          const answeredByHandler =
+            response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) === routePattern;
           if (
+            !answeredByHandler ||
             (response.status >= 400 && response.status !== 404) ||
             readPrerenderCacheLifeHeader(response.headers)?.revalidate === 0
           ) {

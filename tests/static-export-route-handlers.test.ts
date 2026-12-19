@@ -19,6 +19,10 @@ import { createIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export");
 const ERROR_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export-route-error");
+const DYNAMIC_PARAMS_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/static-export-route-dynamic-params",
+);
 const BASE_PATH_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/static-export-route-base-path",
@@ -97,7 +101,9 @@ describe("static export: Route Handlers", () => {
     "/api/redirect-after-headers",
     // Reads a header only when its body stream is pulled.
     "/api/stream-headers",
-  ])("writes no file for %s, which reads request data", async (route) => {
+    // Calls redirect() only when its body stream is pulled.
+    "/api/stream-redirect",
+  ])("writes no file for %s, which is dynamic", async (route) => {
     await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
       status: "skipped",
@@ -140,6 +146,23 @@ describe("static export: a Route Handler that throws", () => {
   }, 240_000);
 });
 
+describe("static export: a dynamic Route Handler with dynamicParams = true", () => {
+  let root = "";
+
+  afterAll(async () => {
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  // Ported from Next.js: packages/next/src/build/static-paths/app.ts (buildAppStaticPaths)
+  it("fails the export", async () => {
+    root = await build(DYNAMIC_PARAMS_FIXTURE_DIR, "vinext-static-export-route-dynamic-params-");
+    await expect(runPrerender({ root })).rejects.toThrow(
+      '/api/items/:id: "dynamicParams: true" cannot be used with "output: export"',
+    );
+    await expect(fs.access(path.join(root, "dist/client/api/items/first"))).rejects.toThrow();
+  }, 240_000);
+});
+
 describe("static export: root Route Handler under basePath", () => {
   let root = "";
   let result: PrerenderResult | null = null;
@@ -166,4 +189,18 @@ describe("static export: root Route Handler under basePath", () => {
       router: "route",
     });
   });
+
+  // The render goes through the router, so a next.config redirect or rewrite
+  // answers instead of the handler. Its answer isn't written under the
+  // handler's filename; the handler is left out of the export.
+  it.each(["/api/redirected", "/api/rewritten"])(
+    "writes no other route's answer for %s",
+    async (route) => {
+      await expect(fs.access(path.join(root, "dist/client/docs", route))).rejects.toThrow();
+      expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
+        status: "skipped",
+        reason: "dynamic",
+      });
+    },
+  );
 });

@@ -33,7 +33,10 @@ import {
 } from "./app-route-handler-policy.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
-import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
+import {
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+} from "./headers.js";
 import {
   applyRouteHandlerMiddlewareContext,
   applyRouteHandlerRevalidateHeader,
@@ -357,6 +360,9 @@ async function executeAppRouteHandlerImpl(
 ): Promise<Response> {
   const previousHeadersPhase = options.setHeadersAccessPhase("route-handler");
   let cleanupDeferredToBody = false;
+  // Set once a build prerender starts reading the handler's body: redirect()
+  // or notFound() thrown from then on comes from the body stream.
+  let prerenderReadingBody = false;
   const middlewareMergeOptions = {
     appendResponseLink:
       options.handler.runtime === "edge" || options.handler.runtime === "experimental-edge",
@@ -447,6 +453,7 @@ async function executeAppRouteHandlerImpl(
       copyLinkHeaderProvenance(response.headers, bodiless.headers);
       response = bodiless;
     }
+    prerenderReadingBody = prerenderReadsBody;
     if (
       (!isBuildPrerender() || prerenderReadsBody) &&
       shouldCompleteAppRouteHandlerResponse({
@@ -686,10 +693,16 @@ async function executeAppRouteHandlerImpl(
         dynamicUsedInHandler ||
         requestCacheabilityVeto,
       );
-    if (applyNeverCache || markPrerenderDynamic) {
+    if (applyNeverCache || isBuildPrerender()) {
       const headers = new Headers(finalized.headers);
       if (applyNeverCache) applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
       if (markPrerenderDynamic) applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+      // Next.js's export calls the handler directly, so next.config redirects
+      // and rewrites never replace its body. Name the handler that answered,
+      // so the build can tell its response from a custom route's.
+      if (isBuildPrerender()) {
+        headers.set(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER, options.routePattern);
+      }
       finalized = new Response(finalized.body, {
         headers,
         status: finalized.status,
@@ -735,10 +748,17 @@ async function executeAppRouteHandlerImpl(
     if (specialError) {
       // As on the normal path, a static export writes nothing for a handler
       // that read request data before it redirected or called notFound().
+      // Nor when the body threw it while the build read it: Next.js's
+      // exportAppRoute treats a router error from `response.blob()` as
+      // dynamic usage.
+      // Ported from Next.js: packages/next/src/export/routes/app-route.ts
       const markSpecialResponse = (specialResponse: Response): Response => {
-        if (!dynamicUsedBeforeSpecialError || !isBuildPrerender()) return specialResponse;
+        if (!isBuildPrerender()) return specialResponse;
         const headers = new Headers(specialResponse.headers);
-        applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+        headers.set(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER, options.routePattern);
+        if (dynamicUsedBeforeSpecialError || prerenderReadingBody) {
+          applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+        }
         return new Response(specialResponse.body, {
           headers,
           status: specialResponse.status,
