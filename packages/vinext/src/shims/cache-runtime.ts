@@ -627,19 +627,21 @@ type PrivateCacheOutcome<TResult> =
   | { error: unknown; life: CacheLifeConfig | undefined };
 
 /**
- * Hand a retained private result's metadata to the enclosing cache scope, like
- * Next.js's `serveJoinedCacheEntry` for a completed invocation: a private
- * parent that reuses it then records the tags, root params and life its first
- * execution would have. At the top level, the request already got them from
- * that first execution.
+ * Hand a joined or retained private result's metadata to the caller's own
+ * scope, like Next.js's `serveJoinedCacheEntry`: a private parent that reuses
+ * it then records the tags, root params and life its own execution would
+ * have. At the top level its life still reaches the request, since the
+ * invocation that produced it may have run inside a parent whose explicit
+ * `cacheLife()` overrode it.
  */
 function replayPrivateCacheMetadata(entry: PrivateCacheEntry<unknown>): void {
   const parentCtx = cacheContextStorage.getStore();
-  if (!parentCtx) return;
-  for (const tag of entry.tags) {
-    if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+  if (parentCtx) {
+    for (const tag of entry.tags) {
+      if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+    }
+    propagateRootParamNamesToParent(entry.readRootParamNames);
   }
-  propagateRootParamNamesToParent(entry.readRootParamNames);
   if (entry.life) propagateCacheLife(parentCtx, entry.life);
 }
 
@@ -1173,11 +1175,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         if (privateSlot !== undefined) {
           const outcome = await privateSlot;
           if ("error" in outcome) {
-            // A failed invocation still hands its life to the enclosing cache
-            // (runCachedFunctionWithContext's `finally`), so a private parent
-            // that joined it records the life its own execution would have.
-            const parentCtx = cacheContextStorage.getStore();
-            if (parentCtx && outcome.life) propagateCacheLife(parentCtx, outcome.life);
+            // A failed invocation still hands its life to the enclosing scope
+            // (runCachedFunctionWithContext's `finally`), so a joiner records
+            // the life its own execution would have: in its private parent, or
+            // at the top level in the request.
+            if (outcome.life) {
+              propagateCacheLife(cacheContextStorage.getStore(), outcome.life);
+            }
             throw outcome.error;
           }
           const privateHit = outcome.entry;

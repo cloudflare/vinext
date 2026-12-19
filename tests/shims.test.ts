@@ -9033,6 +9033,52 @@ describe('"use cache" runtime', () => {
     expect(b.nestedRevalidate).toEqual([60]);
   });
 
+  for (const fails of [false, true]) {
+    it(`hands a ${fails ? "failed" : "completed"} nested private invocation's life to a top-level joiner's request`, async () => {
+      const { registerCachedFunction, clearPrivateCache } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { cacheLife, _peekRequestScopedCacheLife, _runWithCacheState } =
+        await import("../packages/vinext/src/shims/cache.js");
+      clearPrivateCache();
+
+      let childRuns = 0;
+      const child = registerCachedFunction(
+        async () => {
+          childRuns++;
+          cacheLife({ stale: 30, revalidate: 60, expire: 120 });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          if (fails) throw new Error("child failed");
+          return "child";
+        },
+        `test:private-nested-leader-child:${fails}`,
+        "private",
+      );
+      // The parent's explicit life overrides the child's, so the child's life
+      // reaches the request only through the top-level call.
+      const parent = registerCachedFunction(
+        async () => {
+          cacheLife({ stale: 3000, revalidate: 6000, expire: 12000 });
+          return child().catch(() => "caught");
+        },
+        `test:private-nested-leader-parent:${fails}`,
+        "private",
+      );
+
+      await _runWithCacheState(async () => {
+        await Promise.all([
+          parent(),
+          // Starts once the parent's child call leads, then joins it.
+          (async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return child().catch(() => "caught");
+          })(),
+        ]);
+        expect(childRuns).toBe(1);
+        expect(_peekRequestScopedCacheLife()).toEqual({ stale: 30, revalidate: 60, expire: 120 });
+      });
+    });
+  }
+
   it("private variant suspends prerendering before user code", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
