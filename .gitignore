@@ -72,3 +72,4 @@ next-env.d.ts
 # (normally cleaned up in afterEach; ignore so a crashed run can't commit them).
 __lint_rule_fixtures__-*
 .vitest/
+!tests/fixtures/app-codemod-comment-transpile-packages/node_modules/
