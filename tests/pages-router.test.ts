@@ -1708,10 +1708,11 @@ describe("Pages Router integration", () => {
     expect(data.status).toBe(404);
     expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await data.text()).toBe("Not Found");
-    // Not a page data request either way, so the JSON keeps the /404 status.
+    // Not a page data request either way, so it keeps the /404 status, with
+    // the matched path Next.js sets before that status (base-server.ts).
     const documentData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`);
     expect(documentData.status).toBe(404);
-    expect(documentData.headers.get("content-type")).toContain("application/json");
+    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
@@ -9690,10 +9691,11 @@ describe("Production server middleware (Pages Router)", () => {
     expect(data.status).toBe(404);
     expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await data.text()).toBe("Not Found");
-    // Not a page data request either way, so the JSON keeps the /404 status.
+    // Not a page data request either way, so it keeps the /404 status, with
+    // the matched path Next.js sets before that status (base-server.ts).
     const documentData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`);
     expect(documentData.status).toBe(404);
-    expect(documentData.headers.get("content-type")).toContain("application/json");
+    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.

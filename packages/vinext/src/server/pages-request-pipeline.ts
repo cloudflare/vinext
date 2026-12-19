@@ -1447,10 +1447,13 @@ export async function runPagesRequest(
         defaultContentType: "application/json",
       };
     }
+    // Next.js sets the matched path before a direct /404 render's status turns
+    // 404 (base-server.ts), so that 404 doesn't drop it.
     if (
       (isDataReq || isDataRequest) &&
       renderPageMatch &&
-      (middlewareStatus ?? response.status) === 200
+      (middlewareStatus ?? (renderPageMatch.route.pattern === "/404" ? 200 : response.status)) ===
+        200
     ) {
       matchedPathHeaders["x-nextjs-matched-path"] = matchedPathnameForRoute(
         renderPageMatch?.route.pattern,

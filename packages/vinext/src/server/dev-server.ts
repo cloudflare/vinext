@@ -1646,7 +1646,9 @@ export function createSSRHandler(
             dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
           }
-          if (dataStatusCode === 200) {
+          // Next.js sets this before a direct /404 render's status turns 404
+          // (base-server.ts), so the forced 404 above doesn't drop it.
+          if ((statusCode ?? 200) === 200) {
             const matchedPathname = `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`;
             dataHeaders["x-nextjs-matched-path"] = matchedPathname;
           }
