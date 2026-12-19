@@ -2,22 +2,32 @@
 // (vercel/next.js#97166). `headers()` must be a live view of the incoming
 // request: writes a proxy makes to `request.headers` show through it, while
 // internal headers stay hidden from it on read.
+//
+// Next.js runs every Proxy with a request store built from its NextRequest
+// (server/web/adapter.ts), whichever router the app uses, so the same proxy
+// runs against an App Router and a Pages Router fixture.
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
 
-const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-proxy-headers-live-view");
+const FIXTURES = [
+  { name: "App Router", dir: "app-proxy-headers-live-view" },
+  { name: "Pages Router", dir: "pages-proxy-headers-live-view" },
+];
 
-describe("proxy-headers-live-view (App Router dev)", () => {
+describe.each(FIXTURES)("proxy-headers-live-view ($name dev)", ({ dir }) => {
   let fixtureRoot = "";
   let server: ViteDevServer | undefined;
   let baseUrl = "";
 
   beforeAll(async () => {
-    fixtureRoot = await createIsolatedFixture(FIXTURE_DIR, "vinext-proxy-headers-live-view-");
-    ({ server, baseUrl } = await startFixtureServer(fixtureRoot, { appRouter: true }));
+    fixtureRoot = await createIsolatedFixture(
+      path.resolve(import.meta.dirname, "./fixtures", dir),
+      `vinext-${dir}-`,
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot, { appDir: fixtureRoot }));
   }, 120_000);
 
   afterAll(async () => {

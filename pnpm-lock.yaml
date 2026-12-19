@@ -2401,6 +2401,8 @@ importers:
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
 
+  tests/fixtures/pages-proxy-headers-live-view: {}
+
   tests/fixtures/pages-route-url-query: {}
 
   tests/fixtures/pages-router-nitro:

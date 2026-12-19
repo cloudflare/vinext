@@ -1034,7 +1034,13 @@ export function headers(): Promise<Headers> & Headers {
   // began, like the cookies below.
   const privateScope = getPrivateUseCacheScope();
   const headersContext = state.headersContext;
-  if (!headersContext && !privateScope?.requestHeaders) {
+  // Inside middleware, Next.js builds the request store from the NextRequest,
+  // whichever router the app uses, so `headers()` reads through to the headers
+  // middleware itself receives, even without a request headers context.
+  const middlewareRequestHeaders = getMiddlewareRequestHeaders();
+  const readsPrivateScope =
+    privateScope !== null && (privateScope.requestHeaders !== undefined || headersContext !== null);
+  if (!headersContext && !readsPrivateScope && !middlewareRequestHeaders) {
     return _decorateRejectedRequestApiPromise<Headers>(
       new Error(
         "headers() can only be called from a Server Component, Route Handler, " +
@@ -1053,11 +1059,8 @@ export function headers(): Promise<Headers> & Headers {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
 
-  // Inside middleware, Next.js builds the request store from the NextRequest,
-  // so `headers()` reads through to the headers middleware itself receives.
-  const middlewareRequestHeaders = privateScope ? undefined : getMiddlewareRequestHeaders();
-  const readonlyHeaders = privateScope
-    ? _getPrivateScopeHeaders(headersContext, privateScope)
+  const readonlyHeaders = readsPrivateScope
+    ? _getPrivateScopeHeaders(headersContext, privateScope!)
     : middlewareRequestHeaders
       ? _getMiddlewareReadonlyHeaders(middlewareRequestHeaders)
       : _getReadonlyHeaders(headersContext!);
