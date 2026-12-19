@@ -76,9 +76,61 @@ describe("initial hydration cache publication", () => {
 
     publication.commit();
     publication.publish(() => invalidate);
-    publication.invalidate();
-    publication.invalidate();
+    publication.detach();
+    publication.detach();
 
     expect(invalidate).toHaveBeenCalledOnce();
+  });
+
+  it("republishes the candidate when StrictMode replays the BrowserRoot effect", () => {
+    const publication = createHydrationCachePublication();
+    const firstInvalidate = vi.fn();
+    const secondInvalidate = vi.fn();
+    const publish = vi
+      .fn()
+      .mockReturnValueOnce(firstInvalidate)
+      .mockReturnValueOnce(secondInvalidate);
+
+    publication.commit();
+    publication.publish(publish);
+    publication.complete();
+    // Development StrictMode: layout effect cleanup, then setup again.
+    publication.detach();
+    publication.commit();
+
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(firstInvalidate).toHaveBeenCalledOnce();
+    expect(secondInvalidate).not.toHaveBeenCalled();
+
+    // A completed hydration still keeps its candidate for a later root error.
+    publication.fail();
+    expect(secondInvalidate).not.toHaveBeenCalled();
+
+    // A real unmount withdraws the republished candidate.
+    publication.detach();
+    expect(secondInvalidate).toHaveBeenCalledOnce();
+  });
+
+  it("publishes a candidate that arrives after a StrictMode replay", () => {
+    const publication = createHydrationCachePublication();
+    const publish = vi.fn(() => vi.fn());
+
+    publication.commit();
+    publication.detach();
+    publication.commit();
+    publication.publish(publish);
+
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it("does not publish a candidate that arrives after the BrowserRoot unmounts", () => {
+    const publication = createHydrationCachePublication();
+    const publish = vi.fn(() => vi.fn());
+
+    publication.commit();
+    publication.detach();
+    publication.publish(publish);
+
+    expect(publish).not.toHaveBeenCalled();
   });
 });

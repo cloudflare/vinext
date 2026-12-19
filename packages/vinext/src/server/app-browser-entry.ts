@@ -1613,7 +1613,7 @@ function BrowserRoot({
     browserRouterStateHasEverCommitted = true;
     hydrationCachePublication.commit();
     return () => {
-      hydrationCachePublication.invalidate();
+      hydrationCachePublication.detach();
       if (mpaNavigationTree === currentMpaNavigationTree) {
         mpaNavigationTree = null;
       }
