@@ -9,14 +9,12 @@ import type { ViteDevServer } from "vite-plus";
 import { startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-cjs-dependency");
-// The same pages beside an app/ directory, with the fixture as the root, so
-// they resolve the same node_modules. plugin-rsc is loaded there.
+// The issue's packages in Pages routes beside an app/ directory, with the
+// fixture as the root, so they resolve the same node_modules. plugin-rsc is
+// loaded there and converts CommonJS in the `ssr` environment, as on main.
 const HYBRID_DIR = path.join(FIXTURE_DIR, "hybrid");
 
-describe.each([
-  { app: "a Pages-only app", appDir: undefined },
-  { app: "a hybrid app", appDir: HYBRID_DIR },
-])("Pages Router dev SSR with a CommonJS dependency in $app (#585)", ({ appDir }) => {
+describe("Pages Router dev SSR with a CommonJS dependency in a Pages-only app (#585)", () => {
   let server: ViteDevServer;
   let baseUrl: string;
   let status: number;
@@ -24,7 +22,6 @@ describe.each([
 
   beforeAll(async () => {
     ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
-      appDir,
       prependPlugins: [
         {
           // These packages require `import-only`, which has no `require`
@@ -48,17 +45,6 @@ describe.each([
   afterAll(async () => {
     await server?.close();
   });
-
-  // The first App Router request compiles the rsc environment.
-  it.runIf(appDir)(
-    "serves the App Router beside the Pages Router",
-    async () => {
-      const res = await fetch(`${baseUrl}/app-route`);
-      expect(res.status).toBe(200);
-      expect(await res.text()).toContain('<p id="app-route">app route</p>');
-    },
-    60_000,
-  );
 
   it("renders a page importing a module.exports package", () => {
     expect(html).not.toContain("module is not defined");
@@ -85,6 +71,12 @@ describe.each([
   it("default-imports the whole module.exports object, even with a default key", () => {
     expect(html).toMatch(
       /<p id="nested-default">nested default: (<!-- -->)?\{&quot;default&quot;:&quot;nested&quot;,&quot;named&quot;:true\}<\/p>/,
+    );
+  });
+
+  it("default-imports the default of a module marked __esModule, as Next.js does", () => {
+    expect(html).toMatch(
+      /<p id="es-module-default">es module default: (<!-- -->)?compiled default(<!-- -->)? (<!-- -->)?named<\/p>/,
     );
   });
 
@@ -154,16 +146,11 @@ describe.each([
     );
   });
 
-  // Not in the hybrid app: a Pages page that fails to load fails its App
-  // Router routes too in dev, so it has only the index page.
-  it.skipIf(appDir)(
-    "fails a require of a package with only an import condition, as Node does",
-    async () => {
-      const res = await fetch(`${baseUrl}/import-only`);
-      expect(res.status).toBe(500);
-      expect(await res.text()).not.toContain('<p id="import-only">');
-    },
-  );
+  it("fails a require of a package with only an import condition, as Node does", async () => {
+    const res = await fetch(`${baseUrl}/import-only`);
+    expect(res.status).toBe(500);
+    expect(await res.text()).not.toContain('<p id="import-only">');
+  });
 
   it("lets a try around a require of an import-only package catch Node's error", () => {
     expect(html).toMatch(
@@ -247,6 +234,49 @@ describe.each([
   it("gives a require() back into a running module its partial exports, as Node does", () => {
     expect(html).toMatch(
       /<p id="cjs-cycle">cycle: (<!-- -->)?\{&quot;before&quot;:&quot;before&quot;,&quot;seenByB&quot;:&quot;before&quot;,&quot;fromB&quot;:&quot;before&quot;\}<\/p>/,
+    );
+  });
+});
+
+describe("Pages Router dev SSR with a CommonJS dependency in a hybrid app (#585)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+  let status: number;
+  let html: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appDir: HYBRID_DIR }));
+    const res = await fetch(`${baseUrl}/`);
+    status = res.status;
+    html = await res.text();
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  // The first App Router request compiles the rsc environment.
+  it("serves the App Router beside the Pages Router", async () => {
+    const res = await fetch(`${baseUrl}/app-route`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('<p id="app-route">app route</p>');
+  }, 60_000);
+
+  it("leaves the ssr environment's CommonJS dependencies to plugin-rsc", async () => {
+    const result = await server.environments.ssr.transformRequest(
+      path.join(FIXTURE_DIR, "node_modules/cjs-void-elements/index.js"),
+    );
+    expect(result?.code).toContain("__cjs_module_runner_transform");
+    expect(result?.code).not.toContain("vinext.commonjs-module-runner");
+  });
+
+  it("renders a page importing module.exports packages", () => {
+    expect(html).not.toContain("module is not defined");
+    expect(status).toBe(200);
+    expect(html).toMatch(/<p id="default-import">br is void: (<!-- -->)?true<\/p>/);
+    expect(html).toMatch(/<p id="named-import">hr is void: (<!-- -->)?true<\/p>/);
+    expect(html).toMatch(
+      /<p id="required-files">xml\(&lt;a\/&gt;\)(<!-- -->)? (<!-- -->)?true<\/p>/,
     );
   });
 });

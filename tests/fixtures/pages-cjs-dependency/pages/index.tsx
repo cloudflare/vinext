@@ -10,6 +10,7 @@ import memberExports, {
 } from "cjs-member-exports";
 import * as memberNamespace from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
+import esModuleDefault, { named as esModuleNamed } from "cjs-es-module";
 import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
 import { condition, file, requireOnly, localCondition, extensionless } from "cjs-require-condition";
@@ -51,6 +52,9 @@ export default function HomePage() {
         member exports: {member} {defined} {hidden} {String(memberExports.member === member)}
       </p>
       <p id="nested-default">nested default: {JSON.stringify(nestedDefault)}</p>
+      <p id="es-module-default">
+        es module default: {String(esModuleDefault)} {esModuleNamed}
+      </p>
       <p id="dirname">dirname: {directory}</p>
       <p id="suffixed-file">suffixed file: {suffixedFile}</p>
       <p id="lazy-require">

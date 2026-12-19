@@ -2958,15 +2958,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // runner, where `module`, `exports` and `require` don't exist. The App
   // Router's @vitejs/plugin-rsc converts CommonJS dependencies there;
   // Pages-only apps don't load it, so vinext:commonjs-module-runner converts
-  // them. In a hybrid app it converts them for the Pages routes too: in every
-  // server environment but `rsc`, ahead of plugin-rsc, whose transform skips
-  // the converted ESM. A synthetic `require`-condition target has the format
-  // of the file it loads (`isBundledCommonJsDependencyId` classifies that
-  // file), so a `require` condition pointing at an ES module stays ESM.
+  // them. Any app with an app/ directory loads plugin-rsc, which converts them
+  // in every server environment, the Pages routes' `ssr` one included, so
+  // those are left to it. A synthetic `require`-condition target has the
+  // format of the file it loads (`isBundledCommonJsDependencyId` classifies
+  // that file), so a `require` condition pointing at an ES module stays ESM.
   const convertsCommonJsInEnvironment = (environment: Environment): boolean =>
-    environment.mode === "dev" &&
-    runsOnModuleRunner(environment) &&
-    !(hasAppDir && (!hasPagesDir || environment.name === "rsc"));
+    !hasAppDir && environment.mode === "dev" && runsOnModuleRunner(environment);
   // It owns the synthetic `require`-condition targets of dependencies in the
   // environments it converts in. One it leaves unconverted is an ES module: by
   // its extension or package scope, or because it doesn't parse as CommonJS

@@ -84,6 +84,14 @@ const SSR_EXPORT_ALL_KEY: typeof ssrExportAllKey = "__vite_ssr_exportAll__";
 // make it thenable and the import would resolve to whatever `then` gives.
 const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "object" && e !== null) || typeof e === "function") && !Array.isArray(e) && !(e instanceof Promise)) for (const k of Object.getOwnPropertyNames(e)) if (k !== "then") Object.defineProperty(v, k, { enumerable: true, get: () => e[k] }); return v; })(module.exports)`;
 
+// The default export, as Next.js's bundlers give it to a page's default
+// import: `module.exports` itself, or its `default` when it is marked
+// `__esModule` and has one (a Babel- or TypeScript-compiled module). Ported
+// from Turbopack's `esmImport`, which calls `interopEsm(raw, ns,
+// raw.__esModule)` (turbopack-ecmascript-runtime, shared/runtime/runtime-utils.ts):
+// it keeps a `default` key, own or inherited, only for an `__esModule` module.
+const DEFAULT_EXPORT = `((e) => ((typeof e === "object" && e !== null) || typeof e === "function") && e.__esModule && "default" in e ? e.default : e)(module.exports)`;
+
 // The module also exports its whole `module.exports` under the name
 // `"module.exports"`, as Node's own namespace of a CommonJS module has it.
 // Node reserves that name, so a `module.exports` key of the same name isn't a
@@ -93,7 +101,7 @@ const moduleRunnerFooter = (moduleExportsBinding: string): string => `
 ;${moduleExportsBinding} = module.exports;
 ${SSR_EXPORT_ALL_KEY}(module.exports);
 ${SSR_EXPORT_ALL_KEY}(${OWN_PROPERTY_NAMES_VIEW});
-export default module.exports;
+export default ${DEFAULT_EXPORT};
 export { ${moduleExportsBinding} as "module.exports" };
 `;
 
@@ -122,8 +130,9 @@ const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
  * called with `this` as the exports object, as Node runs it. Every CommonJS
  * export form works (`module.exports = …`, `module.exports.x = …`,
  * `Object.defineProperty(exports, …)`, top-level `this.x = …`). The default
- * export is `module.exports` itself and its keys, enumerable or not, become
- * named exports, as in Node. `__filename` and `__dirname` are left to
+ * export is `module.exports` itself (its `default` when it is marked
+ * `__esModule`, as Next.js's bundlers give it) and its keys, enumerable or
+ * not, become named exports. `__filename` and `__dirname` are left to
  * `vinext:import-meta-url`.
  *
  * `require(x)` becomes `await import(x)` where it is evaluated outside any
