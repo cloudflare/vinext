@@ -9,7 +9,10 @@ import {
 import type { ExecutionContextLike } from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
-import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
+import {
+  _drainPendingRevalidations,
+  _peekRequestScopedCacheLife,
+} from "vinext/shims/cache-request-state";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
 import {
   applyCdnResponseHeaders,
@@ -696,7 +699,12 @@ async function executeAppRouteHandlerImpl(
         // Next.js's draftMode().enable()/disable() throws DynamicServerError
         // in a build prerender, even under force-static.
         // Ported from Next.js: packages/next/src/server/request/draft-mode.ts
-        handlerDraftCookie != null,
+        handlerDraftCookie != null ||
+        // An outermost "use cache" whose cacheLife has revalidate 0 lowers
+        // the route's collected revalidate to 0, which exportAppRoute
+        // reports as dynamic. Read after the body, which may have used it.
+        // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+        _peekRequestScopedCacheLife()?.revalidate === 0,
       );
     if (applyNeverCache || isBuildPrerender()) {
       const headers = new Headers(finalized.headers);

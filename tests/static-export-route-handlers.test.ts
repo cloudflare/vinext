@@ -125,6 +125,8 @@ describe("static export: Route Handlers", () => {
     "/api/stream-redirect",
     // Enables draft mode under force-static.
     "/api/draft-mode",
+    // Uses a "use cache" function with cacheLife({ revalidate: 0 }).
+    "/api/cache-life-zero",
   ])("writes no file for %s, which is dynamic", async (route) => {
     await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
