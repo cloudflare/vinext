@@ -8002,6 +8002,80 @@ describe("next/cache shim", () => {
     },
   );
 
+  // Like Next.js's `workStore.pendingRevalidates`, shared by background and foreground
+  // readers: an enclosing cache awaits the request's background refresh of the entry
+  // rather than running the callback again.
+  it("unstable_cache shares a request's background refresh with a later foreground read", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+
+    const memory = new MemoryCacheHandler();
+    const unstableCacheWrites: string[] = [];
+    setCacheHandler({
+      async get(key, ctx) {
+        if (!key.startsWith("unstable_cache:")) return memory.get(key, ctx);
+        return {
+          lastModified: Date.now() - 2_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: JSON.stringify({ v: "stale-value" }), url: key },
+            tags: [],
+            revalidate: 1,
+          },
+        };
+      },
+      async set(key, data, ctx) {
+        if (key.startsWith("unstable_cache:")) unstableCacheWrites.push(key);
+        else await memory.set(key, data, ctx);
+      },
+      async revalidateTag() {},
+    });
+
+    let callCount = 0;
+    const cached = unstable_cache(
+      async () => {
+        callCount++;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return "fresh-value";
+      },
+      ["background-then-foreground"],
+      { revalidate: 1 },
+    );
+    const readOuter = registerCachedFunction(
+      async () => `outer:${await cached()}`,
+      "test:background-then-foreground:outer",
+    );
+    const waitUntil: Promise<unknown>[] = [];
+
+    try {
+      const values = await runWithRequestContext(
+        createRequestContext({
+          unstableCacheRevalidation: "background",
+          executionContext: { waitUntil: (promise) => waitUntil.push(promise) },
+        }),
+        () =>
+          runInWorkStoreScope(async () => {
+            const direct = await cached();
+            return [direct, await readOuter()];
+          }),
+      );
+      await Promise.all(waitUntil);
+
+      expect(values).toEqual(["stale-value", "outer:fresh-value"]);
+      expect(callCount).toBe(1);
+      expect(unstableCacheWrites).toHaveLength(1);
+    } finally {
+      setCacheHandler(new MemoryCacheHandler());
+    }
+  });
+
   it("unstable_cache with no revalidate option caches indefinitely", async () => {
     const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
       await import("../packages/vinext/src/shims/cache.js");

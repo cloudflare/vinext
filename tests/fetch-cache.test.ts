@@ -1422,7 +1422,9 @@ describe("fetch cache shim", () => {
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
-  it("a failed foreground fetch refresh still passes the stale entry to the fallback write", async () => {
+  // Like Next.js's foreground revalidation (patch-fetch.ts, `isForegroundRevalidate`), a
+  // failed refetch of a stale entry rejects the fetch once: it isn't retried as a miss.
+  it("a failed foreground fetch refresh rejects without a retry or a write", async () => {
     await fetch("https://api.example.com/foreground-stale-retry", {
       next: { revalidate: 1 },
     });
@@ -1433,25 +1435,67 @@ describe("fetch cache shim", () => {
       entry.revalidateAt = Date.now() - 1000;
     }
     startNewFetchCacheScope();
-    const get = vi.spyOn(handler, "get");
     const set = vi.spyOn(handler, "set");
     fetchMock.mockRejectedValueOnce(new Error("upstream reset"));
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
     await runWithRequestContext(createRequestContext(), async () => {
       setRefreshStaleFetchesInForeground(true);
-      const res2 = await fetch("https://api.example.com/foreground-stale-retry", {
-        next: { revalidate: 1 },
-      });
-      expect((await res2.json()).count).toBe(2);
+      await expect(
+        fetch("https://api.example.com/foreground-stale-retry", {
+          next: { revalidate: 1 },
+        }),
+      ).rejects.toThrow("upstream reset");
     });
-    consoleError.mockRestore();
 
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    const staleEntry = await get.mock.results[0]?.value;
-    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  // Like Next.js's `workStore.pendingRevalidates`, a read that must refetch a stale entry
+  // first awaits the request's background refetch of it, rather than fetching it again.
+  it("a foreground fetch refresh shares the request's background refetch of the entry", async () => {
+    await fetch("https://api.example.com/background-then-foreground", {
+      next: { revalidate: 1 },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const set = vi.spyOn(handler, "set");
+    const waitUntil: Promise<unknown>[] = [];
+    // Keep the background refetch in flight until the foreground read has started.
+    let releaseRefetch!: () => void;
+    const refetchReleased = new Promise<void>((resolve) => (releaseRefetch = resolve));
+    fetchMock.mockImplementationOnce(async (input, init) => {
+      await refetchReleased;
+      return defaultFetchMockImplementation(input, init);
+    });
+
+    await runWithRequestContext(
+      createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
+      async () => {
+        const stale = await fetch("https://api.example.com/background-then-foreground", {
+          next: { revalidate: 1 },
+        });
+        expect((await stale.json()).count).toBe(1);
+        setRefreshStaleFetchesInForeground(true);
+        const freshResponse = fetch("https://api.example.com/background-then-foreground", {
+          next: { revalidate: 1 },
+        });
+        // Let the foreground read find the stale entry before the refetch finishes.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        releaseRefetch();
+        const fresh = await freshResponse;
+        expect((await fresh.json()).count).toBe(2);
+      },
+    );
+    await Promise.all(waitUntil);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(set).toHaveBeenCalledOnce();
-    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
   it("a miss passes the token its read was given to the write filling it", async () => {
