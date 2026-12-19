@@ -888,13 +888,14 @@ export function buildReportRows(options: {
       route.routePath,
       route.isDynamic,
     );
-    if (
-      (type === "unknown" && renderedRoutes.has(route.pattern)) ||
-      // Next.js prints a statically generated Route Handler as static (○).
-      (type === "api" && renderedRouteHandlers.has(route.pattern))
-    ) {
-      // Prerender confirmed this route is static.
+    if (type === "unknown" && renderedRoutes.has(route.pattern)) {
+      // Speculative prerender confirmed this route is static.
       rows.push({ pattern: route.pattern, type: "static", prerendered: true });
+    } else if (type === "api" && renderedRouteHandlers.has(route.pattern)) {
+      // Next.js prints a statically generated Route Handler as static (○).
+      // The export wrote it as a Route Handler, not by a speculative render,
+      // so it doesn't get the speculative-prerender note.
+      rows.push({ pattern: route.pattern, type: "static" });
     } else {
       rows.push({ pattern: route.pattern, type, revalidate });
     }
