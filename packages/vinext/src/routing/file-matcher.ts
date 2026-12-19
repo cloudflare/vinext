@@ -192,7 +192,7 @@ export function normalizeViteResolveExtensions(extensions: readonly string[]): s
  * (`pages_structure.rs` / `app_structure.rs`). vinext skips them where both
  * bundlers do, so an explicit `pageExtensions: ["d.ts"]` still routes them.
  */
-export function skipsDeclarationFiles(extensions: readonly string[]): boolean {
+function skipsDeclarationFiles(extensions: readonly string[]): boolean {
   return extensions.includes("ts");
 }
 
