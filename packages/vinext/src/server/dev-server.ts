@@ -1017,6 +1017,9 @@ export function createSSRHandler(
       isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
     });
     let isStaticPropsRender = false;
+    // The page's runtime, which an error page rendered for it keeps, as in
+    // Next.js's edge entry (`build/templates/edge-ssr.ts`).
+    let isEdgeRuntimeRender = false;
     const closeRequest = () => void closeAfterResponse(requestContext);
     res.on("finish", closeRequest);
     res.on("close", closeRequest);
@@ -1074,6 +1077,7 @@ export function createSSRHandler(
               DocumentComponent: (docModule?.default ?? null) as any,
             };
           });
+        isEdgeRuntimeRender = isEdgeRuntimePage(pageModule);
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";
@@ -1913,7 +1917,7 @@ export function createSSRHandler(
           server,
           runner,
           styleRegistry: await getStyleRegistry(),
-          isEdgeRuntime: isEdgeRuntimePage(pageModule),
+          isEdgeRuntime: isEdgeRuntimeRender,
           fontHeadHTML,
           assetHeadHTML,
           scripts: allScripts,
@@ -2034,7 +2038,7 @@ export function createSSRHandler(
             matcher,
             e instanceof Error ? e : new Error(String(e)),
             reactStrictMode,
-            errorPageContext,
+            { ...errorPageContext, isEdgeRuntime: isEdgeRuntimeRender },
           );
         } catch (fallbackErr) {
           // If error page itself fails, fall back to plain text.
@@ -2088,6 +2092,11 @@ async function renderErrorPage(
     notFoundSrcPage?: string;
     /** Cache-Control written after error-page and custom App initial props run. */
     cacheControl?: string;
+    /**
+     * Whether the page that threw runs on the edge runtime. Next.js renders
+     * its error page from the page's edge entry, so it keeps that runtime.
+     */
+    isEdgeRuntime?: boolean;
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
@@ -2121,6 +2130,7 @@ async function renderErrorPage(
             DocumentComponent: (docModule?.default ?? null) as any,
           };
         });
+      const errorIsEdgeRuntime = context.isEdgeRuntime ?? isEdgeRuntimePage(errorModule);
       candidateLoaded = true;
       const ErrorComponent = errorModule.default;
       if (!ErrorComponent) continue;
@@ -2322,7 +2332,7 @@ async function renderErrorPage(
           server,
           runner,
           styleRegistry,
-          isEdgeRuntime: isEdgeRuntimePage(errorModule),
+          isEdgeRuntime: errorIsEdgeRuntime,
           scriptNonce,
           fontHeadHTML: "",
           assetHeadHTML,
@@ -2370,9 +2380,7 @@ async function renderErrorPage(
         // default document returns them with the nonce, except on the edge
         // runtime, where Next.js doesn't call its `getInitialProps`.
         const stylesHTML =
-          styleRegistry?.flushStylesHTML(
-            isEdgeRuntimePage(errorModule) ? undefined : scriptNonce,
-          ) ?? "";
+          styleRegistry?.flushStylesHTML(errorIsEdgeRuntime ? undefined : scriptNonce) ?? "";
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
           markDocumentAssetPropsProtectedTags(assetHtml, protectedAssetMarker);

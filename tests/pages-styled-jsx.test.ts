@@ -218,6 +218,23 @@ describe.each(targetsFor(FIXTURE_DIR))(
       expect(head).toMatch(STYLED_JSX_RULE("p", "(?:blue|#00f)"));
     });
 
+    // Next.js renders the error page of a page that throws from that page's
+    // entry (`build/templates/edge-ssr.ts` on the edge runtime), so the error
+    // page's rules carry the nonce only for a Node.js page.
+    it("puts the error page's rules of a throwing Node.js page in the head with the CSP nonce", async () => {
+      const { status, html, head } = await render(target, "/node-throws", CSP_HEADERS);
+      expect(status).toBe(500);
+      expect(html).toContain("styled-jsx server error");
+      expect(head).toMatch(STYLED_JSX_RULE("h1", "firebrick", ' nonce="styled-jsx-nonce"'));
+    });
+
+    it("puts the error page's rules of a throwing edge page in the head without the CSP nonce", async () => {
+      const { status, html, head } = await render(target, "/edge-throws", CSP_HEADERS);
+      expect(status).toBe(500);
+      expect(html).toContain("styled-jsx server error");
+      expect(head).toMatch(STYLED_JSX_RULE("h1", "firebrick"));
+    });
+
     it("emits no styled-jsx styles for a page without them", async () => {
       // Render a styled-jsx page first, so its rules can't leak into the next render.
       await render(target, "/");

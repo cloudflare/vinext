@@ -427,6 +427,12 @@ type RenderPageOptions = {
   originalUrl?: string;
   renderErrorPageOnMiss?: boolean;
   __isInternalErrorRender?: boolean;
+  /**
+   * Whether the page whose error an internal error render shows runs on the
+   * edge runtime. Next.js renders that error page from the failing page's
+   * edge entry (`build/templates/edge-ssr.ts`), so it keeps the edge runtime.
+   */
+  __isEdgeRuntime?: boolean;
   __forcedRoute?: PageRoute;
   /** Source-page cache lifetime forwarded while rendering a notFound error page. */
   __notFoundRevalidateSeconds?: number | false;
@@ -748,6 +754,7 @@ export function createPagesPageHandler(
 
     const { route, params } = match;
     const pageModule = traceFindPageComponents(route.pattern, () => route.module);
+    const isEdgeRuntime = options?.__isEdgeRuntime ?? isEdgeRuntimePage(pageModule);
     const isStaticPropsRoute = typeof pageModule.getStaticProps === "function";
     const pagesReadiness = buildPagesReadinessNextData({
       pageModule,
@@ -1155,7 +1162,7 @@ export function createPagesPageHandler(
             },
             DocumentComponent,
             styleRegistry,
-            isEdgeRuntime: isEdgeRuntimePage(pageModule),
+            isEdgeRuntime,
             err: err instanceof Error ? err : undefined,
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,
@@ -1614,6 +1621,7 @@ export function createPagesPageHandler(
                   asPath: url,
                   renderErrorPageOnMiss: false,
                   __isInternalErrorRender: true,
+                  __isEdgeRuntime: isEdgeRuntime,
                   __forcedRoute: errorRoute,
                   err: e instanceof Error ? e : new Error(String(e)),
                 },
