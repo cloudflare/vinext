@@ -7,6 +7,7 @@ import * as React from "react";
 import {
   consumeAppRouterScrollIntent,
   getPendingAppRouterScrollIntent,
+  markAppRouterScrollIntentHeldForPage,
   markAppRouterScrollIntentRouteScrolled,
 } from "./app-router-scroll-state.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
@@ -180,9 +181,15 @@ function handlePotentialScroll(
     };
     const initialTargetState = getScrollTargetState(instance, viewportHeight, getScrollPaddingTop);
 
-    // An empty Fragment is not a scroll target. Leave the intent pending so
-    // the post-navigation fallback in next/navigation handles it.
+    // An empty Fragment is not a scroll target. Without a hash, leave the
+    // intent pending so the post-navigation fallback in next/navigation
+    // handles it. With a hash, this target is an ancestor of the suspended
+    // page (a leaf returned above): like Next.js, keep the hash pending for
+    // the page, away from that fallback.
     if (initialTargetState === "no-client-rects") {
+      if (hashFragment !== "") {
+        markAppRouterScrollIntentHeldForPage(intent, commitId);
+      }
       return;
     }
 

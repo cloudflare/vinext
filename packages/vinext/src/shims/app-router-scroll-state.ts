@@ -5,6 +5,11 @@ export type AppRouterScrollIntent = Readonly<{
   // The route has been scrolled into view while the hash target is still
   // pending: Next.js' `scrollRef.current === false` with `hashFragment` set.
   routeScrolled: boolean;
+  // A scroll target found nothing to measure (an empty loading fallback) while
+  // the page that may hold the hash target is still suspended. Like Next.js on
+  // `NoClientRects`, the hash stays pending for the page instead of going to
+  // the post-navigation fallback.
+  heldForPage: boolean;
 }>;
 
 // A scroll intent is staged by `navigateClientSide` (app-router-navigation.ts) before an
@@ -41,6 +46,7 @@ export function beginAppRouterScrollIntent(hash: string | null): AppRouterScroll
     hash,
     id: store.nextId,
     routeScrolled: false,
+    heldForPage: false,
   };
   store.pending = intent;
   return intent;
@@ -100,12 +106,10 @@ export function consumeAppRouterScrollIntent(
   return intent;
 }
 
-// An ancestor of a still-suspended page scrolled the route into view. Keep the
-// hash pending on the same intent until the page mounts, as Next.js keeps it
-// on its shared ScrollRef.
-export function markAppRouterScrollIntentRouteScrolled(
+function updatePendingAppRouterScrollIntent(
   expected: AppRouterScrollIntent | null | undefined,
   commitId: number,
+  update: Partial<Pick<AppRouterScrollIntent, "heldForPage" | "routeScrolled">>,
 ): boolean {
   if (expected === null || expected === undefined) return false;
   const store = getScrollIntentStore();
@@ -115,7 +119,26 @@ export function markAppRouterScrollIntentRouteScrolled(
 
   store.pending = {
     ...intent,
-    routeScrolled: true,
+    ...update,
   };
   return true;
+}
+
+// An ancestor of a still-suspended page scrolled the route into view. Keep the
+// hash pending on the same intent until the page mounts, as Next.js keeps it
+// on its shared ScrollRef.
+export function markAppRouterScrollIntentRouteScrolled(
+  expected: AppRouterScrollIntent | null | undefined,
+  commitId: number,
+): boolean {
+  return updatePendingAppRouterScrollIntent(expected, commitId, { routeScrolled: true });
+}
+
+// An ancestor of a still-suspended page had no client rects to scroll. Keep
+// the hash pending for the page, without marking the route as scrolled.
+export function markAppRouterScrollIntentHeldForPage(
+  expected: AppRouterScrollIntent | null | undefined,
+  commitId: number,
+): boolean {
+  return updatePendingAppRouterScrollIntent(expected, commitId, { heldForPage: true });
 }

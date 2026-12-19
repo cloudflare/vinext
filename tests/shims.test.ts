@@ -19334,6 +19334,42 @@ describe("app router scroll intent state", () => {
       routeScrolled: false,
     });
   });
+
+  it("holds the hash for the page without marking the route scrolled, for its own commit only", async () => {
+    const {
+      beginAppRouterScrollIntent,
+      claimAppRouterScrollIntentForCommit,
+      clearAppRouterScrollIntent,
+      getPendingAppRouterScrollIntent,
+      markAppRouterScrollIntentHeldForPage,
+    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
+
+    clearAppRouterScrollIntent();
+
+    const intent = beginAppRouterScrollIntent("#target");
+    expect(getPendingAppRouterScrollIntent()?.heldForPage).toBe(false);
+    claimAppRouterScrollIntentForCommit(intent, 7);
+
+    expect(markAppRouterScrollIntentHeldForPage(intent, 6)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()?.heldForPage).toBe(false);
+
+    expect(markAppRouterScrollIntentHeldForPage(intent, 7)).toBe(true);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      commitId: 7,
+      hash: "#target",
+      heldForPage: true,
+      id: intent.id,
+      routeScrolled: false,
+    });
+
+    // A newer navigation replaces the held hash.
+    const nextIntent = beginAppRouterScrollIntent(null);
+    expect(markAppRouterScrollIntentHeldForPage(intent, 7)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      heldForPage: false,
+      id: nextIntent.id,
+    });
+  });
 });
 
 // Ported from Next.js:

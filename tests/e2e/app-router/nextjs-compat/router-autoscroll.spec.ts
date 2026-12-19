@@ -463,6 +463,34 @@ test.describe("Next.js compat: App Router autoscroll", () => {
     });
   });
 
+  // Next.js leaves the hash pending when the loading fallback has no client
+  // rects, so the page scrolls to the target once it mounts.
+  test("scrolls to the hash target once it mounts behind an empty loading fallback", async ({
+    page,
+  }) => {
+    // Compile the slow route first: in dev, a cold compile can hold the
+    // navigation until the page is ready, so no fallback would commit.
+    await page.request.get(`${ROUTE_BASE}/empty-loading/slow`);
+    await page.goto(`${ROUTE_BASE}/empty-loading`);
+    await waitForControls(page);
+    await page.locator("#to-empty-loading-slow-hash").scrollIntoViewIfNeeded();
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    await page.locator("#to-empty-loading-slow-hash").click();
+
+    // The empty fallback commits first: the old page is gone, the new one isn't there.
+    await expect(page.locator("#to-empty-loading-slow-hash")).toHaveCount(0);
+    await expect(page.locator("#empty-loading-slow-page")).toHaveCount(0);
+    await expect(page.locator("#empty-loading-slow-page")).toBeAttached({ timeout: 10_000 });
+    await expect(page.locator("#hash-target")).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          Math.round(document.getElementById("hash-target")!.getBoundingClientRect().top),
+        ),
+      )
+      .toBe(0);
+  });
+
   test("does not scroll when scroll is false", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}/0/0/100/10000/page1`);
     await waitForControls(page);
