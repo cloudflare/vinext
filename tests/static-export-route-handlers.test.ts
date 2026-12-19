@@ -18,12 +18,13 @@ import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export");
+const ERROR_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export-route-error");
 const BASE_PATH_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/static-export-route-base-path",
 );
 
-async function buildAndPrerender(fixtureDir: string, prefix: string) {
+async function build(fixtureDir: string, prefix: string) {
   const root = await createIsolatedFixture(
     fixtureDir,
     prefix,
@@ -37,6 +38,11 @@ async function buildAndPrerender(fixtureDir: string, prefix: string) {
     logLevel: "silent",
   });
   await builder.buildApp();
+  return root;
+}
+
+async function buildAndPrerender(fixtureDir: string, prefix: string) {
+  const root = await build(fixtureDir, prefix);
   return { root, result: await runPrerender({ root }) };
 }
 
@@ -77,9 +83,15 @@ describe("static export: Route Handlers", () => {
     expect(JSON.parse(await read("api/items/a%2Fb"))).toEqual({ id: "a/b" });
   });
 
-  it("writes no file for a handler that reads request data", async () => {
-    await expect(fs.access(path.join(root, "dist/client/api/request-headers"))).rejects.toThrow();
-    expect(result?.routes.find((route) => route.route === "/api/request-headers")).toMatchObject({
+  it.each([
+    "/api/request-headers",
+    // Reads a header, then redirects.
+    "/api/redirect-after-headers",
+    // Reads a header only when its body stream is pulled.
+    "/api/stream-headers",
+  ])("writes no file for %s, which reads request data", async (route) => {
+    await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
       status: "skipped",
       reason: "dynamic",
     });
@@ -104,6 +116,20 @@ describe("static export: Route Handlers", () => {
       ],
     );
   });
+});
+
+describe("static export: a Route Handler that throws", () => {
+  let root = "";
+
+  afterAll(async () => {
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("fails the export", async () => {
+    root = await build(ERROR_FIXTURE_DIR, "vinext-static-export-route-error-");
+    await expect(runPrerender({ root })).rejects.toThrow("/api/throws");
+    await expect(fs.access(path.join(root, "dist/client/api/throws"))).rejects.toThrow();
+  }, 240_000);
 });
 
 describe("static export: root Route Handler under basePath", () => {

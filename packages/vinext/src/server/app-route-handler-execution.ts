@@ -33,6 +33,7 @@ import {
 } from "./app-route-handler-policy.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
+import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
 import {
   applyRouteHandlerMiddlewareContext,
   applyRouteHandlerRevalidateHeader,
@@ -63,6 +64,11 @@ import { frameworkTracer } from "./tracer.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { logRequestError } from "./request-error-log.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+
+/** The build's prerender server, which no client waits on. */
+function isBuildPrerender(): boolean {
+  return process.env.VINEXT_PRERENDER === "1";
+}
 
 export type AppRouteParams = Record<string, string | string[]>;
 export type AppRouteDynamicUsageFn = () => boolean;
@@ -461,6 +467,35 @@ async function executeAppRouteHandlerImpl(
         dynamicUsedInHandler;
     }
 
+    // A build prerender has no client waiting, so read the whole body before
+    // deciding whether the handler used request data: a stream can read it on
+    // a later pull. Next.js's exportAppRoute awaits `response.blob()` inside
+    // the try that catches dynamic usage. A body error reaches the catch below.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (
+      isBuildPrerender() &&
+      !options.isAutoHead &&
+      response.body !== null &&
+      !isFullyBufferedBody(response)
+    ) {
+      const body = await response.arrayBuffer().catch(async (error: unknown) => {
+        await _drainPendingRevalidations().catch(() => {});
+        throw error;
+      });
+      const buffered = new Response(body, {
+        headers: response.headers,
+        status: response.status,
+        statusText: response.statusText,
+      });
+      copyLinkHeaderProvenance(response.headers, buffered.headers);
+      response = buffered;
+      cleanupDeferredToBody = false;
+      await _drainPendingRevalidations();
+      const dynamicUsedDuringBody = options.consumeDynamicUsage();
+      dynamicUsedInHandler =
+        handlerResult.didAccessDynamicRequest() || dynamicUsedDuringBody || dynamicUsedInHandler;
+    }
+
     // Stream producers may add, replace, or remove headers while completing.
     // Snapshot user policy only after EOF and before framework ISR headers.
     response = stripAppRouteHandlerRouteMissMarker(response);
@@ -627,7 +662,7 @@ async function executeAppRouteHandlerImpl(
     // cache-life channel, which survives a handler's own Cache-Control.
     // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     const markPrerenderDynamic =
-      process.env.VINEXT_PRERENDER === "1" &&
+      isBuildPrerender() &&
       Boolean(
         options.handler.dynamic === "force-dynamic" ||
         dynamicUsedInHandler ||
@@ -673,40 +708,57 @@ async function executeAppRouteHandlerImpl(
     });
     // A request read before redirect() or notFound() makes the response
     // depend on the request, so no provider policy may share it.
-    if (specialError && options.consumeDynamicUsage()) {
+    const dynamicUsedBeforeSpecialError = specialError !== null && options.consumeDynamicUsage();
+    if (dynamicUsedBeforeSpecialError) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
     options.clearRequestContext();
 
     if (specialError) {
+      // As on the normal path, a static export writes nothing for a handler
+      // that read request data before it redirected or called notFound().
+      const markSpecialResponse = (specialResponse: Response): Response => {
+        if (!dynamicUsedBeforeSpecialError || !isBuildPrerender()) return specialResponse;
+        const headers = new Headers(specialResponse.headers);
+        applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+        return new Response(specialResponse.body, {
+          headers,
+          status: specialResponse.status,
+          statusText: specialResponse.statusText,
+        });
+      };
       if (specialError.kind === "redirect") {
-        return applyDraftModeCachePolicy(
-          applyRouteHandlerMiddlewareContext(
-            finalizeRouteHandlerResponse(
-              new Response(null, {
-                status: specialError.statusCode,
-                headers: { Location: specialError.location },
-              }),
-              {
-                pendingCookies,
-                draftCookie,
-                isHead: options.isAutoHead,
-              },
+        return markSpecialResponse(
+          applyDraftModeCachePolicy(
+            applyRouteHandlerMiddlewareContext(
+              finalizeRouteHandlerResponse(
+                new Response(null, {
+                  status: specialError.statusCode,
+                  headers: { Location: specialError.location },
+                }),
+                {
+                  pendingCookies,
+                  draftCookie,
+                  isHead: options.isAutoHead,
+                },
+              ),
+              options.middlewareContext,
+              middlewareMergeOptions,
             ),
+            shouldApplyDraftPolicy,
+          ),
+        );
+      }
+
+      return markSpecialResponse(
+        applyDraftModeCachePolicy(
+          applyRouteHandlerMiddlewareContext(
+            new Response(null, { status: specialError.statusCode }),
             options.middlewareContext,
             middlewareMergeOptions,
           ),
           shouldApplyDraftPolicy,
-        );
-      }
-
-      return applyDraftModeCachePolicy(
-        applyRouteHandlerMiddlewareContext(
-          new Response(null, { status: specialError.statusCode }),
-          options.middlewareContext,
-          middlewareMergeOptions,
         ),
-        shouldApplyDraftPolicy,
       );
     }
 
@@ -726,7 +778,7 @@ async function executeAppRouteHandlerImpl(
       },
     );
 
-    return applyDraftModeCachePolicy(
+    const errorResponse = applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(
         new Response(null, { status: 500 }),
         options.middlewareContext,
@@ -734,6 +786,17 @@ async function executeAppRouteHandlerImpl(
       ),
       shouldApplyDraftPolicy,
     );
+    // Next.js's exportAppRoute rethrows an error that isn't dynamic usage, so
+    // the build fails. Tell the build this 500 is the handler's own error.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (!isBuildPrerender()) return errorResponse;
+    const headers = new Headers(errorResponse.headers);
+    headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+    return new Response(errorResponse.body, {
+      headers,
+      status: errorResponse.status,
+      statusText: errorResponse.statusText,
+    });
   } finally {
     if (!cleanupDeferredToBody) options.setHeadersAccessPhase(previousHeadersPhase);
   }
