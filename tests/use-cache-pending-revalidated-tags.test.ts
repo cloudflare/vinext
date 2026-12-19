@@ -1,0 +1,189 @@
+/**
+ * A tag revalidated earlier in a request discards only the "use cache" entries
+ * that predate the revalidation, not every entry carrying the tag. Ported from
+ * Next.js's `isRevalidatedAfter` (vercel/next.js#96726):
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/use-cache-wrapper.ts
+ *
+ * The adapter here never applies revalidations itself, like a remote store the
+ * revalidation hasn't reached yet, so the request's own record of revalidated
+ * tags is the only thing that can discard an entry. The clock is driven by
+ * hand: entries and revalidations are dated with `Date.now()`.
+ *
+ * The end-to-end case (a Server Action's `updateTag()` and its re-render) is
+ * tests/e2e/app-router-prod/use-cache-action-dedupe.spec.ts.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  MemoryCacheHandler,
+  setDataCacheHandler,
+  type CacheHandler,
+  type CacheHandlerValue,
+  type IncrementalCacheValue,
+} from "../packages/vinext/src/shims/cache-handler.js";
+import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import { cacheTag, revalidatePath, updateTag } from "../packages/vinext/src/shims/cache.js";
+import { setCurrentFetchSoftTags } from "../packages/vinext/src/shims/fetch-cache.js";
+import { setHeadersAccessPhase } from "../packages/vinext/src/shims/headers.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
+
+// Dates each entry from `ctx.timestamp`, when its generation started, as the
+// built-in handlers do, and ignores revalidations.
+class LaggingAdapter implements CacheHandler {
+  private readonly store = new Map<string, CacheHandlerValue>();
+  async get(key: string): Promise<CacheHandlerValue | null> {
+    return this.store.get(key) ?? null;
+  }
+  async set(
+    key: string,
+    data: IncrementalCacheValue | null,
+    ctx?: { timestamp?: number },
+  ): Promise<void> {
+    if (data) this.store.set(key, { lastModified: ctx?.timestamp ?? Date.now(), value: data });
+  }
+  async revalidateTag(): Promise<void> {}
+}
+
+let now = 1_000_000;
+const tick = (ms = 10) => {
+  now += ms;
+};
+
+function inServerAction<T>(fn: () => Promise<T>): Promise<T> {
+  return runWithRequestContext(createRequestContext(), async () => {
+    setHeadersAccessPhase("action");
+    return fn();
+  });
+}
+
+function taggedCounter(id: string) {
+  let runs = 0;
+  const cached = registerCachedFunction(
+    async () => {
+      cacheTag("pending-tag");
+      return `${id}-${++runs}`;
+    },
+    `test:pending-revalidated-tags:${id}`,
+    "remote",
+  );
+  return { cached, runs: () => runs };
+}
+
+describe('"use cache" after a tag revalidated in the same request', () => {
+  beforeEach(() => {
+    setDataCacheHandler(new LaggingAdapter());
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    setDataCacheHandler(new MemoryCacheHandler());
+  });
+
+  it("discards the entry from before the revalidation once, then reuses the regenerated one", async () => {
+    const { cached, runs } = taggedCounter("dedupe");
+    await inServerAction(() => cached());
+    tick();
+
+    const reads = await inServerAction(async () => {
+      const beforeRevalidation = [await cached(), await cached()];
+      tick();
+      updateTag("pending-tag");
+      tick();
+      const afterRevalidation = [await cached()];
+      tick();
+      afterRevalidation.push(await cached());
+      return { beforeRevalidation, afterRevalidation };
+    });
+
+    expect(reads).toEqual({
+      beforeRevalidation: ["dedupe-1", "dedupe-1"],
+      afterRevalidation: ["dedupe-2", "dedupe-2"],
+    });
+    expect(runs()).toBe(2);
+  });
+
+  it("discards an entry whose generation started before the revalidation", async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("pending-tag");
+        const value = `straddle-${++runs}`;
+        // The tag is revalidated while the first generation runs.
+        if (runs === 1) {
+          tick();
+          updateTag("pending-tag");
+          tick();
+        }
+        return value;
+      },
+      "test:pending-revalidated-tags:straddle",
+      "remote",
+    );
+
+    const reads = await inServerAction(async () => {
+      const first = await cached();
+      tick();
+      const second = await cached();
+      tick();
+      return [first, second, await cached()];
+    });
+
+    expect(reads).toEqual(["straddle-1", "straddle-2", "straddle-2"]);
+  });
+
+  it("discards an entry dated in the same millisecond as the revalidation", async () => {
+    const { cached, runs } = taggedCounter("same-ms");
+    const reads = await inServerAction(async () => {
+      const first = await cached();
+      // No time passes: the entry may predate the revalidation.
+      updateTag("pending-tag");
+      tick();
+      return [first, await cached()];
+    });
+
+    expect(reads).toEqual(["same-ms-1", "same-ms-2"]);
+    expect(runs()).toBe(2);
+  });
+
+  it("dates a tag revalidated again from its latest revalidation", async () => {
+    const { cached } = taggedCounter("again");
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      tick();
+      // Produced after the first revalidation.
+      const first = await cached();
+      tick();
+      const second = await cached();
+      tick();
+      updateTag("pending-tag");
+      tick();
+      return [first, second, await cached()];
+    });
+
+    expect(reads).toEqual(["again-1", "again-1", "again-2"]);
+  });
+
+  it("compares a revalidated path's implicit tag with the entry's date too", async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => `path-${++runs}`,
+      "test:pending-revalidated-tags:path",
+      "remote",
+    );
+
+    const reads = await inServerAction(async () => {
+      setCurrentFetchSoftTags(["_N_T_/pending-path"]);
+      const first = await cached();
+      tick();
+      revalidatePath("/pending-path");
+      tick();
+      const second = await cached();
+      tick();
+      return [first, second, await cached()];
+    });
+
+    expect(reads).toEqual(["path-1", "path-2", "path-2"]);
+  });
+});

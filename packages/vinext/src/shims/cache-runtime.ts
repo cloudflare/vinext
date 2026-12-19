@@ -34,7 +34,7 @@ import {
 } from "./cache-handler.js";
 import {
   cacheLifeProfiles,
-  _hasPendingRevalidatedTag,
+  _isRevalidatedAfter,
   _isOnDemandRevalidate,
   _setRequestScopedCacheLife,
   _registerCacheContextAccessor,
@@ -981,11 +981,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Like Next.js's `shouldForceRevalidate`, an on-demand revalidation
       // (`res.revalidate()`) ignores the existing entry but still executes and
       // stores the fresh result below.
+      //
+      // A tag revalidated earlier in this request is checked once the entry is
+      // read, against the entry's date: it discards only an entry that
+      // predates the revalidation (Next.js's `shouldDiscardCacheEntry`).
       let existing: CacheHandlerValue | null = null;
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
-      if (!_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
+      if (!_isOnDemandRevalidate()) {
         try {
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
@@ -1005,7 +1009,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         isServableCacheState(existing?.cacheState) &&
         rootParams &&
         redirectValue?.kind === "FETCH" &&
-        !_hasPendingRevalidatedTag([...(redirectValue.tags ?? []), ...softTags])
+        !_isRevalidatedAfter([...(redirectValue.tags ?? []), ...softTags], existing?.lastModified)
       ) {
         const redirectNames = rootParamNamesFromTags(redirectValue.tags);
         const combinedNames = addKnownRootParamNames(id, redirectNames);
@@ -1192,7 +1196,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         existing.value.kind === "FETCH" &&
         existing.value.data.headers[VINEXT_RSC_MARKER_HEADER] === "1" &&
         isServableCacheState(existing.cacheState) &&
-        !_hasPendingRevalidatedTag([...(existing.value.tags ?? []), ...softTags])
+        !_isRevalidatedAfter([...(existing.value.tags ?? []), ...softTags], existing.lastModified)
       ) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));

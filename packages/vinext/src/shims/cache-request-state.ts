@@ -46,7 +46,12 @@ export type CacheState = {
    */
   isOnDemandRevalidate: boolean;
   pendingCdnTagInvalidations: PendingCdnTagInvalidation[];
-  pendingRevalidatedTags: Set<string>;
+  /**
+   * Tags revalidated in this request, each mapped to when it was last
+   * revalidated (`Date.now()`, the clock cache entries are dated with). Like
+   * Next.js's `workStore.pendingRevalidatedTags[].revalidatedAt`.
+   */
+  pendingRevalidatedTags: Map<string, number>;
   pendingRevalidations: Set<Promise<void>>;
   requestScopedCacheLife: CacheLifeConfig | null;
   unstableCacheRevalidation: UnstableCacheRevalidationMode;
@@ -64,7 +69,7 @@ const fallbackState = (globalState[FALLBACK_KEY] ??= {
   actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
   isOnDemandRevalidate: false,
   pendingCdnTagInvalidations: [],
-  pendingRevalidatedTags: new Set<string>(),
+  pendingRevalidatedTags: new Map<string, number>(),
   pendingRevalidations: new Set<Promise<void>>(),
   requestScopedCacheLife: null,
   unstableCacheRevalidation: "foreground",
@@ -91,7 +96,7 @@ export function _runWithCacheState<T>(fn: () => T | Promise<T>): T | Promise<T> 
     actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
-    pendingRevalidatedTags: new Set<string>(),
+    pendingRevalidatedTags: new Map<string, number>(),
     pendingRevalidations: new Set<Promise<void>>(),
     requestScopedCacheLife: null,
     unstableCacheRevalidation: "foreground",
@@ -140,17 +145,62 @@ function hasRequestScopedCacheState(): boolean {
   return phase === "action" || phase === "route-handler";
 }
 
-/** @internal */
+/**
+ * Record that `tag` was revalidated now. Revalidating it again moves the time
+ * forward: the latest revalidation decides which entries are stale, as in
+ * Next.js's `revalidate()` (web/spec-extension/revalidate.ts).
+ *
+ * @internal
+ */
 export function _markPendingRevalidatedTag(tag: string): void {
   if (!hasRequestScopedCacheState()) return;
-  getCacheState().pendingRevalidatedTags.add(tag);
+  getCacheState().pendingRevalidatedTags.set(tag, Date.now());
 }
 
-/** @internal */
+/**
+ * Whether any of `tags` was revalidated in this request, whenever that was.
+ * The fetch cache and `unstable_cache` check this, like Next.js's incremental
+ * cache.
+ *
+ * @internal
+ */
 export function _hasPendingRevalidatedTag(tags: readonly string[]): boolean {
   if (!hasRequestScopedCacheState()) return false;
   const pendingTags = getCacheState().pendingRevalidatedTags;
   return tags.some((tag) => pendingTags.has(tag));
+}
+
+/**
+ * Whether any of `tags` was revalidated in this request at or after
+ * `entryTimestamp`, which makes an entry dated then stale. An entry produced
+ * after the revalidation already reflects it and stays usable, so a Server
+ * Action's `updateTag()` doesn't make every later read in its re-render run
+ * the function again. Like Next.js's `isRevalidatedAfter` in
+ * use-cache-wrapper.ts, which `"use cache"` reads check.
+ *
+ * Next.js dates both with a sub-millisecond clock and discards only entries
+ * strictly older. Vinext's entries and tag markers are dated with `Date.now()`,
+ * so an entry from the same millisecond may predate the revalidation: it is
+ * discarded, as the cache handlers' own tag checks do.
+ *
+ * @internal
+ */
+export function _isRevalidatedAfter(
+  tags: readonly string[],
+  entryTimestamp: number | undefined,
+): boolean {
+  if (!hasRequestScopedCacheState()) return false;
+  const pendingTags = getCacheState().pendingRevalidatedTags;
+  if (pendingTags.size === 0) return false;
+  return tags.some((tag) => {
+    const revalidatedAt = pendingTags.get(tag);
+    // A handler may return an entry without a usable date, which can't be
+    // shown to postdate the revalidation.
+    return (
+      revalidatedAt !== undefined &&
+      !(typeof entryTimestamp === "number" && entryTimestamp > revalidatedAt)
+    );
+  });
 }
 
 /**
