@@ -26,6 +26,11 @@ const INVALID_FIXTURE_DIR = path.resolve(
   "fixtures/app-prefetch-segment-config-invalid",
 );
 
+const NOT_FOUND_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-prefetch-segment-config-not-found",
+);
+
 const PARENT_INLINED_INTO_SELF = 0b100000;
 const INLINED_INTO_CHILD = 0b1000000;
 const PREFETCH_DISABLED = 0b10000000000;
@@ -71,6 +76,30 @@ describe("App Router prefetch segment config", () => {
       expect(response.status, pathname).toBe(200);
       expect(await response.text()).toContain(text);
     }
+  });
+
+  // Next.js only analyses the App files its route discovery finds, and a
+  // private folder (`_components`) holds no routes.
+  it("ignores a page-named module in a private folder", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/private-import`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("Private page-named component");
+  });
+
+  it("checks the root not-found", async () => {
+    const baseUrl = await start(NOT_FOUND_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/does-not-exist`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "not-a-prefetch-value" on "/not-found", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
   });
 
   // Ported from Next.js: "instant false passthrough" in

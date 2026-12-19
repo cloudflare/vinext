@@ -174,12 +174,15 @@ describe("App Router route tree prefetch", () => {
   });
 
   it("outlines the parent and the head when a force-disabled page ends the chain", async () => {
+    const route: AppRouteTreePrefetchRoute = {
+      layoutTreePositions: [0],
+      layouts: [smallModule],
+      page: prefetchDisabledModule,
+      routeSegments: [],
+    };
     const data = await readTree(
-      await routeTreeResponse({
-        layoutTreePositions: [0],
-        layouts: [smallModule],
-        page: prefetchDisabledModule,
-        routeSegments: [],
+      await routeTreeResponse(route, {
+        prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
       }),
     );
 
@@ -188,6 +191,12 @@ describe("App Router route tree prefetch", () => {
     );
     expect(data.tree.slots?.children?.prefetchHints).toBe(PrefetchDisabled);
     expect(data.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
+
+    // Without prefetch inlining, Next.js emits no head hints, but the
+    // segment's own PrefetchDisabled hint stays.
+    const withoutInlining = await readTree(await routeTreeResponse(route));
+    expect(withoutInlining.tree.prefetchHints & HeadOutlined).toBe(0);
+    expect(withoutInlining.tree.slots?.children?.prefetchHints).toBe(PrefetchDisabled);
   });
 
   it("ignores prefetch values that don't disable prefetching", async () => {

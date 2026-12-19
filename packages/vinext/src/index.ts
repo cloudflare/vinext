@@ -2553,6 +2553,45 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     pageTransformCanonicalPaths.set(modulePath, canonicalPath);
     return canonicalPath;
   };
+  // The App files Next.js statically analyses for route segment config: page
+  // and route entries (including parallel slot and intercepting pages,
+  // dynamic metadata routes and the root not-found), and their layouts.
+  // Memoized on the route scans, which are cached until the app tree changes.
+  let appSegmentConfigFilesCache:
+    | { metadataRoutes: unknown; routes: unknown; files: ReadonlySet<string> }
+    | undefined;
+  const getAppSegmentConfigFiles = async (): Promise<ReadonlySet<string>> => {
+    const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
+    const metadataRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
+    if (
+      appSegmentConfigFilesCache?.routes === routes &&
+      appSegmentConfigFilesCache.metadataRoutes === metadataRoutes
+    ) {
+      return appSegmentConfigFilesCache.files;
+    }
+    const paths: (string | null | undefined)[] = [
+      findFileWithExts(appDir, "not-found", fileMatcher),
+      nextConfig?.globalNotFound ? findFileWithExts(appDir, "global-not-found", fileMatcher) : null,
+      ...metadataRoutes.filter((route) => route.isDynamic).map((route) => route.filePath),
+    ];
+    const addIntercept = (intercept: { layoutPaths: string[]; pagePath: string }) => {
+      paths.push(intercept.pagePath, ...intercept.layoutPaths);
+    };
+    for (const route of routes) {
+      paths.push(route.pagePath, route.routePath, ...route.layouts);
+      route.siblingIntercepts.forEach(addIntercept);
+      for (const slot of route.parallelSlots) {
+        paths.push(slot.pagePath, slot.layoutPath, ...(slot.configLayoutPaths ?? []));
+        slot.interceptingRoutes.forEach(addIntercept);
+      }
+    }
+    const files = new Set<string>();
+    for (const filePath of paths) {
+      if (filePath) files.add(canonicalizePageTransformPath(filePath));
+    }
+    appSegmentConfigFilesCache = { metadataRoutes, routes, files };
+    return files;
+  };
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
@@ -9009,16 +9048,15 @@ export const loadServerActionClient = ${
           id: { exclude: VIRTUAL_MODULE_ID_RE },
           code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,
         },
-        handler(code, id) {
+        async handler(code, id) {
           if (!hasAppDir || this.environment?.name !== "rsc") return null;
           const modulePath = stripViteModuleQuery(id);
           const canonicalId = canonicalizePageTransformPath(modulePath);
           if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
-          if (
-            !fileMatcher.isAppRouterPage(canonicalId) &&
-            !fileMatcher.isAppLayoutFile(canonicalId)
-          )
-            return null;
+          // Only the segment files route discovery found: an ordinary module
+          // named like one (`app/_components/page.tsx`) is never analysed.
+          const segmentFiles = await getAppSegmentConfigFiles();
+          if (!segmentFiles.has(canonicalId)) return null;
           validateAppSegmentConfig(code, {
             cacheComponents: nextConfig?.cacheComponents === true,
             filePath: modulePath,

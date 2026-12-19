@@ -361,10 +361,11 @@ export async function createRouteTreePrefetchResponse(
     headInlineState,
     resolvePrefetchInliningConfig(options.prefetchInlining),
   );
-  if (!headInlineState.inlined) {
+  if (options.prefetchInlining && !headInlineState.inlined) {
     // No page could take the head (e.g. every page has prefetching
     // disabled), so the client fetches it separately, as in Next.js's
-    // collectPrefetchHints.
+    // collectPrefetchHints. Next.js computes head hints only with
+    // prefetch inlining enabled.
     tree.prefetchHints |= HEAD_OUTLINED;
   }
   const headers = new Headers({
