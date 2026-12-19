@@ -401,6 +401,51 @@ export function extractExportConstBoolean(code: string, name: string): boolean |
 }
 
 /**
+ * Reads a boolean segment config export the way the module's namespace
+ * would: `export const <name> = true`, or a top-level binding exported as
+ * `<name>` (`export { local as <name> }`). Returns null when nothing is
+ * exported as `<name>`, and "unknown" for a form this can't read reliably:
+ * a re-export from another module, or a value that isn't a boolean literal.
+ */
+export function readExportedBoolean(code: string, name: string): boolean | null | "unknown" {
+  const program = parseRouteModule(code);
+  if (!program) return "unknown";
+  const booleanOf = (initializer: Expression | null | undefined): boolean | "unknown" => {
+    if (!initializer) return "unknown";
+    const expression = unwrapStaticExpression(initializer);
+    return expression.type === "Literal" && typeof expression.value === "boolean"
+      ? expression.value
+      : "unknown";
+  };
+  const topLevelBinding = (local: string): boolean | "unknown" => {
+    for (const node of program.body) {
+      const declaration = node.type === "ExportNamedDeclaration" ? node.declaration : node;
+      if (declaration?.type !== "VariableDeclaration") continue;
+      for (const declarator of declaration.declarations) {
+        if (bindingName(declarator.id) === local) return booleanOf(declarator.init);
+      }
+    }
+    return "unknown";
+  };
+  for (const node of program.body) {
+    if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
+    if (node.declaration?.type === "VariableDeclaration") {
+      for (const declarator of node.declaration.declarations) {
+        if (bindingName(declarator.id) === name) return booleanOf(declarator.init);
+      }
+    }
+    for (const specifier of node.specifiers) {
+      if (specifier.exportKind === "type") continue;
+      if (moduleExportNameValue(specifier.exported ?? specifier.local) !== name) continue;
+      if (node.source) return "unknown";
+      const local = moduleExportNameValue(specifier.local);
+      return local === null ? "unknown" : topLevelBinding(local);
+    }
+  }
+  return null;
+}
+
+/**
  * Extracts the numeric value of `export const <name> = <number|false>`.
  * Supports integers, decimals, negative values, `Infinity`, and `false`.
  * `false` is returned as `Infinity` because `export const revalidate = false`

@@ -87,6 +87,18 @@ describe("static export: Route Handlers", () => {
     expect(JSON.parse(await read("api/items/a%2Fb"))).toEqual({ id: "a/b" });
   });
 
+  it("writes a handler that exports dynamicParams = false under an alias", async () => {
+    expect(JSON.parse(await read("api/aliased/first"))).toEqual({ id: "first" });
+  });
+
+  it("leaves out a handler whose dynamicParams the build can't read", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/reexported/first"))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === "/api/reexported/:id")).toMatchObject({
+      status: "skipped",
+      reason: "api",
+    });
+  });
+
   it("skips a handler's 500 without reading its body", async () => {
     await expect(fs.access(path.join(root, "dist/client/api/error-status"))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === "/api/error-status")).toMatchObject({
@@ -121,6 +133,7 @@ describe("static export: Route Handlers", () => {
     );
     expect(rendered?.map((route) => ("path" in route && route.path) || route.route).sort()).toEqual(
       [
+        "/api/aliased/first",
         "/api/items/a%2Fb",
         "/api/items/first",
         "/api/items/second",
@@ -156,9 +169,17 @@ describe("static export: a dynamic Route Handler with dynamicParams = true", () 
   // Ported from Next.js: packages/next/src/build/static-paths/app.ts (buildAppStaticPaths)
   it("fails the export", async () => {
     root = await build(DYNAMIC_PARAMS_FIXTURE_DIR, "vinext-static-export-route-dynamic-params-");
-    await expect(runPrerender({ root })).rejects.toThrow(
-      '/api/items/:id: "dynamicParams: true" cannot be used with "output: export"',
+    const error = await runPrerender({ root }).then(
+      () => null,
+      (rejection: unknown) => rejection,
     );
+    expect(error).toBeInstanceOf(Error);
+    // Inline, and through `export { dynamicParams }`.
+    for (const route of ["/api/items/:id", "/api/named/:id"]) {
+      expect((error as Error).message).toContain(
+        `${route}: "dynamicParams: true" cannot be used with "output: export"`,
+      );
+    }
     await expect(fs.access(path.join(root, "dist/client/api/items/first"))).rejects.toThrow();
   }, 240_000);
 });
