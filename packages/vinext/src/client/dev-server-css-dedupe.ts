@@ -37,9 +37,11 @@ const NULL_BYTE_PLACEHOLDER = "__x00__";
  * null byte and unwraps a `/@id/` (virtual) id. The import's own query stays,
  * as it does in Vite's id (`global.css?theme=dark` is a module of its own).
  * A file under the root is served at its root-relative path, any other file
- * at `/@fs/<absolute path>`.
+ * at `/@fs/<absolute path>`. A root-relative path can also be the id itself:
+ * plugin-rsc links a module whose absolute-looking id is neither under the
+ * root nor a file (`/virtual.css`) at that id, so both are candidates.
  */
-export function serverStylesheetModuleId(href: string, root: string, base: string): string | null {
+export function serverStylesheetModuleIds(href: string, root: string, base: string): string[] {
   let id: string;
   try {
     const url = new URL(href, "http://vinext.invalid");
@@ -54,11 +56,11 @@ export function serverStylesheetModuleId(href: string, root: string, base: strin
         .replace(TRAILING_SEPARATOR_RE, ""),
     ).replace(NULL_BYTE_PLACEHOLDER, "\0");
   } catch {
-    return null;
+    return [];
   }
   if (id.startsWith(VALID_ID_PREFIX)) {
     // Vite's unwrapId: a virtual module's id, which isn't a file path.
-    return id.slice(VALID_ID_PREFIX.length).replace(NULL_BYTE_PLACEHOLDER, "\0");
+    return [id.slice(VALID_ID_PREFIX.length).replace(NULL_BYTE_PLACEHOLDER, "\0")];
   }
   const queryIndex = id.indexOf("?");
   const pathname = queryIndex === -1 ? id : id.slice(0, queryIndex);
@@ -67,9 +69,11 @@ export function serverStylesheetModuleId(href: string, root: string, base: strin
     // As Vite's fsPathFromId: a POSIX path keeps its leading slash, a Windows
     // path starts with its drive.
     const fsPath = pathname.slice("/@fs/".length);
-    return `${fsPath.startsWith("/") || /^[A-Za-z]:\//.test(fsPath) ? fsPath : `/${fsPath}`}${search}`;
+    return [
+      `${fsPath.startsWith("/") || /^[A-Za-z]:\//.test(fsPath) ? fsPath : `/${fsPath}`}${search}`,
+    ];
   }
-  return `${root.replace(/\/$/, "")}${pathname}${search}`;
+  return [`${root.replace(/\/$/, "")}${pathname}${search}`, id];
 }
 
 function syncDuplicateStyles(root: string, base: string): void {
@@ -77,8 +81,9 @@ function syncDuplicateStyles(root: string, base: string): void {
   for (const link of document.head.querySelectorAll<HTMLLinkElement>(
     'link[rel="stylesheet"][data-rsc-css-href]',
   )) {
-    const id = serverStylesheetModuleId(link.getAttribute("href") ?? "", root, base);
-    if (id) serverIds.add(id);
+    for (const id of serverStylesheetModuleIds(link.getAttribute("href") ?? "", root, base)) {
+      serverIds.add(id);
+    }
   }
 
   for (const style of document.head.querySelectorAll<HTMLStyleElement>("style[data-vite-dev-id]")) {
