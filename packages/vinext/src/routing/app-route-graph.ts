@@ -1127,6 +1127,7 @@ export async function buildAppRouteGraph(
   discoverSiblingInterceptingRoutes(routes, appDir, scanMatcher);
 
   validatePageRouteConflicts(routes, appDir);
+  validateDuplicatePages(routes, appDir);
   validateRoutePatterns(routes.map((route) => route.pattern));
   const interceptTargetPatterns = [
     ...new Set(
@@ -1193,6 +1194,88 @@ function validatePageRouteConflicts(routes: readonly AppRoute[], appDir: string)
       )} and page at ${formatAppFilePath(entry.pagePath, appDir)}`,
     );
   }
+}
+
+/**
+ * Two page files that resolve to the same URL, such as `(group-a)/page.tsx`
+ * and `(group-b)/page.tsx`. validateRoutePatterns() would also reject them,
+ * so run this first to name both files the way Next.js does.
+ *
+ * Ported from Turbopack's `check_duplicate` and `DuplicateParallelRouteIssue`
+ * (crates/next-core/src/app_structure.rs), which skips catch-all pages. Those
+ * keep the generic duplicate-pattern error.
+ */
+function validateDuplicatePages(routes: readonly AppRoute[], appDir: string): void {
+  const pagesByAppPath = new Map<string, Map<string, string[]>>();
+  for (const route of routes) {
+    // Match `page.<ext>` rather than the parsed name, so compound
+    // pageExtensions such as `page.tsx` (`page.page.tsx`) count too.
+    if (!route.pagePath || !path.basename(route.pagePath).startsWith("page.")) continue;
+    const segments = path.relative(appDir, path.dirname(route.pagePath)).split("/").filter(Boolean);
+    // Like Turbopack's page_path_except_parallel, read the segment types from
+    // the folder names (a static `%3Afoo%2B` folder isn't a catch-all): skip
+    // catch-alls and pages under a parallel directory, including `@children`.
+    // webpack also ignores duplicate app paths containing `@`.
+    if (segments.some((segment) => segment.startsWith("@") || CATCH_ALL_SEGMENT_RE.test(segment))) {
+      continue;
+    }
+    // Key by Turbopack's AppPath, not the decoded URL pattern: route groups
+    // drop out and `%5F` reads as `_`, but a static `%3Aid` folder stays
+    // distinct from a dynamic `[id]` one.
+    const appPath = segments
+      .filter((segment) => !isRouteGroupName(segment))
+      .map((segment) => segment.replaceAll("%5F", "_"))
+      .join("/");
+    let pages = pagesByAppPath.get(appPath);
+    if (!pages) pagesByAppPath.set(appPath, (pages = new Map()));
+    // Keyed by the normalized folder path, so overlapping pageExtensions
+    // (`page.tsx` and `page.page.tsx`) or `%5F`/`_` spellings that Turbopack
+    // reads as the same AppPage count as one page.
+    pages.set(segments.map((segment) => segment.replaceAll("%5F", "_")).join("/"), segments);
+  }
+
+  // Turbopack walks each folder's subfolders in code point order and names
+  // the first page it reached and the next one at the same path.
+  let conflict: string[][] | null = null;
+  for (const pages of pagesByAppPath.values()) {
+    // Turbopack compares pages reached through sibling subfolders, never a
+    // folder's own page, so drop a page with another one below it (reached
+    // through route groups only), as in `page.tsx` and `(group)/page.tsx`.
+    const candidates = [...pages.values()];
+    const siblings = candidates.filter(
+      (page) =>
+        !candidates.some(
+          (other) =>
+            other.length > page.length && page.every((segment, index) => other[index] === segment),
+        ),
+    );
+    if (siblings.length < 2) continue;
+    const [first, second] = siblings.sort(compareSegmentPaths);
+    if (!conflict || compareSegmentPaths(first, conflict[0]) < 0) conflict = [first, second];
+  }
+  if (conflict) {
+    throw new Error(
+      `You cannot have two parallel pages that resolve to the same path. Please check ${formatAppPage(conflict[0])} and ${formatAppPage(conflict[1])}.`,
+    );
+  }
+}
+
+const CATCH_ALL_SEGMENT_RE = /^\[\[?\.\.\..+\]\]?$/;
+
+function compareSegmentPaths(left: readonly string[], right: readonly string[]): number {
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    const order = compareFolderNames(left[index], right[index]);
+    if (order !== 0) return order;
+  }
+  return left.length - right.length;
+}
+
+/**
+ * Name a page the way Turbopack names its AppPage: `/<dir>/page`, with an
+ * escaped underscore (`%5F`) shown as `_` (normalize_underscore).
+ */
+function formatAppPage(segments: readonly string[]): string {
+  return ["", ...segments.map((segment) => segment.replaceAll("%5F", "_")), "page"].join("/");
 }
 
 function formatAppFilePath(filePath: string, appDir: string): string {
