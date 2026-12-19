@@ -2232,7 +2232,10 @@ export async function prerenderApp({
           const answeredByHandler =
             response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) ===
             encodePrerenderRouteHandlerMarker(routePattern);
-          if (answeredByHandler && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+          if (
+            answeredByHandler &&
+            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
+          ) {
             await response.body?.cancel();
             return {
               route: routePattern,
