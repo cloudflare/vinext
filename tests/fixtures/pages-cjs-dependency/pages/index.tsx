@@ -8,6 +8,7 @@ import memberExports, {
   hidden,
   __cjs_module_runner_transform as markerName,
 } from "cjs-member-exports";
+import * as memberNamespace from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
 import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
@@ -77,7 +78,10 @@ export default function HomePage() {
       <p id="top-level-return">top-level return: {topLevelReturnCondition}</p>
       <p id="esm-entry">module entry: {format}</p>
       <p id="esm-require-target">esm require target: {esmRequireTargetKinds}</p>
-      <p id="marker-name">marker name: {String(markerName)}</p>
+      <p id="marker-name">
+        marker name: {String(markerName)}{" "}
+        {String((memberNamespace as Record<string, unknown>)["vinext:commonjs-module-runner"])}
+      </p>
       <p id="suffixed-project-file">suffixed project file: {legacy.kind}</p>
       <p id="cjs-cycle">cycle: {JSON.stringify(cycle)}</p>
       <p id="module-exports-key">module.exports key: {moduleExportsKey}</p>

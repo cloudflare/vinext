@@ -194,7 +194,9 @@ describe.each([
   });
 
   it("keeps a CommonJS export named like the converter's old marker", () => {
-    expect(html).toMatch(/<p id="marker-name">marker name: (<!-- -->)?user<\/p>/);
+    expect(html).toMatch(
+      /<p id="marker-name">marker name: (<!-- -->)?user(<!-- -->)? (<!-- -->)?user<\/p>/,
+    );
   });
 
   it("converts a project CommonJS file named like a synthetic require target", () => {
