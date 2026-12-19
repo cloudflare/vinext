@@ -174,6 +174,10 @@ ruleTester.run("vinext/no-json-parse-assertion", noJsonParseAssertion, {
     // Only direct uses of the JSON.parse result are reported.
     "const params = fromJson(JSON.parse(text)) as Params;",
     "const { version }: { version?: string } = readPackage();",
+    "const { version }: unknown = JSON.parse(text);",
+    // A local binding named JSON isn't the global JSON.
+    "function parse(JSON: Parser) { return JSON.parse(text) as Data; }",
+    'import { JSON } from "./json.js";\nconst data: Data = JSON.parse(text);',
   ],
   invalid: [
     {
@@ -212,6 +216,24 @@ ruleTester.run("vinext/no-json-parse-assertion", noJsonParseAssertion, {
       // Reported once, on the assertion, not again on the annotation.
       code: "const pkg: PackageJson = JSON.parse(text) as PackageJson;",
       errors: 1,
+    },
+    {
+      // Also once when the assertion is wrapped in parentheses and `!`.
+      code: "const pkg: PackageJson = (JSON.parse(text) as PackageJson)!;",
+      errors: 1,
+    },
+    {
+      code: "const { version }: PackageJson = JSON.parse(text);",
+      errors: 1,
+    },
+    {
+      code: "const [first]: string[] = JSON.parse(text);",
+      errors: 1,
+    },
+    {
+      // A parameter named JSON elsewhere doesn't hide the global.
+      code: "function parse(JSON: Parser) {}\nconst data: Data = JSON.parse(text);",
+      errors: [{ message: /Don't assert a type on JSON.parse output/, line: 2 }],
     },
   ],
 });

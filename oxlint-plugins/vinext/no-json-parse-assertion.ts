@@ -35,18 +35,13 @@ function unwrap(expression: Expression): Expression {
   return current;
 }
 
-function isJsonParseCall(expression: Expression): boolean {
-  const call = unwrap(expression);
-  if (call.type !== "CallExpression") return false;
-  const callee = call.callee;
-  return (
-    callee.type === "MemberExpression" &&
-    !callee.computed &&
-    callee.object.type === "Identifier" &&
-    callee.object.name === "JSON" &&
-    callee.property.type === "Identifier" &&
-    callee.property.name === "parse"
-  );
+/** Strips the wrappers that keep the value but not an assertion's type. */
+function unwrapValue(expression: Expression): Expression {
+  let current = expression;
+  while (current.type === "ParenthesizedExpression" || current.type === "TSNonNullExpression") {
+    current = current.expression;
+  }
+  return current;
 }
 
 export const noJsonParseAssertion = defineRule({
@@ -57,6 +52,30 @@ export const noJsonParseAssertion = defineRule({
     },
   },
   createOnce(context) {
+    // A call on the global `JSON`; a local binding named `JSON` isn't reported.
+    function isJsonParseCall(expression: Expression): boolean {
+      const call = unwrap(expression);
+      if (call.type !== "CallExpression") return false;
+      const callee = call.callee;
+      if (
+        callee.type !== "MemberExpression" ||
+        callee.computed ||
+        callee.object.type !== "Identifier" ||
+        callee.object.name !== "JSON" ||
+        callee.property.type !== "Identifier" ||
+        callee.property.name !== "parse"
+      ) {
+        return false;
+      }
+      // The global is unresolved, or resolves to a variable with no
+      // declaration in the file.
+      const object = callee.object;
+      const reference = context.sourceCode
+        .getScope(object)
+        .references.find((candidate) => candidate.identifier === object);
+      return !reference?.resolved?.defs.length;
+    }
+
     function checkAssertion(node: ESTree.TSAsExpression | ESTree.TSTypeAssertion): void {
       if (node.typeAnnotation.type === "TSUnknownKeyword") return;
       if (!isJsonParseCall(node.expression)) return;
@@ -67,14 +86,14 @@ export const noJsonParseAssertion = defineRule({
       TSAsExpression: checkAssertion,
       TSTypeAssertion: checkAssertion,
       VariableDeclarator(node) {
-        if (node.init === null || node.id.type !== "Identifier") return;
+        if (node.init === null || node.id.type === "AssignmentPattern") return;
+        // Identifiers and object or array patterns all carry the annotation.
         const annotation = node.id.typeAnnotation?.typeAnnotation;
         if (annotation === undefined || annotation.type === "TSUnknownKeyword") return;
         // `JSON.parse(text) as T` is reported by checkAssertion; only report the
         // annotation when the initializer is the bare (or `as unknown`) call.
         if (!isJsonParseCall(node.init)) return;
-        const init =
-          node.init.type === "ParenthesizedExpression" ? node.init.expression : node.init;
+        const init = unwrapValue(node.init);
         if (
           (init.type === "TSAsExpression" || init.type === "TSTypeAssertion") &&
           init.typeAnnotation.type !== "TSUnknownKeyword"

@@ -1265,13 +1265,16 @@ export function updateWranglerConfigForCloudflare(
   options: CloudflareInitOptions,
   context: { root?: string; isStaticExport?: boolean } = {},
 ): string {
-  let config: Record<string, unknown>;
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(stripJsonComments(code));
-    config = isUnknownRecord(parsed) ? parsed : {};
+    parsed = JSON.parse(stripJsonComments(code));
   } catch (cause) {
     throw new Error("Could not parse the existing Wrangler JSON/JSONC config.", { cause });
   }
+  if (!isUnknownRecord(parsed)) {
+    throw new Error("The existing Wrangler JSON/JSONC config must be an object.");
+  }
+  const config = parsed;
   if (Object.hasOwn(config, "pages_build_output_dir")) {
     throw new Error(
       'The existing Wrangler config uses "pages_build_output_dir", which cannot be combined with the Worker "main" required by vinext. Remove "pages_build_output_dir" and rerun vinext init.',
@@ -1440,8 +1443,10 @@ export function updateWranglerConfigForCloudflare(
     } else {
       const rawValue = output.slice(kvProperty.valueStart, kvProperty.valueEnd);
       const namespaces: unknown = JSON.parse(stripJsonComments(rawValue));
+      if (!Array.isArray(namespaces)) {
+        throw new Error("The existing Wrangler config has an invalid kv_namespaces value.");
+      }
       if (
-        Array.isArray(namespaces) &&
         !namespaces.some(
           (namespace) => isUnknownRecord(namespace) && namespace.binding === "VINEXT_KV_CACHE",
         )
