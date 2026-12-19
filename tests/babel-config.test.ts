@@ -27,6 +27,7 @@ const DISABLED_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-confi
 const MAYBE_DISABLED_FIXTURES = [
   path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-conditional"),
   path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-spread"),
+  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-unresolved"),
 ];
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
 const buildDirs: string[] = [];
@@ -37,7 +38,15 @@ afterAll(() => {
 
 describe("project Babel config", () => {
   it("compiles a page with flowtype in dev", async () => {
-    const { server, baseUrl } = await startFixtureServer(FIXTURE);
+    const { server, baseUrl } = await startFixtureServer(FIXTURE, {
+      // A linked package is prebundled only when it's listed.
+      prependPlugins: [
+        {
+          name: "test:include-linked-package",
+          config: () => ({ optimizeDeps: { include: ["flow-linked-lib"] } }),
+        },
+      ],
+    });
     try {
       const { res, html } = await fetchHtml(baseUrl, "/");
       expect(res.status).toBe(200);
@@ -62,6 +71,14 @@ describe("project Babel config", () => {
       const prebundled = fs.readFileSync(dep!.file, "utf-8");
       expect(prebundled).toContain("Transpiled Babel");
       expect(prebundled).not.toMatch(/\btype Greeting\b/);
+
+      // A linked one too, though its real path is outside node_modules.
+      await optimizer.metadata.optimized["flow-linked-lib"]?.processing;
+      const linked = optimizer.metadata.optimized["flow-linked-lib"];
+      expect(linked).toBeDefined();
+      const linkedPrebundle = fs.readFileSync(linked!.file, "utf-8");
+      expect(linkedPrebundle).toContain("Linked Babel");
+      expect(linkedPrebundle).not.toMatch(/\btype Greeting\b/);
     } finally {
       await server.close();
     }
@@ -237,7 +254,8 @@ describe("project Babel config", () => {
   it.each(MAYBE_DISABLED_FIXTURES)(
     "isn't reported as ignored by vinext check when the off switch may not apply (%s)",
     (root) => {
-      // A ternary arm or a later spread may leave the Babel config in use.
+      // A ternary arm, an arm vinext can't read or a later spread may leave
+      // the Babel config in use.
       expect(checkConventions(root)).toContainEqual(
         expect.objectContaining({ name: "Babel config (babel.config.mjs)", status: "unsupported" }),
       );

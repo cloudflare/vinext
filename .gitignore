@@ -82,3 +82,4 @@ tests/fixtures/client-reference-dedup-internals/node_modules/*
 tests/fixtures/pages-babel-flow/node_modules/*
 !tests/fixtures/pages-babel-flow/node_modules/flow-typed-lib/
 !tests/fixtures/pages-babel-flow/node_modules/flow-typed-lib/**
+!tests/fixtures/pages-babel-flow/node_modules/flow-linked-lib

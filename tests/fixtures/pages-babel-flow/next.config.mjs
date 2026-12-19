@@ -1,3 +1,3 @@
 export default {
-  transpilePackages: ["flow-typed-lib"],
+  transpilePackages: ["flow-typed-lib", "flow-linked-lib"],
 };

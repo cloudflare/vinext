@@ -354,9 +354,9 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
             handler(code: string, id: string) {
               if (!configFile) return null;
               const filename = toSlash(stripViteModuleQuery(id));
-              // Only `transpilePackages` here: the optimizer bundles nothing else
-              // Turbopack would run Babel over.
-              if (!filename.includes("/node_modules/") || !isEligible(filename)) return null;
+              // `transpilePackages` and linked packages, whose real path is
+              // outside node_modules: the same files as Vite's own pipeline.
+              if (!isEligible(filename)) return null;
               return transformWithBabel(code, filename, target);
             },
           },

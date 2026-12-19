@@ -936,8 +936,8 @@ type ConfigKeys = {
    */
   pageExtensionsUnresolved?: boolean;
   /**
-   * Whether every phase branch sets `experimental.turbopackUseBuiltinBabel`
-   * to the literal `false`.
+   * Whether `experimental.turbopackUseBuiltinBabel` is certainly the literal
+   * `false`, read through plain objects only.
    */
   builtinBabelDisabled?: boolean;
 };
@@ -1098,8 +1098,10 @@ function collectConfigKeys(source: string): ConfigKeys {
   // Find the exported config object(s): `export default <expr>` or
   // `module.exports = <expr>`.
   let configObjs: ESTree.ObjectExpression[] = [];
+  let exported: ESTree.Node | null = null;
   for (const node of program.body) {
     if (node.type === "ExportDefaultDeclaration") {
+      exported = node.declaration;
       configObjs = resolveObjects(node.declaration as ESTree.Expression | ESTree.Function);
     } else if (
       node.type === "ExpressionStatement" &&
@@ -1113,7 +1115,10 @@ function collectConfigKeys(source: string): ConfigKeys {
         left.object.name === "module" &&
         left.property.type === "Identifier" &&
         left.property.name === "exports";
-      if (isModuleExports) configObjs = resolveObjects(right);
+      if (isModuleExports) {
+        exported = right;
+        configObjs = resolveObjects(right);
+      }
     }
     if (configObjs.length) break;
   }
@@ -1133,21 +1138,17 @@ function collectConfigKeys(source: string): ConfigKeys {
       return spread.length === 1 ? expandSpreads(spread[0], depth + 1) : [prop];
     });
   let pageExtensionsUnresolved = false;
-  let builtinBabelDisabled = configObjs.length > 0;
   for (const configObj of configObjs) {
     let branchExts: string[] | undefined;
     let branchUnresolved = false;
-    let branchBabelDisabled = false;
     // Within one object a later property replaces an earlier one (including
     // one from a spread), so child keys are tracked per branch, then merged.
     const branchNested = new Map<string, Set<string>>();
     for (const prop of expandSpreads(configObj)) {
-      // An unresolved spread may set or override `pageExtensions` and
-      // `experimental`.
+      // An unresolved spread may set or override `pageExtensions`.
       if (prop.type === "SpreadElement") {
         branchExts = undefined;
         branchUnresolved = true;
-        branchBabelDisabled = false;
       }
       const name = propertyKeyName(prop);
       if (!name) continue;
@@ -1160,23 +1161,6 @@ function collectConfigKeys(source: string): ConfigKeys {
       }
       branchNested.delete(name);
       const childObjs = resolveObjects(value);
-      if (name === "experimental") {
-        // Off only when every object `experimental` can be ends with the
-        // literal `false`, with no unresolved spread after it.
-        branchBabelDisabled =
-          childObjs.length > 0 &&
-          childObjs.every((childObj) => {
-            let disabled = false;
-            for (const childProp of expandSpreads(childObj)) {
-              if (childProp.type === "SpreadElement") disabled = false;
-              else if (propertyKeyName(childProp) === "turbopackUseBuiltinBabel") {
-                const childValue = unwrapExpression(childProp.value);
-                disabled = childValue?.type === "Literal" && childValue.value === false;
-              }
-            }
-            return disabled;
-          });
-      }
       if (!childObjs.length) continue;
       const children = new Set<string>();
       for (const childObj of childObjs) {
@@ -1192,13 +1176,54 @@ function collectConfigKeys(source: string): ConfigKeys {
     }
     branchExtensions.push(branchExts);
     if (branchUnresolved) pageExtensionsUnresolved = true;
-    if (!branchBabelDisabled) builtinBabelDisabled = false;
   }
   if (!pageExtensionsUnresolved && branchExtensions.some(Boolean)) {
     const sets = branchExtensions.map((e) => normalizePageExtensions(e));
     if (new Set(sets.map((set) => set.join(","))).size === 1) pageExtensions = sets[0];
     else pageExtensionsUnresolved = true;
   }
+
+  // `experimental.turbopackUseBuiltinBabel` counts as off only when it is
+  // certainly the literal `false`. Only plain objects are read, through
+  // variables, `as`/`satisfies`, parentheses and spreads of such objects: a
+  // wrapper call, a conditional, a function config or an unresolved spread on
+  // the way leaves it unknown.
+  function exactObject(
+    node: ESTree.Node | null | undefined,
+    depth = 0,
+  ): ESTree.ObjectExpression | null {
+    const value = unwrapExpression(node);
+    if (!value || depth > 10) return null;
+    if (value.type === "ObjectExpression") return value;
+    if (value.type === "Identifier") return exactObject(vars.get(value.name), depth + 1);
+    return null;
+  }
+  // The value `key` ends with: undefined when it isn't set, null when unknown.
+  function finalValue(
+    obj: ESTree.ObjectExpression,
+    key: string,
+    depth = 0,
+  ): ESTree.Node | null | undefined {
+    let value: ESTree.Node | null | undefined;
+    for (const prop of obj.properties) {
+      if (prop.type === "SpreadElement") {
+        const spread = depth < 10 ? exactObject(prop.argument) : null;
+        const spreadValue = spread ? finalValue(spread, key, depth + 1) : null;
+        if (spreadValue !== undefined) value = spreadValue;
+      } else if (prop.computed) {
+        value = null;
+      } else if (propertyKeyName(prop) === key) {
+        value = prop.value;
+      }
+    }
+    return value;
+  }
+  const configObj = exactObject(exported);
+  const experimental = configObj ? exactObject(finalValue(configObj, "experimental")) : null;
+  const babelSwitch = experimental
+    ? unwrapExpression(finalValue(experimental, "turbopackUseBuiltinBabel"))
+    : null;
+  const builtinBabelDisabled = babelSwitch?.type === "Literal" && babelSwitch.value === false;
 
   return { top, nested, pageExtensions, pageExtensionsUnresolved, builtinBabelDisabled };
 }
