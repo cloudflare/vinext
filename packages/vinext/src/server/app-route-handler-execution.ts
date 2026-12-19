@@ -430,7 +430,13 @@ async function executeAppRouteHandlerImpl(
       options.getActiveDraftModeState?.() ?? options.isDraftMode === true;
     const handlerDraftCookieBeforeCompletion =
       options.getDraftModeCookieHeader() ?? options.initialDraftModeCookie;
+    // Like Next.js's exportAppRoute, a build prerender writes only a status
+    // below 400 or a 404, and skips any other without reading its body.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    const prerenderReadsBody =
+      isBuildPrerender() && (response.status < 400 || response.status === 404);
     if (
+      (!isBuildPrerender() || prerenderReadsBody) &&
       shouldCompleteAppRouteHandlerResponse({
         dynamicConfig: options.handler.dynamic,
         dynamicUsedInHandler,
@@ -473,7 +479,7 @@ async function executeAppRouteHandlerImpl(
     // the try that catches dynamic usage. A body error reaches the catch below.
     // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     if (
-      isBuildPrerender() &&
+      prerenderReadsBody &&
       !options.isAutoHead &&
       response.body !== null &&
       !isFullyBufferedBody(response)
