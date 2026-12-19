@@ -149,6 +149,65 @@ async function buildConditionalExportFixture(projectDir: string): Promise<string
   return cssContents.join("\n");
 }
 
+// app/dashboard/layout.js imports global.css and the client component
+// inner.js, which imports shared.js (which imports global.css too).
+// src/outside.js, a client root outside the layout, imports ./placeholder.js,
+// which a user plugin redirects to app/dashboard/shared.js.
+async function buildPluginRedirectFixture(projectDir: string): Promise<string> {
+  const appDir = path.join(projectDir, "app");
+  const inner = path.join(appDir, "dashboard", "inner.js");
+  const shared = path.join(appDir, "dashboard", "shared.js");
+  const outside = path.join(projectDir, "src", "outside.js");
+  const plugin = createLayoutOwnedGlobalCssPlugin(
+    () => appDir,
+    () => null,
+    { getClientReferenceIds: () => [inner, outside] },
+  );
+  const redirectPlugin = {
+    name: "test:redirect-placeholder",
+    enforce: "pre" as const,
+    resolveId(source: string) {
+      return source === "./placeholder.js" ? shared : null;
+    },
+  };
+  const builder = await createBuilder({
+    root: projectDir,
+    configFile: false,
+    logLevel: "error",
+    plugins: [plugin, redirectPlugin],
+    environments: {
+      rsc: {
+        consumer: "server",
+        build: {
+          ssr: true,
+          outDir: "dist/rsc",
+          rolldownOptions: { input: path.join(appDir, "dashboard", "layout.js") },
+        },
+      },
+      client: {
+        consumer: "client",
+        build: {
+          outDir: "dist/client",
+          cssCodeSplit: false,
+          rolldownOptions: { input: path.join(projectDir, "src", "client.js") },
+        },
+      },
+    },
+  });
+
+  await builder.build(builder.environments.rsc);
+  await builder.build(builder.environments.client);
+
+  const clientOutputDir = path.join(projectDir, "dist", "client");
+  const outputFiles = await fs.readdir(clientOutputDir, { recursive: true });
+  const cssContents = await Promise.all(
+    outputFiles
+      .filter((file) => file.endsWith(".css"))
+      .map((file) => fs.readFile(path.join(clientOutputDir, file), "utf8")),
+  );
+  return cssContents.join("\n");
+}
+
 afterEach(async () => {
   await Promise.all(
     temporaryDirectories
@@ -176,6 +235,12 @@ describe("layout-owned global CSS production builds", () => {
     await expect(buildConditionalExportFixture(projectDir)).resolves.toContain(
       ".conditional-export-owner",
     );
+  });
+
+  it("follows client imports that a plugin's resolveId hook redirects", async () => {
+    const projectDir = await copyFixture("follows-client-imports-a-plugin-redirects");
+
+    await expect(buildPluginRedirectFixture(projectDir)).resolves.toContain(".layout-owned");
   });
 
   it("completes the actual Cloudflare Pages Router production build", async () => {

@@ -61,7 +61,7 @@ type ResolveContext = {
     source: string,
     importer?: string,
     options?: { skipSelf?: boolean },
-  ): Promise<{ id: string } | null>;
+  ): Promise<{ id: string; external?: boolean | "absolute" | "relative" } | null>;
 };
 
 function cleanModuleId(id: string): string {
@@ -116,7 +116,15 @@ function mayGlobModules(node: ESTree.Expression): boolean {
   return !LEAF_MODULE_RE.test(suffix);
 }
 
-function extractModuleSources(modulePath: string, source: string): ModuleSources {
+/**
+ * The imports of a module's source. With `commonJs`, a literal `require()`
+ * call counts as a static import, as the build bundles it as one.
+ */
+function extractModuleSources(
+  modulePath: string,
+  source: string,
+  { commonJs = false }: { commonJs?: boolean } = {},
+): ModuleSources {
   const result = parseSync(modulePath, source, {
     astType: "ts",
     lang: sourceModuleLang(modulePath),
@@ -154,6 +162,19 @@ function extractModuleSources(modulePath: string, source: string): ModuleSources
       if (node.source.type === "Literal" && typeof node.source.value === "string") {
         if (!sources.has(node.source.value)) sources.set(node.source.value, true);
       } else if (mayGlobModules(node.source)) {
+        hasUnknownImports = true;
+      }
+    } else if (
+      commonJs &&
+      node.type === "CallExpression" &&
+      node.callee.type === "Identifier" &&
+      node.callee.name === "require" &&
+      node.arguments.length > 0
+    ) {
+      const [argument] = node.arguments;
+      if (argument.type === "Literal" && typeof argument.value === "string") {
+        sources.set(argument.value, false);
+      } else if (argument.type !== "SpreadElement" && mayGlobModules(argument)) {
         hasUnknownImports = true;
       }
     } else if (
@@ -347,14 +368,22 @@ export function createLayoutOwnedGlobalCssPlugin(
     return SOURCE_MODULE_RE.test(modulePath) || configuredPageExtension(modulePath) !== undefined;
   }
 
-  // The imports of a source module, or null when they can't be read.
+  // The imports of a source module, or null when they can't be read. The
+  // project's own modules can use require(), which the build bundles. The
+  // require() calls inside packages aren't followed, as their unreadable
+  // imports aren't (see scanPagesGraph): that would walk whole CommonJS
+  // dependency trees, with their optional and platform-specific requires.
   function readModuleSources(modulePath: string): Promise<ModuleSources | null> {
     let sources = moduleSourcesCache.get(modulePath);
     if (!sources) {
       sources = (async () => {
         try {
           const source = await fs.readFile(modulePath, "utf8");
-          if (SOURCE_MODULE_RE.test(modulePath)) return extractModuleSources(modulePath, source);
+          if (SOURCE_MODULE_RE.test(modulePath)) {
+            return extractModuleSources(modulePath, source, {
+              commonJs: !isUnscannedModule(path.resolve(modulePath)),
+            });
+          }
           if (configuredPageExtension(modulePath) !== undefined) {
             return await extractMdxModuleSources(modulePath, source, options);
           }
@@ -368,12 +397,10 @@ export function createLayoutOwnedGlobalCssPlugin(
     return sources;
   }
 
+  // The files inside pages/api/, which vinext's apiRouter serves. A root
+  // pages/api.<ext> is a page to vinext's pagesRouter, so it's scanned.
   function isPagesApiRoute(modulePath: string, pagesDir: string): boolean {
-    const relativePath = path.relative(pagesDir, modulePath);
-    if (relativePath.startsWith("api/")) return true;
-
-    const lowerRelativePath = relativePath.toLowerCase();
-    return normalizedPageExtensions().some((extension) => lowerRelativePath === `api.${extension}`);
+    return path.relative(pagesDir, modulePath).startsWith("api/");
   }
 
   function addOwners(moduleId: string, owners: Iterable<string>): void {
@@ -529,11 +556,7 @@ export function createLayoutOwnedGlobalCssPlugin(
   // modules import in the browser, which the RSC build replaces with client
   // references. Modules inside packages or outside the project aren't scanned
   // (see isUnscannedModule).
-  async function scanClientGraph(
-    context: ResolveContext,
-    pluginContext: ResolveContext,
-    roots: Iterable<string>,
-  ): Promise<void> {
+  async function scanClientGraph(context: ResolveContext, roots: Iterable<string>): Promise<void> {
     const visited = new Set<string>();
     const pending = [...roots].filter((id) => !isGeneratedModule(id));
 
@@ -555,25 +578,28 @@ export function createLayoutOwnedGlobalCssPlugin(
       }
 
       for (const { source: importSource } of sources.imports) {
-        let resolved = await resolveExternalImport(context, importSource, modulePath);
+        // The build follows what the plugins' resolveId hooks resolve to,
+        // which can differ from what the file system has.
+        const pluginResolved = await context.resolve(importSource, modulePath, {
+          skipSelf: true,
+        });
+        // An external import isn't bundled.
+        if (pluginResolved?.external) continue;
+        // A virtual module can import anything.
+        if (pluginResolved && isGeneratedModule(pluginResolved.id)) {
+          graphIsIncomplete = true;
+          return;
+        }
+        const resolved =
+          pluginResolved?.id ?? (await resolveFromFileSystem(importSource, modulePath));
         if (!resolved) {
           // A path always resolves, so missing one means the scan is wrong.
           if (importSource.startsWith(".") || importSource.startsWith("/")) {
             graphIsIncomplete = true;
             return;
           }
-          // Vite's resolver doesn't run plugins' resolveId hooks, which the
-          // client build does. What they resolve to a virtual module can import
-          // anything; what nothing resolves isn't part of the build.
-          const pluginResolved = await pluginContext.resolve(importSource, modulePath, {
-            skipSelf: true,
-          });
-          if (!pluginResolved) continue;
-          if (isGeneratedModule(pluginResolved.id)) {
-            graphIsIncomplete = true;
-            return;
-          }
-          resolved = pluginResolved.id;
+          // What nothing resolves isn't part of the build.
+          continue;
         }
         addImport(modulePath, resolved, false);
         if (!STYLESHEET_RE.test(cleanModuleId(resolved))) pending.push(resolved);
@@ -590,7 +616,10 @@ export function createLayoutOwnedGlobalCssPlugin(
     if (resolved && !resolved.id.startsWith("\0") && path.isAbsolute(cleanModuleId(resolved.id))) {
       return resolved.id;
     }
+    return resolveFromFileSystem(source, importer);
+  }
 
+  async function resolveFromFileSystem(source: string, importer: string): Promise<string | null> {
     if (source.startsWith(".")) {
       const relativePath = path.resolve(
         path.dirname(cleanModuleId(importer)),
@@ -742,17 +771,19 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
   }
 
-  // Resolves as the current build environment does. Vite's resolver is much
-  // cheaper than resolving through every plugin's resolveId hook.
+  // Resolves as the current build environment does: through the plugins'
+  // resolveId hooks first, since one can redirect an import that Vite's
+  // resolver also resolves, then through Vite's resolver.
   function environmentResolveContext(context: {
     environment?: { name: string; config?: ResolvedConfig };
     resolve: ResolveContext["resolve"];
   }): ResolveContext {
     const environment = context.environment;
-    if (!environment?.config) return context;
-    const resolveId = createIdResolver(environment.config);
+    const resolveId = environment?.config ? createIdResolver(environment.config) : null;
     return {
       async resolve(source, importer) {
+        const resolved = await context.resolve(source, importer, { skipSelf: true });
+        if (resolved || !resolveId) return resolved;
         const id = await resolveId(environment as never, source, importer);
         return id ? { id } : null;
       },
@@ -784,7 +815,7 @@ export function createLayoutOwnedGlobalCssPlugin(
         const clientEntries = (options.getClientEntries?.() ?? []).filter(
           (entry): entry is string => entry !== null,
         );
-        await scanClientGraph(context, this, [...clientReferenceIds, ...clientEntries]);
+        await scanClientGraph(context, [...clientReferenceIds, ...clientEntries]);
       }
     },
 
