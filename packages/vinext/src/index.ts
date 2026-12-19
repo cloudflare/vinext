@@ -2460,6 +2460,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     string,
     ModuleDependencyStore<DevPagesModuleDependency>
   >();
+  // Dev route type generation writes into the project in the background.
+  // Keyed by each dev server's environments so closeBundle, which Vite runs
+  // for every environment on server.close(), stops that server's generation
+  // and waits for an in-flight write. A restart creates the new server before
+  // closing the old one, so a single plugin-level slot would mix them up.
+  const stopDevRouteTypeGeneration = new WeakMap<object, () => Promise<void>>();
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -5701,8 +5707,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           );
         }
 
+        // next.config's resolver extensions apply to the app's own modules.
+        // Nitro's `nitro` environment bundles Nitro's runtime, whose preset
+        // entries are extensionless imports of `.mjs` files, around the
+        // already-built app services, so it keeps the default extensions.
         const configuredExtensions =
-          name === "client" ? nextConfig.resolveExtensions : nextConfig.serverResolveExtensions;
+          hasNitroPlugin && name === "nitro"
+            ? null
+            : name === "client"
+              ? nextConfig.resolveExtensions
+              : nextConfig.serverResolveExtensions;
         // Explicit resolver extensions replace vinext's defaults, matching
         // Next.js/Turbopack semantics; callers who override them must include
         // `.cjs`/`.cts` if they need extensionless imports of CJS config files.
@@ -7645,6 +7659,7 @@ export const loadServerActionClient = ${
 
         let appRouteTypeGeneration: Promise<void> | null = null;
         let appRouteTypeGenerationPending = false;
+        let appRouteTypeGenerationStopped = false;
 
         function isPagesAppFile(filePath: string): boolean {
           const relativePath = path.relative(pagesDir, filePath);
@@ -7680,7 +7695,7 @@ export const loadServerActionClient = ${
         }
 
         async function drainAppRouteTypeGeneration() {
-          while (appRouteTypeGenerationPending) {
+          while (appRouteTypeGenerationPending && !appRouteTypeGenerationStopped) {
             appRouteTypeGenerationPending = false;
             try {
               await writeRouteTypes();
@@ -7691,6 +7706,7 @@ export const loadServerActionClient = ${
         }
 
         function regenerateAppRouteTypes() {
+          if (appRouteTypeGenerationStopped) return;
           appRouteTypeGenerationPending = true;
           if (appRouteTypeGeneration) return;
 
@@ -7700,6 +7716,16 @@ export const loadServerActionClient = ${
             // check but before this finally runs; restart the loop if so.
             if (appRouteTypeGenerationPending) regenerateAppRouteTypes();
           });
+        }
+
+        // server.close() must not resolve while route types are still being
+        // written into the project: stop new runs and wait for the current one.
+        async function stopAppRouteTypeGeneration() {
+          appRouteTypeGenerationStopped = true;
+          await appRouteTypeGeneration;
+        }
+        for (const environment of Object.values(server.environments)) {
+          stopDevRouteTypeGeneration.set(environment, stopAppRouteTypeGeneration);
         }
 
         regenerateAppRouteTypes();
@@ -9147,6 +9173,11 @@ export const loadServerActionClient = ${
             void handlePagesMiddleware!(req, res, next).catch(next);
           });
         };
+      },
+
+      // Vite runs closeBundle for each dev environment on server.close().
+      async closeBundle() {
+        await stopDevRouteTypeGeneration.get(this.environment)?.();
       },
     },
     {
