@@ -147,12 +147,17 @@ describe("next/legacy/image layout markup matches Next.js", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       for (const layout of ["intrinsic", "fixed", "responsive"] as const) {
-        const [image] = images(
-          render({ src: "https://example.com/photo.jpg", layout, loading: "eager" }),
-        );
-        expect(image).toBe(
-          `<img src="https://example.com/photo.jpg" alt="Photo" loading="eager" decoding="async" style="${LAYOUT_STYLE}" data-nimg="${layout}"/>`,
-        );
+        // An explicit zero size, which next/legacy/image keeps, renders the
+        // same <img>, with the remote src its fallback has too.
+        for (const size of [{}, { width: 0, height: 0 }]) {
+          const [image, fallback] = images(
+            render({ src: "https://example.com/photo.jpg", layout, ...size }),
+          );
+          expect(image).toBe(
+            `<img src="https://example.com/photo.jpg" alt="Photo" loading="lazy" decoding="async" style="${LAYOUT_STYLE}" data-nimg="${layout}"/>`,
+          );
+          expect(attr(fallback, "src")).toBe("https://example.com/photo.jpg");
+        }
       }
       const [sized] = images(
         render({ src: "https://example.com/photo.jpg", layout: "responsive", sizes: "50vw" }),

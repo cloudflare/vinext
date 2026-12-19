@@ -554,9 +554,15 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     }
     // A legacy image on a host Unpic doesn't transform renders a plain <img>:
     // Unpic would pass its width, height, layout and breakpoints through as
-    // attributes, which Next.js's legacy <img> never has. Without a size, the
-    // image takes the fallback below, as it would without this check.
-    if (legacyLayout && imgWidth && imgHeight && !isUnpicTransformed(src)) {
+    // attributes, which Next.js's legacy <img> never has. An explicit zero
+    // size, which next/legacy/image keeps, counts; without a size, the image
+    // takes the fallback below, as it would without this check.
+    if (
+      legacyLayout &&
+      imgWidth !== undefined &&
+      imgHeight !== undefined &&
+      !isUnpicTransformed(src)
+    ) {
       preloadImageResource({
         shouldPreload,
         src,
