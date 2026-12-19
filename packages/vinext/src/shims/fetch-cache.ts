@@ -1340,15 +1340,28 @@ class SharedFetchRefreshError extends Error {
 
 // Like Next.js's patch-fetch, whose stale revalidation (`doOriginalFetch(true)`)
 // doesn't pass the caller's `signal` through: the refresh is shared by every
-// reader of the key, so no single reader's abort may cancel it.
-function withoutAbortSignal(
+// reader of the key, so no single reader's abort may cancel it. Returns a
+// factory, so each attempt (the refresh and its retry) sends a fresh copy of a
+// Request input's body.
+function createUnsignaledFetch(
   input: string | URL | Request,
   init: RequestInit | undefined,
-): [string | URL | Request, RequestInit | undefined] {
-  return [
-    input instanceof Request ? new Request(input, { signal: null }) : input,
-    init?.signal ? { ...init, signal: null } : init,
-  ];
+): () => Promise<Response> {
+  const unsignaledInit = init?.signal ? { ...init, signal: null } : init;
+  if (!(input instanceof Request)) return () => dedupeFetch(input, unsignaledInit);
+  if (unsignaledInit?.body === undefined) {
+    const unsignaledInput = new Request(input, { signal: null });
+    return () => dedupeFetch(unsignaledInput.clone(), unsignaledInit);
+  }
+  // The init body moves into the Request, which leaves the input's own body
+  // unread and lets each attempt clone it.
+  const { body, ...initWithoutBody } = unsignaledInit;
+  const unsignaledInput = new Request(input, {
+    signal: null,
+    body,
+    ...("duplex" in unsignaledInit ? { duplex: unsignaledInit.duplex } : {}),
+  } as RequestInit);
+  return () => dedupeFetch(unsignaledInput.clone(), initWithoutBody);
 }
 
 async function bufferFetchResponse(response: Response): Promise<BufferedFetchResponse> {
@@ -1809,7 +1822,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
           if (!refresh) {
             const staleForWrite = cached;
             const ownRefresh = (async () => {
-              const fetchFresh = () => dedupeFetch(...withoutAbortSignal(input, fetchInit));
+              const fetchFresh = createUnsignaledFetch(input, fetchInit);
               const fresh = await fetchFresh().catch((err: unknown) => {
                 console.error("[vinext] fetch cache foreground refresh failed, retrying:", err);
                 return fetchFresh();

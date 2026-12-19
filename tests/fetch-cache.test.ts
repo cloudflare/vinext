@@ -1643,6 +1643,59 @@ describe("fetch cache shim", () => {
     }
   });
 
+  it.each([
+    { name: "a Request input's body", initBody: undefined, expected: "request-body" },
+    {
+      name: "an init body replacing the Request input's",
+      initBody: "init-body",
+      expected: "init-body",
+    },
+  ])("resends $name on a failed foreground refresh's retry", async ({ initBody, expected }) => {
+    const seenBodies: string[] = [];
+    let failNext = false;
+    fetchMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+      const body = await new Request(input, init).text();
+      seenBodies.push(body);
+      if (failNext) {
+        failNext = false;
+        throw new Error("upstream reset");
+      }
+      return defaultFetchMockImplementation(input, init);
+    });
+    const makeRequest = () =>
+      new Request("https://api.example.com/foreground-retry-body", {
+        method: "POST",
+        body: "request-body",
+        headers: { "content-type": "text/plain" },
+      });
+    const makeInit = (): RequestInit & { next: { revalidate: number } } => ({
+      ...(initBody === undefined ? {} : { body: initBody }),
+      next: { revalidate: 1 },
+    });
+
+    await fetch(makeRequest(), makeInit());
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    seenBodies.length = 0;
+    failNext = true;
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await runWithRequestContext(createRequestContext(), async () => {
+        const response = await fetch(makeRequest(), makeInit());
+        expect(((await response.json()) as { count: number }).count).toBe(2);
+      });
+    } finally {
+      consoleError.mockRestore();
+    }
+    // The failed attempt and its retry each sent the request's body.
+    expect(seenBodies).toEqual([expected, expected]);
+  });
+
   it("a miss passes the token its read was given to the write filling it", async () => {
     const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
     const get = vi.spyOn(handler, "get");
