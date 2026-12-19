@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { assertOutputDirIsSafe } from "./clean-output.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
 import {
@@ -14,11 +15,11 @@ import {
   type OutputFileTracing,
 } from "./output-file-tracing.js";
 
+/** The package.json fields the standalone copier reads. Only dependency names are used. */
 type PackageJson = {
   name?: string;
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  optionalDependencies?: Record<string, string>;
+  dependencies?: Record<string, unknown>;
+  optionalDependencies?: Record<string, unknown>;
 };
 
 type StandaloneBuildOptions = {
@@ -47,7 +48,15 @@ type QueueEntry = {
 };
 
 function readPackageJson(packageJsonPath: string): PackageJson {
-  return JSON.parse(fs.readFileSync(packageJsonPath, "utf-8")) as PackageJson;
+  const pkg: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+  if (!isUnknownRecord(pkg)) return {};
+  return {
+    name: typeof pkg.name === "string" ? pkg.name : undefined,
+    dependencies: isUnknownRecord(pkg.dependencies) ? pkg.dependencies : undefined,
+    optionalDependencies: isUnknownRecord(pkg.optionalDependencies)
+      ? pkg.optionalDependencies
+      : undefined,
+  };
 }
 
 /** Returns both `dependencies` and `optionalDependencies` keys — the full set of potential runtime deps. */
@@ -77,15 +86,15 @@ function readServerExternalsManifest(serverDir: string): string[] {
   if (!fs.existsSync(manifestPath)) {
     return [];
   }
-  return (
-    readJsonFile<string[]>(manifestPath, {
-      onError: (err) => {
-        console.warn(
-          `[vinext] Warning: failed to parse ${manifestPath}, proceeding without externals manifest: ${String(err)}`,
-        );
-      },
-    }) ?? []
-  );
+  const manifest = readJsonFile(manifestPath, {
+    onError: (err) => {
+      console.warn(
+        `[vinext] Warning: failed to parse ${manifestPath}, proceeding without externals manifest: ${String(err)}`,
+      );
+    },
+  });
+  if (!Array.isArray(manifest)) return [];
+  return manifest.filter((packageName): packageName is string => typeof packageName === "string");
 }
 
 function resolvePackageJsonPath(packageName: string, resolver: NodeRequire): string | null {

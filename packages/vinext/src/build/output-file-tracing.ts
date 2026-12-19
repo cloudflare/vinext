@@ -191,7 +191,9 @@ function keepLink(
   let real: string | undefined;
   try {
     real = fs.realpathSync(next);
-  } catch {}
+  } catch {
+    // An unresolvable link has no real path; the check below then uses only `next`.
+  }
   if (walk.isInOutput(toSlash(next)) || (real !== undefined && walk.isInOutput(toSlash(real)))) {
     return undefined;
   }
@@ -252,6 +254,7 @@ function visitFilesAt(
     source = fs.realpathSync(matched);
     stats = fs.statSync(source);
   } catch {
+    // A broken link or a file removed since the glob matched: nothing to copy.
     return;
   }
   if (walk.isInOutput(toSlash(source))) return;
@@ -442,7 +445,9 @@ function createSymlink(target: string, linkPath: string, sourcePath: string): vo
   if (process.platform === "win32") {
     try {
       isDirectory = fs.statSync(sourcePath).isDirectory();
-    } catch {}
+    } catch {
+      // A source that can't be stat'd is linked as a file.
+    }
   }
   try {
     fs.symlinkSync(target, linkPath, isDirectory ? "dir" : "file");

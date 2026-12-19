@@ -162,7 +162,9 @@ export function createStyledJsxPlugin(
 
         try {
           return getNextRequire()?.resolve(source) ?? null;
-        } catch {}
+        } catch {
+          // Not resolvable from Next.js; try the project below.
+        }
 
         try {
           return createProjectRequire(projectRoot).resolve(source);

@@ -628,4 +628,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
 const Image: React.ForwardRefExoticComponent<ImageProps & React.RefAttributes<HTMLImageElement>> =
   ImageImpl;
 
+// `next/image` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/shared/lib/image-external.js), so a CommonJS dependency's
+// `__importDefault(require("next/image")).default` is the component.
+export const __esModule = true;
+
 export default Image;

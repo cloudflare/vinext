@@ -1421,6 +1421,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               },
               tags: ctx.tags,
               revalidate: revalidateSeconds,
+              // Every handler round-trips the value, not always `cacheControl`.
+              expire: effectiveLife.expire,
+              stale: effectiveLife.stale,
             } satisfies CachedFetchValue;
             const cacheContext = {
               fetchCache: true,
@@ -1551,8 +1554,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       ) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));
+          // A custom handler may return the value without `cacheControl`, or
+          // with only part of it; the value carries the same lifetime claim.
+          const cacheControl = hitCacheControl(existing.cacheControl, existing.value);
           // An entry the render leaves out contributes neither tags nor life.
-          const omitted = excludesShortStale && isOmittedFromRender(existing.cacheControl?.stale);
+          const omitted = excludesShortStale && isOmittedFromRender(cacheControl.stale);
           // Surface the cached entry's tags to the surrounding request so the
           // enclosing page / route-handler ISR entry carries them even on a data
           // cache HIT — otherwise `revalidateTag()` could not evict the rendered
@@ -1563,7 +1569,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             {},
             { preserveServerReferences: true },
           );
-          if (!omitted) recordRequestScopedCacheControl(existing.cacheControl);
+          if (!omitted) recordRequestScopedCacheControl(cacheControl);
           const hit = {
             serialized: {
               body: existing.value.data.body,
@@ -1571,7 +1577,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             },
             tags: existing.value.tags ?? [],
             readRootParamNames: knownRootParamsByFunctionId.get(id),
-            cacheControl: existing.cacheControl,
+            cacheControl,
           } satisfies DevPrivateFill;
           devPrivateFillLeader?.settle(hit);
           retainPrivateResult?.({
@@ -1584,7 +1590,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             regenerateInBackground(id, () => generate(false, staleEntry));
           }
           return excludesShortStale
-            ? excludeUnprefetchableEntry(existing.cacheControl?.stale, result)
+            ? excludeUnprefetchableEntry(cacheControl.stale, result)
             : result;
         } catch {
           // Corrupted entry, fall through to re-execute
@@ -1681,6 +1687,24 @@ function throwPrivateUseCacheOutsideRequestError(): never {
   const ctx = getRequestContext();
   if (ctx) ctx.invalidDynamicUsageError = error;
   throw error;
+}
+
+/**
+ * A `"use cache"` hit's lifetime claim: each field the handler's `cacheControl`
+ * defines, else the one stored in the value. A handler that serializes the
+ * value as JSON turns an infinite lifetime into `null`, which reads as no
+ * claim: like `Infinity`, it doesn't lower the enclosing minimum.
+ */
+function hitCacheControl(
+  cacheControl: CacheControlMetadata | undefined,
+  value: CachedFetchValue,
+): CacheControlMetadata {
+  const seconds = (field: unknown) => (typeof field === "number" ? field : undefined);
+  return {
+    revalidate: cacheControl?.revalidate ?? seconds(value.revalidate) ?? false,
+    expire: cacheControl?.expire ?? seconds(value.expire),
+    stale: cacheControl?.stale ?? seconds(value.stale),
+  };
 }
 
 function cacheControlToLife(cacheControl: CacheControlMetadata): CacheLifeConfig {

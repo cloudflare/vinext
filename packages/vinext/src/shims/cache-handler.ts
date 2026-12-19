@@ -44,6 +44,13 @@ export type CachedFetchValue = {
   };
   tags?: string[];
   revalidate: number | false;
+  /**
+   * A `"use cache"` entry's resolved `cacheLife` expire and stale, stored in
+   * the value beside `revalidate` (like Next.js's `CacheEntry`) so a warm hit
+   * replays them even from a handler that doesn't return `cacheControl`.
+   */
+  expire?: number;
+  stale?: number;
 };
 
 export type CachedAppPageValue = {
