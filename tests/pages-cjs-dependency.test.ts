@@ -80,6 +80,12 @@ describe("Pages Router dev SSR with a CommonJS dependency in a Pages-only app (#
     );
   });
 
+  it("reads an __esModule module's default only when it is imported, and live", () => {
+    expect(html).toMatch(
+      /<p id="es-module-getter">es module getter: (<!-- -->)?getter named(<!-- -->)? (<!-- -->)?0(<!-- -->)? (<!-- -->)?updated<\/p>/,
+    );
+  });
+
   it("gives a dependency reading __dirname its own directory", () => {
     expect(html).toMatch(/<p id="dirname">dirname: (<!-- -->)?cjs-dirname<\/p>/);
   });

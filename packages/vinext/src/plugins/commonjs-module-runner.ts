@@ -1,6 +1,6 @@
 import MagicString from "magic-string";
 import { parse, type DevEnvironment, type Environment, type ESTree, type Plugin } from "vite";
-import type { ssrExportAllKey, ssrModuleExportsKey } from "vite/module-runner";
+import type { ssrExportAllKey, ssrExportNameKey, ssrModuleExportsKey } from "vite/module-runner";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { findAstBindingScope, isFunctionNode, walkAstScopes } from "./ast-scope.js";
 import { forEachAstChild, staticStringValue } from "./ast-utils.js";
@@ -75,6 +75,10 @@ export function createConvertedCommonJsModules(): ConvertedCommonJsModules {
 // without loading the runner here.
 const SSR_EXPORT_ALL_KEY: typeof ssrExportAllKey = "__vite_ssr_exportAll__";
 
+// The module runner's named-export helper, in scope of every module it
+// evaluates: it defines an export on the module's namespace as a getter.
+const SSR_EXPORT_NAME_KEY: typeof ssrExportNameKey = "__vite_ssr_exportName__";
+
 // A view of the own property names of `module.exports` that the helper
 // enumerates, so a non-enumerable own property
 // (`Object.defineProperty(exports, "x", { value })`) is a named export too,
@@ -89,7 +93,11 @@ const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "obj
 // `__esModule` and has one (a Babel- or TypeScript-compiled module). Ported
 // from Turbopack's `esmImport`, which calls `interopEsm(raw, ns,
 // raw.__esModule)` (turbopack-ecmascript-runtime, shared/runtime/runtime-utils.ts):
-// it keeps a `default` key, own or inherited, only for an `__esModule` module.
+// it keeps a `default` key, own or inherited, only for an `__esModule` module,
+// through a getter (`createGetter(raw, key)`). So it is a getter here too, read
+// only when an importer reads the default: a getter-backed `default` isn't
+// invoked while the module initializes, or for a named-only import, and a
+// later change to it shows through.
 const DEFAULT_EXPORT = `((e) => ((typeof e === "object" && e !== null) || typeof e === "function") && e.__esModule && "default" in e ? e.default : e)(module.exports)`;
 
 // The module also exports its whole `module.exports` under the name
@@ -101,7 +109,7 @@ const moduleRunnerFooter = (moduleExportsBinding: string): string => `
 ;${moduleExportsBinding} = module.exports;
 ${SSR_EXPORT_ALL_KEY}(module.exports);
 ${SSR_EXPORT_ALL_KEY}(${OWN_PROPERTY_NAMES_VIEW});
-export default ${DEFAULT_EXPORT};
+${SSR_EXPORT_NAME_KEY}("default", () => ${DEFAULT_EXPORT});
 export { ${moduleExportsBinding} as "module.exports" };
 `;
 
