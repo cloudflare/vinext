@@ -2,12 +2,7 @@ import nodeModule from "node:module";
 import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
-
-/**
- * Query parameter the production server adds to a server entry's URL when it
- * imports the entry again after a rebuild to the same output path.
- */
-export const REBUILD_IMPORT_PARAM = "vinext-rebuild";
+import { REBUILD_IMPORT_PARAM } from "./rebuild-import-param.js";
 
 /**
  * The output roots of each server entry imported again after a rebuild, one

@@ -29,7 +29,7 @@ import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
-import { importRebuiltServerEntry, REBUILD_IMPORT_PARAM } from "./rebuild-import-scope.js";
+import { REBUILD_IMPORT_PARAM } from "./rebuild-import-param.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -340,6 +340,9 @@ export async function importServerEntryModule(
   // The entry is imported under its real path, whose directory a symlinked
   // entry file does not share.
   const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];
+  // Loaded only for a same-path rebuild, so a server that imports each entry
+  // once never loads the hook or `node:worker_threads`.
+  const { importRebuiltServerEntry } = await import("./rebuild-import-scope.js");
   return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
 }
 

@@ -3,12 +3,13 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vite-plus/test";
-import {
-  propagateRebuildQueryWithin,
-  REBUILD_IMPORT_PARAM,
-} from "../packages/vinext/src/server/rebuild-import-scope.js";
+import { REBUILD_IMPORT_PARAM } from "../packages/vinext/src/server/rebuild-import-param.js";
+import { propagateRebuildQueryWithin } from "../packages/vinext/src/server/rebuild-import-scope.js";
 
 const execFileAsync = promisify(execFile);
+const RESOLVE_TS_SOURCES = pathToFileURL(
+  path.resolve(import.meta.dirname, "./fixtures/resolve-ts-sources.mjs"),
+).href;
 const WITHOUT_REGISTER_HOOKS = pathToFileURL(
   path.resolve(import.meta.dirname, "./fixtures/without-register-hooks.mjs"),
 ).href;
@@ -122,6 +123,8 @@ describe("rebuild import scope", () => {
         }));
       `;
       const { stdout } = await execFileAsync(process.execPath, [
+        "--import",
+        RESOLVE_TS_SOURCES,
         ...preload,
         "--input-type=module",
         "-e",
@@ -163,6 +166,8 @@ describe("rebuild import scope", () => {
     const { stdout } = await execFileAsync(process.execPath, [
       "--permission",
       "--allow-fs-read=*",
+      "--import",
+      RESOLVE_TS_SOURCES,
       "--import",
       WITHOUT_REGISTER_HOOKS,
       "--input-type=module",
