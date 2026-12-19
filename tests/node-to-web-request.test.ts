@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, vi } from "vite-plus/test";
-import type { IncomingMessage } from "node:http";
+import { EventEmitter } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 
 /**
@@ -245,6 +246,59 @@ describe("nodeToWebRequest", () => {
     expect(first.done).toBe(false);
     expect(Buffer.from(first.value ?? []).toString()).toBe("original");
     expect(await reader.read()).toEqual({ done: true, value: undefined });
+  });
+
+  // Node discards a body nothing consumes once the response finishes
+  // (`req._dump()`); a body left paused would stall a keep-alive connection.
+  it("discards a body no one holds once the response finishes", async () => {
+    const request = new Readable({ read() {} });
+    const response = new EventEmitter();
+    const body = readNodeStream(request as IncomingMessage, response as ServerResponse);
+
+    response.emit("finish");
+    request.push(Buffer.from("rest"));
+
+    expect(request.readableFlowing).toBe(true);
+    expect(request.listenerCount("data")).toBe(0);
+    await expect(body.getReader().read()).rejects.toThrow("discarded");
+  });
+
+  it("keeps feeding a reader that keeps up after the response finishes", async () => {
+    const request = new Readable({ read() {} });
+    const response = new EventEmitter();
+    const reader = readNodeStream(
+      request as IncomingMessage,
+      response as ServerResponse,
+    ).getReader();
+
+    response.emit("finish");
+    let received = 0;
+    for (let i = 0; i < 12; i++) {
+      request.push(Buffer.alloc(1024 * 1024, i));
+      const { value } = await reader.read();
+      received += value?.byteLength ?? 0;
+    }
+    request.push(null);
+
+    expect(received).toBe(12 * 1024 * 1024);
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it("discards a held but unread body past 10 MiB after the response finishes", async () => {
+    const request = new Readable({ read() {} });
+    const response = new EventEmitter();
+    const reader = readNodeStream(
+      request as IncomingMessage,
+      response as ServerResponse,
+    ).getReader();
+
+    response.emit("finish");
+    expect(request.readableFlowing).toBe(true);
+    for (let i = 0; i < 11; i++) request.push(Buffer.alloc(1024 * 1024, i));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(request.listenerCount("data")).toBe(0);
+    await expect(reader.read()).rejects.toThrow("discarded");
   });
 
   it("cancels without destroying the Node request and drains the remainder", async () => {
