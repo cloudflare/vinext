@@ -165,6 +165,7 @@ import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
 import {
   applyCdnResponseHeaders,
   captureCdnResponsePolicyOverrides,
+  DEV_DOCUMENT_CACHE_CONTROL,
   isCdnResponsePolicyHeader,
   NEVER_CACHE_CONTROL,
   reconcileCdnResponseHeadersAfterOuterPolicy,
@@ -1103,6 +1104,44 @@ function requestWithoutRscCacheBustingSearchParam(request: Request): Request {
   // App middleware creates the one explicit tee when it genuinely needs an
   // isolated branch.
   return cloneRequestWithUrl(request, url.toString());
+}
+
+// As Next.js's app-page-runtime.ts does for every `routeModule.isDev`
+// response, a development page response, document or RSC payload, carries
+// exactly `no-store`, whatever the route's caching config, next.config or
+// middleware set: anything storable lets a back navigation restore the page
+// from before the latest edit. It is reasserted after next.config headers.
+// test/development/dev-cache-control/dev-cache-control.test.ts and
+// test/e2e/app-dir/custom-cache-control/custom-cache-control.test.ts
+const devPageResponses = new WeakSet<Response>();
+
+function markDevPageResponse(response: Response): void {
+  devPageResponses.add(response);
+}
+
+/** Send a development page response with the development `no-store` policy. */
+function withDevPageCacheControl(response: Response): Response {
+  const applyPolicy = (headers: Headers): void => {
+    applyCdnResponseHeaders(headers, { cacheControl: DEV_DOCUMENT_CACHE_CONTROL });
+  };
+  try {
+    applyPolicy(response.headers);
+    return response;
+  } catch {
+    // Response.redirect() exposes immutable headers.
+    const headers = new Headers(response.headers);
+    applyPolicy(headers);
+    const rebuilt = preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
+    copyLinkHeaderProvenance(response.headers, rebuilt.headers);
+    return rebuilt;
+  }
 }
 
 /** Send a response with a never-cache policy, rebuilding immutable headers. */
@@ -3677,6 +3716,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ),
       );
     }
+    // Dev keeps the single-stage path: a response stage only runs in a
+    // multi-stage production build.
+    if (options.isDev && !matchedResponseStage) markDevPageResponse(pageResponse);
     return markAppRscApplicationResponse(pageResponse);
   };
 
@@ -3964,9 +4006,10 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
             requestContext: preMiddlewareRequestContext,
           });
           if (serverActionResponses.has(response)) return withServerActionCacheControl(response);
-          return interceptionResponseUncacheable || unmatchedRouteResponses.has(response)
-            ? withNeverCacheControl(response)
-            : response;
+          if (interceptionResponseUncacheable || unmatchedRouteResponses.has(response)) {
+            return withNeverCacheControl(response);
+          }
+          return devPageResponses.has(response) ? withDevPageCacheControl(response) : response;
         },
         {
           cacheComponents: options.createPprFallbackShells !== undefined,

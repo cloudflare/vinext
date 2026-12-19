@@ -6393,6 +6393,8 @@ describe("createAppRscHandler", () => {
             }),
         );
         const handler = createHandler({
+          // The page's own policy passes through in production; dev sends no-store.
+          isDev: false,
           configHeaders: [],
           configRewrites,
           dispatchMatchedPage,
@@ -8982,6 +8984,8 @@ describe("createAppRscHandler", () => {
         }),
     );
     const handler = createHandler({
+      // The page's own policy passes through in production; dev sends no-store.
+      isDev: false,
       configHeaders: [],
       dispatchMatchedPage,
       matchInterceptRoute: (_pathname, sourcePathname) =>
@@ -9028,6 +9032,8 @@ describe("createAppRscHandler", () => {
           }),
       );
       const handler = createHandler({
+        // The page's own policy passes through in production; dev sends no-store.
+        isDev: false,
         configHeaders: [],
         dispatchMatchedPage,
         matchInterceptRoute: (_pathname, sourcePathname) =>
@@ -9464,6 +9470,8 @@ describe("createAppRscHandler", () => {
         }),
     );
     const handler = createHandler({
+      // The page's own policy passes through in production; dev sends no-store.
+      isDev: false,
       configHeaders: [],
       dispatchMatchedPage,
       hasInterceptionId: (requestedId) => matcher.hasInterceptionId(requestedId),
@@ -15209,6 +15217,8 @@ describe("createAppRscHandler", () => {
         return null;
       };
       const handler = createHandler({
+        // The page's own policy passes through in production; dev sends no-store.
+        isDev: false,
         configHeaders: [],
         configRewrites: {
           beforeFiles: [],
