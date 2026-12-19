@@ -5803,10 +5803,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Fail the build when targeting Cloudflare Workers without the
         // cloudflare() plugin. Without it, wrangler's esbuild can't resolve
         // virtual:vinext-rsc-entry and produces a cryptic error. (#325)
+        // A static export deploys as static assets only, with no Worker, so
+        // it builds without the plugin.
         if (
           config.command === "build" &&
           !hasCloudflarePlugin &&
           !hasNitroPlugin &&
+          nextConfig.output !== "export" &&
           hasWranglerConfig(root) &&
           !options.disableAppRouter
         ) {

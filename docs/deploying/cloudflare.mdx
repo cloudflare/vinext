@@ -162,6 +162,30 @@ A first deployment cannot use [cache warming](/docs/guides/caching#cache-warming
 
 In Response Store service-binding mode, deploy the Response Store from your machine with `build:vinext` and `deploy:response-store` (`build` and `deploy:response-store` for `create-vinext-app` projects) before the first Workers Builds deployment. Until it exists, deploying the application fails because the application's `RESPONSE_STORE` service binding refers to a Worker that is not found. Workers Builds deployments do not deploy the Response Store, so redeploy it the same way when its package or config changes.
 
+## Static exports
+
+A Next.js [static export](https://nextjs.org/docs/app/guides/static-exports) has no server, so for an app whose `next.config` sets `output: "export"`, vinext deploys only the exported files, as an assets-only Worker with no Worker code. No request renders on the server: Workers Static Assets serves every exported file, and a URL with no matching file gets the exported `404.html`. As in Next.js, a `GET` Route Handler that opts into static generation, for example with `export const dynamic = "force-static"`, is exported as a file holding its response body, for each param its `generateStaticParams` lists. Features that need a server, such as middleware, image optimization with the default loader, and dynamic routes without `generateStaticParams`, are unsupported.
+
+For such an app, `vinext init` writes a Vite config with only the `vinext()` plugin and a Cloudflare config with no Worker entry and no bindings:
+
+```ts
+export default defineConfig({
+  worker: defineWorker({
+    name: "my-app",
+    compatibilityDate: "2026-12-18",
+    assets: {
+      notFoundHandling: "404-page",
+    },
+  }),
+});
+```
+
+With `--legacy-wrangler-cloudflare-init`, `wrangler.jsonc` sets `"assets": { "directory": "dist/client", "not_found_handling": "404-page" }` and no `main`. The default `htmlHandling` serves `/about/` from `about/index.html` for an export with `trailingSlash: true`. Init installs `cf` (or Wrangler) but not the Cloudflare Vite plugin, and the cache and image choices do not apply.
+
+`vinext-cloudflare deploy` builds the app, exports it into the client output directory (`dist/client` by default), and uploads that directory: `cf deploy dist/client` for a `cloudflare.config.ts` project, or `wrangler deploy --config wrangler.jsonc` for a Wrangler project. Worker Previews work the same way. Cache warming has no Worker to warm, so `--warm-cache` and `--traffic-aware-warm-cache` are rejected.
+
+An export set up by an earlier `vinext init` still deploys a Worker, and deploy prints a warning. To deploy static assets only, remove `cloudflare()` from the Vite config, and the Worker entry (`entrypoint` or `main`) and bindings from the Cloudflare config, then add the not-found handling above.
+
 ## Use Workers bindings
 
 Import `env` from `cloudflare:workers` in Server Components, Route Handlers, and Server Actions. Configure each binding in the Worker's `env` object in `cloudflare.config.ts`.
@@ -239,7 +263,7 @@ Middleware runs before `public/` files, and vinext then serves the file through 
 
 Patterns use `*` for deep matching, and a `!` exclusion takes precedence over every other pattern; see Cloudflare's [`run_worker_first` reference](https://developers.cloudflare.com/workers/static-assets/binding/#run_worker_first). Keep both exclusions. vinext serves the build output only from Workers Static Assets, so `runWorkerFirst: true`, or a pattern list without these exclusions, makes the app's scripts and stylesheets return 404.
 
-Next.js runs no middleware for a [static export](https://nextjs.org/docs/app/guides/static-exports#unsupported-features), so for an app whose `next.config` sets `output: "export"`, `vinext init` leaves these settings out and Workers Static Assets serves the exported files before the Worker, as it does by default.
+Next.js runs no middleware for a [static export](https://nextjs.org/docs/app/guides/static-exports#unsupported-features), and a [static export](#static-exports) on Workers has no Worker, so none of this applies to it.
 
 Configs created before this default, or written by hand, serve `public/` files without running middleware unless `runWorkerFirst` covers them. Add the patterns above, or list only the paths that need middleware, such as `["/downloads/*"]`; other public files then skip the Worker and middleware.
 

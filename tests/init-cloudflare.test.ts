@@ -9,7 +9,9 @@ import {
   getWranglerVersionMetadataBinding,
   updateViteConfigForCssModules,
   updateViteConfigForCloudflare,
+  updateViteConfigForStaticExport,
   updateWranglerConfigForCloudflare,
+  viteConfigAddsCloudflarePlugin,
 } from "../packages/vinext/src/init-cloudflare.js";
 import { readPagesRouterEntrySource } from "./worker-entry-source.js";
 
@@ -197,12 +199,10 @@ describe("generateWranglerConfig", () => {
     },
   );
 
-  it.each([
-    { cdnCache: "none" as const, expected: undefined },
-    { cdnCache: "static-assets" as const, expected: ["/_vinext/static-cache/*"] },
-  ])(
-    "keeps asset-first serving for a static export (CDN cache: $cdnCache)",
-    ({ cdnCache, expected }) => {
+  // Next.js gives a static export no server, so it deploys static assets only.
+  it.each(["none", "static-assets", "workers-cache", "response-store"] as const)(
+    "writes an assets-only config for a static export (CDN cache: %s)",
+    (cdnCache) => {
       const output = generateWranglerConfig(
         {
           root: "/tmp/my-app",
@@ -212,11 +212,18 @@ describe("generateWranglerConfig", () => {
           hasMDX: false,
           isStaticExport: true,
         },
-        { cdnCache, dataCache: "none", imageOptimization: "none" },
+        { cdnCache, dataCache: "kv", imageOptimization: "cloudflare-images" },
+        "2026-09-14",
       );
-      const { assets } = JSON.parse(output);
-      expect(assets.html_handling).toBeUndefined();
-      expect(assets.run_worker_first).toEqual(expected);
+      expect(output).toBe(`${JSON.stringify(JSON.parse(output), null, 2)}\n`);
+      // The default html_handling serves `/about/` from `about/index.html` for
+      // an export with trailingSlash.
+      expect(JSON.parse(output)).toEqual({
+        $schema: "node_modules/wrangler/config-schema.json",
+        name: "my-app",
+        compatibility_date: "2026-09-14",
+        assets: { directory: "dist/client", not_found_handling: "404-page" },
+      });
     },
   );
 
@@ -1319,17 +1326,29 @@ export default { plugins: [vinext({ imageOptimization: true })] };
     expect(updateWranglerConfigForCloudflare(output, options)).toBe(output);
   });
 
-  it("adds asset-first assets to an existing static export Wrangler config", () => {
+  it("adds static assets and no Worker entry to an existing static export Wrangler config", () => {
     const output = updateWranglerConfigForCloudflare(
       `{ "name": "existing" }\n`,
-      { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+      { dataCache: "kv", cdnCache: "workers-cache", imageOptimization: "cloudflare-images" },
       { isStaticExport: true },
     );
-    expect(JSON.parse(output).assets).toEqual({
-      directory: "dist/client",
-      not_found_handling: "none",
-      binding: "ASSETS",
+    expect(JSON.parse(output)).toEqual({
+      name: "existing",
+      assets: { directory: "dist/client", not_found_handling: "404-page" },
     });
+  });
+
+  it("keeps the existing entry and assets of a static export Wrangler config", () => {
+    const input = `{
+  "main": "./worker/index.ts",
+  "assets": { "not_found_handling": "none", "binding": "ASSETS" }
+}\n`;
+    const output = updateWranglerConfigForCloudflare(
+      input,
+      { dataCache: "none", cdnCache: "static-assets", imageOptimization: "none" },
+      { isStaticExport: true },
+    );
+    expect(output).toBe(input);
   });
 
   it("preserves an existing Worker entry and assets", () => {
@@ -1638,5 +1657,37 @@ export default defineConfig({
     expect(output).not.toContain("handleImageOptimization");
     expect(output).toContain("handleConfiguredImageOptimization");
     expect(output).toContain("runPagesRequest(request, deps)");
+  });
+});
+
+describe("updateViteConfigForStaticExport", () => {
+  it("adds vinext() and leaves out the Cloudflare plugin", () => {
+    const output = updateViteConfigForStaticExport(
+      "vite.config.ts",
+      `import { defineConfig } from "vite";\nexport default defineConfig({ server: { port: 3902 } });\n`,
+    );
+    expectValidConfig(output);
+    expect(output).toContain('import vinext from "vinext";');
+    expect(output).toContain("vinext()");
+    expect(output).not.toContain("cloudflare");
+    expect(viteConfigAddsCloudflarePlugin("vite.config.ts", output)).toBe(false);
+  });
+
+  it("keeps an existing vinext() call", () => {
+    const input = `import vinext from "vinext";\nexport default { plugins: [vinext({ appDir: "web" })] };\n`;
+    expect(updateViteConfigForStaticExport("vite.config.ts", input)).toBe(input);
+  });
+
+  it("detects a Cloudflare plugin an earlier init added", () => {
+    expect(
+      viteConfigAddsCloudflarePlugin(
+        "vite.config.ts",
+        generateAppRouterViteConfig(undefined, {
+          dataCache: "none",
+          cdnCache: "none",
+          imageOptimization: "none",
+        }),
+      ),
+    ).toBe(true);
   });
 });

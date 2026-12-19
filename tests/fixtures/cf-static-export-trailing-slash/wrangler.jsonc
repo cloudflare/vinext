@@ -1,12 +1,10 @@
 {
   "name": "cf-static-export-trailing-slash",
   "compatibility_date": "2026-09-15",
-  "compatibility_flags": ["nodejs_compat"],
-  "main": "./worker/index.ts",
-  // Every request reaches the Worker, exported paths included.
+  // A static export deploys as static assets only: no Worker runs. The default
+  // html_handling serves `/about/` from `about/index.html`.
   "assets": {
-    "binding": "ASSETS",
+    "directory": "dist/client",
     "not_found_handling": "404-page",
-    "run_worker_first": true,
   },
 }

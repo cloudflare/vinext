@@ -1,17 +1,14 @@
 /**
- * A static export (`output: "export"`) deployed to Workers serves its
- * exported files from Static Assets, and requests that match no file fall
- * through to the Worker. Next.js exports only the params `generateStaticParams`
- * lists (it rejects `dynamicParams: true` with `output: "export"`), so every
- * other URL is a 404 there. Here the Worker renders `[locale]/[slug]` for
- * unlisted params, and `notFound()` from `generateMetadata()` answers 200.
- * The Worker admits only the paths the build exported, not what the
- * generators return after the deploy.
- * Runs the built Worker in workerd (wrangler's unstable_startWorker).
+ * A static export (`output: "export"`) on Workers is static assets only, as a
+ * Next.js export has no server. It builds with the vinext plugin alone, emits
+ * no Worker, and its Wrangler config has an `assets` block and no `main`.
+ * Static Assets serves every exported file, and a URL with no file gets the
+ * exported 404 page (`not_found_handling: "404-page"`). Next.js exports only
+ * the params `generateStaticParams` lists, so every other URL is a 404 there.
+ * Runs the exported assets in workerd (wrangler's unstable_DevEnv).
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
@@ -23,55 +20,57 @@ const TRAILING_SLASH_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/cf-static-export-trailing-slash",
 );
+// Provides wrangler, which runs the assets in workerd.
 const CLOUDFLARE_NODE_MODULES = path.resolve(
   import.meta.dirname,
   "./fixtures/cf-app-basic/node_modules",
 );
 
-type CloudflarePluginFactory = (options: {
-  viteEnvironment: { name: string; childEnvironments: string[] };
-}) => import("vite").Plugin;
+type ExportAssets = { root: string; worker: WorkerdWorker; baseUrl: string };
 
-type ExportWorker = { root: string; worker: WorkerdWorker; baseUrl: string };
-
-/** Builds and exports a fixture, then runs its Worker in workerd. */
-async function startExportWorker(fixtureDir: string, prefix: string): Promise<ExportWorker> {
-  const root = await createIsolatedFixture(fixtureDir, prefix, undefined, CLOUDFLARE_NODE_MODULES);
-  const cloudflarePluginPath = path.join(
-    root,
-    "node_modules/@cloudflare/vite-plugin/dist/index.mjs",
+async function pathExists(file: string): Promise<boolean> {
+  return fs.access(file).then(
+    () => true,
+    () => false,
   );
-  const { cloudflare } = (await import(pathToFileURL(cloudflarePluginPath).href)) as {
-    cloudflare: CloudflarePluginFactory;
-  };
+}
+
+/** Builds and exports a fixture with vinext alone, then serves its assets in workerd. */
+async function startExportAssets(fixtureDir: string, prefix: string): Promise<ExportAssets> {
+  const root = await createIsolatedFixture(fixtureDir, prefix, undefined, CLOUDFLARE_NODE_MODULES);
   const builder = await createBuilder({
     root,
     configFile: false,
-    plugins: [
-      vinext({ appDir: root, prerender: { routes: "*" } }),
-      cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
-    ],
+    plugins: [vinext({ appDir: root })],
     logLevel: "silent",
   });
   await builder.buildApp();
   await runPrerender({ root });
 
-  const worker = await startWorkerdWorker(root, path.join(root, "dist/server/wrangler.json"));
+  const worker = await startWorkerdWorker(root, path.join(root, "wrangler.jsonc"));
   return { root, worker, baseUrl: worker.baseUrl };
 }
 
-describe("static export on Workers: unmatched URLs", () => {
+describe("static export on Workers: assets only", () => {
   let root = "";
-  let worker: ExportWorker["worker"] | undefined;
+  let worker: WorkerdWorker | undefined;
   let baseUrl = "";
 
   beforeAll(async () => {
-    ({ root, worker, baseUrl } = await startExportWorker(FIXTURE_DIR, "vinext-cf-static-export-"));
+    ({ root, worker, baseUrl } = await startExportAssets(FIXTURE_DIR, "vinext-cf-static-export-"));
   }, 240_000);
 
   afterAll(async () => {
     await worker?.teardown();
     if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("builds without the Cloudflare plugin and emits no Worker", async () => {
+    expect(await pathExists(path.join(root, "dist/client/en/about.html"))).toBe(true);
+    expect(await pathExists(path.join(root, "dist/client/404.html"))).toBe(true);
+    // The Cloudflare plugin writes these for a Worker build.
+    expect(await pathExists(path.join(root, "dist/server/wrangler.json"))).toBe(false);
+    expect(await pathExists(path.join(root, ".wrangler/deploy/config.json"))).toBe(false);
   });
 
   it("serves the exported pages", async () => {
@@ -116,18 +115,25 @@ describe("static export on Workers: unmatched URLs", () => {
       expect(res.status, pathname).toBe(404);
     });
   }
+
+  it("answers an unmatched URL with the exported 404 page", async () => {
+    const res = await fetch(`${baseUrl}/nope`, { redirect: "manual" });
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe(
+      await fs.readFile(path.join(root, "dist/client/404.html"), "utf8"),
+    );
+  });
 });
 
-// Worker-first, so the Worker answers the exported paths too. With
-// trailingSlash the request pathname is `/about/`, while the build records
-// the exported path as `/about`.
+// With trailingSlash the export writes `about/index.html`, which the default
+// html_handling serves at `/about/`.
 describe("static export on Workers: trailingSlash", () => {
   let root = "";
-  let worker: ExportWorker["worker"] | undefined;
+  let worker: WorkerdWorker | undefined;
   let baseUrl = "";
 
   beforeAll(async () => {
-    ({ root, worker, baseUrl } = await startExportWorker(
+    ({ root, worker, baseUrl } = await startExportAssets(
       TRAILING_SLASH_FIXTURE_DIR,
       "vinext-cf-static-export-trailing-slash-",
     ));
