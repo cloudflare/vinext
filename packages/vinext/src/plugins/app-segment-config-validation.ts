@@ -62,12 +62,18 @@ function staticLiteral(node: ESTree.Node | null | undefined): StaticLiteral | nu
   return null;
 }
 
+/**
+ * Whether the directive prologue holds "use client". Only real prologue
+ * entries count: the parser sets `directive` on those, and not on a string
+ * wrapped in parentheses, which is an ordinary expression statement.
+ */
 function hasUseClientDirective(program: ESTree.Program): boolean {
   for (const statement of program.body) {
-    if (statement.type !== "ExpressionStatement") return false;
+    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {
+      return false;
+    }
     const expression = statement.expression;
-    if (expression.type !== "Literal" || typeof expression.value !== "string") return false;
-    if (expression.value === "use client") return true;
+    if (expression.type === "Literal" && expression.value === "use client") return true;
   }
   return false;
 }

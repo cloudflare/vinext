@@ -81,6 +81,8 @@ describe("App Router prefetch segment config", () => {
       ["/auto", "Prefetch auto page"],
       ["/partial", "Prefetch partial page"],
       ["/disabled/inner", "Page below a prefetch-disabled layout"],
+      // `("use client")` is not a directive, so the page is a Server Component.
+      ["/parenthesized-directive", "Parenthesized directive page"],
     ] as const) {
       const response = await fetch(`${baseUrl}${pathname}`);
       expect(response.status, pathname).toBe(200);
@@ -387,7 +389,7 @@ describe("App Router prefetch segment config", () => {
     });
     try {
       await expect(builder.buildApp()).rejects.toThrow(
-        /Route "\/(auto\/page|partial\/page|disabled\/inner\/page|grouped-slot\/@modal\/\(g\)\/page)" cannot use `export const prefetch = \.\.\.` without enabling `cacheComponents`\./,
+        /Route "\/(auto\/page|partial\/page|disabled\/inner\/page|grouped-slot\/@modal\/\(g\)\/page|parenthesized-directive\/page)" cannot use `export const prefetch = \.\.\.` without enabling `cacheComponents`\./,
       );
     } finally {
       await fs.rm(root, { recursive: true, force: true });

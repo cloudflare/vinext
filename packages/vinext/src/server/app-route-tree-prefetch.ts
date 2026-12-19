@@ -83,6 +83,11 @@ export type PrefetchInliningConfig =
 type ResolvedPrefetchInliningConfig = Exclude<PrefetchInliningConfig, false>;
 
 type MutableTreePrefetch = TreePrefetch & {
+  /**
+   * A default rendered in place of a page. Next.js's loader tree holds it as
+   * a `__DEFAULT__` segment, never a page, so it can't take the head.
+   */
+  isDefault?: true;
   prefetchSize: number | null;
   slots: null | Record<string, MutableTreePrefetch>;
 };
@@ -132,6 +137,16 @@ function createNode(
 function segmentConfigPrefetchHints(module: unknown): number {
   if (typeof module !== "object" || module === null) return 0;
   return (module as { prefetch?: unknown }).prefetch === "force-disabled" ? PREFETCH_DISABLED : 0;
+}
+
+function createPageNode(
+  module: unknown,
+  configModule: unknown,
+  isDefault: boolean,
+): MutableTreePrefetch {
+  const node = createNode(PAGE_SEGMENT, module, configModule);
+  if (isDefault) node.isDefault = true;
+  return node;
 }
 
 function ensureSlots(node: MutableTreePrefetch): Record<string, MutableTreePrefetch> {
@@ -242,8 +257,12 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
   }
 
   // A slot sub-route's children can render a default rather than a page.
-  const childrenPageConfig = route.childrenSlot?.state === "default" ? null : route.page;
-  addChild(current, "children", createNode(PAGE_SEGMENT, route.page, childrenPageConfig));
+  const childrenIsDefault = route.childrenSlot?.state === "default";
+  addChild(
+    current,
+    "children",
+    createPageNode(route.page, childrenIsDefault ? null : route.page, childrenIsDefault),
+  );
 
   for (const slot of Object.values(route.slots ?? {})) {
     const ownerPosition =
@@ -279,7 +298,7 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
     addChild(
       slotCurrent,
       "children",
-      createNode(PAGE_SEGMENT, slot.page ?? slot.default, slot.page),
+      createPageNode(slot.page ?? slot.default, slot.page, !slotIsActive),
     );
     addChild(owner, slot.name, slotRoot);
   }
@@ -337,6 +356,7 @@ function computePrefetchHints(
     !headInlineState.inlined &&
     isBundleTerminal &&
     node.name === PAGE_SEGMENT &&
+    !node.isDefault &&
     inlinedBytes + HEAD_INLINE_SIZE < config.maxBundleSize
   ) {
     hints |= HEAD_INLINED_INTO_SELF;

@@ -299,6 +299,48 @@ describe("App Router route tree prefetch", () => {
     );
   });
 
+  // Next.js inlines the head only into a `__PAGE__` segment
+  // (collectPrefetchHintsImpl); a default is a `__DEFAULT__` segment, so with
+  // the page disabled no static response can carry the head.
+  it("outlines the head when the page is disabled and a slot shows its default", async () => {
+    const inlining = { prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 } };
+    const slotDefault = await readTree(
+      await routeTreeResponse(
+        {
+          layoutTreePositions: [0],
+          layouts: [smallModule],
+          page: prefetchDisabledModule,
+          routeSegments: [],
+          slots: { modal: { default: smallModule, name: "modal", page: null } },
+        },
+        inlining,
+      ),
+    );
+    const defaultLeaf = slotDefault.tree.slots?.modal?.slots?.children;
+    expect(defaultLeaf?.name).toBe("__PAGE__");
+    expect((defaultLeaf?.prefetchHints ?? 0) & HeadInlinedIntoSelf).toBe(0);
+    expect(slotDefault.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
+
+    // A slot sub-route whose children render the parent's default, beside a
+    // disabled slot page.
+    const childrenDefault = await readTree(
+      await routeTreeResponse(
+        {
+          childrenSlot: { state: "default" },
+          layoutTreePositions: [0],
+          layouts: [smallModule],
+          page: smallModule,
+          routeSegments: [],
+          slots: { team: { default: smallModule, name: "team", page: prefetchDisabledModule } },
+        },
+        inlining,
+      ),
+    );
+    const childrenLeaf = childrenDefault.tree.slots?.children;
+    expect((childrenLeaf?.prefetchHints ?? 0) & HeadInlinedIntoSelf).toBe(0);
+    expect(childrenDefault.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
+  });
+
   it("ignores prefetch values that don't disable prefetching", async () => {
     const data = await readTree(
       await routeTreeResponse({
