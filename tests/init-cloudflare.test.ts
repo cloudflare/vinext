@@ -987,6 +987,8 @@ export default {
         'environments: { ssr: { build: { ["outDir"]: "build/worker" } } },',
       ],
       ["a computed environments key", '["environments"]: { ssr: {} },'],
+      ["a root elsewhere", 'root: "src",'],
+      ["a dynamic root", "root: shared.root,"],
     ])(
       "keeps the bare cloudflare() call and warns for %s, which dist/server scripts can't reach",
       (_name, environments) => {
@@ -1023,6 +1025,62 @@ export default {
         expect(rerunWarnings).toEqual(warnings);
       },
     );
+
+    it("keeps the bare cloudflare() call and warns when root moves a dist/server outDir", () => {
+      // Vite resolves outDir against root, so this builds src/dist/server.
+      const input = `import vinext from "vinext";
+export default {
+  root: "src",
+  environments: { ssr: { build: { outDir: "dist/server" } } },
+  plugins: [vinext()],
+};
+`;
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
+
+      expectValidConfig(output);
+      expect(output).toContain("cloudflare()");
+      expect(output).not.toContain("viteEnvironment");
+      expect(warnings.join("\n")).toContain("does not build the Cloudflare Worker to dist/server");
+    });
+
+    it("pins the Worker when root names the package directory", () => {
+      const input = `import vinext from "vinext";
+export default { root: "./", plugins: [vinext()] };
+`;
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(output).toContain('environments: { ssr: { build: { outDir: "dist/server" } } }');
+      expect(warnings).toEqual([]);
+    });
+
+    it("warns for an existing pinned cloudflare() call whose root moves dist/server", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+export default {
+  root: "src",
+  environments: { ssr: { build: { outDir: "dist/server" } } },
+  plugins: [vinext(), cloudflare({ viteEnvironment: { name: "ssr" } })],
+};
+`;
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
+
+      expect(output).toBe(input);
+      expect(warnings.join("\n")).toContain("does not build the Cloudflare Worker to dist/server");
+    });
 
     it("leaves an existing bare cloudflare() call alone and warns on every run", () => {
       const input = `import vinext from "vinext";

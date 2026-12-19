@@ -2250,6 +2250,26 @@ function pinsSsrWorkerEnvironment(call: ESTree.CallExpression): boolean {
   return name.length === 1 && name[0].value.type === "Literal" && name[0].value.value === "ssr";
 }
 
+/**
+ * Vite resolves `build.outDir` against the config's `root`, while the legacy
+ * scripts run from the package directory. Only an absent `root`, or a literal
+ * one naming the package directory itself, puts dist/server where they look.
+ */
+function hasPackageRoot(config: AstObject): boolean {
+  const root = config.properties.filter(
+    (property): property is AstProperty =>
+      property.type === "Property" && propertyName(property) === "root",
+  );
+  if (root.length === 0) return true;
+  if (root.length > 1) return false;
+  const value = root[0].value;
+  return (
+    value.type === "Literal" &&
+    typeof value.value === "string" &&
+    path.normalize(value.value || ".").replace(/\/+$/, "") === "."
+  );
+}
+
 type LegacyPagesWorkerOutDirPlan =
   | { kind: "present" }
   | { kind: "insert"; object: AstObject; index: number }
@@ -2262,6 +2282,7 @@ type LegacyPagesWorkerOutDirPlan =
  * elsewhere, or an environments shape that isn't a static object, is unsupported.
  */
 function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDirPlan {
+  if (!hasPackageRoot(config)) return { kind: "unsupported" };
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   let object = config;
   for (let index = 0; index < keys.length; index++) {
