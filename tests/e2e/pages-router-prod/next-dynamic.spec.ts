@@ -14,7 +14,7 @@ test.describe("Pages Router Production — next/dynamic", () => {
     // The production build preloads each rendered dynamic() component's chunk.
     // These are the hoisted links that must not leave a `<!-- -->` behind.
     const dynamicPreloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
-      (tag) => /\brel="modulepreload"/.test(tag) && /\bfetchpriority="low"/i.test(tag),
+      (tag) => /\brel="preload"/.test(tag) && /\bfetchpriority="low"/i.test(tag),
     );
     expect(dynamicPreloads.length).toBeGreaterThan(0);
   });
