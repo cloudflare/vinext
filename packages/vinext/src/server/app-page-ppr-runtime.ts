@@ -11,6 +11,16 @@ import {
   type AppPagePprRuntime,
   type DispatchAppPageOptions,
 } from "./app-page-dispatch.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadAppPageCache = /* @__PURE__ */ memoizeImport(() => import("./app-page-cache.js"));
+const loadAppPprFallbackShell = /* @__PURE__ */ memoizeImport(
+  () => import("./app-ppr-fallback-shell.js"),
+);
+const loadAppPprFallbackShellRender = /* @__PURE__ */ memoizeImport(
+  () => import("./app-ppr-fallback-shell-render.js"),
+);
 
 type PprFallbackShellEligibility =
   | {
@@ -72,8 +82,8 @@ async function probePprFallbackShellCache<TRoute extends AppPageDispatchRoute>(
   currentRevalidateSeconds: number | null,
   isForceStatic: boolean,
 ): Promise<Response | null> {
-  const { readAppPageFallbackShellCacheResponse } = await import("./app-page-cache.js");
-  const { rewriteAppPprFallbackShellHtmlNavigation } = await import("./app-ppr-fallback-shell.js");
+  const { readAppPageFallbackShellCacheResponse } = await loadAppPageCache();
+  const { rewriteAppPprFallbackShellHtmlNavigation } = await loadAppPprFallbackShell();
   for (const fallbackShell of fallbackShells) {
     const fallbackShellResponse = await readAppPageFallbackShellCacheResponse({
       clearRequestContext: options.clearRequestContext,
@@ -125,7 +135,7 @@ export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {
       : null;
   },
   async warm(options) {
-    const { warmPprFallbackShellCaches } = await import("./app-ppr-fallback-shell-render.js");
+    const { warmPprFallbackShellCaches } = await loadAppPprFallbackShellRender();
     await warmPprFallbackShellCaches(options);
   },
 };

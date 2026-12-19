@@ -76,6 +76,10 @@ import { buildAppRouteMissIsrCacheControl } from "./isr-decision.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import { staticParamsToJson } from "./prerender-static-params-json.js";
 import { decodeMatchedParams, normalizePathnameForRouteMatch } from "../routing/utils.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadAppPageRequest = /* @__PURE__ */ memoizeImport(() => import("./app-page-request.js"));
 
 type AppPageParams = Record<string, string | string[]>;
 type MetadataRouteFunction = (props?: Record<string, unknown>) => unknown;
@@ -1329,7 +1333,7 @@ async function renderMetadataRouteRequest(
         routePatternOptionalCatchAllParamNames,
         routePatternParamNames,
         validateAppPageDynamicParams,
-      } = await import("./app-page-request.js");
+      } = await loadAppPageRequest();
       const dynamicParamsResponse = await validateAppPageDynamicParams({
         enforceStaticParamsOnly: true,
         generateStaticParams: functions.generateStaticParams,

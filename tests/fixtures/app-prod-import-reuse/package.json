@@ -1,0 +1,5 @@
+{
+  "name": "app-prod-import-reuse-fixture",
+  "private": true,
+  "type": "module"
+}

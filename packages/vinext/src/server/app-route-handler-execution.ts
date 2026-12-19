@@ -62,6 +62,12 @@ import { frameworkTracer } from "./tracer.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { logRequestError } from "./request-error-log.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadCacheabilityRequest = /* @__PURE__ */ memoizeImport(
+  () => import("./cacheability-request.js"),
+);
 
 export type AppRouteParams = Record<string, string | string[]>;
 export type AppRouteDynamicUsageFn = () => boolean;
@@ -150,7 +156,7 @@ export async function completeAppRouteHandlerResponse(
   // path before cacheable response headers are applied.
   // Reuse admission's bounded capture envelope and fall back to private
   // streaming when the response exceeds the memory or completion deadline.
-  const { captureCacheabilityAdmissionBody } = await import("./cacheability-request.js");
+  const { captureCacheabilityAdmissionBody } = await loadCacheabilityRequest();
   const captureOptions = getRouteCacheabilityCaptureOptions();
   const captured = await captureCacheabilityAdmissionBody(
     response.body,

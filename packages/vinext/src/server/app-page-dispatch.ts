@@ -145,6 +145,16 @@ import { getFrameworkLinkHeader } from "./app-response-header-provenance.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadAppStaticGeneration = /* @__PURE__ */ memoizeImport(
+  () => import("./app-static-generation.js"),
+);
+const loadAppPageCache = /* @__PURE__ */ memoizeImport(() => import("./app-page-cache.js"));
+const loadAppPageCacheRender = /* @__PURE__ */ memoizeImport(
+  () => import("./app-page-cache-render.js"),
+);
 
 type AppPageParams = Record<string, string | string[]>;
 type AppPageElement = ReactNode | Readonly<Record<string, ReactNode>>;
@@ -645,7 +655,7 @@ async function runAppPageRevalidationContext<
   },
   renderFn: () => Promise<TResult>,
 ): Promise<TResult> {
-  const { createStaticGenerationHeadersContext } = await import("./app-static-generation.js");
+  const { createStaticGenerationHeadersContext } = await loadAppStaticGeneration();
   const headersContext = createStaticGenerationHeadersContext({
     draftModeEnabled: false,
     draftModeSecret: options.draftModeSecret,
@@ -1035,7 +1045,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   }
 
   if (isForceStatic || isDynamicError) {
-    const { createStaticGenerationHeadersContext } = await import("./app-static-generation.js");
+    const { createStaticGenerationHeadersContext } = await loadAppStaticGeneration();
     setHeadersContext(
       createStaticGenerationHeadersContext({
         draftModeEnabled: isDraftMode,
@@ -1128,7 +1138,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isKnownPrerenderedRoute: options.renderedConcreteUrlPaths !== undefined,
       isPrerender,
     });
-    const { readAppPageCacheResponse } = await import("./app-page-cache.js");
+    const { readAppPageCacheResponse } = await loadAppPageCache();
     const reportedSsrRevalidationErrors = new Set<unknown>();
     let revalidationRscErrorTracker: ReturnType<typeof createAppPageRscErrorTracker> | null = null;
     // The route, params and intercept a render for this request's cache entry
@@ -1271,7 +1281,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             setNavigationContext: options.setNavigationContext,
           },
           async () => {
-            const { renderAppPageCacheArtifacts } = await import("./app-page-cache-render.js");
+            const { renderAppPageCacheArtifacts } = await loadAppPageCacheRender();
             const revalidatedElement = await options.buildPageElement(
               revalidationTarget.route,
               revalidationTarget.params,
@@ -1613,7 +1623,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       interceptConfig ??= resolveAppPageInterceptSegmentConfig(interceptRoute, interceptOpts!);
       const interceptDynamicConfig = interceptConfig.dynamicConfig;
       if (interceptDynamicConfig === "force-static" || interceptDynamicConfig === "error") {
-        const { createStaticGenerationHeadersContext } = await import("./app-static-generation.js");
+        const { createStaticGenerationHeadersContext } = await loadAppStaticGeneration();
         setHeadersContext(
           createStaticGenerationHeadersContext({
             draftModeEnabled: isDraftMode,

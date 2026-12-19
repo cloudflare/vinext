@@ -32,6 +32,10 @@ import {
 } from "./cache-handler.js";
 import type { VinextAssetFetcher } from "../server/multi-stage.js";
 import { getExplicitCdnCacheAdapter } from "./cdn-cache-state.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadCacheHandler = /* @__PURE__ */ memoizeImport(() => import("./cache-handler.js"));
 export { setCdnCacheAdapter } from "./cdn-cache-state.js";
 
 /** A map of response header name -> value the adapter wants applied or removed. */
@@ -312,7 +316,7 @@ export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
 
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     const { getDataCacheHandler, isBuiltInMemoryCacheHandler, readPrerenderedStaticPage } =
-      await import("./cache-handler.js");
+      await loadCacheHandler();
     const handler = getDataCacheHandler();
     // `next start` serves an automatically static page's build HTML whatever
     // the cache handler, without asking it. A custom handler never stores these
@@ -329,7 +333,7 @@ export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
     data: IncrementalCacheValue | null,
     ctx?: Record<string, unknown>,
   ): Promise<void> {
-    const { getDataCacheHandler } = await import("./cache-handler.js");
+    const { getDataCacheHandler } = await loadCacheHandler();
     await getDataCacheHandler().set(key, data, ctx);
   }
 

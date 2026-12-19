@@ -9,6 +9,12 @@ import type { WorkerCacheabilityProbeMode } from "./cacheability-request.js";
 import type { CacheabilityRepresentation } from "./cacheability-manifest.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { VINEXT_PARAMS_HEADER, VINEXT_RENDERED_PATH_AND_SEARCH_HEADER } from "./headers.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadCacheabilityRequest = /* @__PURE__ */ memoizeImport(
+  () => import("./cacheability-request.js"),
+);
 
 export type ResponseStageCacheabilityOptions = {
   buildId: string | null | undefined;
@@ -65,7 +71,7 @@ export async function withResponseStageCacheability(
   let context = options.context;
   let cacheability: typeof import("./cacheability-request.js") | undefined;
   if (options.probeMode) {
-    cacheability = await import("./cacheability-request.js");
+    cacheability = await loadCacheabilityRequest();
     context = cacheability.createWorkerCacheabilityProbeContext(
       context,
       options.probeMode,
@@ -76,7 +82,7 @@ export async function withResponseStageCacheability(
     options.cache === "shared" &&
     (options.rawManifest != null || adapter.requiresCompletedResponseAdmission === true)
   ) {
-    cacheability = await import("./cacheability-request.js");
+    cacheability = await loadCacheabilityRequest();
     context = cacheability.createWorkerCacheabilityAdmissionContext(
       context,
       options.request,

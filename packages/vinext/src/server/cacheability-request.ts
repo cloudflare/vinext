@@ -47,6 +47,12 @@ import {
 } from "./cacheability-manifest.js";
 import { applyResponseStagePolicyHeaders } from "./response-stage-policy.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadClientTraceMetadata = /* @__PURE__ */ memoizeImport(
+  () => import("./client-trace-metadata.js"),
+);
 
 type CacheabilityProbeRouteState =
   | "dynamic"
@@ -668,7 +674,7 @@ async function stripSharedHtmlClientTraceMetadata(
 ): Promise<string | null> {
   if (!body) return null;
   const html = await new Response(body).text();
-  const { stripClientTraceMetadataBlock } = await import("./client-trace-metadata.js");
+  const { stripClientTraceMetadataBlock } = await loadClientTraceMetadata();
   return stripClientTraceMetadataBlock(html, marker);
 }
 

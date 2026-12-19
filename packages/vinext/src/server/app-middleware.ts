@@ -19,6 +19,12 @@ import {
 } from "./middleware-runtime.js";
 import { cloneRequestWithHeaders, processMiddlewareHeaders } from "./request-pipeline.js";
 import { internalServerErrorResponse } from "./http-error-responses.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadConfigMatchers = /* @__PURE__ */ memoizeImport(
+  () => import("../config/config-matchers.js"),
+);
 
 export type AppMiddlewareContext = {
   headers: Headers | null;
@@ -264,7 +270,7 @@ export async function proxyExternalMiddlewareRewrite(
   setHeadersContext(null);
   setNavigationContext(null);
 
-  const { proxyExternalRequest } = await import("../config/config-matchers.js");
+  const { proxyExternalRequest } = await loadConfigMatchers();
   const proxyResponse = await proxyExternalRequest(proxyRequest, rewriteUrl);
   const headers = new Headers(proxyResponse.headers);
   processMiddlewareHeaders(headers);

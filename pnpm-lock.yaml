@@ -1583,6 +1583,8 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-prod-import-reuse: {}
+
   tests/fixtures/app-public-basepath: {}
 
   tests/fixtures/app-public-file-rewrite: {}

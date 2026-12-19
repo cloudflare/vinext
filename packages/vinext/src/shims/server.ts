@@ -29,6 +29,10 @@ import {
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
 import { trustProxy } from "../server/proxy-trust.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadHeaders = /* @__PURE__ */ memoizeImport(() => import("./headers.js"));
 
 /** @deprecated Import ImageResponse from `next/og` instead. */
 export function ImageResponse(): never {
@@ -45,7 +49,7 @@ export function ImageResponse(): never {
 // transform fires on it in Pages Router fixtures that lack @vitejs/plugin-rsc.
 //
 // The connection() function in this file avoids the same problem by using
-// `await import("./headers.js")` (dynamic import, async function). after()
+// `await loadHeaders()` (dynamic import, async function). after()
 // must remain synchronous, so we inline the check using the same Symbol.for
 // keys that cache-runtime.ts and cache.ts register their ALS instances with.
 // ---------------------------------------------------------------------------
@@ -1473,7 +1477,7 @@ export async function connection(): Promise<void> {
     markRenderRequestApiUsage,
     suspendConnectionProbe,
     throwIfInsideCacheScope,
-  } = await import("./headers.js");
+  } = await loadHeaders();
   const headersContext = getHeadersContext();
   if (headersContext?.staticParamsRoute !== undefined && headersContext.accessError) {
     // A cache scope still fails to store what it computed after the error.

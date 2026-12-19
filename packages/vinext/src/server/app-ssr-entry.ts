@@ -110,6 +110,7 @@ import { isNavigationSignalError } from "../utils/navigation-signal.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
 import { setPagesClientAssets, type PagesClientAssets } from "./pages-client-assets.js";
+import { memoizeImport } from "../utils/memoize-import.js";
 
 setPagesClientAssets(pagesClientAssets as PagesClientAssets);
 
@@ -160,10 +161,14 @@ function isStaticPrerenderModule(value: unknown): value is { prerender: StaticPr
   );
 }
 
+const loadStaticRenderer = /* @__PURE__ */ memoizeImport(
+  (): Promise<unknown> => import("react-dom/static"),
+);
+
 async function loadStaticPrerender(): Promise<StaticPrerender> {
   // Every react-dom/static build exports prerender() from React 19.3, the
   // minimum vinext supports.
-  const staticRenderer: unknown = await import("react-dom/static");
+  const staticRenderer = await loadStaticRenderer();
   if (isStaticPrerenderModule(staticRenderer)) {
     return staticRenderer.prerender;
   }
@@ -1251,6 +1256,15 @@ export async function handleSsr(
   }) as Promise<AppSsrRenderResult>;
 }
 
+type AppRscEntryModule = {
+  default(request: Request): Promise<Response | string | null | undefined>;
+};
+const importRscEntry = () => import.meta.viteRsc.loadModule<AppRscEntryModule>("rsc", "index");
+// The RSC entry bundles application code: dev keeps a fresh runner import on
+// every call so HMR reaches it; production loads it once.
+const loadRscEntry =
+  process.env.NODE_ENV === "production" ? memoizeImport(importRscEntry) : importRscEntry;
+
 export default {
   async fetch(request: Request): Promise<Response> {
     // Nitro's Node server takes request.url's origin from an absolute-form
@@ -1266,9 +1280,7 @@ export default {
       return notFoundResponse();
     }
 
-    const rscModule = await import.meta.viteRsc.loadModule<{
-      default(request: Request): Promise<Response | string | null | undefined>;
-    }>("rsc", "index");
+    const rscModule = await loadRscEntry();
     const result = await rscModule.default(request);
 
     if (result instanceof Response) {

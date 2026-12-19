@@ -78,6 +78,15 @@ import {
 } from "./worker-prerender-discovery.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import type { VinextRequestStageContext } from "./multi-stage.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadCacheabilityRequest = /* @__PURE__ */ memoizeImport(
+  () => import("./cacheability-request.js"),
+);
+const loadWorkerImageOptimization = /* @__PURE__ */ memoizeImport(
+  () => import("./worker-image-optimization.js"),
+);
 
 // Precompute the path components used for `_next/static/*` 404 short-circuit
 // detection. Both `__basePath` and `__assetPrefix` are inlined as
@@ -158,7 +167,7 @@ async function handleRequest(
   if (request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
     // Keep the capture/classification runtime out of every ordinary request.
     // Authentication still happens before internal headers are removed below.
-    const cacheability = await import("./cacheability-request.js");
+    const cacheability = await loadCacheabilityRequest();
     const probeContext = cacheability.createWorkerCacheabilityContext(
       ctx,
       request,
@@ -186,7 +195,7 @@ async function handleRequest(
     (__rscCacheabilityManifest || requiresCompletedResponseAdmission) &&
     isPotentialCompletedAdmissionRequest(request)
   ) {
-    const cacheability = await import("./cacheability-request.js");
+    const cacheability = await loadCacheabilityRequest();
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
       // Admit the pathname the RSC handler routes, so `/%61bout` is `/about`.
@@ -299,7 +308,7 @@ async function handleRequest(
     const imageSignal = assets ? readImageOptimizationSignal(response) : null;
     if (imageSignal && assets) {
       const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
-        await import("./worker-image-optimization.js");
+        await loadWorkerImageOptimization();
       response = await serveWorkerImageOptimization(
         request,
         imageSignal,

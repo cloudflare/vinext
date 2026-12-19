@@ -78,6 +78,10 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { traceResponseStart } from "./response-start-tracing.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadAppPageRequest = /* @__PURE__ */ memoizeImport(() => import("./app-page-request.js"));
 
 type AppRouteHandlerDispatchRoute = {
   pattern: string;
@@ -170,7 +174,7 @@ async function isAppRouteHandlerParamsMiss(options: {
     routePatternOptionalCatchAllParamNames,
     routePatternParamNames,
     validateAppPageDynamicParams,
-  } = await import("./app-page-request.js");
+  } = await loadAppPageRequest();
   const notFound = await runStaticParamsGeneration(
     handler,
     options.pattern,

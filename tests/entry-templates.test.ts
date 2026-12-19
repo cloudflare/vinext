@@ -3027,8 +3027,8 @@ describe("App Router entry templates", () => {
     expect(routeCode.indexOf("app-route-request-built-ins.js")).toBeLessThan(
       routeCode.indexOf("/tmp/test/app/api/route.ts"),
     );
-    expect(code).toContain('const __loadAppRouteHandlerDispatch = () => import("');
-    expect(code).toContain('const __loadAppServerActionExecution = () => import("');
+    expect(code).toContain('const __loadAppRouteHandlerDispatch = __memoizeImport(() => import("');
+    expect(code).toContain('const __loadAppServerActionExecution = __memoizeImport(() => import("');
     expect(code).toContain("/server/app-server-action-execution.js");
     expect(code).toContain("/server/app-action-forwarding.js");
     expect(code).not.toContain('import("vinext/internal/server/');
@@ -3043,7 +3043,7 @@ describe("App Router entry templates", () => {
   it("generateRscEntry delegates action forwarding to the typed runtime", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
-    expect(code).toContain("const __loadAppActionForwarding = () => import(");
+    expect(code).toContain("const __loadAppActionForwarding = __memoizeImport(() => import(");
     expect(code).toContain("forwardServerActionIfNeeded: __forwardServerActionIfNeeded");
     expect(code).toContain("await __forwardServerActionIfNeeded({");
     expect(code).toContain(

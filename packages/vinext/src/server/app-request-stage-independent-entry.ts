@@ -53,6 +53,15 @@ import type {
 } from "./multi-stage.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
 import { consumeFrameworkRequestRoute, traceFrameworkRequest } from "./request-tracing.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadCacheabilityRequest = /* @__PURE__ */ memoizeImport(
+  () => import("./cacheability-request.js"),
+);
+const loadWorkerImageOptimization = /* @__PURE__ */ memoizeImport(
+  () => import("./worker-image-optimization.js"),
+);
 
 export type AppRequestStageEnv = Record<string, unknown>;
 type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
@@ -137,7 +146,7 @@ async function handleRequest(
   let probeRoute: WorkerCacheabilityProbeRoute | null = null;
   if (request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
     const { readWorkerCacheabilityProbeMode, readWorkerCacheabilityProbeRoute } =
-      await import("./cacheability-request.js");
+      await loadCacheabilityRequest();
     probeMode = readWorkerCacheabilityProbeMode(request, __prerenderSecret);
     if (probeMode) {
       probeRoute = readWorkerCacheabilityProbeRoute(request);
@@ -232,7 +241,7 @@ async function handleRequest(
   const imageSignal = assets ? readImageOptimizationSignal(response) : null;
   if (imageSignal && assets) {
     const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
-      await import("./worker-image-optimization.js");
+      await loadWorkerImageOptimization();
     response = await serveWorkerImageOptimization(
       request,
       imageSignal,
@@ -262,7 +271,7 @@ async function handleRequest(
     if (assetResponse) response = assetResponse;
   }
   if (probeMode && probeRoute && !responseStageDispatched) {
-    const { finalizeRequestStageCacheabilityProbe } = await import("./cacheability-request.js");
+    const { finalizeRequestStageCacheabilityProbe } = await loadCacheabilityRequest();
     response = finalizeRequestStageCacheabilityProbe(response, {
       mode: probeMode,
       responseStageDispatched,

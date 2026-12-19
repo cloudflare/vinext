@@ -39,6 +39,12 @@ import { __ensureInstrumentation as ensureResponseStageInstrumentation } from "v
 import { registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
 // @ts-expect-error -- virtual module resolved by vinext at build time
 import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadCacheabilityRequest = /* @__PURE__ */ memoizeImport(
+  () => import("./cacheability-request.js"),
+);
 
 async function handleSingleStageRequest(
   request: Request,
@@ -78,7 +84,7 @@ async function handleSingleStageRequest(
   );
   let finalize: ((response: Response, context: typeof ctx) => Promise<Response>) | undefined;
   if (!isClientBuildFile && request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
-    const cacheability = await import("./cacheability-request.js");
+    const cacheability = await loadCacheabilityRequest();
     const probeContext = cacheability.createWorkerCacheabilityContext(
       ctx,
       request,
@@ -104,7 +110,7 @@ async function handleSingleStageRequest(
     !isClientBuildFile &&
     (__cacheabilityManifest || requiresCompletedResponseAdmission)
   ) {
-    const cacheability = await import("./cacheability-request.js");
+    const cacheability = await loadCacheabilityRequest();
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
       // Admit the pathname the request stage routes, so `/%61bout` is `/about`.

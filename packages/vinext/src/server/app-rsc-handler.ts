@@ -240,12 +240,20 @@ import {
   traceFrameworkRequest,
 } from "./request-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { memoizeImport } from "../utils/memoize-import.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type RequestContext = ReturnType<typeof requestContextFromRequest>;
 const HAS_CONFIG_HEADERS = process.env.__VINEXT_HAS_CONFIG_HEADERS !== "false";
 const HAS_CONFIG_REDIRECTS = process.env.__VINEXT_HAS_CONFIG_REDIRECTS !== "false";
 const HAS_CONFIG_REWRITES = process.env.__VINEXT_HAS_CONFIG_REWRITES !== "false";
+// Framework modules loaded on request paths: import once, not per request.
+const loadConfigMatchers = /* @__PURE__ */ memoizeImport(
+  () => import("../config/config-matchers.js"),
+);
+const loadAppMiddleware = /* @__PURE__ */ memoizeImport(() => import("./app-middleware.js"));
+const loadConfigHeaders = /* @__PURE__ */ memoizeImport(() => import("./config-headers.js"));
+const loadFetchCache = /* @__PURE__ */ memoizeImport(() => import("vinext/shims/fetch-cache"));
 type StaticParamsMap = AppPrerenderStaticParamsMap;
 type RootParamNamesMap = AppPrerenderRootParamNamesMap;
 
@@ -971,7 +979,7 @@ async function applyRewrite(
   if (!HAS_CONFIG_REWRITES || !options.rewrites.length) return null;
 
   const sourcePathname = options.paramsPathname ?? cleanPathname;
-  const configMatchers = await import("../config/config-matchers.js");
+  const configMatchers = await loadConfigMatchers();
   const rewritten = configMatchers.matchRewrite(
     sourcePathname,
     options.rewrites,
@@ -987,7 +995,7 @@ async function applyRewrite(
     if (validationResponse) return validationResponse;
     // Next.js applies middleware's request-header override before any config
     // rewrite, so the external origin receives the post-middleware headers.
-    const { requestWithMiddlewareContextHeaders } = await import("./app-middleware.js");
+    const { requestWithMiddlewareContextHeaders } = await loadAppMiddleware();
     const proxyRequest = requestWithMiddlewareContextHeaders(
       options.request,
       options.middlewareContext,
@@ -1063,7 +1071,7 @@ async function applyConfigHeadersToMiddlewareRedirect(
   if (response.status < 300 || response.status >= 400) return response;
   if (!HAS_CONFIG_HEADERS || !options.configHeaders.length) return response;
 
-  const { applyConfigHeadersToResponse } = await import("./config-headers.js");
+  const { applyConfigHeadersToResponse } = await loadConfigHeaders();
   const headers = new Headers();
   applyConfigHeadersToResponse(headers, {
     configHeaders: options.configHeaders,
@@ -1420,9 +1428,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // original percent-encoding for Location substitution.
   const redirectPathname = matchPathname(requestPathname);
   const configMatchers =
-    HAS_CONFIG_REDIRECTS && options.configRedirects.length
-      ? await import("../config/config-matchers.js")
-      : null;
+    HAS_CONFIG_REDIRECTS && options.configRedirects.length ? await loadConfigMatchers() : null;
   const redirect = configMatchers
     ? configMatchers.matchRedirect(
         redirectPathname,
@@ -1610,7 +1616,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   let responseStagePolicyPromise: Promise<Array<[string, string]> | null> | undefined;
   const loadResponseStagePolicy = () =>
     (responseStagePolicyPromise ??= options.configHeaders.length
-      ? import("./config-headers.js").then(({ resolveResponseStageCachePolicy }) =>
+      ? loadConfigHeaders().then(({ resolveResponseStageCachePolicy }) =>
           withoutResponseStageVary(
             resolveResponseStageCachePolicy({
               basePathState,
@@ -2416,7 +2422,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             options.configRewrites.afterFiles.length ||
             options.configRewrites.fallback.length)))
     ) {
-      const { matchRewrite } = await import("../config/config-matchers.js");
+      const { matchRewrite } = await loadConfigMatchers();
       // The source request's headers and cookies are those source middleware
       // left, as for a direct request to it.
       const sourceRulesRequestContext =
@@ -3523,7 +3529,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           request.method,
         );
       }
-      const { setCurrentFetchSoftTags } = await import("vinext/shims/fetch-cache");
+      const { setCurrentFetchSoftTags } = await loadFetchCache();
       setCurrentFetchSoftTags(
         buildPageCacheTags(cleanPathname, [], [...route.routeSegments], "route"),
       );
@@ -3905,7 +3911,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
           // execution. Keep its fetch runtime out of the request-stage startup
           // graph; single-stage handlers still install it before user code runs.
           if (!dispatchResponseStage) {
-            const { ensureFetchPatch } = await import("vinext/shims/fetch-cache");
+            const { ensureFetchPatch } = await loadFetchCache();
             ensureFetchPatch();
           }
           const preMiddlewareRequestContext = requestContextFromRequest(request);

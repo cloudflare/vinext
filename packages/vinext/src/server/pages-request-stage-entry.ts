@@ -110,6 +110,15 @@ import { registerConfiguredImageOptimizer } from "virtual:vinext-image-adapters"
 // deliberately excludes page/API modules and rendering dependencies.
 // @ts-expect-error -- virtual module resolved by vinext at build time
 import * as pagesEntry from "virtual:vinext-pages-request-entry";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadCacheabilityRequest = /* @__PURE__ */ memoizeImport(
+  () => import("./cacheability-request.js"),
+);
+const loadWorkerImageOptimization = /* @__PURE__ */ memoizeImport(
+  () => import("./worker-image-optimization.js"),
+);
 
 type AssetFetcher = {
   fetch(request: Request): Promise<Response> | Response;
@@ -383,7 +392,7 @@ async function handleRequestImpl(
     let probeRoute: WorkerCacheabilityProbeRoute | null = null;
     if (request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
       const { readWorkerCacheabilityProbeMode, readWorkerCacheabilityProbeRoute } =
-        await import("./cacheability-request.js");
+        await loadCacheabilityRequest();
       probeMode = readWorkerCacheabilityProbeMode(request, pagesEntry.prerenderSecret);
       if (probeMode) {
         probeRoute = readWorkerCacheabilityProbeRoute(request);
@@ -827,7 +836,7 @@ async function handleRequestImpl(
             ...(vinextConfig?.images?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
             ...(vinextConfig?.images?.imageSizes ?? DEFAULT_IMAGE_SIZES),
           ];
-          const { fetchWorkerImageSource } = await import("./worker-image-optimization.js");
+          const { fetchWorkerImageSource } = await loadWorkerImageOptimization();
           return handleConfiguredImageOptimization(
             imageRequest,
             (sourceUrl, sourceImageRequest) =>
@@ -926,7 +935,7 @@ async function handleRequestImpl(
       await sourceResult.response.body?.cancel().catch(() => {});
       if (isImageSourceBodyStatus(sourceResult.response.status) && sourceAsset !== null) {
         // The pipeline staged middleware and `headers()` values on its response.
-        const { withStagedCacheControl } = await import("./worker-image-optimization.js");
+        const { withStagedCacheControl } = await loadWorkerImageOptimization();
         return withStagedCacheControl(
           sourceAsset,
           sourceResult.response.headers.get("Cache-Control"),
@@ -953,7 +962,7 @@ async function handleRequestImpl(
         response = withRequestStageBypassCacheState(response);
       }
       if (probeMode && probeRoute && !responseStageDispatched) {
-        const { finalizeRequestStageCacheabilityProbe } = await import("./cacheability-request.js");
+        const { finalizeRequestStageCacheabilityProbe } = await loadCacheabilityRequest();
         response = finalizeRequestStageCacheabilityProbe(response, {
           mode: probeMode,
           responseStageDispatched,

@@ -125,6 +125,7 @@ const isolateSharedPromisePath = resolveEntryPath(
   "../server/isolate-shared-promise.js",
   import.meta.url,
 );
+const memoizeImportPath = resolveEntryPath("../utils/memoize-import.js", import.meta.url);
 const appRscErrorHandlerPath = resolveEntryPath(
   "../server/app-rsc-error-handler.js",
   import.meta.url,
@@ -1057,23 +1058,29 @@ ${
 } from ${JSON.stringify(appRouteHandlerResponsePath)};`
     : ""
 }
-const __loadAppRouteHandlerDispatch = () => import(${JSON.stringify(appRouteHandlerDispatchPath)});
+import { memoizeImport as __memoizeImport } from ${JSON.stringify(memoizeImportPath)};
+// Framework modules are imported once, not on every request. The SSR entry
+// bundles application code, so dev keeps a fresh runner import per call for HMR.
+const __loadSsrEntry = process.env.NODE_ENV === "production"
+  ? __memoizeImport(() => import.meta.viteRsc.loadModule("ssr", "index"))
+  : () => import.meta.viteRsc.loadModule("ssr", "index");
+const __loadAppRouteHandlerDispatch = __memoizeImport(() => import(${JSON.stringify(appRouteHandlerDispatchPath)}));
 ${
   hasServerActions
-    ? `const __loadAppServerActionExecution = () => import(${JSON.stringify(appServerActionExecutionPath)});
-const __loadAppActionForwarding = () => import(${JSON.stringify(appActionForwardingPath)});
+    ? `const __loadAppServerActionExecution = __memoizeImport(() => import(${JSON.stringify(appServerActionExecutionPath)}));
+const __loadAppActionForwarding = __memoizeImport(() => import(${JSON.stringify(appActionForwardingPath)}));
 import { isolateServerReferenceLoads as __isolateServerReferenceLoads } from ${JSON.stringify(serverReferenceLoaderPath)};
 __isolateServerReferenceLoads();`
     : ""
 }
 ${
   (metadataRoutes?.length ?? 0) > 0
-    ? `const __loadMetadataRouteResponse = () => import(${JSON.stringify(metadataRouteResponsePath)});`
+    ? `const __loadMetadataRouteResponse = __memoizeImport(() => import(${JSON.stringify(metadataRouteResponsePath)}));`
     : ""
 }
 ${
   (metadataRoutes?.length ?? 0) > 0
-    ? `const __loadFileBasedMetadata = () => import(${JSON.stringify(fileBasedMetadataPath)});
+    ? `const __loadFileBasedMetadata = __memoizeImport(() => import(${JSON.stringify(fileBasedMetadataPath)}));
 async function __applyFileBasedMetadata(...args) {
   const { applyFileBasedMetadata } = await __loadFileBasedMetadata();
   return applyFileBasedMetadata(...args);
@@ -1433,7 +1440,11 @@ const rootLayouts = [${rootLayoutVars.join(", ")}];`
 // See https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx#L495-L520
 // See Next.js test: test/e2e/app-dir/initial-css-order/initial-css-order.test.ts
 const __loadGlobalNotFoundModule = ${
-    globalNotFoundImportSpecifier ? `() => import(${globalNotFoundImportSpecifier})` : "null"
+    globalNotFoundImportSpecifier
+      ? `process.env.NODE_ENV === "production"
+  ? __memoizeImport(() => import(${globalNotFoundImportSpecifier}))
+  : () => import(${globalNotFoundImportSpecifier})`
+      : "null"
   };
 
 const createRscOnErrorHandler = (request, pathname, routePath, overrides) =>
@@ -1458,7 +1469,7 @@ function __createFallbackRenderer() {
   appNotFoundModule: ${appNotFoundVar ?? "null"},
   metadataRoutes,
   ssrLoader() {
-    return import.meta.viteRsc.loadModule("ssr", "index");
+    return __loadSsrEntry();
   },
   fontProviders: {
     buildFontLinkHeader: __buildAppPageFontLinkHeader,
@@ -1794,7 +1805,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       },
       isrSet: __isrSet,
       loadSsrHandler() {
-        return import.meta.viteRsc.loadModule("ssr", "index");
+        return __loadSsrEntry();
       },
       middlewareContext,
       mountedSlotsHeader,

@@ -22,6 +22,10 @@ import {
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { captureRouteCacheabilityResponsePolicy } from "vinext/shims/cacheability-classification";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadConfigHeaders = /* @__PURE__ */ memoizeImport(() => import("./config-headers.js"));
 
 type FinalizeAppRscResponseOptions = {
   basePath: string;
@@ -157,7 +161,7 @@ export async function applyAppRscConfigHeaders(
       })
     : pathname;
 
-  const { applyConfigHeadersToResponse } = await import("./config-headers.js");
+  const { applyConfigHeadersToResponse } = await loadConfigHeaders();
   applyConfigHeadersToResponse(headers, {
     configHeaders: options.configHeaders,
     pathname: matchPathname,

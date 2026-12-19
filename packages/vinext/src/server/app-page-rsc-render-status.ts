@@ -16,6 +16,12 @@ import {
 import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import { createAppPageStaticGenerationStatusCapture } from "./app-page-static-generation-status.js";
 import { readStreamAsText } from "../utils/text-stream.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadClientTraceMetadata = /* @__PURE__ */ memoizeImport(
+  () => import("./client-trace-metadata.js"),
+);
 
 /**
  * The status of a finished RSC render, as Next.js's static generation decides
@@ -278,7 +284,7 @@ async function renderAppPageRscRenderStatus(
     documentOptions.reactMaxHeadersLength,
   );
   if (clientTraceMetadataMarker) {
-    const { stripClientTraceMetadataBlock } = await import("./client-trace-metadata.js");
+    const { stripClientTraceMetadataBlock } = await loadClientTraceMetadata();
     html = stripClientTraceMetadataBlock(html, clientTraceMetadataMarker);
   }
   return { kind: "page", document: { html, ...(linkHeader ? { linkHeader } : {}) } };

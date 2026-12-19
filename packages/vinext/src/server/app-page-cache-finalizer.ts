@@ -37,6 +37,12 @@ import {
   type AppPageRscRenderStatus,
 } from "./app-page-rsc-render-status.js";
 import type { AppPageStaticGenerationStatus } from "./app-page-static-generation-status.js";
+import { memoizeImport } from "../utils/memoize-import.js";
+
+// Framework modules loaded on request paths: import once, not per request.
+const loadClientTraceMetadata = /* @__PURE__ */ memoizeImport(
+  () => import("./client-trace-metadata.js"),
+);
 
 type AppPageDebugLogger = (event: string, detail: string) => void;
 type AppPageRscCacheKeyBuilder = (
@@ -454,7 +460,7 @@ export function finalizeAppPageHtmlCacheResponse(
       }
 
       if (options.clientTraceMetadataMarker) {
-        const { stripClientTraceMetadataBlock } = await import("./client-trace-metadata.js");
+        const { stripClientTraceMetadataBlock } = await loadClientTraceMetadata();
         cachedHtml = stripClientTraceMetadataBlock(cachedHtml, options.clientTraceMetadataMarker);
       }
 
