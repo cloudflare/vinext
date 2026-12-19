@@ -1627,6 +1627,118 @@ describe("Pages Router integration", () => {
     expect(await res.text()).toContain("404 - Page Not Found");
   });
 
+  // Next.js base-server.ts: a direct /404 render outside a data request
+  // answers a non-HTML `Sec-Fetch-Dest` GET/HEAD with the plain-text 404
+  // (`isNonHtmlSecFetchDest()`), without rendering pages/404.
+  it("returns a plain-text 404 for subresource requests to /404 in dev", async () => {
+    for (const dest of ["image", "font", "manifest"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}/404`, { method, headers: { "sec-fetch-dest": dest } });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type"), `${method} ${dest}`).toBe(
+          "text/plain; charset=utf-8",
+        );
+        expect(res.headers.get("cache-control"), `${method} ${dest}`).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // An RSC request is exempt, as in Next.js.
+    const rsc = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
+    expect(rsc.headers.get("content-type")).toContain("text/html");
+    expect(await rsc.text()).toContain("404 - Page Not Found");
+    // Next.js counts the request as RSC when it has `RSC: 1` before or after
+    // middleware, so a request-header override that deletes or adds it still
+    // renders the page.
+    const rscOverride = await fetch(`${baseUrl}/subresource-404/mw-override-404`, {
+      headers: { "sec-fetch-dest": "image", rsc: "1" },
+    });
+    expect(rscOverride.headers.get("content-type")).toContain("text/html");
+    expect(await rscOverride.text()).toContain("404 - Page Not Found");
+    const rscAdded = await fetch(`${baseUrl}/subresource-404/mw-add-rsc-404`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rscAdded.headers.get("content-type")).toContain("text/html");
+    expect(await rscAdded.text()).toContain("404 - Page Not Found");
+
+    // A getServerSideProps or getStaticProps notFound reaches the same check
+    // through Next.js's render404(). The getServerSideProps headers stay,
+    // under the plain-text 404's Content-Type and Cache-Control.
+    const gsspNotFound = await fetch(`${baseUrl}/posts/missing`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gsspNotFound.status).toBe(404);
+    expect(gsspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gsspNotFound.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(gsspNotFound.headers.get("set-cookie")).toContain("missing=two; Path=/");
+    expect(gsspNotFound.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
+    expect(await gsspNotFound.text()).toBe("Not Found");
+    const gspNotFound = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspNotFound.status).toBe(404);
+    expect(gspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await gspNotFound.text()).toBe("Not Found");
+    // A document request still gets the 404 page, from the stored notFound.
+    const gspDocument = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(gspDocument.status).toBe(404);
+    expect(gspDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspDocument.text()).toContain("404 - Page Not Found");
+    // An image request after the document request still gets the plain-text
+    // 404, and a middleware rewrite's status and content type yield to it.
+    const gspAfterDocument = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspAfterDocument.status).toBe(404);
+    expect(gspAfterDocument.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gspAfterDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspAfterDocument.text()).toBe("Not Found");
+    for (const rewritten of ["mw-rewrite-gsp-not-found.png", "mw-rewrite-gssp-not-found.png"]) {
+      const response = await fetch(`${baseUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, rewritten).toBe(404);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-subresource-mw")).toBe("1");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      expect(await response.text()).toBe("Not Found");
+    }
+
+    // A data request is exempt only for a page with getStaticProps or
+    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(data.status).toBe(404);
+    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await data.text()).toBe("Not Found");
+
+    // A middleware rewrite to /404 gets it too, and its status and content
+    // type yield to the 404's, as in Next.js; its other headers stay.
+    const rewritten = await fetch(`${baseUrl}/subresource-404/mw-rewrite-404.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rewritten.status).toBe(404);
+    expect(rewritten.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(rewritten.headers.get("x-subresource-mw")).toBe("1");
+    expect(await rewritten.text()).toBe("Not Found");
+  });
+
   // Ported from Next.js: test/integration/500-page/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/integration/500-page/test/index.test.ts
   it("answers a direct /500 request with 500 in dev", async () => {
@@ -9434,6 +9546,118 @@ describe("Production server middleware (Pages Router)", () => {
     expect(matched.headers.get("content-type")).toContain("text/html");
   });
 
+  // Next.js base-server.ts: a direct /404 render outside a data request
+  // answers a non-HTML `Sec-Fetch-Dest` GET/HEAD with the plain-text 404
+  // (`isNonHtmlSecFetchDest()`), without rendering pages/404.
+  it("returns a plain-text 404 for subresource requests to /404 in production", async () => {
+    for (const dest of ["image", "font", "manifest"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${prodUrl}/404`, { method, headers: { "sec-fetch-dest": dest } });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type"), `${method} ${dest}`).toBe(
+          "text/plain; charset=utf-8",
+        );
+        expect(res.headers.get("cache-control"), `${method} ${dest}`).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // An RSC request is exempt, as in Next.js.
+    const rsc = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
+    expect(rsc.headers.get("content-type")).toContain("text/html");
+    expect(await rsc.text()).toContain("404 - Page Not Found");
+    // Next.js counts the request as RSC when it has `RSC: 1` before or after
+    // middleware, so a request-header override that deletes or adds it still
+    // renders the page.
+    const rscOverride = await fetch(`${prodUrl}/subresource-404/mw-override-404`, {
+      headers: { "sec-fetch-dest": "image", rsc: "1" },
+    });
+    expect(rscOverride.headers.get("content-type")).toContain("text/html");
+    expect(await rscOverride.text()).toContain("404 - Page Not Found");
+    const rscAdded = await fetch(`${prodUrl}/subresource-404/mw-add-rsc-404`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rscAdded.headers.get("content-type")).toContain("text/html");
+    expect(await rscAdded.text()).toContain("404 - Page Not Found");
+
+    // A getServerSideProps or getStaticProps notFound reaches the same check
+    // through Next.js's render404(). The getServerSideProps headers stay,
+    // under the plain-text 404's Content-Type and Cache-Control.
+    const gsspNotFound = await fetch(`${prodUrl}/posts/missing`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gsspNotFound.status).toBe(404);
+    expect(gsspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gsspNotFound.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(gsspNotFound.headers.get("set-cookie")).toContain("missing=two; Path=/");
+    expect(gsspNotFound.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
+    expect(await gsspNotFound.text()).toBe("Not Found");
+    const gspNotFound = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspNotFound.status).toBe(404);
+    expect(gspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await gspNotFound.text()).toBe("Not Found");
+    // A document request still gets the 404 page, from the stored notFound.
+    const gspDocument = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(gspDocument.status).toBe(404);
+    expect(gspDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspDocument.text()).toContain("404 - Page Not Found");
+    // An image request after the document request still gets the plain-text
+    // 404, and a middleware rewrite's status and content type yield to it.
+    const gspAfterDocument = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspAfterDocument.status).toBe(404);
+    expect(gspAfterDocument.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gspAfterDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspAfterDocument.text()).toBe("Not Found");
+    for (const rewritten of ["mw-rewrite-gsp-not-found.png", "mw-rewrite-gssp-not-found.png"]) {
+      const response = await fetch(`${prodUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, rewritten).toBe(404);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-subresource-mw")).toBe("1");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      expect(await response.text()).toBe("Not Found");
+    }
+
+    // A data request is exempt only for a page with getStaticProps or
+    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(data.status).toBe(404);
+    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await data.text()).toBe("Not Found");
+
+    // A middleware rewrite to /404 gets it too, and its status and content
+    // type yield to the 404's, as in Next.js; its other headers stay.
+    const rewritten = await fetch(`${prodUrl}/subresource-404/mw-rewrite-404.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rewritten.status).toBe(404);
+    expect(rewritten.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(rewritten.headers.get("x-subresource-mw")).toBe("1");
+    expect(await rewritten.text()).toBe("Not Found");
+  });
+
   // Next.js has no `.html` route aliases: `/about.html` is its own path.
   // Routing it as `/about` would bypass middleware gated on `/about`.
   it("routes .html request paths as written in production", async () => {
@@ -11926,4 +12150,29 @@ describe("Pages Router declaration special files", () => {
       fs.rmSync(path.dirname(path.dirname(entryPath)), { recursive: true, force: true });
     }
   }, 120_000);
+});
+
+// Next.js answers getServerSideProps and getStaticProps `notFound` with
+// render404(), which loads the 404 page (findPageComponents) before its
+// base-server.ts `is404Page` subresource check. A custom 404 that fails to
+// load must surface, not hide behind the plain-text 404.
+describe("Pages Router dev custom 404 load failure", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "fixtures/pages-broken-404");
+
+  it.each(["/gssp-not-found", "/gsp-not-found"])(
+    "loads the custom 404 before answering an image request for %s",
+    async (pathname) => {
+      const { server, baseUrl } = await startFixtureServer(fixtureDir);
+      try {
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          headers: { "Sec-Fetch-Dest": "image" },
+        });
+        expect(res.status).toBe(500);
+        expect(await res.text()).not.toBe("Not Found");
+      } finally {
+        await server.close();
+      }
+    },
+    60_000,
+  );
 });

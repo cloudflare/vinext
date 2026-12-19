@@ -8889,6 +8889,7 @@ export const loadServerActionClient = ${
                     originalRequestUrl,
                     {
                       excludedPatterns: pipelineResult.renderOptions?.noFallbackRoutes,
+                      isRscRequest: pipelineResult.renderOptions?.isRscRequest,
                       resume: resumeAfterNoFallback
                         ? async (pattern) => {
                             // The next result flushes its own headers, and
