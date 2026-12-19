@@ -19298,6 +19298,42 @@ describe("app router scroll intent state", () => {
     expect(consumed?.id).toBe(intent.id);
     expect(getPendingAppRouterScrollIntent()).toBeNull();
   });
+
+  it("keeps the hash pending after an ancestor scrolls the route for its own commit only", async () => {
+    const {
+      beginAppRouterScrollIntent,
+      claimAppRouterScrollIntentForCommit,
+      clearAppRouterScrollIntent,
+      getPendingAppRouterScrollIntent,
+      markAppRouterScrollIntentRouteScrolled,
+    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
+
+    clearAppRouterScrollIntent();
+
+    const intent = beginAppRouterScrollIntent("#target");
+    expect(getPendingAppRouterScrollIntent()?.routeScrolled).toBe(false);
+    claimAppRouterScrollIntentForCommit(intent, 7);
+
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 6)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()?.routeScrolled).toBe(false);
+
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 7)).toBe(true);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      commitId: 7,
+      hash: "#target",
+      id: intent.id,
+      routeScrolled: true,
+    });
+
+    // A newer navigation replaces the pending hash.
+    const nextIntent = beginAppRouterScrollIntent(null);
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 7)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      hash: null,
+      id: nextIntent.id,
+      routeScrolled: false,
+    });
+  });
 });
 
 // Ported from Next.js:

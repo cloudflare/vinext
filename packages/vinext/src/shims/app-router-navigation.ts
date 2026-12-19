@@ -2109,6 +2109,9 @@ function scheduleAppRouterScrollFallback(intent: AppRouterScrollIntent): void {
   queueMicrotask(() => {
     const pendingIntent = getPendingAppRouterScrollIntent();
     if (pendingIntent === null || pendingIntent.id !== intent.id) return;
+    // The route was scrolled while its page is still suspended. The hash stays
+    // pending for the scroll target once the page mounts.
+    if (pendingIntent.routeScrolled) return;
     const fallbackIntent = consumeAppRouterScrollIntent(intent);
     if (fallbackIntent) applyAppRouterScrollFallback(fallbackIntent);
   });

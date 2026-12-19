@@ -7,6 +7,7 @@ import * as React from "react";
 import {
   consumeAppRouterScrollIntent,
   getPendingAppRouterScrollIntent,
+  markAppRouterScrollIntentRouteScrolled,
 } from "./app-router-scroll-state.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
 import { decodeHashFragment } from "./hash-scroll.js";
@@ -126,11 +127,17 @@ function getHashFragmentDomNode(hashFragment: string): Element | null {
 function handlePotentialScroll(
   instance: React.FragmentInstance | null,
   commitId: number | null,
+  isLeaf: boolean,
 ): void {
   const intent = getPendingAppRouterScrollIntent();
   if (intent === null) return;
   if (commitId === null || intent.commitId !== commitId) return;
 
+  // A navigation has two scroll intents: scrolling the new route into view,
+  // and scrolling to the hash target. Usually both are handled at once. But
+  // when the page is still suspended below a loading boundary, the route
+  // scrolls into view first and the hash stays pending until its target
+  // mounts.
   const hashFragment =
     intent.hash === null
       ? ""
@@ -138,16 +145,25 @@ function handlePotentialScroll(
 
   if (hashFragment !== "") {
     const hashTarget = getHashFragmentDomNode(hashFragment);
-    // This target wraps the page segment, which is Next.js' leaf segment. When
-    // no rendered hash target exists there, Next.js drops the scroll intent
-    // instead of falling back to the route content.
-    if (consumeAppRouterScrollIntent(intent, commitId) === null) return;
     if (hashTarget !== null) {
+      if (consumeAppRouterScrollIntent(intent, commitId) === null) return;
       disableSmoothScrollDuringRouteTransition(() => {
         hashTarget.scrollIntoView();
       });
+      return;
     }
-    return;
+
+    if (isLeaf) {
+      // No rendered hash target was found at Next.js' leaf segment. Drop the
+      // scroll intent rather than falling back to the route content.
+      consumeAppRouterScrollIntent(intent, commitId);
+      return;
+    }
+
+    // The hash target may be inside the page, which hasn't mounted yet.
+    // Scroll the route into view as if there were no hash, once, and leave
+    // the hash pending even if the user scrolls the fallback meanwhile.
+    if (intent.routeScrolled) return;
   }
 
   if (instance === null) return;
@@ -170,9 +186,13 @@ function handlePotentialScroll(
       return;
     }
 
-    // Mark as scrolled so nothing else scrolls for this navigation. Like
-    // Next.js, focus is intentionally left untouched.
-    if (consumeAppRouterScrollIntent(intent, commitId) === null) return;
+    // Mark as scrolled so nothing else scrolls for this navigation, keeping
+    // a pending hash for the page. Like Next.js, focus is left untouched.
+    const marked =
+      hashFragment === ""
+        ? consumeAppRouterScrollIntent(intent, commitId) !== null
+        : markAppRouterScrollIntentRouteScrolled(intent, commitId);
+    if (!marked) return;
 
     if (initialTargetState === "in-viewport") {
       return;
@@ -188,26 +208,64 @@ function handlePotentialScroll(
   });
 }
 
+type AppRouterScrollLeafRegistry = {
+  // Records a mounted page and runs the handler again; returns the unmount.
+  mountLeaf: () => () => void;
+  schedulePotentialScroll: () => void;
+};
+
+const AppRouterScrollLeafContext = React.createContext<AppRouterScrollLeafRegistry | null>(null);
+
 function AppRouterScrollTargetInner({
   children,
   commitId,
+  wrapsLeafLoadingBoundary,
 }: {
   children: React.ReactNode;
   commitId: number | null;
+  wrapsLeafLoadingBoundary: boolean;
 }) {
   const childrenRef = React.useRef<React.FragmentInstance>(null);
   const scheduledRef = React.useRef<object | null>(null);
+  const propsRef = React.useRef({ commitId, wrapsLeafLoadingBoundary });
 
-  // Runs on every commit, like Next.js. The scroll itself waits for a
-  // microtask so it runs once the whole navigation commit has been applied,
-  // and only for the latest commit this target saw.
+  const [leafRegistry] = React.useState<AppRouterScrollLeafRegistry>(() => {
+    let mountedLeaves = 0;
+    const registry: AppRouterScrollLeafRegistry = {
+      mountLeaf: () => {
+        mountedLeaves += 1;
+        registry.schedulePotentialScroll();
+        return () => {
+          mountedLeaves -= 1;
+        };
+      },
+      // The scroll waits for a microtask so it runs once the whole commit
+      // has been applied, and only for the latest commit this target saw.
+      schedulePotentialScroll: () => {
+        const scheduled = {};
+        scheduledRef.current = scheduled;
+        queueMicrotask(() => {
+          if (scheduledRef.current !== scheduled) return;
+          const props = propsRef.current;
+          // Next.js runs a handler per segment. Here the page is Next.js'
+          // leaf segment: until it mounts, this target acts as an ancestor
+          // handler. When loading.tsx sits beside page.tsx, Next.js' leaf
+          // handler wraps that loading boundary, so this target is the leaf.
+          handlePotentialScroll(
+            childrenRef.current,
+            props.commitId,
+            props.wrapsLeafLoadingBoundary || mountedLeaves > 0,
+          );
+        });
+      },
+    };
+    return registry;
+  });
+
+  // Runs on every commit, like Next.js.
   React.useLayoutEffect(() => {
-    const scheduled = {};
-    scheduledRef.current = scheduled;
-    queueMicrotask(() => {
-      if (scheduledRef.current !== scheduled) return;
-      handlePotentialScroll(childrenRef.current, commitId);
-    });
+    propsRef.current = { commitId, wrapsLeafLoadingBoundary };
+    leafRegistry.schedulePotentialScroll();
   });
 
   React.useLayoutEffect(
@@ -217,7 +275,24 @@ function AppRouterScrollTargetInner({
     [],
   );
 
-  return <React.Fragment ref={childrenRef}>{children}</React.Fragment>;
+  return (
+    <AppRouterScrollLeafContext.Provider value={leafRegistry}>
+      <React.Fragment ref={childrenRef}>{children}</React.Fragment>
+    </AppRouterScrollLeafContext.Provider>
+  );
+}
+
+/**
+ * Wraps the page content, inside its loading boundaries. When a suspended page
+ * mounts, it runs the scroll target's handler again, as Next.js' leaf scroll
+ * handler does when it mounts, so a pending hash target can be scrolled to.
+ */
+export function AppRouterScrollLeaf({ children }: { children?: React.ReactNode }) {
+  const leafRegistry = React.useContext(AppRouterScrollLeafContext);
+
+  React.useLayoutEffect(() => leafRegistry?.mountLeaf(), [leafRegistry]);
+
+  return <>{children}</>;
 }
 
 export function AppRouterScrollCommitProvider({
@@ -242,7 +317,20 @@ export function useAppRouterCommitId(): number | null {
   return React.useContext(AppRouterScrollCommitContext);
 }
 
-export function AppRouterScrollTarget({ children }: { children: React.ReactNode }) {
+export function AppRouterScrollTarget({
+  children,
+  wrapsLeafLoadingBoundary = false,
+}: {
+  children: React.ReactNode;
+  wrapsLeafLoadingBoundary?: boolean;
+}) {
   const commitId = React.useContext(AppRouterScrollCommitContext);
-  return <AppRouterScrollTargetInner commitId={commitId}>{children}</AppRouterScrollTargetInner>;
+  return (
+    <AppRouterScrollTargetInner
+      commitId={commitId}
+      wrapsLeafLoadingBoundary={wrapsLeafLoadingBoundary}
+    >
+      {children}
+    </AppRouterScrollTargetInner>
+  );
 }

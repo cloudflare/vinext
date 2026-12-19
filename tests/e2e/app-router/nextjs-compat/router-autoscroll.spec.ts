@@ -358,6 +358,87 @@ test.describe("Next.js compat: App Router autoscroll", () => {
     await expectScroll(page, { x: 1000, y: 0 });
   });
 
+  test.describe("loading boundary above the new segment", () => {
+    const LOADING_ABOVE_SEGMENT = `${ROUTE_BASE}/loading-above-segment`;
+
+    async function clickFromScrolledLink(page: Page, id: string) {
+      await page.goto(LOADING_ABOVE_SEGMENT);
+      await waitForControls(page);
+      await page.locator(`#${id}`).scrollIntoViewIfNeeded();
+      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+      await page.locator(`#${id}`).click();
+    }
+
+    async function expectFallbackScrolledToTop(page: Page, pendingId: string) {
+      await expect(page.locator("#loading-above-segment-fallback")).toBeVisible();
+      // The page is still loading, so this scroll came from the fallback.
+      await expect(page.locator(`#${pendingId}`)).toHaveCount(0);
+      await expectScroll(page, { x: 0, y: 0 });
+    }
+
+    // Ported from Next.js:
+    // test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts
+    test("scrolls to the loading fallback, then keeps a user scroll for the final content", async ({
+      page,
+    }) => {
+      await clickFromScrolledLink(page, "to-slow");
+      await expectFallbackScrolledToTop(page, "slow-page");
+
+      await scrollTo(page, { x: 0, y: 500 });
+      await expect(page.locator("#slow-page")).toBeVisible({ timeout: 10_000 });
+      await expectScroll(page, { x: 0, y: 500 });
+    });
+
+    // Ported from Next.js:
+    // test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts
+    test("scrolls to the loading fallback, then to the hash target once it mounts", async ({
+      page,
+    }) => {
+      await clickFromScrolledLink(page, "to-slow-hash");
+      await expectFallbackScrolledToTop(page, "hash-target");
+
+      await expect(page.locator("#hash-target")).toBeVisible({ timeout: 10_000 });
+      await expect
+        .poll(() =>
+          page.evaluate(() =>
+            Math.round(document.getElementById("hash-target")!.getBoundingClientRect().top),
+          ),
+        )
+        .toBe(0);
+    });
+
+    // Ported from Next.js:
+    // test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts
+    test("does not leak a pending hash into a later navigation without a hash", async ({
+      page,
+    }) => {
+      await clickFromScrolledLink(page, "to-slow-hash");
+      await expectFallbackScrolledToTop(page, "hash-target");
+
+      await page.locator("#cancel-to-loading-above-segment").scrollIntoViewIfNeeded();
+      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+      await page.locator("#cancel-to-loading-above-segment").click();
+      await expect(page.locator("#to-slow")).toBeAttached();
+      await expectScroll(page, { x: 0, y: 0 });
+    });
+
+    // Ported from Next.js:
+    // test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts
+    test("does not scroll when leaving with scroll false during a pending hash", async ({
+      page,
+    }) => {
+      await clickFromScrolledLink(page, "to-slow-hash");
+      await expectFallbackScrolledToTop(page, "hash-target");
+
+      await page.locator("#cancel-no-scroll").scrollIntoViewIfNeeded();
+      const scrollYBeforeClick = await page.evaluate(() => window.scrollY);
+      expect(scrollYBeforeClick).toBeGreaterThan(0);
+      await page.locator("#cancel-no-scroll").click();
+      await expect(page.locator("#to-slow")).toBeAttached();
+      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(scrollYBeforeClick - 100);
+    });
+  });
+
   test("does not scroll when scroll is false", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}/0/0/100/10000/page1`);
     await waitForControls(page);

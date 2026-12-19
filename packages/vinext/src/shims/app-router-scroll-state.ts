@@ -2,6 +2,9 @@ export type AppRouterScrollIntent = Readonly<{
   commitId: number | null;
   hash: string | null;
   id: number;
+  // The route has been scrolled into view while the hash target is still
+  // pending: Next.js' `scrollRef.current === false` with `hashFragment` set.
+  routeScrolled: boolean;
 }>;
 
 // A scroll intent is staged by `navigateClientSide` (app-router-navigation.ts) before an
@@ -37,6 +40,7 @@ export function beginAppRouterScrollIntent(hash: string | null): AppRouterScroll
     commitId: null,
     hash,
     id: store.nextId,
+    routeScrolled: false,
   };
   store.pending = intent;
   return intent;
@@ -94,4 +98,24 @@ export function consumeAppRouterScrollIntent(
 
   store.pending = null;
   return intent;
+}
+
+// An ancestor of a still-suspended page scrolled the route into view. Keep the
+// hash pending on the same intent until the page mounts, as Next.js keeps it
+// on its shared ScrollRef.
+export function markAppRouterScrollIntentRouteScrolled(
+  expected: AppRouterScrollIntent | null | undefined,
+  commitId: number,
+): boolean {
+  if (expected === null || expected === undefined) return false;
+  const store = getScrollIntentStore();
+  const intent = store.pending;
+  if (intent === null) return false;
+  if (intent.id !== expected.id || intent.commitId !== commitId) return false;
+
+  store.pending = {
+    ...intent,
+    routeScrolled: true,
+  };
+  return true;
 }
