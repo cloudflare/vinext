@@ -81,6 +81,8 @@ On Nitro, middleware runs for `public/` files on presets where Nitro's own serve
 
 Only the production image endpoint enforces `images.localPatterns`. The dev server serves any local source, because Vite serves statically imported images from their source paths, which no pattern names.
 
+A statically imported JPEG, PNG, WebP or AVIF that isn't animated gets a `blurDataURL` for `placeholder="blur"`, as in Next.js. A build makes it with `sharp`, which Next.js installs with `next` but vinext loads from your app's own dependencies. Without `sharp`, the build warns and leaves `blurDataURL` out, so add `sharp` to your dependencies or pass a `blurDataURL` prop. In dev, as in Next.js, `blurDataURL` points at `/_next/image`, which without an image optimizer serves the original file as the placeholder.
+
 `images.localPatterns` and `images.remotePatterns` globs support only `*` and `**`. Next.js matches them with picomatch, which also accepts braces, `?` and character classes.
 
 ## Dynamic imports

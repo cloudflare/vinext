@@ -46,6 +46,7 @@
     "react": "catalog:",
     "react-dom": "catalog:",
     "sass": "catalog:",
+    "sharp": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:",
     "vite-plus": "catalog:",

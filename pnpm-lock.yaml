@@ -235,6 +235,9 @@ catalogs:
     server-only:
       specifier: ^0.0.1
       version: 0.0.1
+    sharp:
+      specifier: 0.34.5
+      version: 0.34.5
     shiki:
       specifier: 4.0.2
       version: 4.0.2
@@ -368,6 +371,9 @@ importers:
       sass:
         specifier: 'catalog:'
         version: 1.100.0
+      sharp:
+        specifier: 'catalog:'
+        version: 0.34.5
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
