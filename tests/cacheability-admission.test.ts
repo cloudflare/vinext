@@ -2584,6 +2584,43 @@ describe("cacheability probe finalization", () => {
     });
   });
 
+  // A render that reported an error after its shell fails the probe as its 500
+  // would, so a transient failure never records the route as dynamic. Next.js
+  // fails the build there: app-render.tsx rethrows a build-time renderError.
+  it.each([
+    { name: "a static render", usedDynamicApi: false },
+    { name: "a render that also used a dynamic API", usedDynamicApi: true },
+  ])("fails the probe of $name that reported an error after the shell", async (testCase) => {
+    const state: RouteCacheabilityState = {
+      captureDeadlineAt: Date.now() + 1_000,
+      mode: "probe",
+      route: { kind: "app-page", pattern: "/page" },
+    };
+    const context = contextWith(state);
+    let renderErrorReported = false;
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(new Response("shell"), {
+        consumeDynamicUsage: () => testCase.usedDynamicApi,
+        consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+        getPageTags: () => ["/page"],
+        hasCapturedRenderError: () => renderErrorReported,
+        isStaticEligible: true,
+        revalidateSeconds: 60,
+      }),
+    );
+    // The error is reported while the body streams, after the shell.
+    renderErrorReported = true;
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    const envelope = (await response.json()) as Record<string, unknown>;
+    expect(envelope).toMatchObject({
+      reason: "render reported an error",
+      state: "probe-failed",
+    });
+    expect(envelope).not.toHaveProperty("retryable");
+  });
+
   it("recognizes only the dedicated private-cache suspension bailout", async () => {
     const outcome = {
       cacheable: false,

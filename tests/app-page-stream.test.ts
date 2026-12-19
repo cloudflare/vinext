@@ -1213,6 +1213,30 @@ describe("app page stream helpers", () => {
     expect(baseOnError).toHaveBeenCalledTimes(2);
   });
 
+  // Next.js's createReactServerErrorHandler leaves control-flow signals out of
+  // renderErrorsByDigest, and recognizes a redirect or HTTP access fallback
+  // only by a well-formed digest (redirect-error.ts isRedirectError,
+  // http-access-fallback.ts isHTTPAccessFallbackError).
+  it.each([
+    { digest: "NEXT_REDIRECT;push;/login;307;", fails: false },
+    { digest: "NEXT_REDIRECT;replace;%2Flogin", fails: false },
+    { digest: "NEXT_HTTP_ERROR_FALLBACK;404", fails: false },
+    { digest: "NEXT_NOT_FOUND", fails: false },
+    { digest: "BAILOUT_TO_CLIENT_SIDE_RENDERING", fails: false },
+    { digest: "DYNAMIC_SERVER_USAGE", fails: false },
+    { digest: "NEXT_REDIRECT;broken", fails: true },
+    { digest: "NEXT_REDIRECT;push;/login;200;", fails: true },
+    { digest: "NEXT_HTTP_ERROR_FALLBACK;500", fails: true },
+    { digest: "1234567890", fails: true },
+  ])("reports a render error for digest $digest: $fails", ({ digest, fails }) => {
+    const tracker = createAppPageRscErrorTracker(() => undefined);
+    const error = Object.assign(new Error("thrown"), { digest });
+
+    tracker.onRenderError(error, { path: "/test" }, {});
+
+    expect(tracker.getCapturedRenderError()).toEqual(fails ? { thrownValue: error } : null);
+  });
+
   it("routes a non-signal digest error to the captured error, not the special slot", () => {
     const baseOnError = vi.fn(() => "base-result");
     const tracker = createAppPageRscErrorTracker(baseOnError);

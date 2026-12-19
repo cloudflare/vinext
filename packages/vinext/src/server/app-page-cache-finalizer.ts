@@ -330,10 +330,19 @@ function finalizeEvaluatedAppPageResponse(
     completed = true;
 
     let ineligible: RouteCacheabilityOutcome | undefined;
-    if (
+    const usedDynamicApi =
       options.capturedDynamicUsageBeforeContextCleanup?.() === true ||
-      options.consumeDynamicUsage()
-    ) {
+      options.consumeDynamicUsage();
+    if (options.hasCapturedRenderError?.() === true) {
+      // A failed render classifies nothing, as a route 5xx doesn't, so a probe
+      // fails rather than recording the route as dynamic. Next.js fails the
+      // build there (app-render.tsx rethrows a build-time render error).
+      ineligible = {
+        cacheable: false,
+        classificationFailure: true,
+        reason: "render reported an error",
+      };
+    } else if (usedDynamicApi) {
       ineligible = {
         cacheable: false,
         dynamicUsage: true,
@@ -341,8 +350,6 @@ function finalizeEvaluatedAppPageResponse(
       };
     } else if (options.isStaticEligible === false) {
       ineligible = { cacheable: false, reason: "route is not statically generated" };
-    } else if (options.hasCapturedRenderError?.() === true) {
-      ineligible = { cacheable: false, reason: "render reported an error" };
     } else if (
       response.headers.has("set-cookie") ||
       hasExplicitNonCacheableResponsePolicy(response.headers)

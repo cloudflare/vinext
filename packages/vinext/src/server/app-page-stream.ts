@@ -2,7 +2,10 @@ import type { AppPageFontPreload } from "./app-page-execution.js";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { VINEXT_RSC_VARY_HEADER } from "./app-rsc-cache-busting.js";
-import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import {
+  isNavigationSignalError,
+  isValidNavigationSignalError,
+} from "../utils/navigation-signal.js";
 import { applyEdgeRuntimeHeader } from "./app-page-response.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import type { RootParams } from "vinext/shims/root-params";
@@ -565,6 +568,18 @@ export async function renderAppPageHtmlStreamWithRecovery<TSpecialError>(
   }
 }
 
+/**
+ * Whether an RSC error fails the render, as Next.js's
+ * `createReactServerErrorHandler` decides what goes into `renderErrorsByDigest`.
+ * A navigation-like digest counts as control flow only when it is well formed,
+ * as Next.js's `isRedirectError` and `isHTTPAccessFallbackError` require.
+ */
+function isRenderFailure(error: unknown): boolean {
+  if (isAppRenderAbortError(error)) return false;
+  if (getDigestForWellKnownError(error) === undefined) return true;
+  return isNavigationSignalError(error) && !isValidNavigationSignalError(error);
+}
+
 export function createAppPageRscErrorTracker(
   baseOnError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown,
 ): AppPageRscErrorTracker {
@@ -622,11 +637,7 @@ export function createAppPageRscErrorTracker(
         capturedError = error;
         capturedErrors.add(error);
       }
-      if (
-        capturedRenderError === null &&
-        !isAppRenderAbortError(error) &&
-        getDigestForWellKnownError(error) === undefined
-      ) {
+      if (capturedRenderError === null && isRenderFailure(error)) {
         capturedRenderError = { thrownValue: error };
       }
       const result = baseOnError(error, requestInfo, errorContext);
