@@ -10,6 +10,12 @@ export default {
     return [{ source: "/api/redirected", destination: "/", permanent: false }];
   },
   async rewrites() {
-    return { beforeFiles: [{ source: "/api/rewritten", destination: "/" }] };
+    return {
+      beforeFiles: [
+        { source: "/api/rewritten", destination: "/" },
+        // The destination handler throws: its error isn't this handler's.
+        { source: "/api/rewritten-to-throws", destination: "/api/throws-at-request" },
+      ],
+    };
   },
 };

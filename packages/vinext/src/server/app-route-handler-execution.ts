@@ -6,7 +6,10 @@ import {
   setHeadersContext,
   type HeadersAccessPhase,
 } from "vinext/shims/headers";
-import type { ExecutionContextLike } from "vinext/shims/request-context";
+import {
+  getRequestExecutionContext,
+  type ExecutionContextLike,
+} from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import {
@@ -72,9 +75,16 @@ import type { FrameworkSpan } from "./framework-tracer.js";
 import { logRequestError } from "./request-error-log.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
-/** The build's prerender server, which no client waits on. */
+/**
+ * A request the build's prerender sent itself, which no client waits on. The
+ * server marks it on the execution context once it carries the build's
+ * prerender secret, so another request the prerender server answers (a
+ * handler fetching another one) runs as at request time.
+ */
 function isBuildPrerender(): boolean {
-  return process.env.VINEXT_PRERENDER === "1";
+  return (
+    process.env.VINEXT_PRERENDER === "1" && getRequestExecutionContext()?.isBuildPrerender === true
+  );
 }
 
 export type AppRouteParams = Record<string, string | string[]>;
@@ -453,6 +463,14 @@ async function executeAppRouteHandlerImpl(
     // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     const prerenderReadsBody =
       isBuildPrerender() && (response.status < 400 || response.status === 404);
+    // exportAppRoute's `response.blob()` rejects a body the handler already
+    // read from, so the build fails instead of writing what was left of it.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (prerenderReadsBody && response.bodyUsed) {
+      throw new TypeError(
+        `Route handler ${options.routePattern} returned a Response whose body was already read`,
+      );
+    }
     // The build reaches this handler through an HTTP server, which would
     // stream the body before the exporter sees the status, so drop it here.
     if (isBuildPrerender() && !prerenderReadsBody && response.body !== null) {
@@ -852,11 +870,16 @@ async function executeAppRouteHandlerImpl(
       shouldApplyDraftPolicy,
     );
     // Next.js's exportAppRoute rethrows an error that isn't dynamic usage, so
-    // the build fails. Tell the build this 500 is the handler's own error.
+    // the build fails. Tell the build this 500 is this handler's own error,
+    // so a rewrite to another handler that throws doesn't fail the export.
     // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     if (!isBuildPrerender()) return errorResponse;
     const headers = new Headers(errorResponse.headers);
     headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+    headers.set(
+      VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+      encodePrerenderRouteHandlerMarker(options.routePattern),
+    );
     return new Response(errorResponse.body, {
       headers,
       status: errorResponse.status,
