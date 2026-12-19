@@ -787,8 +787,23 @@ function readCompletedCacheInvocation(
  * invocations only for kinds whose handler isn't built in
  * (`isBuiltInCacheHandler`): a data cache adapter's read can be a network round
  * trip, while a read from vinext's own memory handler is a map lookup. Keyed by
- * the coarse key, as root params are fixed within a request.
+ * `completedCacheInvocationKey`.
  */
+/**
+ * The key a request retains an entry under: the coarse key plus every root
+ * param of the current scope. Root params are fixed for a page render, but
+ * generateStaticParams calls in one request run with each parent's root
+ * params, and an entry read for one must not answer another.
+ */
+function completedCacheInvocationKey(
+  coarseCacheKey: string,
+  rootParams: RootParams | null,
+): string {
+  return rootParams
+    ? coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, new Set(Object.keys(rootParams)))
+    : coarseCacheKey;
+}
+
 function retainCompletedCacheInvocation(
   handler: CacheHandler,
   key: string,
@@ -1341,9 +1356,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       //
       // An entry this request already read or produced is reused without a read.
       // A dev private entry is retained in the private cache above instead.
+      const completedKey = completedCacheInvocationKey(coarseCacheKey, rootParams);
       const completed = isDevPrivate
         ? undefined
-        : readCompletedCacheInvocation(coarseCacheKey, softTags);
+        : readCompletedCacheInvocation(completedKey, softTags);
       let existing: CacheHandlerValue | null = completed ?? null;
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
@@ -1483,7 +1499,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             } satisfies CachedFetchValue;
             if (propagate && !isDevPrivate) {
               // Like Next.js, a write failure still leaves the entry for this request.
-              retainCompletedCacheInvocation(handler, coarseCacheKey, {
+              retainCompletedCacheInvocation(handler, completedKey, {
                 lastModified: timestamp,
                 value: cacheValue,
                 cacheControl: {
@@ -1639,7 +1655,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           );
           if (!omitted) recordRequestScopedCacheControl(cacheControl);
           if (!completed && !isDevPrivate) {
-            retainCompletedCacheInvocation(handler, coarseCacheKey, existing);
+            retainCompletedCacheInvocation(handler, completedKey, existing);
           }
           const hit = {
             serialized: {

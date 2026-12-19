@@ -34,6 +34,7 @@ import {
   createRequestContext,
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
+import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 
 /** A data cache adapter (not vinext's own memory handler) that counts reads. */
 class CountingAdapter implements CacheHandler {
@@ -194,6 +195,34 @@ describe("use cache: sequential calls in one request", () => {
     expect(second).toBe("1:2");
     expect(counter.executions).toBe(2);
     expect(adapter.gets).toBe(0);
+  });
+
+  it('"use cache: remote" keeps a root params scope\'s entry to that scope', async () => {
+    // One request can run generateStaticParams under each parent's root
+    // params: an entry read with one must not answer a call with another.
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    let executions = 0;
+    const getData = registerCachedFunction(
+      async (params: { id: number }) => {
+        executions++;
+        return `${params.id}:${String(await getRootParam("lang"))}`;
+      },
+      "test:remote-dedup-root-params",
+      "remote",
+    );
+    const inLang = (lang: string) => runWithRootParamsScope({ lang }, () => getData({ id: 1 }));
+
+    const results = await runWithRequestContext(createRequestContext(), async () => [
+      await inLang("en"),
+      await inLang("fr"),
+      await inLang("en"),
+    ]);
+
+    expect(results).toEqual(["1:en", "1:fr", "1:en"]);
+    expect(executions).toBe(2);
+    // The third call reuses the first's entry without a read.
+    expect(adapter.gets).toBe(2);
   });
 
   it("keeps no entries for vinext's own memory handler", async () => {
