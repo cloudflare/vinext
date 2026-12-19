@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "pathslash";
 import type { Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
+import { isUnknownRecord } from "../utils/record.js";
 
 /**
  * Route handlers and Server Components run in the RSC environment, which
@@ -88,10 +89,8 @@ function createReactDomRootOf(): ReactDomRootOf {
     let result = isRoot.get(dir);
     if (result === undefined) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as {
-          name?: unknown;
-        };
-        result = pkg.name === "react-dom";
+        const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+        result = isUnknownRecord(pkg) && pkg.name === "react-dom";
       } catch {
         result = false;
       }
