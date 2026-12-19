@@ -2883,12 +2883,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           // must not mark one, nor change the page handler's marker.
           let pagesNotFoundRender = response.headers.get(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
           // A `page` render here, for a request the bridge answers with the
-          // plain-text 404, came from the response-stage cache. Drop what only
-          // the page render produced before next.config headers apply, so
-          // values they set stay, as Next.js sets them before its `is404Page`
-          // check (base-server.ts). What is left holds only what Next.js
-          // sends, so the bridge treats it as the page handler's own
-          // `plain-text` 404.
+          // plain-text 404, came from the response-stage cache. Drop the
+          // stored page's validators and redirect target before next.config
+          // headers apply, so values they set stay, as Next.js sets them
+          // before its `is404Page` check (base-server.ts). It is relabelled
+          // `plain-text` so the bridge doesn't strip it again.
           if (
             pagesNotFoundRender === "page" &&
             isPages404SubresourceRequest(

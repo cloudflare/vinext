@@ -3704,15 +3704,16 @@ describe("createAppRscHandler", () => {
 
   // A shared response stage can answer an image request with the 404 page a
   // document request stored. Next.js answers it before the page renders
-  // (base-server.ts `is404Page`), so the stored page's validators and font
-  // preload Link don't carry over, while those next.config headers set,
-  // which Next.js staged before the check, still do.
+  // (base-server.ts `is404Page`), so the stored page's validators don't carry
+  // over, while those next.config headers set, which Next.js staged before the
+  // check, still do. A Link the source page set before it returned notFound
+  // stays.
   it.each([
-    ["sets them", '"config"', "Wed, 17 Dec 2026 00:00:00 GMT", "</config.css>; rel=preload"],
-    ["doesn't set them", null, null, null],
+    ["sets them", '"config"', "Wed, 17 Dec 2026 00:00:00 GMT"],
+    ["doesn't set them", null, null],
   ] as const)(
-    "keeps only next.config validators and Link on a stored hybrid Pages 404 page's plain-text 404 (config %s)",
-    async (_name, etag, lastModified, link) => {
+    "keeps only next.config validators on a stored hybrid Pages 404 page's plain-text 404 (config %s)",
+    async (_name, etag, lastModified) => {
       const pagesEntry: PagesEntry = {
         matchPageRoute: () => ({ route: { isDynamic: true, pattern: "/items/:id" } }),
         renderPage: () => new Response("unexpected render", { status: 500 }),
@@ -3728,7 +3729,6 @@ describe("createAppRscHandler", () => {
                 : [
                     { key: "ETag", value: etag },
                     { key: "Last-Modified", value: lastModified },
-                    { key: "Link", value: link },
                   ]),
             ],
           },
@@ -3763,7 +3763,7 @@ describe("createAppRscHandler", () => {
               "content-type": "text/html; charset=utf-8",
               etag: '"stored"',
               "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
-              link: "</font.woff2>; rel=preload; as=font",
+              link: "</source.css>; rel=preload; as=style",
               "x-vinext-pages-not-found-render": "page",
             },
           }),
@@ -3784,7 +3784,7 @@ describe("createAppRscHandler", () => {
       expect(response.headers.get("x-config")).toBe("1");
       expect(response.headers.get("etag")).toBe(etag);
       expect(response.headers.get("last-modified")).toBe(lastModified);
-      expect(response.headers.get("link")).toBe(link);
+      expect(response.headers.get("link")).toBe("</source.css>; rel=preload; as=style");
       expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
       await expect(response.text()).resolves.toBe("Not Found");
     },

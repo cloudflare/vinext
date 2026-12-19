@@ -117,13 +117,15 @@ export function takePagesNotFoundRenderMarker(response: Response): {
  * plain-text 404 for a subresource request, without what only the page render
  * produced. Next.js makes the `is404Page` check before the page runs and
  * answers with `res.body('Not Found').send()` (base-server.ts), so a stored
- * `page` render loses its validators (`ETag`, `Last-Modified`), the renderer's
- * font preload `Link`, and a stored redirect's target (`Location`,
- * `Refresh`). Every other header stays, as Next.js's check only overwrites the
- * status, `Cache-Control` and `Content-Type`. Callers merge middleware's and
- * `next.config` headers after this, so values those set survive. The page
- * handler's own `plain-text` 404 already holds only what Next.js sends, and a
- * route miss's 404 was never a page render.
+ * `page` render loses its validators (`ETag`, `Last-Modified`) and a stored
+ * redirect's target (`Location`, `Refresh`). Every other header stays, as
+ * Next.js's check only overwrites the status, `Cache-Control` and
+ * `Content-Type`. That includes `Link`, which may be one the source page set
+ * before it returned `notFound`; the stored response doesn't say whether it is
+ * that or vinext's font preload. Callers merge middleware's and `next.config`
+ * headers after this, so values those set survive. The page handler's own
+ * `plain-text` 404 already holds only what Next.js sends, and a route miss's
+ * 404 was never a page render.
  */
 export function withoutStoredPagesRenderHeaders(
   response: Response,
@@ -136,8 +138,7 @@ export function withoutStoredPagesRenderHeaders(
   if (
     !hasRedirectTarget &&
     !response.headers.has("etag") &&
-    !response.headers.has("last-modified") &&
-    !response.headers.has("link")
+    !response.headers.has("last-modified")
   ) {
     return response;
   }
@@ -148,7 +149,6 @@ export function withoutStoredPagesRenderHeaders(
     }
     headers.delete("etag");
     headers.delete("last-modified");
-    headers.delete("link");
   });
 }
 
