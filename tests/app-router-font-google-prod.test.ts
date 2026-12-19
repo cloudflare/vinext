@@ -3,6 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { escapeRegExp } from "../packages/vinext/src/utils/regex.js";
 
 describe("App Router Production server self-hosted next/font/google headers", () => {
   // Regression for a bug where vinext's `next/font/google` self-hosting
@@ -319,7 +320,7 @@ describe("App Router Production server self-hosted next/font/google headers", ()
 
     const fontCss = await documentFontCss(html);
     expect(fontCss).toMatch(
-      new RegExp(`url\\(${href.replace(/[.?]/g, "\\$&")}\\)\\s*format\\(["']woff2["']\\)`),
+      new RegExp(`url\\(${escapeRegExp(href)}\\)\\s*format\\(["']woff2["']\\)`),
     );
     expect(fontCss).not.toContain("/l/font?");
     expect(fontCss).not.toContain("fonts.gstatic.com");
