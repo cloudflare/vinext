@@ -4171,6 +4171,12 @@ describe("fetch cache (extended fetch with next options)", () => {
     const { withFetchCache } = await import("../packages/vinext/src/shims/fetch-cache.js");
     const { setCacheHandler, MemoryCacheHandler } =
       await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    // Only an ordinary App Router request serves stale fetch entries; every
+    // other scope refetches them first.
+    const inOrdinaryAppRequest = <T>(fn: () => Promise<T>) =>
+      runWithRequestContext(createRequestContext({ cacheRevalidationMode: "background" }), fn);
 
     // Fresh cache handler for isolation
     setCacheHandler(new MemoryCacheHandler());
@@ -4183,9 +4189,9 @@ describe("fetch cache (extended fetch with next options)", () => {
 
     const cleanup = withFetchCache();
     try {
-      const resp1 = await fetch(`${mockServerUrl}/swr`, {
-        next: { revalidate: 1 },
-      });
+      const resp1 = await inOrdinaryAppRequest(() =>
+        fetch(`${mockServerUrl}/swr`, { next: { revalidate: 1 } }),
+      );
       const data1 = await resp1.json();
       expect(data1.count).toBe(1);
       expect(fetchCallCount).toBe(1);
@@ -4194,9 +4200,9 @@ describe("fetch cache (extended fetch with next options)", () => {
       now += 2000;
 
       // Second fetch returns stale cached value but triggers background refetch.
-      const resp2 = await fetch(`${mockServerUrl}/swr`, {
-        next: { revalidate: 1 },
-      });
+      const resp2 = await inOrdinaryAppRequest(() =>
+        fetch(`${mockServerUrl}/swr`, { next: { revalidate: 1 } }),
+      );
       const data2 = await resp2.json();
       expect(data2.count).toBe(1);
 
@@ -4214,9 +4220,9 @@ describe("fetch cache (extended fetch with next options)", () => {
       });
 
       // Third fetch should read the refreshed cache value.
-      const resp3 = await fetch(`${mockServerUrl}/swr`, {
-        next: { revalidate: 1 },
-      });
+      const resp3 = await inOrdinaryAppRequest(() =>
+        fetch(`${mockServerUrl}/swr`, { next: { revalidate: 1 } }),
+      );
       const data3 = await resp3.json();
       expect(data3.count).toBe(2);
       expect(fetchCallCount).toBe(2);
