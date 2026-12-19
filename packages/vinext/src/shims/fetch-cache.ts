@@ -768,7 +768,8 @@ type BufferedFetchResponse = {
 
 // The request's refetches of stale entries, by cache key, background and
 // foreground alike, like Next.js's `workStore.pendingRevalidates`. Each
-// resolves to the buffered fresh response once it has been written.
+// resolves to the buffered fresh response as soon as it is buffered, without
+// waiting for the cache write; the entry stays until the write settles.
 const getRequestFetchRefreshes = cacheForRequest(
   () => new Map<string, Promise<BufferedFetchResponse>>(),
 );
@@ -789,34 +790,43 @@ function responseFromBuffer(buffered: BufferedFetchResponse): Response {
   return response;
 }
 
+type FetchRefresh = {
+  /** The buffered fresh response, for the readers that share the refetch. */
+  buffered: Promise<BufferedFetchResponse>;
+  /** Settles once the fresh response has been written, or the refetch failed. */
+  settled: Promise<void>;
+};
+
 function startFetchRefresh(
   cacheKey: string,
   refetch: () => Promise<Response>,
   write: (response: Response) => Promise<void>,
-): Promise<BufferedFetchResponse> {
+): FetchRefresh {
   const refreshes = getRequestFetchRefreshes();
-  const refreshing: Promise<BufferedFetchResponse> = refetch()
-    .then(async (response) => {
-      const buffered: BufferedFetchResponse = {
-        body: response.body === null ? null : await response.arrayBuffer(),
-        headers: [...response.headers],
-        status: response.status,
-        statusText: response.statusText,
-        url: response.url,
-      };
+  const buffered: Promise<BufferedFetchResponse> = refetch().then(async (response) => ({
+    body: response.body === null ? null : await response.arrayBuffer(),
+    headers: [...response.headers],
+    status: response.status,
+    statusText: response.statusText,
+    url: response.url,
+  }));
+  // Like Next.js, which tracks the write apart from the buffered response
+  // (`cache-set-${cacheKey}`), readers don't wait for the write.
+  const settled = buffered
+    .then(async (fresh) => {
       // A failed write keeps the fresh response rather than fetching again.
-      await write(responseFromBuffer(buffered)).catch((err: unknown) => {
+      await write(responseFromBuffer(fresh)).catch((err: unknown) => {
         console.error("[vinext] fetch cache write error:", err);
       });
-      return buffered;
     })
     .finally(() => {
-      if (refreshes.get(cacheKey) === refreshing) refreshes.delete(cacheKey);
+      if (refreshes.get(cacheKey) === buffered) refreshes.delete(cacheKey);
     });
   // Its readers handle a failure.
-  refreshing.catch(() => {});
-  refreshes.set(cacheKey, refreshing);
-  return refreshing;
+  buffered.catch(() => {});
+  settled.catch(() => {});
+  refreshes.set(cacheKey, buffered);
+  return { buffered, settled };
 }
 
 // ---------------------------------------------------------------------------
@@ -1838,8 +1848,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
                   staleEntry: cached,
                 }),
             )
-              .then(() => undefined)
-              .catch((err) => {
+              .settled.catch((err) => {
                 const url =
                   typeof input === "string"
                     ? input
@@ -1897,7 +1906,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       // the response as soon as it arrives, so a streamed body isn't buffered
       // first. The other branch is buffered for later readers and the write.
       const responses = dedupeFetch(input, fetchInit).then(cloneDedupeResponse);
-      const refreshing = startFetchRefresh(
+      const { settled } = startFetchRefresh(
         cacheKey,
         () => responses.then(([forRefresh]) => forRefresh),
         (freshResponse) =>
@@ -1908,7 +1917,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       );
       // The caller reads its branch itself, so keep the request alive for the
       // write, as on a miss.
-      getRequestExecutionContext()?.waitUntil(refreshing.catch(() => {}));
+      getRequestExecutionContext()?.waitUntil(settled.catch(() => {}));
       const [, forCaller] = await responses;
       return recordFetchOutcome(forCaller, "miss", cacheReason);
     }

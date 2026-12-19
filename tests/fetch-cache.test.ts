@@ -1597,6 +1597,53 @@ describe("fetch cache shim", () => {
     expect(set).toHaveBeenCalledOnce();
   });
 
+  // Like Next.js, which keeps the buffered response in `pendingRevalidates[cacheKey]` and
+  // the cache write under `cache-set-${cacheKey}`, a later read sharing the refetch gets
+  // the buffered response without waiting for the write, and doesn't fetch again.
+  it("a read sharing a foreground fetch refresh doesn't wait for its cache write", async () => {
+    await fetch("https://api.example.com/foreground-blocked-write", {
+      next: { revalidate: 1 },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const originalSet = handler.set.bind(handler);
+    let releaseWrite!: () => void;
+    const writeReleased = new Promise<void>((resolve) => (releaseWrite = resolve));
+    const set = vi.spyOn(handler, "set").mockImplementation(async (...args) => {
+      await writeReleased;
+      return originalSet(...args);
+    });
+    const waitUntil: Promise<unknown>[] = [];
+
+    await runWithRequestContext(
+      createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
+      async () => {
+        setRefreshStaleFetchesInForeground(true);
+        const leader = await fetch("https://api.example.com/foreground-blocked-write", {
+          next: { revalidate: 1 },
+        });
+        expect((await leader.json()).count).toBe(2);
+        // The refetch is buffered and its write is blocked.
+        await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+
+        const follower = await fetch("https://api.example.com/foreground-blocked-write", {
+          next: { revalidate: 1 },
+        });
+        expect((await follower.json()).count).toBe(2);
+      },
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    releaseWrite();
+    await Promise.all(waitUntil);
+    expect(set).toHaveBeenCalledOnce();
+  });
+
   it("a miss passes the token its read was given to the write filling it", async () => {
     const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
     const get = vi.spyOn(handler, "get");
