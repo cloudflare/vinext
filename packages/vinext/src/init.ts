@@ -869,7 +869,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
   const exec =
     options._exec ??
     ((cmd: string, opts: { cwd: string; stdio: string }) =>
-      new Promise<string>((resolve, reject) => {
+      new Promise<void>((resolve, reject) => {
         const child = spawn(cmd, {
           cwd: opts.cwd,
           // `exec` takes the install command as one string (the detected
@@ -878,27 +878,19 @@ export async function init(options: InitOptions): Promise<InitResult> {
           // a shell.
           // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
-          stdio: ["inherit", "pipe", "pipe"],
+          // The package manager writes straight to the user's terminal, so it
+          // still sees a TTY and keeps its colors and progress output. Its
+          // output is not captured: pnpm build-script approval is detected
+          // with `pnpm ignored-builds` instead.
+          stdio: "inherit",
         });
-        let output = "";
-        child.stdout.on("data", (chunk: Buffer) => {
-          const text = chunk.toString();
-          output += text;
-          process.stdout.write(text);
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          const text = chunk.toString();
-          output += text;
-          process.stderr.write(text);
-        });
-        child.on("error", (error) => reject(Object.assign(error, { output })));
+        child.on("error", reject);
         child.on("close", (status) => {
-          if (status === 0) resolve(output);
+          if (status === 0) resolve();
           else {
             reject(
               Object.assign(new Error(`Command failed with exit code ${status}: ${cmd}`), {
                 status,
-                output,
               }),
             );
           }
@@ -937,6 +929,19 @@ export async function init(options: InitOptions): Promise<InitResult> {
   );
   const pmName = detectPackageManagerName(root);
   const shouldInstall = options.install ?? true;
+  // The real runner doesn't capture output, so ask pnpm which builds it
+  // ignored. A test `_exec` only gets an inspection when it gives one.
+  const inspectIgnoredBuilds =
+    options._inspectPnpmIgnoredBuilds ?? (options._exec ? undefined : inspectPnpmIgnoredBuilds);
+  const pnpmHasIgnoredBuilds = () =>
+    pmName === "pnpm" &&
+    inspectIgnoredBuilds !== undefined &&
+    hasAutomaticallyIgnoredBuilds(inspectIgnoredBuilds(root));
+  // pnpm (strictDepBuilds, the default since pnpm 11) fails the install when
+  // it ignores build scripts. It still records them, so `pnpm ignored-builds`
+  // lists them after the failed install.
+  const isPnpmApproveBuildsFailure = (error: unknown) =>
+    pmName === "pnpm" && (isApproveBuildsError(error) || pnpmHasIgnoredBuilds());
 
   const isStaticExport =
     platform === "cloudflare" && (await resolvesToStaticExport(root, existingViteConfigPath));
@@ -1092,7 +1097,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
           dependencyEntriesAdded.push(...added);
         }
       } catch (error) {
-        if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
+        if (!isPnpmApproveBuildsFailure(error)) throw error;
         dependencyInstallNeedsApproval = true;
       }
     }
@@ -1119,7 +1124,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
         devDependencyEntriesAdded.push(...added);
       }
     } catch (error) {
-      if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
+      if (!isPnpmApproveBuildsFailure(error)) throw error;
       dependencyInstallNeedsApproval = true;
     }
   }
@@ -1137,7 +1142,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
         dependencyEntriesAdded.push(...added);
       }
     } catch (error) {
-      if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
+      if (!isPnpmApproveBuildsFailure(error)) throw error;
       dependencyInstallNeedsApproval = true;
     }
     console.log();
@@ -1156,27 +1161,13 @@ export async function init(options: InitOptions): Promise<InitResult> {
         devDependencyEntriesAdded.push(...added);
       }
     } catch (error) {
-      if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
+      if (!isPnpmApproveBuildsFailure(error)) throw error;
       dependencyInstallNeedsApproval = true;
     }
     console.log();
   }
 
-  if (
-    pmName === "pnpm" &&
-    shouldInstall &&
-    !dependencyInstallNeedsApproval &&
-    !options._exec &&
-    hasAutomaticallyIgnoredBuilds(inspectPnpmIgnoredBuilds(root))
-  ) {
-    dependencyInstallNeedsApproval = true;
-  } else if (
-    pmName === "pnpm" &&
-    shouldInstall &&
-    !dependencyInstallNeedsApproval &&
-    options._inspectPnpmIgnoredBuilds &&
-    hasAutomaticallyIgnoredBuilds(options._inspectPnpmIgnoredBuilds(root))
-  ) {
+  if (shouldInstall && !dependencyInstallNeedsApproval && pnpmHasIgnoredBuilds()) {
     dependencyInstallNeedsApproval = true;
   }
 

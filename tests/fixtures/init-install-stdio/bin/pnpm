@@ -1,0 +1,32 @@
+#!/usr/bin/env node
+// Stand-in for pnpm used by tests/init-install-stdio.test.ts. It records what
+// its stdout is, the way pnpm (through supports-color) decides whether to
+// print colors, and installs nothing.
+//
+// With VINEXT_FAKE_PNPM_BLOCK_BUILDS set, it acts like pnpm with
+// strictDepBuilds (the default since pnpm 11): `add` fails because it ignored
+// a build script, and `ignored-builds` lists it afterwards. With
+// VINEXT_FAKE_PNPM_FAIL set, `add` fails for another reason.
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const stat = fs.fstatSync(1);
+fs.appendFileSync(
+  process.env.VINEXT_FAKE_PNPM_LOG,
+  JSON.stringify({
+    args,
+    isTTY: Boolean(process.stdout.isTTY),
+    dev: stat.dev,
+    ino: stat.ino,
+    isFIFO: stat.isFIFO(),
+  }) + "\n",
+);
+
+if (process.env.VINEXT_FAKE_PNPM_BLOCK_BUILDS) {
+  if (args[0] === "add") {
+    process.exitCode = 1;
+  } else if (args[0] === "ignored-builds") {
+    process.stdout.write("Automatically ignored builds during installation:\n  esbuild\n");
+  }
+} else if (process.env.VINEXT_FAKE_PNPM_FAIL && args[0] === "add") {
+  process.exitCode = 1;
+}
