@@ -900,6 +900,17 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
+    // With middleware, Next.js answers a `_next/data` request that resolves to
+    // the /404 page with a 404 `{}` before it renders (router-server.ts
+    // `invokeRender()`), ahead of the page's own /404 checks.
+    if (isDataReq && hasMiddleware && route.pattern === "/404") {
+      res.writeHead(404, {
+        "Content-Type": "application/json",
+        "x-nextjs-matched-path": `${locale ? `/${locale}` : ""}/404`,
+      });
+      res.end("{}");
+      return;
+    }
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
     // with that status. Next exempts only /404 data requests, and only for a
     // page with data methods (decided once the page module loads, below). As

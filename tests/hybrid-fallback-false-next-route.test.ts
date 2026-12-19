@@ -143,6 +143,24 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
     }
   });
 
+  // With middleware (this app has one), Next.js answers a data request that
+  // resolves to the Pages /404 with a 404 `{}` before the page's own checks
+  // (router-server.ts `invokeRender()`).
+  it("answers a data request for the Pages /404 page with a 404 {}", async () => {
+    const html = await (await fetch(`${target.baseUrl}/closed/listed`)).text();
+    const buildId = /"buildId":"([^"]+)"/.exec(html)?.[1];
+    expect(buildId).toBeTruthy();
+    for (const headers of [{ "sec-fetch-dest": "image" }, {}] as Record<string, string>[]) {
+      const response = await fetch(`${target.baseUrl}/_next/data/${buildId}/404.json`, {
+        headers,
+      });
+      expect(response.status, JSON.stringify(headers)).toBe(404);
+      expect(response.headers.get("content-type")).toMatch(/^application\/json/);
+      expect(response.headers.get("x-nextjs-matched-path")).toBe("/404");
+      expect(await response.text()).toBe("{}");
+    }
+  });
+
   it("answers a data request with the next matching Pages route", async () => {
     const html = await (await fetch(`${target.baseUrl}/closed/listed`)).text();
     const buildId = /"buildId":"([^"]+)"/.exec(html)?.[1];

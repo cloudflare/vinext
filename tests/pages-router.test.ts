@@ -1706,26 +1706,22 @@ describe("Pages Router integration", () => {
       expect(await response.text()).toBe("Not Found");
     }
 
-    // A data request is exempt only for a page with getStaticProps or
-    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
+    // With middleware (this app has one), Next.js answers a data request that
+    // resolves to /404 with a 404 `{}` before the page's own checks
+    // (router-server.ts `invokeRender()`), for a subresource, a document or an
+    // RSC request alike.
     const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
     expect(buildId).toBeTruthy();
-    const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
-      headers: { "sec-fetch-dest": "image" },
-    });
-    expect(data.status).toBe(404);
-    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(await data.text()).toBe("Not Found");
-    // Not a page data request either way, so it keeps the /404 status, with
-    // the matched path Next.js sets before that status (base-server.ts).
-    const documentData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`);
-    expect(documentData.status).toBe(404);
-    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
-    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
-    const rscData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
-      headers: { RSC: "1" },
-    });
-    expect(rscData.status).toBe(200);
+    for (const headers of [{ "sec-fetch-dest": "image" }, {}, { RSC: "1" }] as Record<
+      string,
+      string
+    >[]) {
+      const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, { headers });
+      expect(data.status, JSON.stringify(headers)).toBe(404);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/404");
+      expect(await data.text()).toBe("{}");
+    }
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
@@ -9694,26 +9690,22 @@ describe("Production server middleware (Pages Router)", () => {
       expect(await response.text()).toBe("Not Found");
     }
 
-    // A data request is exempt only for a page with getStaticProps or
-    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
+    // With middleware (this app has one), Next.js answers a data request that
+    // resolves to /404 with a 404 `{}` before the page's own checks
+    // (router-server.ts `invokeRender()`), for a subresource, a document or an
+    // RSC request alike.
     const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
     expect(buildId).toBeTruthy();
-    const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
-      headers: { "sec-fetch-dest": "image" },
-    });
-    expect(data.status).toBe(404);
-    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(await data.text()).toBe("Not Found");
-    // Not a page data request either way, so it keeps the /404 status, with
-    // the matched path Next.js sets before that status (base-server.ts).
-    const documentData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`);
-    expect(documentData.status).toBe(404);
-    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
-    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
-    const rscData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
-      headers: { RSC: "1" },
-    });
-    expect(rscData.status).toBe(200);
+    for (const headers of [{ "sec-fetch-dest": "image" }, {}, { RSC: "1" }] as Record<
+      string,
+      string
+    >[]) {
+      const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, { headers });
+      expect(data.status, JSON.stringify(headers)).toBe(404);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/404");
+      expect(await data.text()).toBe("{}");
+    }
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.

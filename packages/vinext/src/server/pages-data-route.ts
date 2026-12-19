@@ -240,6 +240,21 @@ export function buildMiddlewarePrefetchSkipResponse(matchedPathname: string): Re
   });
 }
 
+/**
+ * Next.js's answer, with middleware, to a `_next/data` request that resolves
+ * to the /404 page: a 404 `{}` sent before any render (router-server.ts
+ * `invokeRender()`).
+ */
+export function buildMiddlewarePages404DataResponse(matchedPathname: string): Response {
+  return new Response("{}", {
+    status: 404,
+    headers: {
+      "Content-Type": "application/json",
+      "x-nextjs-matched-path": matchedPathname,
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------
 // normalizePagesDataRequest
 // ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
+import { buildMiddlewarePages404DataResponse } from "./pages-data-route.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -112,6 +113,8 @@ type RenderPagesFallbackOptions = {
   allowRscDocumentFallback?: boolean;
   appRouteMatch?: AppRouteMatch | null;
   isDataRequest?: boolean;
+  /** Whether the app's middleware ran for this request. */
+  hasMiddleware?: boolean;
   isRscRequest: boolean;
   initialResponseHeaders?: Headers;
   matchKind?: "dynamic" | "static";
@@ -206,6 +209,7 @@ export async function renderPagesFallback(
     allowRscDocumentFallback = false,
     appRouteMatch = null,
     isDataRequest = false,
+    hasMiddleware = false,
     isRscRequest,
     initialResponseHeaders,
     matchKind,
@@ -341,6 +345,15 @@ export async function renderPagesFallback(
         !pagesRouteHasPriorityOverAppRoute(pageMatch.route, appRouteMatch.route))
     ) {
       return passOn();
+    }
+    // With middleware, Next.js answers a `_next/data` request that resolves to
+    // the /404 page with a 404 `{}` before it renders (router-server.ts
+    // `invokeRender()`), ahead of the page's own /404 checks.
+    if (isDataRequest && hasMiddleware && pageMatch?.route.pattern === "/404") {
+      return applyPagesMiddlewareContext(buildMiddlewarePages404DataResponse("/404"), {
+        ...middlewareContext,
+        status: null,
+      });
     }
     if (pageMatch !== null) {
       // The bridge runs in the App request environment, while the Pages renderer

@@ -30,6 +30,7 @@ import {
   proxyExternalRequest,
 } from "../config/config-matchers.js";
 import {
+  buildMiddlewarePages404DataResponse,
   buildMiddlewarePrefetchSkipResponse,
   buildNextDataNotFoundResponse,
 } from "./pages-data-route.js";
@@ -1252,6 +1253,24 @@ export async function runPagesRequest(
     const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(renderPageMatch);
     if (prefetchSkipResult) return prefetchSkipResult;
     if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
+    // With middleware, Next.js answers a `_next/data` request that resolves to
+    // the /404 page with a 404 `{}` before it renders (router-server.ts
+    // `invokeRender()`), ahead of the page's own /404 checks.
+    if (
+      (isDataReq || isDataRequest) &&
+      deps.hasMiddleware &&
+      renderPageMatch?.route.pattern === "/404"
+    ) {
+      return {
+        type: "response",
+        response: mergeHeaders(
+          buildMiddlewarePages404DataResponse(matchedPathnameForRoute("/404")),
+          middlewareHeaders,
+          undefined,
+        ),
+        defaultContentType: "application/json",
+      };
+    }
     // A data request must not defer-render the error page or run fallback rewrites.
     // All adapters normalize real `/_next/data/` URLs before this point.
     const shouldDeferErrorPageOnMiss =
