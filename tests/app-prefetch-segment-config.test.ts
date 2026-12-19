@@ -412,6 +412,33 @@ describe("App Router prefetch segment config", () => {
     expect(await response.text()).toContain("MDX page with a prefetch export");
   });
 
+  // Next's dev server runs getStaticPaths for every dynamic App route
+  // (base-server.ts), which parses the route's loaded modules
+  // (collectSegments in static-paths-worker.ts): MDX and selected defaults
+  // under a dynamic route are value-checked in dev too.
+  it.each([
+    ["/dynamic-mdx/a", "/dynamic-mdx/[slug]"],
+    ["/dynamic-slot/1", "/dynamic-slot/[id]"],
+  ])(
+    "rejects an invalid prefetch value on the dynamic route %s in dev",
+    async (pathname, route) => {
+      const started = await startFixtureServer(INVALID_FIXTURE_DIR, {
+        nextConfig: { cacheComponents: true, pageExtensions: ["tsx", "ts", "jsx", "js", "mdx"] },
+      });
+      server = started.server;
+
+      const response = await fetch(`${started.baseUrl}${pathname}`);
+      expect(response.status).toBe(500);
+      const body = await response.text();
+      expect(body).toContain(
+        escaped(
+          `Invalid prefetch value "allow-runtime" on "${route}", must be "auto", "partial", or "force-disabled". at "prefetch"`,
+        ),
+      );
+      expect(body).toContain(PLUGIN_MARKER);
+    },
+  );
+
   it("skips a prefetch value it can't read statically, as Next.js does", async () => {
     const baseUrl = await start(INVALID_FIXTURE_DIR, false);
 
@@ -471,6 +498,8 @@ describe("App Router prefetch segment config", () => {
   it.each([
     ["slot-default", "/slot-default"],
     ["mdx-value", "/mdx-value"],
+    // A whole intercepting route renders its owner's default as children.
+    ["intercept-owner", "/intercept-owner/(.)photo"],
   ])(
     "fails the build on an invalid prefetch value in %s",
     async (dir, route) => {
@@ -482,7 +511,13 @@ describe("App Router prefetch segment config", () => {
   );
 
   // That parse skips Client Components.
-  it("builds with an invalid prefetch value in a client default", async () => {
-    await expect(buildCase("client-default")).resolves.toBeUndefined();
-  }, 120_000);
+  // That parse skips Client Components, and a default no loader tree selects
+  // (its slot has a page on every route).
+  it.each(["client-default", "inactive-default"])(
+    "builds with an invalid prefetch value in %s",
+    async (dir) => {
+      await expect(buildCase(dir)).resolves.toBeUndefined();
+    },
+    120_000,
+  );
 });

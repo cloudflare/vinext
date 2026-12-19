@@ -2576,11 +2576,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // global-not-found is not a route segment module. Dynamic metadata files are
   // flagged: Next's route discovery analyses them with an empty config
   // (createPagesMapping), so they never count as having cacheComponents.
-  // Defaults are value-only: a Next.js build checks only their exported value,
-  // under the route's pathname, when it parses each route's loaded modules
-  // (collectSegments in build/segment-config/app/app-segments.ts).
+  // Defaults are value-only: Next.js checks only their exported value, under
+  // the route's pathname, when it parses each route's loaded modules
+  // (collectSegments in build/segment-config/app/app-segments.ts), and only
+  // the defaults its loader trees select: a slot's default where it has no
+  // page, a slot sub-route's children default, and the owner default a whole
+  // intercepting route renders. That parse runs in every build, and in dev
+  // for dynamic routes (getStaticPaths), so each file records whether a
+  // dynamic route reaches it.
   // Memoized on the route scans, which are cached until the app tree changes.
-  type AppSegmentConfigFile = { page: string; metadata: boolean; valueOnly?: true };
+  type AppSegmentConfigFile = {
+    dynamic: boolean;
+    metadata: boolean;
+    page: string;
+    valueOnly?: true;
+  };
   let appSegmentConfigFilesCache:
     | {
         metadataRoutes: unknown;
@@ -2598,16 +2608,24 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       return appSegmentConfigFilesCache.files;
     }
     const files = new Map<string, AppSegmentConfigFile>();
+    const isDynamicPage = (page: string): boolean => page.includes("[");
     const add = (
       filePath: string | null | undefined,
       page: string,
-      metadata = false,
-      valueOnly = false,
+      options: { dynamic?: boolean; metadata?: boolean; valueOnly?: boolean } = {},
     ) => {
       if (!filePath) return;
       const canonicalPath = canonicalizePageTransformPath(filePath);
-      if (files.has(canonicalPath)) return;
-      files.set(canonicalPath, valueOnly ? { page, metadata, valueOnly } : { page, metadata });
+      const dynamic = options.dynamic ?? isDynamicPage(page);
+      const existing = files.get(canonicalPath);
+      if (existing) {
+        // The first owner names the file; any dynamic owner makes dev check it.
+        if (dynamic) existing.dynamic = true;
+        return;
+      }
+      const file: AppSegmentConfigFile = { dynamic, metadata: options.metadata === true, page };
+      if (options.valueOnly) file.valueOnly = true;
+      files.set(canonicalPath, file);
     };
     const addEntry = (filePath: string | null | undefined, metadata = false): string | null => {
       if (!filePath) return null;
@@ -2615,16 +2633,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       const page = fileMatcher
         .stripExtension(canonicalizePageTransformPath(filePath).slice(canonicalAppDir.length))
         .replace(/%5F/g, "_");
-      add(filePath, page, metadata);
+      add(filePath, page, { metadata });
       return page;
     };
     // Every layout in the page's folder and each folder above it, up to the
     // app directory: slot roots, route groups and interception markers
     // included, as getStaticInfoIncludingLayouts walks them.
     const layoutsByDir = new Map<string, string | null>();
-    const addPage = (pagePath: string | null | undefined) => {
+    const addPage = (pagePath: string | null | undefined): string | null => {
       const page = addEntry(pagePath);
-      if (!page || !pagePath) return;
+      if (!page || !pagePath) return null;
       let dir = path.dirname(pagePath);
       while (dir === appDir || dir.startsWith(`${appDir}${path.sep}`)) {
         let layoutPath = layoutsByDir.get(dir);
@@ -2635,10 +2653,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         add(layoutPath, page);
         dir = path.dirname(dir);
       }
+      return page;
     };
     add(findFileWithExts(appDir, "not-found", fileMatcher), "/_not-found/page");
     for (const route of metadataRoutes) if (route.isDynamic) addEntry(route.filePath, true);
-    const addIntercept = (intercept: { pagePath: string }) => addPage(intercept.pagePath);
+    const ownerDefaults: { page: string; path: string }[] = [];
+    const addIntercept = (intercept: { ownerDefaultPath?: string | null; pagePath: string }) => {
+      const page = addPage(intercept.pagePath);
+      if (page && intercept.ownerDefaultPath) {
+        ownerDefaults.push({ page, path: intercept.ownerDefaultPath });
+      }
+    };
     for (const route of routes) {
       // A synthetic slot sub-route's children page is a fallback (a default
       // or a sibling catch-all, which is its own route), not a page entry.
@@ -2650,13 +2675,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         slot.interceptingRoutes.forEach(addIntercept);
       }
     }
-    // After the page entries, so a file that is also a page keeps its checks.
+    // The selected defaults, after the page entries, so a file that is also
+    // a page keeps its full checks.
     for (const route of routes) {
       const pathname = patternToNextFormat(route.pattern);
+      const valueOnly = { dynamic: route.isDynamic, valueOnly: true };
       if (route.childrenSlot?.synthetic && route.childrenSlot.state === "default") {
-        add(route.pagePath, pathname, false, true);
+        add(route.pagePath, pathname, valueOnly);
       }
-      for (const slot of route.parallelSlots) add(slot.defaultPath, pathname, false, true);
+      for (const slot of route.parallelSlots) {
+        if (!slot.pagePath) add(slot.defaultPath, pathname, valueOnly);
+      }
+    }
+    for (const ownerDefault of ownerDefaults) {
+      add(ownerDefault.path, ownerDefault.page, { valueOnly: true });
     }
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
@@ -9135,10 +9167,10 @@ export const loadServerActionClient = ${
           const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
           if (segmentFile === undefined) return null;
           // Defaults, and sources Next.js doesn't statically analyse (MDX),
-          // are checked only by the build's parse of each route's loaded
-          // modules, so only `vinext build` checks them.
+          // are checked only by Next's parse of each route's loaded modules:
+          // in every build, and in dev only for dynamic routes.
           const valueOnly = segmentFile.valueOnly === true || !isAppSegmentScriptSource(modulePath);
-          if (valueOnly && isServeCommand) return null;
+          if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
           validateAppSegmentConfig(code, {
             cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
             filePath: modulePath,
