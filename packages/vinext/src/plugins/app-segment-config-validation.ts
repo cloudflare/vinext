@@ -7,7 +7,7 @@ import { getAstName, parseProgram, scriptParserLanguage, unwrapExpression } from
  * Ported from Next.js: PrefetchSchema in
  * packages/next/src/build/segment-config/app/app-segment-config.ts
  */
-export const APP_SEGMENT_PREFETCH_VALUES = ["auto", "partial", "force-disabled"] as const;
+const APP_SEGMENT_PREFETCH_VALUES = ["auto", "partial", "force-disabled"] as const;
 
 export type AppSegmentPrefetch = (typeof APP_SEGMENT_PREFETCH_VALUES)[number];
 
@@ -18,7 +18,7 @@ export type AppSegmentPrefetch = (typeof APP_SEGMENT_PREFETCH_VALUES)[number];
  */
 export const APP_SEGMENT_PREFETCH_CANDIDATE_RE = /\bprefetch\b|\\u/;
 
-export function isAppSegmentPrefetch(value: unknown): value is AppSegmentPrefetch {
+function isAppSegmentPrefetch(value: unknown): value is AppSegmentPrefetch {
   return (APP_SEGMENT_PREFETCH_VALUES as readonly unknown[]).includes(value);
 }
 
