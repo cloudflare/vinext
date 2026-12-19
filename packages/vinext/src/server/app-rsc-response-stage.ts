@@ -240,7 +240,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       request.headers.get(PRERENDER_REVALIDATE_HEADER),
     ),
     requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
-    unstableCacheRevalidation: "background",
+    cacheRevalidationMode: "background",
   });
   const middlewareContext: AppMiddlewareContext = {
     headers: null,

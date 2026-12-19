@@ -31,6 +31,10 @@ import { createTrackedAppRouteRequest } from "../packages/vinext/src/server/app-
 import { readActionFormDataWithLimit } from "../packages/vinext/src/server/app-server-action-execution.js";
 import { getRequestContext } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
+import {
+  getDataCacheHandler,
+  setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache-handler.js";
 import { captureFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
 import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-response.js";
 import { notFoundStaticAssetResponse } from "../packages/vinext/src/server/http-error-responses.js";
@@ -328,6 +332,59 @@ function useSplitPolicyAdapter(): void {
 afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
 
 describe("createAppRscHandler", () => {
+  // Next.js's patch-fetch serves a stale fetch entry to a dynamic request and
+  // revalidates it in the background; only a render whose result is stored
+  // waits for fresh data.
+  it("serves a stale fetch entry to an ordinary page request and refetches it in the background", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const previousHandler = getDataCacheHandler();
+    let markWritten!: () => void;
+    const written = new Promise<void>((resolve) => {
+      markWritten = resolve;
+    });
+    setDataCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {
+        markWritten();
+      },
+      async revalidateTag() {},
+    });
+
+    try {
+      const handler = createHandler({
+        async dispatchMatchedPage() {
+          const upstream = await fetch(url, { next: { revalidate: 60 } });
+          return new Response(await upstream.text());
+        },
+      });
+      const response = await handler(new Request("https://example.test/docs/about"), null);
+
+      expect(await response.text()).toBe("stale-data");
+      await written;
+      expect(hits).toBe(1);
+    } finally {
+      setDataCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   // Ported from Next.js: test/e2e/invalid-static-asset-404-app
   // https://github.com/vercel/next.js/tree/canary/test/e2e/invalid-static-asset-404-app
   it.each(["", "/assets", "https://cdn.example.test/assets"])(

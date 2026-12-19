@@ -44,6 +44,10 @@ import { pagesPathCacheTag } from "../packages/vinext/src/server/pages-cache-tag
 import { generatePagesETag } from "../packages/vinext/src/server/pages-page-response.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import {
+  getDataCacheHandler,
+  setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache-handler.js";
+import {
   CACHEABILITY_REQUEST_STATE,
   type RouteCacheabilityState,
 } from "../packages/vinext/src/shims/cacheability-classification.js";
@@ -1179,6 +1183,76 @@ describe("createPagesPageHandler — preview responses", () => {
       expect(await readToken()).toBe("token-1");
       expect(upstreamCalls).toBe(3);
     } finally {
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+
+  // Fetch caching in the Pages Router is a vinext extension (Next.js's
+  // patch-fetch passes through without a work store). Like the Pages Router's
+  // unstable_cache, which Next.js refreshes in the foreground without a work
+  // store, a stale entry is refetched before the render continues.
+  it("refetches a stale fetch entry in the foreground in getServerSideProps", async () => {
+    let upstreamCalls = 0;
+    const upstream = http.createServer((_req, res) => {
+      upstreamCalls++;
+      res.end(`fresh-${upstreamCalls}`);
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const { port } = upstream.address() as AddressInfo;
+    const upstreamUrl = `http://127.0.0.1:${port}/data`;
+    const previousHandler = getDataCacheHandler();
+    setDataCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: {
+              headers: {},
+              body: Buffer.from("stale-data").toString("base64"),
+              url: upstreamUrl,
+            },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {},
+      async revalidateTag() {},
+    });
+
+    try {
+      const handler = createPagesPageHandler(
+        makeOpts({
+          pageRoutes: [
+            makeRoute(
+              "/about",
+              makePageModule({
+                getServerSideProps: async () => {
+                  const res = await fetch(upstreamUrl, { next: { revalidate: 60 } });
+                  return { props: { token: await res.text() } };
+                },
+              }),
+            ),
+          ],
+        }),
+      );
+      const dataUrl = "/_next/data/test-build-id/about.json";
+      const response = await handler(
+        new Request(`http://localhost${dataUrl}`),
+        dataUrl,
+        null,
+        null,
+        null,
+      );
+      const data = (await response.json()) as { pageProps: { token: string } };
+
+      expect(data.pageProps.token).toBe("fresh-1");
+      expect(upstreamCalls).toBe(1);
+    } finally {
+      setDataCacheHandler(previousHandler);
       upstream.closeAllConnections();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }

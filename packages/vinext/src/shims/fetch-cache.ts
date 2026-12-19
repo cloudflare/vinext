@@ -49,6 +49,7 @@ import {
   _hasPendingRevalidatedTag,
   _isOnDemandRevalidate,
   _setRequestScopedCacheLife,
+  shouldServeStaleCacheEntry,
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import {
@@ -977,8 +978,12 @@ function lowerCurrentFetchRevalidate(revalidateSeconds: number): void {
   }
 }
 
+// Like Next.js's patch-fetch ("wait for fresh data so it doesn't persist a
+// stale value"), a render that persists its output refetches a stale entry in
+// the foreground. The request-level mode shared with "use cache" and
+// unstable_cache decides it.
 function shouldRefreshStaleFetchInForeground(): boolean {
-  return _getState().refreshStaleFetchesInForeground;
+  return !shouldServeStaleCacheEntry();
 }
 
 async function buildFetchCacheValue(
@@ -1124,10 +1129,6 @@ export function setCurrentForceDynamicFetchDefault(enabled: boolean): void {
 /** Mark the current Pages Router render as a preview/draft render. */
 export function setCurrentFetchDraftMode(enabled: boolean): void {
   _getState().isDraftMode = enabled;
-}
-
-export function setRefreshStaleFetchesInForeground(enabled: boolean): void {
-  _getState().refreshStaleFetchesInForeground = enabled;
 }
 
 function isNoStoreFetch(
@@ -1747,9 +1748,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
         return recordFetchOutcome(buildCachedFetchResponse(cachedData, input), "hit", cacheReason);
       }
 
-      // Stale entry — we could do stale-while-revalidate here, but for fetch()
-      // the simpler approach is to just re-fetch (the page-level ISR handles SWR).
-      // However, if we have a stale entry, return it and trigger background refetch.
+      // Stale entry: a render that persists its output (ISR regeneration, a
+      // fail-closed context) refetches it first; an ordinary App Router
+      // request returns it and refetches in the background.
       if (cached?.value && cached.value.kind === "FETCH" && cached.cacheState === "stale") {
         staleEntry = cached;
         if (shouldRefreshStaleFetchInForeground()) {
@@ -1930,7 +1931,6 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       uCtx.currentFetchSoftTags = [];
       uCtx.dynamicFetchUrls = new Set<string>();
       uCtx.uncachedFetchUrls = new Set<string>();
-      uCtx.refreshStaleFetchesInForeground = false;
       uCtx.isFetchDedupeActive = true;
       uCtx.currentFetchDedupeEntries = new Map();
       uCtx.nextFetchId = 1;
@@ -1946,7 +1946,6 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       isDraftMode: false,
       dynamicFetchUrls: new Set<string>(),
       uncachedFetchUrls: new Set<string>(),
-      refreshStaleFetchesInForeground: false,
       isFetchDedupeActive: true,
       currentFetchDedupeEntries: new Map(),
       nextFetchId: 1,

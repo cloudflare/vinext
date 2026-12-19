@@ -3894,7 +3894,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       // The Node production server's request already follows its signal, so
       // it passes the signal itself.
       requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
-      unstableCacheRevalidation: "background",
+      cacheRevalidationMode: "background",
     });
     let interceptionResponseUncacheable = false;
 

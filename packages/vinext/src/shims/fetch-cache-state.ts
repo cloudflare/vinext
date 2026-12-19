@@ -42,7 +42,6 @@ export type FetchCacheState = {
    * a cacheComponents prerender leaves hanging in Next.js.
    */
   uncachedFetchUrls: Set<string>;
-  refreshStaleFetchesInForeground: boolean;
   isFetchDedupeActive: boolean;
   currentFetchDedupeEntries: Map<string, FetchDedupeEntry[]>;
   nextFetchId: number;
@@ -70,7 +69,6 @@ function createFetchCacheState(): FetchCacheState {
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
     uncachedFetchUrls: new Set<string>(),
-    refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
     currentFetchDedupeEntries: new Map(),
     nextFetchId: 1,

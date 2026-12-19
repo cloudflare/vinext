@@ -225,7 +225,7 @@ async function runInRouteHandlerRevalidationContext(
     // Regeneration runs the handler directly, so it needs the phase that
     // executeAppRouteHandler() would have set for a live request.
     phase: "route-handler",
-    unstableCacheRevalidation: "foreground",
+    cacheRevalidationMode: "foreground",
   });
 
   const revalidation = runWithRequestContext(requestContext, () =>
