@@ -190,6 +190,58 @@ test("an app's push between a missed traversal and its replay is left alone", as
   );
 });
 
+// Ported from Next.js's test/e2e/app-dir/back-before-hydration ("handles a
+// traversal onto a third-party entry"). The app's writes go through vinext's
+// history patch, installed before hydration, so they copy App Router state,
+// as Next.js's raw writes before its patch don't: neither of them, nor a
+// traversal between them, is replayed.
+test("a traversal onto an app's own entry before the replay is left alone", async ({
+  page,
+  baseURL,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== "app-router", "holds the dev server's module URLs");
+  let releaseModules!: () => void;
+  const modulesReleased = new Promise<void>((resolve) => {
+    releaseModules = resolve;
+  });
+  // Hold only the page's client components: the browser entry, its history
+  // patch and the bootstrap history write run, and hydration waits for them.
+  await page.route(/\/popstate-capture-guard\/.*\.tsx(?:\?|$)/, async (route) => {
+    await modulesReleased;
+    await route.continue();
+  });
+  await page.goto(`${baseURL}/popstate-capture-guard/b`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => {
+    const runtime = Reflect.get(window, Symbol.for("vinext.navigationRuntime")) as
+      | { functions?: Record<string, unknown> }
+      | undefined;
+    const state = window.history.state as Record<string, unknown> | null;
+    return (
+      typeof runtime?.functions?.noteExternalHistoryWrite === "function" &&
+      typeof state?.__vinext_historyIndex === "number"
+    );
+  });
+  expect(await page.getByRole("heading", { name: "Page B" }).count()).toBe(1);
+  expect(await page.evaluate(() => window.__VINEXT_HYDRATED_AT)).toBeUndefined();
+  await page.evaluate(() => {
+    (window as unknown as { __stayed: boolean }).__stayed = true;
+    window.history.pushState({ a: 1 }, "", "/popstate-capture-guard?tp=1");
+    window.history.pushState({ b: 2 }, "", "/popstate-capture-guard?tp=2");
+  });
+  await page.evaluate(() => window.history.back());
+  await expect.poll(() => page.url()).toBe(`${baseURL}/popstate-capture-guard?tp=1`);
+  releaseModules();
+  await waitForAppRouterHydration(page);
+  await page.waitForFunction(() => !window.__VINEXT_RSC_PENDING__);
+
+  await expect(page.getByRole("heading", { name: "Page B" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Home" })).toHaveCount(0);
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?tp=1`);
+  expect(await page.evaluate(() => (window as unknown as { __stayed?: boolean }).__stayed)).toBe(
+    true,
+  );
+});
+
 // An app's push before the replay that reuses the traversed-to shallow entry's
 // state carries its App Router state, as a raw push of an __NA state does
 // before Next.js patches history, so the traversal is still replayed.

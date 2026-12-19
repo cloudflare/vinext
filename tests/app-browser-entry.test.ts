@@ -11843,19 +11843,22 @@ describe("hasMissedAppRouterTraversal", () => {
     ).toBe(false);
   });
 
-  it("reports nothing on the entry this document last wrote", () => {
+  it("reports nothing on an entry this document wrote", () => {
     // A pushState before hydration moves currentEntry off the activation entry,
     // then the bootstrap write stamps App Router state on it. An app's own
-    // pushState after a traversal copies that entry's App Router state.
-    const currentEntry = { key: "pushed" };
-    expect(hasMissedAppRouterTraversal({ activation, currentEntry }, appOwnedState, "pushed")).toBe(
-      false,
-    );
+    // pushState copies the current entry's App Router state, and a traversal
+    // can land back on an earlier one.
+    const written = new Set(["pushed-a", "pushed-b"]);
+    for (const key of written) {
+      expect(
+        hasMissedAppRouterTraversal({ activation, currentEntry: { key } }, appOwnedState, written),
+      ).toBe(false);
+    }
     expect(
       hasMissedAppRouterTraversal(
         { activation, currentEntry: { key: "other" } },
         appOwnedState,
-        "pushed",
+        written,
       ),
     ).toBe(true);
   });

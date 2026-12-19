@@ -510,11 +510,11 @@ let appRouterPopstate: {
   replayMissedTraversal: (historyState: unknown) => void;
 } | null = null;
 let checkedMissedTraversalBeforeReplay = false;
-// The history entry this document last wrote before the replay check: the one
-// the bootstrap history write landed on, or one an app's own pushState or
-// replaceState wrote with data of its own (not reused App Router state). It
-// holds this document's state, so it isn't a traversal.
-let historyEntryKeyWrittenBeforeReplay: string | null = null;
+// The history entries this document wrote before the replay check: the one the
+// bootstrap history write landed on, and those an app's own pushState or
+// replaceState wrote with data of its own (not reused App Router state). They
+// hold this document's state, so a traversal onto one isn't replayed.
+const historyEntryKeysWrittenBeforeReplay = new Set<string>();
 
 function getWindowNavigation(): NavigationLike | undefined {
   return (window as { navigation?: NavigationLike }).navigation;
@@ -528,14 +528,15 @@ function hasMissedTraversalBeforePopstateListener(): boolean {
     hasMissedAppRouterTraversal(
       getWindowNavigation(),
       window.history.state,
-      historyEntryKeyWrittenBeforeReplay,
+      historyEntryKeysWrittenBeforeReplay,
     )
   );
 }
 
 function noteHistoryEntryWrittenBeforeReplay(): void {
   if (checkedMissedTraversalBeforeReplay) return;
-  historyEntryKeyWrittenBeforeReplay = getWindowNavigation()?.currentEntry?.key ?? null;
+  const key = getWindowNavigation()?.currentEntry?.key;
+  if (key !== undefined) historyEntryKeysWrittenBeforeReplay.add(key);
 }
 
 // Registered when the module loads, not with the rest of the runtime in
