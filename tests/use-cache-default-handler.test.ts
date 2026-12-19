@@ -593,6 +593,37 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     );
   });
 
+  // Next.js (use-cache-wrapper.ts, `saveToCacheHandler`) turns a `set()` that
+  // throws synchronously into a rejected write, and still shares the entry.
+  it("shares one fill when the adapter's set() throws synchronously", async () => {
+    class ThrowingSetAdapter extends RemoteAdapter {
+      override set(): Promise<void> {
+        throw new Error("set failed");
+      }
+    }
+    setDataCacheHandler(new ThrowingSetAdapter());
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(
+      async () => {
+        const run = ++runs;
+        await gate;
+        return `value-${run}`;
+      },
+      "test:cross-request-fill-throwing-set",
+      "remote",
+    );
+    const request = () => runWithRequestContext(createRequestContext(), () => cached());
+
+    const results = Promise.all([request(), request(), request()]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    await expect(results).resolves.toEqual(["value-1", "value-1", "value-1"]);
+    expect(runs).toBe(1);
+  });
+
   it("fails the joiners of a failed production fill with the leader's error", async () => {
     let runs = 0;
     let release!: () => void;

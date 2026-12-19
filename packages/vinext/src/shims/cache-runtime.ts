@@ -886,8 +886,9 @@ function getPendingCacheFills(): Map<string, Promise<SharedCacheFill | null>> {
 
 type CacheFillLeader = {
   /**
-   * Settle the fill with the entry to share, or null when nothing was stored,
-   * so a joiner runs its own fill. Only the first `settle` or `fail` counts.
+   * Settle the fill with the entry to share, or null when the result is not
+   * cacheable, so a joiner runs its own fill. Only the first `settle` or
+   * `fail` counts.
    */
   settle: (fill: SharedCacheFill | null | Promise<SharedCacheFill | null>) => void;
   /** Fail the fill with the leader's error, so its joiners fail with it too. */
@@ -1500,16 +1501,26 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                 // The specific entry is still worth storing.
               }
               cacheValue.data.url = specificCacheKey;
-              write = handler.set(specificCacheKey, cacheValue, {
-                ...cacheContext,
-                // The stale entry this write refreshes, so a handler can tell a refresh
-                // from a write.
-                ...(staleEntry && specificCacheKey === cacheKey ? { staleEntry } : {}),
+              // Like Next.js's `saveToCacheHandler`, a `set()` that throws
+              // synchronously is a rejected write.
+              write = new Promise((resolve) => {
+                resolve(
+                  handler.set(specificCacheKey, cacheValue, {
+                    ...cacheContext,
+                    // The stale entry this write refreshes, so a handler can tell a refresh
+                    // from a write.
+                    ...(staleEntry && specificCacheKey === cacheKey ? { staleEntry } : {}),
+                  }),
+                );
               });
             } else {
-              write = handler.set(cacheKey, cacheValue, {
-                ...cacheContext,
-                ...(staleEntry ? { staleEntry } : {}),
+              write = new Promise((resolve) => {
+                resolve(
+                  handler.set(cacheKey, cacheValue, {
+                    ...cacheContext,
+                    ...(staleEntry ? { staleEntry } : {}),
+                  }),
+                );
               });
             }
             const stored = write.then(
@@ -1536,19 +1547,20 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const finalResult = collectedResult ? collectedResult.result : result;
         if (propagate) {
           const serialized = collectedResult?.cacheEntry;
-          const fill: SharedCacheFill | null =
-            serialized && written
-              ? {
-                  serialized,
-                  tags: ctx.tags,
-                  readRootParamNames: rootParamNames,
-                  cacheControl: {
-                    revalidate: revalidateSeconds,
-                    expire: effectiveLife.expire,
-                    stale: effectiveLife.stale,
-                  },
-                }
-              : null;
+          // Like Next.js, joiners share the entry whether or not its write
+          // succeeds; they only wait for a write that started to settle.
+          const fill: SharedCacheFill | null = serialized
+            ? {
+                serialized,
+                tags: ctx.tags,
+                readRootParamNames: rootParamNames,
+                cacheControl: {
+                  revalidate: revalidateSeconds,
+                  expire: effectiveLife.expire,
+                  stale: effectiveLife.stale,
+                },
+              }
+            : null;
           fillLeader?.settle(written ? written.then(() => fill) : fill);
           retainPrivateResult?.({
             result: finalResult,
