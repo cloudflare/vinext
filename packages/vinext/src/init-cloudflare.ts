@@ -1443,14 +1443,10 @@ export function updateWranglerConfigForCloudflare(
     } else {
       const rawValue = output.slice(kvProperty.valueStart, kvProperty.valueEnd);
       const namespaces: unknown = JSON.parse(stripJsonComments(rawValue));
-      if (!Array.isArray(namespaces)) {
+      if (!Array.isArray(namespaces) || !namespaces.every(isUnknownRecord)) {
         throw new Error("The existing Wrangler config has an invalid kv_namespaces value.");
       }
-      if (
-        !namespaces.some(
-          (namespace) => isUnknownRecord(namespace) && namespace.binding === "VINEXT_KV_CACHE",
-        )
-      ) {
+      if (!namespaces.some((namespace) => namespace.binding === "VINEXT_KV_CACHE")) {
         const closing = kvProperty.valueEnd - 1;
         const content = output.slice(kvProperty.valueStart + 1, closing);
         const separator = content.trim() ? `${/,\s*$/.test(content) ? "" : ","}\n    ` : "";

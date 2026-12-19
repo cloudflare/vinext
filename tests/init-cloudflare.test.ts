@@ -1309,6 +1309,17 @@ export default { plugins: [vinext({ imageOptimization: true })] };
     ).toThrow("invalid kv_namespaces value");
   });
 
+  it("rejects a Wrangler config with a kv_namespaces entry that is not an object", () => {
+    const input = `{\n  "name": "existing",\n  "kv_namespaces": [null]\n}\n`;
+    expect(() =>
+      updateWranglerConfigForCloudflare(input, {
+        dataCache: "kv",
+        cdnCache: "none",
+        imageOptimization: "none",
+      }),
+    ).toThrow("invalid kv_namespaces value");
+  });
+
   it("rejects a Wrangler config that is not an object", () => {
     expect(() =>
       updateWranglerConfigForCloudflare("null\n", {
