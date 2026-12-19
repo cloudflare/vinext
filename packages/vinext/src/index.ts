@@ -6470,6 +6470,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       ),
                   }
                 : undefined,
+              this.environment.config.command === "serve"
+                ? { root: this.environment.config.root, base: this.environment.config.base }
+                : undefined,
             );
           }
           if (id === RESOLVED_APP_ROUTE_MANIFEST && hasAppDir) {

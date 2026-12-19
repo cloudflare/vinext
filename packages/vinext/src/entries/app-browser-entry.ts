@@ -28,6 +28,7 @@ export function generateBrowserEntry(
   },
   locales: readonly string[] = [],
   classifier?: AppRouteDynamicRenderClassifier,
+  devServer?: { root: string; base: string },
 ): string {
   const entryPath = resolveRuntimeEntryModule("app-browser-entry");
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
@@ -38,6 +39,13 @@ export function generateBrowserEntry(
   // document navigation), like Next.js, so it gets none (issue #3624).
   const routeHandlers = pagesPrefetchRoutes.length > 0 ? toHashedRouteHandlerRoutes(routes) : [];
   const clientRewrites = toClientRewrites(rewrites);
+  // Dev only: Vite injects a client copy of a stylesheet that the server
+  // already linked (see client/dev-server-css-dedupe.ts).
+  const devServerCssDedupe = devServer
+    ? `import { installDevServerCssDedupe } from ${JSON.stringify(resolveClientRuntimeModule("dev-server-css-dedupe"))};
+installDevServerCssDedupe(${JSON.stringify(devServer.root)}, ${JSON.stringify(devServer.base)});
+`
+    : "";
 
   return `import ${JSON.stringify(reactInstanceBootstrapPath)};
 import ${JSON.stringify(canonicalLocationPath)};
@@ -51,7 +59,7 @@ window.__VINEXT_APP_ROUTE_HANDLERS__ = ${JSON.stringify(routeHandlers)};
 window.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(pagesPrefetchRoutes)};
 window.__VINEXT_CLIENT_REWRITES__ = ${JSON.stringify(clientRewrites)};
 window.__VINEXT_LOCALES__ = ${JSON.stringify(locales)};
-import ${JSON.stringify(entryPath)};`;
+${devServerCssDedupe}import ${JSON.stringify(entryPath)};`;
 }
 
 /**
