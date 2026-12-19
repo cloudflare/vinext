@@ -1142,10 +1142,12 @@ function collectConfigKeys(source: string): ConfigKeys {
     // one from a spread), so child keys are tracked per branch, then merged.
     const branchNested = new Map<string, Set<string>>();
     for (const prop of expandSpreads(configObj)) {
-      // An unresolved spread may set or override `pageExtensions`.
+      // An unresolved spread may set or override `pageExtensions` and
+      // `experimental`.
       if (prop.type === "SpreadElement") {
         branchExts = undefined;
         branchUnresolved = true;
+        branchBabelDisabled = false;
       }
       const name = propertyKeyName(prop);
       if (!name) continue;
@@ -1157,18 +1159,30 @@ function collectConfigKeys(source: string): ConfigKeys {
         branchUnresolved = branchExts === undefined;
       }
       branchNested.delete(name);
-      if (name === "experimental") branchBabelDisabled = false;
       const childObjs = resolveObjects(value);
+      if (name === "experimental") {
+        // Off only when every object `experimental` can be ends with the
+        // literal `false`, with no unresolved spread after it.
+        branchBabelDisabled =
+          childObjs.length > 0 &&
+          childObjs.every((childObj) => {
+            let disabled = false;
+            for (const childProp of expandSpreads(childObj)) {
+              if (childProp.type === "SpreadElement") disabled = false;
+              else if (propertyKeyName(childProp) === "turbopackUseBuiltinBabel") {
+                const childValue = unwrapExpression(childProp.value);
+                disabled = childValue?.type === "Literal" && childValue.value === false;
+              }
+            }
+            return disabled;
+          });
+      }
       if (!childObjs.length) continue;
       const children = new Set<string>();
       for (const childObj of childObjs) {
         for (const childProp of childObj.properties) {
           const childName = propertyKeyName(childProp);
           if (childName) children.add(childName);
-          if (name === "experimental" && childName === "turbopackUseBuiltinBabel") {
-            const childValue = unwrapExpression((childProp as ESTree.ObjectProperty).value);
-            branchBabelDisabled = childValue?.type === "Literal" && childValue.value === false;
-          }
         }
       }
       branchNested.set(name, children);

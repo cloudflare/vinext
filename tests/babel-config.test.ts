@@ -24,6 +24,10 @@ const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow");
 const OPTIONS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-options");
 const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-ignore");
 const DISABLED_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-disabled");
+const MAYBE_DISABLED_FIXTURES = [
+  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-conditional"),
+  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-spread"),
+];
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
 const buildDirs: string[] = [];
 
@@ -229,6 +233,16 @@ describe("project Babel config", () => {
       }),
     ]);
   });
+
+  it.each(MAYBE_DISABLED_FIXTURES)(
+    "isn't reported as ignored by vinext check when the off switch may not apply (%s)",
+    (root) => {
+      // A ternary arm or a later spread may leave the Babel config in use.
+      expect(checkConventions(root)).toContainEqual(
+        expect.objectContaining({ name: "Babel config (babel.config.mjs)", status: "unsupported" }),
+      );
+    },
+  );
 
   it("doesn't need @babel/core when the Babel config is turned off", () => {
     const plugin = createBabelConfigPlugin({
