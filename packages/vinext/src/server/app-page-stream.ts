@@ -573,9 +573,22 @@ export async function renderAppPageHtmlStreamWithRecovery<TSpecialError>(
  * `createReactServerErrorHandler` decides what goes into `renderErrorsByDigest`.
  * A navigation-like digest counts as control flow only when it is well formed,
  * as Next.js's `isRedirectError` and `isHTTPAccessFallbackError` require.
+ * React's large-document diagnostic is a warning, not a failure
+ * (packages/next/src/server/app-render/react-large-shell-error.ts).
  */
+function isReactLargeShellError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string" &&
+    error.message.startsWith("This rendered a large document (>")
+  );
+}
+
 function isRenderFailure(error: unknown): boolean {
   if (isAppRenderAbortError(error)) return false;
+  if (isReactLargeShellError(error)) return false;
   if (getDigestForWellKnownError(error) === undefined) return true;
   return isNavigationSignalError(error) && !isValidNavigationSignalError(error);
 }

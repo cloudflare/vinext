@@ -1237,6 +1237,23 @@ describe("app page stream helpers", () => {
     expect(tracker.getCapturedRenderError()).toEqual(fails ? { thrownValue: error } : null);
   });
 
+  // Next.js's createReactServerErrorHandler checks isReactLargeShellError
+  // before renderErrorsByDigest: React's large-document diagnostic is a warning.
+  it("reports no render error for React's large-document warning", () => {
+    const tracker = createAppPageRscErrorTracker(() => undefined);
+
+    tracker.onRenderError(
+      new Error("This rendered a large document (>512 kB) and could not be streamed."),
+      { path: "/test" },
+      {},
+    );
+    expect(tracker.getCapturedRenderError()).toBeNull();
+
+    const failure = new Error("a large document (>512 kB) failed");
+    tracker.onRenderError(failure, { path: "/test" }, {});
+    expect(tracker.getCapturedRenderError()).toEqual({ thrownValue: failure });
+  });
+
   it("routes a non-signal digest error to the captured error, not the special slot", () => {
     const baseOnError = vi.fn(() => "base-result");
     const tracker = createAppPageRscErrorTracker(baseOnError);
