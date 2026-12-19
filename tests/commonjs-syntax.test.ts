@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
 import { describe, expect, it } from "vite-plus/test";
-import { build, transformWithOxc } from "vite-plus";
+import { build, parseSync, transformWithOxc } from "vite-plus";
 import {
   COMMONJS_SYNTAX_CODE_FILTER,
   classifyCommonJsClientModule,
@@ -260,6 +260,53 @@ describe("classifyCommonJsClientModule", () => {
     ["an empty re-export", `"use client"; export {} from "a"; exports.X = 1;`],
   ])("skips a TypeScript module with %s", (_name, code) => {
     expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.ts")).toBeNull();
+  });
+
+  // An authored `export {}` reads like the marker of erased type imports, but
+  // an ES module that declares CommonJS's bindings itself can't be converted:
+  // vite-plugin-commonjs prepends `var module = …; var exports = module.exports;`.
+  it.each([
+    ["const exports", `"use client"; const exports = {}; exports.X = 1; export {};`],
+    ["var exports", `"use client"; var exports = {}; exports.X = 1; export {};`],
+    ["let module", `"use client"; let module = { exports: {} }; module.exports.X = 1; export {};`],
+    [
+      "a nested var module",
+      `"use client"; if (a) { var module = { exports: {} }; } module.exports.X = 1; export {};`,
+    ],
+    [
+      "function require",
+      `"use client"; function require(x: string) { return x; } exports.X = require("a"); export {};`,
+    ],
+    ["class exports", `"use client"; class exports { static X = 1; } exports.X; export {};`],
+  ])("skips an ES module declaring %s beside an empty export", (_name, code) => {
+    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.ts")).toBeNull();
+  });
+
+  it("would break such a module by converting it", async () => {
+    const code = `"use client"; const exports = {}; exports.X = 1; export {};`;
+    const converted = (await transformCommonJs(code, "/app/node_modules/pkg/client.js"))!.code;
+    expect(converted).toContain("var exports = module.exports;");
+    const { errors } = parseSync("client.js", converted, { showSemanticErrors: true });
+    expect(errors.map((error) => error.message)).toContain(
+      "Identifier `exports` has already been declared",
+    );
+  });
+
+  // Declarations TypeScript erases, and bindings in an inner scope, don't
+  // shadow CommonJS's module bindings.
+  it.each([
+    [
+      "an ambient declaration",
+      `"use client"; declare const module: { exports: Record<string, unknown> }; import type { A } from "a"; module.exports.X = 1;`,
+    ],
+    [
+      "a binding in a function",
+      `"use client"; import type { A } from "a"; function f() { const exports = {}; return exports; } exports.X = f;`,
+    ],
+  ])("still matches a module with %s", (_name, code) => {
+    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.ts")?.kind).toBe(
+      "erased-module-syntax",
+    );
   });
 
   it.each([

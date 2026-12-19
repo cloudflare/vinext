@@ -1,4 +1,9 @@
 import { parseSync, type ESTree } from "vite";
+import {
+  collectDirectScopeBindings,
+  collectVarScopeBindings,
+  createAstScope,
+} from "./ast-scope.js";
 import { scriptParserLanguage, walkAst } from "./ast-utils.js";
 
 // `require` as a whole identifier followed, through closing parentheses, by a
@@ -87,6 +92,12 @@ export function classifyCommonJsClientModule(
     if (result.program.body.some((statement) => isRuntimeModuleStatement(statement, typeScript))) {
       return null;
     }
+    // An empty `export {}` the module's author wrote reads the same as the
+    // one Vite's TypeScript transform leaves for erased type imports. An ES
+    // module that declares its own `exports`, `module` or `require` is not
+    // relying on CommonJS's, and the conversion's `var module`/`var exports`
+    // prologue would clash with that declaration.
+    if (declaresCommonJsBinding(result.program)) return null;
   }
   let useClient = false;
   let getterExports: string[] = [];
@@ -248,6 +259,16 @@ function isStaticMember(node: ESTree.Node, object: string, property: string): bo
     isIdentifier(node.object, object) &&
     isIdentifier(node.property, property)
   );
+}
+
+const COMMONJS_BINDINGS = ["exports", "module", "require"];
+
+/** Whether the module scope declares one of CommonJS's module bindings. */
+function declaresCommonJsBinding(program: ESTree.Program): boolean {
+  const scope = createAstScope(null);
+  collectDirectScopeBindings(program, scope);
+  collectVarScopeBindings(program, scope);
+  return COMMONJS_BINDINGS.some((name) => scope.bindings.has(name));
 }
 
 /**
