@@ -1640,7 +1640,14 @@ export function checkConventions(root: string): CheckItem[] {
   }
 
   const babelConfigFile = findBabelConfigFile(root);
-  if (babelConfigFile) {
+  if (babelConfigFile && /\.[cm]js$/.test(babelConfigFile)) {
+    items.push({
+      name: `Babel config (${path.basename(babelConfigFile)})`,
+      status: "unsupported",
+      detail:
+        "the Next.js Babel loader does not support .mjs or .cjs config files; rename it to .babelrc.js, babel.config.js or a JSON config",
+    });
+  } else if (babelConfigFile) {
     items.push({
       name: `Babel config (${path.basename(babelConfigFile)})`,
       status: "supported",
