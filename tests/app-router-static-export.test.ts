@@ -56,6 +56,10 @@ describe("App Router Static export", () => {
 
     // Explicit appDir enables static metadata asset export for App Router apps.
     expect(result.files).toContain("metadata-dynamic-static/-/apple-icon.png");
+
+    // A static GET Route Handler's extensionless file is listed too.
+    expect(result.files).toContain("api/storage-policy/force-static");
+    expect(fs.existsSync(path.join(exportDir, "api/storage-policy/force-static"))).toBe(true);
   }, 60_000);
 
   it("pre-renders dynamic routes from generateStaticParams", async () => {

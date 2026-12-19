@@ -143,6 +143,15 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
 
 /**
+ * The value of `VINEXT_PRERENDER_ROUTE_HANDLER_HEADER` for a route pattern.
+ * A pattern keeps decoded static segments (`/日本`), which a header value
+ * can't hold, so it is percent-encoded.
+ */
+export function encodePrerenderRouteHandlerMarker(routePattern: string): string {
+  return encodeURIComponent(routePattern);
+}
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.
