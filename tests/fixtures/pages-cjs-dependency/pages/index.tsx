@@ -12,7 +12,7 @@ import * as memberNamespace from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
 import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
-import { condition, file, requireOnly, localCondition } from "cjs-require-condition";
+import { condition, file, requireOnly, localCondition, extensionless } from "cjs-require-condition";
 import { field, block, instance } from "cjs-class-require";
 import thisExports from "cjs-this-exports";
 import wrapperScope from "cjs-wrapper-scope";
@@ -59,6 +59,9 @@ export default function HomePage() {
       <p id="require-condition">require condition: {condition}</p>
       <p id="require-condition-file">require condition file: {file}</p>
       <p id="require-only">require only: {requireOnly}</p>
+      <p id="extensionless-require-target">
+        extensionless require target: {extensionless.file} {extensionless.directory}
+      </p>
       <p id="class-require">
         class require: {field} {block} {instance}
       </p>

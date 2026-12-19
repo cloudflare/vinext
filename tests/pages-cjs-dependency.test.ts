@@ -120,6 +120,12 @@ describe.each([
     );
   });
 
+  it("gives an extensionless require-condition target its own __filename and __dirname", () => {
+    expect(html).toMatch(
+      /<p id="extensionless-require-target">extensionless require target: (<!-- -->)?main(<!-- -->)? (<!-- -->)?extensionless-require-target<\/p>/,
+    );
+  });
+
   it("resolves a package whose exports map has only a require condition", () => {
     expect(html).toMatch(/<p id="require-only">require only: (<!-- -->)?require-only<\/p>/);
   });
