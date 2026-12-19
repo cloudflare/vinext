@@ -12760,7 +12760,8 @@ describe("createAppRscHandler", () => {
 
       const response = await handler(actionPost("/about-alias"), null);
 
-      expect(response.status).toBe(404);
+      // `action-id` isn't shaped like a Server Action id.
+      expect(response.status).toBe(400);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
     });
 
@@ -16305,15 +16306,44 @@ describe("createAppRscHandler", () => {
     const response = await handler(
       new Request("https://example.test/docs/about", {
         method: "POST",
-        headers: { "next-action": "stale-action" },
+        headers: { "next-action": "0123456789ab#staleAction" },
       }),
       null,
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
     expect(clearRequestContext).toHaveBeenCalledTimes(1);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // ("should error when triggering an MPA action on an app with no server actions")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  it("answers an MPA POST to a page in a build without server actions with 409", async () => {
+    const clearRequestContext = vi.fn();
+    const handler = createHandler({
+      clearRequestContext,
+      handleProgressiveActionRequest: undefined,
+      handleServerActionRequest: undefined,
+    });
+    const body = new FormData();
+    body.append("test", "value");
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = await handler(
+        new Request("https://example.test/docs/about", { method: "POST", body }),
+        null,
+      );
+
+      expect(response.status).toBe(409);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(await response.text()).toBe("Server Action unavailable.");
+      expect(clearRequestContext).toHaveBeenCalledTimes(1);
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("skips action dispatchers for ordinary page requests", async () => {

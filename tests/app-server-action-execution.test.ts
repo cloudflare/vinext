@@ -11,6 +11,7 @@ import {
 import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import {
   createServerActionNotFoundResponse,
+  getUnrecognizedServerActionStatus,
   throwOnServerActionNotFound,
 } from "../packages/vinext/src/server/server-action-not-found.js";
 import {
@@ -416,7 +417,7 @@ describe("app server action execution helpers", () => {
   // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/app-dir/app-root-params-getters/simple.test.ts
   it("rejects next/root-params inside progressive server actions", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const result = await handleProgressiveServerActionRequest(
@@ -440,7 +441,7 @@ describe("app server action execution helpers", () => {
 
   it("allows deferred root params reads after failed progressive actions", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     let deferredRead!: Promise<string | string[] | undefined>;
     let releaseDeferred!: () => void;
     const deferred = new Promise<void>((resolve) => {
@@ -580,9 +581,9 @@ describe("app server action execution helpers", () => {
 
   it("routes bound progressive actions before decoding their modules", async () => {
     const body = new FormData();
-    body.set("$ACTION_ID_earlier-action", "");
+    body.set("$ACTION_ID_0123456789ab#earlierAction", "");
     body.set("$ACTION_REF_1", "");
-    body.set("$ACTION_1:0", JSON.stringify({ id: "bound-action", bound: "$@1" }));
+    body.set("$ACTION_1:0", JSON.stringify({ id: "0123456789ab#boundAction", bound: "$@1" }));
     const decodeAction = vi.fn();
     const forwardAction = vi.fn(async () => new Response("forwarded"));
 
@@ -597,7 +598,7 @@ describe("app server action execution helpers", () => {
     );
 
     expect(await response.text()).toBe("forwarded");
-    expect(forwardAction).toHaveBeenCalledWith("bound-action");
+    expect(forwardAction).toHaveBeenCalledWith("0123456789ab#boundAction");
     expect(decodeAction).not.toHaveBeenCalled();
   });
 
@@ -621,7 +622,7 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(400);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(decodeAction).not.toHaveBeenCalled();
       expect(forwardAction).not.toHaveBeenCalled();
@@ -648,7 +649,7 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(400);
       expect(decodeAction).not.toHaveBeenCalled();
     } finally {
       warning.mockRestore();
@@ -658,10 +659,10 @@ describe("app server action execution helpers", () => {
   it("resolves bound server references through the route-scoped manifest", async () => {
     const body = new FormData();
     body.set("$ACTION_REF_1", "");
-    body.set("$ACTION_1:0", JSON.stringify({ id: "selected-action", bound: "$@1" }));
+    body.set("$ACTION_1:0", JSON.stringify({ id: "0123456789ab#selectedAction", bound: "$@1" }));
     const action = vi.fn();
     const validateActionReferences = vi.fn((actionIds: readonly string[]) =>
-      actionIds.every((actionId) => actionId === "selected-action"),
+      actionIds.every((actionId) => actionId === "0123456789ab#selectedAction"),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -674,7 +675,7 @@ describe("app server action execution helpers", () => {
             // React resolves the action and each bound `$h` reference with
             // `serverManifest[id]`.
             async decodeAction(_body, serverManifest) {
-              Reflect.get(serverManifest, "selected-action");
+              Reflect.get(serverManifest, "0123456789ab#selectedAction");
               Reflect.get(serverManifest, "nested-action");
               return action;
             },
@@ -882,7 +883,7 @@ describe("app server action execution helpers", () => {
     const phaseCalls: string[] = [];
     const clearContext = vi.fn();
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const response = requireProgressiveActionResponse(
       await handleProgressiveServerActionRequest(
@@ -927,7 +928,7 @@ describe("app server action execution helpers", () => {
   // packages/next/src/server/web/spec-extension/adapters/request-cookies.ts.
   it("deduplicates pending Set-Cookie headers by name (last value wins) on action redirects", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const response = requireProgressiveActionResponse(
       await handleProgressiveServerActionRequest(
@@ -1001,7 +1002,7 @@ describe("app server action execution helpers", () => {
   // ResponseCookies (last-wins) behaviour.
   it("deduplicates pending Set-Cookie headers by name on non-redirect form-state actions (#1976)", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const result = await handleProgressiveServerActionRequest(
       createOptions({
@@ -1036,7 +1037,7 @@ describe("app server action execution helpers", () => {
   // form-state and never read them out of the request scope.
   it("captures pending cookies, draft cookie, and revalidation kind from non-redirect actions (#1483)", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const phaseCalls: string[] = [];
 
     const result = await handleProgressiveServerActionRequest(
@@ -1074,7 +1075,7 @@ describe("app server action execution helpers", () => {
   // client router cache is not unnecessarily invalidated.
   it("reports a zero revalidation kind when a non-redirect action does not mutate cookies (#1483)", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const result = await handleProgressiveServerActionRequest(
       createOptions({
@@ -1098,7 +1099,7 @@ describe("app server action execution helpers", () => {
 
   it("returns decoded form state after successful non-redirect actions without consuming the original body", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     formData.set("field", "value");
     const request = createMultipartBodyRequest(formData);
     const formState = ["action-result", "key-path", "reference-id", 1] as never;
@@ -1117,7 +1118,7 @@ describe("app server action execution helpers", () => {
         },
         async decodeFormState(actionResult, body, serverManifest) {
           expect(actionResult).toEqual({ count: 1 });
-          expect(body.get("$ACTION_ID_test")).toBe("");
+          expect(body.get("$ACTION_ID_0123456789ab#test")).toBe("");
           expect(body.get("field")).toBe("value");
           // Form state decodes the bound references again, through the same scope.
           expect(serverManifest).toBe(actionManifest);
@@ -1276,9 +1277,9 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
     expect(reportedErrors).toEqual([]);
     expect(clearContext).toHaveBeenCalledTimes(1);
   });
@@ -1298,9 +1299,9 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
   });
 
   it("returns action-not-found for progressive decode misses that include an action id", async () => {
@@ -1316,19 +1317,15 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
-  // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
-  // ("should error when triggering an MPA action on an app with no server actions")
-  //
   // A multipart form POST to a *page* route that decodes to no action at all
-  // (e.g. the build has no server actions, so `decodeAction` returns null
-  // rather than throwing) must surface Next.js' 404 + action-not-found, not
-  // fall through to a 200 page render. The fetch-action variant of this case
-  // (handled via the `Next-Action` header) already worked; the MPA/form-POST
-  // variant did not. See issue #1340.
+  // (`decodeAction` returns null rather than throwing) carries no action
+  // reference. Next.js' areAllActionIdsValid() rejects it with 400 +
+  // action-not-found, not a fall through to a 200 page render. See issue #1340.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
   it("returns action-not-found when an MPA action targets a page with no server actions", async () => {
     const clearContext = vi.fn();
     const reportedErrors: unknown[] = [];
@@ -1350,9 +1347,9 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(400);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-      expect(await response.text()).toBe("Server action not found.");
+      expect(await response.text()).toBe("Invalid Server Action request.");
       expect(reportedErrors).toEqual([]);
       expect(clearContext).toHaveBeenCalledTimes(1);
       expect(warnSpy).toHaveBeenCalledWith(
@@ -2882,7 +2879,7 @@ describe("app server action execution helpers", () => {
                   },
                   readFormDataWithLimit() {
                     const formData = new FormData();
-                    formData.set("$ACTION_ID_test", "");
+                    formData.set("$ACTION_ID_0123456789ab#test", "");
                     return Promise.resolve(formData);
                   },
                 }),
@@ -3064,9 +3061,9 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(renderToReadableStream).not.toHaveBeenCalled();
     expect(reportRequestError).not.toHaveBeenCalled();
     expect(clearRequestContext).toHaveBeenCalledTimes(1);
@@ -3083,12 +3080,14 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "stale-action-id",
+        actionId: "0123456789ab#staleAction",
         clearRequestContext,
         contentType: "multipart/form-data; boundary=VINEXTDOS",
         decodeReply,
         loadServerAction() {
-          return Promise.reject(new Error("[vite-rsc] invalid server reference 'stale-action-id'"));
+          return Promise.reject(
+            new Error("[vite-rsc] invalid server reference '0123456789ab#staleAction'"),
+          );
         },
         readFormDataWithLimit,
         renderToReadableStream,
@@ -3096,10 +3095,10 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("content-type")).toBe("text/plain");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(readFormDataWithLimit).not.toHaveBeenCalled();
     expect(decodeReply).not.toHaveBeenCalled();
     expect(renderToReadableStream).not.toHaveBeenCalled();
@@ -3119,9 +3118,10 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    // The default test action id isn't shaped like a Server Action id.
+    expect(response?.status).toBe(400);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Invalid Server Action request.");
     expect(decodeReply).not.toHaveBeenCalled();
   });
 
@@ -3216,7 +3216,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(hidden).not.toHaveBeenCalled();
   });
@@ -3300,10 +3300,11 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    // `abc123` isn't shaped like a production `<reference key>#<export>` id.
+    expect(response?.status).toBe(400);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("content-type")).toBe("text/plain");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Invalid Server Action request.");
     expect(reportedErrors).toEqual([]);
     expect(renderToReadableStream).not.toHaveBeenCalled();
   });
@@ -4165,6 +4166,51 @@ describe("client recognition of unrecognized server actions", () => {
     // A recognized action returns an ordinary response without the not-found header.
     expect(() => throwOnServerActionNotFound(new Response("ok"), "abc")).not.toThrow();
   });
+
+  it.each([400, 409] as const)("raises the same error for a %i response", (status) => {
+    expect(() =>
+      throwOnServerActionNotFound(createServerActionNotFoundResponse(status), "abc"),
+    ).toThrow('Server Action "abc" was not found');
+  });
+});
+
+// Next.js answers a malformed action id with 400 and a well-formed id missing
+// from the deployment with 409 (getUnrecognizedActionStatusCode in
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts).
+// plugin-rsc ids are `<12-hex hash>#<export>` in builds and
+// `<Vite module URL>#<export>` in dev.
+describe("unrecognized server action classification", () => {
+  it.each([
+    ["0123456789ab#submit", 409],
+    ["0123456789ab#$$hoist_0_submit", 409],
+    ["/app/actions.ts#submit", 409],
+    ["/app/actions.ts$$cache=1#submit", 409],
+    ["/@fs/home/app/actions.ts#default", 409],
+    ["/@id/__x00__virtual:actions#submit", 409],
+    [null, 409],
+    ["", 400],
+    ["123", 400],
+    ["toString", 400],
+    ["0".repeat(42), 400],
+    ["action-key#submit", 400],
+    ["0123456789AB#submit", 400],
+    ["0123456789ab#", 400],
+    ["0123456789ab#a#b", 400],
+    ["/#submit", 400],
+  ] as const)("classifies %j as %i", (actionId, status) => {
+    expect(getUnrecognizedServerActionStatus(actionId)).toBe(status);
+    const response = createServerActionNotFoundResponse(status);
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(response.headers.get("content-type")).toBe("text/plain");
+  });
+
+  it("answers with Next.js' generic bodies", async () => {
+    expect(await createServerActionNotFoundResponse(400).text()).toBe(
+      "Invalid Server Action request.",
+    );
+    expect(await createServerActionNotFoundResponse(409).text()).toBe("Server Action unavailable.");
+  });
 });
 
 describe("server reference module loading", () => {
@@ -4267,7 +4313,7 @@ describe("server reference module loading", () => {
     };
     const waitUntil = vi.fn();
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const request = kind === "progressive" ? createMultipartRequest() : createFetchActionRequest();
 
     const handled = runWithRequestContext(
@@ -4307,7 +4353,7 @@ describe("server reference module loading", () => {
   it("decodes progressive action references outside the caller's request", async () => {
     const request = createMultipartRequest({ cookie: "session=first-caller" });
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const observed: Record<string, string> = {};
 
     await runAsCaller(request, () =>

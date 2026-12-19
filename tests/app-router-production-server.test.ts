@@ -2035,7 +2035,7 @@ describe("App Router Production server (startProdServer)", () => {
     const cases: Array<[string, Promise<Response>, number]> = [
       ["fetch action", fetchAction("/action-cache-control", actionId("setTheme")), 200],
       ["failed fetch action", fetchAction("/action-cache-control", actionId("failAction")), 500],
-      ["unknown action", fetchAction("/action-cache-control", "0000#missing"), 404],
+      ["unknown action", fetchAction("/action-cache-control", "0123456789ab#missing"), 409],
       // A next.config rule or middleware policy for the page doesn't replace it.
       [
         "fetch action on a config policy path",
@@ -4064,9 +4064,59 @@ describe("App Router Production server (startProdServer)", () => {
     });
     const payload = await response.text();
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(payload).not.toContain("VICTIM_PRIVATE_RECORD");
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // Production ids are `<12-hex reference key>#<export>`: a malformed id is a
+  // 400, a well-formed id that isn't in this build is a 409.
+  it.each([
+    { idType: "malformed", actionId: "123", status: 400, body: "Invalid Server Action request." },
+    {
+      idType: "well-formed but unavailable",
+      actionId: "0123456789ab#missingAction",
+      status: 409,
+      body: "Server Action unavailable.",
+    },
+  ])("rejects fetch and MPA actions with a $idType id", async ({ actionId, status, body }) => {
+    const fetchAction = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", "Next-Action": actionId },
+      body: "[]",
+    });
+    expect(fetchAction.status).toBe(status);
+    expect(fetchAction.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(fetchAction.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await fetchAction.text()).toBe(body);
+
+    const form = new FormData();
+    form.append(`$ACTION_ID_${actionId}`, "");
+    const formAction = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { Origin: baseUrl },
+      body: form,
+    });
+    expect(formAction.status).toBe(status);
+    expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(formAction.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await formAction.text()).toBe(body);
+  });
+
+  it("rejects an MPA form POST that carries no Server Action with 400", async () => {
+    const form = new FormData();
+    form.append("test", "value");
+    const res = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { Origin: baseUrl },
+      body: form,
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(await res.text()).toBe("Invalid Server Action request.");
   });
 
   it("middleware request header overrides still apply after middleware calls headers() first", async () => {

@@ -76,7 +76,9 @@ import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-r
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import {
   isServerActionNotFoundError,
+  mightBeServerActionId,
   respondServerActionNotFound,
+  type UnrecognizedServerActionStatus,
 } from "./server-action-not-found.js";
 import { internalServerErrorResponse, payloadTooLargeResponse } from "./http-error-responses.js";
 import { hasDigest } from "./app-rsc-errors.js";
@@ -1162,9 +1164,10 @@ function createActionNotFoundResponse(
     clearRequestContext: () => void;
     getAndClearPendingCookies: () => string[];
   },
+  status?: UnrecognizedServerActionStatus,
 ): Response {
   options.getAndClearPendingCookies();
-  return respondServerActionNotFound(actionId, options.clearRequestContext);
+  return respondServerActionNotFound(actionId, options.clearRequestContext, status);
 }
 
 export function isProgressiveServerActionRequest(
@@ -1201,6 +1204,9 @@ export async function handleProgressiveServerActionRequest(
     return payloadTooLargeResponse();
   }
 
+  // The action id the form references, once read, so a decode failure below
+  // can classify it.
+  let directActionId: string | null = null;
   try {
     let body: FormData;
     try {
@@ -1230,7 +1236,6 @@ export async function handleProgressiveServerActionRequest(
     for (const key of body.keys()) {
       if (key.startsWith("$ACTION_ID_") || key.startsWith("$ACTION_REF_")) actionKey = key;
     }
-    let directActionId: string | null = null;
     let invalidDirectActionReference = false;
     if (actionKey?.startsWith("$ACTION_ID_")) {
       directActionId = actionKey.slice("$ACTION_ID_".length);
@@ -1238,11 +1243,20 @@ export async function handleProgressiveServerActionRequest(
       directActionId = readBoundProgressiveActionId(body, actionKey.slice("$ACTION_REF_".length));
       invalidDirectActionReference = directActionId === null;
     }
-    if (invalidDirectActionReference) {
-      return createActionNotFoundResponse(null, {
-        clearRequestContext: options.clearRequestContext,
-        getAndClearPendingCookies: options.getAndClearPendingCookies,
-      });
+    if (
+      invalidDirectActionReference ||
+      (directActionId !== null && !mightBeServerActionId(directActionId))
+    ) {
+      // Like Next.js' areAllActionIdsValid(), reject a bound action descriptor
+      // that can't be read, or a malformed action id, with 400 before decoding.
+      return createActionNotFoundResponse(
+        null,
+        {
+          clearRequestContext: options.clearRequestContext,
+          getAndClearPendingCookies: options.getAndClearPendingCookies,
+        },
+        400,
+      );
     }
     if (directActionId !== null && options.forwardAction) {
       const forwardResponse = await options.forwardAction(directActionId);
@@ -1262,15 +1276,19 @@ export async function handleProgressiveServerActionRequest(
     const action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
     if (!isAppServerActionFunction(action)) {
       // A multipart POST to a *page* is always a server-action attempt; a body
-      // that decodes to no action means the referenced action doesn't exist
-      // (e.g. the build has no server actions). Mirror Next.js' 404 +
-      // action-not-found rather than rendering the page. Unmatched routes
+      // that decodes to no action carries no action reference. Next.js'
+      // areAllActionIdsValid() rejects it as an invalid request (400 +
+      // action-not-found) rather than rendering the page. Unmatched routes
       // fall through. See issue #1340.
       if (options.hasPageRoute) {
-        return createActionNotFoundResponse(null, {
-          clearRequestContext: options.clearRequestContext,
-          getAndClearPendingCookies: options.getAndClearPendingCookies,
-        });
+        return createActionNotFoundResponse(
+          null,
+          {
+            clearRequestContext: options.clearRequestContext,
+            getAndClearPendingCookies: options.getAndClearPendingCookies,
+          },
+          400,
+        );
       }
       return null;
     }
@@ -1446,7 +1464,7 @@ export async function handleProgressiveServerActionRequest(
     });
   } catch (error) {
     if (isServerActionNotFoundError(error, null)) {
-      return createActionNotFoundResponse(null, {
+      return createActionNotFoundResponse(directActionId, {
         clearRequestContext: options.clearRequestContext,
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
