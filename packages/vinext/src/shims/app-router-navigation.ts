@@ -2186,6 +2186,56 @@ function resetStaleLinkStatus(): void {
 }
 
 /**
+ * Land a raw history write through the method captured before the router. A
+ * wrapper captured there can make its own raw writes while this one lands
+ * (a state-only `replaceState` after the URL changed). Next.js starts the
+ * restore before calling the captured method, so those see the write's URL
+ * already rendering; here they leave publishing it to this write, which
+ * renders the URL the browser ends up on. If the captured method throws after
+ * a URL landed, publish that URL before rethrowing, as the nested write would
+ * have; a write that throws before landing (a cross-origin URL) publishes
+ * nothing.
+ */
+function writeRawHistoryEntry(
+  state: ClientNavigationState,
+  url: string | URL | null | undefined,
+  write: () => void,
+): void {
+  if (!url) {
+    write();
+    return;
+  }
+  const href = window.location.href;
+  try {
+    withSuppressedUrlNotifications(write);
+  } catch (error) {
+    if (state.suppressUrlNotifyCount === 0 && window.location.href !== href) {
+      resetStaleLinkStatus();
+      finishRawHistoryWrite(url);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Finish a raw history.pushState/replaceState that left `url` in the browser.
+ * Like Next.js' ACTION_RESTORE, the URL shows in a Transition over the visible
+ * tree, so a component that suspends on it keeps showing its current content,
+ * and a navigation still rendering must not commit over it later. Next only
+ * restores when a URL is given; a state-only write keeps everything.
+ */
+function finishRawHistoryWrite(url: string | URL | null | undefined): void {
+  const functions = getNavigationRuntime()?.functions;
+  // Start the render first: discarding the navigation releases its render
+  // snapshots, and that must not publish the new URL urgently.
+  const restored = url ? functions?.restoreHistoryUrl?.() === true : false;
+  if (url) functions?.discardPendingNavigation?.();
+  // A state-only write, or a write before the router attaches. While an
+  // earlier write's URL is rendering, this leaves it to that render.
+  if (!restored) commitClientNavigationState();
+}
+
+/**
  * Signal that a navigation to `href` is starting, for the callers that will
  * fetch the destination. Separate from `resetStaleLinkStatus()` because a raw
  * `history.pushState` also supersedes a pending link but issues no request —
@@ -2318,6 +2368,8 @@ export async function navigateClientSide(
     clearAppRouterScrollIntent();
     commitHashOnlyHistoryState(fullHref, earlyIntent.mode, earlyIntent.scroll);
     clearAppNavigationFailureTarget(fullHref);
+    // Only the hash changed: a URL still rendering from a raw history write
+    // keeps rendering in its Transition (see commitClientNavigationState).
     commitClientNavigationState();
     if (earlyIntent.scroll) {
       scrollToHashTarget(earlyIntent.hash);
@@ -2952,11 +3004,13 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.originalPushState.call(
-        window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
-        unused,
-        url,
+      writeRawHistoryEntry(state, url, () =>
+        state.originalPushState.call(
+          window.history,
+          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          unused,
+          url,
+        ),
       );
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "push",
@@ -2967,11 +3021,7 @@ if (!isServer) {
         // but changes browser state only — it issues no RSC request, so it must
         // not cancel prefetch setup for the URL it moves to.
         resetStaleLinkStatus();
-        // Like Next.js' ACTION_RESTORE, the shallow URL keeps the visible tree,
-        // so a navigation still rendering must not commit over it later. Next
-        // only restores when a URL is given; a state-only write keeps it.
-        if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        commitClientNavigationState();
+        finishRawHistoryWrite(url);
       }
     };
 
@@ -2994,11 +3044,13 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.originalReplaceState.call(
-        window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
-        unused,
-        url,
+      writeRawHistoryEntry(state, url, () =>
+        state.originalReplaceState.call(
+          window.history,
+          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          unused,
+          url,
+        ),
       );
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "replace",
@@ -3006,8 +3058,7 @@ if (!isServer) {
       );
       if (state.suppressUrlNotifyCount === 0) {
         resetStaleLinkStatus();
-        if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        commitClientNavigationState();
+        finishRawHistoryWrite(url);
       }
     };
   }
