@@ -127,6 +127,32 @@ describe("vinext:server-asset-urls global constructors", () => {
     expect(code).toContain("export const url = new URL(__vinext_server_asset_0);");
   });
 
+  // Turbopack (`parse_directives` in turbopack-ecmascript/src/analyzer/imports.rs)
+  // reads either comment ahead of the first argument; the last one wins.
+  it.each([
+    ['new URL(/* webpackIgnore: true */ "../../src/text-file.txt", import.meta.url)'],
+    ['new URL(/* turbopackIgnore: true */ "../../src/text-file.txt", import.meta.url)'],
+    ['new URL(\n  // webpackIgnore: true\n  "../../src/text-file.txt",\n  import.meta.url,\n)'],
+    [
+      'new URL(/* webpackIgnore: false */ /* turbopackIgnore: true */ "../../src/text-file.txt", import.meta.url)',
+    ],
+  ])("leaves %s alone", async (expression) => {
+    expect(await transformOrNull(`export const url = ${expression};\n`)).toBeNull();
+  });
+
+  it.each([
+    ['new URL(/* webpackIgnore: false */ "../../src/text-file.txt", import.meta.url)'],
+    [
+      'new URL(/* turbopackIgnore: true */ /* webpackIgnore: false */ "../../src/text-file.txt", import.meta.url)',
+    ],
+    ['new URL(/* webpackChunkName: "x" */ "../../src/text-file.txt", import.meta.url)'],
+    ['new URL("../../src/text-file.txt", /* webpackIgnore: true */ import.meta.url)'],
+  ])("rewrites %s", async (expression) => {
+    expect(await transformOrNull(`export const url = ${expression};\n`)).toContain(
+      "export const url = new URL(__vinext_server_asset_0);",
+    );
+  });
+
   it("skips the entry URL of the global Worker only", async () => {
     expect(
       await transformOrNull(`export const worker = new Worker(${ASSET_EXPRESSION});\n`),

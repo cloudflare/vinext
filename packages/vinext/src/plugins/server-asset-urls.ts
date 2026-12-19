@@ -34,7 +34,8 @@
  * caller-supplied URL can't be made to read a referenced file.
  *
  * A URL passed straight to `new Worker()` or `new SharedWorker()` is a worker
- * entry, not data, and is left alone. So are `@vercel/og`'s modules: its WASM
+ * entry, not data, and is left alone, as is a `new URL()` its author opted out
+ * of bundling with a `webpackIgnore: true` or `turbopackIgnore: true` comment. So are `@vercel/og`'s modules: its WASM
  * fallbacks (`new URL("./resvg.wasm", import.meta.url)`) are handled by
  * vinext's og plugins, which rely on the expression staying relative to the
  * emitted chunk.
@@ -157,7 +158,7 @@ export function createServerAssetUrlsPlugin(options: {
           return null;
         }
 
-        const references = collectAssetReferences(ast);
+        const references = collectAssetReferences(ast, code);
         if (references.length === 0) return null;
 
         const output = new MagicString(code);
@@ -221,9 +222,10 @@ function uniqueBindingPrefix(ast: ESTree.Program): string {
  * direct form is matched, as in Vite's client transform, and only when `URL`
  * is the global constructor: as with webpack's `new URL()` handling in
  * Next.js's edge compiler, a module's own `URL` binding is left alone. The URL
- * argument of the global `new Worker()` and `new SharedWorker()` is skipped.
+ * argument of the global `new Worker()` and `new SharedWorker()` is skipped, and
+ * so is an expression with an ignore comment (`hasIgnoreComment`).
  */
-function collectAssetReferences(ast: ESTree.Program): AssetReference[] {
+function collectAssetReferences(ast: ESTree.Program, code: string): AssetReference[] {
   const references: AssetReference[] = [];
   const workerEntries = new Set<ESTree.Node>();
   const isGlobal = (callee: ESTree.Node, name: string, scope: AstScope) =>
@@ -242,11 +244,38 @@ function collectAssetReferences(ast: ESTree.Program): AssetReference[] {
       return;
     }
     const url = staticStringValue(node.arguments[0]);
-    if (url !== null && isImportMetaUrl(node.arguments[1])) {
+    if (
+      url !== null &&
+      isImportMetaUrl(node.arguments[1]) &&
+      !hasIgnoreComment(code.slice(node.callee.end, node.arguments[0].start))
+    ) {
       references.push({ start: node.start, end: node.end, url });
     }
   });
   return references;
+}
+
+/**
+ * Whether the comments ahead of a `new URL()` expression's first argument opt
+ * it out of bundling: `new URL(/* webpackIgnore: true *\/ "./file",
+ * import.meta.url)`. Ported from Turbopack (`parse_directives` in
+ * turbopack-ecmascript/src/analyzer/imports.rs), which reads `webpackIgnore`
+ * and `turbopackIgnore` from the first argument's leading comments, the last
+ * one winning. `between` is the source from the callee to that argument.
+ */
+function hasIgnoreComment(between: string): boolean {
+  let ignore = false;
+  for (const [, block, line] of between.matchAll(/\/\*([\s\S]*?)\*\/|\/\/(.*)/g)) {
+    const text = (block ?? line).trim();
+    const colon = text.indexOf(":");
+    if (colon === -1) continue;
+    const directive = text.slice(0, colon).trim();
+    if (directive !== "webpackIgnore" && directive !== "turbopackIgnore") continue;
+    const value = text.slice(colon + 1).trim();
+    if (value === "true") ignore = true;
+    else if (value === "false") ignore = false;
+  }
+  return ignore;
 }
 
 function isImportMetaUrl(node: ESTree.Node): boolean {
