@@ -4372,6 +4372,155 @@ describe("next/headers shim", () => {
     setHeadersContext(null);
   });
 
+  describe("headers() live view of the request headers", () => {
+    // Ported from Next.js (vercel/next.js#97166):
+    // packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    async function withRequestHeaders(
+      init: HeadersInit,
+      fn: (reqHeaders: Headers, view: Headers) => void | Promise<void>,
+    ): Promise<void> {
+      const { setHeadersContext, headers } =
+        await import("../packages/vinext/src/shims/headers.js");
+      const reqHeaders = new Headers(init);
+      setHeadersContext({ headers: reqHeaders, cookies: new Map() });
+      try {
+        await fn(reqHeaders, await headers());
+      } finally {
+        setHeadersContext(null);
+      }
+    }
+
+    const internalHeaders = {
+      "content-type": "application/json",
+      rsc: "1",
+      "x-nextjs-request-id": "req-1",
+      "x-custom-header": "custom",
+    };
+
+    it("omits internal headers from every read operation", async () => {
+      await withRequestHeaders(internalHeaders, (_reqHeaders, view) => {
+        expect(view.get("rsc")).toBeNull();
+        expect(view.get("RSC")).toBeNull();
+        expect(view.get("x-nextjs-request-id")).toBeNull();
+        expect(view.has("rsc")).toBe(false);
+        expect(view.has("X-NextJS-Request-Id")).toBe(false);
+
+        expect([...view.keys()]).toEqual(["content-type", "x-custom-header"]);
+        expect([...view.values()]).toEqual(["application/json", "custom"]);
+        const visible = [
+          ["content-type", "application/json"],
+          ["x-custom-header", "custom"],
+        ];
+        expect([...view.entries()]).toEqual(visible);
+        expect([...view]).toEqual(visible);
+
+        const seen: string[] = [];
+        view.forEach((value, name, parent) => {
+          seen.push(`${name}=${value}`);
+          expect(parent).toBe(view);
+        });
+        expect(seen).toEqual(["content-type=application/json", "x-custom-header=custom"]);
+
+        expect(Object.fromEntries(view)).toEqual({
+          "content-type": "application/json",
+          "x-custom-header": "custom",
+        });
+        expect([...new Headers(view).keys()]).toEqual(["content-type", "x-custom-header"]);
+      });
+    });
+
+    it("passes the sealed view, not the request headers, to forEach callbacks", async () => {
+      await withRequestHeaders({ "content-type": "application/json" }, (reqHeaders, view) => {
+        const parents: Headers[] = [];
+        view.forEach((_value, _name, parent) => {
+          parents.push(parent);
+        });
+
+        expect(parents).toHaveLength(1);
+        expect(parents[0]).toBe(view);
+        expect(() => parents[0].set("x-escaped", "yes")).toThrow(/Headers cannot be modified/);
+        expect(reqHeaders.get("x-escaped")).toBeNull();
+      });
+    });
+
+    it("returns the same method instance on repeated access", async () => {
+      await withRequestHeaders({ "content-type": "application/json" }, (_reqHeaders, view) => {
+        const methods = [
+          "get",
+          "has",
+          "getSetCookie",
+          "keys",
+          "values",
+          "entries",
+          "forEach",
+          Symbol.iterator,
+        ] as const;
+        for (const method of methods) {
+          expect(Reflect.get(view, method)).toBe(Reflect.get(view, method));
+        }
+      });
+    });
+
+    it("keeps set-cookie visible through getSetCookie", async () => {
+      await withRequestHeaders([["set-cookie", "a=1"]], (_reqHeaders, view) => {
+        expect(view.getSetCookie()).toEqual(["a=1"]);
+      });
+    });
+
+    it("neither copies nor mutates the request headers", async () => {
+      await withRequestHeaders(internalHeaders, (reqHeaders, view) => {
+        expect(view.get("content-type")).toBe("application/json");
+        expect(reqHeaders.get("rsc")).toBe("1");
+        expect(reqHeaders.get("x-nextjs-request-id")).toBe("req-1");
+        expect(() => view.delete("rsc")).toThrow(/Headers cannot be modified/);
+        expect(reqHeaders.get("rsc")).toBe("1");
+      });
+    });
+
+    it("stays a live view of the request headers", async () => {
+      const { headers } = await import("../packages/vinext/src/shims/headers.js");
+      await withRequestHeaders(internalHeaders, async (reqHeaders, view) => {
+        reqHeaders.set("x-added-after-seal", "live");
+        expect(view.get("x-added-after-seal")).toBe("live");
+
+        reqHeaders.delete("x-custom-header");
+        expect(view.get("x-custom-header")).toBeNull();
+
+        // Internal headers stay hidden, no matter when they are written.
+        reqHeaders.set("rsc", "2");
+        expect(view.get("rsc")).toBeNull();
+        expect(reqHeaders.get("rsc")).toBe("2");
+
+        // A later headers() call returns the same live view.
+        expect(await headers()).toBe(view);
+      });
+    });
+
+    it("observes writes made through a lazy request headers context", async () => {
+      // headersContextFromRequest switches to a copy of the request headers on
+      // its first write. The view must keep reading through it afterwards.
+      const { headersContextFromRequest, setHeadersContext, headers } =
+        await import("../packages/vinext/src/shims/headers.js");
+      const ctx = headersContextFromRequest(
+        new Request("http://localhost/", { headers: { "x-custom-header": "custom" } }),
+      );
+      setHeadersContext(ctx);
+      try {
+        const view = await headers();
+        expect(view.get("x-added")).toBeNull();
+        ctx.headers.set("x-added", "live");
+        ctx.headers.set("x-nextjs-request-id", "req-1");
+        expect(view.get("x-added")).toBe("live");
+        expect(view.get("x-custom-header")).toBe("custom");
+        expect(view.get("x-nextjs-request-id")).toBeNull();
+        expect(ctx.headers.get("x-nextjs-request-id")).toBe("req-1");
+      } finally {
+        setHeadersContext(null);
+      }
+    });
+  });
+
   it("headers() supports the legacy sync access pattern", async () => {
     // Next.js docs: headers() temporarily supports sync property access in v15.
     const { setHeadersContext, headers } = await import("../packages/vinext/src/shims/headers.js");
@@ -33242,6 +33391,98 @@ describe("cache scope guards for dynamic APIs", () => {
           expect((await cookies()).get("test-cookie")?.value).toBe("allowed");
         },
       );
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it('gives each "use cache: private" execution its own readonly cookies', async () => {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cookies, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");
+
+    // Ported from Next.js: use-cache-wrapper.ts creates each private-cache work
+    // unit with `RequestCookiesAdapter.fresh(outerWorkUnitStore.cookies)`.
+    const privateScope = <T>(fn: () => Promise<T>) =>
+      cacheContextStorage.run(
+        {
+          tags: [],
+          lifeConfigs: [],
+          nestedLifeConfigs: [],
+          variant: "private",
+          hasExplicitRevalidate: false,
+          hasExplicitExpire: false,
+          dynamicNestedCacheError: undefined,
+        },
+        fn,
+      );
+    try {
+      setHeadersContext({
+        headers: new Headers({ cookie: "test-cookie=allowed" }),
+        cookies: new Map([["test-cookie", "allowed"]]),
+      });
+
+      const outer = cookies();
+      const [firstA, firstB] = await privateScope(async () => [cookies(), cookies()]);
+      const [second] = await privateScope(async () => [cookies()]);
+
+      // One execution reuses its own promise...
+      expect(firstA).toBe(firstB);
+      // ...but no other execution, or the request, shares it or its object.
+      expect(second).not.toBe(firstA);
+      expect(outer).not.toBe(firstA);
+      expect(await second).not.toBe(await firstA);
+      expect(await outer).not.toBe(await firstA);
+      // Each reads the same request cookies, read-only.
+      expect((await firstA).get("test-cookie")?.value).toBe("allowed");
+      expect((await second).get("test-cookie")?.value).toBe("allowed");
+      const secondCookies = await second;
+      expect(() => secondCookies.set("a", "b")).toThrow("Cookies can only be modified");
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it('gives each "use cache: private" execution its own readonly headers', async () => {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { headers, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");
+
+    // Ported from Next.js: use-cache-wrapper.ts creates each private-cache work
+    // unit with `HeadersAdapter.fresh(outerWorkUnitStore.headers)`.
+    const privateScope = <T>(fn: () => Promise<T>) =>
+      cacheContextStorage.run(
+        {
+          tags: [],
+          lifeConfigs: [],
+          nestedLifeConfigs: [],
+          variant: "private",
+          hasExplicitRevalidate: false,
+          hasExplicitExpire: false,
+          dynamicNestedCacheError: undefined,
+        },
+        fn,
+      );
+    try {
+      setHeadersContext({
+        headers: new Headers({ "x-tenant": "t1" }),
+        cookies: new Map(),
+      });
+
+      const outer = headers();
+      const [firstA, firstB] = await privateScope(async () => [headers(), headers()]);
+      const [second] = await privateScope(async () => [headers()]);
+
+      // One execution reuses its own promise...
+      expect(firstA).toBe(firstB);
+      // ...but no other execution, or the request, shares it or its object.
+      expect(second).not.toBe(firstA);
+      expect(outer).not.toBe(firstA);
+      expect(await second).not.toBe(await firstA);
+      expect(await outer).not.toBe(await firstA);
+      // Each reads the same request headers, read-only.
+      expect((await firstA).get("x-tenant")).toBe("t1");
+      expect((await second).get("x-tenant")).toBe("t1");
+      const secondHeaders = await second;
+      expect(() => secondHeaders.set("a", "b")).toThrow();
     } finally {
       setHeadersContext(null);
     }
