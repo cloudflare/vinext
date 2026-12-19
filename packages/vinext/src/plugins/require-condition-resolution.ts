@@ -69,13 +69,19 @@ export function createConditionalRequireTargets(): ConditionalRequireTargets {
 
 // Vite's resolver reports a package whose exports map doesn't export the
 // subpath under the `require` conditions with one of these messages. Node's
-// `require` throws ERR_PACKAGE_PATH_NOT_EXPORTED for it.
+// `require` throws ERR_PACKAGE_PATH_NOT_EXPORTED for it. Vite reports a `#`
+// specifier its package's imports map doesn't define under the `require`
+// conditions in the same form, for which Node throws
+// ERR_PACKAGE_IMPORT_NOT_DEFINED.
 const PACKAGE_PATH_NOT_EXPORTED_RE =
   /\bis not exported under\b|^(?:Missing|No known conditions for) "/;
 
 /** The Node error code for a `require` resolution failure Vite reported. */
-function nodeResolutionErrorCode(message: string): string | undefined {
-  return PACKAGE_PATH_NOT_EXPORTED_RE.test(message) ? "ERR_PACKAGE_PATH_NOT_EXPORTED" : undefined;
+function nodeResolutionErrorCode(specifier: string, message: string): string | undefined {
+  if (!PACKAGE_PATH_NOT_EXPORTED_RE.test(message)) return undefined;
+  return specifier.startsWith("#")
+    ? "ERR_PACKAGE_IMPORT_NOT_DEFINED"
+    : "ERR_PACKAGE_PATH_NOT_EXPORTED";
 }
 
 function syntheticModuleType(id: string): SyntheticModuleType {
@@ -329,7 +335,10 @@ export function createRequireConditionResolutionPlugin(
               failedRequireIds.set(failureKey, failureId);
             }
             const message = error instanceof Error ? error.message : String(error);
-            failedRequires.set(failureId, { message, code: nodeResolutionErrorCode(message) });
+            failedRequires.set(failureId, {
+              message,
+              code: nodeResolutionErrorCode(specifier, message),
+            });
             output.overwrite(argument.start, argument.end, JSON.stringify(failureId));
             changed = true;
             continue;

@@ -192,6 +192,31 @@ describe("vinext:require-condition-resolution", () => {
     expect(JSON.stringify(loaded)).toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
   });
 
+  it("gives a failing package imports (#) require Node's ERR_PACKAGE_IMPORT_NOT_DEFINED", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+      if (isRequire) {
+        throw new Error(`No known conditions for "${specifier}" specifier in "dep" package`);
+      }
+      return "/node_modules/dep/internal.js";
+    });
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+    );
+    const result = await getTransform(plugin)(
+      `try { require("#internal"); } catch {}`,
+      "/node_modules/dep/index.js",
+    );
+    const failureLiteral = /require\(("[^"]*vinext-require-error:\d+\.js")\)/.exec(
+      String(result?.code ?? ""),
+    )?.[1];
+    expect(failureLiteral).toBeDefined();
+    const loaded = await loadTarget(plugin, JSON.parse(failureLiteral ?? '""') as string);
+    expect(JSON.stringify(loaded)).toContain("ERR_PACKAGE_IMPORT_NOT_DEFINED");
+    expect(JSON.stringify(loaded)).not.toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
+  });
+
   it("leaves packages with the same import and require entry untouched", async () => {
     const resolve = vi.fn(async () => "/app/node_modules/library/index.js");
     const transform = createTransform(resolve);

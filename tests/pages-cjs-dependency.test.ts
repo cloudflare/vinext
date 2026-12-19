@@ -161,7 +161,7 @@ describe.each([
 
   it("lets a try around a require of an import-only package catch Node's error", () => {
     expect(html).toMatch(
-      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)? (<!-- -->)?style-fallback<\/p>/,
+      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)? (<!-- -->)?style-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_IMPORT_NOT_DEFINED(<!-- -->)?<\/p>/,
     );
   });
 
