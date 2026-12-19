@@ -2,35 +2,63 @@ import { escapeRegExp } from "../utils/regex.js";
 import { getAstName, parseProgram, scriptParserLanguage } from "./ast-utils.js";
 
 /**
- * The config flag an App Router entry's route segment config is checked
- * against: `cacheComponents`, or `experimental.useCache` with
- * `cacheComponents` off.
+ * The config an App Router entry's route segment config is checked against:
+ * `cacheComponents` on, only `experimental.useCache` on, or neither.
  */
-export type SegmentConfigCheckMode = "cacheComponents" | "useCache";
+export type SegmentConfigCheckMode = "cacheComponents" | "useCache" | "neither";
+
+function incompatibleWithCacheComponents(segment: string): string {
+  return (
+    `Route segment config "${segment}" is not compatible with \`nextConfig.cacheComponents\`. ` +
+    "Please remove it. Read more: https://nextjs.org/docs/app/guides/migrating-to-cache-components"
+  );
+}
+
+function incompatibleWithUseCache(segment: string): string {
+  return (
+    `Route segment config "${segment}" is not compatible with ` +
+    "`nextConfig.experimental.useCache`. Please remove it."
+  );
+}
+
+function requiresCacheComponents(segment: string): string {
+  return `Route segment config "${segment}" requires \`nextConfig.cacheComponents\` to be enabled.`;
+}
 
 /**
- * Route segment config exports each flag rejects. Ported from Next.js's
- * `assert_invalid_api` in
+ * The route segment config exports each mode rejects, with their messages.
+ * Ported from Next.js's `assert_invalid_api` in
  * crates/next-custom-transforms/src/transforms/react_server_components.rs.
  */
-const INCOMPATIBLE_SEGMENT_CONFIG: Record<SegmentConfigCheckMode, ReadonlySet<string>> = {
-  cacheComponents: new Set([
-    "dynamic",
-    "dynamicParams",
-    "fetchCache",
-    "revalidate",
-    "experimental_ppr",
-    "runtime",
+const SEGMENT_CONFIG_RULES: Record<
+  SegmentConfigCheckMode,
+  ReadonlyMap<string, (segment: string) => string>
+> = {
+  cacheComponents: new Map(
+    ["dynamic", "dynamicParams", "fetchCache", "revalidate", "experimental_ppr", "runtime"].map(
+      (name) => [name, incompatibleWithCacheComponents],
+    ),
+  ),
+  useCache: new Map([
+    ["runtime", incompatibleWithUseCache],
+    ["instant", requiresCacheComponents],
   ]),
-  useCache: new Set(["runtime"]),
+  neither: new Map([["instant", requiresCacheComponents]]),
 };
 
 /**
- * Cheap pre-filter for the transform hook: only modules mentioning one of the
- * names either flag rejects are parsed.
+ * Cheap `code` filter for the compiled-entry hook: only modules mentioning
+ * one of the names a mode rejects are parsed.
  */
-export const CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE =
-  /\b(?:dynamic|dynamicParams|fetchCache|revalidate|experimental_ppr|runtime)\b/;
+export const SEGMENT_CONFIG_CANDIDATE_RE =
+  /\b(?:dynamic|dynamicParams|fetchCache|revalidate|experimental_ppr|runtime|instant)\b/;
+
+/**
+ * The same filter for the source hook, which also lets through modules with
+ * a Unicode escape, since an exported name can be spelled with one.
+ */
+export const SEGMENT_CONFIG_SOURCE_CANDIDATE_RE =
+  /\b(?:dynamic|dynamicParams|fetchCache|revalidate|experimental_ppr|runtime|instant)\b|\\u/;
 
 /**
  * Static `id.include` filter for the check's transform hooks: the basenames of
@@ -52,22 +80,6 @@ export function createAppEntryFileRegex(pageExtensions: readonly string[]): RegE
   );
 }
 
-function createIncompatibleSegmentConfigMessage(
-  segment: string,
-  mode: SegmentConfigCheckMode,
-): string {
-  if (mode === "useCache") {
-    return (
-      `Route segment config "${segment}" is not compatible with ` +
-      "`nextConfig.experimental.useCache`. Please remove it."
-    );
-  }
-  return (
-    `Route segment config "${segment}" is not compatible with \`nextConfig.cacheComponents\`. ` +
-    "Please remove it. Read more: https://nextjs.org/docs/app/guides/migrating-to-cache-components"
-  );
-}
-
 type Program = ReturnType<typeof parseProgram>;
 
 function parse(source: string, lang: Parameters<typeof parseProgram>[1]): Program | null {
@@ -80,18 +92,18 @@ function parse(source: string, lang: Parameters<typeof parseProgram>[1]): Progra
 }
 
 /**
- * Returns the route segment config names a module exports that the mode's
- * flag rejects, in source order. Like Next.js, it reads exported function and
+ * Returns the route segment config names a module exports that the mode
+ * rejects, in source order. Like Next.js, it reads exported function and
  * variable declarations and the local name of export specifiers.
  */
 function findIncompatibleSegmentConfigExports(
   ast: Program,
   mode: SegmentConfigCheckMode,
 ): string[] {
-  const incompatible = INCOMPATIBLE_SEGMENT_CONFIG[mode];
+  const rules = SEGMENT_CONFIG_RULES[mode];
   const found = new Set<string>();
   const collect = (name: string | null): void => {
-    if (name && incompatible.has(name)) found.add(name);
+    if (name && rules.has(name)) found.add(name);
   };
 
   for (const statement of ast.body) {
@@ -119,9 +131,7 @@ function findIncompatibleSegmentConfigExports(
 function throwIfIncompatible(ast: Program, mode: SegmentConfigCheckMode): void {
   const exports = findIncompatibleSegmentConfigExports(ast, mode);
   if (exports.length === 0) return;
-  throw new Error(
-    exports.map((name) => createIncompatibleSegmentConfigMessage(name, mode)).join("\n"),
-  );
+  throw new Error(exports.map((name) => SEGMENT_CONFIG_RULES[mode].get(name)!(name)).join("\n"));
 }
 
 /** Whether the entry is a script module, checked on its source. */

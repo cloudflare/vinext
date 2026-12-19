@@ -56,7 +56,7 @@ const CASES = [
 ];
 
 // md-recma needs the app's own MDX plugin, so its test builds it on its own.
-const CASE_DIRS = new Set([...CASES.map((c) => c.dir), "md-recma"]);
+const CASE_DIRS = new Set([...CASES.map((c) => c.dir), "md-recma", "instant"]);
 
 /** Copies the fixture with the layout, the root page, app/_lib and only `dir`'s case. */
 function isolate(dir: string | null): Promise<string> {
@@ -94,6 +94,10 @@ async function build(
 const USE_CACHE_RUNTIME_MESSAGE =
   'Route segment config "runtime" is not compatible with `nextConfig.experimental.useCache`. ' +
   "Please remove it.";
+
+// Next.js test: crates/next-custom-transforms/tests/errors/react-server-components/server-graph/app-dir/instant-requires-cache-components
+const INSTANT_REQUIRES_CACHE_COMPONENTS_MESSAGE =
+  'Route segment config "instant" requires `nextConfig.cacheComponents` to be enabled.';
 
 function errorText(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
@@ -259,6 +263,41 @@ describe("experimental.useCache rejects the runtime route segment config", () =>
       const text = errorText(error);
       expect(text).toContain(incompatibleMessage("runtime"));
       expect(text).not.toContain("nextConfig.experimental.useCache");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
+describe("the instant route segment config requires cacheComponents", () => {
+  it("fails the build for an entry exporting instant without cacheComponents", async () => {
+    const root = await isolate("instant");
+    try {
+      const error = await build(root, { nextConfig: {} });
+      expect(error, "the build should fail").toBeDefined();
+      const text = errorText(error);
+      expect(text).toContain("app/instant/page.tsx");
+      expect(text).toContain(INSTANT_REQUIRES_CACHE_COMPONENTS_MESSAGE);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("fails the build with only experimental.useCache on", async () => {
+    const root = await isolate("instant");
+    try {
+      const error = await build(root, { nextConfig: { experimental: { useCache: true } } });
+      expect(error, "the build should fail").toBeDefined();
+      expect(errorText(error)).toContain(INSTANT_REQUIRES_CACHE_COMPONENTS_MESSAGE);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("builds an entry exporting instant with cacheComponents", async () => {
+    const root = await isolate("instant");
+    try {
+      expect(await build(root)).toBeUndefined();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
