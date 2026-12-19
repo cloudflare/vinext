@@ -9543,6 +9543,13 @@ describe("Production server middleware (Pages Router)", () => {
       expect(noContent.status).toBe(204);
       expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       expect(await noContent.text()).toBe("");
+
+      // Next.js serializes the props before it drops the payload, so props
+      // JSON can't serialize still fail the request with no body to send.
+      const unserializable = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204&bigint=1`,
+      );
+      expect(unserializable.status).toBe(500);
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {
