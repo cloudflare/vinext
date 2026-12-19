@@ -1,5 +1,6 @@
 import type { RenderObservation } from "../server/cache-proof.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
+import { peekDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
 import {
   readCacheControlNumberField,
   readCacheControlRevalidateField,
@@ -807,6 +808,10 @@ export function getUseCacheHandlers(): CacheHandler[] {
   const handlers = [getActiveHandler()];
   const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
   if (defaultKind && defaultKind !== handlers[0]) handlers.push(defaultKind);
+  // Development's "use cache: private" store, as Next.js's `getCacheHandlers()`
+  // includes its private handler.
+  const devPrivate = peekDevPrivateCacheHandler();
+  if (devPrivate) handlers.push(devPrivate);
   return handlers;
 }
 
