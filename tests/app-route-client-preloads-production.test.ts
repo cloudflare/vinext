@@ -42,6 +42,21 @@ function unnoncedModulepreloads(html: string): string[] {
   return modulepreloadTags(html).filter((tag) => !tag.includes('nonce="vinext-test-nonce"'));
 }
 
+/**
+ * A document's markup with its inline RSC payload taken out, and the
+ * payload's rows, sorted. How React splits the payload into flushes, and so
+ * the order of its rows, depends on how soon SSR starts reading the stream.
+ */
+function documentParts(html: string): { markup: string; rscRows: string[] } {
+  const chunks: string[] = [];
+  const markup = html.replace(/\.rsc\.push\(("(?:[^"\\]|\\.)*")\)/g, (_, literal: string) => {
+    const chunk: unknown = JSON.parse(literal);
+    chunks.push(String(chunk));
+    return ".rsc.push()";
+  });
+  return { markup, rscRows: chunks.join("").split("\n").sort() };
+}
+
 /** A response's first chunk and its whole body. */
 async function readStream(url: string): Promise<{ first: string; html: string }> {
   const response = await fetch(url);
@@ -156,7 +171,9 @@ describe("App Router production SSR route client reference preloads", () => {
 
     expect(response.status).toBe(200);
     const html = await response.text();
-    expect(html).toBe(coldHome);
+    const warm = documentParts(html);
+    expect(warm.rscRows).toContainEqual(expect.stringMatching(/^0:/));
+    expect(warm).toEqual(documentParts(coldHome));
     // The siblings link separate stylesheets, in render order either way.
     expect(html.match(/<link\b[^>]*\brel="stylesheet"[^>]*>/g)).toHaveLength(2);
   });
