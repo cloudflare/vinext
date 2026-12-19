@@ -135,6 +135,31 @@ export function middleware() {
 export const config = { matcher: ["/robots.txt"] };
 `,
     );
+    const cacheHandlerPath = path.resolve(
+      import.meta.dirname,
+      "../packages/vinext/src/shims/cache-handler.ts",
+    );
+    const cacheAdapterPath = path.join(root, "late-cache-adapter.ts");
+    await fs.writeFile(
+      cacheAdapterPath,
+      `import { MemoryCacheHandler } from ${JSON.stringify(cacheHandlerPath)};
+
+export default function createLateCacheAdapter() {
+  const inner = new MemoryCacheHandler();
+  return {
+    get: (...args: Parameters<typeof inner.get>) => inner.get(...args),
+    set: (...args: Parameters<typeof inner.set>) => inner.set(...args),
+    async revalidateTag(tags: string | string[], durations?: { expire?: number }) {
+      const list = Array.isArray(tags) ? tags : [tags];
+      if (list.includes("late-worker")) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      await inner.revalidateTag(tags, durations);
+    },
+  };
+}
+`,
+    );
     const cloudflarePluginPath = path.join(
       root,
       "node_modules/@cloudflare/vite-plugin/dist/index.mjs",
@@ -146,7 +171,7 @@ export const config = { matcher: ["/robots.txt"] };
       root,
       configFile: false,
       plugins: [
-        vinext({ appDir: root }),
+        vinext({ appDir: root, cache: { data: { adapter: cacheAdapterPath } } }),
         cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
       ],
       logLevel: "silent",
@@ -258,6 +283,32 @@ export const config = { matcher: ["/robots.txt"] };
       },
       { timeoutMs: 5000 },
     );
+  });
+
+  it("flushes a late revalidateTag before a following request reads the cache", async () => {
+    await fetch(`${baseUrl}/api/late-revalidate-stream?reset=1`);
+    const before = (await (
+      await fetch(`${baseUrl}/api/late-revalidate-stream?check=1`)
+    ).json()) as {
+      value: number;
+    };
+    expect(before.value).toBe(0);
+
+    const streamRes = await fetch(`${baseUrl}/api/late-revalidate-stream`, {
+      headers: { "accept-encoding": "identity" },
+    });
+    expect(streamRes.status).toBe(200);
+    expect(await streamRes.text()).toBe("firstsecond");
+
+    // The stream invalidated late-worker 300ms after its first chunk. This
+    // request starts right after the body ends; with the fix the close drain
+    // has already completed, so it must see the new value.
+    const after = (await (await fetch(`${baseUrl}/api/late-revalidate-stream?check=1`)).json()) as {
+      value: number;
+      version: number;
+    };
+    expect(after.value).toBe(1);
+    expect(after.version).toBe(1);
   });
 
   it("keeps a streaming HTML response chunked", async () => {

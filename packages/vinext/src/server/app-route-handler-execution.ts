@@ -10,6 +10,12 @@ import type { ExecutionContextLike } from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
+import {
+  getRequestContext,
+  releaseFetchDedupeResources,
+  runWithRequestContext,
+  type UnifiedRequestContext,
+} from "vinext/shims/unified-request-context";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
 import {
   applyCdnResponseHeaders,
@@ -167,42 +173,183 @@ export async function completeAppRouteHandlerResponse(
   return { completed: captured.kind === "captured", response: completed };
 }
 
-function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<void>): Response {
-  if (!response.body) {
-    void cleanup();
+function waitForNextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function deferRouteHandlerBodyClose(
+  response: Response,
+  requestContext: UnifiedRequestContext,
+  onFinished?: () => void | Promise<void>,
+): Response {
+  if (!response.body || isFullyBufferedBody(response)) {
+    if (onFinished) {
+      void Promise.resolve()
+        .then(onFinished)
+        .catch((error) => console.error("[vinext] response close cleanup failed:", error));
+    }
     return response;
   }
 
   const reader = response.body.getReader();
-  let cleaned = false;
-  const cleanOnce = async () => {
-    if (cleaned) return;
-    cleaned = true;
-    reader.releaseLock();
-    await cleanup();
+  let cancelStarted = false;
+  let finishPromise: Promise<void> | undefined;
+  let resolveGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    resolveGate = resolve;
+  });
+  requestContext.afterContext.streamCloseGate = gate;
+
+  const markStarted = () => {
+    requestContext.afterContext.streamCloseStarted = true;
   };
+
+  const finish = (): Promise<void> => {
+    finishPromise ??= (async () => {
+      try {
+        try {
+          reader.releaseLock();
+        } catch {
+          // A cancel may still be settling; its continuation releases the lock.
+        }
+        try {
+          releaseFetchDedupeResources(requestContext);
+        } catch (error) {
+          console.error("[vinext] fetch dedupe cleanup failed at response close:", error);
+        }
+
+        // One task boundary for every stream close path. A cancel's abort
+        // listener, a normal producer's closing `finally`, or an error cleanup
+        // may still be running its finite Promise chain when pull() sees done.
+        // Let that chain register before the queue is declared empty. This is a
+        // task boundary, not a delay or a per-chunk wait; non-stream and
+        // fully-buffered responses never enter finish().
+        await waitForNextTask();
+
+        const drainIfPending = (): Promise<void> | undefined => {
+          if (
+            requestContext.pendingRevalidations.size === 0 &&
+            requestContext.pendingCdnTagInvalidations.length === 0
+          ) {
+            return undefined;
+          }
+          return runWithRequestContext(requestContext, () =>
+            _drainPendingRevalidations(requestContext),
+          ).catch((error) => {
+            console.error("[vinext] cache revalidation failed at response close:", error);
+          });
+        };
+
+        // Start the first drain and let it finish. onFinished runs exactly
+        // once, then every drain started by the recheck is awaited before the
+        // gate is released. No check helper starts work and is then discarded.
+        const firstDrain = drainIfPending();
+        if (firstDrain) {
+          await firstDrain;
+          // A producer's outer finally can register one more refresh after the
+          // drain resolves. Let that task continuation run before rechecking.
+          await waitForNextTask();
+        }
+        if (onFinished) {
+          try {
+            await onFinished();
+          } catch (error) {
+            console.error("[vinext] response close cleanup failed:", error);
+          }
+        }
+        for (;;) {
+          const pending = drainIfPending();
+          if (!pending) break;
+          await pending;
+          await waitForNextTask();
+        }
+      } finally {
+        resolveGate();
+      }
+    })();
+    return finishPromise;
+  };
+
+  const drainLate = async () => {
+    await finish();
+    if (
+      requestContext.pendingRevalidations.size > 0 ||
+      requestContext.pendingCdnTagInvalidations.length > 0
+    ) {
+      try {
+        await runWithRequestContext(requestContext, () =>
+          _drainPendingRevalidations(requestContext),
+        );
+      } catch (error) {
+        console.error("[vinext] cache revalidation failed after cancel:", error);
+      }
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released.
+    }
+  };
+
+  // A cancel is an external promise we must not make request close wait for.
+  // The synchronous part of the callback (and anything it queues) is covered
+  // by finish(); work added later is drained by this background continuation.
+  const startCancel = (reason: unknown): Promise<void> => {
+    const cancellation = runWithRequestContext(requestContext, () => reader.cancel(reason));
+    void cancellation.then(
+      () => drainLate(),
+      (error) => {
+        console.error("[vinext] response stream cancel failed:", error);
+        return drainLate();
+      },
+    );
+    return cancellation;
+  };
+
+  requestContext.afterContext.streamCloseDiscard = () => {
+    if (cancelStarted) return finish();
+    cancelStarted = true;
+    markStarted();
+    void startCancel("response discarded");
+    return finish();
+  };
+
   const body = new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
+        markStarted();
         try {
-          const result = await reader.read();
+          const result = await runWithRequestContext(requestContext, () => reader.read());
+          // A cancel owns the close once it starts: the read it interrupts may
+          // settle as done, but the cancel path is still invalidating.
+          if (cancelStarted) return;
           if (result.done) {
-            await cleanOnce();
-            controller.close();
+            await finish();
+            if (!cancelStarted) controller.close();
           } else {
             controller.enqueue(result.value);
           }
         } catch (error) {
-          await cleanOnce();
-          controller.error(error);
+          if (cancelStarted) return;
+          await finish();
+          if (!cancelStarted) controller.error(error);
         }
       },
       async cancel(reason) {
-        try {
-          await reader.cancel(reason);
-        } finally {
-          await cleanOnce();
+        if (cancelStarted || finishPromise) {
+          cancelStarted = true;
+          await finish();
+          return;
         }
+        cancelStarted = true;
+        markStarted();
+        const cancellation = startCancel(reason);
+        // Request close and after() depend only on finish(), never on the
+        // source cancellation promise. The caller of cancel() waits for both
+        // the queued refresh work and the source outcome, so a clone branch
+        // can still surface its original cancellation error.
+        await finish();
+        await cancellation;
       },
     },
     { highWaterMark: 0 },
@@ -348,6 +495,7 @@ export function traceAppRouteHandlerExecution<T>(
 async function executeAppRouteHandlerImpl(
   options: ExecuteAppRouteHandlerOptions,
 ): Promise<Response> {
+  const requestContext = getRequestContext();
   const previousHeadersPhase = options.setHeadersAccessPhase("route-handler");
   let cleanupDeferredToBody = false;
   const middlewareMergeOptions = {
@@ -603,12 +751,24 @@ async function executeAppRouteHandlerImpl(
       }
     }
 
+    const isHeadRequest = options.isAutoHead || options.method === "HEAD";
     let finalized = applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(
         finalizeRouteHandlerResponse(response, {
           pendingCookies,
           draftCookie,
-          isHead: options.isAutoHead,
+          isHead: isHeadRequest,
+          discardBody(body) {
+            const discarded = deferRouteHandlerBodyClose(new Response(body), requestContext);
+            void discarded.body?.cancel().catch((error) => {
+              // deferRouteHandlerBodyClose owns the stream and logs its own
+              // source-cancel failure. Log only when it returned no wrapper
+              // (for example a fully-buffered body with no stream close gate).
+              if (!requestContext.afterContext.streamCloseGate) {
+                console.error("[vinext] HEAD body cleanup failed:", error);
+              }
+            });
+          },
         }),
         options.middlewareContext,
         middlewareMergeOptions,
@@ -630,19 +790,22 @@ async function executeAppRouteHandlerImpl(
       copyLinkHeaderProvenance(response.headers, finalized.headers);
     }
 
-    if (!cleanupDeferredToBody) {
-      options.clearRequestContext();
-      return finalized;
+    // An auto HEAD has no body to stream back, but its discarded GET stream
+    // already queued the request's cache work. Do not hand the empty response
+    // to the server until that work settles.
+    if (isHeadRequest && requestContext.afterContext.streamCloseGate) {
+      await requestContext.afterContext.streamCloseGate;
     }
 
-    return deferAppRouteHandlerCleanup(finalized, async () => {
-      try {
-        await _drainPendingRevalidations();
-        options.consumeDynamicUsage();
-      } finally {
-        options.clearRequestContext();
-        options.setHeadersAccessPhase(previousHeadersPhase);
-      }
+    if (!cleanupDeferredToBody) {
+      options.clearRequestContext();
+      return deferRouteHandlerBodyClose(finalized, requestContext);
+    }
+
+    return deferRouteHandlerBodyClose(finalized, requestContext, async () => {
+      options.consumeDynamicUsage();
+      options.clearRequestContext();
+      options.setHeadersAccessPhase(previousHeadersPhase);
     });
   } catch (error) {
     const pendingCookies = options.getAndClearPendingCookies();

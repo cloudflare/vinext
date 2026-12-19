@@ -47,6 +47,8 @@ type FinalizeRouteHandlerResponseOptions = {
   pendingCookies: string[];
   draftCookie?: string | null;
   isHead: boolean;
+  /** Takes ownership of an auto HEAD's discarded GET body for cache draining. */
+  discardBody?: (body: ReadableStream<Uint8Array>) => void;
 };
 
 const APP_ROUTE_REWRITE_ERROR =
@@ -383,9 +385,13 @@ export function finalizeRouteHandlerResponse(
   // the handler's stream producer stops instead of outliving the response
   // (later layers only see the null body and have nothing to cancel).
   if (isHead && response.body && !response.body.locked) {
-    void response.body.cancel().catch(() => {
-      /* ignore cancellation failures on discarded bodies */
-    });
+    if (options.discardBody) {
+      options.discardBody(response.body);
+    } else {
+      void response.body.cancel().catch(() => {
+        /* ignore cancellation failures on discarded bodies */
+      });
+    }
   }
 
   return new Response(isHead ? null : response.body, {
