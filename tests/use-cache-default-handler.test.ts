@@ -551,6 +551,117 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     }
   });
 
+  // Next.js (use-cache-wrapper.ts, `crossRequestPendingCacheInvocations` and
+  // `skipCrossRequestDedupe`): concurrent requests for the same key share one
+  // fill for every kind except production private caches and draft mode.
+  it.each([
+    ["use cache", ""],
+    ["use cache: remote", "remote"],
+  ])('shares one fill between concurrent cold production requests for "%s"', async (_, variant) => {
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(
+      async (id: string) => {
+        const run = ++runs;
+        await gate;
+        return `row:${id}:${run}`;
+      },
+      `test:cross-request-fill:${variant}`,
+      variant,
+    );
+    const pending: Promise<unknown>[] = [];
+    const request = () =>
+      runWithRequestContext(
+        createRequestContext({
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        }),
+        () => cached("a"),
+      );
+
+    const results = Promise.all([request(), request(), request()]);
+    // Let every request reach its cache lookup before the fill settles.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    await expect(results).resolves.toEqual(["row:a:1", "row:a:1", "row:a:1"]);
+    expect(runs).toBe(1);
+    await Promise.all(pending);
+    // Only the leader writes; the default kind stays off the adapter.
+    expect(adapter.calls.filter((call) => call.startsWith("set "))).toHaveLength(
+      variant === "remote" ? 1 : 0,
+    );
+  });
+
+  it("fails the joiners of a failed production fill with the leader's error", async () => {
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(
+      async () => {
+        runs++;
+        await gate;
+        throw new Error("fill failed");
+      },
+      "test:cross-request-fill-error",
+      "remote",
+    );
+    const request = () => runWithRequestContext(createRequestContext(), () => cached());
+
+    const first = request();
+    const joiner = request();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+    await expect(first).rejects.toThrow("fill failed");
+    await expect(joiner).rejects.toThrow("fill failed");
+    expect(runs).toBe(1);
+  });
+
+  // Next.js's `skipCrossRequestDedupe`: a draft mode request neither leads a
+  // fill others join nor joins a public one, and production private caches
+  // never share one.
+  it("keeps draft mode requests and production private caches out of shared fills", async () => {
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fill = async () => {
+      const run = ++runs;
+      await gate;
+      return `value-${run}`;
+    };
+    const remote = registerCachedFunction(fill, "test:cross-request-fill-draft", "remote");
+    const privateFn = registerCachedFunction(fill, "test:cross-request-fill-private", "private");
+    const request = <T>(fn: () => Promise<T>, draftModeEnabled = false) =>
+      runWithRequestContext(
+        createRequestContext({
+          headersContext: {
+            ...headersContextFromRequest(new Request("http://localhost/")),
+            draftModeEnabled,
+          },
+        }),
+        fn,
+      );
+
+    const draftFirst = request(() => remote(), true);
+    const publicLeader = request(() => remote());
+    const draftJoiner = request(() => remote(), true);
+    const privateFirst = request(() => privateFn());
+    const privateSecond = request(() => privateFn());
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    const values = await Promise.all([
+      draftFirst,
+      publicLeader,
+      draftJoiner,
+      privateFirst,
+      privateSecond,
+    ]);
+    // Each request ran its own fill.
+    expect(runs).toBe(5);
+    expect(new Set(values).size).toBe(5);
+  });
+
   it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {
     let runs = 0;
     const cached = registerCachedFunction(async () => `value-${++runs}`, "test:default-kind-sized");
