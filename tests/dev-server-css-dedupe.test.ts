@@ -15,8 +15,16 @@ describe("serverStylesheetModuleId", () => {
 
   it("drops the HMR timestamp, hash and base, and decodes the path", () => {
     expect(
-      serverStylesheetModuleId("/docs/app/my%20styles.css?t=123#x", "/project", "/docs/"),
+      serverStylesheetModuleId(
+        "http://127.0.0.1:5173/docs/app/my%20styles.css?t=1797638410165#x",
+        "/project",
+        "/docs/",
+      ),
     ).toBe("/project/app/my styles.css");
+    // Vite's config.base stays encoded.
+    expect(serverStylesheetModuleId("/docs%20x/app/global.css", "/project", "/docs%20x/")).toBe(
+      "/project/app/global.css",
+    );
   });
 
   it("keeps the import's own query, which Vite keeps in the module id", () => {
@@ -24,11 +32,22 @@ describe("serverStylesheetModuleId", () => {
       "/project/app/page/query.css?cache=shared",
     );
     expect(
-      serverStylesheetModuleId("/app/page/query.css?cache=shared&t=123", "/project", "/"),
+      serverStylesheetModuleId("/app/page/query.css?cache=shared&t=1797638410165", "/project", "/"),
     ).toBe("/project/app/page/query.css?cache=shared");
     expect(
-      serverStylesheetModuleId("/@fs/home/me/shared/query.css?t=1&cache=shared", "/project", "/"),
+      serverStylesheetModuleId(
+        "/@fs/home/me/shared/query.css?t=1797638410165&cache=shared",
+        "/project",
+        "/",
+      ),
     ).toBe("/home/me/shared/query.css?cache=shared");
+    // Only Vite's 13-digit timestamp is dropped, and decodeURI keeps %26.
+    expect(serverStylesheetModuleId("/app/page/query.css?t=123", "/project", "/")).toBe(
+      "/project/app/page/query.css?t=123",
+    );
+    expect(serverStylesheetModuleId("/app/page/query.css?theme=a%26b", "/project", "/")).toBe(
+      "/project/app/page/query.css?theme=a%26b",
+    );
   });
 
   it("maps /@fs/ hrefs to the absolute file, on POSIX and on Windows", () => {

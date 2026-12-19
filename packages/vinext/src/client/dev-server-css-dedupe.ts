@@ -27,29 +27,33 @@ const INERT_MEDIA = "not all";
 /**
  * The Vite module id (`data-vite-dev-id`) a server stylesheet href names.
  * Vite serves a file under the root at its root-relative path and any other
- * file at `/@fs/<absolute path>`. The id keeps the import's query
- * (`global.css?theme=dark` is a module of its own), but not the HMR timestamp
- * (`t=`) a link can carry.
+ * file at `/@fs/<absolute path>`. Like Vite's transform middleware, the id
+ * keeps the import's query (`global.css?theme=dark` is a module of its own),
+ * drops only the 13-digit HMR timestamp (`t=`) Vite adds to a link it
+ * reloads, and is decoded with `decodeURI`.
  */
 export function serverStylesheetModuleId(href: string, root: string, base: string): string | null {
   let pathname: string;
   let query: string;
+  let decodedBase: string;
   try {
     const url = new URL(href, "http://vinext.invalid");
-    pathname = decodeURIComponent(url.pathname);
-    query = decodeURIComponent(
+    pathname = decodeURI(url.pathname);
+    query = decodeURI(
       url.search
         .slice(1)
         .split("&")
-        .filter((param) => param !== "" && !/^t=\d*$/.test(param))
+        .filter((param) => param !== "" && !/^t=\d{13}$/.test(param))
         .join("&"),
     );
+    // Vite's `base` stays encoded: compare it decoded, as the path is.
+    decodedBase = decodeURI(base);
   } catch {
     return null;
   }
   const search = query ? `?${query}` : "";
-  if (base !== "/" && pathname.startsWith(base)) {
-    pathname = `/${pathname.slice(base.length)}`;
+  if (decodedBase !== "/" && pathname.startsWith(decodedBase)) {
+    pathname = `/${pathname.slice(decodedBase.length)}`;
   }
   if (pathname.startsWith("/@fs/")) {
     // As Vite's fsPathFromId: a POSIX path keeps its leading slash, a Windows

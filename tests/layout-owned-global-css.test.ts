@@ -1590,6 +1590,60 @@ describe("layout-owned global CSS", () => {
     ).resolves.toBeNull();
   });
 
+  it("keeps CSS when a client import resolves to a virtual module", async () => {
+    // app/dashboard/inner.tsx imports "virtual:shared", which only a plugin's
+    // resolveId hook resolves, and whose imports the scan can't read.
+    const fixture = fixtureCase("keeps-css-when-a-client-import-resolves-to-a-virtual-module");
+    const appDir = fixture("app");
+    const layout = fixture("app", "dashboard", "layout.tsx");
+    const stylesheet = fixture("app", "dashboard", "shared.css");
+    const inner = fixture("app", "dashboard", "inner.tsx");
+    const component = fixture("app", "dashboard", "component.tsx");
+
+    const plugin = createLayoutOwnedGlobalCssPlugin(
+      () => appDir,
+      () => null,
+      { getClientReferenceIds: () => [inner] },
+    );
+    const resolveId =
+      typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
+
+    await rscImport(plugin, createContext("rsc", stylesheet) as never, "./shared.css", layout);
+    await rscConsumer(plugin, inner, layout);
+    const resolutions: Record<string, string> = {
+      "./component": component,
+      "virtual:shared": "\0virtual:shared",
+    };
+    await runClientBuildStart(plugin, (source) => resolutions[source] ?? null);
+
+    await expect(
+      resolveId!.call(createContext("client", stylesheet) as never, "./shared.css", component, {
+        isEntry: false,
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("only treats lowercase layout and template files as owners", async () => {
+    // The App Router's file matcher is case-sensitive: Layout.tsx is an
+    // ordinary component, which owns nothing.
+    const appDir = path.resolve("/app");
+    const plugin = createLayoutOwnedGlobalCssPlugin(() => appDir);
+    const resolveId =
+      typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
+    const component = path.join(appDir, "dashboard", "Layout.tsx");
+    const stylesheet = path.join(appDir, "dashboard", "global.css");
+    const descendant = path.join(appDir, "dashboard", "widget.tsx");
+
+    await rscImport(plugin, createContext("rsc", stylesheet) as never, "./global.css", component);
+    await rscConsumer(plugin, descendant, component);
+
+    await expect(
+      resolveId!.call(createContext("client", stylesheet) as never, "./global.css", descendant, {
+        isEntry: false,
+      }),
+    ).resolves.toBeNull();
+  });
+
   it("uses browser conditions when pre-scanning Pages consumers", async () => {
     // pages/shared.tsx imports "conditional-package"; the browser resolves it to
     // src/conditional-browser.ts (which reaches the shared CSS) and the server

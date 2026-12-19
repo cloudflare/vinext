@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "pathslash";
 import { createIdResolver, parseSync, type ESTree, type Plugin, type ResolvedConfig } from "vite";
+import { normalizePageExtensions } from "../routing/file-matcher.js";
 import { fnv1a64 } from "../utils/hash.js";
 
 const STYLESHEET_RE = /\.(?:css|less|sass|scss|styl|stylus)$/i;
@@ -305,18 +306,21 @@ export function createLayoutOwnedGlobalCssPlugin(
       .filter(Boolean);
   }
 
-  function isAppSharedOwner(modulePath: string): boolean {
-    const fileName = path.basename(cleanModuleId(modulePath)).toLowerCase();
-    return normalizedPageExtensions().some(
-      (extension) => fileName === `layout.${extension}` || fileName === `template.${extension}`,
+  // Route files match case-sensitively, as the App Router's file matcher
+  // (routing/file-matcher.ts) does: `Layout.tsx` is an ordinary component.
+  function isRouteFileNamed(modulePath: string, names: readonly string[]): boolean {
+    const fileName = path.basename(cleanModuleId(modulePath));
+    return normalizePageExtensions(options.getPageExtensions?.()).some((extension) =>
+      names.some((name) => fileName === `${name}.${extension}`),
     );
   }
 
+  function isAppSharedOwner(modulePath: string): boolean {
+    return isRouteFileNamed(modulePath, ["layout", "template"]);
+  }
+
   function isRouteSegmentFile(modulePath: string): boolean {
-    const fileName = path.basename(modulePath).toLowerCase();
-    return normalizedPageExtensions().some((extension) =>
-      ROUTE_SEGMENT_FILES.some((name) => fileName === `${name}.${extension}`),
-    );
+    return isRouteFileNamed(modulePath, ROUTE_SEGMENT_FILES);
   }
 
   // A virtual module, such as the generated App Router entry.
@@ -525,7 +529,11 @@ export function createLayoutOwnedGlobalCssPlugin(
   // modules import in the browser, which the RSC build replaces with client
   // references. Modules inside packages or outside the project aren't scanned
   // (see isUnscannedModule).
-  async function scanClientGraph(context: ResolveContext, roots: Iterable<string>): Promise<void> {
+  async function scanClientGraph(
+    context: ResolveContext,
+    pluginContext: ResolveContext,
+    roots: Iterable<string>,
+  ): Promise<void> {
     const visited = new Set<string>();
     const pending = [...roots].filter((id) => !isGeneratedModule(id));
 
@@ -547,15 +555,25 @@ export function createLayoutOwnedGlobalCssPlugin(
       }
 
       for (const { source: importSource } of sources.imports) {
-        const resolved = await resolveExternalImport(context, importSource, modulePath);
+        let resolved = await resolveExternalImport(context, importSource, modulePath);
         if (!resolved) {
-          // A bare specifier the client build can't resolve isn't part of it.
           // A path always resolves, so missing one means the scan is wrong.
           if (importSource.startsWith(".") || importSource.startsWith("/")) {
             graphIsIncomplete = true;
             return;
           }
-          continue;
+          // Vite's resolver doesn't run plugins' resolveId hooks, which the
+          // client build does. What they resolve to a virtual module can import
+          // anything; what nothing resolves isn't part of the build.
+          const pluginResolved = await pluginContext.resolve(importSource, modulePath, {
+            skipSelf: true,
+          });
+          if (!pluginResolved) continue;
+          if (isGeneratedModule(pluginResolved.id)) {
+            graphIsIncomplete = true;
+            return;
+          }
+          resolved = pluginResolved.id;
         }
         addImport(modulePath, resolved, false);
         if (!STYLESHEET_RE.test(cleanModuleId(resolved))) pending.push(resolved);
@@ -766,7 +784,7 @@ export function createLayoutOwnedGlobalCssPlugin(
         const clientEntries = (options.getClientEntries?.() ?? []).filter(
           (entry): entry is string => entry !== null,
         );
-        await scanClientGraph(context, [...clientReferenceIds, ...clientEntries]);
+        await scanClientGraph(context, this, [...clientReferenceIds, ...clientEntries]);
       }
     },
 
