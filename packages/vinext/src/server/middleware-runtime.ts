@@ -29,6 +29,7 @@ import { shouldKeepMiddlewareHeader } from "../utils/middleware-request-headers.
 import { dropEmptyMiddlewareSetCookie, processMiddlewareHeaders } from "./request-pipeline.js";
 import { badRequestResponse, internalServerErrorResponse } from "./http-error-responses.js";
 import { isOpenRedirectShaped } from "./open-redirect.js";
+import { localhostOrigin } from "../utils/localhost-url.js";
 import {
   addBasePathToPathname,
   hasBasePath,
@@ -283,7 +284,8 @@ function relativizeLocation(location: string, requestUrl: string): string {
     return location;
   }
   const base = new URL(requestUrl);
-  if (parsed.origin !== base.origin) return parsed.toString();
+  // Middleware sees a loopback host as `localhost`, as in Next.js.
+  if (localhostOrigin(parsed) !== localhostOrigin(base)) return parsed.toString();
   // A leading double slash is a valid same-origin pathname while the URL is
   // absolute, but becomes a protocol-relative redirect if the origin is
   // removed. Keep the absolute form for every shape covered by the shared
@@ -712,7 +714,7 @@ async function executeMiddlewareModule(
       if (options.trailingSlash !== undefined && !options.skipTrailingSlashRedirect) {
         try {
           const loc = new URL(relativeLocation, middlewareUrl);
-          if (loc.origin === middlewareUrl.origin) {
+          if (localhostOrigin(loc) === localhostOrigin(middlewareUrl)) {
             // Use the same plain add/strip rule as NextURL._applyTrailingSlash /
             // Next.js's formatNextPathnameInfo — no exemptions for /api, file
             // extensions, etc. Only root is exempt.
@@ -784,7 +786,10 @@ async function executeMiddlewareModule(
     let rewriteHadBasePath: boolean | undefined;
     try {
       const rewriteParsed = new URL(rewriteUrl, middlewareUrl);
-      if (rewriteParsed.origin === middlewareUrl.origin) {
+      // Middleware sees a loopback host as `localhost`, so a rewrite built
+      // from `request.url` or `request.nextUrl` names it that way. Next.js
+      // compares the two as NextURLs, which agree on it.
+      if (localhostOrigin(rewriteParsed) === localhostOrigin(middlewareUrl)) {
         // Middleware constructs the rewrite-target URL itself (e.g. by
         // modifying `request.nextUrl` or by passing a fresh path). Whatever
         // search params that URL carries IS the final query — vinext must not

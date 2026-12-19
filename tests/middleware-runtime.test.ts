@@ -1277,6 +1277,64 @@ describe("middleware rewrite to an unreserved-escaped pathname", () => {
   });
 });
 
+// NextURL reports a loopback host as `localhost`, so URLs that middleware
+// builds from `request.url` or `request.nextUrl` name it that way. Next.js
+// compares them with the request as two NextURLs, which keeps them on the
+// request's origin:
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
+describe("middleware on a loopback host", () => {
+  it.each(["http://127.0.0.1:39063", "http://[::1]:39063"])(
+    "sees %s as localhost and keeps its rewrites and redirects local",
+    async (origin) => {
+      const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+      const seen: string[] = [];
+      const rewrite = await executeMiddleware({
+        isProxy: false,
+        module: {
+          default(request: NextRequest) {
+            seen.push(request.url, request.nextUrl.href);
+            const url = request.nextUrl.clone();
+            url.pathname = "/rewritten";
+            return NextResponse.rewrite(url);
+          },
+        },
+        request: new Request(`${origin}/start?x=1`),
+      });
+
+      expect(seen).toEqual([
+        "http://localhost:39063/start?x=1",
+        "http://localhost:39063/start?x=1",
+      ]);
+      expect(rewrite.continue).toBe(true);
+      expect(rewrite.rewriteUrl).toBe("/rewritten?x=1");
+
+      const redirect = await executeMiddleware({
+        isProxy: false,
+        module: {
+          default: (request: Request) => NextResponse.redirect(new URL("/elsewhere", request.url)),
+        },
+        request: new Request(`${origin}/start`),
+      });
+
+      expect(redirect.redirectUrl).toBe("/elsewhere");
+      expect(redirect.response?.headers.get("Location")).toBe("/elsewhere");
+    },
+  );
+
+  it("keeps a rewrite to another loopback port external", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await executeMiddleware({
+      isProxy: false,
+      module: {
+        default: () => NextResponse.rewrite("http://127.0.0.1:4000/target"),
+      },
+      request: new Request("http://127.0.0.1:39063/start"),
+    });
+
+    expect(result.rewriteUrl).toBe("http://127.0.0.1:4000/target");
+  });
+});
+
 describe("middleware rewrite carrying x-middleware-next", () => {
   // next-intl's App Router playground proxy builds a rewrite from the headers
   // of the `NextResponse.next()` its i18n middleware returned, so the response
