@@ -6738,6 +6738,8 @@ describe("createAppRscHandler", () => {
     it.each(["middleware", "a config header"])("ignores a marker that %s sets", async (source) => {
       const marker = { key: VINEXT_ROUTE_MISS_HEADER, value: "1" };
       const handler = createHandler({
+        // The config's Cache-Control passes through in production; dev sends no-store.
+        isDev: false,
         configHeaders:
           source === "middleware"
             ? configHeaders
@@ -9400,6 +9402,8 @@ describe("createAppRscHandler", () => {
           : null,
     );
     const handler = createHandler({
+      // The config's Cache-Control passes through in production; dev sends no-store.
+      isDev: false,
       configHeaders: [
         {
           source: "/photos/:path*",
