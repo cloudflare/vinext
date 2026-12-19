@@ -3,8 +3,10 @@ import {
   collectDirectScopeBindings,
   collectVarScopeBindings,
   createAstScope,
+  hasAstBinding,
+  walkAstScopes,
 } from "./ast-scope.js";
-import { scriptParserLanguage, walkAst } from "./ast-utils.js";
+import { scriptParserLanguage, unwrapExpression, walkAst } from "./ast-utils.js";
 
 // `require` as a whole identifier followed, through closing parentheses, by a
 // call, an optional call, or a comment before either.
@@ -120,6 +122,11 @@ export function classifyCommonJsClientModule(
     }
   }
   if (!useClient) return null;
+  // vite-plugin-commonjs rewrites `require` calls and `exports`/`module`
+  // members whatever their scope. A module that uses none of CommonJS's own
+  // bindings (a side-effect script whose `require` is a parameter) gains
+  // nothing from the conversion and would have its own calls rewritten.
+  if (!usesFreeCommonJsBinding(result.program)) return null;
   // Always scan the AST: counting `defineProperty` in the source would miss
   // an identifier spelled with a unicode escape.
   if (getterExports.length > 0) {
@@ -262,6 +269,33 @@ function isStaticMember(node: ESTree.Node, object: string, property: string): bo
 }
 
 const COMMONJS_BINDINGS = ["exports", "module", "require"];
+
+/**
+ * Whether the module uses one of CommonJS's module bindings where no
+ * declaration of its own shadows it: a `require(…)` call, a member of
+ * `exports` or `module`, or `exports` passed to a call
+ * (`Object.defineProperty(exports, …)`).
+ */
+function usesFreeCommonJsBinding(program: ESTree.Program): boolean {
+  let found = false;
+  walkAstScopes(program, (node, scope) => {
+    if (found) return;
+    let identifier: ESTree.Node | null = null;
+    if (node.type === "CallExpression") {
+      const callee = unwrapExpression(node.callee);
+      if (callee && isIdentifier(callee, "require")) identifier = callee;
+      else
+        identifier = node.arguments.find((argument) => isIdentifier(argument, "exports")) ?? null;
+    } else if (node.type === "MemberExpression") {
+      const object = unwrapExpression(node.object);
+      if (object && (isIdentifier(object, "exports") || isIdentifier(object, "module"))) {
+        identifier = object;
+      }
+    }
+    if (identifier?.type === "Identifier" && !hasAstBinding(scope, identifier.name)) found = true;
+  });
+  return found;
+}
 
 /** Whether the module scope declares one of CommonJS's module bindings. */
 function declaresCommonJsBinding(program: ESTree.Program): boolean {

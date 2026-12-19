@@ -282,6 +282,48 @@ describe("classifyCommonJsClientModule", () => {
     expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.ts")).toBeNull();
   });
 
+  // vite-plugin-commonjs rewrites these calls and members whatever their
+  // scope, so a module whose only uses are its own bindings stays as it is.
+  it.each([
+    [
+      "client.ts",
+      `"use client"; import type { X } from "types"; function run(require: (id: string) => string) { return require("not-a-package"); } globalThis.result = run((id) => id);`,
+    ],
+    [
+      "client.js",
+      `"use client"; function run(require) { return require("not-a-package"); } globalThis.result = run((id) => id);`,
+    ],
+    [
+      "client.ts",
+      `"use client"; import type { X } from "types"; function f(exports: Record<string, number>, module: { id: number }) { exports.X = module.id; }`,
+    ],
+    ["client.js", `"use client"; try { run(); } catch (exports) { exports.message; }`],
+    ["client.js", `"use client"; console.log("a side effect");`],
+  ])("skips a module in %s that uses no free CommonJS binding", (file, code) => {
+    expect(classifyCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)).toBeNull();
+  });
+
+  it("would rewrite a parameter's call by converting such a module", async () => {
+    const code = `"use client"; function run(require) { return require("not-a-package"); } globalThis.result = run((id) => id);`;
+    const converted = (await transformCommonJs(code, "/app/node_modules/pkg/client.js"))!.code;
+    expect(converted).toMatch(/import \* as \w+ from "not-a-package"/);
+  });
+
+  it.each([
+    ["a require call", `"use client"; function f() { return require("a"); }`],
+    ["a parenthesized require", `"use client"; (require)("a");`],
+    ["an exports member beside a bound one", `"use client"; function f(exports) {} exports.X = 1;`],
+    ["a module member", `"use client"; module.exports = {};`],
+    [
+      "exports passed to a call",
+      `"use client"; Object.defineProperty(exports, "__esModule", { value: true });`,
+    ],
+  ])("matches a module with %s", (_name, code) => {
+    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")?.kind).toBe(
+      "commonjs",
+    );
+  });
+
   it("would break such a module by converting it", async () => {
     const code = `"use client"; const exports = {}; exports.X = 1; export {};`;
     const converted = (await transformCommonJs(code, "/app/node_modules/pkg/client.js"))!.code;
@@ -375,7 +417,7 @@ describe("classifyCommonJsClientModule", () => {
     ],
   ])("finds no export name in %s", (_name, statement) => {
     const module = classifyCommonJsClientModule(
-      `'use client';\n${statement}`,
+      `'use client';\nexports.Y = 1;\n${statement}`,
       "/app/node_modules/pkg/client.js",
     );
     expect(module?.getterExports).toEqual([]);
