@@ -954,20 +954,54 @@ export default {
       expect(output).toContain('client: { build: { outDir: "dist/client" } }');
     });
 
-    it("keeps an output directory the config already sets", () => {
+    it("pins the Worker without changes when the config already builds ssr to dist/server", () => {
       const input = `import vinext from "vinext";
 export default {
-  environments: { ssr: { build: { outDir: "build/worker" } } },
+  environments: { ssr: { build: { outDir: "./dist/server/" } } },
   plugins: [vinext()],
 };
 `;
-      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
 
       expectValidConfig(output);
       expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
-      expect(output).toContain('outDir: "build/worker"');
-      expect(output).not.toContain("dist/server");
+      expect(output.match(/\boutDir\s*:/g)).toHaveLength(1);
+      expect(warnings).toEqual([]);
     });
+
+    it.each([
+      ["an ssr outDir elsewhere", 'environments: { ssr: { build: { outDir: "build/worker" } } },'],
+      ["spread environments", "environments: { ...shared },"],
+      ["dynamic environments", "environments: shared,"],
+      ["a dynamic ssr outDir", "environments: { ssr: { build: { outDir: shared.outDir } } },"],
+    ])(
+      "keeps the bare cloudflare() call and warns for %s, which dist/server scripts can't reach",
+      (_name, environments) => {
+        const input = `import vinext from "vinext";
+const shared = {};
+export default {
+  ${environments}
+  plugins: [vinext()],
+};
+`;
+        const warnings: string[] = [];
+        const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+          ...options,
+          warnings,
+        });
+
+        expectValidConfig(output);
+        expect(output).toContain("cloudflare()");
+        expect(output).not.toContain("viteEnvironment");
+        expect(output).not.toContain("dist/server");
+        expect(output).toContain(environments);
+        expect(warnings.join("\n")).toContain("does not build to dist/server");
+      },
+    );
 
     it("leaves an existing cloudflare() call and its output directory alone", () => {
       const input = `import vinext from "vinext";

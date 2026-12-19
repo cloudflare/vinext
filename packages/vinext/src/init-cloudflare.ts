@@ -228,6 +228,7 @@ export function setupCloudflarePlatform(
   let generatedViteConfig = false;
   let skippedViteConfig = false;
   let preservedExistingGenerateScopedName = false;
+  const viteConfigWarnings: string[] = [];
   if (context.existingViteConfigPath) {
     const currentConfig = fs.readFileSync(context.existingViteConfigPath, "utf-8");
     let updatedConfig = updateViteConfigForCloudflare(
@@ -240,6 +241,7 @@ export function setupCloudflarePlatform(
         assetsDirectory,
         imagesBinding,
         versionMetadataBinding,
+        warnings: viteConfigWarnings,
       },
     );
     if (context.hasCssModules) {
@@ -328,6 +330,7 @@ export function setupCloudflarePlatform(
   const nextSteps: string[] = wroteWorkerEntry
     ? workerEntryWarning(context.root, context.isStaticExport)
     : [];
+  nextSteps.push(...viteConfigWarnings);
   if (
     cloudflare.cdnCache === "response-store" &&
     (cloudflare.responseStoreMode ?? "service-binding") === "service-binding"
@@ -2210,43 +2213,85 @@ function cloudflarePluginExpression(
     : `${binding}()`;
 }
 
+const LEGACY_PAGES_WORKER_OUT_DIR = "dist/server";
+const LEGACY_PAGES_WORKER_OUT_DIR_KEYS = ["environments", "ssr", "build", "outDir"];
+
+const LEGACY_PAGES_WORKER_OUT_DIR_WARNING = [
+  "Your Vite config sets environments.ssr.build.outDir, or builds environments in a way",
+  "   vinext init cannot update, so the Cloudflare Worker does not build to dist/server.",
+  "   Point the generated start and deploy scripts' --config at the wrangler.json the",
+  '   build writes, or use cloudflare({ viteEnvironment: { name: "ssr" } }) with',
+  '   environments.ssr.build.outDir set to "dist/server".',
+];
+
+type LegacyPagesWorkerOutDirPlan =
+  | { kind: "present" }
+  | { kind: "insert"; object: AstObject; index: number }
+  | { kind: "unsupported" };
+
 /**
- * Builds the pinned Pages Router Worker environment to dist/server, where the
- * legacy start and deploy scripts read its generated wrangler.json. Leaves a
- * config that already sets the directory, or isn't a static object, alone.
+ * Where the pinned Pages Router Worker environment builds. The legacy start and
+ * deploy scripts read dist/server/wrangler.json, so the environment can only be
+ * pinned when its outDir is, or can be set to, dist/server: an outDir set
+ * elsewhere, or an environments shape that isn't a static object, is unsupported.
  */
-function ensureLegacyPagesWorkerOutDir(output: MagicString, config: AstObject, code: string): void {
-  const keys = ["environments", "ssr", "build", "outDir"];
+function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDirPlan {
+  const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   let object = config;
   for (let index = 0; index < keys.length; index++) {
-    if (object.properties.some((property) => property.type === "SpreadElement")) return;
-    const property = findProperty(object, keys[index]);
-    if (!property) {
-      const value = keys
-        .slice(index + 1)
-        .reduceRight((inner, key) => `{ ${key}: ${inner} }`, '"dist/server"');
-      const last = object.properties.at(-1) as AstNode | undefined;
-      if (
-        last &&
-        !code.slice(object.start, object.end).includes("\n") &&
-        !endsWithCommaIgnoringWhitespaceAndComments(code.slice(last.end, object.end - 1))
-      ) {
-        output.appendLeft(last.end, `, ${keys[index]}: ${value}`);
-        return;
-      }
-      const indent =
-        code
-          .slice(0, object.start)
-          .split("\n")
-          .at(-1)
-          ?.match(/^[ \t]*/)?.[0] ?? "";
-      insertObjectProperty(output, object, `${indent}  ${keys[index]}: ${value},`, code);
-      return;
+    if (object.properties.some((property) => property.type === "SpreadElement")) {
+      return { kind: "unsupported" };
     }
-    const next = unwrapObject(property.value as ESTree.Expression);
-    if (!next) return;
+    const matches = object.properties.filter(
+      (property): property is AstProperty =>
+        property.type === "Property" && propertyName(property) === keys[index],
+    );
+    if (matches.length === 0) return { kind: "insert", object, index };
+    if (matches.length > 1) return { kind: "unsupported" };
+    const value = matches[0].value;
+    if (index === keys.length - 1) {
+      return value.type === "Literal" &&
+        typeof value.value === "string" &&
+        path.normalize(value.value).replace(/\/+$/, "") === LEGACY_PAGES_WORKER_OUT_DIR
+        ? { kind: "present" }
+        : { kind: "unsupported" };
+    }
+    const next = unwrapObject(value as ESTree.Expression);
+    if (!next) return { kind: "unsupported" };
     object = next;
   }
+  return { kind: "unsupported" };
+}
+
+function insertLegacyPagesWorkerOutDir(
+  output: MagicString,
+  { object, index }: { object: AstObject; index: number },
+  code: string,
+): void {
+  const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
+  const value = keys
+    .slice(index + 1)
+    .reduceRight(
+      (inner, key) => `{ ${key}: ${inner} }`,
+      JSON.stringify(LEGACY_PAGES_WORKER_OUT_DIR),
+    );
+  const entry = `${keys[index]}: ${value}`;
+  const last = object.properties.at(-1) as AstNode | undefined;
+  if (
+    last &&
+    !code.slice(object.start, object.end).includes("\n") &&
+    !endsWithCommaIgnoringWhitespaceAndComments(code.slice(last.end, object.end - 1))
+  ) {
+    output.appendLeft(last.end, `, ${entry}`);
+    return;
+  }
+  const indent =
+    code
+      .slice(0, object.start)
+      .split("\n")
+      .at(-1)
+      ?.match(/^[ \t]*/)?.[0] ?? "";
+  insertObjectProperty(output, object, `${indent}  ${entry},`, code);
 }
 
 /**
@@ -2900,6 +2945,8 @@ export function updateViteConfigForCloudflare(
     assetsDirectory?: string;
     imagesBinding?: string;
     versionMetadataBinding?: string;
+    /** Collects next steps for what init could not configure. */
+    warnings?: string[];
   },
 ): string {
   const program = parseViteConfig(filePath, code);
@@ -3162,10 +3209,18 @@ export function updateViteConfigForCloudflare(
     : ensureNamedImport(program, output, "@cloudflare/vite-plugin", "cloudflare", cloudflareLocal);
   // Only a cloudflare() call init adds itself: an existing one keeps the output
   // directory the app's own scripts may already deploy from.
-  const pinPagesWorkerEnvironment =
+  const addsLegacyPagesWorker =
     !options.isAppRouter &&
     cacheOptions.legacyWrangler === true &&
     !findPluginCall(config, cloudflareBinding);
+  const workerOutDir = addsLegacyPagesWorker ? planLegacyPagesWorkerOutDir(config) : undefined;
+  // Pinned to a directory the legacy scripts don't read, the Worker would move
+  // without reaching dist/server: keep the bare call, and say so.
+  const pinPagesWorkerEnvironment =
+    workerOutDir !== undefined && workerOutDir.kind !== "unsupported";
+  if (workerOutDir?.kind === "unsupported") {
+    options.warnings?.push(...LEGACY_PAGES_WORKER_OUT_DIR_WARNING);
+  }
   ensurePlugins(
     output,
     config,
@@ -3199,7 +3254,7 @@ export function updateViteConfigForCloudflare(
     ],
     code,
   );
-  if (pinPagesWorkerEnvironment) ensureLegacyPagesWorkerOutDir(output, config, code);
+  if (workerOutDir?.kind === "insert") insertLegacyPagesWorkerOutDir(output, workerOutDir, code);
   ensureCloudflareViteEnvironment(output, config, cloudflareBinding, options.isAppRouter, code);
   if (existingVinextCall) {
     if (
