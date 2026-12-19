@@ -6863,13 +6863,18 @@ describe("createStylesheetChunksPlugin", () => {
     generateBundle: { handler: (options: unknown, bundle: Record<string, unknown>) => void };
   };
 
-  function runBuild(plugin: Hooks, environmentName: string, bundle: Record<string, unknown>) {
+  function runBuild(
+    plugin: Hooks,
+    environmentName: string,
+    bundle: Record<string, unknown>,
+    importedIds: Record<string, string[]> = {},
+  ) {
     const context = {
       environment: {
         name: environmentName,
         config: { build: { rolldownOptions: { output: [createRscFrameworkChunkOutputConfig()] } } },
       },
-      getModuleInfo: () => null,
+      getModuleInfo: (id: string) => ({ importedIds: importedIds[id] ?? [] }),
     };
     plugin.generateBundle.handler.call(context, {}, bundle);
   }
@@ -6877,6 +6882,46 @@ describe("createStylesheetChunksPlugin", () => {
   const conflict = (fileName: string) => ({
     code: "FILE_NAME_CONFLICT",
     message: `[FILE_NAME_CONFLICT] The emitted file ${fileName} overwrites a previously emitted file of the same name.`,
+  });
+
+  it("keeps the place of a stylesheet only an import cycle with no entry reaches", () => {
+    // A grouped chunk with no facade: root.tsx imports root.css, and a.tsx and
+    // b.tsx import each other, with b.tsx importing cycle.css. Rolldown imports
+    // cycle.css's chunk first; the walk only reaches root.css.
+    const stylesheetChunk = (moduleId: string, css: string) => ({
+      type: "chunk",
+      isEntry: false,
+      imports: [],
+      dynamicImports: [],
+      facadeModuleId: moduleId,
+      moduleIds: [moduleId],
+      viteMetadata: { importedCss: new Set([css]) },
+    });
+    const group = {
+      type: "chunk",
+      isEntry: false,
+      imports: ["cycle-css.js", "root-css.js"],
+      dynamicImports: [],
+      facadeModuleId: null,
+      moduleIds: ["/app/root.tsx", "/app/a.tsx", "/app/b.tsx"],
+      viteMetadata: { importedCss: new Set<string>() },
+    };
+    const plugin = createStylesheetChunksPlugin() as unknown as Hooks;
+    runBuild(
+      plugin,
+      "client",
+      {
+        "cycle-css.js": stylesheetChunk("/app/cycle.css", "assets/cycle.css"),
+        "root-css.js": stylesheetChunk("/app/root.css", "assets/root.css"),
+        "group.js": group,
+      },
+      {
+        "/app/root.tsx": ["/app/root.css"],
+        "/app/a.tsx": ["/app/b.tsx"],
+        "/app/b.tsx": ["/app/a.tsx", "/app/cycle.css"],
+      },
+    );
+    expect([...group.viteMetadata.importedCss]).toEqual(["assets/cycle.css", "assets/root.css"]);
   });
 
   it("drops a conflict warning only for a stylesheet whose copies match when they conflict", () => {

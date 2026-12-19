@@ -97,15 +97,23 @@ function orderStylesheets(
     for (const moduleId of chunk.moduleIds) {
       firstOwn = Math.min(firstOwn, order.get(moduleId) ?? Number.POSITIVE_INFINITY);
     }
-    const placed = imported.map((file) => {
+    const inImportOrder = imported.map((file) => {
       let position = Number.POSITIVE_INFINITY;
       for (const moduleId of stylesheetChunks.get(file)!.moduleIds) {
         position = Math.min(position, order.get(moduleId) ?? Number.POSITIVE_INFINITY);
       }
       return { css: cssOf.get(file) ?? [], position };
     });
-    // Unnumbered ones keep the chunk's import order (the sort is stable).
-    placed.sort((a, b) => (a.position === b.position ? 0 : a.position < b.position ? -1 : 1));
+    // Numbered stylesheets take the numbered ones' places in the chunk's
+    // import order (Rolldown's), sorted by where they run. Unnumbered ones
+    // (only a cycle with no entry in the chunk reaches them) keep their place.
+    const numbered = inImportOrder
+      .filter((entry) => Number.isFinite(entry.position))
+      .sort((a, b) => a.position - b.position);
+    let nextNumbered = 0;
+    const placed = inImportOrder.map((entry) =>
+      Number.isFinite(entry.position) ? numbered[nextNumbered++]! : entry,
+    );
     // The chunk's own CSS (stylesheets the group doesn't split, such as
     // virtual ones) is a single file. A stylesheet the chunk runs before any
     // of its own goes ahead of it, and one it runs after them goes after it.
