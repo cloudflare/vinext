@@ -488,10 +488,13 @@ async function runWithConcurrency<T, R>(
  * undefined` if `params` itself is missing or required keys are absent — the
  * caller (prerenderPages / prerenderApp) catches this and surfaces it as a
  * per-route error result.
+ *
+ * `encodeSegment` encodes each param value; the default makes a URL.
  */
 export function buildUrlFromParams(
   pattern: string,
   params: Record<string, string | string[]> | undefined | null,
+  encodeSegment: (value: string) => string = encodeURIComponent,
 ): string {
   if (params === undefined || params === null) {
     throw new Error(
@@ -511,9 +514,9 @@ export function buildUrlFromParams(
       const paramName = part.slice(1, -1);
       const value = params[paramName];
       if (Array.isArray(value)) {
-        result.push(...value.map((s) => encodeURIComponent(s)));
+        result.push(...value.map((s) => encodeSegment(s)));
       } else if (value) {
-        result.push(encodeURIComponent(String(value)));
+        result.push(encodeSegment(String(value)));
       }
     } else if (markerParam || part.startsWith(":")) {
       const paramName = markerParam?.name ?? part.slice(1);
@@ -524,13 +527,22 @@ export function buildUrlFromParams(
             `Check that generateStaticParams (or getStaticPaths) returns an object with a "${paramName}" key.`,
         );
       }
-      result.push(`${markerParam?.marker ?? ""}${encodeURIComponent(String(value))}`);
+      result.push(`${markerParam?.marker ?? ""}${encodeSegment(String(value))}`);
     } else {
       result.push(part);
     }
   }
 
   return "/" + result.join("/");
+}
+
+/**
+ * Escape the path delimiters in a param value, and their encoded forms, so the
+ * value stays one path segment. Next.js names exported files with it.
+ * Ported from Next.js: packages/next/src/shared/lib/router/utils/escape-path-delimiters.ts
+ */
+function escapePathDelimiters(segment: string): string {
+  return segment.replace(/([/#?\\]|%(2f|23|3f|5c))/gi, (char) => encodeURIComponent(char));
 }
 
 function metadataOutputPath(servedUrl: string): string | null {
@@ -1700,6 +1712,12 @@ export async function prerenderApp({
       kind?: "page" | "metadata" | "route";
       metadataRouteSegments?: string[];
       urlPath: string;
+      /**
+       * A Route Handler's decoded path, which names its export file. Next.js
+       * keeps the encoded path for the request and the decoded one for the
+       * file (build/static-paths/app.ts and export/index.ts).
+       */
+      outputUrlPath?: string;
       /** The file-system route pattern this URL was expanded from (e.g. `/blog/:slug`). */
       routePattern: string;
       prerenderRouteParams: PrerenderRouteParamsPayload | null;
@@ -1901,6 +1919,9 @@ export async function prerenderApp({
             urlsToRender.push({
               kind,
               urlPath,
+              ...(exportsRouteHandler
+                ? { outputUrlPath: buildUrlFromParams(route.pattern, params, escapePathDelimiters) }
+                : {}),
               routePattern: route.pattern,
               prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
               revalidate,
@@ -2037,6 +2058,7 @@ export async function prerenderApp({
       kind,
       metadataRouteSegments,
       urlPath,
+      outputUrlPath,
       routePattern,
       prerenderRouteParams,
       revalidate,
@@ -2100,30 +2122,51 @@ export async function prerenderApp({
           };
         }
 
+        // Match Next.js's export worker: when trailingSlash is enabled, render
+        // the canonical slash form instead of letting the request pipeline
+        // return a 308 that the exporter would misclassify as a failed route.
+        // Keep urlPath unchanged for route and manifest identity. Exported
+        // artifacts are rooted under basePath alongside the client assets so
+        // an ordinary static host can serve the output tree verbatim.
+        // Ported from Next.js: packages/next/src/export/worker.ts
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+        const routeRequestPath =
+          config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
+        const requestPath =
+          config.basePath && routeRequestPath === "/" && !config.trailingSlash
+            ? config.basePath
+            : `${config.basePath ?? ""}${routeRequestPath}`;
+
         if (kind === "route") {
-          // Like a page, request the canonical trailing-slash form.
-          const routeRequestPath =
-            config.trailingSlash && urlPath !== "/" && !urlPath.endsWith("/")
-              ? `${urlPath}/`
-              : urlPath;
-          const request = new Request(
-            `http://localhost${config.basePath ?? ""}${routeRequestPath}`,
-          );
+          const request = new Request(`http://localhost${requestPath}`);
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
-          // Next.js writes the body of a successful or 404 response as is.
-          if (response.status >= 400 && response.status !== 404) {
-            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
+          // Next.js writes the body of a successful or 404 response as is. It
+          // writes nothing for another status, or when the handler used
+          // request data, and fails the build only on a thrown error.
+          // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+          const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
+          if (fatal) {
             await response.body?.cancel();
             return {
               route: routePattern,
               status: "error",
               error: `Route handler returned ${response.status}`,
-              ...(fatal ? { fatal: true as const } : {}),
+              fatal: true,
             };
           }
-          const outputPath = getExportedRouteHandlerOutputPath(urlPath, config.basePath ?? "");
+          if (
+            (response.status >= 400 && response.status !== 404) ||
+            readPrerenderCacheLifeHeader(response.headers)?.revalidate === 0
+          ) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+          const outputPath = getExportedRouteHandlerOutputPath(
+            outputUrlPath ?? urlPath,
+            config.basePath ?? "",
+          );
           const fullPath = path.join(outDir, outputPath);
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
           fs.writeFileSync(fullPath, new Uint8Array(await response.arrayBuffer()));
@@ -2155,20 +2198,6 @@ export async function prerenderApp({
         if (isSpeculative) {
           htmlHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
         }
-        // Match Next.js's export worker: when trailingSlash is enabled, render
-        // the canonical slash form instead of letting the request pipeline
-        // return a 308 that the exporter would misclassify as a failed route.
-        // Keep urlPath unchanged for route and manifest identity. Exported
-        // artifacts are rooted under basePath alongside the client assets so
-        // an ordinary static host can serve the output tree verbatim.
-        // Ported from Next.js: packages/next/src/export/worker.ts
-        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
-        const routeRequestPath =
-          config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
-        const requestPath =
-          config.basePath && routeRequestPath === "/" && !config.trailingSlash
-            ? config.basePath
-            : `${config.basePath ?? ""}${routeRequestPath}`;
         const htmlRequest = new Request(`http://localhost${requestPath}`, {
           headers: htmlHeaders,
         });

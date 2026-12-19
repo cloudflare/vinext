@@ -32,6 +32,7 @@ import {
   type AppRouteHandlerModule,
 } from "./app-route-handler-policy.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
+import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import {
   applyRouteHandlerMiddlewareContext,
   applyRouteHandlerRevalidateHeader,
@@ -619,9 +620,23 @@ async function executeAppRouteHandlerImpl(
     // handler used request data. During CDN probe/admission the adapter still
     // owns fail-closed policy until the completed response is authorized.
     const preserveHandlerPolicy = handlerSetCachePolicy;
-    if (options.bypassSharedCache === true || (responseMustStayPrivate && !preserveHandlerPolicy)) {
+    const applyNeverCache =
+      options.bypassSharedCache === true || (responseMustStayPrivate && !preserveHandlerPolicy);
+    // Like Next.js's exportAppRoute, a static export writes no body for a
+    // handler that used request data. Tell the build through its internal
+    // cache-life channel, which survives a handler's own Cache-Control.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    const markPrerenderDynamic =
+      process.env.VINEXT_PRERENDER === "1" &&
+      Boolean(
+        options.handler.dynamic === "force-dynamic" ||
+        dynamicUsedInHandler ||
+        requestCacheabilityVeto,
+      );
+    if (applyNeverCache || markPrerenderDynamic) {
       const headers = new Headers(finalized.headers);
-      applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+      if (applyNeverCache) applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+      if (markPrerenderDynamic) applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
       finalized = new Response(finalized.body, {
         headers,
         status: finalized.status,
