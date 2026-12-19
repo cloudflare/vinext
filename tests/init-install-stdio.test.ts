@@ -97,9 +97,10 @@ describe("vinext init dependency install output", () => {
     expect(text).toContain("pnpm approve-builds");
   });
 
-  it("still throws when a pnpm install fails for another reason", async () => {
+  it("still throws when a pnpm install fails for another reason with builds already ignored", async () => {
     process.env.VINEXT_FAKE_PNPM_FAIL = "1";
 
     await expect(runInit()).rejects.toThrow(/Command failed with exit code 1: pnpm add/);
+    expect(output.join("\n")).not.toContain("vinext init complete!");
   });
 });

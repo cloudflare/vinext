@@ -4,9 +4,13 @@
 // print colors, and installs nothing.
 //
 // With VINEXT_FAKE_PNPM_BLOCK_BUILDS set, it acts like pnpm with
-// strictDepBuilds (the default since pnpm 11): `add` fails because it ignored
-// a build script, and `ignored-builds` lists it afterwards. With
-// VINEXT_FAKE_PNPM_FAIL set, `add` fails for another reason.
+// strictDepBuilds (the default since pnpm 11): `add` writes the dependencies
+// to package.json, then fails because it ignored a build script, and
+// `ignored-builds` lists it afterwards.
+//
+// With VINEXT_FAKE_PNPM_FAIL set, `add` fails before writing package.json (a
+// network or resolution failure), in a project where `ignored-builds`
+// already lists a build ignored by an earlier install.
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 const stat = fs.fstatSync(1);
@@ -21,12 +25,21 @@ fs.appendFileSync(
   }) + "\n",
 );
 
-if (process.env.VINEXT_FAKE_PNPM_BLOCK_BUILDS) {
-  if (args[0] === "add") {
-    process.exitCode = 1;
-  } else if (args[0] === "ignored-builds") {
-    process.stdout.write("Automatically ignored builds during installation:\n  esbuild\n");
+const blockBuilds = Boolean(process.env.VINEXT_FAKE_PNPM_BLOCK_BUILDS);
+const fail = Boolean(process.env.VINEXT_FAKE_PNPM_FAIL);
+
+if (args[0] === "ignored-builds" && (blockBuilds || fail)) {
+  process.stdout.write("Automatically ignored builds during installation:\n  esbuild\n");
+} else if (args[0] === "add" && blockBuilds) {
+  const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8"));
+  const field = args.includes("-D") ? "devDependencies" : "dependencies";
+  pkg[field] ??= {};
+  for (const spec of args.slice(1).filter((arg) => !arg.startsWith("-"))) {
+    const at = spec.lastIndexOf("@");
+    pkg[field][at > 0 ? spec.slice(0, at) : spec] = "1.0.0";
   }
-} else if (process.env.VINEXT_FAKE_PNPM_FAIL && args[0] === "add") {
+  fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+  process.exitCode = 1;
+} else if (args[0] === "add" && fail) {
   process.exitCode = 1;
 }
