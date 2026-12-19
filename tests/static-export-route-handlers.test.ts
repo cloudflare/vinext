@@ -1,0 +1,169 @@
+/**
+ * A static export writes the body of each GET Route Handler that opts into
+ * static generation as a file at the handler's path, as Next.js does, so a
+ * static host serves it. The fixture sets `trailingSlash`, which doesn't add
+ * an index file for a handler. A handler that reads request data writes no
+ * file, as Next.js's exportAppRoute bails out of it.
+ *
+ * Ported from Next.js: test/e2e/app-dir-export/test/utils.ts (`api/json`, `api/txt`)
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir-export/test/utils.ts
+ */
+import fs from "node:fs/promises";
+import path from "node:path";
+import { createBuilder } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import type { PrerenderResult } from "../packages/vinext/src/build/prerender.js";
+import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export");
+const ERROR_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export-route-error");
+const BASE_PATH_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/static-export-route-base-path",
+);
+
+async function build(fixtureDir: string, prefix: string) {
+  const root = await createIsolatedFixture(
+    fixtureDir,
+    prefix,
+    undefined,
+    path.join(FIXTURE_DIR, "node_modules"),
+  );
+  const builder = await createBuilder({
+    root,
+    configFile: false,
+    plugins: [vinext({ appDir: root })],
+    logLevel: "silent",
+  });
+  await builder.buildApp();
+  return root;
+}
+
+async function buildAndPrerender(fixtureDir: string, prefix: string) {
+  const root = await build(fixtureDir, prefix);
+  return { root, result: await runPrerender({ root }) };
+}
+
+describe("static export: Route Handlers", () => {
+  let root = "";
+  let result: PrerenderResult | null = null;
+
+  beforeAll(async () => {
+    ({ root, result } = await buildAndPrerender(
+      FIXTURE_DIR,
+      "vinext-static-export-route-handlers-",
+    ));
+  }, 240_000);
+
+  afterAll(async () => {
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const read = (file: string) => fs.readFile(path.join(root, "dist/client", file), "utf8");
+
+  it('writes a dynamic = "force-static" handler', async () => {
+    expect(JSON.parse(await read("api/json"))).toEqual({ answer: 42 });
+  });
+
+  it("writes a revalidate = false handler", async () => {
+    expect(await read("api/txt")).toBe("this is plain text");
+  });
+
+  it("writes each generated param of a dynamic handler", async () => {
+    expect(JSON.parse(await read("api/items/first"))).toEqual({ id: "first" });
+    expect(JSON.parse(await read("api/items/second"))).toEqual({ id: "second" });
+  });
+
+  // Next.js names the file with the decoded param, keeping a `/` in the value
+  // escaped, since a static host decodes the URL before it looks up the file.
+  it("names a generated param's file with the decoded value", async () => {
+    expect(JSON.parse(await read("api/items/with space"))).toEqual({ id: "with space" });
+    expect(JSON.parse(await read("api/items/a%2Fb"))).toEqual({ id: "a/b" });
+  });
+
+  it("skips a handler's 500 without reading its body", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/error-status"))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === "/api/error-status")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
+
+  it.each([
+    "/api/request-headers",
+    // Reads a header, then redirects.
+    "/api/redirect-after-headers",
+    // Reads a header only when its body stream is pulled.
+    "/api/stream-headers",
+  ])("writes no file for %s, which reads request data", async (route) => {
+    await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
+
+  it("writes no trailing-slash index file for a handler", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/json/index.html"))).rejects.toThrow();
+  });
+
+  it("reports the handlers as rendered", () => {
+    const rendered = result?.routes.filter(
+      (route) => route.status === "rendered" && route.router === "route",
+    );
+    expect(rendered?.map((route) => ("path" in route && route.path) || route.route).sort()).toEqual(
+      [
+        "/api/items/a%2Fb",
+        "/api/items/first",
+        "/api/items/second",
+        "/api/items/with%20space",
+        "/api/json",
+        "/api/txt",
+      ],
+    );
+  });
+});
+
+describe("static export: a Route Handler that throws", () => {
+  let root = "";
+
+  afterAll(async () => {
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("fails the export", async () => {
+    root = await build(ERROR_FIXTURE_DIR, "vinext-static-export-route-error-");
+    await expect(runPrerender({ root })).rejects.toThrow("/api/throws");
+    await expect(fs.access(path.join(root, "dist/client/api/throws"))).rejects.toThrow();
+  }, 240_000);
+});
+
+describe("static export: root Route Handler under basePath", () => {
+  let root = "";
+  let result: PrerenderResult | null = null;
+
+  beforeAll(async () => {
+    ({ root, result } = await buildAndPrerender(
+      BASE_PATH_FIXTURE_DIR,
+      "vinext-static-export-route-base-path-",
+    ));
+  }, 240_000);
+
+  afterAll(async () => {
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  // Without trailingSlash, the basePath root is requested as `/docs`, as a
+  // page is, so the handler runs instead of the trailing-slash redirect.
+  it("writes the handler's body, not a redirect", async () => {
+    expect(await fs.readFile(path.join(root, "dist/client/docs/index"), "utf8")).toBe(
+      "root route handler",
+    );
+    expect(result?.routes.find((route) => route.route === "/")).toMatchObject({
+      status: "rendered",
+      router: "route",
+    });
+  });
+});
