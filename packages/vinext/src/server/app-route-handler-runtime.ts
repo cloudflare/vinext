@@ -147,6 +147,30 @@ type TrackedAppRouteRequest = {
   didAccessDynamicRequest(): boolean;
 };
 
+// The request reads tracked as dynamic in "auto" and "force-dynamic" modes,
+// and whether Next.js's proxyNextRequest() tracks them too (ip/geo are
+// vinext-only, and Next.js does not track bytes). nextUrl and clone are
+// wrapped separately.
+type TrackedRequestRead<T> = T extends `request.${infer K}` ? Exclude<K, "cf"> : never;
+const TRACKED_REQUEST_READS: ReadonlyArray<
+  readonly [key: TrackedRequestRead<RequestDynamicAccess>, trackedByNext: boolean]
+> = [
+  ["headers", true],
+  ["cookies", true],
+  ["url", true],
+  ["body", true],
+  ["blob", true],
+  ["json", true],
+  ["text", true],
+  ["arrayBuffer", true],
+  ["formData", true],
+  ["ip", false],
+  ["geo", false],
+  ["bytes", false],
+];
+
+const NODE_INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+
 function bindMethodIfNeeded<T>(value: T, target: object): T {
   return typeof value === "function" ? (value.bind(target) as T) : value;
 }
@@ -452,6 +476,92 @@ export function createTrackedAppRouteRequest(
     return new Proxy(nextUrl, nextUrlHandler);
   };
 
+  /**
+   * Tracks the dynamic reads of `request` with own accessors on it, which
+   * resolve the original property from its prototype chain on each read.
+   * Returns false, changing nothing, when a property can't be redefined.
+   */
+  const trackRequestReads = (
+    request: NextRequest,
+    cloneTrackedRequest: () => NextRequest,
+    isOwnRead: () => boolean,
+    runOwn: <T>(read: () => T) => T,
+  ): boolean => {
+    const keys: PropertyKey[] = [
+      "nextUrl",
+      "clone",
+      NODE_INSPECT_CUSTOM,
+      ...TRACKED_REQUEST_READS.map(([key]) => key),
+    ];
+    if (!Reflect.isExtensible(request)) return false;
+    const ownOriginals = new Map<PropertyKey, PropertyDescriptor>();
+    for (const key of keys) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(request, key);
+      if (descriptor?.configurable === false) return false;
+      if (descriptor !== undefined) ownOriginals.set(key, descriptor);
+    }
+
+    const prototype = Reflect.getPrototypeOf(request);
+    const getOriginal = (key: PropertyKey): PropertyDescriptor | undefined =>
+      ownOriginals.get(key) ??
+      (prototype === null ? undefined : getResolvedPropertyDescriptor(prototype, key));
+    const readOriginal = (key: PropertyKey): unknown => {
+      const descriptor = getOriginal(key);
+      if (descriptor?.get === undefined) return descriptor?.value;
+      return runOwn(() => descriptor.get?.call(request));
+    };
+    const bindOriginal = (value: unknown): unknown => {
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => runOwn(() => Reflect.apply(value, request, args));
+    };
+    const defineTracked = (key: PropertyKey, read: () => unknown): void => {
+      const original = getOriginal(key);
+      let set: ((value: unknown) => void) | undefined;
+      if (original?.get === undefined && original?.set === undefined) {
+        // Assigning over a method, as on a plain request, replaces what is read.
+        set = (value) => {
+          ownOriginals.set(key, { configurable: true, enumerable: true, value, writable: true });
+        };
+      } else if (original.set !== undefined) {
+        set = (value) => {
+          original.set?.call(request, value);
+        };
+      }
+      Object.defineProperty(request, key, {
+        configurable: true,
+        // Prototype members stay out of Object.keys() and spreads.
+        enumerable: ownOriginals.get(key)?.enumerable ?? false,
+        get: () => (isOwnRead() ? readOriginal(key) : read()),
+        set,
+      });
+    };
+
+    let trackedNextUrl: NextURL | null = null;
+    defineTracked("nextUrl", () => {
+      trackedNextUrl ??= wrapNextUrl(readOriginal("nextUrl") as NextURL);
+      return trackedNextUrl;
+    });
+    defineTracked("clone", () => cloneTrackedRequest);
+    for (const [key, trackedByNext] of TRACKED_REQUEST_READS) {
+      defineTracked(key, () => {
+        markDynamicAccess(`request.${key}`, trackedByNext);
+        return bindOriginal(readOriginal(key));
+      });
+    }
+    // Node's console.log() unwraps a Proxy, so logging the request did not
+    // count as reading it. Keep it that way for the getters it calls.
+    const inspect = getOriginal(NODE_INSPECT_CUSTOM)?.value;
+    if (typeof inspect === "function") {
+      Object.defineProperty(request, NODE_INSPECT_CUSTOM, {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: bindOriginal(inspect),
+      });
+    }
+    return true;
+  };
+
   const wrapRequest = (rawInput: Request): NextRequest => {
     // App Router route handlers only run for in-basePath requests — the
     // routing layer strips the basePath prefix before invoking them. Re-add
@@ -528,7 +638,7 @@ export function createTrackedAppRouteRequest(
           enumerable: originalCfDescriptor?.enumerable ?? false,
           get: controlledCfGetter,
         });
-      } else if (originalCfDescriptor?.configurable !== false) {
+      } else if (Reflect.getOwnPropertyDescriptor(nextRequest, "cf")?.configurable !== false) {
         Object.defineProperty(nextRequest, "cf", {
           configurable: true,
           enumerable: originalCfDescriptor?.enumerable ?? false,
@@ -536,8 +646,21 @@ export function createTrackedAppRouteRequest(
         });
       }
     }
+    // While a getter or method of the request itself runs (NextRequest's `ip`
+    // reads `this.headers`), its own reads of tracked properties are not
+    // route handler reads, so they skip tracking, as they did when they ran on
+    // the unproxied target.
+    let ownReadDepth = 0;
+    const runOwn = <T>(read: () => T): T => {
+      ownReadDepth += 1;
+      try {
+        return read();
+      } finally {
+        ownReadDepth -= 1;
+      }
+    };
     const cloneTrackedRequest = (): NextRequest => {
-      const cloned = nextRequest.clone();
+      const cloned = runOwn(() => nextRequest.clone());
       if (hasCfMetadata) {
         Object.defineProperty(
           cloned,
@@ -551,6 +674,20 @@ export function createTrackedAppRouteRequest(
       }
       return wrapRequest(cloned);
     };
+
+    // "auto" and "force-dynamic" only observe reads, so the handler gets the
+    // request itself with tracking accessors on it. A Proxy has none of the
+    // internal state of a Request, so `new Request(request, init)` and
+    // `fetch(request)`, which fetch-router libraries do, throw for it on Node
+    // and turn its URL into "[object Request]" on Workers. Like on Next.js's
+    // edge runtime, those reads of internal state are not tracked.
+    if (
+      (requestMode === "auto" || requestMode === "force-dynamic") &&
+      trackRequestReads(nextRequest, cloneTrackedRequest, () => ownReadDepth > 0, runOwn)
+    ) {
+      return nextRequest;
+    }
+
     let proxiedNextUrl: NextURL | null = null;
     let forceStaticNextUrl: NextURL | null = null;
     let requireStaticNextUrl: NextURL | null = null;

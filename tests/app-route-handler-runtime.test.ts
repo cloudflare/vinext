@@ -324,11 +324,19 @@ describe("app route handler runtime helpers", () => {
       value: { country: "AU", city: "Sydney" },
       enumerable: true,
     });
-    const tracked = createTrackedAppRouteRequest(request);
+    const accesses: string[] = [];
+    const tracked = createTrackedAppRouteRequest(request, {
+      onDynamicAccess(access) {
+        accesses.push(access);
+      },
+    });
 
     expect(tracked.request.ip).toBe("203.0.113.10");
     expect(tracked.request.geo).toEqual({ country: "AU", city: "Sydney" });
     expect(tracked.didAccessDynamicRequest()).toBe(true);
+    // The getters' own read of request.headers is not the handler's, so it is
+    // not tracked (or rejected inside a cache scope); their read of cf is.
+    expect(accesses).toEqual(["request.ip", "request.cf", "request.geo", "request.cf"]);
   });
 
   it("treats request.cf as dynamic request state", () => {
@@ -355,9 +363,11 @@ describe("app route handler runtime helpers", () => {
         absentAccesses.push(access);
       },
     });
+    // Without Cloudflare metadata (outside Workers) there is no cf to read,
+    // so reading the absent property is not request data.
     expect(Reflect.get(withoutCf.request, "cf")).toBeUndefined();
-    expect(withoutCf.didAccessDynamicRequest()).toBe(true);
-    expect(absentAccesses).toEqual(["request.cf"]);
+    expect(withoutCf.didAccessDynamicRequest()).toBe(false);
+    expect(absentAccesses).toEqual([]);
 
     const forceStatic = createTrackedAppRouteRequest(createRequest(), {
       requestMode: "force-static",
@@ -436,9 +446,11 @@ describe("app route handler runtime helpers", () => {
 
     for (const withCf of [false, true]) {
       for (const read of reads) {
+        // The handler gets the request itself, so checking whether it has cf
+        // does not read the metadata; reading its value does (see above).
         const tracked = createTrackedAppRouteRequest(createRequest(withCf));
         expect(read(tracked.request)).toBe(withCf);
-        expect(tracked.didAccessDynamicRequest()).toBe(true);
+        expect(tracked.didAccessDynamicRequest()).toBe(false);
 
         const forceStatic = createTrackedAppRouteRequest(createRequest(withCf), {
           requestMode: "force-static",
@@ -456,11 +468,15 @@ describe("app route handler runtime helpers", () => {
 
     const withCf = createTrackedAppRouteRequest(createRequest(true));
     expect(Object.keys(withCf.request)).toContain("cf");
+    expect(withCf.didAccessDynamicRequest()).toBe(false);
+    expect(Object.fromEntries(Object.entries(withCf.request))).toHaveProperty("cf", {
+      country: "AU",
+    });
     expect(withCf.didAccessDynamicRequest()).toBe(true);
 
     const withoutCf = createTrackedAppRouteRequest(createRequest(false));
     expect(Object.keys(withoutCf.request)).not.toContain("cf");
-    expect(withoutCf.didAccessDynamicRequest()).toBe(true);
+    expect(withoutCf.didAccessDynamicRequest()).toBe(false);
 
     const absentDynamicError = createTrackedAppRouteRequest(createRequest(false), {
       requestMode: "error",
@@ -622,8 +638,10 @@ describe("app route handler runtime helpers", () => {
       });
       const tracked = createTrackedAppRouteRequest(request);
 
+      // The wrapper runs on the tracked request itself, so only what it reads
+      // through it is tracked, and the method is not request data.
       expect(tracked.request.method).toBe("GET");
-      expect(tracked.didAccessDynamicRequest()).toBe(true);
+      expect(tracked.didAccessDynamicRequest()).toBe(false);
     } finally {
       if (originalMethod) Object.defineProperty(Request.prototype, "method", originalMethod);
     }
@@ -703,7 +721,7 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
-  it("preserves request.cf data descriptors while tracking access", () => {
+  it("exposes request.cf through a tracking getter", () => {
     const request = new Request("https://example.com/demo");
     const cf = { country: "AU" };
     Object.defineProperty(request, "cf", {
@@ -713,11 +731,14 @@ describe("app route handler runtime helpers", () => {
     });
     const tracked = createTrackedAppRouteRequest(request);
 
-    expect(Object.getOwnPropertyDescriptor(tracked.request, "cf")?.value).toBe(cf);
+    const descriptor = Object.getOwnPropertyDescriptor(tracked.request, "cf");
+    expect(descriptor).toMatchObject({ configurable: true, enumerable: true });
+    expect(tracked.didAccessDynamicRequest()).toBe(false);
+    expect(descriptor?.get?.call(tracked.request)).toBe(cf);
     expect(tracked.didAccessDynamicRequest()).toBe(true);
   });
 
-  it("applies partial request.cf descriptor updates to the visible data property", () => {
+  it("keeps request.cf tracked after partial descriptor updates", () => {
     const cf = { country: "AU" };
     const createTracked = (requestMode: "auto" | "error" = "auto") => {
       const request = new Request("https://example.com/demo");
@@ -732,19 +753,14 @@ describe("app route handler runtime helpers", () => {
       });
     };
 
-    const writable = createTracked();
-    Object.defineProperty(writable.request, "cf", { writable: true });
-    expect(Object.getOwnPropertyDescriptor(writable.request, "cf")).toMatchObject({
-      value: cf,
-      writable: true,
-    });
-
     const locked = createTracked();
     Object.defineProperty(locked.request, "cf", { configurable: false });
     expect(Object.getOwnPropertyDescriptor(locked.request, "cf")).toMatchObject({
       configurable: false,
-      value: cf,
     });
+    expect(locked.didAccessDynamicRequest()).toBe(false);
+    expect(Reflect.get(locked.request, "cf")).toBe(cf);
+    expect(locked.didAccessDynamicRequest()).toBe(true);
 
     const dynamicError = createTracked("error");
     expect(() => Object.defineProperty(dynamicError.request, "cf", { writable: true })).toThrow(
@@ -927,6 +943,54 @@ describe("app route handler runtime helpers", () => {
     expect(tracked.request.clone().headers.get("content-type")).toBe("application/json");
     await expect(tracked.request.json()).resolves.toEqual({ ok: true });
     expect(accesses).toEqual(["request.headers", "request.json"]);
+  });
+
+  it("hands auto and force-dynamic route handlers a request that new Request() can re-wrap", async () => {
+    const { inspect, types } = await import("node:util");
+    for (const requestMode of ["auto", "force-dynamic"] as const) {
+      const accesses: string[] = [];
+      const createTracked = () =>
+        createTrackedAppRouteRequest(
+          new Request("https://example.com/demo?x=1", { method: "POST", body: "payload" }),
+          {
+            requestMode,
+            onDynamicAccess(access) {
+              accesses.push(access);
+            },
+          },
+        );
+
+      const tracked = createTracked();
+      expect(types.isProxy(tracked.request)).toBe(false);
+      expect(tracked.request).toBeInstanceOf(NextRequest);
+      expect(Object.keys(tracked.request)).not.toContain("headers");
+      // What fetch-router libraries (oRPC's BodyLimitPlugin, Hono adapters) do.
+      const rewrapped = new Request(tracked.request, {
+        body: tracked.request.body,
+        duplex: "half",
+      } as RequestInit);
+      expect(rewrapped.url).toBe("https://example.com/demo?x=1");
+      expect(rewrapped.method).toBe("POST");
+      await expect(rewrapped.text()).resolves.toBe("payload");
+      expect(accesses).toEqual(["request.body"]);
+
+      const clone = createTracked().request.clone();
+      expect(types.isProxy(clone)).toBe(false);
+      await expect(new Request(clone).text()).resolves.toBe("payload");
+
+      const nextRequest = new NextRequest(createTracked().request);
+      expect(nextRequest.nextUrl.searchParams.get("x")).toBe("1");
+
+      // Node's console.log() unwrapped the Proxy, so logging is not a read.
+      const logged = createTracked();
+      expect(inspect(logged.request)).toContain("https://example.com/demo?x=1");
+      expect(logged.didAccessDynamicRequest()).toBe(false);
+
+      const patched = createTracked();
+      patched.request.text = async () => "patched";
+      await expect(patched.request.text()).resolves.toBe("patched");
+      expect(patched.didAccessDynamicRequest()).toBe(true);
+    }
   });
 
   it("remembers known dynamic app routes for the process lifetime", () => {
