@@ -233,6 +233,7 @@ import { fromFetchRequestMethod, toFetchRequestMethod } from "./server/fetch-for
 import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
+import { attachNodeStaticFileHost, type NodeStaticFileHost } from "./server/static-file-signal.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
@@ -7853,6 +7854,25 @@ export const loadServerActionClient = ${
             return false;
           };
 
+          // @vitejs/plugin-rsc's dev handler writes the App entry's response
+          // as is. Let the entry serve the public file a rewrite reaches from
+          // public/, as `vinext start` serves it from the build output.
+          // Cloudflare and Nitro serve the entry themselves.
+          const publicDir = server.config.publicDir;
+          if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin && publicDir) {
+            let publicFileHost: Promise<NodeStaticFileHost> | undefined;
+            const staticFileHost: NodeStaticFileHost = async (req, res, file) => {
+              publicFileHost ??= import("./server/prod-server.js").then(
+                ({ createNodeStaticFileHost }) => createNodeStaticFileHost(publicDir),
+              );
+              return (await publicFileHost)(req, res, file);
+            };
+            server.middlewares.use((req, _res, next) => {
+              attachNodeStaticFileHost(req, staticFileHost);
+              next();
+            });
+          }
+
           // Environments are ready in this post-configure hook. Initialize before
           // the first Pages request starts tracing, including in hybrid apps.
           // App instrumentation must share the request handler's RSC runner for
@@ -10132,12 +10152,29 @@ export const loadServerActionClient = ${
         if (hasAppDir) {
           // plugin-rsc serves the hybrid build; let its memory cache read the
           // prerendered Pages routes, as `vinext start` does.
-          if (!hasPagesDir) return;
-          // The prerender writes its manifest and pages to <build.outDir>/server
-          // whatever `rscOutDir` says (build/run-prerender.ts).
-          const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
-          installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
-          return;
+          if (hasPagesDir) {
+            // The prerender writes its manifest and pages to <build.outDir>/server
+            // whatever `rscOutDir` says (build/run-prerender.ts).
+            const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
+            installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
+          }
+          // plugin-rsc's preview handler writes the App entry's response as
+          // is. Serve the public file a rewrite reaches from the client build
+          // output, as `vinext start` serves it.
+          const { createNodeStaticFileHost } = await import("./server/prod-server.js");
+          const staticFileHost = await createNodeStaticFileHost(
+            path.resolve(
+              root,
+              environments.client?.build.outDir ?? path.join(build.outDir, "client"),
+            ),
+            { cache: true },
+          );
+          return () => {
+            server.middlewares.use((req, _res, next) => {
+              attachNodeStaticFileHost(req, staticFileHost);
+              next();
+            });
+          };
         }
         const { createPagesPreviewHandler } = await import("./server/prod-server.js");
         const handler = await createPagesPreviewHandler({
