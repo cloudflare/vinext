@@ -199,6 +199,21 @@ async function fontStylesheetOrder(baseUrl: string) {
 const FONT_ORDER = ["rootFont", "layoutFont", "zFont", "aFont", "pageFont", "lazyFont"];
 const EXPECTED_FONT_STYLESHEET_ORDER = { document: FONT_ORDER, payload: FONT_ORDER };
 
+// `/g`'s page has a font call whose options vinext can only read at runtime,
+// then one it reads statically, and both set `--font-mixed`. Its inline rules
+// follow linked stylesheets in the document, so both calls stay inline, in
+// call order, and the later one's rule still wins the cascade.
+async function mixedOwnerFonts(baseUrl: string) {
+  const families = (css: string) => css.match(/\b(?:runtime|static)Font\b/g) ?? [];
+  const html = await (await fetch(`${baseUrl}/g`)).text();
+  expect(html).toContain("Page G");
+  const { inline, hrefs } = await documentCss(baseUrl, html);
+  const linked = await Promise.all(hrefs.map((href) => stylesheet(baseUrl, href)));
+  return { inline: [...new Set(families(inline))], linked: linked.flatMap(families) };
+}
+
+const EXPECTED_MIXED_OWNER_FONTS = { inline: ["runtimeFont", "staticFont"], linked: [] };
+
 const EXPECTED_FONT_CSS_REFERENCES = {
   sharedVariableOnRoot: ["rootFont"],
   fontFaceInDocument: 0,
@@ -314,6 +329,10 @@ describe("App Router next/font is scoped to the requested route (production)", (
     expect(await fontStylesheetOrder(baseUrl)).toEqual(EXPECTED_FONT_STYLESHEET_ORDER);
   });
 
+  it("keeps a module's font calls in call order when one is read only at runtime", async () => {
+    expect(await mixedOwnerFonts(baseUrl)).toEqual(EXPECTED_MIXED_OWNER_FONTS);
+  });
+
   it("preloads the font files its linked CSS loads, byte-identical ones included", async () => {
     const files = await cssFontFiles(baseUrl, "/c");
     expect(files.filter(({ status, preloaded }) => status !== 200 || !preloaded)).toEqual([]);
@@ -354,6 +373,10 @@ describe("App Router next/font is scoped to the requested route (dev)", () => {
 
   it("links a route's font stylesheets in the order its modules import them", async () => {
     expect(await fontStylesheetOrder(baseUrl)).toEqual(EXPECTED_FONT_STYLESHEET_ORDER);
+  });
+
+  it("keeps a module's font calls in call order when one is read only at runtime", async () => {
+    expect(await mixedOwnerFonts(baseUrl)).toEqual(EXPECTED_MIXED_OWNER_FONTS);
   });
 });
 
