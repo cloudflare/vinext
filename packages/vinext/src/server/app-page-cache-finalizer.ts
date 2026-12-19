@@ -58,6 +58,12 @@ type BuildAppPageCacheRenderObservation = (input: {
 
 type FinalizeAppPageCacheabilityEvaluationOptions = {
   capturedDynamicUsageBeforeContextCleanup?: () => boolean;
+  /**
+   * Whether the render reported an error that fails it (see the RSC error
+   * tracker's `getCapturedRenderError`). Read once the render is complete.
+   * As in Next.js, such a render is never stored, and any previous entry stays.
+   */
+  hasCapturedRenderError?: () => boolean;
   consumeDynamicUsage: () => boolean;
   consumeRenderObservationState?: () => AppPageRenderObservationState;
   getPageTags: () => string[];
@@ -93,6 +99,8 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   createRscRenderObservation: BuildAppPageCacheRenderObservation;
   getPageTags: () => string[];
   getRequestCacheLife?: () => AppPageRequestCacheLife | null;
+  /** See FinalizeAppPageCacheabilityEvaluationOptions. */
+  hasCapturedRenderError?: () => boolean;
   isrDebug?: AppPageDebugLogger;
   isrHtmlKey: (pathname: string) => string;
   isrRscKey: AppPageRscCacheKeyBuilder;
@@ -130,6 +138,8 @@ type ScheduleAppPageRscCacheWriteOptions = {
   dynamicUsedDuringBuild: boolean;
   getPageTags: () => string[];
   getRequestCacheLife?: () => AppPageRequestCacheLife | null;
+  /** See FinalizeAppPageCacheabilityEvaluationOptions. */
+  hasCapturedRenderError?: () => boolean;
   isrDebug?: AppPageDebugLogger;
   isrHtmlKey?: (pathname: string) => string;
   isrRscKey: AppPageRscCacheKeyBuilder;
@@ -331,6 +341,8 @@ function finalizeEvaluatedAppPageResponse(
       };
     } else if (options.isStaticEligible === false) {
       ineligible = { cacheable: false, reason: "route is not statically generated" };
+    } else if (options.hasCapturedRenderError?.() === true) {
+      ineligible = { cacheable: false, reason: "render reported an error" };
     } else if (
       response.headers.has("set-cookie") ||
       hasExplicitNonCacheableResponsePolicy(response.headers)
@@ -440,6 +452,13 @@ export function finalizeAppPageHtmlCacheResponse(
         options.consumeDynamicUsage()
       ) {
         options.isrDebug?.("HTML cache write skipped (dynamic usage during render)", htmlKey);
+        return;
+      }
+
+      // The document and the Flight payload are both complete, so the render
+      // has reported every error by now.
+      if (options.hasCapturedRenderError?.() === true) {
+        options.isrDebug?.("HTML cache write skipped (render error)", htmlKey);
         return;
       }
 
@@ -595,6 +614,12 @@ export function scheduleAppPageRscCacheWrite(
 
       if (options.consumeDynamicUsage()) {
         options.isrDebug?.("RSC cache write skipped (dynamic usage during render)", rscKey);
+        return;
+      }
+
+      // The payload is complete, so the render has reported every error.
+      if (options.hasCapturedRenderError?.() === true) {
+        options.isrDebug?.("RSC cache write skipped (render error)", rscKey);
         return;
       }
 

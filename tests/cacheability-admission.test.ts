@@ -1420,6 +1420,46 @@ describe("single-request cacheability admission", () => {
     await expect(response.text()).resolves.toBe("static");
   });
 
+  // Next.js's static generation answers a render that reported an error with a
+  // 500 it never stores (app-render.tsx, prerenderToStream's digestErrorsMap).
+  // A streamed render only knows once its body is complete.
+  it.each([
+    { name: "reported no error", hasCapturedRenderError: false, admitted: true },
+    { name: "reported an error", hasCapturedRenderError: true, admitted: false },
+  ])(
+    "admits a rendered App page only when its render $name",
+    async ({ hasCapturedRenderError, admitted }) => {
+      const { raw } = staticManifestRoute();
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        request,
+        raw,
+        "build-a",
+      );
+      cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+      let renderErrorReported = false;
+      const rendered = runWithExecutionContext(context, () =>
+        finalizeAppPageCacheabilityEvaluationResponse(new Response("shell"), {
+          consumeDynamicUsage: () => false,
+          consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+          getPageTags: () => ["/page"],
+          hasCapturedRenderError: () => renderErrorReported,
+          isStaticEligible: true,
+          revalidateSeconds: 60,
+        }),
+      );
+      // The error is reported while the body streams, after the shell.
+      renderErrorReported = hasCapturedRenderError;
+
+      const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+      expect(response.headers.get("Cache-Control")).toContain(
+        admitted ? "s-maxage=60" : "no-store",
+      );
+      await expect(response.text()).resolves.toBe("shell");
+    },
+  );
+
   // An ISR replay carries the stored render's stale time, never the pending
   // marker its live stream committed before cacheLife settled.
   it.each([

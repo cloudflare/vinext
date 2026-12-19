@@ -754,6 +754,9 @@ async function renderAppPageLifecycleImpl(
     if (renderSpan) recordAppPageRenderError(renderSpan, error);
     return baseOnError(error, requestInfo, errorContext);
   });
+  // A render that reported an error is never stored, as in Next.js, where
+  // the static generation that populates the cache answers it with a 500.
+  const hasCapturedRenderError = (): boolean => rscErrorTracker.getCapturedRenderError() !== null;
   // Defensive wrap for standalone callers. In the normal dispatch path this is
   // a no-op since dispatchAppPage already activated dedupe. Note that
   // renderToReadableStream returns synchronously — the actual fetch calls
@@ -1152,6 +1155,7 @@ async function renderAppPageLifecycleImpl(
       getRequestCacheLife() {
         return readRequestCacheLifeForCachePolicy(options);
       },
+      hasCapturedRenderError,
       isrDebug: options.isrDebug,
       isrHtmlKey: options.isrHtmlKey,
       isrRscKey: options.isrRscKey,
@@ -1287,6 +1291,7 @@ async function renderAppPageLifecycleImpl(
       getRequestCacheLife() {
         return readRequestCacheLifeForCachePolicy(options);
       },
+      hasCapturedRenderError,
       headers: write.headers,
       isrDebug: options.isrDebug,
       isrHtmlKey: options.isrHtmlKey,
@@ -1845,6 +1850,7 @@ async function renderAppPageLifecycleImpl(
     getRequestCacheLife() {
       return readRequestCacheLifeForCachePolicy(options);
     },
+    hasCapturedRenderError,
     expireSeconds,
     isStaticEligible: options.isStaticEligible,
     resolveStoredStatus: resolveStaticGenerationStatus,

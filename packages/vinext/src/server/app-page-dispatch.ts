@@ -1415,6 +1415,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               isForceStatic: revalidationDynamicConfig === "force-static",
             });
             options.clearRequestContext();
+            // As in Next.js's static generation, a render that reported an
+            // error fails the regeneration, which keeps the previous entry.
+            const renderError = rscErrorTracker.getCapturedRenderError();
+            if (renderError !== null) throw renderError.thrownValue;
             return {
               headers: rendered.headers,
               html: rendered.html,

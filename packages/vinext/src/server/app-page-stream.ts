@@ -11,6 +11,7 @@ import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
+import { getDigestForWellKnownError } from "./app-rsc-errors.js";
 import { isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 
@@ -317,6 +318,16 @@ type AppPageCaughtShellErrorDocument = {
 type AppPageRscErrorTracker = {
   getCapturedError: () => unknown;
   /**
+   * The first error that fails the render, which Next.js's static generation
+   * turns into a 500 that is never stored: any error the RSC render reports,
+   * other than a cancellation or a control-flow signal (a redirect, an HTTP
+   * access fallback, a bail-out to client rendering, dynamic server usage).
+   * A boundary that catches it in the document doesn't change that.
+   * Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
+   * (`renderErrorsByDigest`), read by app-render.tsx's prerenderToStream.
+   */
+  getCapturedRenderError: () => { thrownValue: unknown } | null;
+  /**
    * Returns the first NEXT_REDIRECT or NEXT_HTTP_ERROR_FALLBACK error captured
    * during the RSC render, if any. Whether it set the render's status depends
    * on whether it rejected the document's shell.
@@ -559,6 +570,7 @@ export function createAppPageRscErrorTracker(
 ): AppPageRscErrorTracker {
   let capturedError: unknown = null;
   let capturedSpecialError: unknown = null;
+  let capturedRenderError: { thrownValue: unknown } | null = null;
   const capturedErrors = new Set<unknown>();
   const capturedDigests = new Set<string>();
   const staticGenerationErrors = new Set<unknown>();
@@ -568,6 +580,9 @@ export function createAppPageRscErrorTracker(
   return {
     getCapturedError() {
       return capturedError;
+    },
+    getCapturedRenderError() {
+      return capturedRenderError;
     },
     getCapturedSpecialError() {
       return capturedSpecialError;
@@ -606,6 +621,13 @@ export function createAppPageRscErrorTracker(
       } else {
         capturedError = error;
         capturedErrors.add(error);
+      }
+      if (
+        capturedRenderError === null &&
+        !isAppRenderAbortError(error) &&
+        getDigestForWellKnownError(error) === undefined
+      ) {
+        capturedRenderError = { thrownValue: error };
       }
       const result = baseOnError(error, requestInfo, errorContext);
       const digest = typeof result === "string" ? result : getNextErrorDigest(error);
