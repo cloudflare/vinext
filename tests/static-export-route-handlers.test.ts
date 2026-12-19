@@ -91,6 +91,14 @@ describe("static export: Route Handlers", () => {
     expect(JSON.parse(await read("api/aliased/first"))).toEqual({ id: "first" });
   });
 
+  it("leaves out an Edge runtime handler", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/edge"))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === "/api/edge")).toMatchObject({
+      status: "skipped",
+      reason: "api",
+    });
+  });
+
   it("leaves out a handler whose dynamicParams the build can't read", async () => {
     await expect(fs.access(path.join(root, "dist/client/api/reexported/first"))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === "/api/reexported/:id")).toMatchObject({
