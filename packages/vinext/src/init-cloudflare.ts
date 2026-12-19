@@ -2220,7 +2220,8 @@ const LEGACY_PAGES_WORKER_OUT_DIR_WARNING = [
   "Your Vite config does not build the Cloudflare Worker to dist/server, where the",
   "   generated start and deploy scripts read its wrangler.json. Point their --config at",
   '   the wrangler.json the build writes, or use cloudflare({ viteEnvironment: { name: "ssr" } })',
-  '   with environments.ssr.build.outDir set to "dist/server".',
+  "   with an environments.ssr.build.outDir that reaches this package's dist/server",
+  '   (Vite resolves it against the config\'s root, so with root: "src" that is "../dist/server").',
 ];
 
 /** Computed or spread keys hide which properties an object literal really sets. */

@@ -1044,7 +1044,11 @@ export default {
       expectValidConfig(output);
       expect(output).toContain("cloudflare()");
       expect(output).not.toContain("viteEnvironment");
-      expect(warnings.join("\n")).toContain("does not build the Cloudflare Worker to dist/server");
+      const warning = warnings.join("\n");
+      expect(warning).toContain("does not build the Cloudflare Worker to dist/server");
+      // The advice must not repeat the outDir that root moves elsewhere.
+      expect(warning).toContain("resolves it against the config's root");
+      expect(warning).toContain('"../dist/server"');
     });
 
     it("pins the Worker when root names the package directory", () => {
