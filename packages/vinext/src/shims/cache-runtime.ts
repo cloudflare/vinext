@@ -67,6 +67,7 @@ import { getDevHmrGeneration } from "./internal/dev-hmr-generation.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
 import {
   createPprFallbackShellSuspensePromise,
+  getPprFallbackShellState,
   trackPprFallbackShellCacheTask,
 } from "./ppr-fallback-shell.js";
 import {
@@ -107,6 +108,97 @@ export function replayCachedFunction(fn: object, args: CacheFlightArguments): Pr
 
 /** Threshold below which expire is considered "dynamic" (5 minutes in seconds). */
 const DYNAMIC_EXPIRE = 300;
+
+/**
+ * Stale time (seconds) below which an entry is not worth prefetching, so it is
+ * excluded from every prerender.
+ *
+ * Ported from Next.js: packages/next/src/server/use-cache/constants.ts
+ * (`MIN_PREFETCHABLE_STALE`).
+ */
+const MIN_PREFETCHABLE_STALE = 30;
+
+/**
+ * Like Next.js (use-cache-wrapper.ts, `stale < MIN_PREFETCHABLE_STALE` sends
+ * `prerender` and `prerender-runtime` to a dynamic hanging promise), an
+ * outermost entry whose stale time is below `MIN_PREFETCHABLE_STALE` is left
+ * out of static and runtime prerenders alike: it is a dynamic hole, and the
+ * route is not fully static. Only Cache Components renders have these work
+ * units; an enclosing cache runs in a `cache` work unit and takes the short
+ * stale into its own entry instead, which is checked when it is read.
+ *
+ * vinext has no partial shell for such a route, so the entry makes the render
+ * dynamic, like `cookies()`, and suspends in a PPR fallback shell.
+ */
+function excludeUnprefetchableEntry<T>(stale: number | undefined, value: T): T | Promise<T> {
+  if (!isUnprefetchableInRender(stale)) return value;
+  markDynamicUsage();
+  return createPprFallbackShellSuspensePromise<T>('dynamic "use cache"') ?? value;
+}
+
+function isUnprefetchableInRender(stale: number | undefined): boolean {
+  if (stale === undefined || stale >= MIN_PREFETCHABLE_STALE) return false;
+  const workUnitStore = workUnitAsyncStorage.getStore();
+  if (!workUnitStore) return false;
+  switch (workUnitStore.type) {
+    case "prerender":
+    case "prerender-client":
+    case "prerender-runtime":
+    case "request":
+      return true;
+    case "cache":
+    case "private-cache":
+    case "unstable-cache":
+    case "generate-static-params":
+    case "prerender-legacy":
+      return false;
+    default:
+      workUnitStore satisfies never;
+      return false;
+  }
+}
+
+/**
+ * Whether the current render leaves out an entry with this stale time: a PPR
+ * fallback shell suspends on it instead of using it (see
+ * `excludeUnprefetchableEntry`). Like Next.js, which defers a prerender's
+ * entry metadata until the entry passes this check
+ * (`maybePropagateCacheEntryMetadata`, then `propagateCacheEntryMetadata`
+ * after the short-stale early return), an omitted entry's life and tags must
+ * not reach the request: the shell would inherit them. An enclosing cache
+ * scope runs in a `cache` work unit, where nothing is omitted, so it still
+ * collects them.
+ */
+function isOmittedFromRender(stale: number | undefined): boolean {
+  return isUnprefetchableInRender(stale) && getPprFallbackShellState() !== null;
+}
+
+/**
+ * Runs an outermost cache's function for the current render. Next.js stores a
+ * rejected function's errored stream as an entry with the life it resolved,
+ * and leaves it out of prerenders like any other short-stale entry. So a
+ * rejection whose life has `stale < MIN_PREFETCHABLE_STALE` still makes the
+ * render dynamic before it reaches the caller (or suspends in a PPR fallback
+ * shell): a caller that catches it and renders fallback content must not leave
+ * the page static.
+ */
+async function excludeUnprefetchableRejection<R>(
+  run: (onRejected: (life: CacheLifeConfig) => void) => Promise<R>,
+): Promise<R> {
+  let rejectedLife = undefined as CacheLifeConfig | undefined;
+  try {
+    return await run((life) => {
+      rejectedLife = life;
+    });
+  } catch (error) {
+    if (rejectedLife && isUnprefetchableInRender(rejectedLife.stale)) {
+      markDynamicUsage();
+      const suspended = createPprFallbackShellSuspensePromise<R>('dynamic "use cache"');
+      if (suspended) return suspended;
+    }
+    throw error;
+  }
+}
 
 /**
  * Used purely as `cause` for the nested-dynamic cache error: its captured stack
@@ -1090,7 +1182,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // a concrete route's entry or become an unguarded persisted replay.
         // Keep decoded values plus lazy framework suspension for execution;
         // concrete params still follow the normal cache path below.
-        return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
+        const execution = await excludeUnprefetchableRejection((onRejected) =>
+          executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
+        );
+        return excludeUnprefetchableEntry(execution.stale, execution.result);
       }
 
       // "use cache: private" uses per-request in-memory cache. In dev, a miss
@@ -1145,7 +1240,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // preview request would otherwise seed unpublished content into an entry
       // later served to public requests. Mirrors Next.js's `isDraftMode` guard.
       if (!isDevPrivate && (isDev || isDraftModeEnabled())) {
-        return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
+        const execution = await excludeUnprefetchableRejection((onRejected) =>
+          executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
+        );
+        return excludeUnprefetchableEntry(execution.stale, execution.result);
       }
 
       // Shared cache: plain "use cache" in this isolate's memory, "use cache:
@@ -1304,6 +1402,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
         }
       }
+      // A private cache is never left out of a render as a short-stale entry,
+      // including a dev private entry, which is the only private one here.
+      const excludesShortStale = !isDevPrivate;
       // Execute the function and store its result. A background regeneration doesn't
       // propagate: the request already used the stale value, which it passes as staleEntry.
       const generate = async (
@@ -1314,13 +1415,20 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
-        const { result, ctx, effectiveLife, collectedResult } = await runCachedFunctionWithContext(
-          callFn,
-          callArgs,
-          cacheVariant,
-          (value) => serializeCacheResult(value, rsc),
-          devPrivateRequest?.cookies,
-        );
+        const run = (onRejected?: (life: CacheLifeConfig) => void) =>
+          runCachedFunctionWithContext(
+            callFn,
+            callArgs,
+            cacheVariant,
+            (value) => serializeCacheResult(value, rsc),
+            onRejected,
+            devPrivateRequest?.cookies,
+          );
+        // A background regeneration doesn't feed the request that served the stale value.
+        const { result, ctx, effectiveLife, collectedResult } = await (propagate &&
+        excludesShortStale
+          ? excludeUnprefetchableRejection(run)
+          : run());
 
         const rootParamNames =
           ctx.readRootParamNames && ctx.readRootParamNames.size > 0
@@ -1336,7 +1444,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           else aliasRegenerationWrites?.(specificCacheKey);
         }
 
-        if (propagate) {
+        if (propagate && !(excludesShortStale && isOmittedFromRender(effectiveLife.stale))) {
           // Bubble the cache scope's tags up to the surrounding request so the
           // enclosing page / route-handler ISR entry is tagged for on-demand
           // revalidation (issue #1453). `ctx.tags` already includes any nested
@@ -1497,7 +1605,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             life: effectiveLife,
           });
         }
-        return finalResult;
+        // A background regeneration doesn't feed the request that served the stale value.
+        return propagate && excludesShortStale
+          ? excludeUnprefetchableEntry(effectiveLife.stale, finalResult)
+          : finalResult;
       };
 
       if (
@@ -1509,17 +1620,19 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       ) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));
+          // An entry the render leaves out contributes neither tags nor life.
+          const omitted = excludesShortStale && isOmittedFromRender(existing.cacheControl?.stale);
           // Surface the cached entry's tags to the surrounding request so the
           // enclosing page / route-handler ISR entry carries them even on a data
           // cache HIT — otherwise `revalidateTag()` could not evict the rendered
           // output that embeds this cached value (issue #1453).
-          propagateCacheTagsToRequest(existing.value.tags);
+          if (!omitted) propagateCacheTagsToRequest(existing.value.tags);
           const result = await rsc.createFromReadableStream<TResult>(
             uint8ToStream(base64ToUint8(existing.value.data.body)),
             {},
             { preserveServerReferences: true },
           );
-          recordRequestScopedCacheControl(existing.cacheControl);
+          if (!omitted) recordRequestScopedCacheControl(existing.cacheControl);
           const hit = {
             serialized: {
               body: existing.value.data.body,
@@ -1541,7 +1654,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               generate(false, staleEntry, aliasWrites),
             );
           }
-          return result;
+          return excludesShortStale
+            ? excludeUnprefetchableEntry(existing.cacheControl?.stale, result)
+            : result;
         } catch {
           // Corrupted entry, fall through to re-execute
         }
@@ -1718,23 +1833,26 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   args: any[],
   variant: string,
   rsc: RscModule,
+  onRejected?: (life: CacheLifeConfig) => void,
 ): Promise<{
   result: Awaited<ReturnType<T>>;
   cacheable: boolean;
   serialized?: SerializedCacheResult["cacheEntry"];
   ctx: CacheContext;
   effectiveLife: CacheLifeConfig;
+  stale: number | undefined;
 }> {
   const { result, collectedResult, ctx, effectiveLife } = await runCachedFunctionWithContext<
     T,
     SerializedCacheResult<Awaited<ReturnType<T>>> | null
-  >(fn, args, variant, (value) => serializeCacheResult(value, rsc));
+  >(fn, args, variant, (value) => serializeCacheResult(value, rsc), onRejected);
   return {
     result: collectedResult ? collectedResult.result : result,
     cacheable: collectedResult?.cacheEntry !== null,
     serialized: collectedResult?.cacheEntry,
     ctx,
     effectiveLife,
+    stale: effectiveLife.stale,
   };
 }
 
@@ -1763,7 +1881,8 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
  *   shared cache and always reaches here via `executeWithContext`.
  *
  * In all three paths, this helper propagates the resolved life to the
- * enclosing cache scope, or to the request when there is none. The
+ * enclosing cache scope, or to the request when there is none and the render
+ * doesn't leave the entry out (`isOmittedFromRender`). The
  * request-scoped store uses minimum-wins accumulation, so the order of
  * sibling caches does not affect correctness.
  */
@@ -1787,6 +1906,8 @@ async function runCachedFunctionWithContext<
     result: PromiseLike<Awaited<ReturnType<T>>>,
     context: CacheContext,
   ) => Promise<TCollected>,
+  /** Called with the resolved life when `fn` rejects, before the rejection propagates. */
+  onRejected?: (life: CacheLifeConfig) => void,
   // A private scope's request cookies, when the caller already copied them.
   requestCookies?: Map<string, string>,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
@@ -1837,6 +1958,7 @@ async function runCachedFunctionWithContext<
   const workUnitType: "cache" | "private-cache" = variant === "private" ? "private-cache" : "cache";
   let result: Awaited<ReturnType<T>>;
   let effectiveLife: CacheLifeConfig;
+  let rejected = false;
   try {
     result = await workUnitAsyncStorage.run({ type: workUnitType }, () =>
       cacheContextStorage.run(ctx, async () => {
@@ -1858,6 +1980,9 @@ async function runCachedFunctionWithContext<
         return await lazyValue;
       }),
     );
+  } catch (error) {
+    rejected = true;
+    throw error;
   } finally {
     // Sequencing invariant: this must run after `fn(...args)` settles. By
     // then every nested cache has finished and pushed its own life into
@@ -1872,7 +1997,11 @@ async function runCachedFunctionWithContext<
     if (ctx.variant === "private" && isDevelopment()) {
       effectiveLife = { ...effectiveLife, revalidate: 0, expire: DYNAMIC_EXPIRE };
     }
-    propagateCacheLife(parentCtx, effectiveLife);
+    // An outermost entry the render leaves out doesn't reach the request
+    // (`isOmittedFromRender`). A private cache is never left out.
+    if (variant === "private" || !isOmittedFromRender(effectiveLife.stale)) {
+      propagateCacheLife(parentCtx, effectiveLife);
+    }
     // Propagate the eager error to the parent if this inner cache resolved
     // dynamic, alongside the life it explains. `??=` keeps the first dynamic
     // child as the cause, matching Next.js: see `dynamicNestedCacheError ??=`
@@ -1885,6 +2014,7 @@ async function runCachedFunctionWithContext<
     ) {
       parentCtx.dynamicNestedCacheError ??= eagerError;
     }
+    if (rejected) onRejected?.(effectiveLife);
   }
 
   if (ctx.invalidDynamicUsageError) {
