@@ -359,6 +359,23 @@ describe("App Router route tree prefetch", () => {
     const unmatchedLeaf = childrenUnmatched.tree.slots?.children;
     expect((unmatchedLeaf?.prefetchHints ?? 0) & HeadInlinedIntoSelf).toBe(0);
     expect(childrenUnmatched.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
+
+    // A standalone layout-only slot owner: no page and no childrenSlot.
+    const layoutOnly = await readTree(
+      await routeTreeResponse(
+        {
+          layoutTreePositions: [0],
+          layouts: [smallModule],
+          page: null,
+          routeSegments: [],
+          slots: { team: { name: "team", page: prefetchDisabledModule } },
+        },
+        inlining,
+      ),
+    );
+    const layoutOnlyLeaf = layoutOnly.tree.slots?.children;
+    expect((layoutOnlyLeaf?.prefetchHints ?? 0) & HeadInlinedIntoSelf).toBe(0);
+    expect(layoutOnly.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
   });
 
   // Ported from Next.js: computeSegmentPrefetchHints and propagateSubtreeBits
