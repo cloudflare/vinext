@@ -22,6 +22,31 @@ function isAppSegmentPrefetch(value: unknown): value is AppSegmentPrefetch {
   return (APP_SEGMENT_PREFETCH_VALUES as readonly unknown[]).includes(value);
 }
 
+/**
+ * The keys of Next.js's strict InstantConfigObjectSchema
+ * (packages/next/src/build/segment-config/app/app-segment-config.ts).
+ */
+const INSTANT_CONFIG_KEYS = new Set([
+  "level",
+  "unstable_samples",
+  "unstable_from",
+  "unstable_disableValidation",
+  "unstable_disableDevValidation",
+  "unstable_disableBuildValidation",
+]);
+
+/**
+ * Whether an `instant` value has the shape Next.js's InstantConfigSchema
+ * accepts: `true`, `false`, or an object with only the schema's keys. The
+ * object's property values are not checked.
+ */
+function hasInstantConfigShape(value: unknown): boolean {
+  if (value === true || value === false) return true;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  if (value instanceof RegExp) return false;
+  return Object.keys(value).every((key) => INSTANT_CONFIG_KEYS.has(key));
+}
+
 const SCRIPT_SOURCE_RE = /\.(?:js|jsx|ts|tsx)$/;
 
 /**
@@ -212,12 +237,26 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
   const { page } = options;
   const route = normalizeAppPath(page);
 
-  // The schema's `prefetch` is optional, so `undefined` passes it, but the
-  // export still counts for the checks below, as in Next.js.
+  // parseAppSegmentConfig checks every value first, `instant` before
+  // `prefetch`, and reports every invalid one. Each schema entry is
+  // optional, so `undefined` passes it, but the export still counts for the
+  // checks below, as in Next.js.
+  const instant = findExportedConst(program, "instant");
+  const issues: string[] = [];
+  if (instant !== null && instant.value !== undefined && !hasInstantConfigShape(instant.value)) {
+    issues.push(
+      `Invalid instant value ${JSON.stringify(instant.value)} on "${route}", must be \`true\`, \`false\`, or an object. Read more at https://nextjs.org/docs/messages/invalid-instant-configuration at "instant"`,
+    );
+  }
   if (prefetch.value !== undefined && !isAppSegmentPrefetch(prefetch.value)) {
+    issues.push(
+      `Invalid prefetch value ${JSON.stringify(prefetch.value)} on "${route}", must be "auto", "partial", or "force-disabled". at "prefetch"`,
+    );
+  }
+  if (issues.length > 0) {
     throw new Error(
       `Invalid segment configuration options detected for "${route}". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: ` +
-        `Invalid prefetch value ${JSON.stringify(prefetch.value)} on "${route}", must be "auto", "partial", or "force-disabled". at "prefetch"`,
+        issues.join("; "),
     );
   }
   if (valueOnly) return;
@@ -225,8 +264,7 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
   // Next.js runs these checks for `instant` before `prefetch`, so a module
   // exporting both reports the `instant` error. A module exporting only
   // `instant` is left to the RSC transform's check.
-  const exportNames =
-    findExportedConst(program, "instant") === null ? ["prefetch"] : ["instant", "prefetch"];
+  const exportNames = instant === null ? ["prefetch"] : ["instant", "prefetch"];
   for (const exportName of exportNames) {
     if (hasUseClientDirective(program)) {
       throw new Error(

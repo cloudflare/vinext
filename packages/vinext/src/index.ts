@@ -2677,8 +2677,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     const addIntercept = (intercept: { pagePath: string }) => addPage(intercept.pagePath);
     for (const route of routes) {
       // A synthetic slot sub-route's children page is a fallback (a default
-      // or a sibling catch-all, which is its own route), not a page entry.
-      if (!route.childrenSlot?.synthetic) addPage(route.pagePath);
+      // or a sibling catch-all, which is its own route), and a layout-only
+      // route's is its folder's default: neither is a page entry.
+      if (!route.childrenSlot?.synthetic && !route.pageIsDefault) addPage(route.pagePath);
       addEntry(route.routePath);
       route.siblingIntercepts.forEach(addIntercept);
       for (const slot of route.parallelSlots) {
@@ -2691,7 +2692,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     for (const route of routes) {
       const pathname = patternToNextFormat(route.pattern);
       const valueOnly = { dynamic: route.isDynamic, valueOnly: true };
-      if (route.childrenSlot?.synthetic && route.childrenSlot.state === "default") {
+      if (
+        route.pageIsDefault ||
+        (route.childrenSlot?.synthetic && route.childrenSlot.state === "default")
+      ) {
         add(route.pagePath, pathname, valueOnly);
       }
       for (const slot of route.parallelSlots) {

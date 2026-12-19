@@ -213,6 +213,47 @@ describe("App Router prefetch segment config", () => {
     expect(group?.slots?.children?.name).toBe("__PAGE__");
   });
 
+  // A layout-only route renders its folder's default as its children. That
+  // default is not a page entry: Next.js only value-checks it, when it parses
+  // the route's loaded modules (collectSegments), and its loader tree holds
+  // it as a `__DEFAULT__` segment, which sets no prefetch hint.
+  it("checks only the value of a layout-only route's default", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/layout-only`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("Layout-only default");
+  });
+
+  it("skips a client default rendered by a layout-only route", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/layout-only-client`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("Layout-only client slot page");
+  });
+
+  it("reads no prefetch hint from a layout-only route's default", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/layout-only`, {
+      headers: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/_tree",
+      },
+    });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    const { tree } = JSON.parse(text.slice(text.indexOf(":") + 1)) as { tree: TreePrefetch };
+
+    const segment = tree.slots?.children;
+    const children = segment?.slots?.children;
+    expect(segment?.name).toBe("layout-only");
+    expect(children).toBeDefined();
+    expect(children!.prefetchHints & PREFETCH_DISABLED).toBe(0);
+  });
+
   it("rejects prefetch without cacheComponents", async () => {
     const baseUrl = await start(VALID_FIXTURE_DIR, false);
 
@@ -252,6 +293,34 @@ describe("App Router prefetch segment config", () => {
       ),
     );
     expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // parseAppSegmentConfig checks every value, `instant` first, before
+  // getAppPageStaticInfo's ordered checks.
+  it("reports an invalid instant value before the ordered checks", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, false);
+    const prefix = (route: string) =>
+      `Invalid segment configuration options detected for "${route}". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: `;
+    const instantIssue = (value: string, route: string) =>
+      `Invalid instant value ${value} on "${route}", must be \`true\`, \`false\`, or an object. Read more at https://nextjs.org/docs/messages/invalid-instant-configuration at "instant"`;
+
+    const invalid = await fetch(`${baseUrl}/invalid-instant`);
+    expect(invalid.status).toBe(500);
+    const invalidBody = await invalid.text();
+    expect(invalidBody).toContain(
+      escaped(prefix("/invalid-instant") + instantIssue('"invalid"', "/invalid-instant")),
+    );
+    expect(invalidBody).toContain(PLUGIN_MARKER);
+
+    const both = await fetch(`${baseUrl}/invalid-instant-and-prefetch`);
+    expect(both.status).toBe(500);
+    expect(await both.text()).toContain(
+      escaped(
+        prefix("/invalid-instant-and-prefetch") +
+          instantIssue('{"bogus":true}', "/invalid-instant-and-prefetch") +
+          '; Invalid prefetch value "allow-runtime" on "/invalid-instant-and-prefetch", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
   });
 
   it("reports instant before prefetch in a Client Component", async () => {

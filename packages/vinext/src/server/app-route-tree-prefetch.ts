@@ -59,6 +59,8 @@ export type AppRouteTreePrefetchRoute = {
   layoutTreePositions?: readonly number[];
   layouts?: readonly unknown[];
   page?: unknown;
+  /** Set when the page is a layout-only route's default. */
+  pageIsDefault?: boolean;
   routeSegments: readonly string[];
   slots?: Readonly<Record<string, AppRouteTreePrefetchSlot>> | null;
 };
@@ -275,11 +277,13 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
   }
 
   // A slot sub-route's children render a default, or nothing at all when
-  // unmatched (Next.js's builtin default), and a layout-only slot owner has
-  // no page module: none of them is a page.
+  // unmatched (Next.js's builtin default), a layout-only route renders its
+  // folder's default, and a layout-only slot owner has no page module: none
+  // of them is a page.
   const childrenIsDefault =
     route.page === null ||
     route.page === undefined ||
+    route.pageIsDefault === true ||
     route.childrenSlot?.state === "default" ||
     route.childrenSlot?.state === "unmatched";
   addChild(
