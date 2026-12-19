@@ -2568,12 +2568,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // not-found as `/_not-found/page`) under their own key, and the layouts of
   // page entries under the key of the page that owns them, as in Next's
   // getStaticInfoIncludingLayouts. Route handlers inherit no layouts, and
-  // global-not-found is not a route segment module. Memoized on the route
-  // scans, which are cached until the app tree changes.
+  // global-not-found is not a route segment module. Dynamic metadata files are
+  // flagged: Next's route discovery analyses them with an empty config
+  // (createPagesMapping), so they never count as having cacheComponents.
+  // Memoized on the route scans, which are cached until the app tree changes.
+  type AppSegmentConfigFile = { page: string; metadata: boolean };
   let appSegmentConfigFilesCache:
-    | { metadataRoutes: unknown; routes: unknown; files: ReadonlyMap<string, string> }
+    | {
+        metadataRoutes: unknown;
+        routes: unknown;
+        files: ReadonlyMap<string, AppSegmentConfigFile>;
+      }
     | undefined;
-  const getAppSegmentConfigFiles = async (): Promise<ReadonlyMap<string, string>> => {
+  const getAppSegmentConfigFiles = async (): Promise<
+    ReadonlyMap<string, AppSegmentConfigFile>
+  > => {
     const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher);
     const metadataRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
     if (
@@ -2582,18 +2591,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     ) {
       return appSegmentConfigFilesCache.files;
     }
-    const files = new Map<string, string>();
-    const add = (filePath: string | null | undefined, page: string) => {
+    const files = new Map<string, AppSegmentConfigFile>();
+    const add = (filePath: string | null | undefined, page: string, metadata = false) => {
       if (!filePath) return;
       const canonicalPath = canonicalizePageTransformPath(filePath);
-      if (!files.has(canonicalPath)) files.set(canonicalPath, page);
+      if (!files.has(canonicalPath)) files.set(canonicalPath, { page, metadata });
     };
-    const addEntry = (filePath: string | null | undefined): string | null => {
+    const addEntry = (filePath: string | null | undefined, metadata = false): string | null => {
       if (!filePath) return null;
       const page = fileMatcher.stripExtension(
         canonicalizePageTransformPath(filePath).slice(canonicalAppDir.length),
       );
-      add(filePath, page);
+      add(filePath, page, metadata);
       return page;
     };
     const addPage = (pagePath: string | null | undefined, layoutPaths: readonly string[]) => {
@@ -2601,7 +2610,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       if (page) for (const layoutPath of layoutPaths) add(layoutPath, page);
     };
     add(findFileWithExts(appDir, "not-found", fileMatcher), "/_not-found/page");
-    for (const route of metadataRoutes) if (route.isDynamic) addEntry(route.filePath);
+    for (const route of metadataRoutes) if (route.isDynamic) addEntry(route.filePath, true);
     const addIntercept = (intercept: { layoutPaths: string[]; pagePath: string }) => {
       addPage(intercept.pagePath, intercept.layoutPaths);
     };
@@ -9096,13 +9105,13 @@ export const loadServerActionClient = ${
           if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
           // Only the segment files route discovery found: an ordinary module
           // named like one (`app/_components/page.tsx`) is never analysed.
-          const page = (await getAppSegmentConfigFiles()).get(canonicalId);
-          if (page === undefined) return null;
+          const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
+          if (segmentFile === undefined) return null;
           validateAppSegmentConfig(code, {
-            cacheComponents: nextConfig?.cacheComponents === true,
+            cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
             filePath: modulePath,
             id: modulePath,
-            page,
+            page: segmentFile.page,
           });
           return null;
         },

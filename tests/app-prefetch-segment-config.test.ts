@@ -31,6 +31,11 @@ const NOT_FOUND_FIXTURE_DIR = path.resolve(
   "fixtures/app-prefetch-segment-config-not-found",
 );
 
+const METADATA_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-prefetch-segment-config-metadata",
+);
+
 const GLOBAL_NOT_FOUND_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/app-prefetch-segment-config-global-not-found",
@@ -213,6 +218,23 @@ describe("App Router prefetch segment config", () => {
       escaped(
         'Invalid segment configuration options detected for "/invalid-value". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: ' +
           'Invalid prefetch value "allow-runtime" on "/invalid-value", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // Next.js analyses dynamic metadata files during route discovery
+  // (createPagesMapping in packages/next/src/build/route-discovery.ts) with
+  // an empty config, so `prefetch` there fails even with cacheComponents.
+  it("rejects prefetch in a dynamic metadata file even with cacheComponents", async () => {
+    const baseUrl = await start(METADATA_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/sitemap.xml`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route "/sitemap" cannot use `export const prefetch = ...` without enabling `cacheComponents`.',
       ),
     );
     expect(body).toContain(PLUGIN_MARKER);
