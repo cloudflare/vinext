@@ -314,6 +314,12 @@ export type NextConfig = {
    */
   skipTrailingSlashRedirect?: boolean;
   /**
+   * Generate statically typed links (`.next/types/link.d.ts`) for `next/link`,
+   * `next/navigation` and `next/form`. Replaces `experimental.typedRoutes`.
+   * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/typedRoutes
+   */
+  typedRoutes?: boolean;
+  /**
    * Compress responses from the Node production server. Defaults to true.
    * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compress
    */
@@ -578,6 +584,11 @@ export type ResolvedNextConfig = {
   assetPrefix: string;
   trailingSlash: boolean;
   skipTrailingSlashRedirect: boolean;
+  /**
+   * `typedRoutes` (or the legacy `experimental.typedRoutes`): typegen also
+   * writes `.next/types/link.d.ts`.
+   */
+  typedRoutes: boolean;
   /** Whether the Node production server compresses responses (`compress`, default true). */
   compress: boolean;
   skipProxyUrlNormalize: boolean;
@@ -1200,6 +1211,7 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   const experimental = readOptionalRecord(config.experimental);
   for (const key of [
     "skipTrailingSlashRedirect",
+    "typedRoutes",
     "cacheComponents",
     "cacheLife",
     "outputFileTracingIncludes",
@@ -2113,6 +2125,7 @@ export async function resolveNextConfig(
       assetPrefix: "",
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
+      typedRoutes: false,
       compress: true,
       skipProxyUrlNormalize: false,
       typescript: {},
@@ -2562,6 +2575,8 @@ export async function resolveNextConfig(
     // dropping nullish nested values, so only a set legacy value overrides it.
     skipTrailingSlashRedirect:
       (experimental?.skipTrailingSlashRedirect ?? config.skipTrailingSlashRedirect) === true,
+    // Same for the legacy `experimental.typedRoutes`.
+    typedRoutes: (experimental?.typedRoutes ?? config.typedRoutes) === true,
     // Next.js disables compression only for an explicit `compress: false`.
     compress: config.compress !== false,
     skipProxyUrlNormalize:

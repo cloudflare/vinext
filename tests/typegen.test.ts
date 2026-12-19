@@ -3,9 +3,14 @@ import { createLogger, createServer, type ViteDevServer } from "vite-plus";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
+import {
+  loadNextConfig,
+  PHASE_PRODUCTION_BUILD,
+  resolveNextConfig,
+} from "../packages/vinext/src/config/next-config.js";
 import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
 
@@ -206,6 +211,71 @@ void [Boundary, LegacyBoundary, InferredBoundary, ErrorPage, errorProps, info];
     throw result.error;
   }
   return result.status === 0 ? "" : `${result.stdout ?? ""}${result.stderr ?? ""}`;
+}
+
+const TYPED_ROUTES_FIXTURE = fileURLToPath(new URL("./fixtures/app-typed-routes", import.meta.url));
+
+async function withTypedRoutesProject<T>(run: (root: string) => Promise<T>): Promise<T> {
+  return withTempProject(async (root) => {
+    await cp(TYPED_ROUTES_FIXTURE, root, { recursive: true });
+    return run(root);
+  });
+}
+
+/** Generate route types the way `vinext typegen` does, from the project's next.config. */
+async function generateTypesFromNextConfig(root: string) {
+  const config = await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root);
+  return generateRouteTypes({
+    root,
+    pageExtensions: config.pageExtensions,
+    typedRoutes: config.typedRoutes,
+    redirects: config.redirects,
+    rewrites: config.rewrites,
+  });
+}
+
+async function typecheckTypedRoutesFile(root: string, withNext: boolean, file: string) {
+  await writeProjectFile(
+    root,
+    "package.json",
+    JSON.stringify({
+      private: true,
+      dependencies: withNext ? { vinext: "*", next: "*" } : { vinext: "*" },
+    }),
+  );
+  for (const packageName of ["vinext", "@vinext/types", "react", "@types/node", "@types/react"]) {
+    await linkPackage(root, packageName);
+  }
+  if (withNext) await linkPackage(root, "next");
+  await generateTypesFromNextConfig(root);
+
+  // skipLibCheck as in Next.js's default tsconfig: Next.js's link.d.ts
+  // template itself uses the global JSX namespace React 19's types dropped.
+  const tscPath = fileURLToPath(new URL("bin/tsc", import.meta.resolve("typescript/package.json")));
+  const result = spawnSync(
+    process.execPath,
+    [
+      tscPath,
+      "--ignoreConfig",
+      "--strict",
+      "--noEmit",
+      "--skipLibCheck",
+      "true",
+      "--module",
+      "esnext",
+      "--moduleResolution",
+      "bundler",
+      "--target",
+      "es2022",
+      "--jsx",
+      "react-jsx",
+      path.join(root, "next-env.d.ts"),
+      path.join(root, file),
+    ],
+    { cwd: root, encoding: "utf-8" },
+  );
+  if (result.error) throw result.error;
+  return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
 }
 
 async function eventually(run: () => Promise<void>, timeoutMs = 3_000): Promise<void> {
@@ -684,4 +754,196 @@ describe("generateRouteTypes", () => {
       }
     });
   });
+});
+
+// Ported from Next.js: test/e2e/app-dir/typed-routes/typed-links.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/typed-routes/typed-links.test.ts
+describe("generateRouteTypes with typedRoutes", () => {
+  it("generates types for next/link from every route Next.js accepts as an href", async () => {
+    await withTypedRoutesProject(async (root) => {
+      const result = await generateTypesFromNextConfig(root);
+      const linkTypesPath = path.join(root, ".next", "types", "link.d.ts");
+      expect(result.linkTypesPath).toBe(linkTypesPath);
+
+      const dts = await readFile(linkTypesPath, "utf-8");
+      expect(dts).toContain(`declare module 'next/link'`);
+      expect(dts).toContain(`declare module 'next/navigation'`);
+      expect(dts).toContain(`declare module 'next/form'`);
+      expect(dts).toContain(`declare module 'next' {`);
+      // The handler route from app/api-test/route.ts.
+      expect(dts).toContain("`/api-test`");
+
+      const staticRoutes = dts.slice(
+        dts.indexOf("type StaticRoutes ="),
+        dts.indexOf("type DynamicRoutes"),
+      );
+      const dynamicRoutes = dts.slice(
+        dts.indexOf("type DynamicRoutes"),
+        dts.indexOf("type RouteImpl"),
+      );
+      // Static routes: App Router pages (route groups and slots dropped, %5F
+      // decoded), Pages Router pages, App route handlers and, as in Next.js,
+      // Pages Router API routes by file path.
+      expect(staticRoutes).toBe(`type StaticRoutes = 
+    | \`/\` // app/page.tsx
+    | \`/about\` // pages/about.tsx
+    | \`/api-test\` // app/api-test/route.ts
+    | \`/dashboard\` // app/dashboard/page.tsx
+    | \`/dashboard/settings\` // app/dashboard/settings/page.tsx
+    | \`pages/api/hello.ts\` // pages/api/hello.ts
+  `);
+      // Dynamic routes, including redirect and rewrite sources converted from
+      // path-to-regexp syntax.
+      expect(dynamicRoutes).toBe(`type DynamicRoutes<T extends string = string> = 
+    | \`/_shop/\${OptionalCatchAllSlug<T>}\` // app/%5Fshop/[[...category]]/page.tsx
+    | \`/api-legacy/\${SafeSlug<T>}/\${OptionalCatchAllSlug<T>}\` // /api-legacy/[version]/[[...endpoint]]
+    | \`/api/docs/\${CatchAllSlug<T>}\` // app/api/docs/[...slug]/route.ts
+    | \`/api/shop/\${OptionalCatchAllSlug<T>}\` // app/api/shop/[[...category]]/route.ts
+    | \`/api/users/\${SafeSlug<T>}\` // app/api/users/[id]/route.ts
+    | \`/blog/\${SafeSlug<T>}/\${OptionalCatchAllSlug<T>}\` // /blog/[category]/[[...slug]]
+    | \`/docs-old/\${CatchAllSlug<T>}\` // /docs-old/[...path]
+    | \`/docs/\${CatchAllSlug<T>}\` // app/docs/[...slug]/page.tsx
+    | \`/gallery/photo/\${SafeSlug<T>}\` // app/gallery/photo/[id]/page.tsx
+    | \`/project/\${SafeSlug<T>}\` // app/(logged-in)/project/[slug]/page.tsx
+    | \`/users/\${SafeSlug<T>}\` // pages/users/[id].tsx
+
+  `);
+
+      const nextEnv = await readFile(path.join(root, "next-env.d.ts"), "utf-8");
+      expect(nextEnv).toContain(
+        'import "./.next/types/routes.d.ts";\nimport "./.next/types/link.d.ts";\n',
+      );
+    });
+  });
+
+  it("falls back to string routes when the project has none", async () => {
+    await withTempProject(async (root) => {
+      await generateRouteTypes({ root, typedRoutes: true });
+      const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
+      expect(dts).toContain("type StaticRoutes = never");
+      expect(dts).toContain("type RouteImpl<T> = string & {}");
+    });
+  });
+
+  // Ported from Next.js: convertCustomRouteSource cases in
+  // test/e2e/app-dir/typed-routes/typed-routes.test.ts, plus the sources it
+  // skips or forks.
+  it("converts redirect and rewrite sources like Next.js", async () => {
+    await withTempProject(async (root) => {
+      await generateRouteTypes({
+        root,
+        typedRoutes: true,
+        redirects: [
+          { source: "/old/:id" },
+          { source: "/numbers/:id(\\d+)" },
+          { source: "/everything/(.*)" },
+          { source: "/some/(.+)" },
+          { source: "/lang/:locale(en|fr)?" },
+          { source: "/opt/:mode(edit)?" },
+        ],
+        rewrites: {
+          beforeFiles: [{ source: "/before/:slug+" }],
+          afterFiles: [],
+          fallback: [{ source: "/fallback/:path*" }],
+        },
+      });
+      const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
+      expect(dts).toContain("| `/old/${SafeSlug<T>}` // /old/[id]");
+      expect(dts).toContain(
+        "| `/everything/${OptionalCatchAllSlug<T>}` // /everything/[[...slug]]",
+      );
+      expect(dts).toContain("| `/some/${CatchAllSlug<T>}` // /some/[...slug]");
+      expect(dts).toContain("| `/before/${CatchAllSlug<T>}` // /before/[...slug]");
+      expect(dts).toContain("| `/fallback/${OptionalCatchAllSlug<T>}` // /fallback/[[...path]]");
+      // An optional plain-text param forks the route, keeping its prefix.
+      expect(dts).toContain("| `/opt/` // /opt/");
+      expect(dts).toContain("| `/opt/edit` // /opt/edit");
+      // Custom regex params can't be typed, so Next.js skips the source.
+      expect(dts).not.toContain("/numbers");
+      expect(dts).not.toContain("/lang");
+    });
+  });
+
+  it("does not write link.d.ts when typedRoutes is off, and removes a stale one", async () => {
+    await withTypedRoutesProject(async (root) => {
+      await generateTypesFromNextConfig(root);
+      const linkTypesPath = path.join(root, ".next", "types", "link.d.ts");
+      expect(await readFile(linkTypesPath, "utf-8")).toContain(`declare module 'next/link'`);
+
+      const result = await generateRouteTypes({ root });
+      expect(result.linkTypesPath).toBeNull();
+      await expect(readFile(linkTypesPath, "utf-8")).rejects.toMatchObject({ code: "ENOENT" });
+      const nextEnv = await readFile(path.join(root, "next-env.d.ts"), "utf-8");
+      expect(nextEnv).toContain('import "./.next/types/routes.d.ts";');
+      expect(nextEnv).not.toContain("link.d.ts");
+    });
+  });
+
+  for (const withNext of [true, false]) {
+    const types = withNext ? "Next.js's own types" : "the vinext fallback types";
+
+    it(`passes type checking with valid routes against ${types}`, async () => {
+      await withTypedRoutesProject(async (root) => {
+        const { status, output } = await typecheckTypedRoutesFile(
+          root,
+          withNext,
+          "typecheck/valid-links.tsx",
+        );
+        expect(output).toBe("");
+        expect(status).toBe(0);
+      });
+    }, 30_000);
+
+    it(`fails type checking with invalid routes against ${types}`, async () => {
+      await withTypedRoutesProject(async (root) => {
+        const { status, output } = await typecheckTypedRoutesFile(
+          root,
+          withNext,
+          "typecheck/invalid-links.tsx",
+        );
+        expect(status).not.toBe(0);
+        expect(output).toContain(`Type '"/invalid-route"' is not assignable to type`);
+        expect(output).toContain(
+          `Argument of type '"/invalid-route"' is not assignable to parameter of type 'RouteImpl<"/invalid-route">'.`,
+        );
+        expect(output).toContain(
+          `Argument of type '"/another-invalid-route"' is not assignable to parameter of type 'RouteImpl<"/another-invalid-route">'.`,
+        );
+        expect(output).toContain(
+          `Argument of type '"/invalid-push"' is not assignable to parameter of type 'RouteImpl<"/invalid-push">'.`,
+        );
+        expect(output).toContain(`Type '"/invalid-form"' is not assignable to type`);
+      });
+    }, 30_000);
+  }
+
+  it("updates typed links when Pages Router files are added in dev", async () => {
+    await withTypedRoutesProject(async (root) => {
+      let server: ViteDevServer | null = null;
+      try {
+        server = await createServer({
+          root,
+          logLevel: "silent",
+          plugins: [vinext({ appDir: root })],
+        });
+
+        const linkTypesPath = path.join(root, ".next", "types", "link.d.ts");
+        await eventually(async () => {
+          expect(await readFile(linkTypesPath, "utf-8")).toContain("| `/about` // pages/about.tsx");
+        });
+
+        const contactPage = path.join(root, "pages/contact.tsx");
+        await writeProjectFile(root, "pages/contact.tsx", EMPTY_PAGE);
+        server.watcher.emit("add", contactPage);
+
+        await eventually(async () => {
+          expect(await readFile(linkTypesPath, "utf-8")).toContain(
+            "| `/contact` // pages/contact.tsx",
+          );
+        });
+      } finally {
+        await server?.close();
+      }
+    });
+  }, 30_000);
 });

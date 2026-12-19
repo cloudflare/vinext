@@ -4,27 +4,53 @@ import os from "node:os";
 import path from "pathslash";
 import { isInvisibleSegment } from "./routing/app-route-graph.js";
 import { appRouteGraph } from "./routing/app-router.js";
+import { apiRouter, pagesRouter } from "./routing/pages-router.js";
 import { patternToNextFormat } from "./routing/route-validation.js";
 import { decodeRouteSegment } from "./routing/utils.js";
 import { compareStrings } from "./utils/compare.js";
+import {
+  normalizePathTokens,
+  parsePathPattern,
+  pathTokensToRegExpSource,
+  type PathToken,
+} from "./utils/path-to-regexp.js";
 import { findDir } from "./utils/project.js";
 import { isUnknownRecord } from "./utils/record.js";
+
+type CustomRouteSource = { source: string };
 
 type GenerateRouteTypesOptions = {
   root: string;
   appDir?: string | null;
   pageExtensions?: readonly string[];
+  /** next.config `typedRoutes`: also write `.next/types/link.d.ts`. */
+  typedRoutes?: boolean;
+  /** Resolved next.config redirects, whose sources typed links accept. */
+  redirects?: readonly CustomRouteSource[];
+  /** Resolved next.config rewrites, whose sources typed links accept. */
+  rewrites?: {
+    beforeFiles: readonly CustomRouteSource[];
+    afterFiles: readonly CustomRouteSource[];
+    fallback: readonly CustomRouteSource[];
+  };
 };
 
 export type GenerateRouteTypesResult = {
   routeTypesPath: string;
+  /** `.next/types/link.d.ts`, or null when `typedRoutes` is off. */
+  linkTypesPath: string | null;
   nextEnvPath: string;
   nextEnvStatus: "created" | "updated" | "unchanged";
 };
 
 type ParamShape = Map<string, "string" | "string[]" | "string[]?">;
 
-function nextEnvFileContent(hasNext: boolean, hasAppDir: boolean, eol = "\n"): string {
+function nextEnvFileContent(
+  hasNext: boolean,
+  hasAppDir: boolean,
+  typedRoutes: boolean,
+  eol = "\n",
+): string {
   const typeReference = hasNext
     ? `/// <reference types="next" />
 /// <reference types="next/image-types/global" />
@@ -33,8 +59,12 @@ import "vinext/types/augmentations";
     : `import "vinext/types";
 `;
 
-  return `${typeReference}import "./.next/types/routes.d.ts";
+  // Next.js loads link.d.ts through the tsconfig `.next/types/**/*.ts`
+  // include. vinext doesn't manage tsconfig, so import it here like routes.d.ts.
+  const linkTypesImport = typedRoutes ? `import "./.next/types/link.d.ts";\n` : "";
 
+  return `${typeReference}import "./.next/types/routes.d.ts";
+${linkTypesImport}
 // NOTE: This file should not be edited
 // see https://nextjs.org/docs/${hasAppDir ? "app" : "pages"}/api-reference/config/typescript for more information.
 `.replaceAll("\n", eol);
@@ -51,20 +81,29 @@ export async function generateRouteTypes(
         ? path.resolve(options.appDir)
         : findDir(root, "app", "src/app");
   const outPath = path.join(root, ".next", "types", "routes.d.ts");
+  const linkTypesPath = path.join(root, ".next", "types", "link.d.ts");
   const pagesDir = findDir(root, "pages", "src/pages");
+  const typedRoutes = options.typedRoutes === true;
 
-  const content = appDir
-    ? renderRouteTypes(
-        await collectRouteTypeModel(appDir, options.pageExtensions),
-        pagesDir !== null,
-      )
-    : renderRouteTypes(emptyRouteTypeModel(), false);
+  const model = appDir
+    ? await collectRouteTypeModel(appDir, options.pageExtensions)
+    : emptyRouteTypeModel();
+  const content = renderRouteTypes(model, appDir !== null && pagesDir !== null);
 
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await fs.writeFile(outPath, content, "utf-8");
-  const nextEnv = await ensureNextEnvFile(root, appDir !== null);
+  if (typedRoutes) {
+    const linkRoutes = await collectLinkRoutes(root, model, pagesDir, options);
+    await fs.writeFile(linkTypesPath, renderLinkTypes(linkRoutes), "utf-8");
+  } else {
+    // `next build` starts from an empty distDir, so turning the option off
+    // drops the typed links there; do the same for vinext's persistent .next.
+    await fs.rm(linkTypesPath, { force: true });
+  }
+  const nextEnv = await ensureNextEnvFile(root, appDir !== null, typedRoutes);
   return {
     routeTypesPath: outPath,
+    linkTypesPath: typedRoutes ? linkTypesPath : null,
     nextEnvPath: nextEnv.path,
     nextEnvStatus: nextEnv.status,
   };
@@ -73,6 +112,7 @@ export async function generateRouteTypes(
 async function ensureNextEnvFile(
   root: string,
   hasAppDir: boolean,
+  typedRoutes: boolean,
 ): Promise<{ path: string; status: GenerateRouteTypesResult["nextEnvStatus"] }> {
   const envPath = path.join(root, "next-env.d.ts");
   let eol = os.EOL;
@@ -85,7 +125,7 @@ async function ensureNextEnvFile(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const hasNext = await hasNextPackage(root);
-  const content = nextEnvFileContent(hasNext, hasAppDir, eol);
+  const content = nextEnvFileContent(hasNext, hasAppDir, typedRoutes, eol);
   if (existing === content) return { path: envPath, status: "unchanged" };
   await fs.writeFile(envPath, content, "utf-8");
   return { path: envPath, status: existing === undefined ? "created" : "updated" };
@@ -133,6 +173,8 @@ type RouteTypeModel = {
   routeHandlerRoutes: string[];
   params: Map<string, ParamShape>;
   layoutSlots: Map<string, string[]>;
+  /** Absolute file of each page and route handler route, for link.d.ts comments. */
+  routeFiles: Map<string, string>;
 };
 
 function emptyRouteTypeModel(): RouteTypeModel {
@@ -142,6 +184,7 @@ function emptyRouteTypeModel(): RouteTypeModel {
     routeHandlerRoutes: [],
     params: new Map(),
     layoutSlots: new Map(),
+    routeFiles: new Map(),
   };
 }
 
@@ -156,6 +199,12 @@ async function collectRouteTypeModel(
   const pageRouteSet = new Set<string>();
   const layoutRouteSet = new Set<string>();
   const routeHandlerRouteSet = new Set<string>();
+
+  for (const route of graph.routes) {
+    const file = route.pagePath ?? route.routePath;
+    const nextRoute = patternToNextFormat(route.pattern);
+    if (file && !model.routeFiles.has(nextRoute)) model.routeFiles.set(nextRoute, file);
+  }
 
   for (const route of segmentGraph.pages.values()) {
     const routeEntry = segmentGraph.routes.get(route.routeId);
@@ -448,4 +497,395 @@ function propertyName(name: string): string {
 
 function quote(value: string): string {
   return JSON.stringify(value);
+}
+
+type LinkRoute = [route: string, cause: string];
+
+/**
+ * The hrefs typed links accept, in the order Next.js's `generateLinkTypesFile`
+ * reads them: App Router pages, Pages Router pages, redirect sources, rewrite
+ * sources, App Router route handlers, then Pages Router API routes, which
+ * Next.js lists by file path. The first occurrence of a route wins.
+ *
+ * Ported from Next.js: packages/next/src/server/lib/router-utils/route-types-utils.ts
+ * (createRouteTypesManifest) and packages/next/src/build/route-discovery.ts.
+ */
+async function collectLinkRoutes(
+  root: string,
+  model: RouteTypeModel,
+  pagesDir: string | null,
+  options: GenerateRouteTypesOptions,
+): Promise<LinkRoute[]> {
+  const relativeFile = (file: string) => path.relative(root, file);
+  const appRouteEntry = (route: string): LinkRoute => {
+    const file = model.routeFiles.get(route);
+    return [route, file ? relativeFile(file) : route];
+  };
+  const customRouteEntries = (sources: readonly CustomRouteSource[]): LinkRoute[] =>
+    sources.flatMap(({ source }) =>
+      convertCustomRouteSource(source).map((route): LinkRoute => [route, route]),
+    );
+
+  const [pageRoutes, apiRoutes] = pagesDir
+    ? await Promise.all([
+        pagesRouter(pagesDir, options.pageExtensions),
+        apiRouter(pagesDir, options.pageExtensions),
+      ])
+    : [[], []];
+  const rewrites = options.rewrites;
+
+  const routes: LinkRoute[] = [
+    ...model.pageRoutes.map(appRouteEntry),
+    ...pageRoutes.map((route): LinkRoute => [
+      patternToNextFormat(route.pattern),
+      relativeFile(route.filePath),
+    ]),
+    ...customRouteEntries(options.redirects ?? []),
+    ...customRouteEntries(
+      rewrites ? [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback] : [],
+    ),
+    ...model.routeHandlerRoutes.map(appRouteEntry),
+    ...apiRoutes.map((route): LinkRoute => {
+      const file = relativeFile(route.filePath);
+      return [file, file];
+    }),
+  ];
+
+  const visited = new Set<string>();
+  return routes.filter(([route]) => {
+    if (visited.has(route)) return false;
+    visited.add(route);
+    return true;
+  });
+}
+
+/**
+ * Convert a redirect or rewrite source (`/blog/:slug`, `/docs/:path*`) to the
+ * bracket routes it can match, or none when it uses a regex Next.js can't type.
+ *
+ * Ported from Next.js: convertCustomRouteSource in
+ * packages/next/src/server/lib/router-utils/route-types-utils.ts
+ */
+function convertCustomRouteSource(source: string): string[] {
+  const tokens = tryToParsePath(source);
+
+  if (!tokens) {
+    // Fallback to original source if parsing fails
+    return source.startsWith("/") ? [source] : ["/" + source];
+  }
+
+  const possibleNormalizedRoutes = [""];
+  let slugCnt = 1;
+
+  function append(suffix: string) {
+    for (let i = 0; i < possibleNormalizedRoutes.length; i++) {
+      possibleNormalizedRoutes[i] += suffix;
+    }
+  }
+
+  function fork(suffix: string) {
+    const currentLength = possibleNormalizedRoutes.length;
+    for (let i = 0; i < currentLength; i++) {
+      possibleNormalizedRoutes.push(possibleNormalizedRoutes[i] + suffix);
+    }
+  }
+
+  for (const token of tokens) {
+    if (typeof token === "object") {
+      // Make sure the slug is always named.
+      const slug = token.name || (slugCnt++ === 1 ? "slug" : `slug${slugCnt}`);
+      if (token.modifier === "*") {
+        append(`${token.prefix}[[...${slug}]]`);
+      } else if (token.modifier === "+") {
+        append(`${token.prefix}[...${slug}]`);
+      } else if (token.modifier === "") {
+        if (token.pattern === "[^\\/#\\?]+?") {
+          // A safe slug
+          append(`${token.prefix}[${slug}]`);
+        } else if (token.pattern === ".*") {
+          // An optional catch-all slug
+          append(`${token.prefix}[[...${slug}]]`);
+        } else if (token.pattern === ".+") {
+          // A catch-all slug
+          append(`${token.prefix}[...${slug}]`);
+        } else {
+          // Other regex patterns are not supported. Skip this route.
+          return [];
+        }
+      } else if (token.modifier === "?") {
+        if (/^[a-zA-Z0-9_/]*$/.test(token.pattern)) {
+          // An optional slug with plain text only, fork the route.
+          append(token.prefix);
+          fork(token.pattern);
+        } else {
+          // Optional modifier `?` and regex patterns are not supported.
+          return [];
+        }
+      }
+    } else {
+      append(token);
+    }
+  }
+
+  // Ensure leading slash
+  return possibleNormalizedRoutes.map((route) => (route.startsWith("/") ? route : "/" + route));
+}
+
+/**
+ * path-to-regexp's `parse` with its default options, or null when the source
+ * can't be parsed or compiled. Mirrors Next.js's tryToParsePath, which also
+ * retries compiling with normalized repeat tokens.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/try-to-parse-path.ts
+ */
+function tryToParsePath(source: string): PathToken[] | null {
+  try {
+    const tokens = parsePathPattern(source);
+    try {
+      new RegExp(pathTokensToRegExpSource(tokens));
+    } catch {
+      new RegExp(pathTokensToRegExpSource(normalizePathTokens(tokens)));
+    }
+    return tokens;
+  } catch {
+    return null;
+  }
+}
+
+// Identify /[param]/ in route string. Ported from Next.js isDynamicRoute
+// (strict mode) in packages/next/src/shared/lib/router/utils/is-dynamic.ts.
+const TEST_STRICT_ROUTE = /\/\[[^/]+\](?=\/|$)/;
+
+function formatRouteToRouteType(route: string): { isDynamic: boolean; routeType: string } {
+  const isDynamic = TEST_STRICT_ROUTE.test(route);
+  if (isDynamic) {
+    route = route
+      .split("/")
+      .map((part) => {
+        if (part.startsWith("[") && part.endsWith("]")) {
+          if (part.startsWith("[...")) {
+            // /[...slug]
+            return "${CatchAllSlug<T>}";
+          } else if (part.startsWith("[[...") && part.endsWith("]]")) {
+            // /[[...slug]]
+            return "${OptionalCatchAllSlug<T>}";
+          }
+          // /[slug]
+          return "${SafeSlug<T>}";
+        }
+        return part;
+      })
+      .join("/");
+  }
+
+  return { isDynamic, routeType: route };
+}
+
+function serializeRouteTypes(routeTypes: LinkRoute[]): string {
+  // Sort the way Next.js does, so the file is stable across runs.
+  routeTypes.sort(([a], [b]) => a.localeCompare(b));
+  let union = "";
+  for (const [route, cause] of routeTypes) {
+    union += `\n    | \`${route}\` // ${cause}`;
+  }
+  return union;
+}
+
+/**
+ * Render `.next/types/link.d.ts`, which types `href` in `next/link`, the
+ * `useRouter`, `redirect` and `permanentRedirect` of `next/navigation`,
+ * `action` in `next/form`, and `Route` from `next`.
+ *
+ * Ported from Next.js: generateLinkTypesFile in
+ * packages/next/src/server/lib/router-utils/typegen.ts
+ */
+function renderLinkTypes(routes: readonly LinkRoute[]): string {
+  const staticRouteTypes: LinkRoute[] = [];
+  const dynamicRouteTypes: LinkRoute[] = [];
+
+  for (const [route, cause] of routes) {
+    const { isDynamic, routeType } = formatRouteToRouteType(route);
+    if (isDynamic) {
+      dynamicRouteTypes.push([routeType, cause]);
+    } else {
+      staticRouteTypes.push([routeType, cause]);
+    }
+  }
+
+  const serializedStaticRouteTypes = serializeRouteTypes(staticRouteTypes);
+  const serializedDynamicRouteTypes = serializeRouteTypes(dynamicRouteTypes);
+
+  // If both StaticRoutes and DynamicRoutes are empty, fallback to type 'string & {}'.
+  const routeTypesFallback =
+    !serializedStaticRouteTypes && !serializedDynamicRouteTypes ? "string & {}" : "";
+
+  return `// This file is generated automatically by Next.js
+// Do not edit this file manually
+
+// Type definitions for Next.js routes
+
+/**
+ * Internal types used by the Next.js router and Link component.
+ * These types are not meant to be used directly.
+ * @internal
+ */
+declare namespace __next_route_internal_types__ {
+  type SearchOrHash = \`?\${string}\` | \`#\${string}\`
+  type WithProtocol = \`\${string}:\${string}\`
+
+  type Suffix = '' | SearchOrHash
+
+  type SafeSlug<S extends string> = S extends \`\${string}/\${string}\`
+    ? never
+    : S extends \`\${string}\${SearchOrHash}\`
+    ? never
+    : S extends ''
+    ? never
+    : S
+
+  type CatchAllSlug<S extends string> = S extends \`\${string}\${SearchOrHash}\`
+    ? never
+    : S extends ''
+    ? never
+    : S
+
+  type OptionalCatchAllSlug<S extends string> =
+    S extends \`\${string}\${SearchOrHash}\` ? never : S
+
+  type StaticRoutes = ${serializedStaticRouteTypes || "never"}
+  type DynamicRoutes<T extends string = string> = ${serializedDynamicRouteTypes || "never"}
+
+  type RouteImpl<T> = ${
+    routeTypesFallback ||
+    `
+    ${
+      // This keeps autocompletion working for static routes.
+      "| StaticRoutes"
+    }
+    | SearchOrHash
+    | WithProtocol
+    | \`\${StaticRoutes}\${SearchOrHash}\`
+    | (T extends \`\${DynamicRoutes<infer _>}\${Suffix}\` ? T : never)
+    `
+  }
+}
+
+declare module 'next' {
+  export { default } from 'next/types.js'
+  export * from 'next/types.js'
+
+  export type Route<T extends string = string> =
+    __next_route_internal_types__.RouteImpl<T>
+}
+
+declare module 'next/link' {
+  export { useLinkStatus } from 'next/dist/client/link.js'
+
+  import type { LinkProps as OriginalLinkProps } from 'next/dist/client/link.js'
+  import type { AnchorHTMLAttributes, DetailedHTMLProps } from 'react'
+  import type { UrlObject } from 'url'
+
+  type LinkRestProps = Omit<
+    Omit<
+      DetailedHTMLProps<
+        AnchorHTMLAttributes<HTMLAnchorElement>,
+        HTMLAnchorElement
+      >,
+      keyof OriginalLinkProps
+    > &
+      OriginalLinkProps,
+    'href'
+  >
+
+  export type LinkProps<RouteInferType> = LinkRestProps & {
+    /**
+     * The path or URL to navigate to. This is the only required prop. It can also be an object.
+     * @see https://nextjs.org/docs/api-reference/next/link
+     */
+    href: __next_route_internal_types__.RouteImpl<RouteInferType> | UrlObject
+  }
+
+  export default function Link<RouteType>(props: LinkProps<RouteType>): JSX.Element
+}
+
+declare module 'next/navigation' {
+  export * from 'next/dist/client/components/navigation.js'
+
+  import type { NavigateOptions, PrefetchOptions, AppRouterInstance as OriginalAppRouterInstance } from 'next/dist/shared/lib/app-router-context.shared-runtime.js'
+  import type { RedirectType } from 'next/dist/client/components/redirect-error.js'
+  
+  interface AppRouterInstance extends OriginalAppRouterInstance {
+    /**
+     * Navigate to the provided href.
+     * Pushes a new history entry.
+     */
+    push<RouteType>(href: __next_route_internal_types__.RouteImpl<RouteType>, options?: NavigateOptions): void
+    /**
+     * Navigate to the provided href.
+     * Replaces the current history entry.
+     */
+    replace<RouteType>(href: __next_route_internal_types__.RouteImpl<RouteType>, options?: NavigateOptions): void
+    /**
+     * Prefetch the provided href.
+     */
+    prefetch<RouteType>(href: __next_route_internal_types__.RouteImpl<RouteType>, options?: PrefetchOptions): void
+  }
+
+  export function useRouter(): AppRouterInstance;
+  
+  /**
+   * This function allows you to redirect the user to another URL. It can be used in
+   * [Server Components](https://nextjs.org/docs/app/building-your-application/rendering/server-components),
+   * [Route Handlers](https://nextjs.org/docs/app/building-your-application/routing/route-handlers), and
+   * [Server Actions](https://nextjs.org/docs/app/building-your-application/data-fetching/server-actions-and-mutations).
+   *
+   * - In a Server Component, this will insert a meta tag to redirect the user to the target page.
+   * - In a Route Handler, it will serve a 307 to the caller.
+   * - In a Server Action, it will perform a client-side navigation when JavaScript is available or serve a 303 for a progressive enhancement form submission.
+   * - In a Server Action, type defaults to 'push' and 'replace' elsewhere.
+   *
+   * Read more: [Next.js Docs: redirect](https://nextjs.org/docs/app/api-reference/functions/redirect)
+   */
+  export function redirect<RouteType>(
+    /** The URL to redirect to */
+    url: __next_route_internal_types__.RouteImpl<RouteType>,
+    type?: RedirectType
+  ): never;
+  
+  /**
+   * This function allows you to redirect the user to another URL. It can be used in
+   * [Server Components](https://nextjs.org/docs/app/building-your-application/rendering/server-components),
+   * [Route Handlers](https://nextjs.org/docs/app/building-your-application/routing/route-handlers), and
+   * [Server Actions](https://nextjs.org/docs/app/building-your-application/data-fetching/server-actions-and-mutations).
+   *
+   * - In a Server Component, this will insert a meta tag to redirect the user to the target page.
+   * - In a Route Handler, it will serve a 308 to the caller.
+   * - In a Server Action, it will perform a client-side navigation when JavaScript is available or serve a 303 for a progressive enhancement form submission.
+   *
+   * Read more: [Next.js Docs: redirect](https://nextjs.org/docs/app/api-reference/functions/redirect)
+   */
+  export function permanentRedirect<RouteType>(
+    /** The URL to redirect to */
+    url: __next_route_internal_types__.RouteImpl<RouteType>,
+    type?: RedirectType
+  ): never;
+}
+
+declare module 'next/form' {
+  import type { FormProps as OriginalFormProps } from 'next/dist/client/form.js'
+
+  type FormRestProps = Omit<OriginalFormProps, 'action'>
+
+  export type FormProps<RouteInferType> = {
+    /**
+     * \`action\` can be either a \`string\` or a function.
+     * - If \`action\` is a string, it will be interpreted as a path or URL to navigate to when the form is submitted.
+     *   The path will be prefetched when the form becomes visible.
+     * - If \`action\` is a function, it will be called when the form is submitted. See the [React docs](https://react.dev/reference/react-dom/components/form#props) for more.
+     */
+    action: __next_route_internal_types__.RouteImpl<RouteInferType> | ((formData: FormData) => void)
+  } & FormRestProps
+
+  export default function Form<RouteType>(props: FormProps<RouteType>): JSX.Element
+}
+`;
 }
