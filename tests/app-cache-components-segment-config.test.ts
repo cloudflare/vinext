@@ -48,11 +48,13 @@ const CASES = [
   { dir: "metadata-sitemap", file: "sitemap.ts", exportNames: ["revalidate"] },
   { dir: "export-specifier", file: "page.tsx", exportNames: ["dynamicParams"] },
   { dir: "reexport", file: "page.tsx", exportNames: ["revalidate"] },
+  { dir: "escaped-identifier", file: "page.tsx", exportNames: ["revalidate"] },
   // Compiled by the @mdx-js/rollup plugin vinext adds, before the check runs.
   { dir: "mdx-page", file: "page.mdx", exportNames: ["revalidate"] },
 ];
 
-const CASE_DIRS = new Set(CASES.map((c) => c.dir));
+// md-recma needs the app's own MDX plugin, so its test builds it on its own.
+const CASE_DIRS = new Set([...CASES.map((c) => c.dir), "md-recma"]);
 
 /** Copies the fixture with the layout, the root page, app/_lib and only `dir`'s case. */
 function isolate(dir: string | null): Promise<string> {
@@ -103,8 +105,8 @@ describe("cacheComponents rejects incompatible route segment config", () => {
     }, 120_000);
   }
 
-  it("fails the build for an MDX page that the app's own MDX plugin compiles after the check", async () => {
-    // The app's plugin comes after vinext's, so the check sees MDX source.
+  it("fails the build for an MDX page compiled by the app's own MDX plugin", async () => {
+    // The app's plugin comes after vinext's: the check still reads its output.
     const root = await isolate("mdx-page");
     try {
       const error = await build(root, { plugins: [mdx()] });
@@ -112,6 +114,40 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       const text = errorText(error);
       expect(text).toContain("app/mdx-page/page.mdx");
       expect(text).toContain(incompatibleMessage("revalidate"));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("fails the build for a Markdown page whose MDX compiler adds the export", async () => {
+    // `pageExtensions` lists "md", which the app's MDX plugin compiles, and a
+    // recma plugin injects the export into the compiled module, as Next.js
+    // checks the MDX loader's output.
+    const injectRuntimeExport = () => (tree: { body: unknown[] }) => {
+      tree.body.unshift({
+        type: "ExportNamedDeclaration",
+        declaration: {
+          type: "VariableDeclaration",
+          kind: "const",
+          declarations: [
+            {
+              type: "VariableDeclarator",
+              id: { type: "Identifier", name: "runtime" },
+              init: { type: "Literal", value: "edge" },
+            },
+          ],
+        },
+        specifiers: [],
+        source: null,
+      });
+    };
+    const root = await isolate("md-recma");
+    try {
+      const error = await build(root, { plugins: [mdx({ recmaPlugins: [injectRuntimeExport] })] });
+      expect(error, "the build should fail").toBeDefined();
+      const text = errorText(error);
+      expect(text).toContain("app/md-recma/page.md");
+      expect(text).toContain(incompatibleMessage("runtime"));
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -45,14 +45,14 @@ function createIncompatibleSegmentConfigMessage(segment: string): string {
  * `cacheComponents` rejects, in source order. Like Next.js, it reads exported
  * function and variable declarations and the local name of export specifiers.
  */
-function findIncompatibleSegmentConfigExports(source: string, id: string): string[] | null {
+function findIncompatibleSegmentConfigExports(source: string, id: string): string[] {
   let ast;
   try {
+    // The compiled module: MDX and other extensions arrive as JavaScript.
     ast = parseProgram(source, { lang: scriptParserLanguage(id) ?? "jsx" });
   } catch {
-    // Not JavaScript (yet): syntax errors are reported by the plugins that
-    // compile the module.
-    return null;
+    // Syntax errors are reported by the plugins that compile the module.
+    return [];
   }
 
   const found = new Set<string>();
@@ -82,32 +82,8 @@ function findIncompatibleSegmentConfigExports(source: string, id: string): strin
   return [...found];
 }
 
-export function isMdxModule(id: string): boolean {
-  return /\.mdx$/i.test(id);
-}
-
-/**
- * Throws the Next.js error for the incompatible route segment configs the
- * module exports. An MDX module usually arrives compiled, but an app's own
- * MDX plugin may run after this check: its source then isn't JavaScript, and
- * `readMdxEsm` gives the module's ESM to read instead.
- */
-export function validateCacheComponentsSegmentConfig(
-  source: string,
-  id: string,
-  readMdxEsm?: ((source: string) => string) | null,
-): void {
-  let exports = findIncompatibleSegmentConfigExports(source, id);
-  if (exports === null && readMdxEsm && isMdxModule(id)) {
-    let esm: string;
-    try {
-      esm = readMdxEsm(source);
-    } catch {
-      // Invalid MDX is reported by the MDX plugin.
-      return;
-    }
-    exports = findIncompatibleSegmentConfigExports(esm, id);
-  }
-  if (!exports || exports.length === 0) return;
+export function validateCacheComponentsSegmentConfig(source: string, id: string): void {
+  const exports = findIncompatibleSegmentConfigExports(source, id);
+  if (exports.length === 0) return;
   throw new Error(exports.map(createIncompatibleSegmentConfigMessage).join("\n"));
 }

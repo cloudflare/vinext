@@ -42,6 +42,8 @@ export default defineConfig({
       "tests/e2e/cloudflare-next-intl-example/**",
       "examples/**",
       "packages/types/next/upstream/**",
+      // Keeps an escaped identifier that formatting would rewrite.
+      "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
     ],
   },
   lint: {
