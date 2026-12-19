@@ -131,15 +131,17 @@ describe.each(targetsFor(FIXTURE_DIR))(
     });
 
     // Next.js awaits `stream.allReady` before reading the registry, so a rule
-    // that registers inside a Suspense boundary still reaches the head. The
+    // that registers inside a Suspense boundary still reaches the head. vinext
+    // waits for it when the shell used styled-jsx, as this page's does. The
     // component is lazy: its styled-jsx module loads during the render.
     it("puts the styled-jsx styles of a lazy component that resolves after the shell in the head", async () => {
       const { status, html, head, body } = await render(target, "/suspense");
       expect(status).toBe(200);
+      expect(head).toMatch(STYLED_JSX_RULE("p", "slateblue"));
       expect(head).toMatch(STYLED_JSX_RULE("span", "green"));
       expect(body).not.toContain("<style");
       expect(body).toMatch(/<span class="jsx-[\w-]+">late styled-jsx<\/span>/);
-      expect(html).toContain("<p>shell</p>");
+      expect(html).toMatch(/<p class="jsx-[\w-]+">shell<\/p>/);
     });
 
     // Next.js's registry is outermost, and styled-jsx's `StyleRegistry` takes

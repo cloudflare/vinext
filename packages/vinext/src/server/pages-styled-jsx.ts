@@ -32,6 +32,8 @@ export type PagesStyleRegistry = {
   flushStyles(nonce?: string): ReactElement[];
   /** The same, as the HTML styled-jsx's `<style>` elements render to. */
   flushStylesHTML(nonce?: string): string;
+  /** Whether a styled-jsx element or hook of this render created its registry. */
+  isUsed(): boolean;
 };
 
 export function createPagesStyleRegistry(
@@ -48,6 +50,9 @@ export function createPagesStyleRegistry(
     return rules;
   };
   return {
+    isUsed() {
+      return collector.registry !== null;
+    },
     wrap(element) {
       return React.createElement(context.Provider, { value: collector }, element);
     },
@@ -76,10 +81,14 @@ export function createPagesStyleRegistry(
 
 /**
  * The document `styles` of a render whose `_document` has no `getInitialProps`
- * of its own: every rule the body registered, read once the whole body has
- * rendered (`allReady`), Suspense boundaries that resolve after the shell
- * included. Next.js does the same: it awaits `stream.allReady`, then renders
- * `jsxStyleRegistry.styles()` into the head (render.tsx).
+ * of its own. Next.js awaits `stream.allReady`, then renders
+ * `jsxStyleRegistry.styles()` into the head (render.tsx), so the rules of
+ * Suspense boundaries that resolve after the shell are in it too.
+ *
+ * vinext streams Pages bodies, so it waits for `allReady` only when the render
+ * uses styled-jsx: when the shell (or an `AppTree` pass before it) created the
+ * render's registry. A render without styled-jsx in its shell streams as
+ * before, and a rule that first registers after its shell is not collected.
  *
  * The nonce follows the document Next.js would call: the default document, or
  * a class that inherits `Document.getInitialProps`, returns the styles through
@@ -92,6 +101,7 @@ export async function readPagesDocumentStylesHTML(
   DocumentComponent: unknown,
   nonce: string | undefined,
 ): Promise<string> {
+  if (!styleRegistry.isUsed()) return "";
   // A render that fails after the shell errors the body stream, which the
   // response pipeline handles; the styles are read either way.
   await (bodyStream as ReadableStream<Uint8Array> & { allReady?: Promise<void> }).allReady?.catch(

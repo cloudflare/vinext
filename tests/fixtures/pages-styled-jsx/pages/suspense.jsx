@@ -10,6 +10,11 @@ const LateStyled = lazy(() =>
 export default function SuspensePage() {
   return (
     <main>
+      <style jsx>{`
+        p {
+          color: slateblue;
+        }
+      `}</style>
       <p>shell</p>
       <Suspense fallback={<p>loading late styles</p>}>
         <LateStyled />
