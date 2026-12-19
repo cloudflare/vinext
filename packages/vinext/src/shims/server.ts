@@ -28,6 +28,7 @@ import {
 } from "./unified-request-context.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
+import { parseLocalhostURL } from "../utils/localhost-url.js";
 import { trustProxy } from "../server/proxy-trust.js";
 
 /** @deprecated Import ImageResponse from `next/og` instead. */
@@ -531,7 +532,7 @@ export class NextURL {
   private _dataPathLocale: string | undefined;
 
   constructor(input: string | URL, base?: string | URL, config?: NextURLConfig) {
-    this._url = new URL(input.toString(), base);
+    this._url = parseLocalhostURL(input, base);
     this._headers = config?.headers;
     this._configBasePath = config?.basePath ?? "";
     this._basePath = this._configBasePath;
@@ -714,7 +715,7 @@ export class NextURL {
     return href.slice(0, baseEnd) + formatted + search + hash;
   }
   set href(value: string) {
-    this._url.href = value;
+    this._url = parseLocalhostURL(value);
     this._analyzeTrailingSlash();
     this._stripBasePath();
     this._parseBuildId();
