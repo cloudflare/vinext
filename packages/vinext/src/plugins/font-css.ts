@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path, { toSlash } from "pathslash";
-import { isFileLoadingAllowed, type Plugin, type ViteDevServer } from "vite";
+import { isFileLoadingAllowed, type ESTree, type Plugin, type ViteDevServer } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 
 /**
@@ -76,71 +76,19 @@ export function createFontCssStore(): FontCssStore {
 /**
  * Whether a module transformed in `environmentName` is an App Router server
  * module whose font calls can be CSS modules: a `"use client"` module only
- * leaves client references in the RSC graph.
+ * leaves client references in the RSC graph. Read from the parsed `program`'s
+ * directives, as @vitejs/plugin-rsc reads them (`hasDirective`).
  */
-export function canUseFontCssModule(environmentName: string | undefined, code: string): boolean {
-  return environmentName === "rsc" && !hasUseClientDirective(code);
-}
-
-// ECMAScript's line terminators, which end a line comment and, by automatic
-// semicolon insertion, a directive.
-const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
-const isLineTerminator = (char: string) =>
-  char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029";
-
-// The index after the whitespace and comments at `index`, and whether they
-// held a line break, or null in an unterminated comment.
-function skipTrivia(code: string, index: number): { index: number; newline: boolean } | null {
-  let newline = false;
-  while (index < code.length) {
-    const char = code[index] ?? "";
-    if (/\s/.test(char)) {
-      if (isLineTerminator(char)) newline = true;
-      index++;
-    } else if (code.startsWith("//", index)) {
-      // The terminator stays, for the whitespace branch to count.
-      index += 2;
-      while (index < code.length && !isLineTerminator(code[index] ?? "")) index++;
-    } else if (code.startsWith("/*", index)) {
-      const end = code.indexOf("*/", index + 2);
-      if (end === -1) return null;
-      if (LINE_TERMINATOR_RE.test(code.slice(index, end))) newline = true;
-      index = end + 2;
-    } else {
-      break;
-    }
-  }
-  return { index, newline };
-}
-
-// Whether `code`'s directive prologue holds a `"use client"` directive, as
-// @vitejs/plugin-rsc reads every directive of a module (`"use strict";
-// "use client";` included). A scan rather than a regex: a lazy comment
-// alternative inside a repeated group backtracks exponentially on inputs like
-// `/*` + `*//*`….
-function hasUseClientDirective(code: string): boolean {
-  let trivia = skipTrivia(code, 0);
-  while (trivia) {
-    const quote = code[trivia.index];
-    if (quote !== '"' && quote !== "'") return false;
-    // The string literal, up to its closing quote. `\u2028` and `\u2029` may
-    // stand in a string literal unescaped; `\n` and `\r` may not.
-    let end = trivia.index + 1;
-    while (end < code.length && code[end] !== quote && code[end] !== "\n" && code[end] !== "\r") {
-      end += code[end] === "\\" ? 2 : 1;
-    }
-    if (code[end] !== quote) return false;
-    const value = code.slice(trivia.index + 1, end);
-    // A directive is a statement of the literal alone: `;`, a line break or
-    // the end of the module ends it.
-    const after = skipTrivia(code, end + 1);
-    if (!after) return false;
-    const terminated = code[after.index] === ";" || after.newline || after.index >= code.length;
-    if (!terminated) return false;
-    if (value === "use client") return true;
-    trivia = skipTrivia(code, code[after.index] === ";" ? after.index + 1 : after.index);
-  }
-  return false;
+export function canUseFontCssModule(
+  environmentName: string | undefined,
+  program: ESTree.Program,
+): boolean {
+  return (
+    environmentName === "rsc" &&
+    !program.body.some(
+      (node) => node.type === "ExpressionStatement" && node.directive === "use client",
+    )
+  );
 }
 
 /** The owner file a module id stands for. */

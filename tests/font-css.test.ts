@@ -1,5 +1,6 @@
 import path, { toSlash } from "pathslash";
 import type { ResolvedConfig } from "vite";
+import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   canUseFontCssModule,
@@ -264,52 +265,43 @@ describe("relativeFontCssUrl", () => {
 });
 
 describe("canUseFontCssModule", () => {
+  // As the font transforms pass it: the module's parsed program.
+  const canUse = (environmentName: string | undefined, code: string) =>
+    canUseFontCssModule(environmentName, parseProgram(code, { lang: "tsx" }));
+
   it("accepts server modules of the RSC environment", () => {
-    expect(canUseFontCssModule("rsc", 'import x from "next/font/local";')).toBe(true);
-    expect(canUseFontCssModule("rsc", '/* "use client" */ const a = "use client";')).toBe(true);
+    expect(canUse("rsc", 'import x from "next/font/local";')).toBe(true);
+    expect(canUse("rsc", '/* "use client" */ const a = "use client";')).toBe(true);
   });
 
   it("rejects other environments", () => {
-    expect(canUseFontCssModule("ssr", "const a = 1;")).toBe(false);
-    expect(canUseFontCssModule(undefined, "const a = 1;")).toBe(false);
+    expect(canUse("ssr", "const a = 1;")).toBe(false);
+    expect(canUse(undefined, "const a = 1;")).toBe(false);
   });
 
   it('rejects modules that open with "use client" after whitespace and comments', () => {
-    expect(canUseFontCssModule("rsc", '"use client";')).toBe(false);
-    expect(canUseFontCssModule("rsc", "\n// note\n/* a\n * b */ 'use client'\n")).toBe(false);
+    expect(canUse("rsc", '"use client";')).toBe(false);
+    expect(canUse("rsc", "\n// note\n/* a\n * b */ 'use client'\n")).toBe(false);
+    expect(canUse("rsc", '#!/usr/bin/env node\n"use client";')).toBe(false);
   });
 
   it('rejects a "use client" directive after other directives', () => {
     // @vitejs/plugin-rsc reads every directive of the prologue.
-    expect(canUseFontCssModule("rsc", '"use strict"; "use client";')).toBe(false);
-    expect(canUseFontCssModule("rsc", "'use strict'\n// note\n\"use client\"\nexport {};")).toBe(
-      false,
-    );
-    expect(canUseFontCssModule("rsc", '"use strict"; /* a */ "use client"')).toBe(false);
-  });
-
-  it("ends a directive at any ECMAScript line terminator", () => {
-    // U+2028 and U+2029 end a statement by automatic semicolon insertion.
-    expect(canUseFontCssModule("rsc", '"use strict"\u2028"use client"')).toBe(false);
-    expect(canUseFontCssModule("rsc", '"use strict"\u2029"use client"')).toBe(false);
-    expect(canUseFontCssModule("rsc", '"use strict"\r"use client"')).toBe(false);
-    // ...and a line comment.
-    expect(canUseFontCssModule("rsc", '"use strict" // a\u2028"use client"')).toBe(false);
-    expect(canUseFontCssModule("rsc", '// a\u2029"use client"')).toBe(false);
-    // A string literal may hold them unescaped.
-    expect(canUseFontCssModule("rsc", '"a\u2028b"; "use client"')).toBe(false);
+    expect(canUse("rsc", '"use strict"; "use client";')).toBe(false);
+    expect(canUse("rsc", "'use strict'\n// note\n\"use client\"\nexport {};")).toBe(false);
+    expect(canUse("rsc", '"use strict"; /* a */ "use client"')).toBe(false);
+    expect(canUse("rsc", '"use strict" "use client"')).toBe(false);
+    // U+2028 and U+2029 end a line comment and a directive too.
+    expect(canUse("rsc", '"use strict" // a\u2029"use client"')).toBe(false);
+    expect(canUse("rsc", '"use strict"\u2028"use client"')).toBe(false);
+    // A line continuation in an earlier directive, CRLF included.
+    expect(canUse("rsc", '"x\\\r\ny";\n"use client"')).toBe(false);
   });
 
   it('accepts "use client" outside the directive prologue', () => {
-    expect(canUseFontCssModule("rsc", '"use strict"; const a = "use client";')).toBe(true);
-    expect(canUseFontCssModule("rsc", '"use client" + suffix;')).toBe(true);
-    expect(canUseFontCssModule("rsc", '"a\\"b"; "use client";')).toBe(false);
-  });
-
-  it("scans an unterminated comment run in linear time", () => {
-    const code = `/*${"*//*".repeat(50_000)}`;
-    const start = performance.now();
-    expect(canUseFontCssModule("rsc", code)).toBe(true);
-    expect(performance.now() - start).toBeLessThan(1000);
+    expect(canUse("rsc", '"use strict"; const a = "use client";')).toBe(true);
+    expect(canUse("rsc", '"use client" + suffix;')).toBe(true);
+    // A line break doesn't end an expression the next line continues.
+    expect(canUse("rsc", '"use client"\n+ "";')).toBe(true);
   });
 });

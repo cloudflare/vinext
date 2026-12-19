@@ -710,7 +710,7 @@ export function createGoogleFontsPlugin(
         // of the module (see `plugins/font-css.ts`), in the calls' source order.
         const ownerFile = fontCssOwnerFile(id);
         const cssModuleCalls =
-          fontCss !== undefined && canUseFontCssModule(this.environment?.name, code);
+          fontCss !== undefined && canUseFontCssModule(this.environment?.name, program);
         const moduleCss: string[] = [];
         const preloadImports: string[] = [];
         const fontLocals = new Map<string, string>();
@@ -1202,7 +1202,7 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
         // as the runtime registered them.
         const ownerFile = fontCssOwnerFile(id);
         const cssModuleCalls =
-          fontCss !== undefined && canUseFontCssModule(this.environment?.name, code);
+          fontCss !== undefined && canUseFontCssModule(this.environment?.name, program);
         const moduleCss: string[] = [];
         const moduleKey = toSlash(path.relative(this.environment?.config?.root ?? "", ownerFile));
 
