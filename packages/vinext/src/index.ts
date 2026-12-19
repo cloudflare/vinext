@@ -137,6 +137,11 @@ import {
   isRscScanGlobImportsAffected,
 } from "./plugins/rsc-scan-glob-imports.js";
 import {
+  createRscFizzDevPlugin,
+  createRscFizzOptimizeDepsPlugin,
+  createRscFizzResolvePlugin,
+} from "./plugins/rsc-react-dom-server.js";
+import {
   normalizePathnameForRouteMatch,
   normalizePathnameForRouteMatchStrict,
 } from "./routing/utils.js";
@@ -618,11 +623,21 @@ function reactServerDomNodeEntry(
   const match = REACT_SERVER_DOM_EDGE_ENTRY.exec(id);
   if (!match) return undefined;
   const entry = match[2] as keyof typeof REACT_DOM_BUILDS;
+  return reactDomBuild(conditionsOf(entry), entry) === "node" ? `${match[1]}.node` : undefined;
+}
+
+/**
+ * The build of react-dom's entry `entry` that `conditions` select, as
+ * react-dom's export map would without the `react-server` condition.
+ */
+function reactDomBuild(
+  conditions: readonly string[],
+  entry: keyof typeof REACT_DOM_BUILDS,
+): string {
   const builds = REACT_DOM_BUILDS[entry];
-  const conditions = conditionsOf(entry);
-  const build =
-    builds.conditions.find(([condition]) => conditions.includes(condition))?.[1] ?? builds.fallback;
-  return build === "node" ? `${match[1]}.node` : undefined;
+  return (
+    builds.conditions.find(([condition]) => conditions.includes(condition))?.[1] ?? builds.fallback
+  );
 }
 
 // vinext's cache runtime lazily imports plugin-rsc's React serializer, and the
@@ -2364,6 +2379,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let topLevelFileNames: ReturnType<typeof getOutputFileNames> = {};
   let environmentFileNames: Record<string, ReturnType<typeof getOutputFileNames>> = {};
   let hasCloudflarePlugin = false;
+  // The RSC environment's resolved conditions, for its dependency optimizer,
+  // whose Rolldown plugins have no Vite environment to read them from.
+  let rscResolveConditions: readonly string[] = [];
   let matchedMultiStageOutput: VinextMultiStageOutput | undefined;
   let selectedMultiStageOutput: VinextMultiStageOutput | undefined;
   const isMultiStageServerEnvironment = (environment: {
@@ -5175,7 +5193,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 ...routeSourceOptimizeEntries(toRelativeFileEntry(root, pagesDir)),
               ]
             : optimizeEntries;
-          const additionalRscOptimizeIncludes: string[] = [];
+          // In dev the RSC environment loads CommonJS dependencies only
+          // through its optimizer, which pre-bundles react-dom's Fizz entries
+          // with a client React (vinext:rsc-react-dom-server:optimize-deps).
+          const additionalRscOptimizeIncludes: string[] =
+            env.command === "serve" ? ["react-dom/server", "react-dom/static"] : [];
           if (
             env.command === "serve" &&
             hasCloudflarePlugin &&
@@ -5632,6 +5654,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 : []),
             importMetaUrlCapability.optimizeDepsPlugin,
             createShimRequirePlugin(),
+            ...(name === "rsc"
+              ? [
+                  createRscFizzOptimizeDepsPlugin((entry) =>
+                    reactDomBuild(rscResolveConditions, entry),
+                  ),
+                ]
+              : []),
           ];
           // Covers server environments vinext does not create, such as other
           // plugins' Worker environments.
@@ -5683,6 +5712,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
 
       async configResolved(config) {
+        rscResolveConditions = config.environments.rsc?.resolve.conditions ?? [];
         // Config-loaded plugins claim only after Vite identifies the loaded
         // file. An unused vinext() or a nested server with its own bundled
         // plugin instance may otherwise take the outer CLI's reservation.
@@ -6586,7 +6616,7 @@ export const loadServerActionClient = ${
       // it for `react-dom/server` and `react-dom/static` under the `workerd`
       // condition; resolve the .edge entries directly so the Worker does not
       // depend on the Cloudflare plugin's condition list. The RSC environment
-      // keeps React's react-server entries, which reject these APIs.
+      // resolves them with vinext:rsc-react-dom-server instead.
       name: "vinext:cloudflare-react-dom-edge",
       enforce: "pre",
       resolveId: {
@@ -6603,6 +6633,10 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // Route handlers and Server Components can render HTML with react-dom's
+    // Fizz renderer, as in Next.js. See plugins/rsc-react-dom-server.ts.
+    createRscFizzResolvePlugin(reactDomBuild),
+    createRscFizzDevPlugin(),
     {
       // On Node, `react-dom/server` resolves to React's Node Fizz build, which
       // schedules its work with setImmediate. plugin-rsc imports the edge build

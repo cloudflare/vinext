@@ -25,11 +25,42 @@ const AppRouterScrollCommitContext = React.createContext<number | null>(null);
 type ScrollTargetState = "no-client-rects" | "in-viewport" | "out-of-viewport";
 
 /**
- * Check where the top edge of the route content is relative to the viewport.
+ * Resolve the root scroll padding used as the top of the usable viewport.
+ *
+ * Ported from Next.js layout-router.tsx (`getScrollPaddingTopInPixels`):
+ * computed lengths serialize as pixels, but percentages remain relative to
+ * the scrollport. Values that still contain unresolved CSS math keep the
+ * previous boundary of 0.
+ */
+function getScrollPaddingTopInPixels(htmlElement: HTMLElement, viewportHeight: number): number {
+  const scrollPaddingTop = getComputedStyle(htmlElement).scrollPaddingTop;
+  const value = Number.parseFloat(scrollPaddingTop);
+
+  if (!Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+
+  if (scrollPaddingTop.endsWith("px")) {
+    return value;
+  }
+
+  if (scrollPaddingTop.endsWith("%")) {
+    return (value / 100) * viewportHeight;
+  }
+
+  return 0;
+}
+
+/**
+ * Check where the top edge of the route content is relative to the usable
+ * viewport: below the root `scroll-padding-top` (e.g. a sticky header) and
+ * above the viewport bottom. The padding is read lazily, only once the
+ * content has client rects.
  */
 function getScrollTargetState(
   instance: React.FragmentInstance,
   viewportHeight: number,
+  getScrollPaddingTop: () => number,
 ): ScrollTargetState {
   const rects = instance.getClientRects();
   if (rects.length === 0) {
@@ -43,7 +74,9 @@ function getScrollTargetState(
     }
   }
 
-  return elementTop >= 0 && elementTop <= viewportHeight ? "in-viewport" : "out-of-viewport";
+  return elementTop >= getScrollPaddingTop() && elementTop <= viewportHeight
+    ? "in-viewport"
+    : "out-of-viewport";
 }
 
 function isRenderedHashTarget(element: Element): boolean {
@@ -123,7 +156,13 @@ function handlePotentialScroll(
     const htmlElement = document.documentElement;
     // Reading `clientHeight` forces a reflow, and it won't change here.
     const viewportHeight = htmlElement.clientHeight;
-    const initialTargetState = getScrollTargetState(instance, viewportHeight);
+    let scrollPaddingTop: number | null = null;
+    const getScrollPaddingTop = () => {
+      // Resolved once, after the geometry read, and reused for the second check.
+      scrollPaddingTop ??= getScrollPaddingTopInPixels(htmlElement, viewportHeight);
+      return scrollPaddingTop;
+    };
+    const initialTargetState = getScrollTargetState(instance, viewportHeight, getScrollPaddingTop);
 
     // An empty Fragment is not a scroll target. Leave the intent pending so
     // the post-navigation fallback in next/navigation handles it.
@@ -143,7 +182,7 @@ function handlePotentialScroll(
     // would also scroll horizontally, so only reset the vertical position.
     htmlElement.scrollTop = 0;
 
-    if (getScrollTargetState(instance, viewportHeight) === "out-of-viewport") {
+    if (getScrollTargetState(instance, viewportHeight, getScrollPaddingTop) === "out-of-viewport") {
       instance.scrollIntoView();
     }
   });
