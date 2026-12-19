@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
+import { createIsolatedFixture, sourceVinextWorkerDeps, testCacheDir } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -68,6 +68,7 @@ describe("segment fetchCache modes on the Workers runtime in dev", () => {
     )) as { cloudflare: CloudflarePluginFactory };
     server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       define: {
         "process.env.VINEXT_FETCH_CACHE_MODE_PROBE_URL": JSON.stringify(upstreamUrl),

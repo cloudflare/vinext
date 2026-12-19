@@ -1511,11 +1511,15 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-segment-config: {}
+
   tests/fixtures/app-cache-components-static: {}
 
   tests/fixtures/app-cjs-mjs-pages: {}
 
   tests/fixtures/app-cjs-nested-module-scope: {}
+
+  tests/fixtures/app-cjs-next-default-import: {}
 
   tests/fixtures/app-cjs-output-scope: {}
 
@@ -1578,6 +1582,8 @@ importers:
   tests/fixtures/app-ppr-fallback-shell: {}
 
   tests/fixtures/app-public-basepath: {}
+
+  tests/fixtures/app-public-file-rewrite: {}
 
   tests/fixtures/app-root-params-export: {}
 

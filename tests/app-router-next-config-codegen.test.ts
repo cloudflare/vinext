@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { generateRscEntry } from "../packages/vinext/src/entries/app-rsc-entry.js";
 import { generateSsrEntry } from "../packages/vinext/src/entries/app-ssr-entry.js";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 
 describe("App Router next.config.js features (generateRscEntry)", () => {
   // Use a minimal route list for testing — we only care about the generated config handling code
@@ -441,6 +442,7 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
 
       const testServer = await createServer({
         root: tmpDir,
+        cacheDir: testCacheDir(tmpDir),
         configFile: false,
         plugins: [vinext({ appDir: tmpDir })],
         server: { port: 0 },

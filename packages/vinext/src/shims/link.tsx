@@ -886,6 +886,7 @@ async function promotePrefetchEntriesForNavigation(href: string): Promise<void> 
   try {
     target = new URL(fullHref, window.location.href);
   } catch {
+    // An unparseable href has nothing to prefetch.
     return;
   }
   // Only the variants this Link's navigation would consume.
@@ -1916,5 +1917,10 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   );
   /* oxlint-enable eslint-plugin-react-hooks/rules-of-hooks */
 });
+
+// `next/link` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/link.js), so a CommonJS dependency's
+// `__importDefault(require("next/link")).default` is the component.
+export const __esModule = true;
 
 export default Link;

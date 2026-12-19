@@ -72,3 +72,7 @@ next-env.d.ts
 # (normally cleaned up in afterEach; ignore so a crashed run can't commit them).
 __lint_rule_fixtures__-*
 .vitest/
+!tests/fixtures/client-reference-dedup-internals/node_modules/
+tests/fixtures/client-reference-dedup-internals/node_modules/*
+!tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/
+!tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/**
