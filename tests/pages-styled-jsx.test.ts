@@ -208,6 +208,16 @@ describe.each(targetsFor(FIXTURE_DIR))(
       });
     }
 
+    // On the edge runtime, Next.js doesn't call the document's
+    // `getInitialProps` and renders `jsxStyleRegistry.styles()` without the
+    // nonce (render.tsx). `/` exports `runtime: "experimental-edge"`; the
+    // rule's pattern allows no attribute after its id.
+    it("puts an edge page's rules in the head without the CSP nonce", async () => {
+      const { status, head } = await render(target, "/", CSP_HEADERS);
+      expect(status).toBe(200);
+      expect(head).toMatch(STYLED_JSX_RULE("p", "(?:blue|#00f)"));
+    });
+
     it("emits no styled-jsx styles for a page without them", async () => {
       // Render a styled-jsx page first, so its rules can't leak into the next render.
       await render(target, "/");

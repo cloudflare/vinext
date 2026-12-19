@@ -124,6 +124,7 @@ import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 import {
   createPagesStyleRegistry,
+  isEdgeRuntimePage,
   readPagesDocumentStylesHTML,
   type PagesStyleRegistry,
   type StyledJsxCollectorContext,
@@ -400,6 +401,8 @@ async function streamPageToResponseImpl(
      * `AppTree` of `_app.getInitialProps` registered in too.
      */
     styleRegistry?: PagesStyleRegistry | null;
+    /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+    isEdgeRuntime?: boolean;
   },
 ): Promise<void> {
   const {
@@ -423,6 +426,7 @@ async function streamPageToResponseImpl(
     preserveExistingContentType = false,
     onDocumentBody,
     styleRegistry = null,
+    isEdgeRuntime = false,
   } = options;
   const { React, renderToReadableStream } = await loadPagesDevReact(runner);
 
@@ -469,6 +473,7 @@ async function streamPageToResponseImpl(
             bodyStream,
             DocumentComponent,
             scriptNonce,
+            isEdgeRuntime,
           )
         : "";
 
@@ -1908,6 +1913,7 @@ export function createSSRHandler(
           server,
           runner,
           styleRegistry: await getStyleRegistry(),
+          isEdgeRuntime: isEdgeRuntimePage(pageModule),
           fontHeadHTML,
           assetHeadHTML,
           scripts: allScripts,
@@ -2316,6 +2322,7 @@ async function renderErrorPage(
           server,
           runner,
           styleRegistry,
+          isEdgeRuntime: isEdgeRuntimePage(errorModule),
           scriptNonce,
           fontHeadHTML: "",
           assetHeadHTML,
@@ -2359,8 +2366,13 @@ async function renderErrorPage(
           renderToStringAsync(renderToReadableStream, styleRegistry?.wrap(element) ?? element),
         );
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
-        // The page was rendered whole (`allReady`), so every rule is in.
-        const stylesHTML = styleRegistry?.flushStylesHTML(scriptNonce) ?? "";
+        // The page was rendered whole (`allReady`), so every rule is in. The
+        // default document returns them with the nonce, except on the edge
+        // runtime, where Next.js doesn't call its `getInitialProps`.
+        const stylesHTML =
+          styleRegistry?.flushStylesHTML(
+            isEdgeRuntimePage(errorModule) ? undefined : scriptNonce,
+          ) ?? "";
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
           markDocumentAssetPropsProtectedTags(assetHtml, protectedAssetMarker);

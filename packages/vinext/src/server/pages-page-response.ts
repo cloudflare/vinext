@@ -188,6 +188,8 @@ type RenderPagesPageResponseOptions = {
    * head, like Next.js's per-render `jsxStyleRegistry`.
    */
   styleRegistry?: PagesStyleRegistry | null;
+  /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+  isEdgeRuntime?: boolean;
   err?: Error;
   flushPreloads?: (() => Promise<void> | void) | undefined;
   fontLinkHeader: string;
@@ -668,6 +670,7 @@ export async function renderPagesPageResponse(
             bodyStream,
             options.DocumentComponent,
             options.scriptNonce,
+            options.isEdgeRuntime === true,
           )
         : "";
 

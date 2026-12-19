@@ -17,6 +17,7 @@
  */
 import React, { type Context, type ReactElement, type ReactNode } from "react";
 import type { StyledJsxCollector } from "vinext/shims/styled-jsx-registry";
+import { isEdgeApiRuntime } from "./edge-api-runtime.js";
 import { escapeHtmlAttr } from "./html.js";
 
 export type StyledJsxCollectorContext = Context<StyledJsxCollector | null>;
@@ -90,16 +91,19 @@ export function createPagesStyleRegistry(
  * render's registry. A render without styled-jsx in its shell streams as
  * before, and a rule that first registers after its shell is not collected.
  *
- * The nonce follows the document Next.js would call: the default document, or
- * a class that inherits `Document.getInitialProps`, returns the styles through
- * `defaultGetInitialProps` with the request's nonce; a `_document` without a
- * `getInitialProps` (a function component) gets them without one.
+ * The nonce follows the document Next.js would call: on the Node.js runtime,
+ * the default document, or a class that inherits `Document.getInitialProps`,
+ * returns the styles through `defaultGetInitialProps` with the request's
+ * nonce. A `_document` without a `getInitialProps` (a function component), or
+ * any page on the edge runtime, where Next.js never calls the document's
+ * `getInitialProps`, gets them without one (render.tsx).
  */
 export async function readPagesDocumentStylesHTML(
   styleRegistry: PagesStyleRegistry,
   bodyStream: ReadableStream<Uint8Array>,
   DocumentComponent: unknown,
   nonce: string | undefined,
+  isEdgeRuntime: boolean,
 ): Promise<string> {
   if (!styleRegistry.isUsed()) return "";
   // A render that fails after the shell errors the body stream, which the
@@ -108,9 +112,20 @@ export async function readPagesDocumentStylesHTML(
     () => {},
   );
   const documentNonce =
-    !DocumentComponent ||
-    typeof (DocumentComponent as { getInitialProps?: unknown }).getInitialProps === "function"
+    !isEdgeRuntime &&
+    (!DocumentComponent ||
+      typeof (DocumentComponent as { getInitialProps?: unknown }).getInitialProps === "function")
       ? nonce
       : undefined;
   return styleRegistry.flushStylesHTML(documentNonce);
+}
+
+/**
+ * Whether a page renders on the edge runtime. Next.js reads a page's runtime
+ * as `runtime ?? config.runtime` (`get-page-static-info.ts`).
+ */
+export function isEdgeRuntimePage(pageModule: unknown): boolean {
+  const page = pageModule as { runtime?: unknown; config?: { runtime?: unknown } } | null;
+  const runtime = page?.runtime ?? page?.config?.runtime;
+  return typeof runtime === "string" && isEdgeApiRuntime(runtime);
 }

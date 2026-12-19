@@ -114,7 +114,11 @@ import {
 } from "./pages-get-initial-props.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
-import { createPagesStyleRegistry, type StyledJsxCollectorContext } from "./pages-styled-jsx.js";
+import {
+  createPagesStyleRegistry,
+  isEdgeRuntimePage,
+  type StyledJsxCollectorContext,
+} from "./pages-styled-jsx.js";
 
 export async function renderTracedPagesPageResponse(
   options: Parameters<typeof renderPagesPageResponse>[0],
@@ -1151,6 +1155,7 @@ export function createPagesPageHandler(
             },
             DocumentComponent,
             styleRegistry,
+            isEdgeRuntime: isEdgeRuntimePage(pageModule),
             err: err instanceof Error ? err : undefined,
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,
