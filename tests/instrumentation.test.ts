@@ -126,6 +126,7 @@ async function withInjectClientServer(
   const tmpDir = setupInjectProject(options);
   const testServer = await createServer({
     root: tmpDir,
+    cacheDir: path.join(tmpDir, ".vite-cache"),
     configFile: false,
     plugins: [vinext({ appDir: tmpDir })],
     server: { port: 0 },

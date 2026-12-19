@@ -403,7 +403,10 @@ async function drainProbeBody(response: Response, deadlineAt: number): Promise<s
     void reader.cancel().catch(() => {});
     try {
       reader.releaseLock();
-    } catch {}
+    } catch {
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
+    }
   }
 }
 
@@ -483,7 +486,10 @@ function continueCapturedBody(
     released = true;
     try {
       reader.releaseLock();
-    } catch {}
+    } catch {
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
+    }
   };
   return new ReadableStream<Uint8Array>(
     {
@@ -589,7 +595,10 @@ export async function captureCacheabilityAdmissionBody(
     const release = () => {
       try {
         reader.releaseLock();
-      } catch {}
+      } catch {
+        // Best-effort cleanup: a failed release leaves nothing to undo, and the
+        // caller's own error or result matters more than this one.
+      }
     };
     try {
       const cancellation = reader.cancel(error);

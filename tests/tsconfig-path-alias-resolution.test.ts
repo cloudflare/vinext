@@ -30,6 +30,7 @@ import {
   buildPagesFixture,
   startFixtureServer,
   fetchHtml,
+  testCacheDir,
 } from "./helpers.js";
 
 const tmpDirs: string[] = [];
@@ -357,6 +358,7 @@ export default function Layout({ children }) { return <html><body>{children}</bo
       const { root, alias } = fixture(kind);
       const server = await createServer({
         root,
+        cacheDir: testCacheDir(root),
         configFile: false,
         plugins: [vinext({ appDir: root })],
         resolve: { alias },
@@ -484,8 +486,10 @@ describe("tsconfig path targets (fallbacks and .d.ts)", () => {
     customLogger.warn = (msg) => {
       warnings.push(msg);
     };
+    const root = path.resolve(import.meta.dirname, "fixtures/tsconfig-paths-declaration-only");
     const server = await createServer({
-      root: path.resolve(import.meta.dirname, "fixtures/tsconfig-paths-declaration-only"),
+      root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       customLogger,
       plugins: [vinext({ disableAppRouter: true })],

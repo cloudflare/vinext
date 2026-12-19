@@ -29,6 +29,7 @@ import { loadDotenv } from "./config/dotenv.js";
 import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
 import { generateRouteTypes } from "./typegen.js";
+import { isUnknownRecord } from "./utils/record.js";
 import {
   findViteRoot,
   getViteCliInvocation,
@@ -107,10 +108,14 @@ function resolveProjectViteCli(root: string): string {
     }
 
     const packageRoot = path.dirname(packagePath);
-    const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf-8")) as {
-      bin?: string | Record<string, string>;
-    };
-    const bin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.vite;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packagePath, "utf-8"));
+    const binField = isUnknownRecord(packageJson) ? packageJson.bin : undefined;
+    const bin =
+      typeof binField === "string"
+        ? binField
+        : isUnknownRecord(binField) && typeof binField.vite === "string"
+          ? binField.vite
+          : undefined;
     const cliPath = bin
       ? path.resolve(packageRoot, bin)
       : path.join(path.dirname(require.resolve("vite")), "cli.js");

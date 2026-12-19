@@ -1,4 +1,5 @@
 import type { Plugin } from "vite";
+import { isUnknownRecord } from "../utils/record.js";
 
 /**
  * V8's file-level explicit compile hint (Chrome 136+). V8 compiles every
@@ -9,12 +10,11 @@ import type { Plugin } from "vite";
  */
 export const CLIENT_COMPILE_HINT = "//# allFunctionsCalledOnLoad";
 
-type SourceMapLike = { mappings: string };
-
 /** Shifts a sourcemap down one generated line, for a line added at the top. */
 function shiftSourceMapSource(source: string | Uint8Array): string {
   const text = typeof source === "string" ? source : new TextDecoder().decode(source);
-  const map = JSON.parse(text) as SourceMapLike;
+  const map: unknown = JSON.parse(text);
+  if (!isUnknownRecord(map) || typeof map.mappings !== "string") return text;
   map.mappings = ";" + map.mappings;
   return JSON.stringify(map);
 }

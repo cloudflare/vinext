@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, testCacheDir } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-ssr-collection");
 const CELL_COUNT = 60;
@@ -89,6 +89,7 @@ describe("App Router dev SSR of a collection built from its children", () => {
     fixtureDir = await createIsolatedFixture(FIXTURE_SOURCE_DIR, "vinext-ssr-collection-dev-");
     server = await createServer({
       root: fixtureDir,
+      cacheDir: testCacheDir(fixtureDir),
       configFile: false,
       plugins: [vinext({ appDir: fixtureDir })],
       server: { host: "127.0.0.1", port: 0 },

@@ -1517,6 +1517,8 @@ importers:
 
   tests/fixtures/app-cjs-nested-module-scope: {}
 
+  tests/fixtures/app-cjs-next-default-import: {}
+
   tests/fixtures/app-cjs-output-scope: {}
 
   tests/fixtures/app-cjs-package-scope: {}
@@ -1578,6 +1580,8 @@ importers:
   tests/fixtures/app-ppr-fallback-shell: {}
 
   tests/fixtures/app-public-basepath: {}
+
+  tests/fixtures/app-public-file-rewrite: {}
 
   tests/fixtures/app-root-params-export: {}
 

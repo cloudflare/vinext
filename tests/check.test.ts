@@ -2404,6 +2404,53 @@ describe("integration: declaration files with a d.ts page extension", () => {
   });
 });
 
+// Next.js Deployment Adapters (`adapterPath`, defaulting to NEXT_ADAPTER_PATH
+// in Next.js config-shared.ts) don't run under vinext.
+describe("integration: Next.js Deployment Adapter config", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "./fixtures/check-adapter-path");
+  const OLD_ENV = process.env.NEXT_ADAPTER_PATH;
+
+  afterEach(() => {
+    if (OLD_ENV !== undefined) process.env.NEXT_ADAPTER_PATH = OLD_ENV;
+    else delete process.env.NEXT_ADAPTER_PATH;
+  });
+
+  it("reports adapterPath and experimental.adapterPath as unsupported", () => {
+    delete process.env.NEXT_ADAPTER_PATH;
+    const items = analyzeConfig(fixtureDir);
+    for (const name of ["adapterPath", "experimental.adapterPath"]) {
+      const item = items.find((i) => i.name === name);
+      expect(item?.status, name).toBe("unsupported");
+      expect(item?.detail, name).toContain("Deployment Adapters don't run under vinext");
+      expect(item?.detail, name).toContain("Cloudflare Workers, standalone output or Nitro");
+    }
+    expect(items.find((i) => i.name === "NEXT_ADAPTER_PATH")).toBeUndefined();
+  });
+
+  it("reports NEXT_ADAPTER_PATH as unsupported without a config file", () => {
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+    const items = analyzeConfig(tmpDir);
+    expect(items.map((i) => [i.name, i.status])).toEqual([
+      ["NEXT_ADAPTER_PATH", "unsupported"],
+      ["next.config", "supported"],
+    ]);
+    expect(items[0]!.detail).toContain("Deployment Adapters don't run under vinext");
+  });
+
+  it("reports NEXT_ADAPTER_PATH alongside the config keys", () => {
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+    const names = analyzeConfig(fixtureDir).map((i) => i.name);
+    expect(names).toEqual(
+      expect.arrayContaining(["NEXT_ADAPTER_PATH", "adapterPath", "experimental.adapterPath"]),
+    );
+  });
+
+  it("ignores an empty NEXT_ADAPTER_PATH", () => {
+    process.env.NEXT_ADAPTER_PATH = "";
+    expect(analyzeConfig(tmpDir).map((i) => i.name)).toEqual(["next.config"]);
+  });
+});
+
 describe("integration: pages-basic fixture", () => {
   const fixtureDir = path.resolve(import.meta.dirname, "./fixtures/pages-basic");
 

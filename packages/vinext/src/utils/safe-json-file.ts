@@ -2,21 +2,20 @@ import fs from "node:fs";
 
 /**
  * Read and parse a JSON file, returning `null` if the file is missing,
- * unreadable, or contains invalid JSON.
+ * unreadable, or contains invalid JSON. The parsed value is `unknown`: narrow
+ * it with type guards before use.
  *
  * Pass `onError` to log/observe failures while still receiving `null`. The
  * callback is invoked for any thrown error from `readFileSync` or
  * `JSON.parse` (e.g. `ENOENT`, syntax errors).
  *
- * Callers that need a default value other than `null` should map the result:
- *   `readJsonFile<string[]>(p) ?? []`
  */
-export function readJsonFile<T>(
+export function readJsonFile(
   filePath: string,
   options?: { onError?: (err: unknown) => void },
-): T | null {
+): unknown {
   try {
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
+    return JSON.parse(fs.readFileSync(filePath, "utf-8"));
   } catch (err) {
     options?.onError?.(err);
     return null;
