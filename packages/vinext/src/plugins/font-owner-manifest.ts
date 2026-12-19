@@ -278,21 +278,30 @@ export function createFontOwnerManifestPlugin(options: {
         const serverOwners = new Set<string>();
         const clientOwners = new Set<string>();
         const clientReferences: string[] = [];
-        await walkDevModuleGraph(rsc, roots.map(canonicalizeModuleId), (id, file) => {
-          watch(file);
-          if (manager.clientReferenceMetaMap[id]) {
-            clientReferences.push(id);
-            return false;
-          }
-          if (isOwner(id)) serverOwners.add(fontOwnerKey(config.root, id));
-          return true;
-        });
+        // Server owners in the order they evaluate, as the build's manifest
+        // gives them: their stylesheets are linked in this order.
+        await walkDevModuleGraph(
+          rsc,
+          roots.map(canonicalizeModuleId),
+          (id, file) => {
+            watch(file);
+            if (manager.clientReferenceMetaMap[id]) {
+              clientReferences.push(id);
+              return false;
+            }
+            return true;
+          },
+          true,
+          (id) => {
+            if (isOwner(id)) serverOwners.add(fontOwnerKey(config.root, id));
+          },
+        );
         await walkDevModuleGraph(ssr, clientReferences, (id, file) => {
           watch(file);
           if (isOwner(id)) clientOwners.add(fontOwnerKey(config.root, id));
           return true;
         });
-        return { server: [...serverOwners].sort(), client: [...clientOwners] };
+        return { server: [...serverOwners], client: [...clientOwners].sort() };
       };
       const own = await ownersOf(files.files);
       const intercepts: Record<string, string[]> = {};
@@ -300,7 +309,8 @@ export function createFontOwnerManifestPlugin(options: {
         intercepts[interceptionId] = (await ownersOf(interceptFiles)).server;
       }
       const owners: DevFontOwners = {
-        document: [...new Set([...own.server, ...own.client])].sort(),
+        // Client owners link no stylesheet; a server one keeps its place.
+        document: [...new Set([...own.server, ...own.client])],
         route: own.server,
         intercepts,
       };
@@ -422,12 +432,14 @@ async function walkDevModuleGraph(
   roots: readonly string[],
   visit: (id: string, file: string | null) => boolean,
   transformMissing = true,
+  leave?: (id: string) => void,
 ): Promise<void> {
   const visited = new Set<string>();
-  const stack = [...roots];
-  while (stack.length > 0) {
-    const id = stack.pop()!;
-    if (visited.has(id) || id.startsWith("\0")) continue;
+  // Depth first in import order: `leave` sees each module it walked through
+  // after its imports, in the order they evaluate.
+  const frames: { id: string; imports: string[]; next: number }[] = [];
+  const enter = async (id: string) => {
+    if (visited.has(id) || id.startsWith("\0")) return;
     visited.add(id);
     let module = environment.moduleGraph.getModuleById(id);
     if (transformMissing && !module?.transformResult && !id.includes("/node_modules/")) {
@@ -438,10 +450,24 @@ async function walkDevModuleGraph(
       }
       module = environment.moduleGraph.getModuleById(id);
     }
-    if (!module) continue;
-    if (!visit(id, module.file)) continue;
+    if (!module) return;
+    if (!visit(id, module.file)) return;
+    const imports: string[] = [];
     for (const imported of module.importedModules) {
-      if (imported.id) stack.push(imported.id);
+      if (imported.id) imports.push(imported.id);
+    }
+    frames.push({ id, imports, next: 0 });
+  };
+  for (const root of roots) {
+    await enter(root);
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1]!;
+      if (frame.next < frame.imports.length) {
+        await enter(frame.imports[frame.next++]!);
+        continue;
+      }
+      frames.pop();
+      leave?.(frame.id);
     }
   }
 }

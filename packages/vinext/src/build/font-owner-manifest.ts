@@ -232,6 +232,43 @@ export function buildFontOwnerManifest(options: {
     }
     return roots;
   };
+  // The modules a server owner is reached from, through server modules.
+  const reachesServerOwner = new Set<string>();
+  for (const id of serverOwnersByRscModule.keys()) {
+    for (const reaching of modulesReaching(rscImporters, id, isClientReference)) {
+      reachesServerOwner.add(reaching);
+    }
+  }
+  // The server owners `files` reach, in the order their modules evaluate:
+  // depth first in import order, each module after its imports. Their
+  // stylesheets are linked in this order, as Next.js orders the CSS a route's
+  // modules import, so a later font's rule still wins the cascade.
+  const evaluationOrder = (files: readonly string[]) => {
+    const order = new Map<string, number>();
+    const visited = new Set<string>();
+    const frames: { id: string; next: number }[] = [];
+    const enter = (id: string) => {
+      if (visited.has(id) || !reachesServerOwner.has(id)) return;
+      visited.add(id);
+      frames.push({ id, next: 0 });
+    };
+    for (const file of files) {
+      enter(file);
+      while (frames.length > 0) {
+        const frame = frames[frames.length - 1]!;
+        const imported = options.rsc.get(frame.id) ?? [];
+        if (frame.next < imported.length) {
+          enter(imported[frame.next++]!);
+          continue;
+        }
+        frames.pop();
+        for (const key of serverOwnersByRscModule.get(frame.id) ?? []) {
+          if (!order.has(key)) order.set(key, order.size);
+        }
+      }
+    }
+    return order;
+  };
   const ownersByFile = (ownersByModule: ReadonlyMap<string, ReadonlySet<string>>) => {
     const byFile = new Map<string, Set<string>>();
     for (const [id, keys] of ownersByModule) {
@@ -239,8 +276,15 @@ export function buildFontOwnerManifest(options: {
         for (const key of keys) addOwner(byFile, root, key);
       }
     }
-    return (files: readonly string[]) =>
-      [...new Set(files.flatMap((file) => [...(byFile.get(file) ?? [])]))].sort();
+    return (files: readonly string[]) => {
+      const owners = [...new Set(files.flatMap((file) => [...(byFile.get(file) ?? [])]))].sort();
+      if (owners.length < 2) return owners;
+      // Server owners in evaluation order, then client ones, which link no
+      // stylesheet, by key.
+      const order = evaluationOrder(files);
+      const rank = (key: string) => order.get(key) ?? order.size;
+      return owners.sort((a, b) => rank(a) - rank(b));
+    };
   };
   const ownersOf = ownersByFile(ownersByRscModule);
   const serverOwnersOf = ownersByFile(serverOwnersByRscModule);

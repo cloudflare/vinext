@@ -175,6 +175,30 @@ async function coldDynamicOwnerCss(baseUrl: string) {
   return pick((await documentCss(baseUrl, html)).css);
 }
 
+// `/f`'s page imports `z-font` before `a-font`, and both set `--font-order`.
+// Next.js links a route's font CSS in the order its modules import it, so with
+// both variable classes applied `a-font`'s rule wins, as it did when vinext
+// carried the rules inline in registration order. Their owner keys sort the
+// other way.
+async function fontStylesheetOrder(baseUrl: string) {
+  const families = async (hrefs: string[]) =>
+    (await Promise.all(hrefs.map((href) => stylesheet(baseUrl, href)))).flatMap(
+      (css) => css.match(/\b[az]Font\b/)?.[0] ?? [],
+    );
+  const html = await (await fetch(`${baseUrl}/f`)).text();
+  expect(html).toContain("Page F");
+  const payload = await (await fetchRsc(baseUrl, "/f")).text();
+  return {
+    document: await families((await documentCss(baseUrl, html)).hrefs),
+    payload: await families(payloadStylesheets(payload)),
+  };
+}
+
+const EXPECTED_FONT_STYLESHEET_ORDER = {
+  document: ["zFont", "aFont"],
+  payload: ["zFont", "aFont"],
+};
+
 const EXPECTED_FONT_CSS_REFERENCES = {
   sharedVariableOnRoot: ["rootFont"],
   fontFaceInDocument: 0,
@@ -286,6 +310,10 @@ describe("App Router next/font is scoped to the requested route (production)", (
     expect(await fontCssReferences(baseUrl)).toEqual(EXPECTED_FONT_CSS_REFERENCES);
   });
 
+  it("links a route's font stylesheets in the order its modules import them", async () => {
+    expect(await fontStylesheetOrder(baseUrl)).toEqual(EXPECTED_FONT_STYLESHEET_ORDER);
+  });
+
   it("preloads the font files its linked CSS loads, byte-identical ones included", async () => {
     const files = await cssFontFiles(baseUrl, "/c");
     expect(files.filter(({ status, preloaded }) => status !== 200 || !preloaded)).toEqual([]);
@@ -322,6 +350,10 @@ describe("App Router next/font is scoped to the requested route (dev)", () => {
 
   it("links server font CSS from the document and payloads instead of carrying its rules", async () => {
     expect(await fontCssReferences(baseUrl)).toEqual(EXPECTED_FONT_CSS_REFERENCES);
+  });
+
+  it("links a route's font stylesheets in the order its modules import them", async () => {
+    expect(await fontStylesheetOrder(baseUrl)).toEqual(EXPECTED_FONT_STYLESHEET_ORDER);
   });
 });
 
