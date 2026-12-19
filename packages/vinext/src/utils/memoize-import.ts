@@ -1,4 +1,7 @@
+import type { ExecutionContextLike } from "vinext/shims/request-context";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
+
+type WaitUntilContext = Partial<Pick<ExecutionContextLike, "waitUntil">> | null | undefined;
 
 /**
  * Wrap a dynamic `import()` so it runs once and every later call reuses its
@@ -13,17 +16,18 @@ import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
  * The promise is shared by every request in the isolate, so it is created
  * through `shareIsolatePromise()`: on workerd, a request canceled while its
  * import is pending would otherwise leave the promise unsettled for every
- * later request.
+ * later request. Callers that hold the request's execution context without
+ * having installed it with `runWithExecutionContext()` pass it as `ctx`.
  *
  * Only for framework modules: a module scope cache survives HMR of the module
  * it loads. A rejected import is forgotten, so the next call tries again, as
  * a bare `import()` would.
  */
-export function memoizeImport<T>(load: () => Promise<T>): () => Promise<T> {
+export function memoizeImport<T>(load: () => Promise<T>): (ctx?: WaitUntilContext) => Promise<T> {
   let promise: Promise<T> | undefined;
-  return () => {
+  return (ctx) => {
     if (!promise) {
-      const pending = shareIsolatePromise(load());
+      const pending = shareIsolatePromise(load(), ctx);
       promise = pending;
       pending.catch(() => {
         // The caller awaiting this promise handles the error; forgetting it

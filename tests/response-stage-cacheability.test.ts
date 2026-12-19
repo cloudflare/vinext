@@ -1,5 +1,5 @@
 import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-route.js";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   finalizeRequestStageCacheabilityProbe,
   readWorkerCacheabilityProbeRoute,
@@ -861,5 +861,54 @@ describe("response-stage metadata route admission", () => {
       options.response().headers.get("Cache-Control") ?? "no-store, must-revalidate",
     );
     await expect(response.text()).resolves.toBe("png-bytes");
+  });
+});
+
+describe("response-stage cacheability runtime import", () => {
+  // The standalone Cloudflare response-stage adapters pass their context to
+  // the response stage without installing it in scope. The first request
+  // loads the cacheability runtime once for the isolate, so that request has
+  // to stay open until the import settles: on workerd, canceling it while the
+  // import is pending would leave the shared import unsettled for every later
+  // request.
+  it("keeps the request that first loads it open until the import settles", async () => {
+    let releaseImport!: () => void;
+    const importGate = new Promise<void>((resolve) => {
+      releaseImport = resolve;
+    });
+    vi.resetModules();
+    vi.doMock("../packages/vinext/src/server/cacheability-request.js", async (importOriginal) => {
+      await importGate;
+      return importOriginal();
+    });
+    try {
+      const { withResponseStageCacheability: freshWithResponseStageCacheability } =
+        await import("../packages/vinext/src/server/response-stage-cacheability.js");
+      const waitUntil = vi.fn<(promise: Promise<unknown>) => void>();
+      const rendered = freshWithResponseStageCacheability(
+        {
+          buildId: "build-a",
+          cache: "shared",
+          context: { waitUntil },
+          probeMode: "probe",
+          rawManifest: null,
+          registerCacheAdapters() {},
+          request: new Request("https://example.com/page", { headers: { Accept: "text/html" } }),
+        },
+        async () => new Response("page"),
+      );
+
+      await vi.waitFor(() => expect(waitUntil).toHaveBeenCalled());
+      const keptOpen = waitUntil.mock.calls[0]![0];
+      const pending = Symbol("pending");
+      await expect(Promise.race([keptOpen, Promise.resolve(pending)])).resolves.toBe(pending);
+
+      releaseImport();
+      await expect(keptOpen).resolves.toBeUndefined();
+      await expect(rendered).resolves.toBeInstanceOf(Response);
+    } finally {
+      vi.doUnmock("../packages/vinext/src/server/cacheability-request.js");
+      vi.resetModules();
+    }
   });
 });

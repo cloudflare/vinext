@@ -84,7 +84,7 @@ async function handleSingleStageRequest(
   );
   let finalize: ((response: Response, context: typeof ctx) => Promise<Response>) | undefined;
   if (!isClientBuildFile && request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
-    const cacheability = await loadCacheabilityRequest();
+    const cacheability = await loadCacheabilityRequest(ctx);
     const probeContext = cacheability.createWorkerCacheabilityContext(
       ctx,
       request,
@@ -110,7 +110,7 @@ async function handleSingleStageRequest(
     !isClientBuildFile &&
     (__cacheabilityManifest || requiresCompletedResponseAdmission)
   ) {
-    const cacheability = await loadCacheabilityRequest();
+    const cacheability = await loadCacheabilityRequest(ctx);
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
       // Admit the pathname the request stage routes, so `/%61bout` is `/about`.

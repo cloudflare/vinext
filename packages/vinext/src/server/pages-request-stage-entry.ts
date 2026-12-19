@@ -392,7 +392,7 @@ async function handleRequestImpl(
     let probeRoute: WorkerCacheabilityProbeRoute | null = null;
     if (request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
       const { readWorkerCacheabilityProbeMode, readWorkerCacheabilityProbeRoute } =
-        await loadCacheabilityRequest();
+        await loadCacheabilityRequest(platformCtx);
       probeMode = readWorkerCacheabilityProbeMode(request, pagesEntry.prerenderSecret);
       if (probeMode) {
         probeRoute = readWorkerCacheabilityProbeRoute(request);
@@ -836,7 +836,7 @@ async function handleRequestImpl(
             ...(vinextConfig?.images?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
             ...(vinextConfig?.images?.imageSizes ?? DEFAULT_IMAGE_SIZES),
           ];
-          const { fetchWorkerImageSource } = await loadWorkerImageOptimization();
+          const { fetchWorkerImageSource } = await loadWorkerImageOptimization(platformCtx);
           return handleConfiguredImageOptimization(
             imageRequest,
             (sourceUrl, sourceImageRequest) =>
@@ -935,7 +935,7 @@ async function handleRequestImpl(
       await sourceResult.response.body?.cancel().catch(() => {});
       if (isImageSourceBodyStatus(sourceResult.response.status) && sourceAsset !== null) {
         // The pipeline staged middleware and `headers()` values on its response.
-        const { withStagedCacheControl } = await loadWorkerImageOptimization();
+        const { withStagedCacheControl } = await loadWorkerImageOptimization(platformCtx);
         return withStagedCacheControl(
           sourceAsset,
           sourceResult.response.headers.get("Cache-Control"),
@@ -962,7 +962,8 @@ async function handleRequestImpl(
         response = withRequestStageBypassCacheState(response);
       }
       if (probeMode && probeRoute && !responseStageDispatched) {
-        const { finalizeRequestStageCacheabilityProbe } = await loadCacheabilityRequest();
+        const { finalizeRequestStageCacheabilityProbe } =
+          await loadCacheabilityRequest(platformCtx);
         response = finalizeRequestStageCacheabilityProbe(response, {
           mode: probeMode,
           responseStageDispatched,

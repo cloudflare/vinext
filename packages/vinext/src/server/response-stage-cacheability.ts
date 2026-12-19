@@ -71,7 +71,7 @@ export async function withResponseStageCacheability(
   let context = options.context;
   let cacheability: typeof import("./cacheability-request.js") | undefined;
   if (options.probeMode) {
-    cacheability = await loadCacheabilityRequest();
+    cacheability = await loadCacheabilityRequest(options.context);
     context = cacheability.createWorkerCacheabilityProbeContext(
       context,
       options.probeMode,
@@ -82,7 +82,7 @@ export async function withResponseStageCacheability(
     options.cache === "shared" &&
     (options.rawManifest != null || adapter.requiresCompletedResponseAdmission === true)
   ) {
-    cacheability = await loadCacheabilityRequest();
+    cacheability = await loadCacheabilityRequest(options.context);
     context = cacheability.createWorkerCacheabilityAdmissionContext(
       context,
       options.request,

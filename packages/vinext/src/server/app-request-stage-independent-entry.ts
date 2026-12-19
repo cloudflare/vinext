@@ -146,7 +146,7 @@ async function handleRequest(
   let probeRoute: WorkerCacheabilityProbeRoute | null = null;
   if (request.headers.has(VINEXT_CACHEABILITY_PROBE_HEADER)) {
     const { readWorkerCacheabilityProbeMode, readWorkerCacheabilityProbeRoute } =
-      await loadCacheabilityRequest();
+      await loadCacheabilityRequest(platformCtx);
     probeMode = readWorkerCacheabilityProbeMode(request, __prerenderSecret);
     if (probeMode) {
       probeRoute = readWorkerCacheabilityProbeRoute(request);
@@ -241,7 +241,7 @@ async function handleRequest(
   const imageSignal = assets ? readImageOptimizationSignal(response) : null;
   if (imageSignal && assets) {
     const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
-      await loadWorkerImageOptimization();
+      await loadWorkerImageOptimization(ctx);
     response = await serveWorkerImageOptimization(
       request,
       imageSignal,
@@ -271,7 +271,7 @@ async function handleRequest(
     if (assetResponse) response = assetResponse;
   }
   if (probeMode && probeRoute && !responseStageDispatched) {
-    const { finalizeRequestStageCacheabilityProbe } = await loadCacheabilityRequest();
+    const { finalizeRequestStageCacheabilityProbe } = await loadCacheabilityRequest(ctx);
     response = finalizeRequestStageCacheabilityProbe(response, {
       mode: probeMode,
       responseStageDispatched,
