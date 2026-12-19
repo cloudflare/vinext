@@ -1422,6 +1422,47 @@ describe("fetch cache shim", () => {
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
+  // Like Next.js's `bufferResponse` (patch-fetch.ts), the refetched response keeps a null
+  // body: a successful HEAD response is a 200 without one.
+  it("a foreground fetch refresh of a HEAD request returns a null body", async () => {
+    const headResponse = (count: number) => {
+      const response = new Response(null, {
+        status: 200,
+        headers: { "x-count": String(count) },
+      });
+      Object.defineProperty(response, "url", { value: "https://api.example.com/foreground-head" });
+      return response;
+    };
+    fetchMock.mockImplementationOnce(async () => headResponse(1));
+    const res1 = await fetch("https://api.example.com/foreground-head", {
+      method: "HEAD",
+      next: { revalidate: 1 },
+    });
+    expect(res1.headers.get("x-count")).toBe("1");
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    expect(store.size).toBe(1);
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    fetchMock.mockImplementationOnce(async () => headResponse(2));
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      setRefreshStaleFetchesInForeground(true);
+      const res2 = await fetch("https://api.example.com/foreground-head", {
+        method: "HEAD",
+        next: { revalidate: 1 },
+      });
+      expect(res2.status).toBe(200);
+      expect(res2.headers.get("x-count")).toBe("2");
+      expect(res2.body).toBeNull();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   // Like Next.js's foreground revalidation (patch-fetch.ts, `isForegroundRevalidate`), a
   // failed refetch of a stale entry rejects the fetch once: it isn't retried as a miss.
   it("a failed foreground fetch refresh rejects without a retry or a write", async () => {

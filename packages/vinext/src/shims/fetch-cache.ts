@@ -757,7 +757,9 @@ export function _resetPendingRefetches(): void {
 }
 
 type BufferedFetchResponse = {
-  body: ArrayBuffer;
+  // Null when the response had no body (a HEAD response, a 204), like
+  // Next.js's `bufferResponse`.
+  body: ArrayBuffer | null;
   headers: [string, string][];
   status: number;
   statusText: string;
@@ -796,7 +798,7 @@ function startFetchRefresh(
   const refreshing: Promise<BufferedFetchResponse> = refetch()
     .then(async (response) => {
       const buffered: BufferedFetchResponse = {
-        body: await response.arrayBuffer(),
+        body: response.body === null ? null : await response.arrayBuffer(),
         headers: [...response.headers],
         status: response.status,
         statusText: response.statusText,
