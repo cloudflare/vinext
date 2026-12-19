@@ -21,6 +21,10 @@ export type ReportedError = {
   projectRoot: string | undefined;
   codeFrame: OverlayCodeFrame | undefined;
   componentStack: string | undefined;
+  // The React environment a replayed log came from ("Server", "Prerender").
+  environmentName?: string;
+  // Reports with the same key are one issue; the later ones are dropped.
+  dedupeKey?: string;
 };
 
 export type OverlayCodeFrame = {
@@ -70,12 +74,20 @@ export function getOverlaySnapshot(): OverlayState {
 export function reportToOverlay(
   error: Omit<ReportedError, "id">,
   options: { expand?: boolean } = {},
-): number {
+): number | null {
   // A new error pops the dialog open, whatever the current state. The
   // developer can minimize once they've taken stock; subsequent failures will
   // re-expand. An error reported with `expand: false` (a console error, which
   // Next.js shows collapsed) leaves a minimized or closed overlay minimized.
   const expand = options.expand ?? true;
+  // As in Next.js's mergeErrorEvent, a duplicate leaves the overlay as it is.
+  // Returns null for it, else the new entry's id.
+  if (
+    error.dedupeKey !== undefined &&
+    snapshot.errors.some((existing) => existing.dedupeKey === error.dedupeKey)
+  ) {
+    return null;
+  }
   const id = nextErrorId++;
   const next = [...snapshot.errors, { ...error, id }];
   const dropped = next.length > MAX_DEV_OVERLAY_ERRORS ? next.length - MAX_DEV_OVERLAY_ERRORS : 0;

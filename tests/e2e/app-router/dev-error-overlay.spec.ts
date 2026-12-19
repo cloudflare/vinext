@@ -351,12 +351,58 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
       "trigger an console <error>",
     );
+    // A browser console.error carries no environment label.
+    await expect(page.getByTestId("vinext-dev-error-environment")).toHaveCount(0);
     await expect(page.getByTestId("vinext-dev-error-code-frame")).toContainText(
       "dev-overlay-triggers.tsx",
     );
     // The browser console still receives the call (Playwright's msg.text()
     // doesn't apply format arguments).
     expect(consoleErrors).toContain("trigger an console <%s> error");
+  });
+
+  // Ported from Next.js:
+  // test/development/app-dir/capture-console-error-owner-stack/capture-console-error-owner-stack.test.ts
+  // "should capture browser console error in render and dedupe when multi same errors logged"
+  test("shows a console.error logged on every render once", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.goto(`${BASE}/dev-overlay-console-error-render`);
+    await waitForAppRouterHydration(page);
+    await expect(page.getByTestId("console-error-render-count")).toHaveText("3");
+    // Each render logged it to the browser console...
+    expect(
+      consoleErrors.filter((t) => t.includes("trigger an console.error in render")).length,
+    ).toBeGreaterThanOrEqual(3);
+
+    // ...and the overlay holds one entry for it.
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "trigger an console.error in render",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  // Ported from Next.js:
+  // test/development/app-dir/capture-console-error-owner-stack/capture-console-error-owner-stack.test.ts
+  // "should be able to capture rsc logged error"
+  test("labels a console.error React replays from a server component", async ({ page }) => {
+    await page.goto(`${BASE}/dev-overlay-rsc-console-error`);
+    await waitForAppRouterHydration(page);
+
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-environment")).toHaveText("Server");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText("rsc console boom");
   });
 
   test("surfaces global script errors via window.onerror", async ({ page }) => {

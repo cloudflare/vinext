@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  createConsoleErrorDedupeKey,
   createConsoleErrorStack,
   formatConsoleArgs,
   getConsoleErrorValue,
+  getStackIgnoringStrictMode,
   parseConsoleArgs,
+  stripEnvironmentPrefix,
 } from "../packages/vinext/src/client/dev-console-error.js";
 import {
   dismissOverlay,
@@ -142,6 +145,65 @@ describe("createConsoleErrorStack", () => {
   });
 });
 
+// Ported from Next.js's dev-overlay/shared.ts (mergeErrorEvent,
+// getStackIgnoringStrictMode).
+describe("createConsoleErrorDedupeKey", () => {
+  const renderStack = (below: string) =>
+    "Error: boom\n" +
+    "    at error (http://localhost/vinext/dev-error-overlay.js:1:1)\n" +
+    "    at Page (http://localhost/app/page.tsx:4:11)\n" +
+    "    at Object.react_stack_bottom_frame (http://localhost/react-dom.js:10:1)\n" +
+    below;
+
+  it("ignores the React frames below the bottom frame, which StrictMode changes", () => {
+    const mount = renderStack(
+      "    at mountIndeterminateComponent (http://localhost/react-dom.js:20:1)",
+    );
+    const update = renderStack(
+      "    at updateFunctionComponent (http://localhost/react-dom.js:30:1)",
+    );
+    expect(getStackIgnoringStrictMode(mount)).toBe(getStackIgnoringStrictMode(update));
+    expect(createConsoleErrorDedupeKey({ name: "Error", message: "boom" }, mount, null)).toBe(
+      createConsoleErrorDedupeKey({ name: "Error", message: "boom" }, update, null),
+    );
+  });
+
+  it("keeps distinct messages, call sites and owner stacks apart", () => {
+    const stack = renderStack("");
+    const key = createConsoleErrorDedupeKey({ name: "Error", message: "boom" }, stack, null);
+    expect(createConsoleErrorDedupeKey({ name: "Error", message: "other" }, stack, null)).not.toBe(
+      key,
+    );
+    expect(
+      createConsoleErrorDedupeKey(
+        { name: "Error", message: "boom" },
+        stack.replace("page.tsx:4:11", "page.tsx:9:3"),
+        null,
+      ),
+    ).not.toBe(key);
+    expect(
+      createConsoleErrorDedupeKey(
+        { name: "Error", message: "boom" },
+        stack,
+        "\n    at Layout (http://localhost/app/layout.tsx:3:1)",
+      ),
+    ).not.toBe(key);
+  });
+});
+
+describe("stripEnvironmentPrefix", () => {
+  it("drops the badge text a replayed server log formats to", () => {
+    expect(
+      stripEnvironmentPrefix(
+        formatConsoleArgs(["%c%s%c ssr console error", "color: red", " Server ", ""]),
+        "Server",
+      ),
+    ).toBe("ssr console error");
+    expect(stripEnvironmentPrefix("[ Server ] kept", null)).toBe("[ Server ] kept");
+    expect(stripEnvironmentPrefix("plain message", "Server")).toBe("plain message");
+  });
+});
+
 describe("reportToOverlay expand option", () => {
   afterEach(() => {
     dismissOverlay();
@@ -182,5 +244,19 @@ describe("reportToOverlay expand option", () => {
     expect(getOverlaySnapshot().minimized).toBe(true);
     expandOverlay();
     expect(getOverlaySnapshot().errors).toHaveLength(4);
+  });
+
+  it("drops a report whose dedupe key an entry already has", () => {
+    const first = reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false });
+    expect(first).not.toBeNull();
+    expect(reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false })).toBeNull();
+    expect(getOverlaySnapshot().errors).toHaveLength(1);
+
+    reportToOverlay({ ...error, dedupeKey: "other" }, { expand: false });
+    expect(getOverlaySnapshot().errors).toHaveLength(2);
+
+    // Once dismissed, the same issue shows again.
+    dismissOverlay();
+    expect(reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false })).not.toBeNull();
   });
 });

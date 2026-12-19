@@ -22,10 +22,13 @@ import {
 } from "../utils/navigation-signal.js";
 import {
   captureOwnerStack,
+  createConsoleErrorDedupeKey,
   createConsoleErrorStack,
   formatConsoleArgs,
   getConsoleErrorValue,
   isError,
+  parseConsoleArgs,
+  stripEnvironmentPrefix,
 } from "./dev-console-error.js";
 import { documentStyleNonce } from "./document-style-nonce.js";
 import {
@@ -158,6 +161,8 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   // event stays one entry.
   if (alreadyReported(maybeError)) return;
 
+  // A log React replays from the server names its environment ("Server").
+  const { environmentName } = parseConsoleArgs(args);
   // As in Next.js's handleConsoleError: a logged error is shown as itself,
   // anything else as the formatted console message.
   let error: Error;
@@ -170,19 +175,28 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
     error.name = String(maybeError.name);
     ownStack = typeof maybeError.stack === "string" ? maybeError.stack : undefined;
   } else {
-    error = new Error(formatConsoleArgs(args));
+    error = new Error(stripEnvironmentPrefix(formatConsoleArgs(args), environmentName));
     ownStack = error.stack;
   }
   // React's owner is only set while console.error runs, so read it now.
+  const ownerStack = captureOwnerStack();
   const stack = createConsoleErrorStack(
     { name: error.name, message: error.message, stack: ownStack },
-    captureOwnerStack(),
+    ownerStack,
   );
+  const dedupeKey = createConsoleErrorDedupeKey(error, ownStack, ownerStack);
   // Like Next.js's handleConsoleError, report from a microtask: React may be
   // rendering, and the overlay must not update its store synchronously then.
   queueMicrotask(() => {
     if (alreadyReported(maybeError)) return;
-    reportDevError(error, { source: "console-error", stack, expand: false, remember: false });
+    reportDevError(error, {
+      source: "console-error",
+      stack,
+      expand: false,
+      remember: false,
+      environmentName: environmentName ?? undefined,
+      dedupeKey,
+    });
   });
 }
 
@@ -389,6 +403,8 @@ function reportDevError(
     // error is reported first, and a later throw of the same Error still
     // shows under its own label.
     remember?: boolean;
+    environmentName?: string;
+    dedupeKey?: string;
   },
 ): void {
   if (typeof window === "undefined") return;
@@ -414,9 +430,12 @@ function reportDevError(
       projectRoot: undefined,
       codeFrame: undefined,
       componentStack: options.componentStack,
+      ...(options.environmentName ? { environmentName: options.environmentName } : {}),
+      ...(options.dedupeKey !== undefined ? { dedupeKey: options.dedupeKey } : {}),
     },
     { expand: options.expand },
   );
+  if (id === null) return;
 
   void resolveBrowserStackTrace(stack).then((mappedStackTrace) => {
     if (
@@ -717,6 +736,12 @@ function DevErrorOverlay({
             <span data-testid="vinext-dev-error-title" style={badgeStyle}>
               {SOURCE_LABEL[error.source]}
             </span>
+            {error.environmentName ? (
+              // Next.js's EnvironmentNameLabel: where a replayed log came from.
+              <span data-testid="vinext-dev-error-environment" style={environmentLabelStyle}>
+                {error.environmentName}
+              </span>
+            ) : null}
             {total > 1 ? (
               <div data-testid="vinext-dev-error-pagination" style={paginationStyle}>
                 <button
@@ -1035,7 +1060,7 @@ type ClipboardStackFrame = {
   ignored?: boolean;
 };
 type ClipboardErrorInfo = Pick<ReportedError, "source" | "message"> &
-  Partial<Pick<ReportedError, "projectRoot" | "codeFrame" | "componentStack">>;
+  Partial<Pick<ReportedError, "projectRoot" | "codeFrame" | "componentStack" | "environmentName">>;
 
 const V8_PAREN_FRAME = /^(.*?)\s*\((.+):(\d+):(\d+)\)$/;
 const V8_BARE_FRAME = /^(.+):(\d+):(\d+)$/;
@@ -1201,7 +1226,8 @@ export function formatErrorInfoForClipboard(
 ): string {
   const sections = [
     `## Error Type\n\n${SOURCE_LABEL[error.source]}`,
-    `## Error Message\n\n${error.message}`,
+    // Next.js's generate-error-info prefixes the environment the same way.
+    `## Error Message\n\n${error.environmentName ? `[ ${error.environmentName} ] ` : ""}${error.message}`,
   ];
   const stackFrames = getClipboardStackFrames(frames);
 
@@ -1758,6 +1784,18 @@ const headerActionsStyle: React.CSSProperties = {
   alignItems: "center",
   gap: 8,
   flex: "0 0 auto",
+};
+
+const environmentLabelStyle: React.CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  color: "var(--vinext-overlay-muted)",
+  border: "1px solid var(--vinext-overlay-border)",
+  padding: "3px 8px",
+  borderRadius: 6,
+  fontSize: 11,
+  fontWeight: 600,
+  whiteSpace: "nowrap",
 };
 
 const badgeStyle: React.CSSProperties = {

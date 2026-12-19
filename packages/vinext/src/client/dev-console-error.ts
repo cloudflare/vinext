@@ -207,3 +207,35 @@ export function createConsoleErrorStack(
   if (!frames && !ownerStack) return error.stack;
   return `${firstLine}${frames.replace(/\n+$/, "")}${ownerStack ?? ""}`;
 }
+
+// Ported from Next.js's dev-overlay/shared.ts: React calls user code below a
+// special bottom frame, and the frames under it differ when StrictMode runs
+// the same code again. The stack above it is the same for the same call site.
+const REACT_ERROR_STACK_BOTTOM_FRAME_REGEX =
+  /\s+(at Object\.react_stack_bottom_frame.*)|(react_stack_bottom_frame@.*)|(at react-stack-bottom-frame.*)|(react-stack-bottom-frame@.*)/;
+
+export function getStackIgnoringStrictMode(stack: string | undefined): string | undefined {
+  return stack?.split(REACT_ERROR_STACK_BOTTOM_FRAME_REGEX)[0];
+}
+
+// What makes two console errors the same issue, as in Next.js's
+// mergeErrorEvent: the same `name: message`, the same stack (ignoring the
+// frames StrictMode changes) and the same owner stack.
+export function createConsoleErrorDedupeKey(
+  error: { name: string; message: string },
+  ownStack: string | undefined,
+  ownerStack: string | null,
+): string {
+  return JSON.stringify([
+    `${error.name}: ${error.message}`,
+    getStackIgnoringStrictMode(ownStack) ?? null,
+    ownerStack,
+  ]);
+}
+
+// React's replayed server logs format as "[ Server ] message"; the overlay
+// shows the environment as a label instead, as Next.js does.
+export function stripEnvironmentPrefix(message: string, environmentName: string | null): string {
+  const prefix = environmentName ? `[ ${environmentName} ] ` : "";
+  return prefix && message.startsWith(prefix) ? message.slice(prefix.length) : message;
+}
