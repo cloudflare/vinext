@@ -39,6 +39,16 @@ export function DevOverlayTriggers() {
         Trigger unhandled rejection
       </button>
       <button
+        data-testid="trigger-console-error"
+        onClick={() => {
+          // React-free console.error with a %s placeholder, as in Next.js's
+          // capture-console-error-owner-stack test.
+          console.error("trigger an console <%s>", "error");
+        }}
+      >
+        Trigger console error
+      </button>
+      <button
         data-testid="trigger-resize-observer-loop"
         onClick={() => {
           const target = resizeLoopTarget.current;

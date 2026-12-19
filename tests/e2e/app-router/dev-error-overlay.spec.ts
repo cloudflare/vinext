@@ -17,6 +17,39 @@ const CLIENT_HMR_TOGGLE_FILE = path.join(
   process.cwd(),
   "tests/fixtures/app-basic/app/dev-overlay-client-hmr-toggle/client-hmr-toggle.tsx",
 );
+const ATTRIBUTE_MISMATCH_FILE = path.join(
+  process.cwd(),
+  "tests/fixtures/app-basic/app/dev-overlay-attribute-hydration/attribute-mismatch.tsx",
+);
+const ATTRIBUTE_MISMATCH_BROKEN = `"use client";
+
+// Attribute-only hydration mismatch: the server renders aria-label="auto" and
+// the browser "light". React 19 reports it through console.error alone and
+// keeps the server's attribute.
+const isClient = typeof window !== "undefined";
+
+export function AttributeMismatch() {
+  return (
+    <button
+      data-testid="attribute-mismatch-button"
+      aria-label={isClient ? "light" : "auto"}
+      aria-live="polite"
+    >
+      Theme
+    </button>
+  );
+}
+`;
+const ATTRIBUTE_MISMATCH_FIXED = `"use client";
+
+export function AttributeMismatch() {
+  return (
+    <button data-testid="attribute-mismatch-button" aria-label="auto" aria-live="polite">
+      Theme fixed
+    </button>
+  );
+}
+`;
 const SERVER_HMR_TOGGLE_CLEAN = `export function ServerHmrToggle() {
   return <p data-testid="server-hmr-toggle">server hmr clean</p>;
 }
@@ -70,6 +103,7 @@ async function restoreHmrToggleFiles(): Promise<void> {
   await writeFileIfChanged(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
   await writeFileIfChanged(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_CLEAN);
   await writeFileIfChanged(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_CLEAN);
+  await writeFileIfChanged(ATTRIBUTE_MISMATCH_FILE, ATTRIBUTE_MISMATCH_BROKEN);
 }
 
 async function writeFileIfChanged(file: string, content: string): Promise<void> {
@@ -248,6 +282,81 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
       "global error threw in the browser",
     );
+  });
+
+  // Ported from Next.js: test/development/acceptance-app/hydration-error.test.ts
+  // "should show correct hydration error when extra attributes set on server"
+  // https://github.com/vercel/next.js/blob/canary/test/development/acceptance-app/hydration-error.test.ts
+  test("surfaces an attribute-only hydration mismatch as a collapsed Console Error", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    await page.goto(`${BASE}/dev-overlay-attribute-hydration`);
+    await waitForAppRouterHydration(page);
+
+    // React still logs the mismatch to the browser console...
+    await expect
+      .poll(() => consoleErrors.filter((t) => t.includes("didn't match the client properties")))
+      .toHaveLength(1);
+    // ...and keeps the server's attribute: React doesn't patch it up, so this
+    // is not a recoverable error that regenerates the tree.
+    await expect(page.getByTestId("attribute-mismatch-button")).toHaveAttribute(
+      "aria-label",
+      "auto",
+    );
+
+    // Next.js shows console errors collapsed (toDisplayCollapsedRedbox).
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+
+    await indicator.click();
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    const message = page.getByTestId("vinext-dev-error-message");
+    await expect(message).toContainText(
+      "A tree hydrated but some attributes of the server rendered HTML didn't match the client properties. This won't be patched up.",
+    );
+    await expect(message).toContainText("https://react.dev/link/hydration-mismatch");
+    await expect(message).toContainText('+ aria-label="light"');
+    await expect(message).toContainText('- aria-label="auto"');
+    // The owner stack maps to the component that rendered the button.
+    await expect(page.getByTestId("vinext-dev-error-code-frame")).toContainText(
+      "attribute-mismatch.tsx",
+    );
+    // One entry: the overlay's own handling doesn't report it twice.
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  // Ported from Next.js:
+  // test/development/app-dir/capture-console-error-owner-stack/capture-console-error-owner-stack.test.ts
+  // "should capture browser console error and format the error message"
+  test("surfaces a browser console.error with its format arguments applied", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error");
+
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "trigger an console <error>",
+    );
+    await expect(page.getByTestId("vinext-dev-error-code-frame")).toContainText(
+      "dev-overlay-triggers.tsx",
+    );
+    // The browser console still receives the call (Playwright's msg.text()
+    // doesn't apply format arguments).
+    expect(consoleErrors).toContain("trigger an console <%s> error");
   });
 
   test("surfaces global script errors via window.onerror", async ({ page }) => {
@@ -685,6 +794,23 @@ test.describe("Dev error overlay", () => {
         "client hmr toggle failure",
       );
       await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+    });
+
+    test("Fast Refresh clears a fixed attribute hydration mismatch", async ({ page }) => {
+      await page.goto(`${BASE}/dev-overlay-attribute-hydration`);
+      await waitForAppRouterHydration(page);
+      await expect(page.getByTestId("vinext-dev-error-indicator")).toBeVisible({
+        timeout: 10_000,
+      });
+
+      await writeHmrToggleFile(ATTRIBUTE_MISMATCH_FILE, ATTRIBUTE_MISMATCH_FIXED);
+      await expect(page.getByTestId("attribute-mismatch-button")).toHaveText("Theme fixed", {
+        timeout: 10_000,
+      });
+      await expect(page.getByTestId("vinext-dev-error-indicator")).toBeHidden({
+        timeout: 10_000,
+      });
+      await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
     });
 
     test("client component build errors replace a previous runtime error", async ({ page }) => {

@@ -1,0 +1,209 @@
+// Helpers for the dev overlay's console.error channel, ported from Next.js:
+//   packages/next/src/client/lib/console.ts (formatConsoleArgs, parseConsoleArgs)
+//   packages/next/src/lib/is-error.ts (isError)
+//   packages/next/src/next-devtools/userspace/app/errors/intercept-console-error.ts
+//     (which argument holds the logged error)
+//
+// React 19 reports some problems only through console.error, never through a
+// root callback or a global event: an attribute-only hydration mismatch is
+// one. Next.js's App Router shows every browser console.error in its dev
+// overlay as a "Console Error", and so does vinext's.
+
+import * as ReactModule from "react";
+
+export type ErrorLike = { name: unknown; message: unknown; stack?: unknown };
+
+// Next.js lib/is-error.ts: anything with a name and a message counts.
+export function isError(value: unknown): value is ErrorLike {
+  return typeof value === "object" && value !== null && "name" in value && "message" in value;
+}
+
+function formatObject(arg: unknown, depth: number): string {
+  switch (typeof arg) {
+    case "object": {
+      if (arg === null) {
+        return "null";
+      } else if (Array.isArray(arg)) {
+        let result = "[";
+        if (depth < 1) {
+          for (let i = 0; i < arg.length; i++) {
+            if (result !== "[") {
+              result += ",";
+            }
+            if (Object.prototype.hasOwnProperty.call(arg, i)) {
+              result += formatObject(arg[i], depth + 1);
+            }
+          }
+        } else {
+          result += arg.length > 0 ? "..." : "";
+        }
+        result += "]";
+        return result;
+      } else if (arg instanceof Error) {
+        return arg + "";
+      } else {
+        const keys = Object.keys(arg);
+        let result = "{";
+        if (depth < 1) {
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i]!;
+            // Reads the descriptor of `"key"`, not of `key`, exactly as Next.js
+            // canary does, so the overlay text matches Next.js's.
+            const desc = Object.getOwnPropertyDescriptor(arg, "key");
+            if (desc && !desc.get && !desc.set) {
+              const jsonKey = JSON.stringify(key);
+              if (jsonKey !== '"' + key + '"') {
+                result += jsonKey + ": ";
+              } else {
+                result += key + ": ";
+              }
+              result += formatObject(desc.value, depth + 1);
+            }
+          }
+        } else {
+          result += keys.length > 0 ? "..." : "";
+        }
+        result += "}";
+        return result;
+      }
+    }
+    case "string":
+      return JSON.stringify(arg);
+    case "number":
+    case "bigint":
+    case "boolean":
+    case "symbol":
+    case "undefined":
+    case "function":
+    default:
+      return String(arg);
+  }
+}
+
+// Formats console.error's variadic arguments the way the browser console
+// does, substituting %s, %o, %d, %f and %c, so a React warning keeps its
+// message, its docs link and its component diff.
+export function formatConsoleArgs(args: readonly unknown[]): string {
+  let message: string;
+  let idx: number;
+  if (typeof args[0] === "string") {
+    message = args[0];
+    idx = 1;
+  } else {
+    message = "";
+    idx = 0;
+  }
+  let result = "";
+  let startQuote = false;
+  for (let i = 0; i < message.length; ++i) {
+    const char = message[i];
+    if (char !== "%" || i === message.length - 1 || idx >= args.length) {
+      result += char;
+      continue;
+    }
+
+    const code = message[++i];
+    switch (code) {
+      case "c": {
+        result = startQuote ? `${result}]` : `[${result}`;
+        startQuote = !startQuote;
+        idx++;
+        break;
+      }
+      case "O":
+      case "o": {
+        result += formatObject(args[idx++], 0);
+        break;
+      }
+      case "d":
+      case "i": {
+        result += parseInt(String(args[idx++]), 10);
+        break;
+      }
+      case "f": {
+        result += parseFloat(String(args[idx++]));
+        break;
+      }
+      case "s": {
+        result += String(args[idx++]);
+        break;
+      }
+      default:
+        result += "%" + code;
+    }
+  }
+
+  for (; idx < args.length; idx++) {
+    result += (idx > 0 ? " " : "") + formatObject(args[idx], 0);
+  }
+
+  return result;
+}
+
+// React replays server logs in the browser as
+// ["%c%s%c%o\n\n%s\n\n%s\n", "<badge style>", " Server ", "", Error, ...].
+export function parseConsoleArgs(args: readonly unknown[]): {
+  environmentName: string | null;
+  error: ErrorLike | null;
+} {
+  if (
+    args.length > 3 &&
+    typeof args[0] === "string" &&
+    args[0].startsWith("%c%s%c") &&
+    typeof args[1] === "string" &&
+    typeof args[2] === "string" &&
+    typeof args[3] === "string"
+  ) {
+    const maybeError = args[4];
+    return {
+      environmentName: args[2].trim(),
+      error: isError(maybeError) ? maybeError : null,
+    };
+  }
+  return { environmentName: null, error: null };
+}
+
+// The value a console.error call logged as its error: a replayed server
+// error, an Error passed first, or else the second argument, where React's
+// own error logging puts it.
+export function getConsoleErrorValue(args: readonly unknown[]): unknown {
+  const { error: replayedError } = parseConsoleArgs(args);
+  if (replayedError) return replayedError;
+  if (isError(args[0])) return args[0];
+  return args[1];
+}
+
+// React's owner stack (the components that rendered the one logging),
+// available in development builds of React 19 while React is rendering or
+// running an effect. Next.js appends it to the error's own stack.
+export function captureOwnerStack(): string | null {
+  const capture = (ReactModule as { captureOwnerStack?: () => string | null }).captureOwnerStack;
+  if (typeof capture !== "function") return null;
+  try {
+    return capture();
+  } catch {
+    // captureOwnerStack only reads React's dev-only owner state; failing to
+    // read it just leaves the overlay without the owner frames.
+    return null;
+  }
+}
+
+// The stack the overlay shows for a console error: the error's header line,
+// its own frames and then React's owner stack. A message spanning several
+// lines (a hydration diff) is left out of the stack, so its lines are not
+// read as frames; the overlay shows the whole message above the stack.
+export function createConsoleErrorStack(
+  error: { name: string; message: string; stack: string | undefined },
+  ownerStack: string | null,
+): string | undefined {
+  const header = `${error.name}: ${error.message}`;
+  const firstLine = header.split("\n", 1)[0]!;
+  let frames = "";
+  if (error.stack) {
+    frames = error.stack.startsWith(header)
+      ? error.stack.slice(header.length)
+      : `\n${error.stack.replace(/^\n+/, "")}`;
+  }
+  if (!frames && !ownerStack) return error.stack;
+  return `${firstLine}${frames.replace(/\n+$/, "")}${ownerStack ?? ""}`;
+}

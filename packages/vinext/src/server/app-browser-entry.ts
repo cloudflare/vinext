@@ -2140,6 +2140,9 @@ async function main(): Promise<void> {
   if (import.meta.env.DEV) {
     devErrorOverlay = await import("../client/dev-error-overlay.js");
     devErrorOverlay.installDevErrorOverlay();
+    // Before hydration, as Next.js's app-dev-overlay-setup does: React reports
+    // an attribute-only hydration mismatch through console.error alone.
+    devErrorOverlay.interceptDevConsoleErrors();
     devErrorOverlay.installViteHmrErrorHandler(import.meta.hot);
     // Rendering the error document clears the body the overlay mounts in, so
     // the document's root reports them once it commits.

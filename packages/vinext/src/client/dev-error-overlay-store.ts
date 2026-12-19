@@ -8,7 +8,8 @@ export type Source =
   | "uncaught"
   | "caught"
   | "window-error"
-  | "unhandledrejection";
+  | "unhandledrejection"
+  | "console-error";
 
 export type ReportedError = {
   id: number;
@@ -66,10 +67,15 @@ export function getOverlaySnapshot(): OverlayState {
   return snapshot;
 }
 
-export function reportToOverlay(error: Omit<ReportedError, "id">): number {
-  // Any new error pops the dialog open, regardless of source or current
-  // state. The developer can minimize once they've taken stock; subsequent
-  // failures will re-expand.
+export function reportToOverlay(
+  error: Omit<ReportedError, "id">,
+  options: { expand?: boolean } = {},
+): number {
+  // A new error pops the dialog open, whatever the current state. The
+  // developer can minimize once they've taken stock; subsequent failures will
+  // re-expand. An error reported with `expand: false` (a console error, which
+  // Next.js shows collapsed) leaves a minimized or closed overlay minimized.
+  const expand = options.expand ?? true;
   const id = nextErrorId++;
   const next = [...snapshot.errors, { ...error, id }];
   const dropped = next.length > MAX_DEV_OVERLAY_ERRORS ? next.length - MAX_DEV_OVERLAY_ERRORS : 0;
@@ -77,7 +83,7 @@ export function reportToOverlay(error: Omit<ReportedError, "id">): number {
   snapshot = {
     errors,
     index: errors.length - 1,
-    minimized: false,
+    minimized: expand ? false : snapshot.errors.length === 0 || snapshot.minimized,
   };
   emit();
   return id;
