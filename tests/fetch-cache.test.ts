@@ -1424,7 +1424,8 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const staleEntry = await get.mock.results[0]?.value;
     expect(staleEntry).toMatchObject({ cacheState: "stale" });
-    expect(set).toHaveBeenCalledOnce();
+    // The write finishes after the reader gets the response, as on a miss.
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
@@ -1470,7 +1471,7 @@ describe("fetch cache shim", () => {
 
     expect(bodies).toEqual([2, 2, 2]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(set).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
 
     // The shared refresh is released once it settles: a later stale read in
     // another request refreshes again.
@@ -1528,7 +1529,7 @@ describe("fetch cache shim", () => {
     });
     const upstreamSignals: Array<AbortSignal | null | undefined> = [];
     fetchMock.mockImplementation(async (input, init) => {
-      upstreamSignals.push(init?.signal);
+      upstreamSignals.push(init?.signal ?? (input instanceof Request ? input.signal : undefined));
       await upstreamGate;
       return defaultFetchMockImplementation(input, init);
     });
@@ -1551,7 +1552,9 @@ describe("fetch cache shim", () => {
     releaseUpstream();
     const responses = await reads;
 
-    expect(upstreamSignals).toEqual([null]);
+    // One origin request, which the first reader's abort didn't reach.
+    expect(upstreamSignals).toHaveLength(1);
+    expect(upstreamSignals[0]?.aborted).not.toBe(true);
     expect(
       await Promise.all(
         responses.map(async (response) => ((await response.json()) as { count: number }).count),
@@ -1586,7 +1589,8 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     const staleEntry = await get.mock.results[0]?.value;
     expect(staleEntry).toMatchObject({ cacheState: "stale" });
-    expect(set).toHaveBeenCalledOnce();
+    // The write finishes after the reader gets the response, as on a miss.
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
@@ -1694,6 +1698,103 @@ describe("fetch cache shim", () => {
     }
     // The failed attempt and its retry each sent the request's body.
     expect(seenBodies).toEqual([expected, expected]);
+  });
+
+  function expireAllFetchEntries(): void {
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+  }
+
+  it("refreshes a GET Request input that its init turns into a POST with a body", async () => {
+    const seen: string[] = [];
+    fetchMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      seen.push(`${request.method} ${await request.text()}`);
+      return defaultFetchMockImplementation(input, init);
+    });
+    const read = () =>
+      fetch(new Request("https://api.example.com/foreground-method-override"), {
+        method: "POST",
+        body: "init-body",
+        next: { revalidate: 1 },
+      });
+
+    await read();
+    expireAllFetchEntries();
+    seen.length = 0;
+    await runWithRequestContext(createRequestContext(), async () => {
+      expect(((await (await read()).json()) as { count: number }).count).toBe(2);
+    });
+    expect(seen).toEqual(["POST init-body"]);
+  });
+
+  it("keeps a redirected origin response's redirected flag for every reader of a foreground refresh", async () => {
+    await fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } });
+    expireAllFetchEntries();
+    let releaseUpstream!: () => void;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = resolve;
+    });
+    fetchMock.mockImplementation(async (input, init) => {
+      await upstreamGate;
+      const response = await defaultFetchMockImplementation(input, init);
+      Object.defineProperty(response, "redirected", { value: true });
+      return response;
+    });
+    const get = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "get");
+
+    const reads = runWithRequestContext(createRequestContext(), () =>
+      Promise.all(
+        Array.from({ length: 2 }, () =>
+          fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } }),
+        ),
+      ),
+    );
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await Promise.all(get.mock.results.map((result) => result.value));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    releaseUpstream();
+    const responses = await reads;
+
+    expect(responses.map((response) => response.redirected)).toEqual([true, true]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns a foreground refresh's response to its reader before the body ends", async () => {
+    await fetch("https://api.example.com/foreground-streaming-error", {
+      next: { revalidate: 1 },
+    });
+    expireAllFetchEntries();
+    let closeBody!: () => void;
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("partial "));
+              closeBody = () => {
+                controller.enqueue(new TextEncoder().encode("error"));
+                controller.close();
+              };
+            },
+          }),
+          { status: 500 },
+        ),
+    );
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      // Resolves while the origin body is still open.
+      const response = await fetch("https://api.example.com/foreground-streaming-error", {
+        next: { revalidate: 1 },
+      });
+      expect(response.status).toBe(500);
+      closeBody();
+      expect(await response.text()).toBe("partial error");
+    });
   });
 
   it("a miss passes the token its read was given to the write filling it", async () => {
