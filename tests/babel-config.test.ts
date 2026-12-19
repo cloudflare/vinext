@@ -179,6 +179,27 @@ describe("project Babel config", () => {
     }
   });
 
+  it("leaves declaration files alone, as Next's loader does", async () => {
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    configResolved({
+      root: OPTIONS_FIXTURE,
+      command: "serve",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const result = await transform.handler.call(
+      { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
+      "export declare const target: typeof __BABEL_TARGET__;",
+      path.join(OPTIONS_FIXTURE, "src/types.d.ts"),
+    );
+    expect(result).toBeNull();
+  });
+
   it("leaves prebundled dependencies to the optimizer's Babel pass", async () => {
     // With a cacheDir outside node_modules, a prebundle isn't foreign code.
     const plugin = createBabelConfigPlugin({

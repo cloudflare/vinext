@@ -282,6 +282,8 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
   /** Whether a module gets the project's Babel config. */
   function isEligible(filename: string): boolean {
     if (!path.isAbsolute(filename)) return false;
+    // Next's loader never processes declaration files (loader/index.ts).
+    if (filename.endsWith(".d.ts")) return false;
     // Turbopack never runs Babel over foreign code.
     if (isForeignNodeModule(filename, transpilePackages)) return false;
     // Workspace links resolve vinext's runtime outside node_modules.
