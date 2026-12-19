@@ -922,26 +922,30 @@ describe("generateRouteTypes with typedRoutes", () => {
 
   // What `vinext typegen` does: read the plugin's inline nextConfig and its
   // appDir from the Vite config, as the plugin itself would.
-  it("reads typedRoutes and the route directories from the Vite config like the plugin", async () => {
+  it("reads the project root, typedRoutes and the route directories from the Vite config like the plugin", async () => {
     await withTempProject(async (root) => {
       await cp(TYPED_ROUTES_INLINE_CONFIG_FIXTURE, root, { recursive: true });
       await linkPackage(root, "vinext");
 
+      // The fixture's Vite config sets root: "site" and appDir: "frontend".
       const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD);
-      const config = await resolveNextConfig(projectConfig.nextConfig, root);
+      const projectRoot = path.join(root, "site");
+      expect(projectConfig.root).toBe(projectRoot);
+      const config = await resolveNextConfig(projectConfig.nextConfig, projectConfig.root);
       expect(config.typedRoutes).toBe(true);
       expect(projectConfig.routeRoot?.appDir).toBe("frontend");
 
-      const routeDirs = resolveProjectRouteDirs(root, projectConfig.routeRoot ?? {});
+      const routeDirs = resolveProjectRouteDirs(projectConfig.root, projectConfig.routeRoot ?? {});
       expect(routeDirs).toEqual({
-        appDir: path.join(root, "frontend", "app"),
-        pagesDir: path.join(root, "frontend", "pages"),
+        appDir: path.join(projectRoot, "frontend", "app"),
+        pagesDir: path.join(projectRoot, "frontend", "pages"),
       });
       const result = await generateRouteTypes({
-        root,
+        root: projectConfig.root,
         ...routeDirs,
         typedRoutes: config.typedRoutes,
       });
+      expect(result.linkTypesPath).toBe(path.join(projectRoot, ".next", "types", "link.d.ts"));
       const dts = await readFile(result.linkTypesPath!, "utf-8");
       expect(dts).toContain("| `/` // frontend/app/page.tsx");
       expect(dts).toContain("| `/about` // frontend/pages/about.tsx");

@@ -566,14 +566,20 @@ export async function findVinextNextConfigInPlugins(
 
 /**
  * The config a project's vinext plugin uses, for CLI commands that run
- * outside Vite: its next.config, which an inline `vinext({ nextConfig })` in
- * the Vite config replaces, and the plugin's `appDir` and `disableAppRouter`.
+ * outside Vite: the Vite config's `root`, which the plugin resolves its
+ * project from; its next.config, which an inline `vinext({ nextConfig })` in
+ * the Vite config replaces; and the plugin's `appDir` and `disableAppRouter`.
  */
 export async function loadProjectConfig(
   root: string,
   phase: string,
-): Promise<{ nextConfig: NextConfig | null; routeRoot: VinextRouteRootConfig | null }> {
+): Promise<{
+  root: string;
+  nextConfig: NextConfig | null;
+  routeRoot: VinextRouteRootConfig | null;
+}> {
   const viteConfigPath = findViteConfigPath(root);
+  let projectRoot = root;
   let inline: NextConfigInput | null = null;
   let routeRoot: VinextRouteRootConfig | null = null;
   if (viteConfigPath) {
@@ -590,6 +596,10 @@ export async function loadProjectConfig(
         root,
         "silent",
       );
+      // As `vinext init` does, a Vite config `root` resolves from the CLI root.
+      if (typeof loaded?.config.root === "string") {
+        projectRoot = path.resolve(root, loaded.config.root);
+      }
       inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
       routeRoot = await findVinextRouteRootConfigInPlugins(loaded?.config.plugins);
     } catch {
@@ -598,8 +608,8 @@ export async function loadProjectConfig(
   }
   const nextConfig = inline
     ? await resolveNextConfigInput(inline, phase)
-    : await loadNextConfig(root, phase);
-  return { nextConfig, routeRoot };
+    : await loadNextConfig(projectRoot, phase);
+  return { root: projectRoot, nextConfig, routeRoot };
 }
 
 /**

@@ -288,13 +288,15 @@ async function typegen() {
     root,
     mode: "production",
   });
-  // Like the plugin, an inline vinext({ nextConfig }) replaces next.config.*,
-  // and vinext({ appDir, disableAppRouter }) decide the route directories.
+  // Like the plugin, the Vite config's root holds the project, an inline
+  // vinext({ nextConfig }) replaces next.config.*, and vinext({ appDir,
+  // disableAppRouter }) decide the route directories.
   const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD);
-  const resolvedNextConfig = await resolveNextConfig(projectConfig.nextConfig, root);
-  const routeDirs = resolveProjectRouteDirs(root, projectConfig.routeRoot ?? {});
+  const projectRoot = projectConfig.root;
+  const resolvedNextConfig = await resolveNextConfig(projectConfig.nextConfig, projectRoot);
+  const routeDirs = resolveProjectRouteDirs(projectRoot, projectConfig.routeRoot ?? {});
   const result = await generateRouteTypes({
-    root,
+    root: projectRoot,
     appDir: routeDirs.appDir,
     pagesDir: routeDirs.pagesDir,
     pageExtensions: resolvedNextConfig.pageExtensions,
