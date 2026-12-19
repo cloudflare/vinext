@@ -363,7 +363,7 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
             headersContext: headersContextFromRequest(
               new Request("http://localhost/", { headers: { cookie: "session=a" } }),
             ),
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
             executionContext: { waitUntil: (promise) => void pending.push(promise) },
           }),
           fn,
@@ -501,7 +501,7 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
             headersContext: headersContextFromRequest(
               new Request("http://localhost/", { headers: { cookie } }),
             ),
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
             executionContext: { waitUntil: (promise) => void pending.push(promise) },
           }),
           () => cached(),
