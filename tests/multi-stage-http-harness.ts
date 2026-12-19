@@ -10,7 +10,7 @@ import { packageBin } from "./package-bin.js";
 const ROOT = process.cwd();
 const VP_CLI = packageBin(ROOT, "vite-plus", "vp");
 const READY_PREFIX = "VINEXT_HTTP_STAGE_READY:";
-export const STAGE_TOKEN = "multi-stage-http-test-token";
+const STAGE_TOKEN = "multi-stage-http-test-token";
 
 export type ManifestEntry = {
   dynamicImports?: string[];
