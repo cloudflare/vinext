@@ -444,7 +444,8 @@ function snapshotFetchRequest(
 // can't hold, like functions.
 function snapshotCf(cf: object): object {
   try {
-    return JSON.parse(JSON.stringify(cf)) as object;
+    const copy: unknown = JSON.parse(JSON.stringify(cf));
+    return copy !== null && typeof copy === "object" ? copy : cf;
   } catch {
     // Options JSON can't hold, like a cycle, are left for the runtime to reject.
     return cf;

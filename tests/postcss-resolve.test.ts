@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import path from "node:path";
 import os from "node:os";
+import { testCacheDir } from "./helpers.js";
 
 describe("resolvePostcssStringPlugins", () => {
   let resolvePostcssStringPlugins: (typeof import("../packages/vinext/src/plugins/postcss.js"))["resolvePostcssStringPlugins"];
@@ -387,6 +388,7 @@ module.exports.postcss = true;`,
 
     const server = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },

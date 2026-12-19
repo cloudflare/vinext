@@ -270,16 +270,20 @@ describe("icon files of several loader-tree items", () => {
   });
 
   // `@children` is the layout's `children` branch, not a named slot, so its
-  // files resolve before the slots' even when a slot's replace them.
+  // files resolve before the slots' even when a slot's replace them. The page
+  // is app/dashboard/@children/page.tsx: next-app-loader only reads the
+  // folder when it holds the page the route renders.
   it.each(["icon", "apple-icon"] as const)(
     "still runs a replaced @children %s generateImageMetadata first",
     async (type) => {
       const calls: string[] = [];
-      const generated = (folder: string) =>
-        generatedIcon(type, ["dashboard", `@${folder}`], () => {
+      const generated = (folder: string) => ({
+        ...generatedIcon(type, ["dashboard", `@${folder}`], () => {
           calls.push(folder);
           return [{ id: folder, size: { width: 16, height: 16 } }];
-        });
+        }),
+        ...(folder === "children" ? { childrenFolderHasPage: true } : {}),
+      });
 
       const html = await resolveHead({
         ...dashboard,
