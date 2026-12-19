@@ -2701,6 +2701,51 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
   };
+  // Next.js statically checks the `prefetch` route segment config of App
+  // pages and layouts: its value, that the module is a Server Component,
+  // and that cacheComponents is enabled. Every App segment module reaches
+  // the RSC environment, so checking there reports each module once.
+  // Script sources are checked before any transform, as Next reads their
+  // source when it discovers routes, before it compiles them; other sources
+  // (MDX) after every transform, once whichever MDX plugin owns the file has
+  // compiled it to the module Next loads. Next checks that module's value
+  // after compiling it, so the "post" check runs after the RSC transform's
+  // segment config check (vinext:validate-cache-components-compiled-entries).
+  const createAppSegmentConfigPlugin = (stage: "pre" | "post"): Plugin => ({
+    name: "vinext:validate-app-segment-config",
+    enforce: stage,
+    transform: {
+      filter: {
+        id: { exclude: VIRTUAL_MODULE_ID_RE },
+        code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+      },
+      async handler(code, id) {
+        if (!hasAppDir || this.environment?.name !== "rsc") return null;
+        const modulePath = stripViteModuleQuery(id);
+        const scriptSource = isAppSegmentScriptSource(modulePath);
+        if (scriptSource !== (stage === "pre")) return null;
+        const canonicalId = canonicalizePageTransformPath(modulePath);
+        if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
+        // Only the segment files route discovery found: an ordinary module
+        // named like one (`app/_components/page.tsx`) is never analysed.
+        const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
+        if (segmentFile === undefined) return null;
+        // Defaults, and sources Next.js doesn't statically analyse (MDX),
+        // are checked only by Next's parse of each route's loaded modules:
+        // in every build, and in dev only for dynamic routes.
+        const valueOnly = segmentFile.valueOnly === true || !scriptSource;
+        if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
+        validateAppSegmentConfig(code, {
+          cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
+          filePath: modulePath,
+          id: modulePath,
+          page: segmentFile.page,
+          valueOnly,
+        });
+        return null;
+      },
+    },
+  });
   // The route segment config check runs in the RSC environment of an App
   // Router build. What it rejects depends on cacheComponents and
   // experimental.useCache, as in Next.js's RSC transform.
@@ -9234,48 +9279,7 @@ export const loadServerActionClient = ${
         };
       },
     },
-    // Next.js statically checks the `prefetch` route segment config of App
-    // pages and layouts: its value, that the module is a Server Component,
-    // and that cacheComponents is enabled. Every App segment module reaches
-    // the RSC environment, so checking there reports each module once.
-    // Script sources are checked before any transform, as Next reads their
-    // source; other sources (MDX) after every transform, once whichever MDX
-    // plugin owns the file has compiled it to the module Next loads.
-    ...(["pre", "post"] as const).map((stage): Plugin => ({
-      name: "vinext:validate-app-segment-config",
-      enforce: stage,
-      transform: {
-        filter: {
-          id: { exclude: VIRTUAL_MODULE_ID_RE },
-          code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,
-        },
-        async handler(code, id) {
-          if (!hasAppDir || this.environment?.name !== "rsc") return null;
-          const modulePath = stripViteModuleQuery(id);
-          const scriptSource = isAppSegmentScriptSource(modulePath);
-          if (scriptSource !== (stage === "pre")) return null;
-          const canonicalId = canonicalizePageTransformPath(modulePath);
-          if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
-          // Only the segment files route discovery found: an ordinary module
-          // named like one (`app/_components/page.tsx`) is never analysed.
-          const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
-          if (segmentFile === undefined) return null;
-          // Defaults, and sources Next.js doesn't statically analyse (MDX),
-          // are checked only by Next's parse of each route's loaded modules:
-          // in every build, and in dev only for dynamic routes.
-          const valueOnly = segmentFile.valueOnly === true || !scriptSource;
-          if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
-          validateAppSegmentConfig(code, {
-            cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
-            filePath: modulePath,
-            id: modulePath,
-            page: segmentFile.page,
-            valueOnly,
-          });
-          return null;
-        },
-      },
-    })),
+    createAppSegmentConfigPlugin("pre"),
     {
       name: "vinext:validate-middleware-exports",
       enforce: "pre",
@@ -9347,6 +9351,7 @@ export const loadServerActionClient = ${
         },
       },
     },
+    createAppSegmentConfigPlugin("post"),
     // Next.js rejects `export * from "..."` when compiling Pages Router files
     // for the client. API routes have no client compilation, so they are
     // excluded here along with virtual and non-page modules.

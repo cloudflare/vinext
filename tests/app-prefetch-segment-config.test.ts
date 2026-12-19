@@ -238,6 +238,36 @@ describe("App Router prefetch segment config", () => {
     );
   });
 
+  // getAppPageStaticInfo checks `instant` before `prefetch`, so a segment
+  // exporting both reports `instant`.
+  it("reports instant before prefetch without cacheComponents", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/instant-and-prefetch`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route "/instant-and-prefetch/page" cannot use `export const instant = ...` without enabling `cacheComponents`.',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  it("reports instant before prefetch in a Client Component", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/client-instant-and-prefetch`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        '"instant" is a route segment config and can only be used when the segment is a Server Component module.',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   it("rejects an invalid prefetch value", async () => {
     const baseUrl = await start(INVALID_FIXTURE_DIR, true);
 
@@ -477,7 +507,11 @@ describe("App Router prefetch segment config", () => {
   }, 120_000);
 
   /** Builds the build fixture with its root files and only `dir`'s case. */
-  async function buildCase(dir: string, plugins: PluginOption[] = []): Promise<void> {
+  async function buildCase(
+    dir: string,
+    plugins: PluginOption[] = [],
+    cacheComponents = true,
+  ): Promise<void> {
     const root = await createIsolatedFixture(BUILD_FIXTURE_DIR, "vinext-prefetch-build-", (src) => {
       const rel = path.relative(BUILD_FIXTURE_DIR, src).split(path.sep);
       return rel[0] !== "app" || rel.length < 2 || !rel[1].includes("-") || rel[1] === dir;
@@ -489,7 +523,7 @@ describe("App Router prefetch segment config", () => {
         vinext({
           appDir: root,
           nextConfig: {
-            cacheComponents: true,
+            cacheComponents,
             pageExtensions: ["tsx", "ts", "jsx", "js", "mdx"],
           },
         }),
@@ -527,6 +561,14 @@ describe("App Router prefetch segment config", () => {
   it("fails the build on an invalid prefetch value in MDX compiled by the app's plugin", async () => {
     await expect(buildCase("mdx-value", [mdx()])).rejects.toThrow(
       'Invalid prefetch value "allow-runtime" on "/mdx-value", must be "auto", "partial", or "force-disabled".',
+    );
+  }, 120_000);
+
+  // Next.js compiles a module, and its RSC transform rejects `instant`
+  // without cacheComponents, before that parse checks the module's values.
+  it("fails the build on instant in MDX before checking its prefetch value", async () => {
+    await expect(buildCase("mdx-instant", [], false)).rejects.toThrow(
+      'Route segment config "instant" requires `nextConfig.cacheComponents` to be enabled.',
     );
   }, 120_000);
 

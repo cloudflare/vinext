@@ -131,14 +131,14 @@ function hasUseClientDirective(program: ESTree.Program): boolean {
   return false;
 }
 
-/** `export const prefetch = <literal>`, the only form Next.js reads statically. */
-function findExportedPrefetch(program: ESTree.Program): StaticLiteral | null {
+/** `export const <name> = <literal>`, the only form Next.js reads statically. */
+function findExportedConst(program: ESTree.Program, name: string): StaticLiteral | null {
   for (const statement of program.body) {
     if (statement.type !== "ExportNamedDeclaration") continue;
     const declaration = statement.declaration;
     if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const") continue;
     for (const declarator of declaration.declarations) {
-      if (getAstName(declarator.id) !== "prefetch" || !declarator.init) continue;
+      if (getAstName(declarator.id) !== name || !declarator.init) continue;
       return staticLiteral(declarator.init);
     }
   }
@@ -203,7 +203,7 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
     return;
   }
 
-  const prefetch = findExportedPrefetch(program);
+  const prefetch = findExportedConst(program, "prefetch");
   if (prefetch === null) return;
   // collectSegments parses only Server Component modules (attach in
   // packages/next/src/build/segment-config/app/app-segments.ts).
@@ -222,15 +222,22 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
   }
   if (valueOnly) return;
 
-  if (hasUseClientDirective(program)) {
-    throw new Error(
-      `"prefetch" is a route segment config and can only be used when the segment is a Server Component module. Remove the "use client" directive from "${options.filePath}" to use this API.`,
-    );
-  }
+  // Next.js runs these checks for `instant` before `prefetch`, so a module
+  // exporting both reports the `instant` error. A module exporting only
+  // `instant` is left to the RSC transform's check.
+  const exportNames =
+    findExportedConst(program, "instant") === null ? ["prefetch"] : ["instant", "prefetch"];
+  for (const exportName of exportNames) {
+    if (hasUseClientDirective(program)) {
+      throw new Error(
+        `"${exportName}" is a route segment config and can only be used when the segment is a Server Component module. Remove the "use client" directive from "${options.filePath}" to use this API.`,
+      );
+    }
 
-  if (!options.cacheComponents) {
-    throw new Error(
-      `Route "${page}" cannot use \`export const prefetch = ...\` without enabling \`cacheComponents\`.`,
-    );
+    if (!options.cacheComponents) {
+      throw new Error(
+        `Route "${page}" cannot use \`export const ${exportName} = ...\` without enabling \`cacheComponents\`.`,
+      );
+    }
   }
 }
