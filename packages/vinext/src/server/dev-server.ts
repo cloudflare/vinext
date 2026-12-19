@@ -1213,6 +1213,8 @@ export function createSSRHandler(
             // fallback shell. The matching data request performs the real GSP
             // render independently.
             isFallbackRender = true;
+            // Next.js still marks the fallback shell as a getStaticProps render.
+            renderProps.__N_SSG = true;
             if (isFallbackRender && typeof routerShim.setSSRContext === "function") {
               routerShim.setSSRContext({
                 pathname: patternToNextFormat(route.pattern),
@@ -1484,6 +1486,8 @@ export function createSSRHandler(
           if (await loadAppInitialProps()) {
             return;
           }
+          // Next.js render.tsx marks every getStaticProps render's props.
+          renderProps = { ...renderProps, __N_SSG: true };
 
           const result = await tracePagesData("getStaticProps", route.pattern, () =>
             pageModule.getStaticProps!(context),
@@ -2169,6 +2173,7 @@ async function renderErrorPage(
       } else {
         renderProps = { pageProps: errorProps };
       }
+      if (typeof errorModule.getStaticProps === "function") renderProps.__N_SSG = true;
 
       const createErrorElement = (
         // oxlint-disable-next-line typescript/no-explicit-any
