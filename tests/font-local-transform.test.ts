@@ -4,8 +4,11 @@ import vinext from "../packages/vinext/src/index.js";
 import { toSlash } from "pathslash";
 import localFont, { getSSRFontStyles } from "../packages/vinext/src/shims/font-local.js";
 import type { Plugin } from "vite-plus";
-import { createLocalFontsPlugin } from "../packages/vinext/src/plugins/fonts.js";
-import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
+import {
+  createFontOwnerPlugin,
+  createLocalFontsPlugin,
+} from "../packages/vinext/src/plugins/fonts.js";
+import { createFontCssStore, fontCssRuntimeKey } from "../packages/vinext/src/plugins/font-css.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -1179,6 +1182,48 @@ describe("vinext:font-owner plugin", () => {
     expect(result.code).toContain(`return google.Roboto({ value: 2 });`);
     expect(result.code).toContain(`localFont({ value: 3 })`);
     expect(result.code).toContain(`Inter({_vinextOwner: "app/layout.tsx",  subsets: ["latin"] })`);
+  });
+
+  // A linked stylesheet and the runtime's inline rules don't keep the order
+  // of the calls between them, so a module with a call the font transforms
+  // leave to the runtime keeps its other calls there too. The calls the
+  // transforms don't rewrite count as such: a wrapped Google callee, or a
+  // loader imported through the `.js` alias.
+  it("keeps a module's calls with the runtime when a font transform leaves one of them", () => {
+    const runtimeOwner = (lines: string[]) => {
+      const fontCss = { store: createFontCssStore(), runtimeOwners: new Set<string>() };
+      const plugin = createFontOwnerPlugin({ shimsDir: "/shims/", onOwner() {}, fontCss });
+      (plugin.configResolved as Function).call(plugin, { root: "/project" });
+      const id = "/project/app/layout.tsx";
+      unwrapHook(plugin.transform).call({ environment: { name: "rsc" } }, lines.join("\n"), id);
+      return fontCss.runtimeOwners.has(fontCssRuntimeKey("rsc", id));
+    };
+    const statics = [
+      `import { Inter } from "next/font/google";`,
+      `import localFont from "next/font/local";`,
+      `const inter = Inter({ subsets: ["latin"] });`,
+      `const brand = localFont({ src: "./brand.woff2" });`,
+    ];
+    expect(runtimeOwner(statics)).toBe(false);
+    expect(runtimeOwner([...statics, `const mono = Inter!({ subsets: ["latin"] });`])).toBe(true);
+    expect(runtimeOwner([...statics, `const mono = Inter({ subsets: [subset] });`])).toBe(true);
+    expect(runtimeOwner([...statics, `export default localFont({ src: "./b.woff2" });`])).toBe(
+      true,
+    );
+    expect(
+      runtimeOwner([
+        ...statics,
+        `import { Roboto } from "next/font/google.js";`,
+        `const roboto = Roboto({ subsets: ["latin"] });`,
+      ]),
+    ).toBe(true);
+    expect(
+      runtimeOwner([
+        ...statics,
+        `import other from "next/font/local.js";`,
+        `const other2 = other({ src: "./c.woff2" });`,
+      ]),
+    ).toBe(true);
   });
 
   it("passes the key to loader calls in every script module extension", () => {

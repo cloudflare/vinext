@@ -1379,21 +1379,37 @@ export function createFontOwnerPlugin(options: {
         // The shims' utility exports (`getSSRFontStyles`, …) are not loaders.
         const loaderLocals = new Map<string, boolean>();
         const loaderObjectLocals = new Set<string>();
-        // The default imports of next/font/local, the loader `vinext:local-fonts` rewrites.
-        const localDefaultLocals = new Set<string>();
+        // The locals whose calls `vinext:google-fonts` and `vinext:local-fonts`
+        // rewrite: imports of the unsuffixed source, a Google font by name or
+        // a member of the default or namespace proxy (unless the statement
+        // also names `default`), and the default import of next/font/local.
+        const transformedLocals = new Set<string>();
         for (const node of program.body) {
           if (node.type !== "ImportDeclaration") continue;
           // vinext aliases every `next/*` shim with its `.js` form too.
           const source = String(node.source.value).replace(/\.js$/, "");
           if (!FONT_LOADER_SOURCES.has(source)) continue;
           const google = source === "next/font/google";
+          const transformed = node.source.value === source && node.importKind !== "type";
+          const importedName = (specifier: ESTree.ImportSpecifier) =>
+            specifier.imported.type === "Identifier"
+              ? specifier.imported.name
+              : String(specifier.imported.value);
+          const namesDefault = node.specifiers.some(
+            (specifier) =>
+              specifier.type === "ImportSpecifier" && importedName(specifier) === "default",
+          );
           for (const specifier of node.specifiers) {
             const local = specifier.local.name;
+            const rewritten =
+              specifier.type === "ImportSpecifier"
+                ? google && importedName(specifier) !== "default"
+                : google
+                  ? !namesDefault
+                  : specifier.type === "ImportDefaultSpecifier";
+            if (transformed && rewritten) transformedLocals.add(local);
             if (specifier.type === "ImportSpecifier") {
-              const imported =
-                specifier.imported.type === "Identifier"
-                  ? specifier.imported.name
-                  : String(specifier.imported.value);
+              const imported = importedName(specifier);
               // `import { default as x }` is the default import spelled out.
               if (imported === "default") {
                 if (google) loaderObjectLocals.add(local);
@@ -1405,10 +1421,7 @@ export function createFontOwnerPlugin(options: {
               if (google) loaderObjectLocals.add(local);
               else loaderLocals.set(`${local}.default`, false);
             } else if (google) loaderObjectLocals.add(local);
-            else {
-              loaderLocals.set(local, false);
-              localDefaultLocals.add(local);
-            }
+            else loaderLocals.set(local, false);
           }
         }
         if (loaderLocals.size === 0 && loaderObjectLocals.size === 0) return null;
@@ -1461,10 +1474,12 @@ export function createFontOwnerPlugin(options: {
           // As `vinext:google-fonts` and `vinext:local-fonts` read the calls
           // they make CSS module calls of.
           const cssModuleCall = google
-            ? node.arguments[0]?.type === "ObjectExpression" &&
+            ? transformedLocals.has(local!) &&
+              node.callee === callee &&
+              node.arguments[0]?.type === "ObjectExpression" &&
               extractStaticValue(node.arguments[0]) !== undefined
             : callee.type === "Identifier" &&
-              localDefaultLocals.has(callee.name) &&
+              transformedLocals.has(callee.name) &&
               declaredCalls.has(node) &&
               firstArgument?.type === "ObjectExpression" &&
               extractStaticValue(firstArgument) !== undefined;
