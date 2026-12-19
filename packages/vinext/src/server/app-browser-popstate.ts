@@ -3,7 +3,52 @@ import {
   readHistoryStateTraversalIndex,
   type HistoryTraversalIntent,
 } from "./app-browser-state.js";
+import { isAppOwnedHistoryState } from "./app-history-state.js";
 import type { NavigationRuntimeNavigate } from "../client/navigation-runtime.js";
+
+type NavigationEntryLike = { key: string; url: string | null };
+type NavigationLike = {
+  activation?: { entry?: NavigationEntryLike | null } | null;
+  currentEntry?: NavigationEntryLike | null;
+};
+
+function readNavigationApi(): NavigationLike | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as Window & { navigation?: NavigationLike }).navigation;
+}
+
+/**
+ * The activation entry's URL when a Back/Forward press moved the browser off
+ * the entry this document was activated on before the App Router's popstate
+ * listener heard it, and null otherwise.
+ *
+ * Ported from Next.js `hasMissedTraversal()`
+ * (packages/next/src/client/components/app-router.tsx, vercel/next.js#96252):
+ * the activation entry is fixed for the document's lifetime and entry keys are
+ * stable across replaceState, so until the listener is installed a key
+ * mismatch means a traversal went unobserved. Only entries written by the App
+ * Router can be restored; on any other entry the traversal is left unhandled.
+ * Browsers without the Navigation API keep the traversal unhandled too.
+ */
+export function readMissedTraversalActivationHref(): string | null {
+  const navigation = readNavigationApi();
+  if (navigation === undefined) return null;
+  const activationEntry = navigation.activation?.entry;
+  const currentEntry = navigation.currentEntry;
+  if (
+    activationEntry == null ||
+    currentEntry == null ||
+    activationEntry.key === currentEntry.key ||
+    !isAppOwnedHistoryState(window.history.state)
+  ) {
+    return null;
+  }
+  return activationEntry.url ?? window.location.href;
+}
+
+export function hasMissedTraversal(): boolean {
+  return readMissedTraversalActivationHref() !== null;
+}
 
 type RestoreScrollPosition = (
   state: unknown,
@@ -75,8 +120,8 @@ export function shouldCommitPopstateUrlWithoutNavigation(options: {
 
 export function createPopstateRestoreHandler(
   deps: BrowserPopstateRestoreDeps,
-): (event: PopStateEvent) => void {
-  return (event) => {
+): (historyState: unknown) => void {
+  return (historyState) => {
     deps.notifyAppRouterTransitionStart(window.location.href);
     const navigate = deps.getNavigate();
     const pendingNavigation =
@@ -87,19 +132,19 @@ export function createPopstateRestoreHandler(
         undefined,
         undefined,
         false,
-        createPopstateTraversalIntent(event.state),
+        createPopstateTraversalIntent(historyState),
       ) ?? Promise.resolve();
     const popstateNavId = deps.getActiveNavigationId();
 
     deps.setPendingNavigation(pendingNavigation);
-    const shouldRestoreSavedScroll = hasSavedScrollPosition(event.state);
+    const shouldRestoreSavedScroll = hasSavedScrollPosition(historyState);
     const shouldRestoreScrollForNavigation = () =>
       deps.isCurrentNavigation(popstateNavId) && !deps.shouldSkipScrollRestore(popstateNavId);
 
     if (shouldRestoreSavedScroll) {
       scheduleAfterFrame(() => {
         if (shouldRestoreScrollForNavigation()) {
-          deps.restorePopstateScrollPosition(event.state, {
+          deps.restorePopstateScrollPosition(historyState, {
             shouldContinue: shouldRestoreScrollForNavigation,
           });
         }
@@ -108,7 +153,7 @@ export function createPopstateRestoreHandler(
 
     void pendingNavigation.finally(() => {
       if (shouldRestoreScrollForNavigation() && !shouldRestoreSavedScroll) {
-        deps.restorePopstateScrollPosition(event.state);
+        deps.restorePopstateScrollPosition(historyState);
       }
 
       if (deps.getPendingNavigation() === pendingNavigation) {

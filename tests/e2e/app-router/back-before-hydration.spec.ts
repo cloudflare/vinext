@@ -1,0 +1,296 @@
+import { expect, test, type Page } from "@playwright/test";
+import { waitForAppRouterHydration } from "../helpers";
+
+// Ported from Next.js: test/e2e/app-dir/back-before-hydration/back-before-hydration.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/back-before-hydration/back-before-hydration.test.ts
+//
+// Navigate client-side so both history entries are same-document pushState
+// entries, then reload with every script stalled. Chromium keeps the
+// same-document association across the reload, so a Back pressed before the
+// new document hydrates is an instant same-document traversal whose popstate
+// nobody hears. Once hydration completes, the router must replay the missed
+// traversal and render the entry the URL now points at. History changes before
+// hydration that are not missed traversals must be adopted as they are.
+//
+// Every scenario runs with and without a Suspense boundary above the page:
+// without one, a suspended traversal holds the transition until its data is
+// ready; with one, it can commit the boundary's fallback first.
+
+const BASE = "http://localhost:4174";
+
+type StayedWindow = Window & { __stayed?: boolean };
+
+// Stalls every script so a committed document cannot start hydrating until
+// released. (Routing a pattern also disables the browser HTTP cache for it,
+// so cached scripts are stalled too.)
+async function stallScripts(page: Page): Promise<() => void> {
+  let stalling = true;
+  const stalled: Array<() => void> = [];
+  await page.route("**/*", async (route) => {
+    if (stalling && route.request().resourceType() === "script") {
+      await new Promise<void>((resolve) => stalled.push(resolve));
+    }
+    await route.continue();
+  });
+  return () => {
+    stalling = false;
+    for (const release of stalled) release();
+  };
+}
+
+function markStayed(page: Page): Promise<void> {
+  return page.evaluate(() => {
+    (window as StayedWindow).__stayed = true;
+  });
+}
+
+function readStayed(page: Page): Promise<boolean | undefined> {
+  return page.evaluate(() => (window as StayedWindow).__stayed);
+}
+
+function waitForPage(page: Page, headingSelector: string): Promise<void> {
+  return expect(page.locator(headingSelector)).toBeVisible({ timeout: 10_000 });
+}
+
+function currentUrl(page: Page): URL {
+  return new URL(page.url());
+}
+
+// Navigates client-side (creating a same-document sibling entry), then reloads
+// with scripts stalled, returning as soon as the new document has parsed.
+async function clickThenReloadStalled(
+  page: Page,
+  startPath: string,
+  linkId: string,
+  headingSelectorAfterClick: string,
+): Promise<() => void> {
+  await page.goto(`${BASE}${startPath}`);
+  await waitForAppRouterHydration(page);
+
+  await page.click(`#${linkId}`);
+  await waitForPage(page, headingSelectorAfterClick);
+
+  const releaseScripts = await stallScripts(page);
+  await page.reload({ waitUntil: "commit" });
+  await page.waitForSelector(headingSelectorAfterClick);
+  await markStayed(page);
+  return releaseScripts;
+}
+
+// Loads a path directly with scripts stalled from the start, so the initial
+// document is parsed but not hydrated until released.
+async function loadStalled(page: Page, path: string, readySelector: string): Promise<() => void> {
+  const releaseScripts = await stallScripts(page);
+  await page.goto(`${BASE}${path}`, { waitUntil: "commit" });
+  await page.waitForSelector(readySelector);
+  await markStayed(page);
+  return releaseScripts;
+}
+
+for (const { label, prefix } of [
+  { label: "no Suspense boundary above the page", prefix: "/back-before-hydration" },
+  { label: "Suspense boundary above the page", prefix: "/back-before-hydration/suspense" },
+]) {
+  test.describe(`back navigation before hydration after reload (${label})`, () => {
+    const homePath = prefix;
+    const postPath = `${prefix}/post`;
+    const searchPath = `${prefix}/search`;
+
+    test("reconciles the URL with the rendered content once hydration completes", async ({
+      page,
+    }) => {
+      const releaseScripts = await clickThenReloadStalled(page, homePath, "to-post", "#post");
+
+      // Back while the reloaded document is not hydrated: an instant
+      // same-document traversal handled by nobody.
+      await page.goBack({ waitUntil: "commit" });
+      expect(currentUrl(page).pathname).toBe(homePath);
+
+      releaseScripts();
+
+      // We traversed back, so once the router is up it must render the home
+      // page, without falling back to a document load.
+      await waitForPage(page, "#home");
+      expect(currentUrl(page).pathname).toBe(homePath);
+      expect(await readStayed(page)).toBe(true);
+
+      // History traversal must still work after recovery.
+      await page.goForward();
+      await waitForPage(page, "#post");
+      expect(currentUrl(page).pathname).toBe(postPath);
+
+      await page.goBack();
+      await waitForPage(page, "#home");
+      expect(currentUrl(page).pathname).toBe(homePath);
+    });
+
+    test("reconciles when the traversed entry differs only in search params", async ({ page }) => {
+      const releaseScripts = await clickThenReloadStalled(
+        page,
+        `${searchPath}?page=1`,
+        "to-page-2",
+        "#page-2",
+      );
+
+      await page.goBack({ waitUntil: "commit" });
+      expect(currentUrl(page).search).toBe("?page=1");
+
+      releaseScripts();
+
+      await waitForPage(page, "#page-1");
+      expect(currentUrl(page).search).toBe("?page=1");
+      expect(await readStayed(page)).toBe(true);
+
+      await page.goForward();
+      await waitForPage(page, "#page-2");
+      expect(currentUrl(page).search).toBe("?page=2");
+    });
+
+    // History changes before hydration that are NOT missed traversals must
+    // not trigger any recovery: the router adopts the current entry on its
+    // first history write, and in particular never causes a full reload.
+    test.describe("other history changes before hydration", () => {
+      test("adopts a third-party pushState", async ({ page }) => {
+        const releaseScripts = await loadStalled(page, postPath, "#post");
+
+        // e.g. analytics/consent tooling running before the framework.
+        await page.evaluate((path) => {
+          window.history.pushState({ thirdParty: true }, "", `${path}?tp=1`);
+        }, postPath);
+        releaseScripts();
+        await waitForAppRouterHydration(page);
+
+        await expect(async () => {
+          expect(await readStayed(page)).toBe(true);
+          expect(await page.locator("h1").textContent()).toBe("Post");
+          expect(currentUrl(page).search).toBe("?tp=1");
+        }).toPass();
+
+        // The router still navigates.
+        await page.click("#to-home");
+        await waitForPage(page, "#home");
+      });
+
+      test("keeps an in-page anchor jump on a fresh load", async ({ page }) => {
+        const releaseScripts = await loadStalled(page, postPath, "#post");
+
+        await page.click("#hash-link");
+        expect(currentUrl(page).hash).toBe("#section");
+        releaseScripts();
+        await waitForAppRouterHydration(page);
+
+        await expect(async () => {
+          expect(await readStayed(page)).toBe(true);
+          expect(await page.locator("h1").textContent()).toBe("Post");
+          expect(currentUrl(page).hash).toBe("#section");
+        }).toPass();
+
+        // Hash traversals keep behaving like same-page jumps.
+        await page.goBack();
+        await expect(async () => {
+          expect(currentUrl(page).hash).toBe("");
+          expect(await page.locator("h1").textContent()).toBe("Post");
+        }).toPass();
+        await page.goForward();
+        await expect(async () => {
+          expect(currentUrl(page).hash).toBe("#section");
+          expect(await page.locator("h1").textContent()).toBe("Post");
+        }).toPass();
+      });
+
+      test("keeps an in-page anchor jump between a reload and hydration", async ({ page }) => {
+        const releaseScripts = await clickThenReloadStalled(page, homePath, "to-post", "#post");
+
+        await page.click("#hash-link");
+        expect(currentUrl(page).hash).toBe("#section");
+        releaseScripts();
+        await waitForAppRouterHydration(page);
+
+        await expect(async () => {
+          expect(await readStayed(page)).toBe(true);
+          expect(await page.locator("h1").textContent()).toBe("Post");
+          expect(currentUrl(page).hash).toBe("#section");
+        }).toPass();
+
+        // Traversing over the hash entry and the pushState entry still works.
+        await page.goBack(); // -> post
+        await page.goBack(); // -> home
+        await waitForPage(page, "#home");
+        expect(currentUrl(page).pathname).toBe(homePath);
+      });
+
+      test("handles a pushState followed by back", async ({ page }) => {
+        const releaseScripts = await loadStalled(page, postPath, "#post");
+
+        await page.evaluate((path) => {
+          window.history.pushState({ thirdParty: true }, "", `${path}?tp=1`);
+        }, postPath);
+        await page.evaluate(() => window.history.back());
+        await expect(() => expect(currentUrl(page).search).toBe("")).toPass();
+        releaseScripts();
+        await waitForAppRouterHydration(page);
+
+        await expect(async () => {
+          expect(await readStayed(page)).toBe(true);
+          expect(await page.locator("h1").textContent()).toBe("Post");
+        }).toPass();
+
+        await page.click("#to-home");
+        await waitForPage(page, "#home");
+      });
+
+      test("leaves the traversal unhandled when a third-party write lands before the replay", async ({
+        page,
+      }) => {
+        const releaseScripts = await clickThenReloadStalled(page, homePath, "to-post", "#post");
+
+        await page.goBack({ waitUntil: "commit" });
+        expect(currentUrl(page).pathname).toBe(homePath);
+
+        // Arms an effect in the fixture that pushes a third-party history
+        // entry between the router's traversal detection and its replay.
+        await page.evaluate(() => {
+          (window as Window & { __injectThirdPartyPush?: boolean }).__injectThirdPartyPush = true;
+        });
+        releaseScripts();
+
+        // __NEXT_HYDRATED is set by the root's effect, which runs after every
+        // descendant effect, including the fixture's push and the router's
+        // replay check.
+        await page.waitForFunction(() => window.__NEXT_HYDRATED === true, null, {
+          timeout: 10_000,
+        });
+
+        await expect(async () => {
+          // The traversal cannot be replayed onto the third-party entry. The
+          // content stays on the reloaded page, and in particular the router
+          // must not reload a page that just loaded.
+          expect(await readStayed(page)).toBe(true);
+          expect(currentUrl(page).search).toBe("?tp=1");
+          expect(await page.locator("h1").textContent()).toBe("Post");
+        }).toPass();
+
+        await page.click("#to-home");
+        await waitForPage(page, "#home");
+      });
+
+      test("handles a traversal onto a third-party entry", async ({ page }) => {
+        const releaseScripts = await loadStalled(page, postPath, "#post");
+
+        await page.evaluate((path) => {
+          window.history.pushState({ a: 1 }, "", `${path}?tp=1`);
+          window.history.pushState({ b: 2 }, "", `${path}?tp=2`);
+        }, postPath);
+        await page.evaluate(() => window.history.back());
+        await expect(() => expect(currentUrl(page).search).toBe("?tp=1")).toPass();
+        releaseScripts();
+        await waitForAppRouterHydration(page);
+
+        await expect(async () => {
+          expect(await readStayed(page)).toBe(true);
+          expect(await page.locator("h1").textContent()).toBe("Post");
+        }).toPass();
+      });
+    });
+  });
+}

@@ -181,6 +181,8 @@ import {
 } from "./app-visited-response-cache.js";
 import {
   createPopstateRestoreHandler,
+  hasMissedTraversal,
+  readMissedTraversalActivationHref,
   restoreSynchronousPopstateScrollPosition,
   shouldCommitPopstateUrlWithoutNavigation,
 } from "./app-browser-popstate.js";
@@ -533,6 +535,12 @@ let latestRscHmrUpdateId = 0;
 // navigation. This is intentionally not a per-navigation set — a future
 // asynchronous scroll restore for an older navId is already stale.
 let synchronousPopstateScrollRestoreNavigationId: number | null = null;
+// A Back/Forward press before the popstate listener heard it is replayed once
+// the initial render commits, like Next.js's checkedMissedTraversalBeforeReplay.
+// A popstate the listener does hear brings the router to the current entry, so
+// it settles the check too.
+let checkedMissedTraversalBeforeReplay = false;
+let replayMissedTraversal: (() => void) | null = null;
 // Publishes a restored history entry's URL state and releases its render
 // snapshot, while that entry's synchronous commit hasn't done so yet.
 let pendingHistoryRestoreCommit: (() => void) | null = null;
@@ -1515,10 +1523,13 @@ function BrowserRoot({
   hydrationCachePublication,
   initialElements,
   initialNavigationSnapshot,
+  skipInitialHistoryWrite,
 }: {
   hydrationCachePublication: HydrationCachePublication;
   initialElements: Promise<AppElements>;
   initialNavigationSnapshot: ClientNavigationRenderSnapshot;
+  /** The initial render belongs to another history entry than the current one. */
+  skipInitialHistoryWrite: boolean;
 }) {
   const resolvedElements = use(initialElements);
   // The slots the document rendered are refetched at the document's URL.
@@ -1621,6 +1632,20 @@ function BrowserRoot({
     };
   }, [hydrationCachePublication, setTreeStateValue]);
 
+  // Next.js replays a missed traversal from the Router's effect, after its
+  // popstate listener exists and after descendant effects ran, so a history
+  // write they make lands first and is never overwritten. The listener here is
+  // installed before hydration starts; this effect is the matching point. The
+  // popstate path tries its snapshot restore under flushSync, which can't run
+  // inside React's commit, so the replay itself waits for a microtask.
+  useEffect(() => {
+    if (checkedMissedTraversalBeforeReplay) return;
+    checkedMissedTraversalBeforeReplay = true;
+    if (hasMissedTraversal()) {
+      queueMicrotask(() => replayMissedTraversal?.());
+    }
+  }, []);
+
   // Next.js publishes its deploy-test hydration marker from a passive effect in
   // app-index's Root wrapper. Keep the same timing: route client effects have
   // committed, so callers that mutate the document after __NEXT_HYDRATED_CB
@@ -1666,7 +1691,7 @@ function BrowserRoot({
   }, [treeState.elements]);
 
   useLayoutEffect(() => {
-    if (treeState.renderId !== 0) {
+    if (treeState.renderId !== 0 || skipInitialHistoryWrite) {
       return;
     }
 
@@ -1675,7 +1700,13 @@ function BrowserRoot({
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
-  }, [treeState.bfcacheIds, treeState.previousNextUrl, treeState.renderId, treeState.slotBindings]);
+  }, [
+    skipInitialHistoryWrite,
+    treeState.bfcacheIds,
+    treeState.previousNextUrl,
+    treeState.renderId,
+    treeState.slotBindings,
+  ]);
 
   const routeTree = createElement(
     RedirectBoundary,
@@ -1780,9 +1811,17 @@ function restoreEmbeddedHydrationNavigationContext(
 ): void {
   restoreHydrationNavigationContext(
     pathname,
-    searchParamsFromBrowser ? window.location.search : searchParams,
+    searchParamsFromBrowser ? readHydrationDocumentLocation().search : searchParams,
     params,
   );
+}
+
+/**
+ * The URL the document was rendered for: the entry it was activated on while
+ * a Back/Forward the router has not heard yet moved the browser off it.
+ */
+function readHydrationDocumentLocation(): URL {
+  return new URL(readMissedTraversalActivationHref() ?? window.location.href);
 }
 
 /**
@@ -1961,9 +2000,10 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
     return createProgressiveRscStream();
   }
 
+  const documentLocation = readHydrationDocumentLocation();
   const rscHeaders = createRscRequestHeaders();
   const rscResponse = await fetch(
-    await createRscRequestUrl(window.location.pathname + window.location.search, rscHeaders),
+    await createRscRequestUrl(documentLocation.pathname + documentLocation.search, rscHeaders),
     { credentials: "include", headers: rscHeaders },
   );
 
@@ -2010,7 +2050,7 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
     parseRenderedPathAndSearchHeader(
       rscResponse.headers.get(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER),
     ),
-    window.location,
+    documentLocation,
   );
   restoreHydrationNavigationContext(rendered.pathname, rendered.search, params);
 
@@ -2169,9 +2209,16 @@ function bootstrapHydration(
   const hydrationCachePublication = createHydrationCachePublication();
   const cacheGeneration = clientNavigationCacheGeneration;
   const [reactBranch, cacheBranch] = rscStream.tee();
+  // Like Next.js's checkedMissedTraversalBeforeHistoryWrite, checked once
+  // before the first history write. When Back/Forward moved the browser off
+  // the document's entry unheard, the document still renders the entry it was
+  // activated on: describe the render by that entry's URL, and leave the
+  // current entry's state alone until the traversal is replayed.
+  const missedTraversalActivationHref = readMissedTraversalActivationHref();
+  const skipInitialHistoryWrite = missedTraversalActivationHref !== null;
   const initialNavigationSnapshot = withLateRenderedSearch(
     createClientNavigationRenderSnapshot(
-      window.location.href,
+      missedTraversalActivationHref ?? window.location.href,
       latestClientParams,
       getHydrationRenderedPathAndSearch(),
     ),
@@ -2255,7 +2302,14 @@ function bootstrapHydration(
       });
     })
     .catch(() => {});
-  historyController.writeBootstrapHistoryMetadata();
+  if (skipInitialHistoryWrite) {
+    // The activation entry's traversal index is unknown here. Without one,
+    // the initial tree is not remembered as the current entry's, which the
+    // replayed traversal would otherwise restore.
+    historyController.commitHistoryTraversalIndex(null);
+  } else {
+    historyController.writeBootstrapHistoryMetadata();
+  }
 
   const reportUncaughtError = createOnUncaughtError({ coerceToError: import.meta.env.DEV });
   const onUncaughtError = (...args: Parameters<typeof reportUncaughtError>) => {
@@ -2294,6 +2348,7 @@ function bootstrapHydration(
     hydrationCachePublication,
     initialElements: root,
     initialNavigationSnapshot,
+    skipInitialHistoryWrite,
   });
   const errorShellStyles = document.querySelectorAll("style[data-vinext-error-shell-style]");
   if (document.documentElement.id === "__next_error__") {
@@ -3547,7 +3602,9 @@ function bootstrapHydration(
     shouldSkipScrollRestore: (navId) => synchronousPopstateScrollRestoreNavigationId === navId,
   });
 
-  window.addEventListener("popstate", (event) => {
+  // Handles a popstate event, or a traversal the listener missed before it was
+  // installed, like Next.js's handlePopState(state).
+  const handleAppRouterPopstate = (historyState: unknown): void => {
     // The browser has already applied the history entry by the time popstate
     // fires. App Router state does not include hashes, so matching the
     // committed pathname/search proves this traversal does not need a new RSC
@@ -3555,24 +3612,24 @@ function bootstrapHydration(
     // Notify the transition start so observers still see the URL change, then
     // restore scroll directly and skip the RSC dispatch.
     const href = window.location.href;
-    const isExternalHistoryEntry = isExternalHistoryState(event.state);
+    const isExternalHistoryEntry = isExternalHistoryState(historyState);
     if (
       shouldCommitPopstateUrlWithoutNavigation({
-        historyState: event.state,
-        isCurrentExternalHistoryTree: historyController.isCurrentExternalHistoryTree(event.state),
+        historyState,
+        isCurrentExternalHistoryTree: historyController.isCurrentExternalHistoryTree(historyState),
         isSameAppRouteTarget: isSameAppRoutePopstateTarget(href),
       })
     ) {
       notifyAppRouterTransitionStart(href, "traverse");
-      historyController.commitTraversalIndexFromHistoryState(event.state);
+      historyController.commitTraversalIndexFromHistoryState(historyState);
       commitClientNavigationState();
-      restorePopstateScrollPosition(event.state);
+      restorePopstateScrollPosition(historyState);
       return;
     }
     const snapshotNavigationId = browserNavigationController.beginNavigation();
     if (
       restoreHistoryStateSnapshot(
-        event.state,
+        historyState,
         snapshotNavigationId,
         () => {
           navigationAbortCoordinator.abortActive();
@@ -3591,14 +3648,22 @@ function bootstrapHydration(
           },
           restorePopstateScrollPosition,
         },
-        event.state,
+        historyState,
       );
       browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
       return;
     }
     browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
-    handlePopstate(event);
+    handlePopstate(historyState);
+  };
+
+  window.addEventListener("popstate", (event) => {
+    checkedMissedTraversalBeforeReplay = true;
+    handleAppRouterPopstate(event.state);
   });
+  replayMissedTraversal = () => {
+    handleAppRouterPopstate(window.history.state);
+  };
 
   if (import.meta.env.DEV && import.meta.hot) {
     const applyRscHmrUpdate = async (updateId: number): Promise<void> => {
