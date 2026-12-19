@@ -102,6 +102,17 @@ describe("static export: Route Handlers", () => {
     ]);
   });
 
+  // A layout takes no part in an App Route: Next.js's export loads only the
+  // route module, so a layout that throws while it loads doesn't fail it.
+  it.each([
+    // Beside the handler.
+    "api/broken-layout",
+    // Above the handler.
+    "api/broken-parent-layout/nested",
+  ])("writes %s past a layout that fails to load", async (file) => {
+    expect(await read(file)).toBe("written past a layout that fails to load");
+  });
+
   it("writes the empty body of a handler that returns Response.error()", async () => {
     expect(await read("api/network-error")).toBe("");
   });
@@ -165,6 +176,8 @@ describe("static export: Route Handlers", () => {
     expect(rendered?.map((route) => ("path" in route && route.path) || route.route).sort()).toEqual(
       [
         "/api/aliased/first",
+        "/api/broken-layout",
+        "/api/broken-parent-layout/nested",
         "/api/collapsed/%25252F",
         "/api/items/a%2Fb",
         "/api/items/first",
