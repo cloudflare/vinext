@@ -91,52 +91,83 @@ function normalizeSetCookie(value: string | number | boolean | string[] | undefi
   return Array.isArray(value) ? value.map(String) : [String(value)];
 }
 
-function encodePayload(data: PagesPreviewData, maxAge?: number): string {
-  const iv = randomBytes(12);
-  const credentials = getPagesPreviewCredentials();
-  const cipher = createCipheriv("aes-256-gcm", credentials.encryptionKey, iv);
-  const plaintext = JSON.stringify({
-    data,
-    ...(maxAge === undefined ? {} : { expiresAt: Date.now() + maxAge * 1000 }),
-  });
-  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-  const encryptedToken = [iv, encrypted, cipher.getAuthTag()]
-    .map((part) => part.toString("base64url"))
-    .join(".");
-  const signature = createHmac("sha256", credentials.signingKey)
-    .update(encryptedToken)
-    .digest("base64url");
-  return `${encryptedToken}.${signature}`;
+// Next.js signs the encrypted preview data as an HS256 JWT whose claims are
+// `{ data, iat, exp? }` (server/api-utils/node/api-resolver.ts setPreviewData,
+// fast-jwt in 16.4, jsonwebtoken in 16.2). `exp` is `iat` plus the cookie's
+// maxAge, and the token is rejected once the current time is past `exp`.
+const PREVIEW_TOKEN_HEADER = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString(
+  "base64url",
+);
+
+function signPreviewToken(signingInput: string, signingKey: Buffer): Buffer {
+  return createHmac("sha256", signingKey).update(signingInput).digest();
 }
+
+function encryptPreviewData(data: PagesPreviewData, encryptionKey: Buffer): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", encryptionKey, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(data), "utf8"), cipher.final()]);
+  return [iv, encrypted, cipher.getAuthTag()].map((part) => part.toString("base64url")).join(".");
+}
+
+function decryptPreviewData(value: string, encryptionKey: Buffer): string | null {
+  const [ivValue, encryptedValue, tagValue, ...extra] = value.split(".");
+  if (!ivValue || !encryptedValue || !tagValue || extra.length > 0) return null;
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    encryptionKey,
+    Buffer.from(ivValue, "base64url"),
+  );
+  decipher.setAuthTag(Buffer.from(tagValue, "base64url"));
+  return Buffer.concat([
+    decipher.update(Buffer.from(encryptedValue, "base64url")),
+    decipher.final(),
+  ]).toString("utf8");
+}
+
+function encodePayload(data: PagesPreviewData, maxAge?: number): string {
+  const credentials = getPagesPreviewCredentials();
+  const now = Date.now();
+  const claims = {
+    data: encryptPreviewData(data, credentials.encryptionKey),
+    iat: Math.floor(now / 1000),
+    ...(maxAge === undefined ? {} : { exp: Math.floor((now + maxAge * 1000) / 1000) }),
+  };
+  const signingInput = `${PREVIEW_TOKEN_HEADER}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}`;
+  const signature = signPreviewToken(signingInput, credentials.signingKey).toString("base64url");
+  return `${signingInput}.${signature}`;
+}
+
+const BASE64URL = /^[A-Za-z0-9_-]*$/;
 
 function decodePayload(payload: string): PagesPreviewData | false {
   try {
-    const [ivValue, encryptedValue, tagValue, signatureValue, ...extra] = payload.split(".");
-    if (!ivValue || !encryptedValue || !tagValue || !signatureValue || extra.length > 0) {
+    const [headerValue, claimsValue, signatureValue, ...extra] = payload.split(".");
+    if (!headerValue || !claimsValue || !signatureValue || extra.length > 0) return false;
+    // Buffer's base64url decoder skips padding and stray characters, so check
+    // each segment like Next.js's fast-jwt verifier does before decoding it.
+    if (![headerValue, claimsValue, signatureValue].every((segment) => BASE64URL.test(segment))) {
       return false;
     }
-    const encryptedToken = `${ivValue}.${encryptedValue}.${tagValue}`;
     const credentials = getPagesPreviewCredentials();
-    const expected = createHmac("sha256", credentials.signingKey).update(encryptedToken).digest();
+    const expected = signPreviewToken(`${headerValue}.${claimsValue}`, credentials.signingKey);
     const signature = Buffer.from(signatureValue, "base64url");
     if (signature.length !== expected.length || !timingSafeEqual(signature, expected)) return false;
 
-    const decipher = createDecipheriv(
-      "aes-256-gcm",
-      credentials.encryptionKey,
-      Buffer.from(ivValue, "base64url"),
-    );
-    decipher.setAuthTag(Buffer.from(tagValue, "base64url"));
-    const decoded = Buffer.concat([
-      decipher.update(Buffer.from(encryptedValue, "base64url")),
-      decipher.final(),
-    ]).toString("utf8");
-    const value: unknown = JSON.parse(decoded);
-    if (typeof value !== "object" || value === null || !("data" in value)) return false;
-    const expiresAt = "expiresAt" in value ? value.expiresAt : undefined;
-    if (typeof expiresAt === "number" && Date.now() >= expiresAt) return false;
-    const data = value.data;
-    return typeof data === "object" && data !== null ? (data as object) : String(data);
+    const header: unknown = JSON.parse(Buffer.from(headerValue, "base64url").toString("utf8"));
+    if (typeof header !== "object" || header === null || !("alg" in header)) return false;
+    if (header.alg !== "HS256") return false;
+    const claims: unknown = JSON.parse(Buffer.from(claimsValue, "base64url").toString("utf8"));
+    if (typeof claims !== "object" || claims === null || !("data" in claims)) return false;
+    if ("exp" in claims) {
+      if (typeof claims.exp !== "number" || claims.exp * 1000 < Date.now()) return false;
+    }
+    if (typeof claims.data !== "string") return false;
+
+    const decrypted = decryptPreviewData(claims.data, credentials.encryptionKey);
+    if (decrypted === null) return false;
+    const data: unknown = JSON.parse(decrypted);
+    return typeof data === "object" && data !== null ? data : String(data);
   } catch {
     return false;
   }
