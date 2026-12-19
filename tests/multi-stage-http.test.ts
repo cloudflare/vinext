@@ -1,118 +1,26 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { request as sendHttpRequest } from "node:http";
-import { createServer } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import {
   createHttpStageCacheAdapter,
   KNOWN_ROUTE_FALLBACK_MARKER,
 } from "./fixtures/multi-stage-http/http-stage-cache.runtime";
-import { packageBin } from "./package-bin.js";
+import {
+  findEntry as findManifestEntry,
+  startMultiStageHttpApp,
+  type ManifestEntry,
+  type MultiStageHttpApp,
+  type StageServer,
+} from "./multi-stage-http-harness";
 
 const ROOT = process.cwd();
 const FIXTURE_ROOT = path.join(ROOT, "tests/fixtures/multi-stage-http");
-const VP_CLI = packageBin(ROOT, "vite-plus", "vp");
-const READY_PREFIX = "VINEXT_HTTP_STAGE_READY:";
-const STAGE_TOKEN = "multi-stage-http-test-token";
 
-type ManifestEntry = {
-  dynamicImports?: string[];
-  file: string;
-  imports?: string[];
-  isEntry?: boolean;
-  src?: string;
-};
-
-type StageServer = {
-  logs: string[];
-  origin: string;
-  process: ChildProcess;
-};
-
+let app: MultiStageHttpApp | undefined;
 let requestServer: StageServer;
 let responseServer: StageServer;
 let manifest: Record<string, ManifestEntry>;
-let createdNodeModules = false;
-
-function spawnAndWait(
-  command: string,
-  args: string[],
-  env?: Record<string, string | undefined>,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: FIXTURE_ROOT,
-      env: { ...process.env, ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const output: string[] = [];
-    child.stdout?.on("data", (chunk) => output.push(String(chunk)));
-    child.stderr?.on("data", (chunk) => output.push(String(chunk)));
-    child.once("error", reject);
-    child.once("exit", (code) => {
-      if (code === 0) resolve(output.join(""));
-      else reject(new Error(`${command} exited with code ${code}\n${output.join("")}`));
-    });
-  });
-}
-
-function startStageServer(
-  entry: string,
-  port: number,
-  env?: Record<string, string | undefined>,
-): Promise<StageServer> {
-  return new Promise((resolve, reject) => {
-    const logs: string[] = [];
-    const child = spawn(process.execPath, [entry], {
-      cwd: FIXTURE_ROOT,
-      env: { ...process.env, PORT: String(port), ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const timeout = setTimeout(() => {
-      child.kill("SIGTERM");
-      reject(new Error(`Timed out starting ${entry}\n${logs.join("")}`));
-    }, 10_000);
-    let pending = "";
-    const onOutput = (chunk: Buffer) => {
-      const text = String(chunk);
-      logs.push(text);
-      pending += text;
-      const match = pending.match(/VINEXT_HTTP_STAGE_READY:(\d+)/);
-      if (!match) return;
-      clearTimeout(timeout);
-      resolve({ logs, origin: `http://127.0.0.1:${match[1]}`, process: child });
-    };
-    child.stdout?.on("data", onOutput);
-    child.stderr?.on("data", onOutput);
-    child.once("error", (error) => {
-      clearTimeout(timeout);
-      reject(error);
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timeout);
-      if (!pending.includes(READY_PREFIX)) {
-        reject(new Error(`${entry} exited with code ${code}\n${logs.join("")}`));
-      }
-    });
-  });
-}
-
-function reservePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        server.close();
-        reject(new Error("Missing reserved HTTP stage address"));
-        return;
-      }
-      server.close((error) => (error ? reject(error) : resolve(address.port)));
-    });
-  });
-}
 
 function fetchWithAuthority(url: string, authority: string): Promise<Response> {
   return new Promise((resolve, reject) => {
@@ -152,20 +60,8 @@ function fetchWithAuthority(url: string, authority: string): Promise<Response> {
   });
 }
 
-async function stopStageServer(server: StageServer | undefined): Promise<void> {
-  if (!server || server.process.exitCode !== null) return;
-  const exited = new Promise<void>((resolve) => server.process.once("exit", () => resolve()));
-  server.process.kill("SIGTERM");
-  await exited;
-}
-
 function findEntry(sourceSuffix: string): [string, ManifestEntry] {
-  const match = Object.entries(manifest).find(
-    ([key, entry]) =>
-      entry.isEntry && (key.endsWith(sourceSuffix) || entry.src?.endsWith(sourceSuffix)),
-  );
-  if (!match) throw new Error(`Missing built entry for ${sourceSuffix}`);
-  return match;
+  return findManifestEntry(manifest, sourceSuffix);
 }
 
 function readClosure(root: string): { code: string; keys: Set<string> } {
@@ -217,36 +113,14 @@ function renderToken(body: string): string {
 }
 
 beforeAll(async () => {
-  const fixtureNodeModules = path.join(FIXTURE_ROOT, "node_modules");
-  if (!fs.existsSync(fixtureNodeModules)) {
-    fs.symlinkSync(path.join(ROOT, "tests/fixtures/pages-basic/node_modules"), fixtureNodeModules);
-    createdNodeModules = true;
-  }
-  const buildOutput = await spawnAndWait(process.execPath, [VP_CLI, "build"]);
-  const manifestPath = path.join(FIXTURE_ROOT, "dist/server/.vite/manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`HTTP stage build did not emit a server manifest\n${buildOutput}`);
-  }
-  manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, ManifestEntry>;
-  const [, responseEntry] = findEntry("http-stage-response.ts");
-  const [, requestEntry] = findEntry("http-stage-request.ts");
-  const [requestPort, responsePort] = await Promise.all([reservePort(), reservePort()]);
-  [requestServer, responseServer] = await Promise.all([
-    startStageServer(path.join(FIXTURE_ROOT, "dist/server", requestEntry.file), requestPort, {
-      VINEXT_RESPONSE_STAGE_ORIGIN: `http://127.0.0.1:${responsePort}`,
-      VINEXT_STAGE_TOKEN: STAGE_TOKEN,
-    }),
-    startStageServer(path.join(FIXTURE_ROOT, "dist/server", responseEntry.file), responsePort, {
-      VINEXT_REQUEST_STAGE_ORIGIN: `http://127.0.0.1:${requestPort}`,
-      VINEXT_HTTP_STAGE_FALLBACK_SHELL: "1",
-      VINEXT_STAGE_TOKEN: STAGE_TOKEN,
-    }),
-  ]);
+  app = await startMultiStageHttpApp(FIXTURE_ROOT, {
+    responseEnv: { VINEXT_HTTP_STAGE_FALLBACK_SHELL: "1" },
+  });
+  ({ manifest, requestServer, responseServer } = app);
 }, 60_000);
 
 afterAll(async () => {
-  await Promise.all([stopStageServer(requestServer), stopStageServer(responseServer)]);
-  if (createdNodeModules) fs.rmSync(path.join(FIXTURE_ROOT, "node_modules"));
+  await app?.stop();
 });
 
 describe("generic HTTP multi-stage transport", () => {
@@ -464,7 +338,8 @@ describe("generic HTTP multi-stage transport", () => {
   });
 
   // The fixture enables cacheComponents, which rejects `runtime = "edge"`, so
-  // only the Node.js runtime's collision rules are covered here.
+  // only the Node.js runtime's collision rules are covered here. The edge
+  // runtime's are in multi-stage-http-edge.test.ts.
   it("resolves config header collisions with a response-stage Route Handler", async () => {
     const res = await fetch(`${requestServer.origin}/api/config-header-collision`);
     await res.text();

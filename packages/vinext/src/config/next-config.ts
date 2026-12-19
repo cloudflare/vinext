@@ -503,6 +503,11 @@ export type NextConfig = {
     allowedRevalidateHeaderKeys?: string[];
     /** `false` ignores a Babel config file in the project root. */
     turbopackUseBuiltinBabel?: boolean;
+    /**
+     * Enables `"use cache"`. Defaults to the `cacheComponents` value.
+     * Deprecated in Next.js in favour of `cacheComponents`.
+     */
+    useCache?: boolean;
     [key: string]: unknown;
   };
   /**
@@ -594,6 +599,12 @@ export type ResolvedNextConfig = {
    * navigation responses. Requires `cacheComponents`.
    */
   cachedNavigations: boolean;
+  /**
+   * `experimental.useCache`, defaulting to `cacheComponents` as Next.js does.
+   * With `cacheComponents` off, it makes App Router entries reject the
+   * `runtime` route segment config.
+   */
+  useCache: boolean;
   appNavFailHandling: boolean;
   /**
    * Enables the experimental App Router gesture transition API:
@@ -1208,6 +1219,28 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
       );
     }
   }
+}
+
+/**
+ * Resolves `experimental.useCache`, ported from Next.js's loadConfig
+ * (packages/next/src/server/config.ts): an explicit value is deprecated in
+ * favour of `cacheComponents` and can't disable `"use cache"` while
+ * `cacheComponents` is on, and an unset one takes the `cacheComponents` value.
+ */
+function resolveUseCache(value: unknown, cacheComponents: boolean, root: string): boolean {
+  if (typeof value !== "boolean") return cacheComponents;
+  const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
+  if (!value && cacheComponents) {
+    throw new Error(
+      `\`experimental.useCache\` cannot be disabled when \`cacheComponents\` is enabled, because Cache Components relies on the \`"use cache"\` directive. Please remove it from ${configFileName}.`,
+    );
+  }
+  warnConfigOnce(
+    cacheComponents
+      ? `\`experimental.useCache\` is no longer needed, because \`cacheComponents\` already enables the \`"use cache"\` directive. You can remove it from ${configFileName}.`
+      : `\`experimental.useCache\` is deprecated. Please use the top-level \`cacheComponents\` option instead in ${configFileName}.`,
+  );
+  return value;
 }
 
 export async function resolveNextConfigInput(
@@ -2097,6 +2130,7 @@ export async function resolveNextConfig(
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
@@ -2305,6 +2339,7 @@ export async function resolveNextConfig(
   // Next.js copies a set legacy `experimental.cacheComponents` over the
   // top-level key (warnOptionHasBeenMovedOutOfExperimental).
   const cacheComponents = (experimental?.cacheComponents ?? config.cacheComponents) === true;
+  const useCache = resolveUseCache(experimental?.useCache, cacheComponents, root);
   const expireTime =
     typeof config.expireTime === "number" ? config.expireTime : DEFAULT_EXPIRE_TIME;
   const staleTimes = resolveStaleTimes(experimental);
@@ -2557,6 +2592,7 @@ export async function resolveNextConfig(
     instrumentationServerValueInjections: webpackProbe.instrumentationServerValueInjections,
     cacheComponents,
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
+    useCache,
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
     prefetchInlining,
