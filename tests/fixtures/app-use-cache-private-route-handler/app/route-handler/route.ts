@@ -1,7 +1,7 @@
 // Port of Next.js test/e2e/app-dir/use-cache-private/app/route-handler/route.ts
 // (vercel/next.js 40188b5).
 import { cacheLife } from "next/cache";
-import { cookies } from "next/headers";
+import { cookies, draftMode } from "next/headers";
 import type { NextRequest } from "next/server";
 import { setTimeout } from "node:timers/promises";
 
@@ -27,6 +27,8 @@ async function getPrivateValue(params: { id: string }) {
 
 export async function GET(request: NextRequest) {
   const id = request.nextUrl.searchParams.get("id") ?? "default";
+  // Not in the Next.js port: lets a test run the calls below in draft mode.
+  if (request.nextUrl.searchParams.get("draft") === "1") (await draftMode()).enable();
   const before = invocations;
 
   try {

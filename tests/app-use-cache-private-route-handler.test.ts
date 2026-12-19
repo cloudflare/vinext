@@ -112,4 +112,24 @@ describe('"use cache: private" in a route handler (dev)', () => {
   });
 
   sharedCases(() => baseUrl);
+
+  // Like Next.js's `shouldForceRevalidate`, a dev request sent with
+  // `cache-control: no-cache` bypasses completed entries, but concurrent calls
+  // still join the in-flight invocation.
+  for (const draft of [false, true]) {
+    it(`joins concurrent private calls in a no-cache dev request${draft ? " in draft mode" : ""}`, async () => {
+      const { status, body } = await get(
+        baseUrl,
+        `/route-handler?id=no-cache-${draft ? "draft" : "public"}${draft ? "&draft=1" : ""}`,
+        { cookie: "use-cache-private-test=from-cookie", "cache-control": "no-cache" },
+      );
+      expect(body.error).toBeUndefined();
+      expect(status).toBe(200);
+      expect(body.concurrentA).toMatch(/:from-cookie:/);
+      expect(body.concurrentB).toBe(body.concurrentA);
+      // The later call bypasses the completed entry and runs again.
+      expect(body.sequential).not.toBe(body.concurrentA);
+      expect(body.invocations).toBe(2);
+    });
+  }
 });

@@ -627,6 +627,17 @@ type PrivateCacheOutcome<TResult> =
   | { error: unknown; life: CacheLifeConfig | undefined };
 
 /**
+ * A request's private cache slot. `settled` tells a completed entry, which a
+ * forced revalidation bypasses, from a pending invocation, which every
+ * concurrent caller joins, like Next.js's separate pending and completed
+ * invocation maps.
+ */
+type PrivateCacheSlot<TResult> = {
+  outcome: Promise<PrivateCacheOutcome<TResult>>;
+  settled: boolean;
+};
+
+/**
  * Hand a joined or retained private result's metadata to the caller's own
  * scope, like Next.js's `serveJoinedCacheEntry`: a private parent that reuses
  * it then records the tags, root params and life its own execution would
@@ -1159,7 +1170,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       let retainPrivateResult: ((entry: PrivateCacheEntry<TResult>) => void) | undefined;
       // Like Next.js's `shouldForceRevalidate`, a dev request sent with
       // `cache-control: no-cache` bypasses both the value retained earlier in
-      // the request and the dev store. It still executes and stores.
+      // the request and the dev store, but still joins a pending invocation.
+      // It still executes and stores.
       const forceRevalidateDevPrivate = isDevPrivate && isDevNoCacheRequest();
       if (cacheVariant === "private") {
         // Each entry is the invocation's promise, registered before it runs,
@@ -1169,11 +1181,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // (use-cache-wrapper.ts, ResolvableSharedCacheResult).
         const privateCache = _getPrivateState()._privateCache!;
         const privateKey = cacheKey;
-        const privateSlot = forceRevalidateDevPrivate
-          ? undefined
-          : (privateCache.get(privateKey) as Promise<PrivateCacheOutcome<TResult>> | undefined);
-        if (privateSlot !== undefined) {
-          const outcome = await privateSlot;
+        const privateSlot = privateCache.get(privateKey) as PrivateCacheSlot<TResult> | undefined;
+        if (privateSlot !== undefined && !(forceRevalidateDevPrivate && privateSlot.settled)) {
+          const outcome = await privateSlot.outcome;
           if ("error" in outcome) {
             // A failed invocation still hands its life to the enclosing scope
             // (runCachedFunctionWithContext's `finally`), so a joiner records
@@ -1204,7 +1214,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           const pending = executeWithContext(callFn, callArgs, cacheVariant, rsc, (life) => {
             rejectedLife = life;
           });
-          const slot: Promise<PrivateCacheOutcome<TResult>> = pending.then(
+          const outcome: Promise<PrivateCacheOutcome<TResult>> = pending.then(
             (execution) => ({
               entry: {
                 result: execution.result,
@@ -1216,6 +1226,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             }),
             (error: unknown) => ({ error, life: rejectedLife }),
           );
+          const slot: PrivateCacheSlot<TResult> = { outcome, settled: false };
           privateCache.set(privateKey, slot);
           // A failed or unserializable invocation leaves nothing for a later
           // call to reuse: drop it so the next call runs again. Callers that
@@ -1223,13 +1234,25 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           const dropPending = () => {
             if (privateCache.get(privateKey) === slot) privateCache.delete(privateKey);
           };
-          pending.then((execution) => {
-            if (!execution.cacheable) dropPending();
-          }, dropPending);
+          pending.then(
+            (execution) => {
+              slot.settled = true;
+              if (!execution.cacheable) dropPending();
+            },
+            () => {
+              slot.settled = true;
+              dropPending();
+            },
+          );
           return (await pending).result;
         }
         retainPrivateResult = (entry) => {
-          if (entry.serialized) privateCache.set(privateKey, Promise.resolve({ entry }));
+          if (entry.serialized) {
+            privateCache.set(privateKey, {
+              outcome: Promise.resolve({ entry }),
+              settled: true,
+            } satisfies PrivateCacheSlot<TResult>);
+          }
         };
       }
 
