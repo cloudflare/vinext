@@ -94,10 +94,11 @@ export function isServerActionNotFoundError(error: unknown, actionId: string | n
  * produced. The counterpart of Next.js' `mightBeServerReferenceId`, for
  * `@vitejs/plugin-rsc`'s ids, which are `<referenceKey>#<exportName>`: the
  * reference key is a 12-hex-digit hash in builds and a Vite module URL (always
- * starting with `/`) in dev. React resolves the export after the last `#`.
+ * starting with `/`) in dev. plugin-rsc loads an action with
+ * `id.split("#")`, so exactly one `#` separates the two parts.
  */
 export function mightBeServerActionId(id: string): boolean {
-  return /^(?:[0-9a-f]{12}|\/.+)#[^#]+$/.test(id);
+  return /^(?:[0-9a-f]{12}|\/[^#]+)#[^#]+$/.test(id);
 }
 
 /** 400 for a malformed Server Action request, 409 for an unavailable action. */

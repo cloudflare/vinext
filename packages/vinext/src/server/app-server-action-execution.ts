@@ -1232,23 +1232,39 @@ export async function handleProgressiveServerActionRequest(
       return payloadResponse;
     }
 
-    let actionKey: string | null = null;
+    // Like Next.js' areAllActionIdsValid(), check every action field before
+    // decoding: React's decodeAction() loads each one and runs the last.
+    const actionIds: string[] = [];
+    let seenActionRefs = 0;
+    let invalidActionField = false;
     for (const key of body.keys()) {
-      if (key.startsWith("$ACTION_ID_") || key.startsWith("$ACTION_REF_")) actionKey = key;
+      let fieldActionId: string | null = null;
+      if (key.startsWith("$ACTION_ID_")) {
+        fieldActionId = key.slice("$ACTION_ID_".length);
+      } else if (key.startsWith("$ACTION_REF_")) {
+        // At most one from the <form> and one from its submitter.
+        if (++seenActionRefs > 2) {
+          invalidActionField = true;
+          break;
+        }
+        fieldActionId = readBoundProgressiveActionId(body, key.slice("$ACTION_REF_".length));
+        if (fieldActionId === null) {
+          invalidActionField = true;
+          break;
+        }
+      } else {
+        continue;
+      }
+      if (!mightBeServerActionId(fieldActionId)) {
+        invalidActionField = true;
+        break;
+      }
+      actionIds.push(fieldActionId);
+      directActionId = fieldActionId;
     }
-    let invalidDirectActionReference = false;
-    if (actionKey?.startsWith("$ACTION_ID_")) {
-      directActionId = actionKey.slice("$ACTION_ID_".length);
-    } else if (actionKey?.startsWith("$ACTION_REF_")) {
-      directActionId = readBoundProgressiveActionId(body, actionKey.slice("$ACTION_REF_".length));
-      invalidDirectActionReference = directActionId === null;
-    }
-    if (
-      invalidDirectActionReference ||
-      (directActionId !== null && !mightBeServerActionId(directActionId))
-    ) {
-      // Like Next.js' areAllActionIdsValid(), reject a bound action descriptor
-      // that can't be read, or a malformed action id, with 400 before decoding.
+    if (invalidActionField) {
+      // A bound action descriptor that can't be read, too many of them, or a
+      // malformed action id is an invalid request: 400 before decoding.
       return createActionNotFoundResponse(
         null,
         {
@@ -1262,7 +1278,7 @@ export async function handleProgressiveServerActionRequest(
       const forwardResponse = await options.forwardAction(directActionId);
       if (forwardResponse) return forwardResponse;
     }
-    if (directActionId !== null && !options.validateActionReferences([directActionId])) {
+    if (actionIds.length > 0 && !options.validateActionReferences(actionIds)) {
       return createActionNotFoundResponse(directActionId, {
         clearRequestContext: options.clearRequestContext,
         getAndClearPendingCookies: options.getAndClearPendingCookies,
@@ -1585,6 +1601,15 @@ export async function handleServerActionRscRequest<
 
   const csrfResponse = validateCsrfOrigin(options.request, options.allowedOrigins);
   if (csrfResponse) return csrfResponse;
+
+  // Like Next.js' getActionModIdOrError(), reject a malformed id with 400
+  // before loading anything for it.
+  if (!mightBeServerActionId(actionId)) {
+    return createActionNotFoundResponse(actionId, {
+      clearRequestContext: options.clearRequestContext,
+      getAndClearPendingCookies: options.getAndClearPendingCookies,
+    });
+  }
 
   const contentLength = parseInt(options.request.headers.get("content-length") || "0", 10);
   if (contentLength > options.maxActionBodySize) {

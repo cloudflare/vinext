@@ -243,7 +243,7 @@ function createFetchActionRequest(headers?: HeadersInit): Request {
     "content-type": "text/plain;charset=UTF-8",
     host: "example.com",
     origin: "https://example.com",
-    "x-rsc-action": "action-id",
+    "x-rsc-action": "0123456789ab#action",
   });
   if (headers) {
     for (const [key, value] of new Headers(headers)) {
@@ -297,7 +297,7 @@ function createRscOptions({
     TestInterceptOptions,
     TestTemporaryReferences
   > = {
-    actionId: "action-id",
+    actionId: "0123456789ab#action",
     allowedOrigins: [],
     buildPageElement,
     clearRequestContext() {},
@@ -537,7 +537,7 @@ describe("app server action execution helpers", () => {
       isProgressiveServerActionRequest(
         { method: "POST" },
         "multipart/form-data; boundary=vinext",
-        "action-id",
+        "0123456789ab#action",
       ),
     ).toBe(false);
     expect(isProgressiveServerActionRequest({ method: "GET" }, "multipart/form-data", null)).toBe(
@@ -549,7 +549,7 @@ describe("app server action execution helpers", () => {
   it("returns null for non-progressive action requests", async () => {
     const response = await handleProgressiveServerActionRequest(
       createOptions({
-        actionId: "action-id",
+        actionId: "0123456789ab#action",
         decodeAction: vi.fn(),
       }),
     );
@@ -650,6 +650,65 @@ describe("app server action execution helpers", () => {
       );
 
       expect(response.status).toBe(400);
+      expect(decodeAction).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  // Next.js' areAllActionIdsValid() checks every `$ACTION_*` field, not only
+  // the one React's decodeAction() ends up running.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
+  it.each([
+    {
+      name: "a malformed id before a valid one",
+      fields: [
+        ["$ACTION_ID_123", ""],
+        ["$ACTION_ID_0123456789ab#test", ""],
+      ],
+      status: 400,
+    },
+    {
+      name: "more than two bound action references",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", JSON.stringify({ id: "0123456789ab#a", bound: null })],
+        ["$ACTION_REF_2", ""],
+        ["$ACTION_2:0", JSON.stringify({ id: "0123456789ab#b", bound: null })],
+        ["$ACTION_REF_3", ""],
+        ["$ACTION_3:0", JSON.stringify({ id: "0123456789ab#c", bound: null })],
+      ],
+      status: 400,
+    },
+    {
+      name: "an unowned id before an owned one",
+      fields: [
+        ["$ACTION_ID_0123456789ab#unowned", ""],
+        ["$ACTION_ID_0123456789ab#test", ""],
+      ],
+      status: 409,
+    },
+  ])("rejects a progressive request with $name before decoding", async ({ fields, status }) => {
+    const body = new FormData();
+    for (const [key, value] of fields) body.append(key, value);
+    const decodeAction = vi.fn();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = requireProgressiveActionResponse(
+        await handleProgressiveServerActionRequest(
+          createOptions({
+            decodeAction,
+            forwardAction: async () => null,
+            readFormDataWithLimit: async () => body,
+            validateActionReferences: (actionIds) =>
+              actionIds.every((actionId) => actionId !== "0123456789ab#unowned"),
+          }),
+        ),
+      );
+
+      expect(response.status).toBe(status);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(decodeAction).not.toHaveBeenCalled();
     } finally {
       warning.mockRestore();
@@ -815,7 +874,7 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "stale-action-id",
+        actionId: "0123456789ab#staleAction",
         contentType: "multipart/form-data; boundary=VINEXTDOS",
         loadServerAction,
         maxActionBodySize: 10,
@@ -1415,7 +1474,7 @@ describe("app server action execution helpers", () => {
           return "draft=1; Path=/";
         },
         loadServerAction(actionId) {
-          expect(actionId).toBe("action-id");
+          expect(actionId).toBe("0123456789ab#action");
           return Promise.resolve(
             (first: unknown, second: unknown) => `${String(first)}:${String(second)}`,
           );
@@ -2146,7 +2205,7 @@ describe("app server action execution helpers", () => {
     let targetRequest: Request | null = null;
     const actionRequest = createFetchActionRequest({
       cookie: "session=1; deleted=stale",
-      "next-action": "action-id",
+      "next-action": "0123456789ab#action",
       "x-vinext-mw-ctx": "action-path-context",
     });
     Object.defineProperty(actionRequest, "cf", { value: { country: "AU" }, enumerable: true });
@@ -3069,6 +3128,29 @@ describe("app server action execution helpers", () => {
     expect(clearRequestContext).toHaveBeenCalledTimes(1);
   });
 
+  // Like Next.js' getActionModIdOrError(), a malformed id is a 400 before any
+  // module is loaded for it.
+  it.each(["#submit", "123", "/app/actions.ts#submit#junk"])(
+    "rejects the malformed fetch action id %j before loading it",
+    async (actionId) => {
+      const loadServerAction = vi.fn();
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const response = await handleServerActionRscRequest(
+          createRscOptions({ actionId, loadServerAction }),
+        );
+
+        expect(response?.status).toBe(400);
+        expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
+        expect(await response?.text()).toBe("Invalid Server Action request.");
+        expect(loadServerAction).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    },
+  );
+
   // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   it("returns the Next.js action-not-found response for stale fetch action ids", async () => {
@@ -3118,10 +3200,9 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    // The default test action id isn't shaped like a Server Action id.
-    expect(response?.status).toBe(400);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response?.text()).toBe("Invalid Server Action request.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(decodeReply).not.toHaveBeenCalled();
   });
 
@@ -3289,9 +3370,9 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "abc123",
+        actionId: "0123456789ab#missing",
         loadServerAction() {
-          return Promise.reject(new Error("server reference not found 'abc123'"));
+          return Promise.reject(new Error("server reference not found '0123456789ab#missing'"));
         },
         renderToReadableStream,
         reportRequestError(error) {
@@ -3300,11 +3381,10 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    // `abc123` isn't shaped like a production `<reference key>#<export>` id.
-    expect(response?.status).toBe(400);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("content-type")).toBe("text/plain");
-    expect(await response?.text()).toBe("Invalid Server Action request.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(reportedErrors).toEqual([]);
     expect(renderToReadableStream).not.toHaveBeenCalled();
   });
@@ -3532,7 +3612,7 @@ describe("app server action execution helpers", () => {
           return null;
         },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -3582,7 +3662,7 @@ describe("app server action execution helpers", () => {
           return null;
         },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -3630,7 +3710,7 @@ describe("app server action execution helpers", () => {
           return null;
         },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -3678,7 +3758,7 @@ describe("app server action execution helpers", () => {
           return null;
         },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -4197,6 +4277,8 @@ describe("unrecognized server action classification", () => {
     ["0123456789ab#", 400],
     ["0123456789ab#a#b", 400],
     ["/#submit", 400],
+    ["#submit", 400],
+    ["/app/actions.ts#submit#junk", 400],
   ] as const)("classifies %j as %i", (actionId, status) => {
     expect(getUnrecognizedServerActionStatus(actionId)).toBe(status);
     const response = createServerActionNotFoundResponse(status);

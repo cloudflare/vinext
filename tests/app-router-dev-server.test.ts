@@ -2785,6 +2785,14 @@ describe("App Router integration", () => {
 
     it.each([
       { idType: "malformed", actionId: malformedActionId, status: 400 },
+      // plugin-rsc splits ids at every `#`, so an empty module or an extra
+      // separator can't name an action.
+      { idType: "empty-module", actionId: "#submit", status: 400 },
+      {
+        idType: "extra-separator",
+        actionId: "/app/actions/actions.ts#incrementLikes#x",
+        status: 400,
+      },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
     ])("rejects a fetch action with a $idType id", async ({ actionId, status }) => {
       for (const request of [

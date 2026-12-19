@@ -263,8 +263,12 @@ export async function forwardServerActionIfNeeded(
     const notFoundResponse = createServerActionNotFoundResponse(
       getUnrecognizedServerActionStatus(options.actionId),
     );
+    // Keep the owner's other headers, but the marker and content type are the
+    // generated response's, as Next.js sets them.
+    const headers = new Headers(forwardResponse.headers);
+    for (const [key, value] of notFoundResponse.headers) headers.set(key, value);
     forwardResponse = new Response(notFoundResponse.body, {
-      headers: forwardResponse.headers,
+      headers,
       status: notFoundResponse.status,
     });
   }

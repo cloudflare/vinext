@@ -358,9 +358,11 @@ describe("server action forwarding", () => {
           actionId,
           actionOwners: { [actionId]: ["/teams/:team/actions"] },
           async dispatch() {
-            return new Response("Server action not found.", {
+            // An owner that marks the response with another content type
+            // still yields Next.js' plain-text response.
+            return new Response("{}", {
               status: 404,
-              headers: { "x-nextjs-action-not-found": "1", "content-type": "text/plain" },
+              headers: { "x-nextjs-action-not-found": "1", "content-type": "application/json" },
             });
           },
           middlewareContext: {
