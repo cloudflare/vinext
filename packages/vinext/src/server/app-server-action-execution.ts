@@ -314,21 +314,18 @@ export type HandleProgressiveServerActionRequestOptions = {
  * Read the action a bound `$ACTION_REF_` submission names, which Next.js checks
  * before decoding (`areAllActionIdsValid()`). The bound arguments are left to
  * React, which resolves their references through the route-scoped manifest.
+ *
+ * Like Next.js' isInvalidStringActionDescriptor(), the descriptor must start
+ * with the literal `{"id":"` React writes, and the id runs to the next quote.
  */
 function readBoundProgressiveActionId(body: FormData, referencePrefix: string): string | null {
   const descriptors = body.getAll(`$ACTION_${referencePrefix}:0`);
   if (descriptors.length !== 1 || typeof descriptors[0] !== "string") return null;
-  let descriptor: unknown;
-  try {
-    descriptor = JSON.parse(descriptors[0]);
-  } catch {
-    return null;
-  }
-  const actionId =
-    typeof descriptor === "object" && descriptor !== null
-      ? Reflect.get(descriptor, "id")
-      : undefined;
-  return typeof actionId === "string" ? actionId : null;
+  const descriptor = descriptors[0];
+  const idPrefix = '{"id":"';
+  if (!descriptor.startsWith(idPrefix)) return null;
+  const idEnd = descriptor.indexOf('"', idPrefix.length);
+  return idEnd === -1 ? null : descriptor.slice(idPrefix.length, idEnd);
 }
 
 /**

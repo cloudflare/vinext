@@ -680,6 +680,24 @@ describe("app server action execution helpers", () => {
       ],
       status: 400,
     },
+    // Next.js' isInvalidStringActionDescriptor() reads the descriptor
+    // lexically: it must start with `{"id":"`.
+    {
+      name: "a bound descriptor with leading whitespace",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", ' {"id":"0123456789ab#test","bound":null}'],
+      ],
+      status: 400,
+    },
+    {
+      name: "a bound descriptor with another property before its id",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", '{"bound":null,"id":"0123456789ab#test"}'],
+      ],
+      status: 400,
+    },
     {
       name: "an unowned id before an owned one",
       fields: [
