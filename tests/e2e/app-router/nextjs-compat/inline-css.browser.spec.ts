@@ -211,15 +211,10 @@ test.describe("App Router experimental.inlineCss production parity", () => {
   }) => {
     await page.goto(`${inlineCssApp.baseUrl}/`, { waitUntil: "load" });
 
-    // Server font CSS is a stylesheet of its own (see `plugins/font-css.ts`),
-    // so it is inlined into a `<style>` of its own beside the global CSS.
-    const inlineStyles = page.locator("style[data-vinext-inline-css]");
-    const styleCount = await page.locator("style").count();
-    expect(await inlineStyles.count()).toBe(2);
-    expect(styleCount).toBe(2);
-    const inlineStyleText = (
-      await inlineStyles.evaluateAll((styles) => styles.map((style) => style.textContent ?? ""))
-    ).join("\n");
+    const inlineStyleText = await page
+      .locator("style")
+      .first()
+      .evaluate((style) => style.textContent ?? "");
     expect(inlineStyleText).toContain("color");
     expect(inlineStyleText).toContain("@font-face");
     const fontUrl = inlineStyleText.match(/src:\s*url\(['"]?([^)'"]+)/)?.[1];
@@ -246,7 +241,7 @@ test.describe("App Router experimental.inlineCss production parity", () => {
 
     await page.locator("#link-b").click();
     await expect(page.locator("#page-b")).toBeVisible();
-    await expect(page.locator("style")).toHaveCount(styleCount);
+    await expect(page.locator("style")).toHaveCount(1);
     const stylesheetLinks = await page
       .locator('link[rel="stylesheet"]')
       .evaluateAll((links) => links.map((link) => link.outerHTML));

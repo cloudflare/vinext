@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import path, { toSlash } from "pathslash";
-import type { DevEnvironment, Plugin, ResolvedConfig, ViteDevServer } from "vite";
+import {
+  isFileLoadingAllowed,
+  type DevEnvironment,
+  type Plugin,
+  type ResolvedConfig,
+  type ViteDevServer,
+} from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
 import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
@@ -14,6 +20,12 @@ import {
   type FontOwnerManifest,
   type ModuleGraphSnapshot,
 } from "../build/font-owner-manifest.js";
+import {
+  devFontCssUrl,
+  fontCssChunkOwner,
+  fontCssOwnerFile,
+  type FontCssStore,
+} from "./font-css.js";
 
 /**
  * The route font manifest of a build: an external import of a file written
@@ -23,7 +35,9 @@ export const FONT_OWNER_MANIFEST_ID = "virtual:vinext-font-owner-manifest";
 /**
  * Dev: `virtual:vinext-font-owners?route=<pattern>` (or `?routeless`, or
  * `?global-not-found`) exports the owner keys of one render, read from the dev
- * module graphs, as {@link DevFontOwners}.
+ * module graphs, as {@link DevFontOwners}. `?stylesheet=<owner key>` exports
+ * the hrefs of a server owner's font stylesheet, as the build's manifest lists
+ * them in `stylesheets`.
  */
 export const DEV_FONT_OWNERS_ID = "virtual:vinext-font-owners";
 
@@ -89,6 +103,8 @@ export function createFontOwnerManifestPlugin(options: {
   getGlobalNotFoundFiles: () => readonly string[];
   /** Keys of the modules the `vinext:font-owner` transform marked. */
   ownerKeys: ReadonlySet<string>;
+  /** The CSS the server owners' font CSS modules hold (see `plugins/font-css.ts`). */
+  fontCssStore?: FontCssStore;
 }): Plugin {
   let config: ResolvedConfig;
   let server: ViteDevServer | undefined;
@@ -96,6 +112,8 @@ export function createFontOwnerManifestPlugin(options: {
   // included, which spares most apps the graph snapshots.
   let rscBuild: RscBuildGraph | "no-owners" | null = null;
   let ssrBuild: { graph: ModuleGraphSnapshot; clientReferences: Map<string, string> } | null = null;
+  // The hrefs of each server owner's font stylesheet in the RSC build.
+  let fontStylesheets: Record<string, string[]> = {};
   const rscOutputDirs = new Set<string>();
 
   const isOwner = (id: string) => options.ownerKeys.has(fontOwnerKey(config.root, id));
@@ -127,6 +145,18 @@ export function createFontOwnerManifestPlugin(options: {
     return files;
   };
 
+  // The URL of a built server CSS file, as @vitejs/plugin-rsc links server
+  // CSS: through `renderBuiltUrl` when one is set, else under `base`.
+  const builtCssUrl = (file: string): string => {
+    const rendered = config.experimental?.renderBuiltUrl?.(file, {
+      type: "asset",
+      hostType: "js",
+      ssr: true,
+      hostId: "",
+    });
+    return typeof rendered === "string" ? rendered : config.base + file;
+  };
+
   const resolveManifest = (): FontOwnerManifest | null => {
     if (rscBuild === null) return EMPTY_MANIFEST;
     if (rscBuild === "no-owners") {
@@ -134,7 +164,7 @@ export function createFontOwnerManifestPlugin(options: {
       // in, so that build carries every font, as before fonts were scoped.
       return options.ownerKeys.size === 0 ? EMPTY_MANIFEST : null;
     }
-    return buildFontOwnerManifest({
+    const manifest = buildFontOwnerManifest({
       rsc: rscBuild.graph,
       ssr: ssrBuild?.graph ?? new Map(),
       clientReferences: ssrBuild?.clientReferences ?? new Map(),
@@ -144,6 +174,24 @@ export function createFontOwnerManifestPlugin(options: {
       routelessFiles: rscBuild.routelessFiles,
       globalNotFoundFiles: rscBuild.globalNotFoundFiles,
     });
+    if (Object.keys(fontStylesheets).length > 0) manifest.stylesheets = fontStylesheets;
+    return manifest;
+  };
+
+  // Dev: the hrefs of the font stylesheet of the server owner `key`, its CSS
+  // module's URL, once its RSC transform recorded CSS for it.
+  const devFontStylesheets = async (rsc: DevEnvironment, key: string): Promise<string[]> => {
+    const store = options.fontCssStore;
+    if (!store) return [];
+    const ownerFile = fontCssOwnerFile(path.resolve(config.root, key));
+    if (!store.has(ownerFile) && isFileLoadingAllowed(rsc.config, ownerFile)) {
+      try {
+        await rsc.transformRequest(ownerFile);
+      } catch {
+        // The request for it will report the error.
+      }
+    }
+    return store.has(ownerFile) ? [devFontCssUrl(config.root, config.base, ownerFile)] : [];
   };
 
   return {
@@ -178,6 +226,17 @@ export function createFontOwnerManifestPlugin(options: {
       if (id === RESOLVED_FONT_OWNER_MANIFEST_ID) return "export default null";
       if (!id.startsWith(RESOLVED_DEV_FONT_OWNERS_PREFIX) || !server) return;
       const query = new URLSearchParams(id.slice(RESOLVED_DEV_FONT_OWNERS_PREFIX.length));
+      const stylesheetOwner = query.get("stylesheet");
+      if (stylesheetOwner !== null) {
+        const rsc = server.environments.rsc as DevEnvironment | undefined;
+        // Only the RSC entry asks for it, for an owner the font transform marked.
+        if (!rsc || this.environment.name !== "rsc" || !options.ownerKeys.has(stylesheetOwner)) {
+          return "export default [];";
+        }
+        // Its CSS changes with the owner.
+        this.addWatchFile(path.resolve(config.root, stylesheetOwner));
+        return `export default ${JSON.stringify(await devFontStylesheets(rsc, stylesheetOwner))};`;
+      }
       const pattern = query.has("routeless")
         ? ROUTELESS
         : query.has("global-not-found")
@@ -231,7 +290,7 @@ export function createFontOwnerManifestPlugin(options: {
         rscOutputDirs.add(output.dir);
       }
     },
-    async generateBundle() {
+    async generateBundle(_outputOptions, bundle) {
       const manager = await options.getManager(config);
       if (!manager) {
         throw new Error("vinext: failed to access @vitejs/plugin-rsc through getPluginApi().");
@@ -239,6 +298,18 @@ export function createFontOwnerManifestPlugin(options: {
       if (manager.isScanBuild) return;
 
       if (this.environment.name === "rsc") {
+        // The CSS file of each server owner's font CSS chunk, which
+        // @vitejs/plugin-rsc copies to the client output with the other
+        // server CSS (see `plugins/font-css.ts`).
+        fontStylesheets = {};
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const owner = fontCssChunkOwner(output.facadeModuleId);
+          const css = [...(output.viteMetadata?.importedCss ?? [])];
+          if (owner && css.length > 0) {
+            fontStylesheets[fontOwnerKey(config.root, owner)] = css.map(builtCssUrl);
+          }
+        }
         if (options.ownerKeys.size === 0) {
           rscBuild = "no-owners";
           return;
@@ -307,6 +378,7 @@ export function createFontOwnerManifestPlugin(options: {
         );
         rscBuild = null;
         ssrBuild = null;
+        fontStylesheets = {};
         rscOutputDirs.clear();
       },
     },

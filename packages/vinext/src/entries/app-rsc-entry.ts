@@ -75,7 +75,6 @@ const appActionForwardingPath = resolveEntryPath(
   import.meta.url,
 );
 const appMiddlewarePath = resolveEntryPath("../server/app-middleware.js", import.meta.url);
-const appFontCssPath = resolveEntryPath("../server/app-font-css.js", import.meta.url);
 const metadataRouteResponsePath = resolveEntryPath(
   "../server/metadata-route-response.js",
   import.meta.url,
@@ -1148,7 +1147,6 @@ import "vinext/navigation-state";
 import { reportRequestError as _reportRequestError } from "vinext/instrumentation";
 import { getSSRFontLinks as _getSSRFontLinks, getSSRFontStyles as _getSSRFontStylesGoogle, getSSRFontPreloads as _getSSRFontPreloadsGoogle } from "next/font/google";
 import { getSSRFontStyles as _getSSRFontStylesLocal, getSSRFontPreloads as _getSSRFontPreloadsLocal } from "next/font/local";
-import { getFontStylesheets as _getFontStylesheets } from ${JSON.stringify(appFontCssPath)};
 ${devFontOwners ? "" : `import __vinextFontOwners from ${JSON.stringify(FONT_OWNER_MANIFEST_ID)};`}
 function _getSSRFontStyles(owners) { return [..._getSSRFontStylesGoogle(owners), ..._getSSRFontStylesLocal(owners)]; }
 function _getSSRFontPreloads(owners) { return [..._getSSRFontPreloadsGoogle(owners), ..._getSSRFontPreloadsLocal(owners)]; }
@@ -1174,6 +1172,13 @@ function __getNavigationFontOwners(route, interceptionId) {
     const intercept = interceptionId != null ? owners.intercepts[interceptionId] : undefined;
     return intercept ? [...owners.route, ...intercept] : owners.route;
   });
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts).
+async function __getFontStylesheets(owners) {
+  const hrefs = await Promise.all((owners ?? []).map((owner) =>
+    import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheet=`)} + encodeURIComponent(owner)).then((m) => m.default),
+  ));
+  return [...new Set(hrefs.flat())];
 }`
     : `function __getFontOwners(route, render) {
   if (!__vinextFontOwners) return null;
@@ -1186,6 +1191,13 @@ function __getNavigationFontOwners(route, interceptionId) {
   if (!owners) return [];
   const intercept = interceptionId != null ? owners.intercepts?.[interceptionId] : undefined;
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts), from
+// the build's manifest, whatever modules this server has run.
+async function __getFontStylesheets(owners) {
+  const stylesheets = __vinextFontOwners?.stylesheets;
+  if (!stylesheets) return [];
+  return [...new Set((owners ?? Object.keys(stylesheets)).flatMap((owner) => stylesheets[owner] ?? []))];
 }`
 }
 // next.config's crossOrigin for the font stylesheets.
@@ -1194,8 +1206,7 @@ async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
   const links = _getSSRFontLinks(owners);
-  // The stylesheets of the owners' font CSS modules (see plugins/font-css.ts).
-  const stylesheets = await _getFontStylesheets(owners);
+  const stylesheets = await __getFontStylesheets(owners);
   return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
     ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
     : null;
@@ -1474,7 +1485,7 @@ function __createFallbackRenderer() {
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
-    getFontStylesheets: _getFontStylesheets,
+    getFontStylesheets: __getFontStylesheets,
     fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,

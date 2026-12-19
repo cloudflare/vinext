@@ -5,7 +5,8 @@ import {
   canUseFontCssModule,
   createFontCssPlugin,
   createFontCssStore,
-  fontCssRegistration,
+  devFontCssUrl,
+  fontCssChunkOwner,
   relativeFontCssUrl,
   setFontCss,
 } from "../packages/vinext/src/plugins/font-css.js";
@@ -138,21 +139,87 @@ describe("vinext:font-css watchChange", () => {
   });
 });
 
-describe("fontCssRegistration", () => {
-  it("escapes the characters of a path that could end its code's context", () => {
-    const code = fontCssRegistration({
-      code: "",
-      ownerFile: "/srv/app/</script>\u2028page.tsx",
-      ownerKey: "app/</script>\u2028page.tsx",
-      fontUtilsPath: "/shims/font-utils.js",
-      kind: "local",
-    });
-    expect(code).not.toMatch(/<\/script>|\u2028/);
-    expect(code).toContain(
-      'import("/srv/app/\\u003C/script\\u003E\\u2028page.tsx.__vinext_font.js")',
+describe("vinext:font-css chunk", () => {
+  type TransformHandler = (
+    this: { environment: { name: string; mode: string }; emitFile: (file: unknown) => void },
+    code: string,
+    id: string,
+  ) => void;
+
+  function transform(store: ReturnType<typeof createFontCssStore>, name: string, mode: string) {
+    const plugin = createFontCssPlugin(store);
+    const emitted: unknown[] = [];
+    const { handler } = plugin.transform as { handler: TransformHandler };
+    return {
+      emitted,
+      run: (id: string) =>
+        handler.call(
+          { environment: { name, mode }, emitFile: (file) => emitted.push(file) },
+          "cssModule: true",
+          id,
+        ),
+    };
+  }
+
+  it("emits a build chunk for each owner that recorded font CSS", () => {
+    // Its CSS gets a file of its own, which the font owner manifest names, so
+    // a render links it whatever modules the server has run.
+    const store = createFontCssStore();
+    setFontCss(store, "/srv/app/layout.tsx", "local", [".local{}"]);
+    const { emitted, run } = transform(store, "rsc", "build");
+    run("/srv/app/layout.tsx?v=1");
+    run("/srv/app/other.tsx");
+    expect(emitted).toEqual([{ type: "chunk", id: "/srv/app/layout.tsx.__vinext_font.js" }]);
+    expect(fontCssChunkOwner("/srv/app/layout.tsx.__vinext_font.js")).toBe("/srv/app/layout.tsx");
+    expect(fontCssChunkOwner("/srv/app/layout.tsx")).toBeNull();
+  });
+
+  it("emits nothing in dev or outside the RSC environment", () => {
+    const store = createFontCssStore();
+    setFontCss(store, "/srv/app/layout.tsx", "local", [".local{}"]);
+    for (const [name, mode] of [
+      ["rsc", "dev"],
+      ["ssr", "build"],
+    ]) {
+      const { emitted, run } = transform(store, name, mode);
+      run("/srv/app/layout.tsx");
+      expect(emitted).toEqual([]);
+    }
+  });
+
+  it("imports the CSS module, with the characters of a path that could end its code's context escaped", async () => {
+    const store = createFontCssStore();
+    const owner = "/srv/app/</script>\u2028page.tsx";
+    setFontCss(store, owner, "local", [".local{}"]);
+    const plugin = createFontCssPlugin(store);
+    (plugin.configResolved as (config: { root: string }) => void)({ root: "/srv/app" });
+    const { handler } = plugin.load as {
+      handler: (this: unknown, id: string) => Promise<string | null>;
+    };
+    const code = await handler.call(
+      { environment: { name: "rsc", config: strictFsConfig("/srv/app", "/srv/app") } },
+      `${owner}.__vinext_font.js`,
     );
-    expect(code).toContain(
-      'import { registerFontCss as __vinext_registerFontCss_local } from "/shims/font-utils.js";',
+    expect(code).not.toMatch(/<\/script>|\u2028/);
+    expect(code).toBe(
+      'import "/srv/app/\\u003C/script\\u003E\\u2028page.tsx.__vinext_font.css";\n',
+    );
+  });
+});
+
+describe("devFontCssUrl", () => {
+  it("names a CSS module under the root by its path, and one outside it by /@fs/", () => {
+    expect(devFontCssUrl("/srv/app", "/", "/srv/app/app/layout.tsx")).toBe(
+      "/app/layout.tsx.__vinext_font.css",
+    );
+    expect(devFontCssUrl("/srv/app/", "/docs/", "/srv/app/app/layout.tsx")).toBe(
+      "/docs/app/layout.tsx.__vinext_font.css",
+    );
+    expect(devFontCssUrl("/srv/app", "/", "/srv/shared/fonts.ts")).toBe(
+      "/@fs/srv/shared/fonts.ts.__vinext_font.css",
+    );
+    expect(devFontCssUrl("C:/srv/app", "/", "D:/shared/fonts.ts")).toBe(
+      "/@fs/D:/shared/fonts.ts.__vinext_font.css",
     );
   });
 });

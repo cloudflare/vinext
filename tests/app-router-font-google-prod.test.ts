@@ -154,12 +154,11 @@ describe("App Router Production server self-hosted next/font/google headers", ()
         plugins: [
           vinext({
             appDir: FONT_FIXTURE_DIR,
-            // Pin a deploymentId to prove immutable, content-hashed font
-            // assets remain query-free. Next.js clears the client asset token
-            // when supportsImmutableAssets applies; its deployment parity
-            // fixture drives that path with NEXT_DEPLOYMENT_ID_IMMUTABLE and
-            // includes next/font/google in both App and Pages routers.
-            // https://github.com/vercel/next.js/blob/canary/test/production/deployment-id-handling/deployment-id-handling.test.ts
+            // Pin a deploymentId: Next.js adds `?dpl=` to next/font file
+            // URLs in the font CSS and to their preloads
+            // (build/webpack/loaders/next-font-loader/index.ts,
+            // server/app-render/get-layer-assets.tsx), so both name each
+            // file byte for byte the same.
             nextConfig: () => ({ deploymentId: "dpl-font-prod-test" }),
           }),
         ],
@@ -202,7 +201,7 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     expect(link).toMatch(/rel=preload/);
     expect(link).toMatch(/as=font/);
     expect(link).toMatch(/type=font\/woff2/);
-    expect(link).not.toContain("?dpl=");
+    expect(link).toContain(".woff2?dpl=dpl-font-prod-test>");
     // Both the absolute dev-machine prefix and the relative cache dir
     // name must be absent — the leaked path always contained both.
     expect(link).not.toContain(FONT_FIXTURE_DIR);
@@ -213,14 +212,13 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     const res = await fetch(`${fontBaseUrl}/`);
     const html = await res.text();
     expect(html).toMatch(
-      /<link rel="preload"[^>]*href="\/_next\/static\/media\/geist-[^"]+\.woff2"[^>]*as="font"/,
+      /<link rel="preload"[^>]*href="\/_next\/static\/media\/geist-[^"]+\.woff2\?dpl=dpl-font-prod-test"[^>]*as="font"/,
     );
-    expect(html).not.toContain("?dpl=dpl-font-prod-test");
     expect(html).not.toContain(FONT_FIXTURE_DIR);
     expect(html).not.toContain(".vinext/fonts");
   });
 
-  it("keeps Google and local font URLs query-free, byte-identical, and servable", async () => {
+  it("names Google and local font files with the deployment ID, byte-identical, and servable", async () => {
     const res = await fetch(`${fontBaseUrl}/`);
     const link = res.headers.get("link");
     expect(link).toBeTruthy();
@@ -248,16 +246,17 @@ describe("App Router Production server self-hosted next/font/google headers", ()
       expect(html).toContain(`data-local-font-weight="${weight}"`);
     }
     for (const href of preloadHrefs) {
-      expect(href).not.toContain("?");
+      expect(href).toMatch(/\?dpl=dpl-font-prod-test$/);
       expect(fontCss).toContain(href);
       const fontRes = await fetch(`${fontBaseUrl}${href}`);
       expect(fontRes.status, href).toBe(200);
+      const file = href.split("?")[0];
       expect(fontRes.headers.get("content-type")).toBe(
         href === localFontHref
           ? "font/ttf"
-          : href.endsWith(".otf")
+          : file.endsWith(".otf")
             ? "font/otf"
-            : href.endsWith(".eot")
+            : file.endsWith(".eot")
               ? "application/vnd.ms-fontobject"
               : "font/woff2",
       );
@@ -268,7 +267,7 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     expect(linkHrefs.some(isGoogleFont)).toBe(true);
     expect(linkHrefs.some((href) => !isGoogleFont(href))).toBe(true);
     for (const href of linkHrefs) {
-      expect(href).not.toContain("?");
+      expect(href).toMatch(/\?dpl=dpl-font-prod-test$/);
       expect(fontCss).toContain(href);
       expect(preloadHrefs).toContain(href);
     }
@@ -288,7 +287,7 @@ describe("App Router Production server self-hosted next/font/google headers", ()
 
     const fontCss = await documentFontCss(html);
     const noPreloadHref = fontCss.match(
-      /url\(['"]?(\/_next\/static\/media\/local\.[^'")]+\.woff2)['"]?\)/,
+      /url\(['"]?(\/_next\/static\/media\/local\.[^'")]+\.woff2\?dpl=[^'")]+)['"]?\)/,
     )?.[1];
     expect(noPreloadHref).toBeDefined();
 
@@ -314,13 +313,13 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     );
     expect(preload).not.toBeNull();
     const href = preload![1];
-    expect(href).toMatch(/\.woff2$/);
+    expect(href).toMatch(/\.woff2\?dpl=dpl-font-prod-test$/);
     expect(preload![0]).toContain('type="font/woff2"');
     expect(res.headers.get("link")).toContain(`<${href}>; rel=preload; as=font; type=font/woff2`);
 
     const fontCss = await documentFontCss(html);
     expect(fontCss).toMatch(
-      new RegExp(`url\\(${href.replaceAll(".", "\\.")}\\)\\s*format\\(["']woff2["']\\)`),
+      new RegExp(`url\\(${href.replace(/[.?]/g, "\\$&")}\\)\\s*format\\(["']woff2["']\\)`),
     );
     expect(fontCss).not.toContain("/l/font?");
     expect(fontCss).not.toContain("fonts.gstatic.com");
@@ -343,7 +342,7 @@ describe("App Router Production server self-hosted next/font/google headers", ()
       expect(fontDownloads).toContain(`https://fonts.gstatic.com/l/font?kit=geist-${ext}&v=1`);
       const preload = html.match(
         new RegExp(
-          `<link rel="preload"[^>]*href="(/_next/static/media/geist-[^"]+\\.${ext})"[^>]*>`,
+          `<link rel="preload"[^>]*href="(/_next/static/media/geist-[^"]+\\.${ext}\\?dpl=[^"]+)"[^>]*>`,
         ),
       );
       expect(preload, ext).not.toBeNull();
@@ -359,8 +358,9 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     const res = await fetch(`${fontBaseUrl}/`);
     const html = await res.text();
     const fontCss = await documentFontCss(html);
-    expect(fontCss).toMatch(/url\(\/_next\/static\/media\/geist-[^)]+\.woff2\)/);
-    expect(fontCss).not.toContain("?dpl=");
+    expect(fontCss).toMatch(
+      /url\(\/_next\/static\/media\/geist-[^)]+\.woff2\?dpl=dpl-font-prod-test\)/,
+    );
     expect(fontCss).not.toContain(FONT_FIXTURE_DIR);
     expect(fontCss).not.toContain(".vinext/fonts");
   });

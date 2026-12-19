@@ -21,6 +21,7 @@ import {
   escapeCSSString,
   formatFontClassRule,
   getFontMimeType,
+  cssModuleFontPreloadUrl,
   isPreloadableFontUrl,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
@@ -381,15 +382,16 @@ function createLocalFontIdentity(
  * Collect font source URLs for preload link generation.
  * Only collects on the server (SSR). Deduplicates by href.
  */
-function collectFontPreloads(sources: LocalFontSrc[]): void {
+function collectFontPreloads(sources: LocalFontSrc[], cssModule: boolean): void {
   if (typeof document !== "undefined") return; // client-side, skip
 
   for (const src of sources) {
-    const href = src.path;
     // Only collect root-relative or absolute URLs — relative paths would
     // resolve incorrectly from different page URLs. The vinext:local-fonts
     // Vite transform should have already resolved them to asset URLs.
-    if (href && isPreloadableFontUrl(href)) {
+    if (src.path && isPreloadableFontUrl(src.path)) {
+      // Under the URL the call's CSS names.
+      const href = cssModule ? cssModuleFontPreloadUrl(src.path) : src.path;
       addOwnedFontEntry(ssrFontPreloads, href, { href, type: getFontMimeType(href) });
     }
   }
@@ -463,12 +465,13 @@ function loadLocalFont(options: LocalFontOptions): FontResult {
   // local font loader, `preload` defaults to true and a falsy value leaves
   // the files out of the preloads.
   const { preload = true } = options;
-  if (preload) collectFontPreloads(sources);
+  const cssModule = typeof document === "undefined" && Boolean(options._vinext?.font?.cssModule);
+  if (preload) collectFontPreloads(sources, cssModule);
 
-  // The calling server module imports this call's CSS as a CSS module (see
+  // The calling server module's CSS module holds this call's CSS (see
   // getLocalFontCss), so a render links it instead. The `:root` variable rule
   // stays a runtime entry, so the first claimant of a variable still wins.
-  if (typeof document === "undefined" && options._vinext?.font?.cssModule) {
+  if (cssModule) {
     if (cssVarName) {
       registerRootVariableRule(
         variableClassName,

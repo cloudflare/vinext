@@ -15,7 +15,17 @@ import { fetchRsc, startFixtureServer } from "./helpers.js";
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-font-route-isolation");
 const outDir = path.resolve(FIXTURE_DIR, "dist");
 const nodeModulesLink = path.join(FIXTURE_DIR, "node_modules");
-const FONTS = ["font-root", "font-gnf", "font-a", "font-b", "font-c", "font-d", "font-x", "font-y"];
+const FONTS = [
+  "font-root",
+  "font-gnf",
+  "font-a",
+  "font-b",
+  "font-c",
+  "font-d",
+  "font-e",
+  "font-x",
+  "font-y",
+];
 
 beforeAll(() => {
   fs.rmSync(nodeModulesLink, { recursive: true, force: true });
@@ -154,6 +164,17 @@ async function cssFontFiles(baseUrl: string, pathname: string) {
   );
 }
 
+// `/e` renders a server component that only `next/dynamic` reaches, so it
+// hasn't run when the server's first request for `/e` looks up its fonts. The
+// document must still link its font CSS, as later ones do.
+async function coldDynamicOwnerCss(baseUrl: string) {
+  const res = await fetch(`${baseUrl}/e`);
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  expect(html).toContain("Page E");
+  return pick((await documentCss(baseUrl, html)).css);
+}
+
 const EXPECTED_FONT_CSS_REFERENCES = {
   sharedVariableOnRoot: ["rootFont"],
   fontFaceInDocument: 0,
@@ -245,6 +266,10 @@ describe("App Router next/font is scoped to the requested route (production)", (
     server?.close();
   });
 
+  it("links a cold next/dynamic server component's font CSS on its first request", async () => {
+    expect(await coldDynamicOwnerCss(baseUrl)).toEqual(["font-root", "font-e"]);
+  });
+
   it("answers each page with its own fonts in any request order", async () => {
     expect(await fontsInOrder(baseUrl)).toEqual(EXPECTED);
   });
@@ -277,6 +302,10 @@ describe("App Router next/font is scoped to the requested route (dev)", () => {
 
   afterAll(async () => {
     await server?.close();
+  });
+
+  it("links a cold next/dynamic server component's font CSS on its first request", async () => {
+    expect(await coldDynamicOwnerCss(baseUrl)).toEqual(["font-root", "font-e"]);
   });
 
   it("answers each page with its own fonts in any request order", async () => {

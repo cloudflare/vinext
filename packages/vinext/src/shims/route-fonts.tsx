@@ -2,6 +2,7 @@
 
 import { useLayoutEffect } from "react";
 import { preload } from "react-dom";
+import { FONT_STYLESHEET_PRECEDENCE } from "./font-utils.js";
 import { useScriptNonce } from "./script-nonce-context.js";
 
 /**
@@ -18,18 +19,9 @@ export type AppRouteFonts = {
   preloads: readonly { href: string; type: string }[];
   links: readonly string[];
   stylesheets?: readonly string[];
-  /** next.config's `crossOrigin` for the stylesheets; unset links them anonymously. */
+  /** next.config's `crossOrigin` for the stylesheets; unset links them without one. */
   crossOrigin?: "anonymous" | "use-credentials";
 };
-
-/**
- * The precedence of the font stylesheets. React orders a precedence group by
- * where it first meets it, so a document that renders fonts puts them ahead
- * of the route's other CSS, while a navigation that first brings them appends
- * them after the CSS the document has, as Next.js appends a navigation's new
- * sheets to its single `next` precedence.
- */
-const FONT_STYLESHEET_PRECEDENCE = "vinext/fonts";
 
 function documentHasStyle(css: string): boolean {
   for (const style of document.querySelectorAll("style")) {
@@ -96,9 +88,9 @@ export function RouteFontsInsertion(fonts: AppRouteFonts) {
   const requestNonce = useScriptNonce();
   const stylesheets = fonts.stylesheets ?? [];
   if (stylesheets.length === 0) return null;
-  // As @vitejs/plugin-rsc links server CSS, which can name the same file,
-  // unless next.config asks for credentials, as Next.js links stylesheets.
-  const crossOrigin = fonts.crossOrigin === "use-credentials" ? "use-credentials" : "anonymous";
+  // next.config's crossOrigin, and none when it is unset, as Next.js links
+  // stylesheets (`render-css-resource.tsx`).
+  const crossOrigin = fonts.crossOrigin;
   const nonce =
     (requestNonce ?? (typeof document === "undefined" ? undefined : documentStyleNonce())) ||
     undefined;
@@ -110,6 +102,10 @@ export function RouteFontsInsertion(fonts: AppRouteFonts) {
       preload(href, { as: "style", crossOrigin, nonce });
     }
   }
+  // React orders a precedence group by where it first meets it, so a
+  // navigation that first brings font stylesheets appends them after the CSS
+  // the document has, as Next.js appends a navigation's new sheets to its
+  // single `next` precedence.
   return stylesheets.map((href) => (
     <link
       key={href}

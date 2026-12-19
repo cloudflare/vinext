@@ -374,15 +374,20 @@ describe("app page boundary render helpers", () => {
   });
 
   it.each([
-    { label: "anonymously by default", fontCrossOrigin: undefined, expected: "anonymous" },
+    { label: "without crossorigin by default", fontCrossOrigin: undefined, expected: null },
+    {
+      label: "with next.config's anonymous",
+      fontCrossOrigin: "anonymous" as const,
+      expected: "anonymous",
+    },
     {
       label: "with next.config's use-credentials",
       fontCrossOrigin: "use-credentials" as const,
       expected: "use-credentials",
     },
   ])("links the boundary's font stylesheets $label", async ({ fontCrossOrigin, expected }) => {
-    // Next.js links stylesheets with renderOpts.crossOrigin:
-    // next/dist/server/app-render/render-css-resource.js
+    // Next.js links stylesheets with renderOpts.crossOrigin, and none when it
+    // is unset: packages/next/src/server/app-render/render-css-resource.tsx
     const response = await renderAppPageHttpAccessFallback<TestModule>({
       ...createCommonOptions(),
       fontCrossOrigin,
@@ -403,7 +408,7 @@ describe("app page boundary render helpers", () => {
     const html = (await response?.text()) ?? "";
     const link = html.match(/<link[^>]*href="\/assets\/font\.css"[^>]*>/)?.[0];
     expect(link).toContain('rel="stylesheet"');
-    expect(link).toContain(`crossorigin="${expected}"`);
+    expect(link?.match(/crossorigin="([^"]*)"/)?.[1] ?? null).toBe(expected);
   });
 
   it("sends the boundary's runtime font rules with its stylesheets in a navigation payload", async () => {

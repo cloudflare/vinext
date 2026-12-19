@@ -1890,7 +1890,6 @@ function createStaticImageAsset(imagePath: string): { fileName: string; source: 
 const _shimsDir = path.resolve(__dirname, "shims") + "/";
 const _serverDir = path.resolve(__dirname, "server");
 const _fontGoogleShimPath = resolveShimModulePath(_shimsDir, "font-google");
-const _fontUtilsShimPath = resolveShimModulePath(_shimsDir, "font-utils");
 const _appBrowserServerActionClientPath = resolveShimModulePath(
   _serverDir,
   "app-browser-server-action-client",
@@ -2488,7 +2487,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let fontOwnerGlobalNotFoundFiles: string[] = [];
   const fontOwnerKeys = new Set<string>();
   // The CSS modules of the App Router's server font calls — see src/plugins/font-css.ts
-  const fontCss = { store: createFontCssStore(), fontUtilsPath: _fontUtilsShimPath };
+  const fontCss = { store: createFontCssStore() };
   const serverEntryKindsByEnvironment = new Map<string, Set<string>>();
   const serverRuntimeOutputDirs = new Set<string>();
 
@@ -10431,6 +10430,7 @@ export const loadServerActionClient = ${
         getRoutelessFiles: () => clientReferenceRoutelessFiles,
         getGlobalNotFoundFiles: () => fontOwnerGlobalNotFoundFiles,
         ownerKeys: fontOwnerKeys,
+        fontCssStore: fontCss.store,
       }),
     );
     plugins.push(createScanBuildCssPlugin());

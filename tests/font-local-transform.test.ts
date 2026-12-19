@@ -934,10 +934,7 @@ describe("local font CSS modules", () => {
 
   function transformServerModule(code: string) {
     const store = createFontCssStore();
-    const plugin = createLocalFontsPlugin("/shims/", {
-      store,
-      fontUtilsPath: "/shims/font-utils.js",
-    });
+    const plugin = createLocalFontsPlugin("/shims/", { store });
     const transform = unwrapHook(plugin.transform);
     const result = transform.call(
       { environment: { name: "rsc", config: { root } } },
@@ -971,20 +968,6 @@ describe("local font CSS modules", () => {
     expect(css.indexOf("./a.woff2")).toBeGreaterThan(b);
   });
 
-  it("names the CSS registration's binding apart from the owner's own", () => {
-    // A module may declare any binding; the registration it is given must not
-    // redeclare one.
-    const { code } = transformServerModule(
-      [
-        `import localFont from 'next/font/local';`,
-        `const __vinext_registerFontCss_local = localFont({ src: './a.woff2', _vinextOwner: ${owner} });`,
-      ].join("\n"),
-    );
-
-    expectCssModuleCall(code, "__vinext_registerFontCss_local");
-    expect(code).toContain("registerFontCss as __vinext_registerFontCss_local_ ");
-  });
-
   it("gives a module's calls the same classes in the RSC, SSR and browser graphs", () => {
     // A fonts module that both a Server Component and a Client Component
     // import runs in every graph. Only the RSC one links its CSS module, but
@@ -998,10 +981,7 @@ describe("local font CSS modules", () => {
       `variable: '--font-a', _vinextOwner: ${owner}`,
     );
     const transformIn = (environment: string, code: string) => {
-      const plugin = createLocalFontsPlugin("/shims/", {
-        store: createFontCssStore(),
-        fontUtilsPath: "/shims/font-utils.js",
-      });
+      const plugin = createLocalFontsPlugin("/shims/", { store: createFontCssStore() });
       const result = unwrapHook(plugin.transform).call(
         { environment: { name: environment, config: { root } } },
         code,

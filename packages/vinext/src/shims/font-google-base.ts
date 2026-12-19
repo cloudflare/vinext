@@ -4,6 +4,7 @@ import {
   escapeCSSString,
   formatFontClassRule,
   getFontMimeType,
+  cssModuleFontPreloadUrl,
   isPreloadableFontUrl,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
@@ -519,10 +520,10 @@ export function createFontLoader(family: string): FontLoader {
       describeGoogleFont(family, options);
 
     if (typeof document === "undefined" && internal?.cssModule && internal.selfHostedCSS) {
-      // The calling server module imports this call's CSS as a CSS module
-      // (see getGoogleFontCss), so a render links it: only the preloads are
-      // left to collect.
-      collectFontPreloads(internal.preloadUrls ?? []);
+      // The calling server module's CSS module holds this call's CSS (see
+      // getGoogleFontCss), so a render links it: only the preloads are left
+      // to collect, under the URLs that CSS names.
+      collectFontPreloads((internal.preloadUrls ?? []).map(cssModuleFontPreloadUrl));
     } else {
       if (internal?.selfHostedCSS) {
         // Self-hosted mode: inject local @font-face CSS instead of CDN link

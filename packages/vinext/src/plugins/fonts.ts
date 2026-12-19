@@ -64,7 +64,6 @@ import { escapeRegExp } from "../utils/regex.js";
 import {
   canUseFontCssModule,
   fontCssOwnerFile,
-  fontCssRegistration,
   unusedBindingName,
   relativeFontCssUrl,
   setFontCss,
@@ -73,9 +72,9 @@ import {
 
 /**
  * Where the App Router RSC transforms record the CSS modules of server font
- * calls (see `plugins/font-css.ts`), and the shim module that registers them.
+ * calls (see `plugins/font-css.ts`).
  */
-export type FontCssOptions = { store: FontCssStore; fontUtilsPath: string };
+export type FontCssOptions = { store: FontCssStore };
 
 /**
  * Thrown when Google Fonts returns a non-2xx response. Distinct from a raw
@@ -706,13 +705,11 @@ export function createGoogleFontsPlugin(
         const s = new MagicString(code);
         let proxyImportCounter = 0;
         // An App Router server module's self-hosted calls become a CSS module
-        // of the module (see `plugins/font-css.ts`): their CSS, in the calls'
-        // source order, and the module's owner key once one call is owned.
+        // of the module (see `plugins/font-css.ts`), in the calls' source order.
         const ownerFile = fontCssOwnerFile(id);
         const cssModuleCalls =
           fontCss !== undefined && canUseFontCssModule(this.environment?.name, code);
         const moduleCss: string[] = [];
-        let cssModuleOwnerKey: string | null = null;
         const preloadImports: string[] = [];
         const fontLocals = new Map<string, string>();
         const proxyObjectLocals = new Set<string>();
@@ -945,7 +942,6 @@ export function createGoogleFontsPlugin(
                   `url('${escapeCSSString(`${cacheUrl}/${file}`)}')`,
               ),
             );
-            cssModuleOwnerKey = ownerKey;
           }
 
           // Inject the internal transform-to-runtime payload into the options object.
@@ -1023,21 +1019,7 @@ export function createGoogleFontsPlugin(
 
         if (fontCss && cssModuleCalls) {
           setFontCss(fontCss.store, ownerFile, "google", moduleCss);
-          if (cssModuleOwnerKey !== null) {
-            s.append(
-              [
-                "",
-                ...preloadImports,
-                fontCssRegistration({
-                  code,
-                  ownerFile,
-                  ownerKey: cssModuleOwnerKey,
-                  fontUtilsPath: fontCss.fontUtilsPath,
-                  kind: "google",
-                }),
-              ].join("\n"),
-            );
-          }
+          if (preloadImports.length > 0) s.append(["", ...preloadImports, ""].join("\n"));
         }
 
         if (!s.hasChanged()) return null;
@@ -1220,7 +1202,6 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
         const cssModuleCalls =
           fontCss !== undefined && canUseFontCssModule(this.environment?.name, code);
         const moduleCss: string[] = [];
-        let cssModuleOwnerKey: string | null = null;
         const moduleKey = toSlash(path.relative(this.environment?.config?.root ?? "", ownerFile));
 
         for (const { options, bindingName } of calls) {
@@ -1272,7 +1253,6 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
                   _vinext: { font: { family: bindingName, id: fontId } },
                 }),
               );
-              cssModuleOwnerKey = ownerKey;
               internalFontProperties.push("cssModule: true");
             }
           }
@@ -1286,17 +1266,6 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
 
         if (fontCss && cssModuleCalls) {
           setFontCss(fontCss.store, ownerFile, "local", moduleCss);
-          if (cssModuleOwnerKey !== null) {
-            s.append(
-              fontCssRegistration({
-                code,
-                ownerFile,
-                ownerKey: cssModuleOwnerKey,
-                fontUtilsPath: fontCss.fontUtilsPath,
-                kind: "local",
-              }),
-            );
-          }
         }
 
         if (!s.hasChanged()) return null;

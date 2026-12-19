@@ -15,21 +15,41 @@ import { stripViteModuleQuery } from "../utils/path.js";
  *
  * In the RSC environment, `vinext:google-fonts` and `vinext:local-fonts`
  * record each statically analysable call's CSS here (see `getGoogleFontCss`
- * and `getLocalFontCss` in the shims) and append to the calling module a
- * registration of `<module>.__vinext_font.js` (see {@link fontCssRegistration}).
- * That module imports `<module>.__vinext_font.css`, which holds the rules, and
- * exports `import.meta.viteRsc.loadCss()`, the links @vitejs/plugin-rsc
- * renders for it. The owner imports it dynamically, so in a build the rules
- * get a CSS file of their own: a link to them can't move the owner chunk's
- * other CSS in the cascade. A render then links the CSS of the owners it
- * shows (`getFontCss` in `shims/font-utils.ts`).
+ * and `getLocalFontCss` in the shims), as the CSS of
+ * `<module>.__vinext_font.css`. A build emits `<module>.__vinext_font.js`,
+ * which imports it, as a chunk of its own, so the rules get a CSS file of
+ * their own: a link to them can't move other CSS in the cascade. The font
+ * owner manifest maps each owner to that file's href (see
+ * `plugins/font-owner-manifest.ts`), and in dev to the CSS module's URL, so a
+ * render links the CSS of the owners it shows whichever modules this isolate
+ * has run, `next/dynamic` ones included.
  *
  * The CSS module sits beside its owner, so the `url()`s in it resolve against
  * the owner's directory like those of a stylesheet it imports.
  */
 
 const FONT_CSS_SUFFIX = ".__vinext_font.css";
-const FONT_CSS_LINKS_SUFFIX = ".__vinext_font.js";
+const FONT_CSS_CHUNK_SUFFIX = ".__vinext_font.js";
+
+/** The owner file of a build's font CSS chunk, by its facade module id, or null. */
+export function fontCssChunkOwner(facadeModuleId: string | null | undefined): string | null {
+  if (!facadeModuleId) return null;
+  const file = toSlash(facadeModuleId);
+  return file.endsWith(FONT_CSS_CHUNK_SUFFIX) ? file.slice(0, -FONT_CSS_CHUNK_SUFFIX.length) : null;
+}
+
+/**
+ * The dev URL of the CSS module of `ownerFile`, as Vite names a module: by its
+ * path under the root, or by `/@fs/` and its absolute path outside it.
+ */
+export function devFontCssUrl(root: string, base: string, ownerFile: string): string {
+  const file = toSlash(ownerFile) + FONT_CSS_SUFFIX;
+  const normalizedRoot = toSlash(root).replace(/\/$/, "");
+  const url = file.startsWith(`${normalizedRoot}/`)
+    ? file.slice(normalizedRoot.length)
+    : `/@fs/${file.replace(/^\//, "")}`;
+  return base.replace(/\/$/, "") + url;
+}
 
 /**
  * The id of a font CSS module. Its `url()`s name the files its owner's
@@ -117,28 +137,6 @@ export function unusedBindingName(code: string, base: string): string {
   return name;
 }
 
-/**
- * The code to append to an owner module: the registration of its font CSS
- * links under its owner key. Each loader's plugin appends its own, under its
- * own local name, unused in the owner's `code`, and registering twice keeps
- * one entry.
- */
-export function fontCssRegistration(options: {
-  code: string;
-  ownerFile: string;
-  ownerKey: string;
-  fontUtilsPath: string;
-  kind: FontCssLoaderKind;
-}): string {
-  const local = unusedBindingName(options.code, `__vinext_registerFontCss_${options.kind}`);
-  return [
-    "",
-    `import { registerFontCss as ${local} } from ${toJavaScriptString(options.fontUtilsPath)};`,
-    `${local}(${toJavaScriptString(options.ownerKey)}, () => import(${toJavaScriptString(options.ownerFile + FONT_CSS_LINKS_SUFFIX)}));`,
-    "",
-  ].join("\n");
-}
-
 const JAVASCRIPT_STRING_ESCAPES: Readonly<Record<string, string>> = {
   "<": "\\u003C",
   ">": "\\u003E",
@@ -215,12 +213,25 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
     watchChange(id) {
       store.delete(fontCssOwnerFile(id));
     },
+    // A build emits the CSS module of each owner that recorded CSS as a chunk
+    // of its own, after the font plugins have transformed the owner (they mark
+    // its calls `cssModule: true`). Nothing imports it at runtime: the font
+    // owner manifest names its CSS file.
+    transform: {
+      filter: { code: "cssModule: true" },
+      handler(_code, id) {
+        if (this.environment.name !== "rsc" || this.environment.mode !== "build") return;
+        const owner = fontCssOwnerFile(id);
+        if (!store.has(owner)) return;
+        this.emitFile({ type: "chunk", id: owner + FONT_CSS_CHUNK_SUFFIX });
+      },
+    },
     resolveId: {
       filter: { id: /\.__vinext_font\.(?:css|js)(?:[?#]|$)/ },
       handler(source) {
         const config = this.environment.config;
         const [file, query] = splitQuery(toSlash(source));
-        const suffix = file.endsWith(FONT_CSS_SUFFIX) ? FONT_CSS_SUFFIX : FONT_CSS_LINKS_SUFFIX;
+        const suffix = file.endsWith(FONT_CSS_SUFFIX) ? FONT_CSS_SUFFIX : FONT_CSS_CHUNK_SUFFIX;
         const unprefixed = file.startsWith("/@fs/")
           ? fsPathOfUrl(file.slice("/@fs/".length))
           : file;
@@ -238,14 +249,10 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
       async handler(id) {
         const [file] = splitQuery(toSlash(id));
         const config = this.environment.config;
-        const linksOwner = ownerOf(file, FONT_CSS_LINKS_SUFFIX);
-        if (linksOwner) {
-          if (!isOwner(linksOwner, config)) return null;
-          return [
-            `import ${toJavaScriptString(linksOwner + FONT_CSS_SUFFIX)};`,
-            "export default import.meta.viteRsc.loadCss();",
-            "",
-          ].join("\n");
+        const chunkOwner = ownerOf(file, FONT_CSS_CHUNK_SUFFIX);
+        if (chunkOwner) {
+          if (!isOwner(chunkOwner, config)) return null;
+          return `import ${toJavaScriptString(chunkOwner + FONT_CSS_SUFFIX)};\n`;
         }
         const owner = ownerOf(file, FONT_CSS_SUFFIX);
         // Vite's resolver hands on a `/@fs/` URL this plugin refused to resolve.
