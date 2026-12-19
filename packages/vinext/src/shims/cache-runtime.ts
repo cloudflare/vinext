@@ -1247,7 +1247,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Like Next.js, join a concurrent request's pending lookup and fill for
       // the same key, or lead one. Production private caches and draft mode
       // requests (Next.js's `skipCrossRequestDedupe`) never reach this point.
+      //
+      // A Response Store replay is the regeneration of its key, like a
+      // background regeneration, which shares no fill either: it must run and
+      // rewrite the entry. Joining could also wait on the very request whose
+      // lookup is waiting on this regeneration.
       for (;;) {
+        if (replay) break;
         const pendingFill = getPendingCacheFills().get(cacheKey);
         if (!pendingFill) break;
         const fill = await pendingFill;
@@ -1286,7 +1292,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           ? excludeUnprefetchableEntry(fill.cacheControl?.stale, result)
           : result;
       }
-      const fillLeader = leadCacheFill(cacheKey);
+      const fillLeader = replay ? undefined : leadCacheFill(cacheKey);
 
       // Check cache — deserialize via RSC stream when available, JSON otherwise.
       // Pass soft tags so that revalidatePath() / revalidateTag() invalidation
@@ -1369,7 +1375,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           );
           // Like Next.js, the joiners of a failed fill fail with the leader's
           // error, even when the leader's own render suspends on it instead.
-          if (propagate) running.catch(fillLeader.fail);
+          if (propagate && fillLeader) running.catch(fillLeader.fail);
           return running;
         };
         // A background regeneration doesn't feed the request that served the stale value.
@@ -1385,7 +1391,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Now that the root params are known, a same-root request computes the
         // specific key: it must find this fill there until the write lands.
         if (propagate && rootParamNames && rootParams) {
-          fillLeader.alias(
+          fillLeader?.alias(
             coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, rootParamNames),
           );
         }
@@ -1543,7 +1549,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                   },
                 }
               : null;
-          fillLeader.settle(written ? written.then(() => fill) : fill);
+          fillLeader?.settle(written ? written.then(() => fill) : fill);
           retainPrivateResult?.({
             result: finalResult,
             serialized: collectedResult?.cacheEntry ?? null,
@@ -1592,7 +1598,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             readRootParamNames: knownRootParamsByFunctionId.get(id),
             cacheControl,
           } satisfies SharedCacheFill;
-          fillLeader.settle(hit);
+          fillLeader?.settle(hit);
           retainPrivateResult?.({
             ...hit,
             result,
@@ -1612,7 +1618,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
       const generation = generate(true, existing?.cacheState ? existing : undefined);
       // Like Next.js, the joiners of a failed fill fail with the leader's error.
-      generation.catch(fillLeader.fail);
+      if (fillLeader) generation.catch(fillLeader.fail);
       return generation;
     }, cacheVariant);
   };
