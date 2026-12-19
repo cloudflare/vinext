@@ -77,6 +77,10 @@ export function createServerAssetUrlsPlugin(options: {
   // Decided once per resolved config, for every server environment. In dev,
   // a route that becomes the app's first edge route takes effect on restart.
   let enabled: boolean | undefined;
+  // The files the transform below referenced. Only these are served as asset
+  // modules: the query is public, so an import of `<any path>?vinext-server-asset`
+  // written in a module must not read a file the transform never resolved.
+  const assetFiles = new Set<string>();
   return {
     name: "vinext:server-asset-urls",
 
@@ -95,7 +99,9 @@ export function createServerAssetUrlsPlugin(options: {
       order: "pre",
       filter: { id: /\?vinext-server-asset$/ },
       handler(source) {
-        return SERVER_ASSET_PREFIX + source.slice(0, -SERVER_ASSET_QUERY.length);
+        const filePath = source.slice(0, -SERVER_ASSET_QUERY.length);
+        if (!assetFiles.has(filePath)) return null;
+        return SERVER_ASSET_PREFIX + filePath;
       },
     },
 
@@ -104,6 +110,7 @@ export function createServerAssetUrlsPlugin(options: {
       filter: { id: SERVER_ASSET_ID_RE },
       handler(id) {
         const filePath = id.slice(SERVER_ASSET_PREFIX.length);
+        if (!assetFiles.has(filePath)) return null;
         // Editing the asset in dev reloads the modules that reference it.
         this.addWatchFile(filePath);
         let bytes: Buffer;
@@ -161,6 +168,7 @@ export function createServerAssetUrlsPlugin(options: {
             this.resolve(source, id, { skipSelf: true }),
           );
           if (!filePath) continue;
+          assetFiles.add(filePath);
           let binding = bindings.get(filePath);
           if (!binding) {
             binding = `${bindingPrefix}${bindings.size}`;

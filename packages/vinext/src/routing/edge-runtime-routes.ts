@@ -18,13 +18,13 @@ import fs from "node:fs";
 import path, { toSlash } from "pathslash";
 import { extractExportConstObjectString, extractExportConstString } from "../build/report.js";
 import { isProxyFile } from "../server/middleware.js";
-import type { ValidFileMatcher } from "./file-matcher.js";
+import { findFileWithExts, type ValidFileMatcher } from "./file-matcher.js";
 
 export type EdgeRuntimeSourceKind = "pages" | "app" | "middleware";
 
 // Pages entries `runDependingOnPageType` always sends to the Node.js server,
 // whatever runtime they export.
-const NODE_ONLY_PAGES_ENTRIES = new Set(["_app", "_document", "_error", "404", "500"]);
+const NODE_ONLY_PAGES_ENTRIES = new Set(["/_app", "/_document", "/_error", "/404", "/500"]);
 
 /** `isEdgeRuntime` in Next.js's lib/is-edge-runtime.ts. */
 function isEdgeRuntime(runtime: string | null): boolean {
@@ -66,10 +66,20 @@ function listFiles(dir: string): string[] {
   }
 }
 
+/**
+ * The page a file under `pages/` defines: `getPageFromPath` in Next.js's
+ * build/route-discovery.ts, which drops a trailing `/index`
+ * (`_app/index.tsx` is `/_app`).
+ */
+function pagesEntryPage(entry: string, fileMatcher: ValidFileMatcher): string {
+  const page = `/${fileMatcher.stripExtension(entry)}`.replace(/\/index$/, "");
+  return page === "" ? "/" : page;
+}
+
 function hasEdgePagesRoute(pagesDir: string, fileMatcher: ValidFileMatcher): boolean {
   for (const entry of listFiles(pagesDir)) {
     if (!fileMatcher.isPageFile(entry)) continue;
-    if (NODE_ONLY_PAGES_ENTRIES.has(fileMatcher.stripExtension(entry))) continue;
+    if (NODE_ONLY_PAGES_ENTRIES.has(pagesEntryPage(entry, fileMatcher))) continue;
     if (isEdgeRuntime(readStaticRuntime(path.join(pagesDir, entry), "pages"))) return true;
   }
   return false;
@@ -85,7 +95,11 @@ function hasEdgeAppRoute(appDir: string, fileMatcher: ValidFileMatcher): boolean
   for (const entry of entries) {
     const dir = path.dirname(entry);
     if (fileMatcher.isAppLayoutFile(entry)) {
-      layoutRuntimes.set(dir, readStaticRuntime(path.join(appDir, entry), "app"));
+      if (layoutRuntimes.has(dir)) continue;
+      // The layout the route graph uses: the first in \`pageExtensions\` order,
+      // whatever order the directory lists them in.
+      const layout = findFileWithExts(path.join(appDir, dir), "layout", fileMatcher);
+      layoutRuntimes.set(dir, layout === null ? null : readStaticRuntime(layout, "app"));
     } else if (fileMatcher.isAppRouterRoute(entry)) {
       if (isEdgeRuntime(readStaticRuntime(path.join(appDir, entry), "app"))) return true;
     } else if (fileMatcher.isAppRouterPage(entry)) {

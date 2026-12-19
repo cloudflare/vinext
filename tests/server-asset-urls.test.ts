@@ -138,6 +138,50 @@ describe("vinext:server-asset-urls global constructors", () => {
   });
 });
 
+// The `?vinext-server-asset` query is public: a module can write it after any
+// path. Only the files the transform itself resolved become asset modules.
+describe("vinext:server-asset-urls asset modules", () => {
+  const ASSET_FILE = path.join(FIXTURE_DIR, "src/text-file.txt");
+
+  function hooks() {
+    const plugin: Plugin = createServerAssetUrlsPlugin({
+      fetchCacheModule: "/fetch-cache.js",
+      hasEdgeRuntimeRoutes: () => true,
+    });
+    const context = {
+      resolve: async () => null,
+      environment: undefined,
+      addWatchFile: () => {},
+      error: (message: string) => {
+        throw new Error(message);
+      },
+    };
+    return {
+      transform: (code: string) => unwrapHook(plugin.transform).call(context, code, MODULE_ID),
+      resolveId: (source: string) => unwrapHook(plugin.resolveId).call(context, source, MODULE_ID),
+      load: (id: string) => unwrapHook(plugin.load).call(context, id),
+    };
+  }
+
+  it("serves a file the transform referenced", async () => {
+    const plugin = hooks();
+    await plugin.transform(`export const url = ${ASSET_EXPRESSION};\n`);
+    const id = plugin.resolveId(`${ASSET_FILE}?vinext-server-asset`);
+    expect(id).toBe(`\0vinext-server-asset:${ASSET_FILE}`);
+    expect(plugin.load(id).code).toContain(fs.readFileSync(ASSET_FILE).toString("base64"));
+  });
+
+  it("refuses a file a module names with the query itself", async () => {
+    const plugin = hooks();
+    await plugin.transform(`export const url = ${ASSET_EXPRESSION};\n`);
+    const other = path.join(FIXTURE_DIR, "package.json");
+    expect(plugin.resolveId(`${other}?vinext-server-asset`)).toBeNull();
+    expect(plugin.resolveId("/etc/passwd?vinext-server-asset")).toBeNull();
+    expect(plugin.load(`\0vinext-server-asset:${other}`)).toBeNull();
+    expect(plugin.load("\0vinext-server-asset:/etc/passwd")).toBeNull();
+  });
+});
+
 describe("vinext:server-asset-urls edge gate", () => {
   function appliesTo(hasEdge: boolean, consumer: "server" | "client"): boolean {
     let scans = 0;
@@ -239,6 +283,7 @@ describe("edge runtime detection", () => {
     ["app-layout-page", true, "an edge nested layout over a page"],
     ["app-page-override", false, 'an edge layout over a page with runtime = "nodejs"'],
     ["pages-node-only-entries", false, "edge _app, _document, _error, 404 and 500"],
+    ["pages-node-only-index-entries", false, "edge _app/index and 404/index"],
   ])("tests/fixtures/edge-runtime-scan/%s → %s (%s)", (name, expected) => {
     const appRoot = path.resolve(import.meta.dirname, "fixtures/edge-runtime-scan", name);
     const dir = (sub: string) =>
@@ -252,6 +297,29 @@ describe("edge runtime detection", () => {
       }),
     ).toBe(expected);
   });
+
+  // A segment with a layout in two page extensions uses the first in
+  // `pageExtensions` order, as the route graph does (`findFileWithExts`),
+  // whatever order the directory lists them in.
+  it.each([
+    [["js", "tsx"], false, "layout.js, without a runtime"],
+    [["tsx", "js"], true, 'layout.tsx, with runtime = "edge"'],
+  ])(
+    "tests/fixtures/edge-runtime-scan/app-layout-extension-order with pageExtensions %j → %s (%s)",
+    (pageExtensions, expected) => {
+      expect(
+        hasEdgeRuntimeRoutes({
+          pagesDir: null,
+          appDir: path.resolve(
+            import.meta.dirname,
+            "fixtures/edge-runtime-scan/app-layout-extension-order/app",
+          ),
+          middlewarePath: null,
+          fileMatcher: createValidFileMatcher(pageExtensions),
+        }),
+      ).toBe(expected);
+    },
+  );
 
   // Without a runtime config, a middleware file is edge code; a proxy file,
   // which always runs on Node.js, is not.
