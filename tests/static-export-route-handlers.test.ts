@@ -97,9 +97,9 @@ describe("static export: Route Handlers", () => {
   // keys prerendered routes by that decoded pathname, keeping the last params.
   it("renders a handler file shared by two params once, with the last", async () => {
     expect(JSON.parse(await read("api/collapsed/%252F"))).toEqual({ id: "%252F" });
-    expect(
-      result?.routes.filter((entry) => entry.route === "/api/collapsed/:id"),
-    ).toMatchObject([{ status: "rendered", path: "/api/collapsed/%25252F" }]);
+    expect(result?.routes.filter((entry) => entry.route === "/api/collapsed/:id")).toMatchObject([
+      { status: "rendered", path: "/api/collapsed/%25252F" },
+    ]);
   });
 
   it("writes the empty body of a handler that returns Response.error()", async () => {
