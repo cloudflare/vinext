@@ -8180,7 +8180,10 @@ describe('"use cache" runtime', () => {
     },
   );
 
-  it("serves stale nested values to a background regeneration", async () => {
+  // Like Next.js (vercel/next.js#96731, `willConsumerServerCache`): the outer
+  // regeneration persists what it consumes, so it regenerates a stale inner
+  // entry first instead of storing the stale value.
+  it("regenerates stale nested values first in a background regeneration", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
     const { cacheLife, setCacheHandler, MemoryCacheHandler } =
@@ -8225,10 +8228,10 @@ describe('"use cache" runtime', () => {
       for (let settled = 0; settled < waitUntil.length; settled = waitUntil.length) {
         await Promise.all(waitUntil);
       }
-      // Like Next.js, the outer regeneration used the stale inner value while the inner
-      // value regenerated in its own background task.
+      // The request itself got the stale outer value, but the outer regeneration waited
+      // for the inner value to regenerate rather than storing the stale one.
       expect(innerCount).toBe(2);
-      await expect(request()).resolves.toBe("outer-2:inner-1");
+      await expect(request()).resolves.toBe("outer-2:inner-2");
     } finally {
       vi.useRealTimers();
     }

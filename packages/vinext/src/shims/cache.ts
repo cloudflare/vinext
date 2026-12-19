@@ -786,8 +786,8 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
     // fresh result is still stored.
     if (!isDraftMode && !isNestedUnstableCacheCall() && !_isOnDemandRevalidate()) {
       // Try to get from cache. Stale entries are usable in normal App Router
-      // requests, but foreground-refresh inside revalidation scopes so the
-      // regenerated page/route stores fresh data.
+      // requests, but foreground-refresh inside revalidation scopes and inside
+      // an enclosing "use cache", so what stores the result stores fresh data.
       const softTags = getCurrentFetchSoftTags();
       const existing = _hasPendingRevalidatedTag([...tags, ...softTags])
         ? null
