@@ -183,6 +183,28 @@ describe("App Router prefetch segment config", () => {
     expect(autoPage!.prefetchHints & PREFETCH_DISABLED).toBe(0);
   });
 
+  // A route group is its own loader-tree segment, so a force-disabled group
+  // layout above a slot's root page (`@modal/(g)/page.tsx`) gets its own node.
+  it("marks a force-disabled route group layout in a slot", async () => {
+    const baseUrl = await start(VALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/grouped-slot`, {
+      headers: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/_tree",
+      },
+    });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    const { tree } = JSON.parse(text.slice(text.indexOf(":") + 1)) as { tree: TreePrefetch };
+
+    const group = tree.slots?.children?.slots?.modal?.slots?.children;
+    expect(group?.name).toBe("(g)");
+    expect(group!.prefetchHints & PREFETCH_DISABLED).toBe(PREFETCH_DISABLED);
+    expect(group?.slots?.children?.name).toBe("__PAGE__");
+  });
+
   it("rejects prefetch without cacheComponents", async () => {
     const baseUrl = await start(VALID_FIXTURE_DIR, false);
 
@@ -351,7 +373,7 @@ describe("App Router prefetch segment config", () => {
     });
     try {
       await expect(builder.buildApp()).rejects.toThrow(
-        /Route "\/(auto\/page|partial\/page|disabled\/inner\/page)" cannot use `export const prefetch = \.\.\.` without enabling `cacheComponents`\./,
+        /Route "\/(auto\/page|partial\/page|disabled\/inner\/page|grouped-slot\/@modal\/\(g\)\/page)" cannot use `export const prefetch = \.\.\.` without enabling `cacheComponents`\./,
       );
     } finally {
       await fs.rm(root, { recursive: true, force: true });

@@ -246,6 +246,37 @@ describe("App Router route tree prefetch", () => {
     expect(ownPage.tree.slots?.modal?.slots?.children?.prefetchHints ?? 0).toBe(PrefetchDisabled);
   });
 
+  // `@modal/(g)/layout.tsx` with `prefetch = "force-disabled"` above the
+  // slot's root page `@modal/(g)/page.tsx`: the slot's routeSegments are `[]`,
+  // but the group is a loader-tree segment, and its layout sits at position 1.
+  it("marks a force-disabled route group layout above a slot's root page", async () => {
+    const data = await readTree(
+      await routeTreeResponse({
+        layoutTreePositions: [0],
+        layouts: [smallModule],
+        page: smallModule,
+        routeSegments: [],
+        slots: {
+          modal: {
+            configLayouts: [prefetchDisabledModule],
+            configLayoutTreePositions: [1],
+            name: "modal",
+            page: smallModule,
+            pageDirectorySegments: ["(g)"],
+            routeSegments: [],
+          },
+        },
+      }),
+    );
+
+    const group = data.tree.slots?.modal?.slots?.children;
+    expect(group?.name).toBe("(g)");
+    expect(group!.prefetchHints & PrefetchDisabled).toBe(PrefetchDisabled);
+    const page = group?.slots?.children;
+    expect(page?.name).toBe("__PAGE__");
+    expect(page!.prefetchHints & PrefetchDisabled).toBe(0);
+  });
+
   it("ignores prefetch values that don't disable prefetching", async () => {
     const data = await readTree(
       await routeTreeResponse({

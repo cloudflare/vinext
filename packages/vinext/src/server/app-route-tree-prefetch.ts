@@ -42,6 +42,11 @@ type AppRouteTreePrefetchSlot = {
   layoutIndex?: number;
   name: string;
   page?: unknown;
+  /**
+   * The folders from the slot root to its active page, route groups and
+   * `@children` included: the coordinates of configLayoutTreePositions.
+   */
+  pageDirectorySegments?: readonly string[] | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -252,7 +257,15 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
       slot.configLayouts,
       slot.configLayoutTreePositions,
     );
-    const slotRouteSegments = slot.routeSegments ?? [];
+    // Each route group is its own loader-tree segment, even where the slot's
+    // routeSegments leave it out (a root page inside a group), so the slot's
+    // layouts are placed by its page's folders.
+    const slotRouteSegments =
+      slot.pageDirectorySegments?.map((segment) =>
+        segment === "@children" ? SLOT_SEGMENT : segment,
+      ) ??
+      slot.routeSegments ??
+      [];
     for (const [index, segment] of slotRouteSegments.entries()) {
       const position = index + 1;
       const child = createNode(segment, slotConfigLayoutsByPosition.get(position));
