@@ -79,30 +79,61 @@ export function createFontCssStore(): FontCssStore {
  * leaves client references in the RSC graph.
  */
 export function canUseFontCssModule(environmentName: string | undefined, code: string): boolean {
-  return environmentName === "rsc" && !startsWithUseClient(code);
+  return environmentName === "rsc" && !hasUseClientDirective(code);
 }
 
-// Whether `code` opens with a `"use client"` directive after whitespace and
-// comments. A scan rather than a regex: a lazy comment alternative inside a
-// repeated group backtracks exponentially on inputs like `/*` + `*//*`….
-function startsWithUseClient(code: string): boolean {
-  let index = 0;
+// The index after the whitespace and comments at `index`, and whether they
+// held a line break, or null in an unterminated comment.
+function skipTrivia(code: string, index: number): { index: number; newline: boolean } | null {
+  let newline = false;
   while (index < code.length) {
-    if (/\s/.test(code[index] ?? "")) {
+    const char = code[index] ?? "";
+    if (/\s/.test(char)) {
+      if (char === "\n" || char === "\r") newline = true;
       index++;
     } else if (code.startsWith("//", index)) {
       const end = code.indexOf("\n", index + 2);
-      if (end === -1) return false;
-      index = end + 1;
+      if (end === -1) return { index: code.length, newline };
+      index = end;
     } else if (code.startsWith("/*", index)) {
       const end = code.indexOf("*/", index + 2);
-      if (end === -1) return false;
+      if (end === -1) return null;
+      if (/[\n\r]/.test(code.slice(index, end))) newline = true;
       index = end + 2;
     } else {
       break;
     }
   }
-  return code.startsWith('"use client"', index) || code.startsWith("'use client'", index);
+  return { index, newline };
+}
+
+// Whether `code`'s directive prologue holds a `"use client"` directive, as
+// @vitejs/plugin-rsc reads every directive of a module (`"use strict";
+// "use client";` included). A scan rather than a regex: a lazy comment
+// alternative inside a repeated group backtracks exponentially on inputs like
+// `/*` + `*//*`….
+function hasUseClientDirective(code: string): boolean {
+  let trivia = skipTrivia(code, 0);
+  while (trivia) {
+    const quote = code[trivia.index];
+    if (quote !== '"' && quote !== "'") return false;
+    // The string literal, up to its closing quote.
+    let end = trivia.index + 1;
+    while (end < code.length && code[end] !== quote && code[end] !== "\n") {
+      end += code[end] === "\\" ? 2 : 1;
+    }
+    if (code[end] !== quote) return false;
+    const value = code.slice(trivia.index + 1, end);
+    // A directive is a statement of the literal alone: `;`, a line break or
+    // the end of the module ends it.
+    const after = skipTrivia(code, end + 1);
+    if (!after) return false;
+    const terminated = code[after.index] === ";" || after.newline || after.index >= code.length;
+    if (!terminated) return false;
+    if (value === "use client") return true;
+    trivia = skipTrivia(code, code[after.index] === ";" ? after.index + 1 : after.index);
+  }
+  return false;
 }
 
 /** The owner file a module id stands for. */

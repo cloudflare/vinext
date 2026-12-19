@@ -279,6 +279,21 @@ describe("canUseFontCssModule", () => {
     expect(canUseFontCssModule("rsc", "\n// note\n/* a\n * b */ 'use client'\n")).toBe(false);
   });
 
+  it('rejects a "use client" directive after other directives', () => {
+    // @vitejs/plugin-rsc reads every directive of the prologue.
+    expect(canUseFontCssModule("rsc", '"use strict"; "use client";')).toBe(false);
+    expect(canUseFontCssModule("rsc", "'use strict'\n// note\n\"use client\"\nexport {};")).toBe(
+      false,
+    );
+    expect(canUseFontCssModule("rsc", '"use strict"; /* a */ "use client"')).toBe(false);
+  });
+
+  it('accepts "use client" outside the directive prologue', () => {
+    expect(canUseFontCssModule("rsc", '"use strict"; const a = "use client";')).toBe(true);
+    expect(canUseFontCssModule("rsc", '"use client" + suffix;')).toBe(true);
+    expect(canUseFontCssModule("rsc", '"a\\"b"; "use client";')).toBe(false);
+  });
+
   it("scans an unterminated comment run in linear time", () => {
     const code = `/*${"*//*".repeat(50_000)}`;
     const start = performance.now();
