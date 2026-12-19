@@ -193,9 +193,9 @@ describe("static export: a Route Handler that throws", () => {
       (rejection: unknown) => rejection,
     );
     expect(error).toBeInstanceOf(Error);
-    // A thrown error, and a body the handler already read from, which
-    // Next.js's `response.blob()` rejects.
-    for (const route of ["/api/throws", "/api/disturbed"]) {
+    // A thrown error, a body the handler already read from, which Next.js's
+    // `response.blob()` rejects, and a module that throws while it loads.
+    for (const route of ["/api/throws", "/api/disturbed", "/api/throws-at-load"]) {
       expect((error as Error).message).toContain(route);
       await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
     }
