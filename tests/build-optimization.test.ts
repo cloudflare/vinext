@@ -32,7 +32,10 @@ import {
   isRscFrameworkModule,
   createClientCodeSplittingConfig,
 } from "../packages/vinext/src/build/client-build-config.js";
-import { usesStylesheetChunks } from "../packages/vinext/src/plugins/stylesheet-chunks.js";
+import {
+  createStylesheetChunksPlugin,
+  usesStylesheetChunks,
+} from "../packages/vinext/src/plugins/stylesheet-chunks.js";
 import {
   computeDynamicImportPreloads,
   computeLazyChunks,
@@ -6851,6 +6854,44 @@ describe("usesStylesheetChunks", () => {
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("createStylesheetChunksPlugin", () => {
+  type Hooks = {
+    onLog: (level: string, log: { code?: string; message: string }) => boolean | void;
+    generateBundle: { handler: (options: unknown, bundle: Record<string, unknown>) => void };
+  };
+
+  function runBuild(plugin: Hooks, environmentName: string, bundle: Record<string, unknown>) {
+    const context = {
+      environment: {
+        name: environmentName,
+        config: { build: { rolldownOptions: { output: [createRscFrameworkChunkOutputConfig()] } } },
+      },
+      getModuleInfo: () => null,
+    };
+    plugin.generateBundle.handler.call(context, {}, bundle);
+  }
+
+  const conflict = (fileName: string) => ({
+    code: "FILE_NAME_CONFLICT",
+    message: `[FILE_NAME_CONFLICT] The emitted file ${fileName} overwrites a previously emitted file of the same name.`,
+  });
+
+  it("drops a conflict warning only for a stylesheet whose copies match when they conflict", () => {
+    const plugin = createStylesheetChunksPlugin() as unknown as Hooks;
+    const fileName = "_next/static/css/abc.css";
+    runBuild(plugin, "rsc", { [fileName]: { type: "asset", source: ".a{color:red}" } });
+    const clientAsset = { type: "asset", source: ".a{color:red}" };
+    runBuild(plugin, "client", { [fileName]: clientAsset });
+    expect(plugin.onLog("warn", conflict(fileName))).toBe(false);
+
+    // A later hook changed the client copy: the overwrite now loses it.
+    clientAsset.source = ".a{color:red}/* client */";
+    expect(plugin.onLog("warn", conflict(fileName))).toBeUndefined();
+    // Other files' conflicts are left alone.
+    expect(plugin.onLog("warn", conflict("_next/static/chunks/x.js"))).toBeUndefined();
   });
 });
 

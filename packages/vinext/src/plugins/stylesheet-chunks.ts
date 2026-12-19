@@ -1,4 +1,4 @@
-import type { Plugin } from "vite";
+import type { Plugin, Rolldown } from "vite";
 import { isEmittedStylesheet, stylesheetChunkName } from "../build/client-build-config.js";
 
 type BundleChunk = {
@@ -6,6 +6,7 @@ type BundleChunk = {
   isEntry: boolean;
   imports: string[];
   dynamicImports: string[];
+  facadeModuleId: string | null;
   moduleIds: string[];
   viteMetadata?: { importedCss: Set<string> };
 };
@@ -42,8 +43,14 @@ function stylesheetExecutionOrder(
     for (const dependency of importedIds(moduleId)) visit(dependency);
     if (isEmittedStylesheet(moduleId)) order.set(moduleId, order.size);
   };
-  // Walk from the modules nothing else in the chunk imports, so a stylesheet
-  // is numbered where its importer runs it, not where the chunk lists it.
+  // Walk from where the chunk starts running, so a stylesheet is numbered
+  // where its importer runs it, not where the chunk lists it: its entry module
+  // first (which a module in an import cycle may also import), then the
+  // modules nothing else in the chunk imports. Stylesheets only a cycle with no
+  // entry here reaches stay unnumbered, in Rolldown's order.
+  if (chunk.facadeModuleId && chunkModules.has(chunk.facadeModuleId)) {
+    visit(chunk.facadeModuleId);
+  }
   const imported = new Set<string>();
   for (const moduleId of chunk.moduleIds) {
     for (const dependency of importedIds(moduleId)) imported.add(dependency);
@@ -51,8 +58,6 @@ function stylesheetExecutionOrder(
   for (const moduleId of chunk.moduleIds) {
     if (!imported.has(moduleId)) visit(moduleId);
   }
-  // Modules only a cycle reaches.
-  for (const moduleId of chunk.moduleIds) visit(moduleId);
   return order;
 }
 
@@ -99,7 +104,8 @@ function orderStylesheets(
       }
       return { css: cssOf.get(file) ?? [], position };
     });
-    placed.sort((a, b) => a.position - b.position);
+    // Unnumbered ones keep the chunk's import order (the sort is stable).
+    placed.sort((a, b) => (a.position === b.position ? 0 : a.position < b.position ? -1 : 1));
     // The chunk's own CSS (stylesheets the group doesn't split, such as
     // virtual ones) is a single file. A stylesheet the chunk runs before any
     // of its own goes ahead of it, and one it runs after them goes after it.
@@ -173,10 +179,10 @@ function sameSource(a: string | Uint8Array, b: string | Uint8Array): boolean {
  * warning is dropped for those files only.
  */
 export function createStylesheetChunksPlugin(): Plugin {
-  // The stylesheets the RSC build's chunks link, which plugin-rsc copies.
-  let rscStylesheets = new Map<string, string | Uint8Array>();
-  // The client build's stylesheets whose RSC copy has the same contents.
-  let identicalCopies = new Set<string>();
+  // Each build's bundle, read when plugin-rsc's copy conflicts, so the
+  // comparison sees both stylesheets as every other hook left them.
+  let rscBundle: Rolldown.OutputBundle | undefined;
+  let clientBundle: Rolldown.OutputBundle | undefined;
   return {
     name: "vinext:stylesheet-chunks",
     apply: "build",
@@ -184,11 +190,17 @@ export function createStylesheetChunksPlugin(): Plugin {
       return environment.name === "rsc" || environment.name === "client";
     },
     onLog(_level, log) {
-      if (log.code !== "FILE_NAME_CONFLICT") return;
-      for (const fileName of identicalCopies) {
-        if (log.message.includes(`"${fileName}"`) || log.message.includes(` ${fileName} `)) {
-          return false;
-        }
+      if (log.code !== "FILE_NAME_CONFLICT" || !rscBundle || !clientBundle) return;
+      const fileName = /The emitted file (\S+) overwrites/.exec(log.message)?.[1];
+      if (!fileName || !fileName.endsWith(".css")) return;
+      const rscAsset = rscBundle[fileName];
+      const clientAsset = clientBundle[fileName];
+      if (
+        rscAsset?.type === "asset" &&
+        clientAsset?.type === "asset" &&
+        sameSource(rscAsset.source, clientAsset.source)
+      ) {
+        return false;
       }
     },
     generateBundle: {
@@ -198,26 +210,8 @@ export function createStylesheetChunksPlugin(): Plugin {
         // however the App Router was found.
         if (!usesStylesheetChunks(this.environment.config.build.rolldownOptions.output)) return;
         orderStylesheets(bundle, (moduleId) => this.getModuleInfo(moduleId)?.importedIds ?? []);
-
-        if (this.environment.name === "rsc") {
-          rscStylesheets = new Map();
-          for (const output of Object.values(bundle)) {
-            if (output.type !== "chunk") continue;
-            for (const fileName of output.viteMetadata?.importedCss ?? []) {
-              const asset = bundle[fileName];
-              if (asset?.type === "asset") rscStylesheets.set(fileName, asset.source);
-            }
-          }
-          return;
-        }
-
-        identicalCopies = new Set();
-        for (const [fileName, rscSource] of rscStylesheets) {
-          const asset = bundle[fileName];
-          if (asset?.type === "asset" && sameSource(asset.source, rscSource)) {
-            identicalCopies.add(fileName);
-          }
-        }
+        if (this.environment.name === "rsc") rscBundle = bundle;
+        else clientBundle = bundle;
       },
     },
   };

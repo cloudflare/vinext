@@ -254,6 +254,14 @@ test.describe("next-dynamic-css (vinext)", () => {
     await expect(page.locator("#j-server")).toHaveCSS("background-color", "rgb(0, 128, 0)");
   });
 
+  test("keeps the order of stylesheets imported in a cycle", async ({ page }) => {
+    // k-a (the next/dynamic target) imports k-b, which imports k-a back, and
+    // then its own k-a.css: k-b.css runs first, so k-a.css wins.
+    await page.goto(`${baseUrl}/k`);
+    await expect(page.locator("#k")).toHaveText("Hello K");
+    await expect(page.locator("#k")).toHaveCSS("color", "rgb(0, 128, 0)");
+  });
+
   test("requests no missing assets", async ({ page }) => {
     const failed: string[] = [];
     page.on("response", (response) => {
