@@ -88,6 +88,15 @@ type ReactRefreshWindow = Window &
 // instances we've reported and skip them in the global handlers.
 const reportedErrors = new WeakSet<object>();
 
+// Errors first reported as console errors. React's caught and uncaught
+// callbacks skip them, so a logged Error that React later catches stays the
+// one Console Error entry, as Next.js's overlay keeps it.
+const consoleReportedErrors = new WeakSet<object>();
+
+function wasReportedAsConsoleError(error: unknown): boolean {
+  return !!error && typeof error === "object" && consoleReportedErrors.has(error);
+}
+
 function rememberReported(error: unknown): void {
   if (error && typeof error === "object") reportedErrors.add(error);
 }
@@ -160,6 +169,13 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   // The same Error already reported through a React callback or a global
   // event stays one entry.
   if (alreadyReported(maybeError)) return;
+  // A logged Error is reported here first. As in Next.js, where
+  // createConsoleError marks the same object and the overlay drops a later
+  // report of it, its later throw or rejection adds no second entry.
+  if (maybeError && typeof maybeError === "object") {
+    rememberReported(maybeError);
+    consoleReportedErrors.add(maybeError);
+  }
 
   // A log React replays from the server names its environment ("Server").
   const { environmentName } = parseConsoleArgs(args);
@@ -167,6 +183,9 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   // anything else as the formatted console message.
   let error: Error;
   let ownStack: string | undefined;
+  // Next.js's mergeErrorEvent compares the message with the "[ Server ] "
+  // prefix still on it, so the same text from two environments stays apart.
+  let keyMessage: string | undefined;
   if (maybeError instanceof Error) {
     error = maybeError;
     ownStack = maybeError.stack;
@@ -175,7 +194,8 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
     error.name = String(maybeError.name);
     ownStack = typeof maybeError.stack === "string" ? maybeError.stack : undefined;
   } else {
-    error = new Error(stripEnvironmentPrefix(formatConsoleArgs(args), environmentName));
+    keyMessage = formatConsoleArgs(args);
+    error = new Error(stripEnvironmentPrefix(keyMessage, environmentName));
     ownStack = error.stack;
   }
   // React's owner is only set while console.error runs, so read it now.
@@ -184,16 +204,18 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
     { name: error.name, message: error.message, stack: ownStack },
     ownerStack,
   );
-  const dedupeKey = createConsoleErrorDedupeKey(error, ownStack, ownerStack);
+  const dedupeKey = createConsoleErrorDedupeKey(
+    { name: error.name, message: keyMessage ?? error.message },
+    ownStack,
+    ownerStack,
+  );
   // Like Next.js's handleConsoleError, report from a microtask: React may be
   // rendering, and the overlay must not update its store synchronously then.
   queueMicrotask(() => {
-    if (alreadyReported(maybeError)) return;
     reportDevError(error, {
       source: "console-error",
       stack,
       expand: false,
-      remember: false,
       environmentName: environmentName ?? undefined,
       dedupeKey,
     });
@@ -399,17 +421,13 @@ function reportDevError(
     stack?: string;
     // False to leave a minimized or closed overlay minimized.
     expand?: boolean;
-    // False to keep the error reportable by the other channels. A console
-    // error is reported first, and a later throw of the same Error still
-    // shows under its own label.
-    remember?: boolean;
     environmentName?: string;
     dedupeKey?: string;
   },
 ): void {
   if (typeof window === "undefined") return;
 
-  if (options.remember !== false) rememberReported(error);
+  rememberReported(error);
 
   const message =
     error instanceof Error
@@ -469,6 +487,7 @@ export function devOnCaughtError(
   if (errorInfo?.componentStack) {
     logToConsole("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
+  if (wasReportedAsConsoleError(error)) return;
   reportDevError(error, { source: "caught", componentStack: errorInfo?.componentStack });
 }
 
@@ -487,6 +506,7 @@ export function devOnUncaughtError(
   if (errorInfo?.componentStack) {
     logToConsole("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
+  if (wasReportedAsConsoleError(error)) return;
   reportDevError(error, { source: "uncaught", componentStack: errorInfo?.componentStack });
 }
 
@@ -1060,7 +1080,7 @@ type ClipboardStackFrame = {
   ignored?: boolean;
 };
 type ClipboardErrorInfo = Pick<ReportedError, "source" | "message"> &
-  Partial<Pick<ReportedError, "projectRoot" | "codeFrame" | "componentStack" | "environmentName">>;
+  Partial<Pick<ReportedError, "projectRoot" | "codeFrame" | "componentStack">>;
 
 const V8_PAREN_FRAME = /^(.*?)\s*\((.+):(\d+):(\d+)\)$/;
 const V8_BARE_FRAME = /^(.+):(\d+):(\d+)$/;
@@ -1226,8 +1246,8 @@ export function formatErrorInfoForClipboard(
 ): string {
   const sections = [
     `## Error Type\n\n${SOURCE_LABEL[error.source]}`,
-    // Next.js's generate-error-info prefixes the environment the same way.
-    `## Error Message\n\n${error.environmentName ? `[ ${error.environmentName} ] ` : ""}${error.message}`,
+    // Unprefixed, as Next.js's generate-error-info strips "[ <environment> ] ".
+    `## Error Message\n\n${error.message}`,
   ];
   const stackFrames = getClipboardStackFrames(frames);
 

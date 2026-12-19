@@ -2128,20 +2128,15 @@ function ReplayInitialDevServerErrors({ report }: { report: () => void }): null 
 
 async function main(): Promise<void> {
   if (!claimInitialAppRouterBootstrap()) return;
-  // Fetch the RouteManifest chunk alongside bootstrap and hydration rather than
-  // in the entry chunk. Navigations and prefetches wait for it before reading it.
-  void loadNavigationRuntimeRouteManifest();
-
-  if (hasServerActions) registerServerActionCallback();
-  installAppNavigationFailureListeners();
-  if (HAS_CLIENT_REWRITES) await preloadHybridClientRouteOwner();
 
   let devErrorOverlay: DevErrorOverlayModule | null = null;
   if (import.meta.env.DEV) {
     devErrorOverlay = await import("../client/dev-error-overlay.js");
     devErrorOverlay.installDevErrorOverlay();
-    // Before hydration, as Next.js's app-dev-overlay-setup does: React reports
-    // an attribute-only hydration mismatch through console.error alone.
+    // Before any other startup work and before hydration, as Next.js's
+    // app-dev-overlay-setup runs first: startup work can log through
+    // console.error (a failed route manifest load), and React reports an
+    // attribute-only hydration mismatch through console.error alone.
     devErrorOverlay.interceptDevConsoleErrors();
     devErrorOverlay.installViteHmrErrorHandler(import.meta.hot);
     // Rendering the error document clears the body the overlay mounts in, so
@@ -2150,6 +2145,14 @@ async function main(): Promise<void> {
       devErrorOverlay.reportInitialDevServerErrors();
     }
   }
+
+  // Fetch the RouteManifest chunk alongside bootstrap and hydration rather than
+  // in the entry chunk. Navigations and prefetches wait for it before reading it.
+  void loadNavigationRuntimeRouteManifest();
+
+  if (hasServerActions) registerServerActionCallback();
+  installAppNavigationFailureListeners();
+  if (HAS_CLIENT_REWRITES) await preloadHybridClientRouteOwner();
 
   const initialRscBootstrap = getNavigationRuntime()?.bootstrap.rsc;
   const rscStream = await readInitialRscStream();

@@ -405,6 +405,37 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-message")).toHaveText("rsc console boom");
   });
 
+  test("keeps a logged Error that is then thrown as one Console Error", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-then-throw");
+    // The throw reached window.onerror too...
+    await expect.poll(() => pageErrors).toContain("logged then thrown");
+    // ...and the overlay still holds the one Console Error entry.
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText("logged then thrown");
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("surfaces a console.error logged during startup, before hydration", async ({ page }) => {
+    // The route manifest import starts as soon as the App Router boots; when
+    // it fails, the runtime logs it through console.error.
+    await page.route(/vinext-app-route-manifest/, (route) => route.abort());
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
+      "vinext-app-route-manifest",
+    );
+  });
+
   test("surfaces global script errors via window.onerror", async ({ page }) => {
     await page.goto(`${BASE}/dev-overlay-test`);
     await expect(page.getByTestId("dev-overlay-content")).toBeVisible();

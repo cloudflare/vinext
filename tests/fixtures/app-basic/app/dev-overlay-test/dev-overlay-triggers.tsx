@@ -49,6 +49,20 @@ export function DevOverlayTriggers() {
         Trigger console error
       </button>
       <button
+        data-testid="trigger-console-error-then-throw"
+        onClick={() => {
+          // The same Error logged, then thrown: one overlay entry, as in
+          // Next.js, where the later report of the logged object is dropped.
+          const error = new Error("logged then thrown");
+          console.error(error);
+          setTimeout(() => {
+            throw error;
+          }, 0);
+        }}
+      >
+        Trigger console error then throw
+      </button>
+      <button
         data-testid="trigger-resize-observer-loop"
         onClick={() => {
           const target = resizeLoopTarget.current;
