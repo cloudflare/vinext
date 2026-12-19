@@ -94,11 +94,6 @@ function defineAssetTests(getBaseUrl: () => string) {
     expect(body).toContain("Hello, from text-file.txt!");
   });
 
-  it("leaves a URL marked @vite-ignore as it was", async () => {
-    const res = await fetch(`${getBaseUrl()}/api/edge?handler=vite-ignore`);
-    expect(await res.text()).toBe("ignored");
-  });
-
   it("allows to fetch an asset whose URL has a query or a hash", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=query-and-hash`);
     const body = await res.text();
@@ -135,10 +130,12 @@ function defineAssetTests(getBaseUrl: () => string) {
 const SERVER_ASSET_URLS_KEY = Symbol.for("vinext.fetchCache.serverAssetUrls");
 const FETCH_PATCH_KEY = Symbol.for("vinext.fetchCache.patchInstalled");
 const ORIGINAL_FETCH_KEY = Symbol.for("vinext.fetchCache.originalFetch");
+const ORIGIN_FETCH_KEY = Symbol.for("vinext.fetchCache.originFetch");
 
 function resetServerAssetFetch(): void {
   const globals = globalThis as unknown as Record<PropertyKey, unknown>;
   (globals[SERVER_ASSET_URLS_KEY] as Map<string, unknown> | undefined)?.clear();
+  delete globals[ORIGIN_FETCH_KEY];
   if (globals[FETCH_PATCH_KEY]) {
     globalThis.fetch = globals[ORIGINAL_FETCH_KEY] as typeof fetch;
     delete globals[FETCH_PATCH_KEY];

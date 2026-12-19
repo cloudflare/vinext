@@ -4,9 +4,9 @@
 //
 // An edge API route that resolves a file with
 // `new URL("<path>", import.meta.url)` and fetches it at runtime. The
-// "script-file", "guessed-url", "vite-ignore", "query-and-hash", "own-binding",
-// "mdx-file" and "from-dependency-module" handlers are vinext's own additions. tests/server-asset-urls.test.ts checks
-// the directive above stays first.
+// "script-file", "guessed-url", "query-and-hash", "own-binding", "mdx-file" and
+// "from-dependency-module" handlers are vinext's own additions.
+// tests/server-asset-urls.test.ts checks the directive above stays first.
 import { fetchWorld } from "my-pkg/fetch-world.js";
 import { textFileUrl } from "../../src/asset-url.mdx";
 
@@ -48,22 +48,6 @@ const handlers = new Map([
         () => new Response("served"),
         () => new Response("refused"),
       );
-    },
-  ],
-  [
-    "vite-ignore",
-    async () => {
-      // `@vite-ignore` opts out of the rewrite, as in Vite's client transform.
-      // The rewritten URL always parses and carries the content hash; left as
-      // it was, it has no query, or throws where `import.meta.url` is no
-      // valid base (Workers).
-      let url;
-      try {
-        url = new URL(/* @vite-ignore */ "../../src/text-file.txt", import.meta.url);
-      } catch {
-        return new Response("ignored");
-      }
-      return new Response(url.search === "" ? "ignored" : "rewritten");
     },
   ],
   [

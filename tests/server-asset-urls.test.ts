@@ -1,19 +1,29 @@
 /**
- * Where `vinext:server-asset-urls` puts the asset imports it adds: after the
- * hashbang and the directive prologue (`"use client"`, `"use server"`), which
- * must stay at the top of the module, and ahead of the module's own code.
+ * `vinext:server-asset-urls` only runs in an app with a route or middleware
+ * Next.js compiles for the edge runtime, and puts the asset imports it adds
+ * after the hashbang and the directive prologue (`"use client"`,
+ * `"use server"`), which must stay at the top of the module, and ahead of the
+ * module's own code.
  *
  * Nothing at runtime shows a misplaced directive in the fixture route
  * (tests/pages-edge-blob-assets.test.ts covers the runtime behaviour), so this
  * checks the transform's output directly.
  */
+import fs from "node:fs";
 import path from "node:path";
 import type { Plugin } from "vite";
 import { parseAst } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import { createServerAssetUrlsPlugin } from "../packages/vinext/src/plugins/server-asset-urls.js";
+import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
+import {
+  hasEdgeRuntimeRoutes,
+  isEdgeRuntimeSource,
+} from "../packages/vinext/src/routing/edge-runtime-routes.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-edge-blob-assets");
+// A Pages and App Router app with no edge route or middleware.
+const NODE_ONLY_FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-build-outdir");
 const MODULE_ID = path.join(FIXTURE_DIR, "pages/api/edge.js");
 const ASSET_EXPRESSION = 'new URL("../../src/text-file.txt", import.meta.url)';
 const ASSET_IMPORT_RE =
@@ -24,7 +34,10 @@ function unwrapHook(hook: unknown): Function {
 }
 
 async function transform(code: string): Promise<string> {
-  const plugin: Plugin = createServerAssetUrlsPlugin({ fetchCacheModule: "/fetch-cache.js" });
+  const plugin: Plugin = createServerAssetUrlsPlugin({
+    fetchCacheModule: "/fetch-cache.js",
+    hasEdgeRuntimeRoutes: () => true,
+  });
   const result = await unwrapHook(plugin.transform).call(
     { resolve: async () => null, environment: undefined },
     code,
@@ -66,5 +79,103 @@ describe("vinext:server-asset-urls import placement", () => {
       await transform(`export const url = ${ASSET_EXPRESSION};\n"use client";\n`)
     ).split("\n");
     expect(lines[0]).toMatch(ASSET_IMPORT_RE);
+  });
+});
+
+describe("vinext:server-asset-urls edge gate", () => {
+  function appliesTo(hasEdge: boolean, consumer: "server" | "client"): boolean {
+    let scans = 0;
+    const plugin: Plugin = createServerAssetUrlsPlugin({
+      fetchCacheModule: "/fetch-cache.js",
+      hasEdgeRuntimeRoutes: () => {
+        scans++;
+        return hasEdge;
+      },
+    });
+    const applies = (environment: unknown) =>
+      (plugin.applyToEnvironment as (environment: unknown) => boolean)(environment);
+    const result = applies({ config: { consumer } });
+    // Every server environment shares one scan per resolved config.
+    applies({ config: { consumer } });
+    expect(scans).toBeLessThanOrEqual(1);
+    return result;
+  }
+
+  it("applies to server environments of an app with edge routes", () => {
+    expect(appliesTo(true, "server")).toBe(true);
+  });
+
+  it("does not apply at all in an app without edge routes", () => {
+    expect(appliesTo(false, "server")).toBe(false);
+  });
+
+  it("never applies to the client", () => {
+    expect(appliesTo(true, "client")).toBe(false);
+  });
+});
+
+// Next.js: `runDependingOnPageType` in build/entries.ts, from the runtime
+// build/analysis/get-page-static-info.ts reads.
+describe("edge runtime detection", () => {
+  it.each([
+    ["pages", 'export const config = { runtime: "edge" };', true],
+    ["pages", "export const config = { runtime: 'experimental-edge' };", true],
+    ["pages", 'export const runtime = "edge";', true],
+    [
+      "pages",
+      'export const runtime = "nodejs";\nexport const config = { runtime: "edge" };',
+      false,
+    ],
+    ["pages", 'export const config = { runtime: "nodejs" };', false],
+    ["pages", "export default function Page() {}", false],
+    ["app", 'export const runtime = "edge";', true],
+    ["app", 'export const config = { runtime: "edge" };', false],
+    ["middleware", "export function middleware() {}", true],
+    ["middleware", 'export const config = { runtime: "nodejs" };', false],
+    ["middleware", 'export const runtime = "nodejs";', false],
+  ] as const)("%s: %s → %s", (kind, code, expected) => {
+    expect(isEdgeRuntimeSource(code, kind)).toBe(expected);
+  });
+
+  const fileMatcher = createValidFileMatcher();
+
+  it("finds the edge API route of the fixture app", () => {
+    expect(
+      hasEdgeRuntimeRoutes({
+        pagesDir: path.join(FIXTURE_DIR, "pages"),
+        appDir: null,
+        middlewarePath: null,
+        fileMatcher,
+      }),
+    ).toBe(true);
+  });
+
+  it("finds none in an app without edge routes", () => {
+    expect(
+      hasEdgeRuntimeRoutes({
+        pagesDir: path.join(NODE_ONLY_FIXTURE_DIR, "pages"),
+        appDir: path.join(NODE_ONLY_FIXTURE_DIR, "app"),
+        middlewarePath: null,
+        fileMatcher,
+      }),
+    ).toBe(false);
+  });
+
+  // Without a runtime config, a middleware file is edge code; a proxy file,
+  // which always runs on Node.js, is not.
+  it("never counts a proxy file, which always runs on Node.js", () => {
+    const proxyPath = path.resolve(
+      import.meta.dirname,
+      "fixtures/app-prerender-proxy-redirect/proxy.ts",
+    );
+    expect(isEdgeRuntimeSource(fs.readFileSync(proxyPath, "utf8"), "middleware")).toBe(true);
+    expect(
+      hasEdgeRuntimeRoutes({
+        pagesDir: null,
+        appDir: null,
+        middlewarePath: proxyPath,
+        fileMatcher,
+      }),
+    ).toBe(false);
   });
 });

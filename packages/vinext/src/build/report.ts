@@ -250,6 +250,23 @@ export function extractExportConstString(code: string, name: string): string | n
   return extractStringFromConstInitializer(initializer);
 }
 
+/**
+ * Extracts the string value of `<key>` in `export const <name> = { <key>: "value" }`.
+ * Returns null if the export is absent, not an object literal, or the property
+ * is not a string literal.
+ */
+export function extractExportConstObjectString(
+  code: string,
+  name: string,
+  key: string,
+): string | null {
+  const initializer = findExportedConstInitializer(code, name);
+  if (initializer === null) return null;
+  const object = unwrapStaticExpression(initializer);
+  if (object.type !== "ObjectExpression") return null;
+  return extractStringFromConstInitializer(objectPropertyValue(object, key));
+}
+
 function extractExportConstStringFromProgram(program: Program, name: string): string | null {
   return extractStringFromConstInitializer(findExportedConstInitializerInProgram(program, name));
 }

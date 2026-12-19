@@ -314,6 +314,7 @@ import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
 import { createServerAssetUrlsPlugin } from "./plugins/server-asset-urls.js";
+import { hasEdgeRuntimeRoutes } from "./routing/edge-runtime-routes.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
 import { createUseCacheCallablePlugin } from "./plugins/use-cache-callable.js";
 import { generateRouteTypes } from "./typegen.js";
@@ -9563,12 +9564,19 @@ export const loadServerActionClient = ${
     createOgInlineFetchAssetsPlugin(),
     // Dedupe/copy @vercel/og binary WASM assets in the RSC output — see src/plugins/og-assets.ts
     createOgAssetsPlugin(),
-    // Serve `fetch(new URL("./asset", import.meta.url))` in server code — see
-    // src/plugins/server-asset-urls.ts
+    // Serve `fetch(new URL("./asset", import.meta.url))` in apps with edge
+    // routes — see src/plugins/server-asset-urls.ts
     // The asset modules import the shim by path: Vite's SSR dev
     // externalizes a bare import from a module whose id names node_modules.
     createServerAssetUrlsPlugin({
       fetchCacheModule: toSlash(resolveShimModulePath(_shimsDir, "fetch-cache")),
+      hasEdgeRuntimeRoutes: () =>
+        hasEdgeRuntimeRoutes({
+          pagesDir: hasPagesDir ? pagesDir : null,
+          appDir: hasAppDir ? appDir : null,
+          middlewarePath,
+          fileMatcher,
+        }),
     }),
     // Collect SSR/RSC bundle externals and write dist/server/vinext-externals.json.
     // Used by emitStandaloneOutput to determine which packages to copy into

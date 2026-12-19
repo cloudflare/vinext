@@ -10,8 +10,15 @@
  * a `file:` URL that no runtime's `fetch` can read, and that points at no file
  * once the module is bundled.
  *
- * For each such expression in a server module, dependencies included (as in
- * Next.js's edge compiler, whose rule covers every module), this plugin:
+ * Next.js applies this only in its edge compiler (`webpack-config.ts`, the
+ * `url` dependency rule under `isEdgeServer`), so the plugin only runs in an
+ * app that has edge code: a route or a middleware Next.js compiles for the edge
+ * runtime (routing/edge-runtime-routes.ts). An app with none pays nothing: no
+ * transform, no asset modules and no fetch wrapper. vinext compiles edge and
+ * Node.js routes into one server graph, where a module shared by both is
+ * transformed once, so in an app with edge code the plugin covers every server
+ * module, dependencies included (as Next.js's edge rule covers every module of
+ * an edge bundle). For each such expression, it:
  *   - resolves the file like Vite's client transform does: relative to the
  *     module, or as a package path (`"my-pkg/file.json"`);
  *   - imports a virtual module for the file, ahead of the module's own
@@ -21,11 +28,10 @@
  *   - rewrites the expression to the URL they are registered under: the
  *     file's `file:` URL with a hash of its content as the query.
  *
- * vinext runs edge and Node.js routes in one bundle, so this applies to every
- * server module. A Node.js route reading the URL with `fs` still reads the
- * source file: `fs` and `fileURLToPath` ignore the query. The content hash
- * keeps the URL as hard to guess as Next.js's hashed asset names, so a route
- * that fetches a caller-supplied URL can't be made to read a referenced file.
+ * A Node.js route reading the URL with `fs` still reads the source file: `fs`
+ * and `fileURLToPath` ignore the query. The content hash keeps the URL as hard
+ * to guess as Next.js's hashed asset names, so a route that fetches a
+ * caller-supplied URL can't be made to read a referenced file.
  *
  * A URL passed straight to `new Worker()` or `new SharedWorker()` is a worker
  * entry, not data, and is left alone. So are `@vercel/og`'s modules: its WASM
@@ -55,8 +61,6 @@ const SERVER_ASSET_PREFIX = "\0vinext-server-asset:";
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const SERVER_ASSET_ID_RE = /^\u0000vinext-server-asset:/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
-// The opt-out comment Vite's client transform honours (`hasViteIgnoreRE`).
-const VITE_IGNORE_RE = /\/\*\s*@vite-ignore\s*\*\//;
 
 type AssetReference = {
   start: number;
@@ -64,12 +68,25 @@ type AssetReference = {
   url: string;
 };
 
-export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string }): Plugin {
+export function createServerAssetUrlsPlugin(options: {
+  fetchCacheModule: string;
+  /** Whether the app has a route or middleware Next.js compiles for the edge runtime. */
+  hasEdgeRuntimeRoutes: () => boolean;
+}): Plugin {
+  // Decided once per resolved config, for every server environment. In dev,
+  // a route that becomes the app's first edge route takes effect on restart.
+  let enabled: boolean | undefined;
   return {
     name: "vinext:server-asset-urls",
 
+    configResolved() {
+      enabled = undefined;
+    },
+
     applyToEnvironment(environment) {
-      return environment.config.consumer === "server";
+      if (environment.config.consumer !== "server") return false;
+      enabled ??= options.hasEdgeRuntimeRoutes();
+      return enabled;
     },
 
     resolveId: {
@@ -132,7 +149,7 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
           return null;
         }
 
-        const references = collectAssetReferences(ast, code);
+        const references = collectAssetReferences(ast);
         if (references.length === 0) return null;
 
         const output = new MagicString(code);
@@ -188,20 +205,16 @@ function uniqueBindingPrefix(code: string): string {
 /**
  * Find every `new URL("<static string>", import.meta.url)` expression. Only the
  * direct form is matched, as in Vite's client transform. The URL argument of
- * `new Worker()` and `new SharedWorker()` is skipped, and so is a URL with an
- * `@vite-ignore` comment before it, which Vite's client transform leaves alone
- * too.
+ * `new Worker()` and `new SharedWorker()` is skipped.
  */
-function collectAssetReferences(ast: ESTree.Program, code: string): AssetReference[] {
+function collectAssetReferences(ast: ESTree.Program): AssetReference[] {
   const references: AssetReference[] = [];
   function visit(node: ESTree.Node): void {
     if (node.type === "NewExpression") {
       if (isIdentifierNamed(node.callee, "URL") && node.arguments.length === 2) {
         const url = staticStringValue(node.arguments[0]);
         if (url !== null && isImportMetaUrl(node.arguments[1])) {
-          if (!VITE_IGNORE_RE.test(code.slice(node.start, node.arguments[0].start))) {
-            references.push({ start: node.start, end: node.end, url });
-          }
+          references.push({ start: node.start, end: node.end, url });
           return;
         }
       }

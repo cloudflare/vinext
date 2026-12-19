@@ -144,57 +144,68 @@ describe("fetch cache shim", () => {
   // options, tags and dynamic-usage tracking still apply to an asset request.
   describe("registered server asset URLs", () => {
     const assetHref = "file:///app/src/asset.txt?vinext-asset=0123456789abcdef";
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const ORIGIN_FETCH_KEY = Symbol.for("vinext.fetchCache.originFetch");
 
-    beforeEach(() => {
-      registerServerAssetUrl(assetHref, Buffer.from("asset bytes").toString("base64"));
-    });
-
-    const assetUrls = () =>
-      (globalThis as unknown as Record<PropertyKey, unknown>)[
-        Symbol.for("vinext.fetchCache.serverAssetUrls")
-      ] as Map<string, unknown>;
-
-    afterEach(() => {
-      assetUrls().clear();
-    });
-
-    // Editing an asset in dev re-evaluates its module with a new content hash.
-    // The new registration replaces the old one, so the registry doesn't grow
-    // with every edit and the old URL stops serving the old bytes.
-    it("replaces an asset's earlier registration when its content changes", async () => {
-      const editedHref = "file:///app/src/asset.txt?vinext-asset=fedcba9876543210";
-      registerServerAssetUrl(editedHref, Buffer.from("edited bytes").toString("base64"));
-      expect(assetUrls().size).toBe(1);
-
-      const res = await fetch(new URL(editedHref));
-      expect(await res.text()).toBe("edited bytes");
-      expect(fetchMock).not.toHaveBeenCalled();
-
-      await fetch(new URL(assetHref));
+    // Only an app with edge routes has asset modules. Until one registers an
+    // asset, the patch sends requests straight to the runtime's fetch.
+    it("leaves the patch's origin fetch alone until an asset registers", async () => {
+      expect(globals[ORIGIN_FETCH_KEY]).toBeUndefined();
+      await fetch("https://api.example.com/data", { cache: "no-store" });
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
-    it("serves the asset's bytes without calling the runtime's fetch", async () => {
-      const res = await fetch(new URL(assetHref));
-      expect(res.status).toBe(200);
-      expect(await res.text()).toBe("asset bytes");
-      expect(fetchMock).not.toHaveBeenCalled();
-    });
-
-    it("marks dynamic usage for cache: no-store like an ordinary fetch", async () => {
-      const res = await fetch(new URL(assetHref), { cache: "no-store" });
-      expect(await res.text()).toBe("asset bytes");
-      expect(consumeDynamicUsage()).toBe(true);
-      expect(fetchMock).not.toHaveBeenCalled();
-    });
-
-    it("collects next.tags like an ordinary fetch", async () => {
-      const res = await fetch(new URL(assetHref), {
-        next: { revalidate: 60, tags: ["server-asset"] },
+    describe("once an asset registers", () => {
+      beforeEach(() => {
+        registerServerAssetUrl(assetHref, Buffer.from("asset bytes").toString("base64"));
       });
-      expect(await res.text()).toBe("asset bytes");
-      expect(getCollectedFetchTags()).toEqual(["server-asset"]);
-      expect(fetchMock).not.toHaveBeenCalled();
+
+      const assetUrls = () =>
+        globals[Symbol.for("vinext.fetchCache.serverAssetUrls")] as Map<string, unknown>;
+
+      afterEach(() => {
+        assetUrls().clear();
+        delete globals[ORIGIN_FETCH_KEY];
+      });
+
+      // Editing an asset in dev re-evaluates its module with a new content hash.
+      // The new registration replaces the old one, so the registry doesn't grow
+      // with every edit and the old URL stops serving the old bytes.
+      it("replaces an asset's earlier registration when its content changes", async () => {
+        const editedHref = "file:///app/src/asset.txt?vinext-asset=fedcba9876543210";
+        registerServerAssetUrl(editedHref, Buffer.from("edited bytes").toString("base64"));
+        expect(assetUrls().size).toBe(1);
+
+        const res = await fetch(new URL(editedHref));
+        expect(await res.text()).toBe("edited bytes");
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        await fetch(new URL(assetHref));
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+
+      it("serves the asset's bytes without calling the runtime's fetch", async () => {
+        const res = await fetch(new URL(assetHref));
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("asset bytes");
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
+
+      it("marks dynamic usage for cache: no-store like an ordinary fetch", async () => {
+        const res = await fetch(new URL(assetHref), { cache: "no-store" });
+        expect(await res.text()).toBe("asset bytes");
+        expect(consumeDynamicUsage()).toBe(true);
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
+
+      it("collects next.tags like an ordinary fetch", async () => {
+        const res = await fetch(new URL(assetHref), {
+          next: { revalidate: 60, tags: ["server-asset"] },
+        });
+        expect(await res.text()).toBe("asset bytes");
+        expect(getCollectedFetchTags()).toEqual(["server-asset"]);
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
     });
   });
 
