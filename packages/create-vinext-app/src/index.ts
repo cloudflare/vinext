@@ -515,6 +515,10 @@ async function promptForDirectory(options: PlatformPromptOptions, yes: boolean):
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export async function runCreateVinextAppCli(args: string[]): Promise<void> {
   const parsed = parseArgs(args);
   if (parsed.help) {
@@ -522,10 +526,10 @@ export async function runCreateVinextAppCli(args: string[]): Promise<void> {
     return;
   }
   if (parsed.version) {
-    const pkg = JSON.parse(
+    const pkg: unknown = JSON.parse(
       fs.readFileSync(new URL("../package.json", import.meta.url), "utf-8"),
-    ) as { version: string };
-    console.log(pkg.version);
+    );
+    console.log(isRecord(pkg) && typeof pkg.version === "string" ? pkg.version : undefined);
     return;
   }
 

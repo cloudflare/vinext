@@ -168,9 +168,14 @@ describe("unified Worker fetch handler", () => {
         logLevel: "silent",
       });
 
-      await expect(server.transformRequest(hostEntry)).resolves.toMatchObject({
-        code: expect.stringContaining("export { CacheMetadata }"),
+      // The App Router's Worker is its `rsc` environment; other environments
+      // (the browser, a Cloudflare auxiliary Worker) keep their own entry.
+      await expect(server.environments.rsc!.transformRequest(hostEntry)).resolves.toMatchObject({
+        // Vite SSR-transforms server environments' modules.
+        code: expect.stringContaining('__vite_ssr_exportName__("CacheMetadata"'),
       });
+      const clientEntry = await server.environments.client.transformRequest(hostEntry);
+      expect(clientEntry?.code).not.toContain("CacheMetadata");
       await expect(loadVirtualModuleCode(server, "virtual:vinext-worker-entry")).resolves.toBe(
         'export { default } from "vinext/server/app-router-entry";',
       );

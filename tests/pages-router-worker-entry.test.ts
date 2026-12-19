@@ -98,6 +98,8 @@ export function registerConfiguredCacheAdapters() {
 }
 
 describe("Pages Router production Worker readiness", () => {
+  // Each test starts a Vite server and loads the real Worker entry through
+  // ssrLoadModule, which can take longer than the 5s default on a loaded shard.
   it("answers authenticated staged readiness before routing or rendering", async () => {
     // No Next.js test port applies: this is a vinext Cloudflare deployment endpoint.
     const server = await createServer({
@@ -162,7 +164,7 @@ describe("Pages Router production Worker readiness", () => {
     } finally {
       await server.close();
     }
-  }, 30_000);
+  }, 60_000);
 
   it("finalizes completed-response admission around the whole single-stage Pages pipeline", async () => {
     const server = await createServer({
@@ -259,5 +261,5 @@ describe("Pages Router production Worker readiness", () => {
     } finally {
       await server.close();
     }
-  }, 30_000);
+  }, 60_000);
 });

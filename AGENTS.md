@@ -347,6 +347,15 @@ One deliberate exception to the rule above: **source files under `packages/vinex
 
 **Tests are the opposite:** keep building fixture **inputs** with native `node:path` (`mkdtemp`, `path.join`, `path.resolve`) so a Windows run feeds real backslash paths into the source and actually exercises the conversion. Only the **expectations** that compare against source output move to canonical form — wrap them with `toSlash(path.join(...))` (many test files define a local `canonical()` helper for this). Switching test inputs to pathslash would make Windows runs vacuous: both sides would be forward-slash by construction and a source regression that stops normalizing would pass silently.
 
+### Repository Lint Rules (`vinext/*`)
+
+`oxlint-plugins/vinext.ts` holds lint rules that keep known-bad patterns out of the codebase. `vite.config.ts` decides which files each one covers. When one fires, fix the code. If the pattern is genuinely needed, disable the rule on that line with `oxlint-disable-next-line` and a comment giving the reason.
+
+- `vinext/no-shell-true` (whole repository): no `shell: true` in `child_process` options. Pass the executable and an argument array.
+- `vinext/no-client-hooks-in-server-runtime` (`packages/vinext/src/server`, except the browser-only modules exempted in `vite.config.ts`: the `app-browser-*` modules and the helpers only they import): no client-only React hooks (`useState`, `useEffect`, `useRef`, `useTransition` and the like) in server runtime modules.
+- `vinext/no-json-parse-assertion` (`packages/*/src`): don't assert a type on `JSON.parse` output (`JSON.parse(text) as T`, `const value: T = JSON.parse(text)`). Parse into `unknown` and narrow it with type guards (`isUnknownRecord` from `utils/record.ts`, `typeof`, `Array.isArray`).
+- `vinext/no-silent-catch` (`packages/*/src`): a `catch` block that is empty, or holds only `return;`, needs a comment inside it saying why ignoring the error is safe. Otherwise handle, rethrow or log the error.
+
 ### Never Install With `--no-frozen-lockfile`
 
 **NEVER run installs with `--no-frozen-lockfile`** (e.g. `pnpm install --no-frozen-lockfile`) on your own. Installs are frozen by default, so updating the lockfile requires this flag — which is exactly why an agent must never run it unattended. Bypassing the frozen lockfile opens the door to supply chain attacks: a frozen lockfile pins exact, vetted dependency versions and integrity hashes, and unfreezing it can pull in unreviewed or tampered packages. If you genuinely believe the lockfile needs to change, stop and ask the user to run the install with `--no-frozen-lockfile` themselves; never run it yourself.

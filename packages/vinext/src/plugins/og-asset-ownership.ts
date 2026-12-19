@@ -32,7 +32,9 @@ async function findPackageRoot(
           ? currentDir
           : null;
       }
-    } catch {}
+    } catch {
+      // No readable package.json here; keep walking up.
+    }
 
     const parentDir = path.dirname(currentDir);
     if (parentDir === currentDir) return null;
@@ -166,7 +168,9 @@ export class OgAssetOwnership {
           this.dependencyPackageNames.set(packageName, getAliasedPackageName(value) ?? packageName);
         }
       }
-    } catch {}
+    } catch {
+      // A missing or invalid package.json declares no dependencies.
+    }
 
     this.stringAliasesByFirstCharacter.clear();
     this.regularExpressionAliases = [];
@@ -394,7 +398,9 @@ export class OgAssetOwnership {
           ) {
             return packageRoot;
           }
-        } catch {}
+        } catch {
+          // The alias target doesn't exist; it can't own the module.
+        }
         continue;
       }
 
@@ -418,7 +424,9 @@ export class OgAssetOwnership {
         ) {
           return packageRoot;
         }
-      } catch {}
+      } catch {
+        // The alias replacement doesn't exist; it can't own the module.
+      }
     }
 
     return null;

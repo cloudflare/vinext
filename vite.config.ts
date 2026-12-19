@@ -42,6 +42,8 @@ export default defineConfig({
       "tests/e2e/cloudflare-next-intl-example/**",
       "examples/**",
       "packages/types/next/upstream/**",
+      // Keeps an escaped identifier that formatting would rewrite.
+      "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
     ],
   },
   lint: {
@@ -63,6 +65,7 @@ export default defineConfig({
     jsPlugins: [
       "./oxlint-plugins/prefer-import-alias.ts",
       "./oxlint-plugins/prefer-shared-utils.ts",
+      "./oxlint-plugins/vinext.ts",
     ],
     rules: {
       "@typescript-eslint/no-explicit-any": "error",
@@ -86,8 +89,39 @@ export default defineConfig({
       "react/rules-of-hooks": "error",
       "react/self-closing-comp": "error",
       "vinext-utils/prefer-shared-utils": "error",
+      "vinext/no-shell-true": "error",
     },
     overrides: [
+      {
+        // Repository rails for package source (tests and scripts are exempt).
+        files: ["packages/*/src/**/*.{ts,tsx}"],
+        rules: {
+          "vinext/no-json-parse-assertion": "error",
+          "vinext/no-silent-catch": "error",
+        },
+      },
+      {
+        // Server runtime modules. The browser-only modules in server/ are
+        // exempt below; tests/oxlint-vinext-rules.test.ts checks that every
+        // module only the app-browser-* modules import is on that list.
+        files: ["packages/vinext/src/server/**/*.{ts,tsx}"],
+        rules: {
+          "vinext/no-client-hooks-in-server-runtime": "error",
+        },
+      },
+      {
+        files: [
+          "packages/vinext/src/server/app-browser-*.{ts,tsx}",
+          "packages/vinext/src/server/app-hydration-cache-publication.ts",
+          "packages/vinext/src/server/app-inline-css-client.ts",
+          "packages/vinext/src/server/app-optimistic-routing.ts",
+          "packages/vinext/src/server/app-retained-elements.ts",
+          "packages/vinext/src/server/app-visited-response-cache.ts",
+        ],
+        rules: {
+          "vinext/no-client-hooks-in-server-runtime": "off",
+        },
+      },
       {
         files: ["**.spec.ts", "**.test.ts"],
         rules: {
@@ -197,11 +231,17 @@ export default defineConfig({
             // dirs and use per-worker optimizer caches in their own project.
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
+            "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-cjs-next-default-import.test.ts",
+            "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-public-file-rewrite.test.ts",
+            "tests/app-proxy-headers-live-view.test.ts",
             "tests/app-route-client-preloads-production.test.ts",
+            "tests/app-route-handler-react-dom-server.test.ts",
             "tests/app-router-client-preloading.test.ts",
             "tests/app-router-deployment-id.test.ts",
             "tests/app-router-dev-server.test.ts",
@@ -230,6 +270,7 @@ export default defineConfig({
             "tests/app-ssr-collection-worker.test.ts",
             "tests/app-unmatched-slot-metadata.test.ts",
             "tests/api-handler.test.ts",
+            "tests/cjs-esmodule-default-import.test.ts",
             "tests/cjs-globals-runtime.test.ts",
             "tests/cjs.test.ts",
             "tests/cf-static-export-not-found-worker.test.ts",
@@ -274,6 +315,7 @@ export default defineConfig({
             "tests/optimize-deps-jsx-in-js.test.ts",
             "tests/optimize-imports-integration.test.ts",
             "tests/pages-basepath-repeated-segment.test.ts",
+            "tests/pages-cjs-dependency.test.ts",
             "tests/pages-document-style-sheet.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
@@ -282,6 +324,7 @@ export default defineConfig({
             "tests/pages-router-concurrency.test.ts",
             "tests/pages-router-font-route-isolation.test.ts",
             "tests/pages-router-nitro.test.ts",
+            "tests/pages-router-worker-entry.test.ts",
             "tests/pages-route-url-query.test.ts",
             "tests/pages-router.test.ts",
             "tests/pages-server-only-use-server.test.ts",
@@ -296,6 +339,7 @@ export default defineConfig({
             "tests/standalone-workspace-versions.test.ts",
             "tests/static-export.test.ts",
             "tests/tsconfig-path-alias-resolution.test.ts",
+            "tests/use-cache-private-dev.test.ts",
             "tests/vite-hmr-websocket.test.ts",
             "tests/websocket-upgrade-worker.test.ts",
             "tests/nextjs-compat/**/*.test.ts",
@@ -328,11 +372,17 @@ export default defineConfig({
           // test needs to mock an external fetch, wire MSW per-file with
           // `setupServer` rather than reverting this exclusion.
           include: [
+            "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-cjs-next-default-import.test.ts",
+            "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-public-file-rewrite.test.ts",
+            "tests/app-proxy-headers-live-view.test.ts",
             "tests/app-route-client-preloads-production.test.ts",
+            "tests/app-route-handler-react-dom-server.test.ts",
             "tests/app-router-client-preloading.test.ts",
             "tests/app-router-deployment-id.test.ts",
             "tests/app-router-dev-server.test.ts",
@@ -361,6 +411,7 @@ export default defineConfig({
             "tests/app-ssr-collection-worker.test.ts",
             "tests/app-unmatched-slot-metadata.test.ts",
             "tests/api-handler.test.ts",
+            "tests/cjs-esmodule-default-import.test.ts",
             "tests/cjs-globals-runtime.test.ts",
             "tests/cjs.test.ts",
             "tests/cf-static-export-not-found-worker.test.ts",
@@ -406,6 +457,7 @@ export default defineConfig({
             "tests/optimize-deps-jsx-in-js.test.ts",
             "tests/optimize-imports-integration.test.ts",
             "tests/pages-basepath-repeated-segment.test.ts",
+            "tests/pages-cjs-dependency.test.ts",
             "tests/pages-document-style-sheet.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
@@ -414,6 +466,7 @@ export default defineConfig({
             "tests/pages-router-concurrency.test.ts",
             "tests/pages-router-font-route-isolation.test.ts",
             "tests/pages-router-nitro.test.ts",
+            "tests/pages-router-worker-entry.test.ts",
             "tests/pages-route-url-query.test.ts",
             "tests/pages-router.test.ts",
             "tests/pages-server-only-use-server.test.ts",
@@ -428,6 +481,7 @@ export default defineConfig({
             "tests/standalone-workspace-versions.test.ts",
             "tests/static-export.test.ts",
             "tests/tsconfig-path-alias-resolution.test.ts",
+            "tests/use-cache-private-dev.test.ts",
             "tests/vite-hmr-websocket.test.ts",
             "tests/websocket-upgrade-worker.test.ts",
             "tests/nextjs-compat/**/*.test.ts",

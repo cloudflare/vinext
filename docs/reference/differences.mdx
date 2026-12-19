@@ -15,6 +15,12 @@ export const metadata = {
 
 Development, bundling, and production builds run on Vite 8 instead of the Next.js compiler toolchain. Vite plugins can extend the build, while webpack plugins and framework-specific build internals do not carry over automatically.
 
+## CommonJS default imports
+
+As with Turbopack, in a production build a default import of a CommonJS package that sets `exports.__esModule` and puts its export on `exports.default`, such as `use-media` or `react-player`, gives you `exports.default`, whether or not your `package.json` has `"type": "module"`. A package that sets `exports.__esModule` without a `default` still gives you `module.exports`. vinext sets Vite's `legacy.inconsistentCjsInterop` for builds to get this behaviour. Set it to `false` yourself to get Vite 8's default behaviour: importers in a `"type": "module"` package, or in `.mjs` and `.mts` files, then get `module.exports`, as in Node, while other importers still get `exports.default`.
+
+In `vinext dev`, an app with `"type": "module"` (which `vinext init` adds) still gives you `module.exports` for such a package, in the browser, in Server Components and in server rendering. vinext doesn't set `legacy.inconsistentCjsInterop` in dev, because Vite's dev interop would then give `undefined` for a default import of a package that sets `exports.__esModule` without a `default`. If a page fails only in development with an error such as `useMedia is not a function` or `Element type is invalid ... but got: object`, use the package's named export (`import { useMedia } from "use-media"`), or unwrap it yourself: `import * as mod from "react-player"` and then `mod.default?.default ?? mod.default`. Both work in development and in production builds. Don't reach for `exports.default` from the default import, as in `useMedia.default(...)`: that only works in development, and breaks in a production build, as it does in Next.js.
+
 ## Build output file names
 
 Production client JS, CSS, and Web Worker files use hash-only names, so component and source file names never appear in public asset URLs:
@@ -48,9 +54,32 @@ npm install react@latest react-dom@latest react-server-dom-webpack@latest
 
 Keep `react-server-dom-webpack` in your own `package.json`, as `vinext init` sets it up. Without it, the App Router falls back to the copy bundled with `@vitejs/plugin-rsc`.
 
+## Client components inside packages
+
+In development, a package whose server code imports its own `"use client"` files can load two copies of a module in the browser: the copy Vite's dependency optimizer pre-bundled into `node_modules/.vite/deps/`, and the raw file from the package. React contexts don't cross the two copies, so a provider and the hooks that read it stop seeing each other, and the page breaks, for example with a "must be used within a provider" error. Production builds load one copy. Next.js has no Vite dependency optimizer, so it has no such issue.
+
+This comes from `@vitejs/plugin-rsc`. It imports these client files by their path in `node_modules`, and the optimizer can only pre-bundle the entries a package's `exports` list. plugin-rsc can warn `client component dependency is inconsistently optimized` when it sees the case. To fix it, exclude the package from pre-bundling in `vite.config.ts`. The browser can't load CommonJS modules unbundled, so pre-bundle any CommonJS dependencies the package imports with the `package > dependency` syntax:
+
+```ts
+import { defineConfig } from "vite";
+import vinext from "vinext";
+
+export default defineConfig({
+  optimizeDeps: {
+    exclude: ["fumadocs-ui", "fumadocs-core"],
+    include: ["fumadocs-ui > debug", "fumadocs-core > extend"],
+  },
+  plugins: [vinext()],
+});
+```
+
+`vinext({ experimental: { clientReferenceDedup: true } })` is an opt-in alternative. In development, it points those file imports at the package's own import specifier, so the browser loads the pre-bundled copy. It finds the specifier in the package's `exports`, or uses the file's deep import path in a package without `exports`. A file that no `exports` entry maps keeps its original path, so a package that keeps its client components in unexported files still loads two copies: use the exclusion above for those packages. It leaves packages listed in `optimizeDeps.exclude` alone.
+
 ## Deployment
 
 Cloudflare Workers is the primary native target. Standalone Node output and Nitro adapters cover other hosts. Next.js route config values such as `runtime` and `preferredRegion` don't choose where code runs, because runtime placement belongs to the selected deployment adapter. Outside `cacheComponents`, `runtime = "edge"` still opts an App Router page out of ISR, as it does in Next.js.
+
+Next.js Deployment Adapters don't run under vinext. When `adapterPath` (or the legacy `experimental.adapterPath`) is set in `next.config`, or the `NEXT_ADAPTER_PATH` environment variable is set, `vinext dev` and `vinext build` print a warning and carry on without calling the adapter's `modifyConfig` or `onBuildComplete` hooks, and `vinext check` lists the setting as unsupported. Use vinext's Cloudflare Workers, standalone or Nitro targets instead.
 
 On Cloudflare Workers, middleware does not run for the `/_next/static` build output, and runs for `public/` files only when `runWorkerFirst` routes them through the Worker, as the config generated by `vinext init` does. See [Middleware and static files](/docs/deploying/cloudflare#middleware-and-static-files).
 

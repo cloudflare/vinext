@@ -1063,7 +1063,9 @@ function saveScrollPositionToSessionStorage(key: string, position: ScrollPositio
 
   try {
     window.sessionStorage.setItem(getScrollStorageKey(key), JSON.stringify(position));
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip saving.
+  }
 }
 
 function readScrollPositionFromSessionStorage(key: string): ScrollPosition | null {
@@ -4992,5 +4994,10 @@ export class Router {
     singletonRouter.beforePopState(cb);
   }
 }
+
+// `next/router` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/router.js), so a CommonJS dependency's
+// `__importDefault(require("next/router")).default` is the router singleton.
+export const __esModule = true;
 
 export default singletonRouter;
