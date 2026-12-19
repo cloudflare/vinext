@@ -22,9 +22,11 @@ import {
   lazy as guardedLazy,
   code as guardedCode,
   importCode as guardedImportCode,
+  aliasCode as guardedAliasCode,
   style as guardedStyle,
 } from "cjs-guarded-import-only";
 import hashbang from "cjs-hashbang";
+import typeofRequire from "cjs-typeof-require";
 import { forms, dualForms } from "cjs-require-forms";
 import { linkedCondition } from "cjs-linked";
 import generatedNames from "cjs-generated-names";
@@ -33,6 +35,7 @@ import { format } from "esm-module-entry";
 import { kinds as esmRequireTargetKinds } from "cjs-require-esm-target";
 import cycle from "cjs-cycle";
 import legacy from "../lib/legacy.vinext-require.js";
+import markerComment from "../lib/marker-comment.js";
 import { required as moduleExportsKey } from "cjs-module-exports-key";
 
 export default function HomePage() {
@@ -69,9 +72,12 @@ export default function HomePage() {
       </p>
       <p id="guarded-import-only">
         guarded import only: {guardedValue} {guardedLazy} {guardedCode} {guardedStyle}{" "}
-        {guardedImportCode}
+        {guardedImportCode} {guardedAliasCode}
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
+      <p id="typeof-require">
+        typeof require: {typeofRequire.type} {typeofRequire.condition}
+      </p>
       <p id="require-forms">require forms: {forms}</p>
       <p id="require-forms-dual">dual require forms: {dualForms}</p>
       <p id="local-condition">in-root require condition: {localCondition}</p>
@@ -88,6 +94,7 @@ export default function HomePage() {
         {String((memberNamespace as Record<string, unknown>)["vinext:commonjs-module-runner"])}
       </p>
       <p id="suffixed-project-file">suffixed project file: {legacy.kind}</p>
+      <p id="marker-comment-project-file">marker comment project file: {markerComment.kind}</p>
       <p id="cjs-cycle">cycle: {JSON.stringify(cycle)}</p>
       <p id="module-exports-key">module.exports key: {moduleExportsKey}</p>
     </>

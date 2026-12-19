@@ -41,14 +41,32 @@ const cjsInteropHelper = (name: string): string =>
   `function ${name}(m) { const r = ${CONVERTED_MODULE_REGISTRY}; if (r?.has(m)) return r.get(m).exports; if ("module.exports" in m) return m["module.exports"]; return "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
 /**
- * The comment every module converted here ends with; marks it as converted.
- * Beside it, the module exports its whole `module.exports` under the name
- * `"module.exports"`, as Node's own namespace of a CommonJS module has it.
- * Node reserves that name, so a `module.exports` key of the same name isn't
- * a named export there either; no other name is taken from the module's own
- * exports.
+ * The modules converted here, by environment and id, so the CommonJS
+ * transforms after this one (vite-plugin-commonjs) skip them. Tracked by
+ * what this plugin did, never by the module's text, which a project file can
+ * mimic. Set or cleared on every transform of an id, so an edited file that
+ * no longer converts is no longer listed; bounded by the modules transformed.
  */
-export const COMMONJS_MODULE_RUNNER_MARKER = "/* vinext:commonjs-module-runner */";
+export type ConvertedCommonJsModules = {
+  has: (environment: Environment, id: string) => boolean;
+  set: (environment: Environment, id: string, converted: boolean) => void;
+};
+
+export function createConvertedCommonJsModules(): ConvertedCommonJsModules {
+  const converted = new WeakMap<Environment, Set<string>>();
+  return {
+    has: (environment, id) => converted.get(environment)?.has(id) === true,
+    set(environment, id, isConverted) {
+      let ids = converted.get(environment);
+      if (!isConverted) {
+        ids?.delete(id);
+        return;
+      }
+      if (!ids) converted.set(environment, (ids = new Set()));
+      ids.add(id);
+    },
+  };
+}
 
 // The module runner's `export *` helper, in scope of every module it
 // evaluates. It re-exports each enumerable key (own or inherited) of an
@@ -66,13 +84,17 @@ const SSR_EXPORT_ALL_KEY: typeof ssrExportAllKey = "__vite_ssr_exportAll__";
 // make it thenable and the import would resolve to whatever `then` gives.
 const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "object" && e !== null) || typeof e === "function") && !Array.isArray(e) && !(e instanceof Promise)) for (const k of Object.getOwnPropertyNames(e)) if (k !== "then") Object.defineProperty(v, k, { enumerable: true, get: () => e[k] }); return v; })(module.exports)`;
 
+// The module also exports its whole `module.exports` under the name
+// `"module.exports"`, as Node's own namespace of a CommonJS module has it.
+// Node reserves that name, so a `module.exports` key of the same name isn't a
+// named export there either; no other name is taken from the module's own
+// exports.
 const moduleRunnerFooter = (moduleExportsBinding: string): string => `
 ;${moduleExportsBinding} = module.exports;
 ${SSR_EXPORT_ALL_KEY}(module.exports);
 ${SSR_EXPORT_ALL_KEY}(${OWN_PROPERTY_NAMES_VIEW});
 export default module.exports;
 export { ${moduleExportsBinding} as "module.exports" };
-${COMMONJS_MODULE_RUNNER_MARKER}
 `;
 
 // The module's code runs in a function, as Node's CommonJS wrapper runs it:
@@ -81,6 +103,15 @@ ${COMMONJS_MODULE_RUNNER_MARKER}
 // Async, so a top-level `require` can await its import in place.
 const WRAPPER_START = "await (async function (exports, module) {\n";
 const WRAPPER_END = "\n}).call(module.exports, module.exports, module);";
+
+// The `require` a converted module sees, so feature detection
+// (`typeof require === "function"`) takes the branch it takes under Node and
+// Next.js. Every `require()` the transform can turn into an import no longer
+// calls it. It throws only for one it can't (a non-literal specifier inside a
+// function), which can't load a module synchronously. Declared beside
+// `module`, outside the wrapper, so the module's own `require` binding, even
+// a `let`, shadows it.
+const REQUIRE_FACADE = `const require = function require(id) { throw new Error("Cannot require(" + JSON.stringify(id) + ") synchronously in Vite's module runner: vinext converts a require() inside a function to an import only when its specifier is a string literal."); };\n`;
 
 // A hashbang comment runs to the first line terminator.
 const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
@@ -103,8 +134,8 @@ const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
  * doesn't fail the module: its error is thrown where the `require` is called,
  * so a guarded optional `require` still falls back. A `require` inside a
  * function whose specifier isn't a static string can't be hoisted out of its
- * scope, so it is left as is and throws `require is not defined` only if it
- * runs.
+ * scope, so it is left as is and throws only if it runs. `require` itself is
+ * a function, so `typeof require` is `"function"`, as under Node.
  */
 function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): MagicString {
   const requireCalls = new Set<ESTree.Node>();
@@ -176,7 +207,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   };
   for (const statement of ast.body) visit(statement, true);
 
-  let prelude = `const module = { exports: {} };\nvar ${moduleExportsBinding} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n`;
+  let prelude = `const module = { exports: {} };\n${REQUIRE_FACADE}var ${moduleExportsBinding} = module.exports;\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module);\n`;
   if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.
@@ -206,6 +237,7 @@ export function runsOnModuleRunner(environment: Pick<Environment, "config">): bo
  */
 export function createCommonJsModuleRunnerPlugin(options: {
   shouldConvert: (environment: Environment, id: string) => boolean;
+  converted: ConvertedCommonJsModules;
 }): Plugin {
   return {
     name: "vinext:commonjs-module-runner",
@@ -214,6 +246,7 @@ export function createCommonJsModuleRunnerPlugin(options: {
     transform: {
       filter: { code: /\b(?:require|module|exports|this)\b/ },
       async handler(code, id) {
+        options.converted.set(this.environment, id, false);
         // The dependency optimizer's output is ESM already.
         if ((this.environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) {
           return null;
@@ -227,6 +260,7 @@ export function createCommonJsModuleRunnerPlugin(options: {
           preserveParens: false,
         });
         if (result.errors.length > 0) return null;
+        options.converted.set(this.environment, id, true);
         return magicStringTransformResult(transformCommonJsForModuleRunner(code, result.program), {
           source: id,
           hires: "boundary",

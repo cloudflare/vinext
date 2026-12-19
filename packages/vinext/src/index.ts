@@ -432,8 +432,8 @@ import {
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
 import {
-  COMMONJS_MODULE_RUNNER_MARKER,
   createCommonJsModuleRunnerPlugin,
+  createConvertedCommonJsModules,
   runsOnModuleRunner,
 } from "./plugins/commonjs-module-runner.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
@@ -2981,6 +2981,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     convertsCommonJsInEnvironment(environment) &&
     conditionalRequireTargets.targetFile(id) !== undefined &&
     importMetaUrlCapability.isDependencyModuleId(id);
+  const convertedCommonJsModules = createConvertedCommonJsModules();
   const convertsCommonJsOnModuleRunner = (environment: Environment, id: string): boolean => {
     if (!convertsCommonJsInEnvironment(environment)) return false;
     return (
@@ -3010,7 +3011,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       if (isPathInside(__dirname, toSlash(stripViteModuleQuery(id)))) return null;
 
       // vinext:commonjs-module-runner already converted this dependency.
-      if (code.includes(COMMONJS_MODULE_RUNNER_MARKER)) return null;
+      if (convertedCommonJsModules.has(this.environment, id)) return null;
       if (ownsRequireTarget(this.environment, normalizedId)) return null;
 
       // The independent optimizeDeps Rolldown build already converted these
@@ -3422,7 +3423,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     //
     // Pages-only dev server environments convert CommonJS dependencies for
     // the module runner first (see convertsCommonJsOnModuleRunner).
-    createCommonJsModuleRunnerPlugin({ shouldConvert: convertsCommonJsOnModuleRunner }),
+    createCommonJsModuleRunnerPlugin({
+      shouldConvert: convertsCommonJsOnModuleRunner,
+      converted: convertedCommonJsModules,
+    }),
     commonJsPlugin,
     // Keep a converted module's hashbang and directives ahead of the blocks
     // vite-plugin-commonjs prepends. Runs right after it.

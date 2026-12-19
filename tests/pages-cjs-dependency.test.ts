@@ -161,7 +161,13 @@ describe.each([
 
   it("lets a try around a require of an import-only package catch Node's error", () => {
     expect(html).toMatch(
-      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)? (<!-- -->)?style-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_IMPORT_NOT_DEFINED(<!-- -->)?<\/p>/,
+      /<p id="guarded-import-only">guarded import only: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?lazy-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)? (<!-- -->)?style-fallback(<!-- -->)? (<!-- -->)?ERR_PACKAGE_IMPORT_NOT_DEFINED(<!-- -->)? (<!-- -->)?ERR_PACKAGE_PATH_NOT_EXPORTED(<!-- -->)?<\/p>/,
+    );
+  });
+
+  it("gives a converted module a require function, so feature detection takes Node's branch", () => {
+    expect(html).toMatch(
+      /<p id="typeof-require">typeof require: (<!-- -->)?function(<!-- -->)? (<!-- -->)?require<\/p>/,
     );
   });
 
@@ -211,6 +217,12 @@ describe.each([
   it("converts a project CommonJS file named like a synthetic require target", () => {
     expect(html).toMatch(
       /<p id="suffixed-project-file">suffixed project file: (<!-- -->)?project<\/p>/,
+    );
+  });
+
+  it("converts a project CommonJS file that holds a vinext-like marker comment", () => {
+    expect(html).toMatch(
+      /<p id="marker-comment-project-file">marker comment project file: (<!-- -->)?project<\/p>/,
     );
   });
 
