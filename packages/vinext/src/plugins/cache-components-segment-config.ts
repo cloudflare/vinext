@@ -33,7 +33,7 @@ export function createAppEntryFileRegex(pageExtensions: readonly string[]): RegE
   );
 }
 
-export function createIncompatibleSegmentConfigMessage(segment: string): string {
+function createIncompatibleSegmentConfigMessage(segment: string): string {
   return (
     `Route segment config "${segment}" is not compatible with \`nextConfig.cacheComponents\`. ` +
     "Please remove it. Read more: https://nextjs.org/docs/app/guides/migrating-to-cache-components"
@@ -45,7 +45,7 @@ export function createIncompatibleSegmentConfigMessage(segment: string): string 
  * `cacheComponents` rejects, in source order. Like Next.js, it reads exported
  * function and variable declarations and the local name of export specifiers.
  */
-export function findIncompatibleSegmentConfigExports(source: string, id: string): string[] {
+function findIncompatibleSegmentConfigExports(source: string, id: string): string[] {
   let ast;
   try {
     ast = parseProgram(source, { lang: scriptParserLanguage(id) ?? "jsx" });
