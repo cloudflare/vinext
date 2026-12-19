@@ -671,6 +671,37 @@ describe("buildReportRows", () => {
       type: "unknown",
     });
   });
+
+  // Next.js prints a Route Handler it generated statically as ○, as its
+  // build-output fixture does for `/api/force-static`.
+  it("classifies a Route Handler the static export wrote as static", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.resolve("tests/fixtures/static-export/app"));
+    const rows = buildReportRows({
+      appRoutes: routes,
+      prerenderResult: {
+        routes: [
+          {
+            route: "/api/json",
+            status: "rendered",
+            outputFiles: ["api/json"],
+            revalidate: false,
+            router: "route",
+          },
+          { route: "/api/request-headers", status: "skipped", reason: "dynamic" },
+        ],
+      },
+    });
+
+    expect(rows.find((row) => row.pattern === "/api/json")).toMatchObject({
+      type: "static",
+      prerendered: true,
+    });
+    // Not written: still a server route.
+    expect(rows.find((row) => row.pattern === "/api/request-headers")).toMatchObject({
+      type: "api",
+    });
+  });
 });
 
 // ─── formatBuildReport ────────────────────────────────────────────────────────

@@ -862,9 +862,13 @@ export function buildReportRows(options: {
 
   // Build a set of routes that were confirmed rendered by speculative prerender.
   const renderedRoutes = new Set<string>();
+  // Route Handlers a static export wrote as files.
+  const renderedRouteHandlers = new Set<string>();
   if (options.prerenderResult) {
     for (const r of options.prerenderResult.routes) {
-      if (r.status === "rendered") renderedRoutes.add(r.route);
+      if (r.status !== "rendered") continue;
+      renderedRoutes.add(r.route);
+      if (r.router === "route") renderedRouteHandlers.add(r.route);
     }
   }
 
@@ -884,8 +888,12 @@ export function buildReportRows(options: {
       route.routePath,
       route.isDynamic,
     );
-    if (type === "unknown" && renderedRoutes.has(route.pattern)) {
-      // Speculative prerender confirmed this route is static.
+    if (
+      (type === "unknown" && renderedRoutes.has(route.pattern)) ||
+      // Next.js prints a statically generated Route Handler as static (○).
+      (type === "api" && renderedRouteHandlers.has(route.pattern))
+    ) {
+      // Prerender confirmed this route is static.
       rows.push({ pattern: route.pattern, type: "static", prerendered: true });
     } else {
       rows.push({ pattern: route.pattern, type, revalidate });
