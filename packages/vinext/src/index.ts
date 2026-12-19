@@ -5703,8 +5703,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           );
         }
 
+        // next.config's resolver extensions apply to the app's own modules.
+        // Nitro's `nitro` environment bundles Nitro's runtime, whose preset
+        // entries are extensionless imports of `.mjs` files, around the
+        // already-built app services, so it keeps the default extensions.
         const configuredExtensions =
-          name === "client" ? nextConfig.resolveExtensions : nextConfig.serverResolveExtensions;
+          hasNitroPlugin && name === "nitro"
+            ? null
+            : name === "client"
+              ? nextConfig.resolveExtensions
+              : nextConfig.serverResolveExtensions;
         // Explicit resolver extensions replace vinext's defaults, matching
         // Next.js/Turbopack semantics; callers who override them must include
         // `.cjs`/`.cts` if they need extensionless imports of CJS config files.
