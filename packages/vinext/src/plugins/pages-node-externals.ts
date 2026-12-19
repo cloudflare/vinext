@@ -52,7 +52,7 @@ function findPackageJson(file: string): string | null {
   }
 }
 
-function canNodeImport(file: string): boolean {
+export function canNodeImport(file: string): boolean {
   const extension = path.extname(file);
   if (extension === ".mjs") return true;
   if (extension !== ".js") return false;
