@@ -1237,6 +1237,29 @@ export function createBuilder(config) {
       "deploy",
       "--config",
       fs.realpathSync(path.join(tmpDir, "wrangler.jsonc")),
+      "--assets",
+      path.join("dist", "client"),
+    ]);
+  });
+
+  it("uploads a static export from a custom build output directory with Wrangler", async () => {
+    writeStaticExportProject("wrangler");
+    writeFile(
+      "vite.config.ts",
+      'import vinext from "../packages/vinext/src/index";\n\nexport default { plugins: [vinext()], build: { outDir: "build" } };\n',
+    );
+    const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+    await deploy({ root: tmpDir, skipBuild: true });
+
+    // The config still says dist/client; --assets points Wrangler at the export.
+    expect(vi.mocked(spawn).mock.calls[0]?.[1]).toEqual([
+      expect.stringContaining("wrangler"),
+      "deploy",
+      "--config",
+      fs.realpathSync(path.join(tmpDir, "wrangler.jsonc")),
+      "--assets",
+      path.join("build", "client"),
     ]);
   });
 

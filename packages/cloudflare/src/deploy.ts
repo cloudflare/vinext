@@ -731,12 +731,22 @@ export function validateWranglerEnvName(env: string): string {
 }
 
 export function buildWranglerDeployArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag"> & {
+    /**
+     * Static assets to upload, relative to the project root. Wrangler uses it
+     * in place of the config's `assets.directory` and keeps its other assets
+     * options.
+     */
+    assetsDirectory?: string;
+  },
 ): WranglerDeployArgs {
   const args = ["deploy"];
   const env = options.env || (options.preview ? "preview" : undefined);
   if (options.config) {
     args.push("--config", options.config);
+  }
+  if (options.assetsDirectory) {
+    args.push("--assets", options.assetsDirectory);
   }
   if (options.name) {
     args.push("--name", options.name);
@@ -890,7 +900,9 @@ export function buildNodeCliInvocation(
 
 export function buildWranglerInvocation(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag"> & {
+    assetsDirectory?: string;
+  },
   nodeExecutable: string = process.execPath,
 ): { file: string; args: string[]; env: string | undefined } {
   const wranglerBin = resolveWranglerBin(root);
@@ -910,6 +922,7 @@ export async function runWranglerDeploy(
     "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
   > & {
     promote?: boolean;
+    assetsDirectory?: string;
   },
   execute: typeof spawn = spawn,
 ): Promise<string> {
@@ -2471,6 +2484,9 @@ async function deployStaticExport(context: {
       config: wranglerConfig,
       verbose: options.verbose,
       ...context.versionAnnotations,
+      // The export's directory, not whatever `assets.directory` says, so a
+      // custom build output directory deploys what was just exported.
+      assetsDirectory: path.relative(root, assetsDirectory) || ".",
     });
   }
   printDeployUrl(context.isPreview ? "Preview URL" : "Deployed to", url);

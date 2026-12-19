@@ -10,7 +10,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createBuilder } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, startWorkerdWorker, type WorkerdWorker } from "./helpers.js";
@@ -19,6 +19,10 @@ const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-static-expo
 const TRAILING_SLASH_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/cf-static-export-trailing-slash",
+);
+const MIDDLEWARE_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/static-export-middleware",
 );
 // Provides wrangler, which runs the assets in workerd.
 const CLOUDFLARE_NODE_MODULES = path.resolve(
@@ -155,4 +159,46 @@ describe("static export on Workers: trailingSlash", () => {
     await res.body?.cancel();
     expect(res.status).toBe(404);
   });
+});
+
+// Next.js builds an export with middleware but warns that the export doesn't
+// run it (test/e2e/middleware-src: exit code 0 and the warning). An
+// assets-only deploy has no Worker to run it either.
+describe("static export with middleware", () => {
+  it.each(["middleware.ts", "proxy.ts"])(
+    "builds and warns that %s does not run",
+    async (fileName) => {
+      const root = await createIsolatedFixture(
+        MIDDLEWARE_FIXTURE_DIR,
+        "vinext-static-export-middleware-",
+        undefined,
+        CLOUDFLARE_NODE_MODULES,
+      );
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        if (fileName !== "middleware.ts") {
+          await fs.rename(path.join(root, "middleware.ts"), path.join(root, fileName));
+        }
+        const builder = await createBuilder({
+          root,
+          configFile: false,
+          plugins: [vinext({ appDir: root })],
+          logLevel: "silent",
+        });
+        await builder.buildApp();
+        await runPrerender({ root });
+
+        expect(await pathExists(path.join(root, "dist/client/index.html"))).toBe(true);
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `A static export (output: "export") disables API routes and middleware: ${fileName} does not run.`,
+          ),
+        );
+      } finally {
+        warn.mockRestore();
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    },
+    240_000,
+  );
 });

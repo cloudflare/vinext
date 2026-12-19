@@ -3864,6 +3864,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             ? path.join(root, "src")
             : root;
         middlewarePath = findMiddlewareFile(root, fileMatcher, middlewareConventionDir);
+        // As in Next.js, a static export builds with middleware or API routes
+        // but warns that they don't run: the export is static files only.
+        // Ported from Next.js: packages/next/src/export/index.ts
+        if (
+          env?.command === "build" &&
+          nextConfig.output === "export" &&
+          (middlewarePath || (hasPagesDir && fs.existsSync(path.join(pagesDir, "api"))))
+        ) {
+          console.warn(
+            '[vinext] A static export (output: "export") disables API routes and middleware' +
+              (middlewarePath ? `: ${path.relative(root, middlewarePath)} does not run.` : ".") +
+              "\n         Learn more: https://nextjs.org/docs/messages/api-routes-static-export",
+          );
+        }
         // With resolve.preserveSymlinks the module id stays the logical path,
         // so a realpath memoized before a restart can be stale.
         pageTransformCanonicalPaths.clear();

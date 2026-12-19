@@ -1673,6 +1673,8 @@ export default defineConfig({
       assets: { directory: "dist/client", not_found_handling: "404-page" },
     });
     expect(output).toContain('Warning: wrangler.jsonc sets "main"');
+    // An earlier init's assets block, kept as is, sets not_found_handling "none".
+    expect(output).toContain('"assets.not_found_handling" to "404-page"');
     expect(output).toContain("Warning: vite.config.ts adds cloudflare()");
   });
 

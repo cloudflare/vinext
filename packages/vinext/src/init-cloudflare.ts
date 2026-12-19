@@ -250,7 +250,8 @@ export function setupCloudflareStaticExportFiles(
       if (findTopLevelJsonProperty(updated, "main")) {
         nextSteps.push(
           `Warning: ${path.basename(wranglerPath)} sets "main", so it deploys a Worker. A static export`,
-          '   deploys as static assets only: remove "main" and the assets binding.',
+          '   deploys as static assets only: remove "main" and the assets binding, and set',
+          '   "assets.not_found_handling" to "404-page" so unmatched URLs get the exported 404.html.',
         );
       }
     }
@@ -265,7 +266,8 @@ export function setupCloudflareStaticExportFiles(
     } else if (fs.readFileSync(configPath, "utf-8").includes("entrypoint")) {
       nextSteps.push(
         "Warning: cloudflare.config.ts may set a Worker entrypoint. A static export deploys as",
-        "   static assets only: remove the entrypoint and the Worker bindings.",
+        "   static assets only: remove the entrypoint and the Worker bindings, and set",
+        '   "assets.notFoundHandling" to "404-page" so unmatched URLs get the exported 404.html.',
       );
     }
   }
