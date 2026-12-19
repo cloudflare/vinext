@@ -318,8 +318,10 @@ import {
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import { patternToNextFormat } from "./routing/route-validation.js";
 import {
   APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+  isAppSegmentScriptSource,
   validateAppSegmentConfig,
 } from "./plugins/app-segment-config-validation.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
@@ -2574,8 +2576,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // global-not-found is not a route segment module. Dynamic metadata files are
   // flagged: Next's route discovery analyses them with an empty config
   // (createPagesMapping), so they never count as having cacheComponents.
+  // Defaults are value-only: a Next.js build checks only their exported value,
+  // under the route's pathname, when it parses each route's loaded modules
+  // (collectSegments in build/segment-config/app/app-segments.ts).
   // Memoized on the route scans, which are cached until the app tree changes.
-  type AppSegmentConfigFile = { page: string; metadata: boolean };
+  type AppSegmentConfigFile = { page: string; metadata: boolean; valueOnly?: true };
   let appSegmentConfigFilesCache:
     | {
         metadataRoutes: unknown;
@@ -2593,10 +2598,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       return appSegmentConfigFilesCache.files;
     }
     const files = new Map<string, AppSegmentConfigFile>();
-    const add = (filePath: string | null | undefined, page: string, metadata = false) => {
+    const add = (
+      filePath: string | null | undefined,
+      page: string,
+      metadata = false,
+      valueOnly = false,
+    ) => {
       if (!filePath) return;
       const canonicalPath = canonicalizePageTransformPath(filePath);
-      if (!files.has(canonicalPath)) files.set(canonicalPath, { page, metadata });
+      if (files.has(canonicalPath)) return;
+      files.set(canonicalPath, valueOnly ? { page, metadata, valueOnly } : { page, metadata });
     };
     const addEntry = (filePath: string | null | undefined, metadata = false): string | null => {
       if (!filePath) return null;
@@ -2638,6 +2649,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         addPage(slot.pagePath);
         slot.interceptingRoutes.forEach(addIntercept);
       }
+    }
+    // After the page entries, so a file that is also a page keeps its checks.
+    for (const route of routes) {
+      const pathname = patternToNextFormat(route.pattern);
+      if (route.childrenSlot?.synthetic && route.childrenSlot.state === "default") {
+        add(route.pagePath, pathname, false, true);
+      }
+      for (const slot of route.parallelSlots) add(slot.defaultPath, pathname, false, true);
     }
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
@@ -9115,11 +9134,17 @@ export const loadServerActionClient = ${
           // named like one (`app/_components/page.tsx`) is never analysed.
           const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
           if (segmentFile === undefined) return null;
+          // Defaults, and sources Next.js doesn't statically analyse (MDX),
+          // are checked only by the build's parse of each route's loaded
+          // modules, so only `vinext build` checks them.
+          const valueOnly = segmentFile.valueOnly === true || !isAppSegmentScriptSource(modulePath);
+          if (valueOnly && isServeCommand) return null;
           validateAppSegmentConfig(code, {
             cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
             filePath: modulePath,
             id: modulePath,
             page: segmentFile.page,
+            valueOnly,
           });
           return null;
         },

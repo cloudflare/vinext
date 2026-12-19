@@ -11,6 +11,7 @@ import {
 } from "./app-rsc-cache-busting.js";
 import { getDeploymentId } from "../utils/deployment-id.js";
 
+const SUBTREE_HAS_PARTIAL_PREFETCHING = 0b10;
 const PARENT_INLINED_INTO_SELF = 0b100000;
 const INLINED_INTO_CHILD = 0b1000000;
 const HEAD_INLINED_INTO_SELF = 0b10000000;
@@ -131,12 +132,27 @@ function createNode(
  * Ported from Next.js: computeSegmentPrefetchHints in
  * packages/next/src/server/app-render/create-transport-tree-from-loader-tree.ts.
  * `prefetch = "force-disabled"` marks this segment only; its descendants
- * prefetch normally. `"partial"` (Partial Prefetching) has no hint here, as
- * vinext prefetches it statically like `"auto"`.
+ * prefetch normally. `"partial"` sets SubtreeHasPartialPrefetching, which
+ * propagateSubtreeHints carries up to every ancestor. vinext's client still
+ * prefetches such a route statically, like `"auto"`.
  */
 function segmentConfigPrefetchHints(module: unknown): number {
   if (typeof module !== "object" || module === null) return 0;
-  return (module as { prefetch?: unknown }).prefetch === "force-disabled" ? PREFETCH_DISABLED : 0;
+  const prefetch = (module as { prefetch?: unknown }).prefetch;
+  if (prefetch === "force-disabled") return PREFETCH_DISABLED;
+  if (prefetch === "partial") return SUBTREE_HAS_PARTIAL_PREFETCHING;
+  return 0;
+}
+
+/**
+ * Fold each child's subtree bits into its parent. Ported from Next.js:
+ * propagateSubtreeBits in packages/next/src/shared/lib/app-router-types.ts.
+ */
+function propagateSubtreeHints(node: MutableTreePrefetch): void {
+  for (const child of Object.values(node.slots ?? {})) {
+    propagateSubtreeHints(child);
+    node.prefetchHints |= child.prefetchHints & SUBTREE_HAS_PARTIAL_PREFETCHING;
+  }
 }
 
 function createPageNode(
@@ -410,6 +426,7 @@ export async function createRouteTreePrefetchResponse(
   options: RouteTreePrefetchResponseOptions = {},
 ): Promise<Response> {
   const tree = await buildTree(route);
+  propagateSubtreeHints(tree);
   const headInlineState = { inlined: false };
   computePrefetchHints(
     tree,

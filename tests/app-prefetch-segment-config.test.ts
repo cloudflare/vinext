@@ -36,6 +36,11 @@ const METADATA_FIXTURE_DIR = path.resolve(
   "fixtures/app-prefetch-segment-config-metadata",
 );
 
+const BUILD_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-prefetch-segment-config-build",
+);
+
 const GLOBAL_NOT_FOUND_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/app-prefetch-segment-config-global-not-found",
@@ -280,6 +285,26 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // extractExportedConstValue reads array and object literals too
+  // (packages/next/src/build/analysis/extract-const-value.ts), and the schema
+  // rejects them.
+  it.each([
+    ["/array-value", '["auto"]'],
+    ["/object-value", '{"mode":"auto"}'],
+  ])("rejects a literal %s prefetch value", async (pathname, value) => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}${pathname}`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        `Invalid prefetch value ${value} on "${pathname}", must be "auto", "partial", or "force-disabled". at "prefetch"`,
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // Next.js analyses dynamic metadata files during route discovery
   // (createPagesMapping in packages/next/src/build/route-discovery.ts) with
   // an empty config, so `prefetch` there fails even with cacheComponents.
@@ -410,5 +435,54 @@ describe("App Router prefetch segment config", () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  }, 120_000);
+
+  /** Builds the build fixture with its root files and only `dir`'s case. */
+  async function buildCase(dir: string): Promise<void> {
+    const root = await createIsolatedFixture(BUILD_FIXTURE_DIR, "vinext-prefetch-build-", (src) => {
+      const rel = path.relative(BUILD_FIXTURE_DIR, src).split(path.sep);
+      return rel[0] !== "app" || rel.length < 2 || !rel[1].includes("-") || rel[1] === dir;
+    });
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      plugins: [
+        vinext({
+          appDir: root,
+          nextConfig: {
+            cacheComponents: true,
+            pageExtensions: ["tsx", "ts", "jsx", "js", "mdx"],
+          },
+        }),
+      ],
+      logLevel: "silent",
+    });
+    try {
+      await builder.buildApp();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
+  // A Next.js build parses each route's loaded modules, defaults and MDX
+  // included, and rejects an invalid value (collectSegments, via
+  // getLayoutOrPageModule's `defaultPage`, in
+  // packages/next/src/build/segment-config/app/app-segments.ts).
+  it.each([
+    ["slot-default", "/slot-default"],
+    ["mdx-value", "/mdx-value"],
+  ])(
+    "fails the build on an invalid prefetch value in %s",
+    async (dir, route) => {
+      await expect(buildCase(dir)).rejects.toThrow(
+        `Invalid prefetch value "allow-runtime" on "${route}", must be "auto", "partial", or "force-disabled".`,
+      );
+    },
+    120_000,
+  );
+
+  // That parse skips Client Components.
+  it("builds with an invalid prefetch value in a client default", async () => {
+    await expect(buildCase("client-default")).resolves.toBeUndefined();
   }, 120_000);
 });

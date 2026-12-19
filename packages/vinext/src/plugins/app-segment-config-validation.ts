@@ -24,12 +24,25 @@ function isAppSegmentPrefetch(value: unknown): value is AppSegmentPrefetch {
 
 const SCRIPT_SOURCE_RE = /\.(?:js|jsx|ts|tsx)$/;
 
+/**
+ * Whether Next.js statically analyses a module's segment config. Turbopack
+ * returns the default config for any other extension (MDX included), and
+ * webpack's parse of a raw MDX source fails and is ignored. Ported from
+ * Turbopack's parse_segment_config_from_source in
+ * crates/next-core/src/segment_config.rs.
+ */
+export function isAppSegmentScriptSource(id: string): boolean {
+  return SCRIPT_SOURCE_RE.test(id) && !id.endsWith(".d.ts");
+}
+
 type StaticLiteral = { value: unknown };
 
 /**
  * The value of a literal initializer, as Next.js's `extractExportedConstValue`
- * reads it. Anything else (an identifier, a call, an interpolated template)
- * is not statically known, and Next.js leaves the export out of its config.
+ * reads it (packages/next/src/build/analysis/extract-const-value.ts), arrays
+ * and objects of literals included. Anything else (an identifier, a call, an
+ * interpolated template, a spread) is not statically known, and Next.js leaves
+ * the export out of its config.
  */
 function staticLiteral(node: ESTree.Node | null | undefined): StaticLiteral | null {
   const expression = unwrapExpression(node);
@@ -58,6 +71,46 @@ function staticLiteral(node: ESTree.Node | null | undefined): StaticLiteral | nu
   }
   if (expression.type === "Identifier" && expression.name === "undefined") {
     return { value: undefined };
+  }
+  if (expression.type === "ArrayExpression") {
+    const array: unknown[] = [];
+    for (const element of expression.elements) {
+      // A hole reads as undefined; a spread is unsupported.
+      if (element === null) {
+        array.push(undefined);
+        continue;
+      }
+      if (element.type === "SpreadElement") return null;
+      const item = staticLiteral(element);
+      if (item === null) return null;
+      array.push(item.value);
+    }
+    return { value: array };
+  }
+  if (expression.type === "ObjectExpression") {
+    const object: Record<string, unknown> = {};
+    for (const property of expression.properties) {
+      // Only `key: value` pairs with an identifier or string key: no spread,
+      // shorthand, method, accessor or computed key.
+      if (
+        property.type !== "Property" ||
+        property.kind !== "init" ||
+        property.method ||
+        property.shorthand ||
+        property.computed
+      ) {
+        return null;
+      }
+      const { key } = property;
+      let name: string;
+      if (key.type === "Identifier") name = key.name;
+      else if (key.type === "Literal" && typeof key.value === "string") name = key.value;
+      else return null;
+      const item = staticLiteral(property.value);
+      if (item === null) return null;
+      object[name] = item.value;
+    }
+    return { value: object };
   }
   return null;
 }
@@ -119,6 +172,14 @@ export type ValidateAppSegmentConfigOptions = {
    * `/dashboard/page` or `/(shop)/layout`.
    */
   page: string;
+  /**
+   * Check only the value, as a Next.js build does when it parses the loaded
+   * module's exports (collectSegments): for a default rendered in place of a
+   * page, and for a source Next.js doesn't statically analyse (MDX). That
+   * pass skips Client Components, and has no "use client" or
+   * `cacheComponents` check.
+   */
+  valueOnly?: boolean;
 };
 
 /**
@@ -131,12 +192,8 @@ export type ValidateAppSegmentConfigOptions = {
  * packages/next/src/build/segment-config/app/app-segment-config.ts
  */
 export function validateAppSegmentConfig(code: string, options: ValidateAppSegmentConfigOptions) {
-  // Next.js reads segment config only from script sources. Turbopack returns
-  // the default config for any other extension (MDX included), and webpack's
-  // parse of a raw MDX source fails and is ignored. Ported from Turbopack's
-  // parse_segment_config_from_source in crates/next-core/src/segment_config.rs.
-  if (!SCRIPT_SOURCE_RE.test(options.id) || options.id.endsWith(".d.ts")) return;
   if (!APP_SEGMENT_PREFETCH_CANDIDATE_RE.test(code)) return;
+  const valueOnly = options.valueOnly === true || !isAppSegmentScriptSource(options.id);
 
   let program: ESTree.Program;
   try {
@@ -148,6 +205,9 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
 
   const prefetch = findExportedPrefetch(program);
   if (prefetch === null) return;
+  // collectSegments parses only Server Component modules (attach in
+  // packages/next/src/build/segment-config/app/app-segments.ts).
+  if (valueOnly && hasUseClientDirective(program)) return;
 
   const { page } = options;
   const route = normalizeAppPath(page);
@@ -160,6 +220,7 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
         `Invalid prefetch value ${JSON.stringify(prefetch.value)} on "${route}", must be "auto", "partial", or "force-disabled". at "prefetch"`,
     );
   }
+  if (valueOnly) return;
 
   if (hasUseClientDirective(program)) {
     throw new Error(

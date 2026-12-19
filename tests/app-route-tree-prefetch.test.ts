@@ -11,6 +11,7 @@ const InlinedIntoChild = 0b1000000;
 const HeadInlinedIntoSelf = 0b10000000;
 const HeadOutlined = 0b100000000;
 const PrefetchDisabled = 0b10000000000;
+const SubtreeHasPartialPrefetching = 0b10;
 
 type RootTreePrefetch = {
   buildId?: string;
@@ -360,7 +361,11 @@ describe("App Router route tree prefetch", () => {
     expect(childrenUnmatched.tree.prefetchHints & HeadOutlined).toBe(HeadOutlined);
   });
 
-  it("ignores prefetch values that don't disable prefetching", async () => {
+  // Ported from Next.js: computeSegmentPrefetchHints and propagateSubtreeBits
+  // (create-transport-tree-from-loader-tree.ts, shared/lib/app-router-types.ts):
+  // "partial" sets SubtreeHasPartialPrefetching on its segment and every
+  // ancestor; "auto" sets nothing, and neither disables prefetching.
+  it("marks partial prefetching up the tree and leaves inlining unchanged", async () => {
     const data = await readTree(
       await routeTreeResponse({
         layoutTreePositions: [0, 1],
@@ -377,6 +382,15 @@ describe("App Router route tree prefetch", () => {
         'outlined     `-- "__PAGE__" (+metadata)',
       ].join("\n"),
     );
+    const partial = data.tree.slots?.children;
+    const page = partial?.slots?.children;
+    expect(data.tree.prefetchHints & SubtreeHasPartialPrefetching).toBe(
+      SubtreeHasPartialPrefetching,
+    );
+    expect((partial?.prefetchHints ?? 0) & SubtreeHasPartialPrefetching).toBe(
+      SubtreeHasPartialPrefetching,
+    );
+    expect((page?.prefetchHints ?? 0) & (SubtreeHasPartialPrefetching | PrefetchDisabled)).toBe(0);
   });
 
   it("uses configured prefetchInlining thresholds for route-tree hints", async () => {
