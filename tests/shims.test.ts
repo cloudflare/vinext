@@ -14456,20 +14456,28 @@ describe("NextURL basePath and locale properties", () => {
     expect(url.href).toBe("http://localhost/app");
   });
 
-  it("locale setter resets to defaultLocale when set to undefined with i18n", async () => {
+  // Next.js's NextURL throws for any locale that isn't configured, an empty
+  // or missing one included:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/next-url.ts
+  it("locale setter throws when set to undefined with i18n", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/fr/about", undefined, i18nConfig);
     expect(url.locale).toBe("fr");
-    url.locale = undefined;
-    expect(url.locale).toBe("en"); // falls back to defaultLocale
-    expect(url.href).toBe("http://localhost/about"); // default locale omitted from prefix
+    expect(() => {
+      // @ts-expect-error the setter takes a string
+      url.locale = undefined;
+    }).toThrow(new TypeError('The NextURL configuration includes no locale "undefined"'));
+    expect(url.locale).toBe("fr");
+    expect(url.href).toBe("http://localhost/fr/about");
   });
 
-  it("locale setter resets to defaultLocale when set to empty string with i18n", async () => {
+  it("locale setter throws when set to empty string with i18n", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/de/contact", undefined, i18nConfig);
-    url.locale = "";
-    expect(url.locale).toBe("en");
+    expect(() => {
+      url.locale = "";
+    }).toThrow(new TypeError('The NextURL configuration includes no locale ""'));
+    expect(url.locale).toBe("de");
   });
 
   it("searchParams mutations are reflected in href with basePath and locale", async () => {

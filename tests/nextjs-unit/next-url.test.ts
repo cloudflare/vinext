@@ -70,6 +70,19 @@ it("allows to get empty locale when there is no locale", () => {
   expect(url.locale).toEqual("");
 });
 
+it("doesnt allow to set an unexisting locale", () => {
+  const url = new NextURL("https://localhost:3000/foo");
+  let error: any = null;
+  try {
+    url.locale = "foo";
+  } catch (err) {
+    error = err;
+  }
+
+  expect(error).toBeInstanceOf(TypeError);
+  expect(error.message).toEqual('The NextURL configuration includes no locale "foo"');
+});
+
 it("consider 127.0.0.1 and variations as localhost", () => {
   const httpUrl = new NextURL("http://localhost:3000/hello");
   expect(new NextURL("http://127.0.0.1:3000/hello")).toStrictEqual(httpUrl);
