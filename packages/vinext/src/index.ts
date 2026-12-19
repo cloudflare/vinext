@@ -312,9 +312,11 @@ import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.j
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import {
   APP_ENTRY_BASENAME_RE,
-  CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
   createAppEntryFileRegex,
   isScriptEntry,
+  SEGMENT_CONFIG_CANDIDATE_RE,
+  SEGMENT_CONFIG_SOURCE_CANDIDATE_RE,
+  type SegmentConfigCheckMode,
   validateCacheComponentsCompiledEntry,
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
@@ -2572,10 +2574,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     pageTransformCanonicalPaths.set(modulePath, canonicalPath);
     return canonicalPath;
   };
-  // The cacheComponents segment config check runs only in the RSC
-  // environment of an App Router build with cacheComponents on.
+  // The route segment config check runs in the RSC environment of an App
+  // Router build. What it rejects depends on cacheComponents and
+  // experimental.useCache, as in Next.js's RSC transform.
   const appliesCacheComponentsSegmentConfigCheck = (environment: { name: string }): boolean =>
-    environment.name === "rsc" && hasAppDir && !!nextConfig?.cacheComponents;
+    environment.name === "rsc" && hasAppDir;
+  const segmentConfigCheckMode = (): SegmentConfigCheckMode =>
+    nextConfig?.cacheComponents ? "cacheComponents" : nextConfig?.useCache ? "useCache" : "neither";
   const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
@@ -9122,12 +9127,14 @@ export const loadServerActionClient = ${
         },
       },
     },
-    // Next.js's RSC transform rejects the route segment configs that
-    // `cacheComponents` replaces, in dev and build, on every App Router entry
-    // outside node_modules: the RSC environment loads them all. Script entries
-    // are checked on their source, as Next.js checks them before TypeScript is
-    // stripped and before a "use client" module becomes client reference
-    // proxies.
+    // Next.js's RSC transform checks the route segment configs of every App
+    // Router entry outside node_modules, in dev and build: with
+    // `cacheComponents` on, the ones it replaces; with only
+    // `experimental.useCache` on, `runtime`; and without `cacheComponents`,
+    // `instant`, which requires it. The RSC environment loads every entry.
+    // Script entries are checked on their source, as Next.js checks them
+    // before TypeScript is stripped and before a "use client" module becomes
+    // client reference proxies.
     {
       name: "vinext:validate-cache-components-source-entries",
       enforce: "pre",
@@ -9138,11 +9145,12 @@ export const loadServerActionClient = ${
             include: APP_ENTRY_BASENAME_RE,
             exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/],
           },
+          code: SEGMENT_CONFIG_SOURCE_CANDIDATE_RE,
         },
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (!isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsSourceEntry(code, modulePath);
+          validateCacheComponentsSourceEntry(code, modulePath, segmentConfigCheckMode());
           return null;
         },
       },
@@ -9160,12 +9168,12 @@ export const loadServerActionClient = ${
             include: APP_ENTRY_BASENAME_RE,
             exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/],
           },
-          code: CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
+          code: SEGMENT_CONFIG_CANDIDATE_RE,
         },
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsCompiledEntry(code);
+          validateCacheComponentsCompiledEntry(code, segmentConfigCheckMode());
           return null;
         },
       },
