@@ -311,6 +311,7 @@ import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-mo
 import {
   CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
   createAppEntryFileRegex,
+  isMdxModule,
   validateCacheComponentsSegmentConfig,
 } from "./plugins/cache-components-segment-config.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
@@ -2298,6 +2299,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   }
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
   let appEntryFileRegex: RegExp;
+  let cacheComponentsMdxEsmReader: Promise<((source: string) => string) | null> | undefined;
   // Set while the TypeScript version warning may still apply: Next's dev
   // server checks again when the first TypeScript file or tsconfig appears.
   let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
@@ -8980,14 +8982,19 @@ export const loadServerActionClient = ${
           id: { exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/] },
           code: CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
         },
-        handler(code, id) {
+        async handler(code, id) {
           if (!nextConfig?.cacheComponents || !hasAppDir) return null;
           if (this.environment?.name !== "rsc") return null;
           const modulePath = stripViteModuleQuery(id);
           if (!appEntryFileRegex.test(modulePath)) return null;
           const canonicalId = canonicalizePageTransformPath(modulePath);
           if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
-          validateCacheComponentsSegmentConfig(code, modulePath);
+          // An app's own MDX plugin may run after this hook, leaving MDX
+          // source to read with the MDX parser.
+          const readMdxEsm = isMdxModule(modulePath)
+            ? await (cacheComponentsMdxEsmReader ??= loadMdxEsmReader(root))
+            : null;
+          validateCacheComponentsSegmentConfig(code, modulePath, readMdxEsm);
           return null;
         },
       },

@@ -14,7 +14,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { createBuilder } from "vite";
+import mdx from "@mdx-js/rollup";
+import { createBuilder, type PluginOption } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
@@ -47,6 +48,8 @@ const CASES = [
   { dir: "metadata-sitemap", file: "sitemap.ts", exportNames: ["revalidate"] },
   { dir: "export-specifier", file: "page.tsx", exportNames: ["dynamicParams"] },
   { dir: "reexport", file: "page.tsx", exportNames: ["revalidate"] },
+  // Compiled by the @mdx-js/rollup plugin vinext adds, before the check runs.
+  { dir: "mdx-page", file: "page.mdx", exportNames: ["revalidate"] },
 ];
 
 const CASE_DIRS = new Set(CASES.map((c) => c.dir));
@@ -60,11 +63,14 @@ function isolate(dir: string | null): Promise<string> {
   });
 }
 
-async function build(root: string, nextConfig?: { cacheComponents: boolean }): Promise<unknown> {
+async function build(
+  root: string,
+  options: { nextConfig?: { cacheComponents: boolean }; plugins?: PluginOption[] } = {},
+): Promise<unknown> {
   const builder = await createBuilder({
     root,
     configFile: false,
-    plugins: [vinext({ appDir: root, nextConfig })],
+    plugins: [vinext({ appDir: root, nextConfig: options.nextConfig }), ...(options.plugins ?? [])],
     logLevel: "silent",
   });
   try {
@@ -97,6 +103,20 @@ describe("cacheComponents rejects incompatible route segment config", () => {
     }, 120_000);
   }
 
+  it("fails the build for an MDX page that the app's own MDX plugin compiles after the check", async () => {
+    // The app's plugin comes after vinext's, so the check sees MDX source.
+    const root = await isolate("mdx-page");
+    try {
+      const error = await build(root, { plugins: [mdx()] });
+      expect(error, "the build should fail").toBeDefined();
+      const text = errorText(error);
+      expect(text).toContain("app/mdx-page/page.mdx");
+      expect(text).toContain(incompatibleMessage("revalidate"));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   it("builds an app whose entries export none of them", async () => {
     // app/_lib exports `dynamic` and `revalidate`, but it is not an entry.
     const root = await isolate(null);
@@ -110,7 +130,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
   it("keeps accepting the route segment configs without cacheComponents", async () => {
     const root = await isolate("multiple");
     try {
-      expect(await build(root, { cacheComponents: false })).toBeUndefined();
+      expect(await build(root, { nextConfig: { cacheComponents: false } })).toBeUndefined();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
