@@ -1418,7 +1418,8 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const staleEntry = await get.mock.results[0]?.value;
     expect(staleEntry).toMatchObject({ cacheState: "stale" });
-    expect(set).toHaveBeenCalledOnce();
+    // The write runs once the refetched body is buffered, after the caller has it.
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
@@ -1490,6 +1491,63 @@ describe("fetch cache shim", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(set).not.toHaveBeenCalled();
+  });
+
+  // Like Next.js's foreground revalidation (patch-fetch.ts, `cloneResponse`), the read that
+  // starts the refetch gets the response before its body ends, and the write still
+  // stores the whole body.
+  it("a foreground fetch refresh returns the response before its body ends", async () => {
+    await fetch("https://api.example.com/foreground-streamed", {
+      next: { revalidate: 1 },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const set = vi.spyOn(handler, "set");
+    const encoder = new TextEncoder();
+    let closeBody!: () => void;
+    fetchMock.mockImplementationOnce(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode("first,"));
+          closeBody = () => {
+            controller.enqueue(encoder.encode("last"));
+            controller.close();
+          };
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+    const waitUntil: Promise<unknown>[] = [];
+
+    await runWithRequestContext(
+      createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
+      async () => {
+        setRefreshStaleFetchesInForeground(true);
+        // Resolves while the body is still open.
+        const fresh = await fetch("https://api.example.com/foreground-streamed", {
+          next: { revalidate: 1 },
+        });
+        const reader = fresh.body!.getReader();
+        const first = await reader.read();
+        expect(new TextDecoder().decode(first.value)).toBe("first,");
+        expect(set).not.toHaveBeenCalled();
+        closeBody();
+        const rest = await reader.read();
+        expect(new TextDecoder().decode(rest.value)).toBe("last");
+        expect((await reader.read()).done).toBe(true);
+      },
+    );
+    await Promise.all(waitUntil);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(set).toHaveBeenCalledOnce();
+    const stored = set.mock.calls[0]?.[1] as { data: { body: string } };
+    expect(Buffer.from(stored.data.body, "base64").toString()).toBe("first,last");
   });
 
   // Like Next.js's `workStore.pendingRevalidates`, a read that must refetch a stale entry

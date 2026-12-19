@@ -1889,17 +1889,28 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // fetched and written twice.
     if (refreshStaleInForeground && staleEntry) {
       const refreshedEntry = staleEntry;
-      const buffered = await (getRequestFetchRefreshes().get(cacheKey) ??
-        startFetchRefresh(
-          cacheKey,
-          () => dedupeFetch(input, fetchInit),
-          (freshResponse) =>
-            writeFetchCacheResponse(handler, cacheKey, freshResponse, tags, revalidateSeconds, {
-              cloneForReturn: false,
-              staleEntry: refreshedEntry,
-            }),
-        ));
-      return recordFetchOutcome(responseFromBuffer(buffered), "miss", cacheReason);
+      const pendingRefresh = getRequestFetchRefreshes().get(cacheKey);
+      if (pendingRefresh) {
+        return recordFetchOutcome(responseFromBuffer(await pendingRefresh), "miss", cacheReason);
+      }
+      // Like Next.js, the read that starts the refetch gets its own branch of
+      // the response as soon as it arrives, so a streamed body isn't buffered
+      // first. The other branch is buffered for later readers and the write.
+      const responses = dedupeFetch(input, fetchInit).then(cloneDedupeResponse);
+      const refreshing = startFetchRefresh(
+        cacheKey,
+        () => responses.then(([forRefresh]) => forRefresh),
+        (freshResponse) =>
+          writeFetchCacheResponse(handler, cacheKey, freshResponse, tags, revalidateSeconds, {
+            cloneForReturn: false,
+            staleEntry: refreshedEntry,
+          }),
+      );
+      // The caller reads its branch itself, so keep the request alive for the
+      // write, as on a miss.
+      getRequestExecutionContext()?.waitUntil(refreshing.catch(() => {}));
+      const [, forCaller] = await responses;
+      return recordFetchOutcome(forCaller, "miss", cacheReason);
     }
 
     // Cache miss — fetch from network
