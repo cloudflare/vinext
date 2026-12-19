@@ -1,5 +1,11 @@
 # @cloudflare/workers-response-store
 
+## 1.2.2
+
+### Performance
+
+- **Workers Response Store:** leave large invalidate() and purge() R2 rewrites to the metadata alarm (#5218)
+
 ## 1.2.1
 
 ### Bug Fixes

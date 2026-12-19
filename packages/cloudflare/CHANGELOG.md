@@ -1,5 +1,18 @@
 # @vinext/cloudflare
 
+## 1.6.0
+
+### Features
+
+- **Cloudflare:** explain a missing Worker Vite manifest before warm-cache deploys upload (#5171)
+- **Cloudflare:** label static assets cache reads as static-cache.vinext.invalid (#5170)
+
+### Bug Fixes
+
+- **Cache:** plain "use cache" now stays in isolate memory, not the data cache adapter (#5165)
+- **Cloudflare:** read a custom Worker build.manifest path in warm-cache deploys and prerender (#5273)
+- **Pages:** serve prerendered Pages routes from build output on the Node server (#4713)
+
 ## 1.5.1
 
 ### Bug Fixes

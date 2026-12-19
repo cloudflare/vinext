@@ -1,5 +1,65 @@
 # vinext
 
+## 1.5.0
+
+### Features
+
+- **Config:** flag Next.js adapterPath / NEXT_ADAPTER_PATH as unsupported (#5314)
+
+### Bug Fixes
+
+#### App Router
+
+- reject route segment config that cacheComponents replaces (#5325)
+- serve public files reached by rewrites in vite dev and preview (#5289)
+- link the root layout's CSS ahead of client component CSS (#5052)
+- hold a boundary's reveal, not the shell, for page CSS below an async layout (#4739)
+- stop predicting an optimistic route after a rewrite answers it with another route (#4736)
+- store static cacheComponents pages without a cacheLife (#5181)
+- follow a caught redirect() once, so a newer navigation is not cancelled (#5190)
+- keep the request query on config redirects for RSC navigations (#5188)
+
+#### Image
+
+- use legacy width rules for next/legacy/image main img srcset (#5300)
+- add the deployment ID to unoptimized local image sources (#5298)
+- render the noscript fallback for lazy and blurred next/legacy/image (#5294)
+
+#### Metadata
+
+- pass slot, intercept and not-found file images to generateMetadata's parent (#5035)
+- resolve the branch's image files before any generateMetadata runs (#5033)
+- place a slot not-found's file images by its folders on disk (#5032)
+
+#### Pages Router
+
+- render dev SSR with the app's React when installs hold several copies (#5290)
+- pass the default App to _document enhanceApp without a custom _app (#5285)
+- serve TRACE requests on the Pages production server (#5122)
+
+#### Misc
+
+- **Client Reference Dedup:** keep unexported package internals on their original path (#5315)
+- **Shims:** mark next/* entries as __esModule for CommonJS default imports (#5287)
+- **Use Cache:** exclude short-stale entries from Cache Components prerenders (#5307)
+- **Images:** match remotePatterns globs like Next.js's picomatch (#5293)
+- **Fonts:** read next/font imports and loader calls from the AST (#5303)
+- **Fetch Cache:** stop sending force-cache to workerd's fetch for segment fetchCache modes (#5271)
+- **Cache:** plain "use cache" now stays in isolate memory, not the data cache adapter (#5165)
+- **Build:** find the App handler in the Worker manifest when the build runs outside the project root (#5278)
+- **Cloudflare:** read a custom Worker build.manifest path in warm-cache deploys and prerender (#5273)
+- **Pages:** serve prerendered Pages routes from build output on the Node server (#4713)
+- **Build:** ship outputFileTracingIncludes and drop outputFileTracingExcludes in Nitro and standalone output (#5134)
+- **Routing:** return a plain-text 404 for subresource requests to unmatched paths (#5135)
+- **Prerender:** don't run middleware for the build's own page renders (#5246)
+- **Server Actions:** answer 200 for every fetch action redirect (#5136)
+- **Optimize Imports:** analyze TypeScript barrels in optimizePackageImports (#5129)
+
+### Performance
+
+- **Optimize Imports:** share in-flight barrel walks across concurrent transforms (#5204)
+- **Client:** build the client rewrite request context once per href, not per rule (#5211)
+
 ## 1.4.9
 
 ### Bug Fixes
