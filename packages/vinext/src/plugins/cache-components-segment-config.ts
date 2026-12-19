@@ -1,0 +1,87 @@
+import { escapeRegExp } from "../utils/regex.js";
+import { getAstName, parseProgram, scriptParserLanguage } from "./ast-utils.js";
+
+/**
+ * Route segment config exports that `cacheComponents` replaces. Ported from
+ * Next.js's `assert_invalid_api` in
+ * crates/next-custom-transforms/src/transforms/react_server_components.rs.
+ */
+const INCOMPATIBLE_SEGMENT_CONFIG = new Set([
+  "dynamic",
+  "dynamicParams",
+  "fetchCache",
+  "revalidate",
+  "experimental_ppr",
+  "runtime",
+]);
+
+/**
+ * Cheap pre-filter for the transform hook: only modules mentioning one of the
+ * names are parsed.
+ */
+export const CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE =
+  /\b(?:dynamic|dynamicParams|fetchCache|revalidate|experimental_ppr|runtime)\b/;
+
+/**
+ * Matches the App Router entries Next.js checks: pages, layouts, route
+ * handlers and the metadata convention files that compile to route handlers.
+ */
+export function createAppEntryFileRegex(pageExtensions: readonly string[]): RegExp {
+  const extPattern = `(?:${pageExtensions.map(escapeRegExp).join("|")})`;
+  return new RegExp(
+    `[\\\\/](?:page|layout|route|icon\\d?|apple-icon\\d?|opengraph-image\\d?|twitter-image\\d?|sitemap|robots|manifest)\\.${extPattern}$`,
+  );
+}
+
+export function createIncompatibleSegmentConfigMessage(segment: string): string {
+  return (
+    `Route segment config "${segment}" is not compatible with \`nextConfig.cacheComponents\`. ` +
+    "Please remove it. Read more: https://nextjs.org/docs/app/guides/migrating-to-cache-components"
+  );
+}
+
+/**
+ * Returns the route segment config names a module exports that
+ * `cacheComponents` rejects, in source order. Like Next.js, it reads exported
+ * function and variable declarations and the local name of export specifiers.
+ */
+export function findIncompatibleSegmentConfigExports(source: string, id: string): string[] {
+  let ast;
+  try {
+    ast = parseProgram(source, { lang: scriptParserLanguage(id) ?? "jsx" });
+  } catch {
+    // Syntax errors are reported by the plugins that compile the module.
+    return [];
+  }
+
+  const found = new Set<string>();
+  const collect = (name: string | null): void => {
+    if (name && INCOMPATIBLE_SEGMENT_CONFIG.has(name)) found.add(name);
+  };
+
+  for (const statement of ast.body) {
+    if (statement.type !== "ExportNamedDeclaration") continue;
+    if (statement.exportKind === "type") continue;
+
+    const declaration = statement.declaration;
+    if (declaration?.type === "FunctionDeclaration") {
+      collect(getAstName(declaration.id));
+    } else if (declaration?.type === "VariableDeclaration") {
+      for (const declarator of declaration.declarations) {
+        collect(getAstName(declarator.id));
+      }
+    }
+    for (const specifier of statement.specifiers) {
+      if (specifier.exportKind === "type") continue;
+      collect(getAstName(specifier.local));
+    }
+  }
+
+  return [...found];
+}
+
+export function validateCacheComponentsSegmentConfig(source: string, id: string): void {
+  const exports = findIncompatibleSegmentConfigExports(source, id);
+  if (exports.length === 0) return;
+  throw new Error(exports.map(createIncompatibleSegmentConfigMessage).join("\n"));
+}

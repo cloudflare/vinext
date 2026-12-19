@@ -197,6 +197,7 @@ export default defineConfig({
             // dirs and use per-worker optimizer caches in their own project.
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
+            "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
@@ -328,6 +329,7 @@ export default defineConfig({
           // test needs to mock an external fetch, wire MSW per-file with
           // `setupServer` rather than reverting this exclusion.
           include: [
+            "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",

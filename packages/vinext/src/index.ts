@@ -308,6 +308,11 @@ import {
 import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-only.js";
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
+import {
+  CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
+  createAppEntryFileRegex,
+  validateCacheComponentsSegmentConfig,
+} from "./plugins/cache-components-segment-config.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
@@ -2275,6 +2280,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   >();
   let pagesDir: string;
   let canonicalPagesDir: string;
+  let canonicalAppDir: string;
   let appDir: string;
   let hasAppDir = false;
   let hasPagesDir = false;
@@ -2291,6 +2297,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     for (const glob of globs) if (!devFsDeny.includes(glob)) devFsDeny.push(glob);
   }
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
+  let appEntryFileRegex: RegExp;
   // Set while the TypeScript version warning may still apply: Next's dev
   // server checks again when the first TypeScript file or tsconfig appears.
   let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
@@ -3660,6 +3667,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         pagesDir = path.join(baseDir, "pages");
         canonicalPagesDir = canonicalize(pagesDir);
         appDir = path.join(baseDir, "app");
+        canonicalAppDir = canonicalize(appDir);
         hasPagesDir = fs.existsSync(pagesDir);
         hasAppDir = !options.disableAppRouter && fs.existsSync(appDir);
 
@@ -3853,6 +3861,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               : randomBytes(16).toString("hex");
         }
         fileMatcher = createValidFileMatcher(nextConfig.pageExtensions);
+        appEntryFileRegex = createAppEntryFileRegex(fileMatcher.extensions);
         // Next checks from next build and next dev, not next start, so
         // `vite preview` of a built app skips it.
         if (nextConfig.nextScriptWorkers && env?.isPreview !== true) {
@@ -8956,6 +8965,29 @@ export const loadServerActionClient = ${
             isProxyFile(middlewarePath),
             this.environment?.config?.command === "build",
           );
+          return null;
+        },
+      },
+    },
+    // Next.js's RSC transform rejects the route segment configs that
+    // `cacheComponents` replaces, in dev and build. It runs after TypeScript
+    // and MDX compile, as Next.js's check does, on every App Router entry
+    // outside node_modules: the RSC environment loads them all.
+    {
+      name: "vinext:validate-cache-components-segment-config",
+      transform: {
+        filter: {
+          id: { exclude: [VIRTUAL_MODULE_ID_RE, /[\\/]node_modules[\\/]/] },
+          code: CACHE_COMPONENTS_SEGMENT_CONFIG_CANDIDATE_RE,
+        },
+        handler(code, id) {
+          if (!nextConfig?.cacheComponents || !hasAppDir) return null;
+          if (this.environment?.name !== "rsc") return null;
+          const modulePath = stripViteModuleQuery(id);
+          if (!appEntryFileRegex.test(modulePath)) return null;
+          const canonicalId = canonicalizePageTransformPath(modulePath);
+          if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
+          validateCacheComponentsSegmentConfig(code, modulePath);
           return null;
         },
       },
