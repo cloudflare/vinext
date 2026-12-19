@@ -129,4 +129,19 @@ test.describe("Cloudflare Workers API Routes", () => {
     expect(response.status).toBe(405);
     expect(response.body).toBe("");
   });
+
+  // Issue #2557: re-wrapping a Proxy turned its URL into "[object Request]" on
+  // workerd, so fetch-router libraries (oRPC, Hono) failed with 500.
+  for (const route of ["rewrap-request", "rewrap-request-force-dynamic"]) {
+    test(`new Request(request, init) keeps the request in /api/${route}`, async ({ request }) => {
+      const response = await request.post(`${BASE}/api/${route}?x=1`, { data: "hello" });
+
+      expect(response.status(), await response.text()).toBe(200);
+      expect(await response.json()).toEqual({
+        url: `${BASE}/api/${route}?x=1`,
+        method: "POST",
+        body: "hello",
+      });
+    });
+  }
 });

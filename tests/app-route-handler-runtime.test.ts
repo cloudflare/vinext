@@ -963,7 +963,11 @@ describe("app route handler runtime helpers", () => {
       const tracked = createTracked();
       expect(types.isProxy(tracked.request)).toBe(false);
       expect(tracked.request).toBeInstanceOf(NextRequest);
-      expect(Object.keys(tracked.request)).not.toContain("headers");
+      expect(tracked.request.constructor).toBe(NextRequest);
+      // No own properties added, as on an untracked NextRequest.
+      for (const key of ["headers", "url", "text", "nextUrl", "clone"]) {
+        expect(Object.hasOwn(tracked.request, key)).toBe(false);
+      }
       // What fetch-router libraries (oRPC's BodyLimitPlugin, Hono adapters) do.
       const rewrapped = new Request(tracked.request, {
         body: tracked.request.body,
@@ -972,7 +976,8 @@ describe("app route handler runtime helpers", () => {
       expect(rewrapped.url).toBe("https://example.com/demo?x=1");
       expect(rewrapped.method).toBe("POST");
       await expect(rewrapped.text()).resolves.toBe("payload");
-      expect(accesses).toEqual(["request.body"]);
+      // Next.js hands force-dynamic handlers the request untracked.
+      expect(accesses).toEqual(requestMode === "auto" ? ["request.body"] : []);
 
       const clone = createTracked().request.clone();
       expect(types.isProxy(clone)).toBe(false);
@@ -986,10 +991,21 @@ describe("app route handler runtime helpers", () => {
       expect(inspect(logged.request)).toContain("https://example.com/demo?x=1");
       expect(logged.didAccessDynamicRequest()).toBe(false);
 
+      // Assigning a method creates an own enumerable data property, as on a
+      // plain request; a getter-only property still rejects assignment.
       const patched = createTracked();
-      patched.request.text = async () => "patched";
+      const text = async () => "patched";
+      patched.request.text = text;
+      expect(Object.getOwnPropertyDescriptor(patched.request, "text")).toEqual({
+        configurable: true,
+        enumerable: true,
+        value: text,
+        writable: true,
+      });
       await expect(patched.request.text()).resolves.toBe("patched");
-      expect(patched.didAccessDynamicRequest()).toBe(true);
+      expect(() => {
+        (patched.request as { headers: unknown }).headers = new Headers();
+      }).toThrow(TypeError);
     }
   });
 
