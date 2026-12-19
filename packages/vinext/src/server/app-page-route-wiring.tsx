@@ -1626,10 +1626,15 @@ export function buildAppPageElements<
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
       const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      // The route's scroll target renders inside this boundary, so its fallback
+      // would unmount it. Next.js wraps each segment's loading boundary in a
+      // scroll handler; this one keeps a pending hash for the page.
       templateElement = (
-        <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
-          {templateElement}
-        </Suspense>
+        <AppRouterScrollTarget>
+          <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
+            {templateElement}
+          </Suspense>
+        </AppRouterScrollTarget>
       );
     }
     elements[templateEntry.id] = renderAfterAppDependencies(templateElement, [
@@ -1703,10 +1708,15 @@ export function buildAppPageElements<
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
       const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      // The route's scroll target renders inside this boundary, so its fallback
+      // would unmount it. Next.js wraps each segment's loading boundary in a
+      // scroll handler; this one keeps a pending hash for the page.
       layoutElement = (
-        <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
-          {layoutElement}
-        </Suspense>
+        <AppRouterScrollTarget>
+          <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
+            {layoutElement}
+          </Suspense>
+        </AppRouterScrollTarget>
       );
     }
     elements[layoutEntry.id] = renderAfterAppDependencies(layoutElement, [

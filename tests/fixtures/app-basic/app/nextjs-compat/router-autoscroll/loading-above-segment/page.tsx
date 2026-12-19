@@ -17,6 +17,18 @@ export default function LoadingAboveSegmentPage() {
       >
         To slow with hash
       </Link>
+      <Link
+        href="/nextjs-compat/router-autoscroll/loading-above-segment/layout-between/slow#hash-target"
+        id="to-layout-between-slow-hash"
+      >
+        To slow with hash, below a layout
+      </Link>
+      <Link
+        href="/nextjs-compat/router-autoscroll/loading-above-segment/template-between/slow#hash-target"
+        id="to-template-between-slow-hash"
+      >
+        To slow with hash, below a template
+      </Link>
     </>
   );
 }

@@ -407,6 +407,30 @@ test.describe("Next.js compat: App Router autoscroll", () => {
         .toBe(0);
     });
 
+    // Next.js wraps the loading boundary of every segment in a scroll handler,
+    // so the hash stays pending when a layout or template sits between the
+    // loading segment and the page and the fallback replaces both.
+    for (const between of ["layout", "template"]) {
+      test(`scrolls to the hash target once it mounts below a ${between} under the loading segment`, async ({
+        page,
+      }) => {
+        await clickFromScrolledLink(page, `to-${between}-between-slow-hash`);
+        await expectFallbackScrolledToTop(page, "hash-target");
+
+        await expect(page.locator(`#${between}-between-slow-page`)).toBeAttached({
+          timeout: 10_000,
+        });
+        await expect(page.locator("#hash-target")).toBeVisible();
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Math.round(document.getElementById("hash-target")!.getBoundingClientRect().top),
+            ),
+          )
+          .toBe(0);
+      });
+    }
+
     // Ported from Next.js:
     // test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts
     test("does not leak a pending hash into a later navigation without a hash", async ({
