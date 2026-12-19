@@ -1,5 +1,5 @@
 import vinext from "vinext";
 
 export default {
-  plugins: [vinext({ nextConfig: { typedRoutes: true } })],
+  plugins: [vinext({ appDir: "frontend", nextConfig: { typedRoutes: true } })],
 };

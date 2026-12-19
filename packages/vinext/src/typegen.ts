@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -71,6 +72,34 @@ ${linkTypesImport}
 // NOTE: This file should not be edited
 // see https://nextjs.org/docs/${hasAppDir ? "app" : "pages"}/api-reference/config/typescript for more information.
 `.replaceAll("\n", eol);
+}
+
+/**
+ * The App and Pages Router directories the vinext plugin uses: under
+ * `vinext({ appDir })` when given, else under the root when it has `app/` or
+ * `pages/`, else under `src/`; no App Router under `disableAppRouter`.
+ * Mirrors the plugin's `config` hook in index.ts, for CLI commands.
+ */
+export function resolveProjectRouteDirs(
+  root: string,
+  options: { appDir?: string; disableAppRouter?: boolean },
+): { appDir: string | null; pagesDir: string | null } {
+  let baseDir = root;
+  if (options.appDir) {
+    baseDir = path.resolve(root, options.appDir);
+  } else if (
+    !existsSync(path.join(root, "app")) &&
+    !existsSync(path.join(root, "pages")) &&
+    (existsSync(path.join(root, "src", "app")) || existsSync(path.join(root, "src", "pages")))
+  ) {
+    baseDir = path.join(root, "src");
+  }
+  const appDir = path.join(baseDir, "app");
+  const pagesDir = path.join(baseDir, "pages");
+  return {
+    appDir: !options.disableAppRouter && existsSync(appDir) ? appDir : null,
+    pagesDir: existsSync(pagesDir) ? pagesDir : null,
+  };
 }
 
 export async function generateRouteTypes(
@@ -229,11 +258,11 @@ async function collectRouteTypeModel(
     for (const slot of route.parallelSlots) {
       if (slot.pagePath) addLinkPage(linkRoute, slot.pagePath);
       for (const intercept of slot.interceptingRoutes) {
-        addLinkPage(patternToNextFormat(intercept.targetPattern), intercept.pagePath);
+        addLinkPage(interceptTargetRoute(intercept), intercept.pagePath);
       }
     }
     for (const intercept of route.siblingIntercepts) {
-      addLinkPage(patternToNextFormat(intercept.targetPattern), intercept.pagePath);
+      addLinkPage(interceptTargetRoute(intercept), intercept.pagePath);
     }
   }
 
@@ -599,6 +628,13 @@ const RESERVED_PAGE = /^\/(_app|_error|_document|api(\/|$))/;
 
 // App files whose routes Next.js types as pages (createRouteTypesManifest).
 const NEXT_TYPED_PAGE_FILE_RE = /(?:page\.ts|page\.tsx|\.mdx|\.md)$/;
+
+/** The route an intercepting page intercepts, spelled from its raw segments like other routes. */
+function interceptTargetRoute(intercept: { targetPattern: string; targetSegments?: string[] }) {
+  return intercept.targetSegments
+    ? nextAppRoute(intercept.targetSegments)
+    : patternToNextFormat(intercept.targetPattern);
+}
 
 /**
  * A route's raw directory segments as a Next.js app route: route groups and

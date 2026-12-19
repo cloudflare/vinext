@@ -8,11 +8,11 @@ import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import {
   loadNextConfig,
-  loadProjectNextConfig,
+  loadProjectConfig,
   PHASE_PRODUCTION_BUILD,
   resolveNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
-import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
+import { generateRouteTypes, resolveProjectRouteDirs } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
 
 const EMPTY_PAGE = "export default function Page() { return null; }\n";
@@ -799,12 +799,14 @@ describe("generateRouteTypes with typedRoutes", () => {
     | \`/dashboard\` // app/dashboard/page.tsx
     | \`/dashboard/settings\` // app/dashboard/settings/page.tsx
     | \`/feed\` // app/feed/page.tsx
+    | \`/feed/%5Bslug%5D\` // app/feed/(.)%5Bslug%5D/page.tsx
     | \`/x/%5Bslug%5D\` // app/x/%5Bslug%5D/page.tsx
     | \`pages/api/hello.ts\` // pages/api/hello.ts
   `);
       // Dynamic routes, including redirect and rewrite sources converted from
       // path-to-regexp syntax, and the route app/feed/(.)item/[id] intercepts,
-      // which has no page of its own.
+      // which has no page of its own. Like Next.js, the route
+      // app/feed/(.)%5Bslug%5D intercepts stays a literal static route above.
       expect(dynamicRoutes).toBe(`type DynamicRoutes<T extends string = string> = 
     | \`/_shop/\${OptionalCatchAllSlug<T>}\` // app/%5Fshop/[[...category]]/page.tsx
     | \`/api-legacy/\${SafeSlug<T>}/\${OptionalCatchAllSlug<T>}\` // /api-legacy/[version]/[[...endpoint]]
@@ -918,21 +920,46 @@ describe("generateRouteTypes with typedRoutes", () => {
     });
   });
 
-  it("reads typedRoutes from an inline vinext({ nextConfig }) like the plugin", async () => {
+  // What `vinext typegen` does: read the plugin's inline nextConfig and its
+  // appDir from the Vite config, as the plugin itself would.
+  it("reads typedRoutes and the route directories from the Vite config like the plugin", async () => {
     await withTempProject(async (root) => {
       await cp(TYPED_ROUTES_INLINE_CONFIG_FIXTURE, root, { recursive: true });
       await linkPackage(root, "vinext");
 
-      const config = await resolveNextConfig(
-        await loadProjectNextConfig(root, PHASE_PRODUCTION_BUILD),
-        root,
-      );
+      const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD);
+      const config = await resolveNextConfig(projectConfig.nextConfig, root);
       expect(config.typedRoutes).toBe(true);
+      expect(projectConfig.routeRoot?.appDir).toBe("frontend");
 
-      const result = await generateRouteTypes({ root, typedRoutes: config.typedRoutes });
-      expect(await readFile(result.linkTypesPath!, "utf-8")).toContain("| `/` // app/page.tsx");
+      const routeDirs = resolveProjectRouteDirs(root, projectConfig.routeRoot ?? {});
+      expect(routeDirs).toEqual({
+        appDir: path.join(root, "frontend", "app"),
+        pagesDir: path.join(root, "frontend", "pages"),
+      });
+      const result = await generateRouteTypes({
+        root,
+        ...routeDirs,
+        typedRoutes: config.typedRoutes,
+      });
+      const dts = await readFile(result.linkTypesPath!, "utf-8");
+      expect(dts).toContain("| `/` // frontend/app/page.tsx");
+      expect(dts).toContain("| `/about` // frontend/pages/about.tsx");
     });
   }, 30_000);
+
+  it("leaves the App Router out under disableAppRouter, like the plugin", async () => {
+    await withTypedRoutesProject(async (root) => {
+      expect(resolveProjectRouteDirs(root, {})).toEqual({
+        appDir: path.join(root, "app"),
+        pagesDir: path.join(root, "pages"),
+      });
+      expect(resolveProjectRouteDirs(root, { disableAppRouter: true })).toEqual({
+        appDir: null,
+        pagesDir: path.join(root, "pages"),
+      });
+    });
+  });
 
   it("does not write link.d.ts when typedRoutes is off, and removes a stale one", async () => {
     await withTypedRoutesProject(async (root) => {

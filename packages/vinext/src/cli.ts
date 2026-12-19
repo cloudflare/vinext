@@ -27,12 +27,12 @@ import { init as runInit } from "./init.js";
 import { resolveInitOptions } from "./init-platform.js";
 import { loadDotenv } from "./config/dotenv.js";
 import {
-  loadProjectNextConfig,
+  loadProjectConfig,
   resolveNextConfig,
   PHASE_PRODUCTION_BUILD,
 } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
-import { generateRouteTypes } from "./typegen.js";
+import { generateRouteTypes, resolveProjectRouteDirs } from "./typegen.js";
 import { isUnknownRecord } from "./utils/record.js";
 import {
   findViteRoot,
@@ -288,13 +288,15 @@ async function typegen() {
     root,
     mode: "production",
   });
-  // Like the plugin, an inline vinext({ nextConfig }) replaces next.config.*.
-  const resolvedNextConfig = await resolveNextConfig(
-    await loadProjectNextConfig(root, PHASE_PRODUCTION_BUILD),
-    root,
-  );
+  // Like the plugin, an inline vinext({ nextConfig }) replaces next.config.*,
+  // and vinext({ appDir, disableAppRouter }) decide the route directories.
+  const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD);
+  const resolvedNextConfig = await resolveNextConfig(projectConfig.nextConfig, root);
+  const routeDirs = resolveProjectRouteDirs(root, projectConfig.routeRoot ?? {});
   const result = await generateRouteTypes({
     root,
+    appDir: routeDirs.appDir,
+    pagesDir: routeDirs.pagesDir,
     pageExtensions: resolvedNextConfig.pageExtensions,
     typedRoutes: resolvedNextConfig.typedRoutes,
     redirects: resolvedNextConfig.unprocessedCustomRoutes.redirects,

@@ -22,6 +22,7 @@ import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { findViteConfigPath } from "../utils/project.js";
+import { findVinextRouteRootConfigInPlugins, type VinextRouteRootConfig } from "./prerender.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
@@ -564,16 +565,17 @@ export async function findVinextNextConfigInPlugins(
 }
 
 /**
- * The next.config a project's vinext plugin uses, for CLI commands that run
- * outside Vite: an inline `vinext({ nextConfig })` in its Vite config, which
- * replaces next.config.*, or else next.config.* itself.
+ * The config a project's vinext plugin uses, for CLI commands that run
+ * outside Vite: its next.config, which an inline `vinext({ nextConfig })` in
+ * the Vite config replaces, and the plugin's `appDir` and `disableAppRouter`.
  */
-export async function loadProjectNextConfig(
+export async function loadProjectConfig(
   root: string,
   phase: string,
-): Promise<NextConfig | null> {
+): Promise<{ nextConfig: NextConfig | null; routeRoot: VinextRouteRootConfig | null }> {
   const viteConfigPath = findViteConfigPath(root);
   let inline: NextConfigInput | null = null;
+  let routeRoot: VinextRouteRootConfig | null = null;
   if (viteConfigPath) {
     try {
       const { loadConfigFromFile } = await import("vite");
@@ -589,11 +591,15 @@ export async function loadProjectNextConfig(
         "silent",
       );
       inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
+      routeRoot = await findVinextRouteRootConfigInPlugins(loaded?.config.plugins);
     } catch {
       // A Vite config whose plugins can't load here: next.config decides.
     }
   }
-  return inline ? await resolveNextConfigInput(inline, phase) : await loadNextConfig(root, phase);
+  const nextConfig = inline
+    ? await resolveNextConfigInput(inline, phase)
+    : await loadNextConfig(root, phase);
+  return { nextConfig, routeRoot };
 }
 
 /**

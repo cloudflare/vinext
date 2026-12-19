@@ -26,6 +26,11 @@ type InterceptingRoute = {
   /** The URL pattern this intercepts (e.g. "/photos/:id") */
   targetPattern: string;
   /**
+   * Raw filesystem segments of the route this intercepts, before route
+   * groups, slots and dynamic segments are converted (e.g. ["photos", "[id]"]).
+   */
+  targetSegments?: string[];
+  /**
    * URL pattern of the *intercepting route* — the path that owns the slot
    * containing this interception marker, with route groups and `@slot`
    * segments stripped. Mirrors Next.js' `interceptingRoute` from
@@ -3149,6 +3154,7 @@ function collectInterceptingPages(
         errorPaths: errorBoundaries.map((boundary) => boundary.path),
         errorTreePositions: errorBoundaries.map((boundary) => boundary.treePosition),
         targetPattern: targetPattern.pattern,
+        targetSegments: targetPattern.segments,
         sourceMatchPattern,
         pagePath: page,
         sourcePageSegments: path.relative(appDir, path.dirname(page)).split("/").filter(Boolean),
@@ -3229,7 +3235,7 @@ function computeInterceptTarget(
   interceptRoot: string,
   routeDir: string,
   appDir: string,
-): { pattern: string; params: string[] } | null {
+): { pattern: string; params: string[]; segments: string[] } | null {
   // Determine the base segments for target resolution.
   // We work on route segments (not filesystem paths) so that route groups
   // and parallel slots are properly skipped when climbing.
@@ -3295,7 +3301,7 @@ function computeInterceptTarget(
   const { urlSegments, params } = convertedTarget;
 
   const pattern = "/" + urlSegments.join("/");
-  return { pattern: pattern === "/" ? "/" : pattern, params };
+  return { pattern: pattern === "/" ? "/" : pattern, params, segments: allSegments };
 }
 
 function formatInterceptionRoutePath(
