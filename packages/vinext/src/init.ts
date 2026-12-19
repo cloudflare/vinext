@@ -539,10 +539,14 @@ function addDependencyEntries(root: string, deps: string[], { dev }: { dev: bool
   if (!fs.existsSync(pkgPath)) return [];
 
   const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
-  if (!isUnknownRecord(pkg)) return [];
+  if (!isUnknownRecord(pkg)) {
+    throw new Error("Cannot add dependencies: package.json must contain a JSON object.");
+  }
   const targetKey = dev ? "devDependencies" : "dependencies";
-  // Leave a malformed dependencies field alone rather than overwrite it.
-  if (pkg[targetKey] != null && !isUnknownRecord(pkg[targetKey])) return [];
+  // Fail visibly rather than overwrite a malformed field or skip required entries.
+  if (pkg[targetKey] != null && !isUnknownRecord(pkg[targetKey])) {
+    throw new Error(`Cannot add dependencies: "${targetKey}" in package.json must be an object.`);
+  }
   const target = dependencyMap(pkg, targetKey) ?? {};
   pkg[targetKey] = target;
   const dependencies = dependencyMap(pkg, "dependencies");
