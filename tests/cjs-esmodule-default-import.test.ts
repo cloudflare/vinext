@@ -11,13 +11,18 @@
  * `exports.default` as the default export. Vite 8 follows Node in
  * `"type": "module"` packages and gives `module.exports` instead.
  *
- * Known limitation, not covered here: in `vinext dev`, Server Components and
- * SSR load such packages through @vitejs/plugin-rsc's CommonJS module-runner
- * transform, which exports `module.exports` as the default.
+ * vinext sets Vite's `legacy.inconsistentCjsInterop` for builds only. In a
+ * build, Rolldown's `__toESM` then honours `__esModule`, and still falls back
+ * to `module.exports` for a module without an own `default`
+ * (`fake-named-only`), as Turbopack's `interopEsm` does. Vite's dev import
+ * analysis has no such fallback, so dev keeps Node's interop.
  *
- * The fixture's package lives in `__test_packages__` and is copied into the
- * isolated fixture's node_modules, so it is resolved and pre-bundled like an
- * installed dependency.
+ * Known limitation: in `vinext dev`, a default import of such a package still
+ * gives `module.exports`, in the browser and in Server Components and SSR.
+ *
+ * The fixture's packages live in `__test_packages__` and are copied into the
+ * isolated fixture's node_modules, so they are resolved and pre-bundled like
+ * installed dependencies.
  */
 
 import fs from "node:fs";
@@ -31,7 +36,7 @@ import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-cjs-esmodule-default");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
-/** Copies the fixture and installs its CommonJS test package into node_modules. */
+/** Copies the fixture and installs its CommonJS test packages into node_modules. */
 async function createFixtureWithCjsPackage(prefix: string): Promise<string> {
   const fixtureDir = await createIsolatedFixture(FIXTURE_SOURCE_DIR, prefix);
   const nodeModules = path.join(fixtureDir, "node_modules");
@@ -46,11 +51,15 @@ async function createFixtureWithCjsPackage(prefix: string): Promise<string> {
       : entry.isDirectory();
     fs.symlinkSync(target, path.join(nodeModules, entry.name), isDirectory ? "junction" : "file");
   }
-  fs.cpSync(
-    path.join(FIXTURE_SOURCE_DIR, "__test_packages__", "fake-use-media"),
-    path.join(nodeModules, "fake-use-media"),
-    { recursive: true },
-  );
+  for (const name of ["fake-use-media", "fake-named-only"]) {
+    fs.cpSync(
+      path.join(FIXTURE_SOURCE_DIR, "__test_packages__", name),
+      path.join(nodeModules, name),
+      {
+        recursive: true,
+      },
+    );
+  }
   return fixtureDir;
 }
 
@@ -69,21 +78,27 @@ describe('default import of an __esModule CommonJS package in a "type": "module"
       if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
     });
 
-    it("unwraps exports.default of the pre-bundled package", async () => {
+    it("keeps Node's interop, so a package without an own default is not undefined", async () => {
+      expect(server!.config.legacy?.inconsistentCjsInterop).toBeFalsy();
       const result = await server!.environments.client.transformRequest(
         "/app/sidebar-provider.tsx",
       );
       const code = result?.code ?? "";
-      // The import comes from the pre-bundled dependency, whose default
+      // Each import comes from the pre-bundled dependency, whose default
       // export is the package's module.exports.
-      const optimizedImport = /import (\w+) from "[^"]*\/deps\/fake-use-media\.js/;
-      expect(code).toMatch(optimizedImport);
-      const cjsModule = optimizedImport.exec(code)![1];
-      // The client binding takes exports.default when the module is flagged
-      // __esModule, rather than module.exports itself.
-      expect(code).toContain(
-        `const useMedia = !${cjsModule}.__esModule ? ${cjsModule} : ${cjsModule}.default`,
-      );
+      for (const [pkg, local] of [
+        ["fake-use-media", "useMedia"],
+        ["fake-named-only", "namedOnly"],
+      ]) {
+        const optimizedImport = new RegExp(`import (\\w+) from "[^"]*/deps/${pkg}\\.js`);
+        expect(code).toMatch(optimizedImport);
+        const cjsModule = optimizedImport.exec(code)![1];
+        // Node's interop binds module.exports. Vite's legacy interop would
+        // emit `!m.__esModule ? m : m.default`, which is undefined for a
+        // module without an own default.
+        expect(code).toContain(`const ${local} = ${cjsModule};`);
+        expect(code).not.toContain(`${cjsModule}.__esModule`);
+      }
     }, 60_000);
   });
 
@@ -129,6 +144,9 @@ describe('default import of an __esModule CommonJS package in a "type": "module"
       // The Client Component calls it during SSR without throwing
       // "useMedia is not a function".
       expect(html).toContain('<div id="client">desktop</div>');
+      // Without an own default, the default import is module.exports.
+      expect(html).toContain("server named-only default: <!-- -->named-only");
+      expect(html).toContain('<div id="client-named-only">named-only</div>');
       expect(res.status).toBe(200);
     }, 60_000);
 

@@ -4481,9 +4481,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // flagged `__esModule` its `exports.default`, whatever the importer's
           // package type. Vite 8 follows Node instead in `"type": "module"`
           // packages, which `vinext init` creates, and gives `module.exports`
-          // there, in builds and in the dev browser. Its legacy interop checks
-          // `__esModule` everywhere. A user's explicit setting wins.
-          ...(config.legacy?.inconsistentCjsInterop === undefined
+          // there. Its legacy interop checks `__esModule` everywhere, and in a
+          // build Rolldown's `__toESM` still falls back to `module.exports`
+          // when there is no own `default`, as Turbopack does. Builds only:
+          // Vite's dev import analysis has no such fallback, so the flag would
+          // turn that shape into `undefined` in the dev browser. A user's
+          // explicit setting wins.
+          ...(env.command === "build" && config.legacy?.inconsistentCjsInterop === undefined
             ? { legacy: { inconsistentCjsInterop: true } }
             : {}),
           ...(devCliLifecycleEnabled ? { [VINEXT_DEV_CLI_LIFECYCLE]: true } : {}),
