@@ -5,8 +5,8 @@
  * which has no such path, and its Fizz entries must still load the real build
  * with a client React. tests/fixtures/linked-react-dom lays out such packages
  * outside any node_modules. Only dependencies' requests (importers under
- * node_modules, as Next.js tells them apart) get the Fizz build; app code
- * keeps the stubs. The end-to-end behaviour is covered by
+ * node_modules, as Next.js tells them apart) get the bare entries' Fizz build;
+ * app code keeps the stubs for them, but not for the explicit builds. The end-to-end behaviour is covered by
  * tests/app-route-handler-react-dom-server.test.ts.
  */
 import path from "node:path";
@@ -76,10 +76,16 @@ describe.each(Object.entries(resolvers))("a linked react-dom, in the %s", (_, re
     );
   });
 
-  it("leaves app code's Fizz entries to the react-server stubs", async () => {
-    for (const id of ["react-dom/server", "react-dom/server.edge", "react-dom/static"]) {
+  it("leaves app code's bare Fizz entries to the react-server stubs", async () => {
+    for (const id of ["react-dom/server", "react-dom/static"]) {
       expect(await resolve(id, APP_FILE)).toBeUndefined();
     }
+  });
+
+  it("resolves app code's explicit builds to the real build, as Next.js does", async () => {
+    expect(await resolve("react-dom/server.edge", APP_FILE)).toBe(
+      canonical(path.join(REACT_DOM, "server.edge.js")),
+    );
   });
 
   it("leaves explicit .node and .bun builds to the react-server stubs, as Next.js does", async () => {
@@ -123,17 +129,16 @@ describe.each(Object.entries(resolvers))("a linked react-dom, in the %s", (_, re
 describe("RSC dev", () => {
   const resolve = resolveWith(createRscFizzDevPlugin());
 
-  it("loads the pre-bundled build for a dependency's explicit edge and browser builds", async () => {
-    expect(await resolve("react-dom/server.edge", DEPENDENCY_FILE)).toBe(PREBUNDLED_SERVER);
-    expect(await resolve("react-dom/server.browser", DEPENDENCY_FILE)).toBe(PREBUNDLED_SERVER);
+  it("loads the pre-bundled build for explicit edge and browser builds", async () => {
+    for (const importer of [DEPENDENCY_FILE, APP_FILE]) {
+      expect(await resolve("react-dom/server.edge", importer)).toBe(PREBUNDLED_SERVER);
+      expect(await resolve("react-dom/server.browser", importer)).toBe(PREBUNDLED_SERVER);
+    }
     expect(await resolve("react-dom/server", DEPENDENCY_FILE)).toBeUndefined();
   });
 
-  it("loads the react-server stubs for app code instead of the pre-bundle", async () => {
+  it("loads the react-server stubs for app code's bare entries instead of the pre-bundle", async () => {
     expect(await resolve("react-dom/server", APP_FILE)).toBe(
-      canonical(path.join(REACT_DOM, "server.react-server.js")),
-    );
-    expect(await resolve("react-dom/server.edge", APP_FILE)).toBe(
       canonical(path.join(REACT_DOM, "server.react-server.js")),
     );
     expect(await resolve("react-dom/static", APP_FILE)).toBe(

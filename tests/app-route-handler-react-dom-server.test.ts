@@ -11,9 +11,10 @@
  * crates/next-core/src/next_import_map.rs), with a client build of React for
  * Fizz to render with.
  *
- * Only dependencies get the Fizz build: Next.js fails the build when app code
- * imports react-dom/server in a server file, so app code keeps the error. The
- * fixture's library sits under deps/node_modules for that reason.
+ * Only dependencies get the bare entries' Fizz build: Next.js fails the build
+ * when app code imports react-dom/server in a server file, so app code keeps
+ * the error. The fixture's library sits under deps/node_modules for that
+ * reason. App code can still use the explicit edge and browser builds.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -70,14 +71,15 @@ async function expectRenderedRoutes(baseUrl: string): Promise<void> {
   expect(explicit.status).toBe(200);
   expect(explicitBody).toBe("<p>Hello Build</p>".repeat(4));
 
-  // App code importing react-dom/server, react-dom/static and
-  // react-dom/server.edge keeps react-dom's react-server stubs.
+  // App code keeps react-dom's react-server stubs for the bare
+  // react-dom/server and react-dom/static, and renders through the explicit
+  // edge and browser builds.
   const appCode = await fetch(`${baseUrl}/api/app-code-render`);
   expect(appCode.status).toBe(200);
   expect(await appCode.json()).toEqual([
     "react-dom/server is not supported in React Server Components.",
     "react-dom/static is not supported in React Server Components.",
-    "react-dom/server is not supported in React Server Components.",
+    ...Array(4).fill("<p>Hello App</p>"),
   ]);
 }
 
