@@ -935,6 +935,11 @@ type ConfigKeys = {
    * set by an unresolved spread) or differs between phase branches.
    */
   pageExtensionsUnresolved?: boolean;
+  /**
+   * Whether every phase branch sets `experimental.turbopackUseBuiltinBabel`
+   * to the literal `false`.
+   */
+  builtinBabelDisabled?: boolean;
 };
 
 /** The property key name of an object property, or null for spreads/computed keys. */
@@ -1128,9 +1133,11 @@ function collectConfigKeys(source: string): ConfigKeys {
       return spread.length === 1 ? expandSpreads(spread[0], depth + 1) : [prop];
     });
   let pageExtensionsUnresolved = false;
+  let builtinBabelDisabled = configObjs.length > 0;
   for (const configObj of configObjs) {
     let branchExts: string[] | undefined;
     let branchUnresolved = false;
+    let branchBabelDisabled = false;
     // Within one object a later property replaces an earlier one (including
     // one from a spread), so child keys are tracked per branch, then merged.
     const branchNested = new Map<string, Set<string>>();
@@ -1150,6 +1157,7 @@ function collectConfigKeys(source: string): ConfigKeys {
         branchUnresolved = branchExts === undefined;
       }
       branchNested.delete(name);
+      if (name === "experimental") branchBabelDisabled = false;
       const childObjs = resolveObjects(value);
       if (!childObjs.length) continue;
       const children = new Set<string>();
@@ -1157,6 +1165,10 @@ function collectConfigKeys(source: string): ConfigKeys {
         for (const childProp of childObj.properties) {
           const childName = propertyKeyName(childProp);
           if (childName) children.add(childName);
+          if (name === "experimental" && childName === "turbopackUseBuiltinBabel") {
+            const childValue = unwrapExpression((childProp as ESTree.ObjectProperty).value);
+            branchBabelDisabled = childValue?.type === "Literal" && childValue.value === false;
+          }
         }
       }
       branchNested.set(name, children);
@@ -1166,6 +1178,7 @@ function collectConfigKeys(source: string): ConfigKeys {
     }
     branchExtensions.push(branchExts);
     if (branchUnresolved) pageExtensionsUnresolved = true;
+    if (!branchBabelDisabled) builtinBabelDisabled = false;
   }
   if (!pageExtensionsUnresolved && branchExtensions.some(Boolean)) {
     const sets = branchExtensions.map((e) => normalizePageExtensions(e));
@@ -1173,7 +1186,7 @@ function collectConfigKeys(source: string): ConfigKeys {
     else pageExtensionsUnresolved = true;
   }
 
-  return { top, nested, pageExtensions, pageExtensionsUnresolved };
+  return { top, nested, pageExtensions, pageExtensionsUnresolved, builtinBabelDisabled };
 }
 
 function findNextConfigPath(root: string): string | null {
@@ -1640,7 +1653,17 @@ export function checkConventions(root: string): CheckItem[] {
   }
 
   const babelConfigFile = findBabelConfigFile(root);
-  if (babelConfigFile && /\.[cm]js$/.test(babelConfigFile)) {
+  const nextConfigPath = babelConfigFile ? findNextConfigPath(root) : null;
+  const builtinBabelDisabled =
+    nextConfigPath !== null &&
+    collectConfigKeys(fs.readFileSync(nextConfigPath, "utf-8")).builtinBabelDisabled === true;
+  if (babelConfigFile && builtinBabelDisabled) {
+    items.push({
+      name: `Babel config (${path.basename(babelConfigFile)})`,
+      status: "supported",
+      detail: "ignored, as experimental.turbopackUseBuiltinBabel is false",
+    });
+  } else if (babelConfigFile && /\.[cm]js$/.test(babelConfigFile)) {
     items.push({
       name: `Babel config (${path.basename(babelConfigFile)})`,
       status: "unsupported",

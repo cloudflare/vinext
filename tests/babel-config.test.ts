@@ -23,6 +23,7 @@ import { buildPagesFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow");
 const OPTIONS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-options");
 const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-ignore");
+const DISABLED_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-disabled");
 const buildDirs: string[] = [];
 
 afterAll(() => {
@@ -130,11 +131,14 @@ describe("project Babel config", () => {
     expect(result?.code).toContain('const target = "web"');
   });
 
-  it("names the optimizer pass after the Babel config's content", () => {
+  it("names the optimizer pass after the Babel config's content and transpilePackages", () => {
     // Vite hashes only optimizer plugin names into its prebundle cache key.
-    const optimizerPluginName = (root: string) => {
+    const optimizerPluginName = (root: string, transpilePackages: string[] = []) => {
       const plugin = createBabelConfigPlugin({
-        getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+        getNextConfig: () => ({
+          turbopackUseBuiltinBabel: true,
+          turbopackTranspilePackages: transpilePackages,
+        }),
       });
       (plugin.config as (config: { root: string }) => void)({ root });
       const config: {
@@ -150,6 +154,40 @@ describe("project Babel config", () => {
     expect(name).toMatch(/^vinext:babel-optimize-deps:[0-9a-f]+$/);
     expect(optimizerPluginName(FIXTURE)).toBe(name);
     expect(optimizerPluginName(OPTIONS_FIXTURE)).not.toBe(name);
+    expect(optimizerPluginName(FIXTURE, ["flow-typed-lib"])).not.toBe(name);
+    expect(optimizerPluginName(FIXTURE, ["b", "a"])).toBe(optimizerPluginName(FIXTURE, ["a", "b"]));
+  });
+
+  it("drops build output of the old config when build --watch sees the config change", async () => {
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    configResolved({
+      root: OPTIONS_FIXTURE,
+      command: "build",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const file = path.join(OPTIONS_FIXTURE, "src/target.js");
+    const code = fs.readFileSync(file, "utf-8");
+    const run = () =>
+      transform.handler.call(
+        { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
+        code,
+        file,
+      );
+
+    const first = await run();
+    // The repeated build passes share one result...
+    expect(await run()).toBe(first);
+    // ...until the watched config changes.
+    (plugin.watchChange as (id: string) => void)(path.join(OPTIONS_FIXTURE, ".babelrc"));
+    const rebuilt = await run();
+    expect(rebuilt).not.toBe(first);
+    expect(rebuilt?.code).toBe(first?.code);
   });
 
   it("asks for @babel/core when a Babel config is found without it", () => {
@@ -167,6 +205,20 @@ describe("project Babel config", () => {
     expect(checkConventions(FIXTURE)).toContainEqual(
       expect.objectContaining({ name: "Babel config (.babelrc)", status: "supported" }),
     );
+  });
+
+  it("is reported as ignored by vinext check when experimental.turbopackUseBuiltinBabel is false", () => {
+    // An .mjs config only stops the build while the Babel config is in use.
+    const items = checkConventions(DISABLED_FIXTURE).filter((item) =>
+      item.name.startsWith("Babel config"),
+    );
+    expect(items).toEqual([
+      expect.objectContaining({
+        name: "Babel config (babel.config.mjs)",
+        status: "supported",
+        detail: expect.stringContaining("ignored"),
+      }),
+    ]);
   });
 
   it("doesn't need @babel/core when the Babel config is turned off", () => {

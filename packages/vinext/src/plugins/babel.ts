@@ -151,11 +151,13 @@ export function findBabelConfigFile(root: string): string | null {
 }
 
 /**
- * A hash of the Babel config files in the root, for the dev optimizer's cache
- * key: Vite hashes only the names of `optimizeDeps` plugins into it.
+ * A hash of what the dev optimizer's Babel pass depends on, the Babel config
+ * files in the root and `transpilePackages`, for its cache key: Vite hashes
+ * only the names of `optimizeDeps` plugins into it.
  */
-function babelConfigHash(root: string): string {
+function optimizerPassHash(root: string, transpilePackages: readonly string[]): string {
   const hash = createHash("sha256");
+  hash.update(JSON.stringify([...transpilePackages].sort())).update("\0");
   for (const name of BABEL_CONFIG_FILES) {
     try {
       const content = fs.readFileSync(path.join(root, name));
@@ -324,7 +326,10 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       // Dev prebundles dependencies in its own Rolldown pipeline, outside
       // Vite's plugins: give `transpilePackages` the same Babel pass there.
       const target = environmentTarget({ name, config: { consumer: config.consumer } });
-      const configHash = babelConfigHash(configRoot);
+      const passHash = optimizerPassHash(
+        configRoot,
+        options.getNextConfig()?.turbopackTranspilePackages ?? [],
+      );
       config.optimizeDeps ??= {};
       config.optimizeDeps.rolldownOptions ??= {};
       const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
@@ -335,9 +340,9 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
             ? [configuredPlugins]
             : []),
         {
-          // The config's hash in the name makes Vite prebundle again when the
-          // config changes.
-          name: `vinext:babel-optimize-deps:${configHash}`,
+          // The hash in the name makes Vite prebundle again when the config
+          // or `transpilePackages` change.
+          name: `vinext:babel-optimize-deps:${passHash}`,
           transform: {
             filter: { id: { include: BABEL_SOURCE_RE, exclude: /^\0/ } },
             handler(code: string, id: string) {
@@ -385,6 +390,14 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       }
       configFile = found;
       config.logger.info(`[vinext] Using external babel configuration from ${configFile}`);
+    },
+
+    watchChange(id) {
+      // `build --watch` keeps the build cache across rebuilds: drop the output
+      // of the old config.
+      if (buildCache && configFile && toSlash(id) === configFile) {
+        buildCache = createTransformCache();
+      }
     },
 
     transform: {
