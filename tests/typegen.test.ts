@@ -2,10 +2,17 @@ import { describe, it, expect, vi } from "vite-plus/test";
 import { createLogger, createServer, type ViteDevServer } from "vite-plus";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import fsPromises, {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
@@ -725,14 +732,15 @@ describe("dev route type generation on server close", () => {
     const writeFileSpy = vi.spyOn(fsPromises, "writeFile").mockImplementation((async (
       ...args: Parameters<typeof fsPromises.writeFile>
     ) => {
-      const inProject = toSlash(String(args[0])).startsWith(`${toSlash(tmpDir)}/`);
+      const target = typeof args[0] === "string" ? toSlash(args[0]) : null;
+      const inProject = target?.startsWith(`${toSlash(tmpDir)}/`) ?? false;
       if (inProject) pendingWrites++;
       try {
         return await originalWriteFile(...args);
       } finally {
         if (inProject) {
           pendingWrites--;
-          events.push(`write ${path.basename(String(args[0]))}`);
+          events.push(`write ${path.basename(target!)}`);
         }
       }
     }) as typeof fsPromises.writeFile);
