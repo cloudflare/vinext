@@ -2335,6 +2335,8 @@ importers:
 
   tests/fixtures/multi-stage-http: {}
 
+  tests/fixtures/multi-stage-http-edge: {}
+
   tests/fixtures/og-font-package: {}
 
   tests/fixtures/optimize-imports-node-cjs: {}
