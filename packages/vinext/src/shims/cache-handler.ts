@@ -694,6 +694,11 @@ class LazyDataCacheHandler implements CacheHandler {
   resetRequestCache(): void {
     this.loadedHandler?.resetRequestCache?.();
   }
+
+  /** The handler this proxy resolved to, once it has. */
+  get resolvedHandler(): CacheHandler | undefined {
+    return this.loadedHandler;
+  }
 }
 
 function getActiveHandler(): CacheHandler {
@@ -773,6 +778,25 @@ export function getUseCacheHandler(kind: string): CacheHandler {
     return dataHandler;
   }
   return getDefaultKindMemoryHandler();
+}
+
+/**
+ * Whether `handler` is one of the in-memory stores vinext creates itself (the
+ * memory data handler, plain "use cache"'s own store, or prerendering's no-op
+ * handler), rather than a data cache adapter an app or the platform supplied.
+ * Like Next.js's `isBuiltInCacheHandler` (server/use-cache/handlers.ts), it
+ * looks at the handler instance, not the kind: `"use cache: remote"` without an
+ * adapter lands in vinext's memory handler and reports as built-in. A lazy
+ * adapter proxy reports what it resolved to, and as built-in until then.
+ */
+export function isBuiltInUseCacheHandler(handler: CacheHandler): boolean {
+  const resolved = handler instanceof LazyDataCacheHandler ? handler.resolvedHandler : handler;
+  if (resolved === undefined) return true;
+  return (
+    isFrameworkMemoryHandler(resolved) ||
+    isNoOpHandler(resolved) ||
+    resolved === globalHandlers[DEFAULT_KIND_HANDLER_KEY]
+  );
 }
 
 /**

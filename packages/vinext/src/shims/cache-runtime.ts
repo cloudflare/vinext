@@ -28,6 +28,8 @@
 import { cache as reactCache } from "react";
 import {
   getUseCacheHandler,
+  isBuiltInUseCacheHandler,
+  type CacheHandler,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -590,6 +592,53 @@ export function clearPrivateCache(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Shared entries reused for the rest of a request
+// ---------------------------------------------------------------------------
+
+/**
+ * A shared entry this request already read or produced, unless it may no longer
+ * be served. Like Next.js's `completedCacheInvocations` (use-cache-wrapper.ts),
+ * a stored entry is reused only when the request doesn't bypass caches
+ * (`shouldForceRevalidate`: an on-demand revalidation; draft mode never reaches
+ * the shared cache), and is dropped once a tag it carries, or one of the
+ * request's soft tags, was revalidated earlier in the request. The call then
+ * reads the handler as if nothing were kept.
+ */
+function readCompletedCacheInvocation(
+  key: string,
+  softTags: readonly string[],
+): CacheHandlerValue | undefined {
+  if (!isInsideUnifiedScope()) return undefined;
+  const completed = getRequestContext().completedCacheInvocations;
+  const entry = completed.get(key);
+  if (entry === undefined || _isOnDemandRevalidate()) return undefined;
+  const tags = entry.value?.kind === "FETCH" ? (entry.value.tags ?? []) : [];
+  if (_hasPendingRevalidatedTag([...tags, ...softTags])) {
+    completed.delete(key);
+    return undefined;
+  }
+  return entry;
+}
+
+/**
+ * Keep a shared entry for the rest of the request where a later call would
+ * otherwise read the handler again. Like Next.js, which retains completed
+ * invocations only for kinds whose handler isn't built in
+ * (`isBuiltInCacheHandler`): a data cache adapter's read can be a network round
+ * trip, while a read from vinext's own memory handler is a map lookup. Keyed by
+ * the coarse key, as root params are fixed within a request.
+ */
+function retainCompletedCacheInvocation(
+  handler: CacheHandler,
+  key: string,
+  entry: CacheHandlerValue,
+): void {
+  if (!isInsideUnifiedScope() || isBuiltInUseCacheHandler(handler)) return;
+  // A stale entry already started its background regeneration.
+  getRequestContext().completedCacheInvocations.set(key, { ...entry, cacheState: undefined });
+}
+
+// ---------------------------------------------------------------------------
 // Root-param-aware shared cache keys
 // ---------------------------------------------------------------------------
 
@@ -981,11 +1030,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Like Next.js's `shouldForceRevalidate`, an on-demand revalidation
       // (`res.revalidate()`) ignores the existing entry but still executes and
       // stores the fresh result below.
-      let existing: CacheHandlerValue | null = null;
+      //
+      // An entry this request already read or produced is reused without a read.
+      const completed = readCompletedCacheInvocation(coarseCacheKey, softTags);
+      let existing: CacheHandlerValue | null = completed ?? null;
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
-      if (!_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
+      if (!completed && !_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
         try {
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
@@ -1096,6 +1148,18 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               expire: effectiveLife.expire,
               stale: effectiveLife.stale,
             } satisfies CachedFetchValue;
+            if (propagate) {
+              // Like Next.js, a write failure still leaves the entry for this request.
+              retainCompletedCacheInvocation(handler, coarseCacheKey, {
+                lastModified: timestamp,
+                value: cacheValue,
+                cacheControl: {
+                  revalidate: revalidateSeconds,
+                  expire: effectiveLife.expire,
+                  stale: effectiveLife.stale,
+                },
+              });
+            }
             const cacheContext = {
               fetchCache: true,
               tags: ctx.tags,
@@ -1212,6 +1276,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             { preserveServerReferences: true },
           );
           if (!omitted) recordRequestScopedCacheControl(cacheControl);
+          if (!completed) retainCompletedCacheInvocation(handler, coarseCacheKey, existing);
           if (existing.cacheState === "stale") {
             const staleEntry = existing;
             regenerateInBackground(id, () => generate(false, staleEntry));

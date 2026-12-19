@@ -1,0 +1,236 @@
+/**
+ * Reuse of a completed "use cache" entry for the rest of a request.
+ *
+ * Ported from Next.js (vercel/next.js#96727):
+ * - test/e2e/app-dir/use-cache-custom-handler/app/sequential-dedupe/page.tsx
+ *   "should reach the cache handler only once for sequential calls in a request"
+ *   counts `ModernCustomCacheHandler::get` and expects one read.
+ * - test/e2e/app-dir/use-cache/app/(dynamic)/private-dedup-sequential
+ *
+ * Next.js retains a completed invocation on the work store
+ * (`completedCacheInvocations`, use-cache-wrapper.ts) for private caches and for
+ * kinds whose handler is platform- or config-supplied (`!isBuiltInCacheHandler`),
+ * so a second sequential call with non-reference-equal arguments joins it
+ * instead of reading the handler again. In vinext, "use cache: remote" with a
+ * configured data cache adapter is that platform-supplied handler.
+ */
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import {
+  MemoryCacheHandler,
+  cacheTag,
+  revalidateTag,
+  setCacheHandler,
+  type CacheHandler,
+} from "../packages/vinext/src/shims/cache.js";
+import {
+  configureMemoryCacheHandler,
+  getDataCacheHandler,
+} from "../packages/vinext/src/shims/cache-handler.js";
+import {
+  clearPrivateCache,
+  registerCachedFunction,
+} from "../packages/vinext/src/shims/cache-runtime.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
+
+/** A data cache adapter (not vinext's own memory handler) that counts reads. */
+class CountingAdapter implements CacheHandler {
+  readonly inner = new MemoryCacheHandler();
+  gets = 0;
+  sets = 0;
+  async get(...args: Parameters<CacheHandler["get"]>) {
+    this.gets++;
+    return this.inner.get(...args);
+  }
+  async set(...args: Parameters<CacheHandler["set"]>) {
+    this.sets++;
+    return this.inner.set(...args);
+  }
+  async revalidateTag(...args: Parameters<CacheHandler["revalidateTag"]>) {
+    return this.inner.revalidateTag(...args);
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Two sequential calls with fresh argument objects and a delay between them, as
+// in the Next.js fixture, so reuse can only come from this request's entry.
+async function callTwice<T>(getData: (params: { id: number }) => Promise<T>): Promise<T[]> {
+  const a = await getData({ id: 1 });
+  await sleep(20);
+  const b = await getData({ id: 1 });
+  return [a, b];
+}
+
+function registerCounted(id: string, variant: string, tag?: string) {
+  const counter = { executions: 0 };
+  const getData = registerCachedFunction(
+    async (params: { id: number }) => {
+      if (tag) cacheTag(tag);
+      counter.executions++;
+      return `${params.id}:${counter.executions}`;
+    },
+    id,
+    variant,
+  );
+  return { counter, getData };
+}
+
+describe("use cache: sequential calls in one request", () => {
+  afterEach(() => setCacheHandler(new MemoryCacheHandler()));
+
+  it('"use cache: private" runs its body once for two sequential calls', async () => {
+    clearPrivateCache();
+    let executions = 0;
+    const getData = registerCachedFunction(
+      async (params: { id: number }) => {
+        executions++;
+        return `${params.id}:${executions}`;
+      },
+      "test:private-dedup-sequential",
+      "private",
+    );
+
+    const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+      const a = await getData({ id: 1 });
+      await sleep(20);
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(second).toBe(first);
+    expect(executions).toBe(1);
+  });
+
+  it('"use cache: remote" with an adapter reaches the adapter once for two sequential calls', async () => {
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+
+    let executions = 0;
+    const getData = registerCachedFunction(
+      async (params: { id: number }) => {
+        executions++;
+        return `${params.id}:${executions}`;
+      },
+      "test:remote-dedup-sequential",
+      "remote",
+    );
+
+    const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+      // A fresh object literal per call and a delay between them, as in the
+      // Next.js fixture: reuse must come from the stored entry of this request.
+      const a = await getData({ id: 1 });
+      await sleep(20);
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(second).toBe(first);
+    expect(executions).toBe(1);
+    expect(adapter.sets).toBe(1);
+    // Next.js: `toIncludeRepeated("ModernCustomCacheHandler::get", 1)`.
+    expect(adapter.gets).toBe(1);
+  });
+
+  it('"use cache: remote" reuses an adapter hit for the rest of the request only', async () => {
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    const { counter, getData } = registerCounted("test:remote-dedup-hit", "remote");
+
+    // The first request fills the adapter.
+    await runWithRequestContext(createRequestContext(), () => getData({ id: 1 }));
+    expect(adapter.gets).toBe(1);
+
+    // The next request reads the hit once, then reuses it.
+    const [first, second] = await runWithRequestContext(createRequestContext(), () =>
+      callTwice(getData),
+    );
+    expect(second).toBe(first);
+    expect(counter.executions).toBe(1);
+    expect(adapter.gets).toBe(2);
+
+    // A new request doesn't see the previous request's entries.
+    await runWithRequestContext(createRequestContext(), () => getData({ id: 1 }));
+    expect(adapter.gets).toBe(3);
+    expect(counter.executions).toBe(1);
+  });
+
+  it('"use cache: remote" drops a reused entry once its tag is revalidated in the request', async () => {
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    const { counter, getData } = registerCounted(
+      "test:remote-dedup-revalidated",
+      "remote",
+      "dedup-tag",
+    );
+
+    const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+      const a = await getData({ id: 1 });
+      revalidateTag("dedup-tag");
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(first).toBe("1:1");
+    expect(second).toBe("1:2");
+    expect(counter.executions).toBe(2);
+    // As in Next.js, a discarded entry sends the call back to the handler.
+    expect(adapter.gets).toBe(2);
+  });
+
+  it('"use cache: remote" bypasses the reused entry on an on-demand revalidation', async () => {
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    const { counter, getData } = registerCounted("test:remote-dedup-on-demand", "remote");
+
+    const [first, second] = await runWithRequestContext(
+      createRequestContext({ isOnDemandRevalidate: true }),
+      () => callTwice(getData),
+    );
+
+    expect(first).toBe("1:1");
+    expect(second).toBe("1:2");
+    expect(counter.executions).toBe(2);
+    expect(adapter.gets).toBe(0);
+  });
+
+  it("keeps no entries for vinext's own memory handler", async () => {
+    // Like Next.js's built-in handlers: plain "use cache", and "use cache:
+    // remote" without an adapter, read a map in memory, so their entries aren't
+    // kept for the request.
+    for (const name of ["vinext.cacheHandler", "vinext.explicitCacheHandler"]) {
+      delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for(name)];
+    }
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    delete (globalThis as Record<PropertyKey, unknown>)[
+      Symbol.for("vinext.useCacheDefaultHandler")
+    ];
+    const memory = getDataCacheHandler();
+    let gets = 0;
+    const get = memory.get.bind(memory);
+    memory.get = (...args) => {
+      gets++;
+      return get(...args);
+    };
+
+    try {
+      const remote = registerCounted("test:memory-remote-no-retain", "remote");
+      const plain = registerCounted("test:memory-default-no-retain", "");
+      const context = createRequestContext();
+      await runWithRequestContext(context, async () => {
+        await callTwice(remote.getData);
+        await callTwice(plain.getData);
+      });
+
+      expect(remote.counter.executions).toBe(1);
+      expect(plain.counter.executions).toBe(1);
+      expect(context.completedCacheInvocations.size).toBe(0);
+      // Both kinds share vinext's memory handler and read it on every call.
+      expect(gets).toBe(4);
+    } finally {
+      memory.get = get;
+    }
+  });
+});
