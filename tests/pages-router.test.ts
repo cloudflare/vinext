@@ -3858,6 +3858,22 @@ export const config = { matcher: "${matcher}" };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
     });
 
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${baseUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
+    });
+
     it("returns { pageProps } JSON for a getStaticProps page", async () => {
       // /isr-test uses getStaticProps with revalidate; the data endpoint
       // must bypass the HTML ISR cache and surface the props as JSON
@@ -9491,6 +9507,22 @@ describe("Production server middleware (Pages Router)", () => {
       expect(res.headers.get("content-type")).toContain("application/json");
       const json = (await res.json()) as { pageProps: { message: string } };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
+    });
+
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${prodUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {
