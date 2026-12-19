@@ -47,7 +47,7 @@ test.beforeAll(async () => {
     logLevel: "silent",
     // A user chunk group that matches the `next/dynamic` module and the
     // layout, which import `global.css`. A group also takes its modules'
-    // dependencies, so without the `global-css` group's priority it would take
+    // dependencies, so without the `stylesheet` group's priority it would take
     // `global.css` first and bundle it with each build's other CSS.
     build: {
       rolldownOptions: {
@@ -132,11 +132,15 @@ test.describe("next-dynamic-css (vinext)", () => {
     await expect(page.locator("#b")).toHaveCSS("color", "rgb(0, 0, 255)");
   });
 
-  test("keeps a global stylesheet imported after a CSS module after it", async ({ page }) => {
-    // Stylesheets apply in import order, so c-global.css overrides c.module.css.
+  test("keeps a global stylesheet imported between two CSS modules between them", async ({
+    page,
+  }) => {
+    // Stylesheets apply in import order: c-global.css overrides c.module.css,
+    // and c-after.module.css overrides c-global.css.
     await page.goto(`${baseUrl}/c`);
     await expect(page.locator("#c")).toHaveText("Hello C");
     await expect(page.locator("#c")).toHaveCSS("color", "rgb(255, 0, 0)");
+    await expect(page.locator("#c")).toHaveCSS("background-color", "rgb(0, 128, 0)");
   });
 
   test("applies a prefetched route's stylesheets only once it renders", async ({ page }) => {

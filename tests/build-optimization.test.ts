@@ -25,8 +25,8 @@ import {
   createRscFrameworkChunkOutputConfig,
   createMultiStageCodeSplittingConfig,
   createMultiStageChunkFileNames,
-  GLOBAL_STYLESHEET_CHUNK_GROUP,
-  globalStylesheetChunkName,
+  STYLESHEET_CHUNK_GROUP,
+  stylesheetChunkName,
   RSC_FRAMEWORK_CHUNK_TEST,
   sanitizeRscChunkFileName,
   isRscFrameworkModule,
@@ -6777,30 +6777,31 @@ describe("getClientTreeshakeConfig", () => {
   });
 });
 
-// ─── globalStylesheetChunkName ────────────────────────────────────────────────
+// ─── stylesheetChunkName ──────────────────────────────────────────────────────
 
-describe("globalStylesheetChunkName", () => {
-  it("names one chunk per global stylesheet, the same in every build", () => {
-    const name = globalStylesheetChunkName("/app/page/global.css");
-    expect(name).toMatch(/^global-css-[0-9a-f]{12}$/);
-    expect(globalStylesheetChunkName("/app/page/global.css")).toBe(name);
-    expect(globalStylesheetChunkName("/app/page/global2.css")).not.toBe(name);
-    expect(globalStylesheetChunkName("/app/styles.scss")).toMatch(/^global-css-/);
+describe("stylesheetChunkName", () => {
+  it("names one chunk per stylesheet, CSS modules included, the same in every build", () => {
+    const name = stylesheetChunkName("/app/page/global.css");
+    expect(name).toMatch(/^css-[0-9a-f]{12}$/);
+    expect(stylesheetChunkName("/app/page/global.css")).toBe(name);
+    expect(stylesheetChunkName("/app/page/global2.css")).not.toBe(name);
+    expect(stylesheetChunkName("/app/styles.scss")).toMatch(/^css-/);
+    expect(stylesheetChunkName("/app/page/server.module.css")).toMatch(/^css-/);
+    expect(stylesheetChunkName("/app/page/styles.module.scss")).toMatch(/^css-/);
     // Vite still emits a stylesheet imported with any other query.
-    const themed = globalStylesheetChunkName("/app/page/global.css?theme=dark");
-    expect(themed).toMatch(/^global-css-/);
+    const themed = stylesheetChunkName("/app/page/global.css?theme=dark");
+    expect(themed).toMatch(/^css-/);
     expect(themed).not.toBe(name);
+    expect(stylesheetChunkName("/app/page/server.module.css?theme=dark")).toMatch(/^css-/);
   });
 
-  it("leaves CSS modules, non-emitting queries and other modules alone", () => {
-    expect(globalStylesheetChunkName("/app/page/server.module.css")).toBeNull();
-    expect(globalStylesheetChunkName("/app/page/styles.module.scss")).toBeNull();
-    expect(globalStylesheetChunkName("/app/page/server.module.css?theme=dark")).toBeNull();
-    expect(globalStylesheetChunkName("/app/page/global.css?inline")).toBeNull();
-    expect(globalStylesheetChunkName("/app/page/global.css?url")).toBeNull();
-    expect(globalStylesheetChunkName("/app/page/global.css?raw")).toBeNull();
-    expect(globalStylesheetChunkName("\0virtual:styles.css")).toBeNull();
-    expect(globalStylesheetChunkName("/app/page/page.tsx")).toBeNull();
+  it("leaves non-emitting queries and other modules alone", () => {
+    expect(stylesheetChunkName("/app/page/global.css?inline")).toBeNull();
+    expect(stylesheetChunkName("/app/page/global.css?url")).toBeNull();
+    expect(stylesheetChunkName("/app/page/global.css?raw")).toBeNull();
+    expect(stylesheetChunkName("/app/page/server.module.css?inline")).toBeNull();
+    expect(stylesheetChunkName("\0virtual:styles.css")).toBeNull();
+    expect(stylesheetChunkName("/app/page/page.tsx")).toBeNull();
   });
 });
 
@@ -6815,7 +6816,7 @@ describe("createRscFrameworkChunkOutputConfig", () => {
       sanitizeFileName: sanitizeRscChunkFileName,
       codeSplitting: {
         groups: [
-          GLOBAL_STYLESHEET_CHUNK_GROUP,
+          STYLESHEET_CHUNK_GROUP,
           {
             name: "framework",
             test: RSC_FRAMEWORK_CHUNK_TEST,

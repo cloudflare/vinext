@@ -287,7 +287,7 @@ import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js"
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
-import { createGlobalStylesheetChunksPlugin } from "./plugins/global-stylesheet-chunks.js";
+import { createStylesheetChunksPlugin } from "./plugins/stylesheet-chunks.js";
 import {
   createRouteClientReferencesFallbackPlugin,
   createRscClientReferenceLoadersPlugin,
@@ -10467,9 +10467,9 @@ export const loadServerActionClient = ${
       }),
     );
     plugins.push(createScanBuildCssPlugin());
-    // The RSC and client environments split global stylesheets into chunks
+    // The RSC and client environments split stylesheets into chunks
     // of their own whichever way @vitejs/plugin-rsc is registered.
-    plugins.push(createGlobalStylesheetChunksPlugin());
+    plugins.push(createStylesheetChunksPlugin());
   }
   if (rscPluginPromise) {
     plugins.push(createRscReferenceValidationNormalizerPlugin());
