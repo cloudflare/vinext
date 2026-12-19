@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ViteDevServer } from "vite";
+import type { RunnableDevEnvironment, ViteDevServer } from "vite";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -377,6 +377,24 @@ describe("App Router next/font is scoped to the requested route (dev)", () => {
 
   it("keeps a module's font calls in call order when one is read only at runtime", async () => {
     expect(await mixedOwnerFonts(baseUrl)).toEqual(EXPECTED_MIXED_OWNER_FONTS);
+  });
+  it("links every server font stylesheet for a render whose owners are unknown", async () => {
+    // A render the font lookup doesn't know carries every font: in dev too,
+    // it links the stylesheets of every server owner, as the build's
+    // manifest lists them all.
+    const rsc = server!.environments.rsc as RunnableDevEnvironment;
+    const every = (await rsc.runner.import("virtual:vinext-font-owners?stylesheets")) as {
+      default: string[];
+    };
+    const linked: string[] = [];
+    for (const pathname of ["/", "/b", "/f"]) {
+      const html = await (await fetch(`${baseUrl}${pathname}`)).text();
+      linked.push(
+        ...(await documentCss(baseUrl, html)).hrefs.map((href) => href.replaceAll("&amp;", "&")),
+      );
+    }
+    expect(linked.length).toBeGreaterThan(0);
+    expect(every.default).toEqual(expect.arrayContaining(linked));
   });
 });
 

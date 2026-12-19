@@ -263,12 +263,16 @@ export function createFontOwnerManifestPlugin(options: {
         : query.has("global-not-found")
           ? GLOBAL_NOT_FOUND
           : query.get("route");
+      // `?stylesheets`: the stylesheets of every server owner, for a render
+      // that carries every font, as the build's manifest lists them all.
+      const everyStylesheet = query.has("stylesheets");
       const files = pattern === null ? undefined : renderFiles().get(pattern);
       const manager = await options.getManager(config);
       const rsc = server.environments.rsc as DevEnvironment | undefined;
       const ssr = server.environments.ssr as DevEnvironment | undefined;
-      // Unknown route or environments: every font, as before fonts were scoped.
-      if (!files || !manager || !rsc || !ssr) return "export default null";
+      if (!manager || !rsc || !ssr || (everyStylesheet && this.environment.name !== "rsc")) {
+        return everyStylesheet ? "export default [];" : "export default null";
+      }
 
       // Editing any module a walk read can change the render's fonts.
       const watch = (file: string | null) => {
@@ -303,6 +307,19 @@ export function createFontOwnerManifestPlugin(options: {
         });
         return { server: [...serverOwners], client: [...clientOwners].sort() };
       };
+      if (everyStylesheet) {
+        const owners = new Set<string>();
+        for (const render of renderFiles().values()) {
+          for (const roots of [render.files, ...render.interceptFiles.values()]) {
+            for (const key of (await ownersOf(roots)).server) owners.add(key);
+          }
+        }
+        const hrefs: string[] = [];
+        for (const key of owners) hrefs.push(...(await devFontStylesheets(rsc, key)));
+        return `export default ${JSON.stringify([...new Set(hrefs)])};`;
+      }
+      // Unknown route: every font, as before fonts were scoped.
+      if (!files) return "export default null";
       const own = await ownersOf(files.files);
       const intercepts: Record<string, string[]> = {};
       for (const [interceptionId, interceptFiles] of files.interceptFiles) {

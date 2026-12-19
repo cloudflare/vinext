@@ -1173,9 +1173,13 @@ function __getNavigationFontOwners(route, interceptionId) {
     return intercept ? [...owners.route, ...intercept] : owners.route;
   });
 }
-// The hrefs of the owners' font stylesheets (see plugins/font-css.ts).
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts); null,
+// every font's, those of every owner known so far.
 async function __getFontStylesheets(owners) {
-  const hrefs = await Promise.all((owners ?? []).map((owner) =>
+  if (owners == null) {
+    return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheets`)}).then((m) => m.default);
+  }
+  const hrefs = await Promise.all(owners.map((owner) =>
     import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheet=`)} + encodeURIComponent(owner)).then((m) => m.default),
   ));
   return [...new Set(hrefs.flat())];
