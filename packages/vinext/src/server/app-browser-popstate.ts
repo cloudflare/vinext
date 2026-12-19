@@ -1,4 +1,3 @@
-import { isAppOwnedHistoryState } from "./app-history-state.js";
 import {
   isExternalHistoryState,
   readHistoryStateTraversalIndex,
@@ -136,6 +135,10 @@ export type NavigationLike = {
 // replaceState, so until the listener is added a key mismatch means a
 // traversal went unobserved. Only entries the App Router wrote can be restored
 // (Next.js checks __NA); on any other entry the traversal is left unhandled.
+// A shallow-history entry (an app's own pushState/replaceState) counts as
+// one: Next.js's patched History API copies __NA onto it, as vinext's copies
+// the App Router's traversal index next to its external marker, and the
+// router restores such entries on a normal popstate.
 //
 // `bootstrapEntryKey` is the entry the hydration-time history write landed on.
 // That write stamps the rendered page's state on it, so a pushState made
@@ -156,6 +159,6 @@ export function hasMissedAppRouterTraversal(
     currentEntry != null &&
     activationEntry.key !== currentEntry.key &&
     currentEntry.key !== bootstrapEntryKey &&
-    isAppOwnedHistoryState(historyState)
+    readHistoryStateTraversalIndex(historyState) !== null
   );
 }

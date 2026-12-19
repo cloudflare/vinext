@@ -75,10 +75,17 @@ async function reloadPageBHoldingClientModules(
     homeSearch = "",
     linkName = "Go to B",
     heading = "Page B",
-  }: { homeSearch?: string; linkName?: string; heading?: string } = {},
+    beforeNavigate,
+  }: {
+    homeSearch?: string;
+    linkName?: string;
+    heading?: string;
+    beforeNavigate?: () => Promise<void>;
+  } = {},
 ) {
   await page.goto(`${baseURL}/popstate-capture-guard${homeSearch}`);
   await waitForAppRouterHydration(page);
+  await beforeNavigate?.();
   await page.getByRole("link", { name: linkName }).click();
   await expect(page.getByRole("heading", { name: heading })).toBeVisible();
 
@@ -121,6 +128,38 @@ test("Back before a reloaded page hydrates renders the traversed-to page", async
   await expect(page.getByRole("heading", { name: "Page B" })).toBeVisible();
   await page.goBack();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+});
+
+// Next.js's patched pushState copies __NA onto an app's shallow-history entry,
+// so hasMissedTraversal() replays a Back to it as to any App Router entry.
+test("Back to a shallow-history entry before a reloaded page hydrates renders it", async ({
+  page,
+  baseURL,
+}) => {
+  const releaseModules = await reloadPageBHoldingClientModules(page, baseURL, {
+    beforeNavigate: async () => {
+      await page.evaluate(() =>
+        window.history.pushState({ shallow: true }, "", "/popstate-capture-guard?shallow=1"),
+      );
+      expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?shallow=1`);
+    },
+  });
+  await page.goBack({ waitUntil: "commit" });
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?shallow=1`);
+  releaseModules();
+  await waitForAppRouterHydration(page);
+
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?shallow=1`);
+  expect(await page.evaluate(() => (window as unknown as { __stayed?: boolean }).__stayed)).toBe(
+    true,
+  );
+
+  await page.goForward();
+  await expect(page.getByRole("heading", { name: "Page B" })).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?shallow=1`);
 });
 
 // A push before hydration that copies the entry's App Router state is replayed

@@ -11863,12 +11863,18 @@ describe("hasMissedAppRouterTraversal", () => {
     const currentEntry = { key: "other" };
     expect(hasMissedAppRouterTraversal({ activation, currentEntry }, null)).toBe(false);
     expect(hasMissedAppRouterTraversal({ activation, currentEntry }, { app: true })).toBe(false);
+    const externalState = { __vinext_externalHistoryState: true };
+    expect(hasMissedAppRouterTraversal({ activation, currentEntry }, externalState)).toBe(false);
+  });
+
+  it("reports a traversal to a shallow-history entry that copied App Router state", () => {
+    // Next.js's patched pushState copies __NA onto the app's own entries.
     expect(
       hasMissedAppRouterTraversal(
-        { activation, currentEntry },
+        { activation, currentEntry: { key: "other" } },
         { __vinext_externalHistoryState: true, __vinext_historyIndex: 1 },
       ),
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it("reports nothing without the Navigation API", () => {
