@@ -142,9 +142,9 @@ describe.each([
     );
   });
 
-  it("requires ES modules as their namespace or their module.exports export", () => {
+  it("requires ES modules as their namespace or their module.exports export, re-exported or their own", () => {
     expect(html).toMatch(
-      /<p id="require-esm">require esm: (<!-- -->)?named(<!-- -->)? (<!-- -->)?module\.exports<\/p>/,
+      /<p id="require-esm">require esm: (<!-- -->)?named(<!-- -->)? (<!-- -->)?module\.exports(<!-- -->)? (<!-- -->)?own inner<\/p>/,
     );
   });
 

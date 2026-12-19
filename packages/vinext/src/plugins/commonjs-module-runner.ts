@@ -1,6 +1,6 @@
 import MagicString from "magic-string";
 import { parse, type DevEnvironment, type Environment, type ESTree, type Plugin } from "vite";
-import type { ssrExportAllKey } from "vite/module-runner";
+import type { ssrExportAllKey, ssrModuleExportsKey } from "vite/module-runner";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { findAstBindingScope, isFunctionNode, walkAstScopes } from "./ast-scope.js";
 import { forEachAstChild, staticStringValue } from "./ast-utils.js";
@@ -11,31 +11,40 @@ import { magicStringTransformResult } from "./transform-result.js";
 // Vite's ESM module runner in App Router apps. Pages-only apps don't load
 // plugin-rsc, so vinext runs the same conversion for them.
 
-// Every converted module's marker function, in a registry private to vinext,
-// so only a module converted here is recognised by it: an ES module that
-// exports a function of the same name is never called.
+// The module object of every module converted here, in a registry private to
+// vinext, keyed by the module's own namespace (the runner's exports object,
+// which importers get, even in a cycle) and by its marker function. Nothing
+// in it is ever called, and an ES module can't add itself to it.
 const CONVERTED_MODULE_REGISTRY = `globalThis[Symbol.for("vinext.commonjs-module-runner")]`;
 
-// Picks what `require()` returns from an imported module's namespace. A
-// module converted here returns its whole `module.exports`, read through its
-// registered marker function, so a `require()` back into a module that is
-// still running (a cycle) gets its partial exports, as in Node. Checked first:
-// its named exports include every key of `module.exports`, which may be
-// `"module.exports"` itself. Another namespace with a `"module.exports"`
-// export returns that, as Node's `require(esm)` does and as Node's own
-// namespace of a CommonJS module has it. So does the default of a namespace
-// whose other exports all mirror it (an optimized CommonJS module). Anything
-// else returns the namespace.
+// The exports object the module runner passes to every module it evaluates:
+// the namespace its importers get. Typed by Vite's public constant without
+// loading the runner here.
+const SSR_MODULE_EXPORTS_KEY: typeof ssrModuleExportsKey = "__vite_ssr_exports__";
+
+// Picks what `require()` returns from an imported module's namespace, as
+// Node's `require` does:
+// - a module converted here returns its whole `module.exports`, as it is so
+//   far in a cycle. Checked first: its named exports include every key of
+//   `module.exports`, which may be `"module.exports"` itself;
+// - a namespace with a `"module.exports"` export returns that, as Node's
+//   `require(esm)` does and as Node's own namespace of a CommonJS module has
+//   it;
+// - an ES module that re-exports a converted module with `export *` (and
+//   with it, its marker) returns that module's `module.exports`, as under
+//   Node, where `export *` re-exports the `"module.exports"` export of a
+//   CommonJS module's namespace;
+// - the default of a namespace whose other exports all mirror it (an
+//   optimized CommonJS module);
+// - anything else returns the namespace.
 const cjsInteropHelper = (name: string): string =>
-  `function ${name}(m) { return ${CONVERTED_MODULE_REGISTRY}?.has(m.__cjs_module_runner_transform) ? m.__cjs_module_runner_transform() : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
+  `function ${name}(m) { const r = ${CONVERTED_MODULE_REGISTRY}; if (r?.has(m)) return r.get(m).exports; if ("module.exports" in m) return m["module.exports"]; const t = r?.get(m.__cjs_module_runner_transform); if (t) return t.exports; return "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }`;
 
 /**
  * The export every module converted here ends with; marks it as converted.
- * A function declaration, so it is hoisted: in a cycle, the module runner
- * gives the importer the namespace of a module that is still running, whose
- * other exports aren't initialized yet, and this returns its `module.exports`
- * as it is so far. The prelude registers it (see
- * {@link CONVERTED_MODULE_REGISTRY}) before the module's code runs.
+ * A function declaration, so it is hoisted: the prelude registers it, with
+ * the module's namespace (see {@link CONVERTED_MODULE_REGISTRY}), before the
+ * module's code runs.
  */
 export const COMMONJS_MODULE_RUNNER_MARKER =
   "export function __cjs_module_runner_transform() { return module.exports; }";
@@ -162,7 +171,7 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   };
   for (const statement of ast.body) visit(statement, true);
 
-  let prelude = `const module = { exports: {} };\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakSet()).add(__cjs_module_runner_transform);\n`;
+  let prelude = `const module = { exports: {} };\n(${CONVERTED_MODULE_REGISTRY} ??= new WeakMap()).set(${SSR_MODULE_EXPORTS_KEY}, module).set(__cjs_module_runner_transform, module);\n`;
   if (changed) prelude += `${cjsInteropHelper(interop)}\n${hoisted.join("")}`;
   prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.

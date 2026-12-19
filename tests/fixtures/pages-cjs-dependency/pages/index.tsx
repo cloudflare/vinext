@@ -10,7 +10,7 @@ import { condition, file, requireOnly } from "cjs-require-condition";
 import { field, block, instance } from "cjs-class-require";
 import thisExports from "cjs-this-exports";
 import wrapperScope from "cjs-wrapper-scope";
-import { named, kind } from "cjs-require-esm";
+import { named, kind, facades } from "cjs-require-esm";
 import {
   value as guardedValue,
   lazy as guardedLazy,
@@ -57,7 +57,7 @@ export default function HomePage() {
         wrapper scope: {wrapperScope.kind} {String(wrapperScope.returned)}
       </p>
       <p id="require-esm">
-        require esm: {named} {kind}
+        require esm: {named} {kind} {facades}
       </p>
       <p id="guarded-import-only">
         guarded import only: {guardedValue} {guardedLazy} {guardedCode} {guardedStyle}
