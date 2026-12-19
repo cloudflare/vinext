@@ -44,6 +44,7 @@ export default defineConfig({
       "packages/types/next/upstream/**",
       // Flow syntax, which only the fixture's Babel config can parse.
       "tests/fixtures/pages-babel-flow/lib/mycomponent.js",
+      "tests/fixtures/pages-babel-flow-route/pages/index.js",
       // Keeps an escaped identifier that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
     ],

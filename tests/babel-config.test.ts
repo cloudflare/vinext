@@ -24,6 +24,7 @@ const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow");
 const OPTIONS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-options");
 const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-ignore");
 const DISABLED_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-disabled");
+const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
 const buildDirs: string[] = [];
 
 afterAll(() => {
@@ -70,6 +71,14 @@ describe("project Babel config", () => {
     expect(entry).not.toMatch(/\btype Props\b/);
     expect(entry).toContain("Transpiled Babel");
     expect(entry).not.toMatch(/\btype Greeting\b/);
+  }, 120_000);
+
+  it("stops the build when a page uses syntax only the Babel config can parse", async () => {
+    // vinext reads `getServerSideProps` from the page's source before Babel
+    // runs. A page it can't parse must not build as a static page.
+    await expect(buildPagesFixture(FLOW_ROUTE_FIXTURE)).rejects.toThrow(
+      /Can't read the exports of pages\/index\.js: it uses syntax that only your Babel config can parse/,
+    );
   }, 120_000);
 
   it("ignores the Babel config when experimental.turbopackUseBuiltinBabel is false", async () => {

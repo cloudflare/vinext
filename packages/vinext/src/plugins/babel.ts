@@ -32,6 +32,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import path, { toSlash } from "pathslash";
 import type { Plugin } from "vite";
+import { canAnalyzeRouteSource } from "../build/report.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { isPathInside, stripViteModuleQuery } from "../utils/path.js";
@@ -135,6 +136,11 @@ type BabelConfigPluginOptions = {
   vinextRuntimeDir?: string;
   /** Resolves `@babel/core` from the project root; returns null when it isn't installed. */
   resolveBabelCore?: (root: string) => string | null;
+  /**
+   * Whether vinext reads this file's exports or segment config from its
+   * source (pages, App Router page/layout/default/route files, middleware).
+   */
+  isRouteFile?: (filename: string) => boolean;
 };
 
 /** The project's Babel config file, as Turbopack finds it: in the root only. */
@@ -407,6 +413,18 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
         const filename = toSlash(stripViteModuleQuery(id));
         if (!isEligible(filename)) return null;
         this.addWatchFile(configFile);
+        // vinext reads route files' exports from their source before Babel
+        // runs. Stop, as a build without the Babel config would, rather than
+        // miss a `getServerSideProps` or segment config it can't parse.
+        if (options.isRouteFile?.(filename) && !canAnalyzeRouteSource(code)) {
+          throw new Error(
+            `[vinext] Can't read the exports of ${path.relative(root, filename)}: it uses syntax ` +
+              "that only your Babel config can parse, and vinext reads the exports and segment " +
+              "config of route files before Babel runs. Keep Babel-only syntax, such as Flow's " +
+              "exact object types, out of pages, App Router page, layout, default and route " +
+              "files and middleware, for example in a module they import.",
+          );
+        }
         return transformWithBabel(code, filename, environmentTarget(this.environment));
       },
     },

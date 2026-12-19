@@ -3329,7 +3329,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // A project Babel config runs first, as Turbopack's Babel loader does
     // ahead of SWC, so syntax only it understands (Flow, a plugin's output)
     // reaches every later transform as plain JS/TS.
-    createBabelConfigPlugin({ getNextConfig: () => nextConfig, vinextRuntimeDir: __dirname }),
+    createBabelConfigPlugin({
+      getNextConfig: () => nextConfig,
+      vinextRuntimeDir: __dirname,
+      isRouteFile: (file) =>
+        (hasPagesDir && isPathInside(pagesDir, file) && fileMatcher.isPageFile(file)) ||
+        (hasAppDir &&
+          isPathInside(appDir, file) &&
+          (fileMatcher.isAppRouterPage(file) ||
+            fileMatcher.isAppLayoutFile(file) ||
+            fileMatcher.isAppDefaultFile(file))) ||
+        (middlewarePath !== null && toSlash(middlewarePath) === file),
+    }),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
