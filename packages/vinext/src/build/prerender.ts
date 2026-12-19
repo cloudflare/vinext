@@ -2223,8 +2223,16 @@ export async function prerenderApp({
           // writes nothing for another status, or when the handler used
           // request data, and fails the build only on a thrown error.
           // Ported from Next.js: packages/next/src/export/routes/app-route.ts
-          const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
-          if (fatal) {
+          //
+          // Next.js's export calls the handler directly, past next.config
+          // redirects and rewrites. This render goes through the router, so
+          // write only what this route's handler answered; another answer,
+          // even another handler's error, leaves the handler unwritten, as
+          // before Route Handlers exported.
+          const answeredByHandler =
+            response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) ===
+            encodePrerenderRouteHandlerMarker(routePattern);
+          if (answeredByHandler && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await response.body?.cancel();
             return {
               route: routePattern,
@@ -2233,13 +2241,6 @@ export async function prerenderApp({
               fatal: true,
             };
           }
-          // Next.js's export calls the handler directly, past next.config
-          // redirects and rewrites. This render goes through the router, so
-          // write only what this route's handler answered; another answer
-          // leaves the handler unwritten, as before Route Handlers exported.
-          const answeredByHandler =
-            response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) ===
-            encodePrerenderRouteHandlerMarker(routePattern);
           if (
             !answeredByHandler ||
             (response.status >= 400 && response.status !== 404) ||

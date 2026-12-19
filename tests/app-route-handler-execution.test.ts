@@ -119,43 +119,84 @@ function createDynamicUsageState(): {
 }
 
 describe("app route handler execution helpers", () => {
+  function executeForBuild(
+    options: Pick<Parameters<typeof executeAppRouteHandler>[0], "handler" | "handlerFn"> & {
+      pattern: string;
+      url: string;
+    },
+  ) {
+    const dynamicUsage = createDynamicUsageState();
+    return executeAppRouteHandler({
+      buildPageCacheTags: (pathname) => [pathname],
+      cleanPathname: options.pattern,
+      clearRequestContext() {},
+      consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+      executionContext: null,
+      getAndClearPendingCookies: () => [],
+      getCollectedFetchTags: () => [],
+      getDraftModeCookieHeader: () => null,
+      handler: options.handler,
+      handlerFn: options.handlerFn,
+      isAutoHead: false,
+      isProduction: true,
+      isrRouteKey: (pathname) => "route:" + pathname,
+      async isrSet() {},
+      markDynamicUsage: dynamicUsage.markDynamicUsage,
+      method: "GET",
+      middlewareContext: { headers: null, status: null },
+      params: {},
+      reportRequestError() {},
+      request: new Request(options.url),
+      revalidateSeconds: null,
+      routePattern: options.pattern,
+      setHeadersAccessPhase: () => "render",
+    });
+  }
+
   // A route pattern keeps decoded static segments, which a header value can't
   // hold, so the build's handler marker is percent-encoded.
   it("names a non-Latin-1 route pattern in the build prerender marker", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     try {
-      const dynamicUsage = createDynamicUsageState();
-      const response = await executeAppRouteHandler({
-        buildPageCacheTags: (pathname) => [pathname],
-        cleanPathname: "/日本",
-        clearRequestContext() {},
-        consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
-        executionContext: null,
-        getAndClearPendingCookies: () => [],
-        getCollectedFetchTags: () => [],
-        getDraftModeCookieHeader: () => null,
-        handler: { dynamic: "force-static" },
-        handlerFn: () => new Response("japan"),
-        isAutoHead: false,
-        isProduction: true,
-        isrRouteKey: (pathname) => "route:" + pathname,
-        async isrSet() {},
-        markDynamicUsage: dynamicUsage.markDynamicUsage,
-        method: "GET",
-        middlewareContext: { headers: null, status: null },
-        params: {},
-        reportRequestError() {},
-        request: new Request("https://example.com/%E6%97%A5%E6%9C%AC"),
-        revalidateSeconds: null,
-        routePattern: "/日本",
-        setHeadersAccessPhase: () => "render",
-      });
+      const response = await runWithExecutionContext(
+        { waitUntil() {}, isBuildPrerender: true },
+        () =>
+          executeForBuild({
+            handler: { dynamic: "force-static" },
+            handlerFn: () => new Response("japan"),
+            pattern: "/日本",
+            url: "https://example.com/%E6%97%A5%E6%9C%AC",
+          }),
+      );
 
       expect(response.status).toBe(200);
       expect(response.headers.get("x-vinext-prerender-route-handler")).toBe(
         encodeURIComponent("/日本"),
       );
       await expect(response.text()).resolves.toBe("japan");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // The prerender server answers other requests too, such as a handler
+  // fetching another one during the build. Only the build's own requests,
+  // which carry its secret, get the export's handling.
+  it("answers a request the build didn't send as at request time", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const response = await runWithExecutionContext({ waitUntil() {} }, () =>
+        executeForBuild({
+          handler: { dynamic: "force-static" },
+          handlerFn: () => new Response("upstream failure", { status: 500 }),
+          pattern: "/api/upstream",
+          url: "https://example.com/api/upstream",
+        }),
+      );
+
+      expect(response.status).toBe(500);
+      expect(response.headers.get("x-vinext-prerender-route-handler")).toBeNull();
+      await expect(response.text()).resolves.toBe("upstream failure");
     } finally {
       vi.unstubAllEnvs();
     }

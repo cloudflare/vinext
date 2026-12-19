@@ -188,8 +188,17 @@ describe("static export: a Route Handler that throws", () => {
 
   it("fails the export", async () => {
     root = await build(ERROR_FIXTURE_DIR, "vinext-static-export-route-error-");
-    await expect(runPrerender({ root })).rejects.toThrow("/api/throws");
-    await expect(fs.access(path.join(root, "dist/client/api/throws"))).rejects.toThrow();
+    const error = await runPrerender({ root }).then(
+      () => null,
+      (rejection: unknown) => rejection,
+    );
+    expect(error).toBeInstanceOf(Error);
+    // A thrown error, and a body the handler already read from, which
+    // Next.js's `response.blob()` rejects.
+    for (const route of ["/api/throws", "/api/disturbed"]) {
+      expect((error as Error).message).toContain(route);
+      await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
+    }
   }, 240_000);
 });
 
@@ -248,7 +257,12 @@ describe("static export: root Route Handler under basePath", () => {
   // The render goes through the router, so a next.config redirect or rewrite
   // answers instead of the handler. Its answer isn't written under the
   // handler's filename; the handler is left out of the export.
-  it.each(["/api/redirected", "/api/rewritten"])(
+  it.each([
+    "/api/redirected",
+    "/api/rewritten",
+    // Rewritten to another handler, which throws: not this handler's error.
+    "/api/rewritten-to-throws",
+  ])(
     "writes no other route's answer for %s",
     async (route) => {
       await expect(fs.access(path.join(root, "dist/client/docs", route))).rejects.toThrow();
