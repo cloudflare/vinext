@@ -420,6 +420,43 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
 
+  test("shows the same logged Error again once the overlay is dismissed", async ({ page }) => {
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-same-object");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged again after dismissal",
+    );
+    await page.getByTestId("vinext-dev-error-close").click();
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-indicator")).toBeHidden();
+
+    await page.getByTestId("trigger-console-error-same-object").click();
+    await expect(page.getByTestId("vinext-dev-error-indicator")).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+  });
+
+  test("reports a thrown plain value that was only logged as a console.error argument", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-value-then-throw").click();
+    await expect(page.getByTestId("console-value-error-boundary")).toBeVisible();
+    // Two entries: the formatted console message, and error.tsx's catch of
+    // the thrown value.
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText(/of 2$/);
+    const titles: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      titles.push((await page.getByTestId("vinext-dev-error-title").textContent()) ?? "");
+      await page.keyboard.press("ArrowLeft");
+    }
+    expect(titles.sort()).toEqual(["Console Error", "Runtime Error"]);
+  });
+
   test("surfaces a console.error logged during startup, before hydration", async ({ page }) => {
     // The route manifest import starts as soon as the App Router boots; when
     // it fails, the runtime logs it through console.error.

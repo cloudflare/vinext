@@ -88,13 +88,22 @@ type ReactRefreshWindow = Window &
 // instances we've reported and skip them in the global handlers.
 const reportedErrors = new WeakSet<object>();
 
-// Errors first reported as console errors. React's caught and uncaught
-// callbacks skip them, so a logged Error that React later catches stays the
-// one Console Error entry, as Next.js's overlay keeps it.
-const consoleReportedErrors = new WeakSet<object>();
+// The overlay entry each reported error object got. Next.js compares a new
+// report with the overlay's current entries, so these checks only count an
+// entry still shown: once the overlay is dismissed or cleared by Fast
+// Refresh, the same error shows again.
+const entryIdByError = new WeakMap<object, number>();
 
-function wasReportedAsConsoleError(error: unknown): boolean {
-  return !!error && typeof error === "object" && consoleReportedErrors.has(error);
+function shownEntry(error: unknown): ReportedError | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const id = entryIdByError.get(error);
+  return id === undefined ? undefined : getOverlaySnapshot().errors.find((e) => e.id === id);
+}
+
+// A logged Error that is later thrown, rejected or caught by React stays the
+// one Console Error entry, as Next.js's overlay drops the later report.
+function isShownAsConsoleError(error: unknown): boolean {
+  return shownEntry(error)?.source === "console-error";
 }
 
 function rememberReported(error: unknown): void {
@@ -122,7 +131,7 @@ export function installDevErrorOverlay(): void {
     if (!err) return;
     if (isNavigationSignalError(err)) return;
     if (err instanceof Error) {
-      if (alreadyReported(err)) return;
+      if (alreadyReported(err) || isShownAsConsoleError(err)) return;
       reportDevError(err, { source: "window-error" });
     } else {
       reportDevError(event.message ? new Error(event.message) : err, { source: "window-error" });
@@ -133,7 +142,7 @@ export function installDevErrorOverlay(): void {
     const reason = event.reason;
     if (isNavigationSignalError(reason)) return;
     if (reason instanceof Error) {
-      if (alreadyReported(reason)) return;
+      if (alreadyReported(reason) || isShownAsConsoleError(reason)) return;
       reportDevError(reason, { source: "unhandledrejection" });
     } else {
       reportDevError(new Error(String(reason)), { source: "unhandledrejection" });
@@ -166,16 +175,12 @@ export function interceptDevConsoleErrors(): void {
 }
 
 function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void {
-  // The same Error already reported through a React callback or a global
-  // event stays one entry.
-  if (alreadyReported(maybeError)) return;
-  // A logged Error is reported here first. As in Next.js, where
-  // createConsoleError marks the same object and the overlay drops a later
-  // report of it, its later throw or rejection adds no second entry.
-  if (maybeError && typeof maybeError === "object") {
-    rememberReported(maybeError);
-    consoleReportedErrors.add(maybeError);
-  }
+  // As in Next.js's handleConsoleError, only a logged error (isError) is the
+  // reported value; anything else is shown as a new Error of the formatted
+  // message, and its value isn't tracked. A logged error the overlay shows
+  // already, from any channel, stays one entry.
+  const loggedError = isError(maybeError) ? maybeError : null;
+  if (loggedError && shownEntry(loggedError)) return;
 
   // A log React replays from the server names its environment ("Server").
   const { environmentName } = parseConsoleArgs(args);
@@ -218,6 +223,7 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
       expand: false,
       environmentName: environmentName ?? undefined,
       dedupeKey,
+      identity: loggedError,
     });
   });
 }
@@ -423,11 +429,16 @@ function reportDevError(
     expand?: boolean;
     environmentName?: string;
     dedupeKey?: string;
+    // The object to tie to the new entry, when not the error itself (null for
+    // none).
+    identity?: object | null;
   },
 ): void {
   if (typeof window === "undefined") return;
 
-  rememberReported(error);
+  // A console error stays reportable by the other channels once its entry
+  // is gone; they check the entry instead (isShownAsConsoleError).
+  if (options.source !== "console-error") rememberReported(error);
 
   const message =
     error instanceof Error
@@ -454,6 +465,8 @@ function reportDevError(
     { expand: options.expand },
   );
   if (id === null) return;
+  const identity = options.identity === undefined ? error : options.identity;
+  if (identity && typeof identity === "object") entryIdByError.set(identity, id);
 
   void resolveBrowserStackTrace(stack).then((mappedStackTrace) => {
     if (
@@ -487,7 +500,7 @@ export function devOnCaughtError(
   if (errorInfo?.componentStack) {
     logToConsole("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
-  if (wasReportedAsConsoleError(error)) return;
+  if (isShownAsConsoleError(error)) return;
   reportDevError(error, { source: "caught", componentStack: errorInfo?.componentStack });
 }
 
@@ -506,7 +519,7 @@ export function devOnUncaughtError(
   if (errorInfo?.componentStack) {
     logToConsole("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
-  if (wasReportedAsConsoleError(error)) return;
+  if (isShownAsConsoleError(error)) return;
   reportDevError(error, { source: "uncaught", componentStack: errorInfo?.componentStack });
 }
 

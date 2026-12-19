@@ -2,6 +2,9 @@
 
 import { useRef, useState } from "react";
 
+// One Error object, logged on every click.
+const loggedAgainError = new Error("logged again after dismissal");
+
 export function DevOverlayTriggers() {
   const [renderThrow, setRenderThrow] = useState(false);
   const resizeLoopTarget = useRef<HTMLDivElement>(null);
@@ -61,6 +64,14 @@ export function DevOverlayTriggers() {
         }}
       >
         Trigger console error then throw
+      </button>
+      <button
+        data-testid="trigger-console-error-same-object"
+        onClick={() => {
+          console.error(loggedAgainError);
+        }}
+      >
+        Trigger console error with the same Error
       </button>
       <button
         data-testid="trigger-resize-observer-loop"
