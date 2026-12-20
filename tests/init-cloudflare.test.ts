@@ -913,6 +913,68 @@ export default defineConfig({
     expect(output).not.toContain("viteEnvironment");
   });
 
+  describe("legacy Wrangler Pages Router Worker environment", () => {
+    const legacy = {
+      isAppRouter: false,
+      cache: {
+        dataCache: "none",
+        cdnCache: "none",
+        imageOptimization: "none",
+        legacyWrangler: true,
+      },
+    } as const;
+
+    it("pins the ssr environment when adding cloudflare()", () => {
+      const input = `import vinext from "vinext";
+export default { plugins: [vinext()] };
+`;
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, legacy);
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(updateViteConfigForCloudflare("vite.config.ts", output, legacy)).toBe(output);
+    });
+
+    it("pins the ssr environment on an existing bare or configured cloudflare() call", () => {
+      for (const call of ["cloudflare()", 'cloudflare({ configPath: "./wrangler.jsonc" })']) {
+        const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+export default { plugins: [vinext(), ${call}] };
+`;
+        const output = updateViteConfigForCloudflare("vite.config.ts", input, legacy);
+
+        expectValidConfig(output);
+        expect(output).toContain('viteEnvironment: { name: "ssr" }');
+        expect(output.match(/cloudflare\(/g)).toHaveLength(1);
+        expect(updateViteConfigForCloudflare("vite.config.ts", output, legacy)).toBe(output);
+      }
+    });
+
+    it("keeps an existing viteEnvironment or dynamic cloudflare() options", () => {
+      for (const setup of [
+        'cloudflare({ viteEnvironment: { name: "worker" } })',
+        "cloudflare(cloudflareOptions)",
+      ]) {
+        const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+const cloudflareOptions = {};
+export default { plugins: [vinext(), ${setup}] };
+`;
+        expect(updateViteConfigForCloudflare("vite.config.ts", input, legacy)).toBe(input);
+      }
+    });
+
+    it("pins the ssr environment in a generated config", () => {
+      const output = generatePagesRouterViteConfig(legacy.cache);
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(generatePagesRouterViteConfig({ ...legacy.cache, legacyWrangler: false })).toContain(
+        "cloudflare(),",
+      );
+    });
+  });
+
   it("updates a CommonJS Pages Router config", () => {
     const input = `const { defineConfig } = require("vite");
 const vinext = require("vinext");
