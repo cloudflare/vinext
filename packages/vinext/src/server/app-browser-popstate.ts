@@ -4,6 +4,7 @@ import {
   type HistoryTraversalIntent,
 } from "./app-browser-state.js";
 import type { NavigationRuntimeNavigate } from "../client/navigation-runtime.js";
+import { getClientNavigationState } from "vinext/shims/navigation";
 
 type NavigationEntryLike = { key: string; url: string | null };
 type NavigationLike = {
@@ -31,6 +32,12 @@ function readNavigationApi(): NavigationLike | undefined {
  * the entry they replaced, as Next.js's copyNextJsInternalHistoryState copies
  * `__NA`. On any other entry the traversal is left unhandled. Browsers without
  * the Navigation API keep the traversal unhandled too.
+ *
+ * Next.js patches the History API only in the effect that replays a missed
+ * traversal, so a raw write made in this document before then carries no
+ * `__NA`, and the check fails from then on. vinext's patch is installed when
+ * its runtime loads and copies the router's metadata onto every raw write, so
+ * any raw write it saw in this document fails the check the same way.
  */
 export function readMissedTraversalActivationHref(): string | null {
   const navigation = readNavigationApi();
@@ -41,6 +48,7 @@ export function readMissedTraversalActivationHref(): string | null {
     activationEntry == null ||
     currentEntry == null ||
     activationEntry.key === currentEntry.key ||
+    getClientNavigationState()?.rawHistoryWriteSeen === true ||
     readHistoryStateTraversalIndex(window.history.state) === null
   ) {
     return null;

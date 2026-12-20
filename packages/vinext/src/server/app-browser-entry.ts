@@ -3565,14 +3565,8 @@ function bootstrapHydration(
       }
       return decodeAppElementsPromise(createFromFetch<AppWireElements>(Promise.resolve(response)));
     },
-    claimCurrentHistoryTreeSnapshot: (historyUpdateMode, previousHistoryState) => {
-      // A raw History API write. Next.js patches the History API in the effect
-      // that replays a missed traversal, so a raw write made before it carries
-      // no `__NA` and turns the replay off. vinext's patch is installed at boot
-      // and copies the router's metadata, so the write settles the check.
-      checkedMissedTraversalBeforeReplay = true;
-      historyController.claimCurrentHistoryTreeSnapshot(historyUpdateMode, previousHistoryState);
-    },
+    claimCurrentHistoryTreeSnapshot: (historyUpdateMode, previousHistoryState) =>
+      historyController.claimCurrentHistoryTreeSnapshot(historyUpdateMode, previousHistoryState),
     commitAppOwnedHistoryStateWrite: (historyUpdateMode, previousHistoryState) =>
       historyController.commitAppOwnedHistoryStateWrite(historyUpdateMode, previousHistoryState),
     discardPendingNavigation: () => {

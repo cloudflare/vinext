@@ -2952,6 +2952,7 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
+      state.rawHistoryWriteSeen = true;
       state.originalPushState.call(
         window.history,
         createExternalHistoryStatePreservingMetadata(data, window.history.state),
@@ -2994,6 +2995,7 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
+      state.rawHistoryWriteSeen = true;
       state.originalReplaceState.call(
         window.history,
         createExternalHistoryStatePreservingMetadata(data, window.history.state),

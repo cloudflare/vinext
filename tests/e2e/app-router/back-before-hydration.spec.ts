@@ -339,6 +339,46 @@ for (const { label, prefix } of [
         await waitForPage(page, "#home");
       });
 
+      // Not ported from Next.js, which patches the History API only in the
+      // effect that replays a missed traversal: a write before it is a plain
+      // entry, adopted as is. vinext patches it when its runtime loads, so this
+      // write lands after the patch and before hydration starts.
+      test("adopts a raw pushState made after the History API patch loads, before bootstrap", async ({
+        page,
+      }) => {
+        await page.goto(`${BASE}${homePath}`);
+        await waitForAppRouterHydration(page);
+        await page.click("#to-post");
+        await waitForPage(page, "#post");
+
+        // Holds bootstrap on the dev error overlay, which the entry imports
+        // after its runtime (and the History API patch) has loaded.
+        let releaseOverlay = () => {};
+        const overlayStalled = new Promise<void>((resolve) => {
+          releaseOverlay = resolve;
+        });
+        await page.route(/dev-error-overlay/, async (route) => {
+          await overlayStalled;
+          await route.continue();
+        });
+        await page.reload({ waitUntil: "commit" });
+        await page.waitForSelector("#post");
+        await page.waitForFunction(() => window.history.pushState.name === "patchedPushState");
+        await markStayed(page);
+
+        await page.evaluate((href) => window.history.pushState(null, "", href), `${homePath}?tp=1`);
+        releaseOverlay();
+        await waitForAppRouterHydration(page);
+
+        await expect(async () => {
+          // A shallow entry: the URL moves, the reloaded page stays.
+          expect(await readStayed(page)).toBe(true);
+          expect(currentUrl(page).pathname).toBe(homePath);
+          expect(currentUrl(page).search).toBe("?tp=1");
+          expect(await page.locator("h1").textContent()).toBe("Post");
+        }).toPass();
+      });
+
       test("handles a traversal onto a third-party entry", async ({ page }) => {
         const releaseScripts = await loadStalled(page, postPath, "#post");
 

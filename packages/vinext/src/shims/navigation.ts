@@ -188,6 +188,10 @@ export type ClientNavigationState = {
   originalPushState: typeof window.history.pushState;
   originalReplaceState: typeof window.history.replaceState;
   patchInstalled: boolean;
+  // A raw (non-router) History API write went through the patch in this
+  // document. The patch copies the router's metadata onto it, where Next.js,
+  // which patches History only once its router is up, would have none.
+  rawHistoryWriteSeen: boolean;
   routerHistoryWriteDepth: number;
   routerHistoryWrite: RouterHistoryWrite | null;
   hasPendingNavigationUpdate: boolean;
@@ -256,6 +260,7 @@ export function getClientNavigationState(): ClientNavigationState | null {
     originalPushState: window.history.pushState.bind(window.history),
     originalReplaceState: window.history.replaceState.bind(window.history),
     patchInstalled: false,
+    rawHistoryWriteSeen: false,
     routerHistoryWriteDepth: 0,
     routerHistoryWrite: null,
     hasPendingNavigationUpdate: false,
