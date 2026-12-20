@@ -60,6 +60,8 @@ export type ApplyAppMiddlewareOptions = {
    * `trailingSlash`.
    */
   trailingSlash?: boolean;
+  /** next.config `skipProxyUrlNormalize`, forwarded to `executeMiddleware`. */
+  skipProxyUrlNormalize?: boolean;
   /** next.config `skipTrailingSlashRedirect`, forwarded to `executeMiddleware`. */
   skipTrailingSlashRedirect?: boolean;
 };
@@ -429,6 +431,7 @@ export async function applyAppMiddleware(
         requestBodyAlreadyIsolated: true,
         request: middlewareRequest,
         restoreLocaleRootTrailingSlash: options.restoreLocaleRootTrailingSlash,
+        skipProxyUrlNormalize: options.skipProxyUrlNormalize,
         skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
         trailingSlash: options.trailingSlash,
       });

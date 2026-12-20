@@ -120,6 +120,13 @@ type ExecuteMiddlewareOptions = {
   restoreLocaleRootTrailingSlash?: boolean;
   request: Request;
   /**
+   * next.config `skipProxyUrlNormalize`. Like the `skipProxyUrlNormalize`
+   * param of Next.js's middleware adapter, it wins over the
+   * `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE` define, which does not reach a copy
+   * of this module loaded outside the app's bundles (the Pages dev server).
+   */
+  skipProxyUrlNormalize?: boolean;
+  /**
    * The user's `trailingSlash` config. Plumbed into the NextRequest's NextURL
    * so `request.nextUrl.toString()` formats with the configured slash policy,
    * which feeds into `NextResponse.redirect(request.nextUrl)` Location headers.
@@ -365,6 +372,7 @@ function createNextRequest(
   hadBasePath?: boolean,
   requestBodyAlreadyIsolated = false,
   skipTrailingSlashRedirect = false,
+  skipProxyUrlNormalize = false,
 ): NextRequest {
   // Middleware gets an isolated body branch; downstream routing keeps owning
   // the original request body.
@@ -382,9 +390,9 @@ function createNextRequest(
     basePath && hadBasePath && !hasBasePath(requestPathname, basePath)
       ? addBasePathToPathname(requestPathname, basePath)
       : requestPathname;
+  const mwUrl = new URL(url);
+  mwUrl.pathname = mwPathname;
   if (mwPathname !== url.pathname || url.href !== request.url) {
-    const mwUrl = new URL(url);
-    mwUrl.pathname = mwPathname;
     mwRequest = new Request(mwUrl, mwRequest);
   }
 
@@ -402,10 +410,15 @@ function createNextRequest(
   // asked for, which still decides the i18n domain locale.
   const requestUrl = new URL(request.url);
   const requestHost = requestUrl.origin === url.origin ? undefined : requestUrl.host;
-  const nextRequest =
-    mwRequest instanceof NextRequest && (!mwRequest.body || mwRequest.bodyUsed)
-      ? mwRequest
-      : new NextRequest(mwRequest, nextConfig ? { nextConfig, requestHost } : undefined);
+  const reuseRequest = mwRequest instanceof NextRequest && (!mwRequest.body || mwRequest.bodyUsed);
+  const nextRequest = reuseRequest
+    ? (mwRequest as NextRequest)
+    : new NextRequest(mwRequest, nextConfig ? { nextConfig, requestHost } : undefined);
+  if (skipProxyUrlNormalize && !reuseRequest) {
+    // NextRequest otherwise reads the bundled define, as in Next.js's adapter
+    // when the option is passed to it directly.
+    Object.defineProperty(nextRequest, "url", { value: mwUrl.href, configurable: true });
+  }
   if (mwRequest !== request && mwRequest.body && !mwRequest.bodyUsed && !mwRequest.body.locked) {
     void mwRequest.body.cancel().catch(() => {});
   }
@@ -627,6 +640,8 @@ async function executeMiddlewareModule(
     requestUrl,
     getRequestExecutionContext()?.middlewareOrigin ?? requestUrl.origin,
   );
+  const skipProxyUrlNormalize =
+    options.skipProxyUrlNormalize ?? Boolean(process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE);
   const nextRequest = createNextRequest(
     options.request,
     middlewareUrl,
@@ -636,6 +651,7 @@ async function executeMiddlewareModule(
     hadBasePath,
     options.requestBodyAlreadyIsolated,
     options.skipTrailingSlashRedirect,
+    options.skipProxyUrlNormalize === true,
   );
   if (options.isDataRequest) {
     Object.defineProperty(nextRequest, "__isData", {
@@ -704,20 +720,24 @@ async function executeMiddlewareModule(
       // `skipProxyUrlNormalize` it leaves the Location as middleware set it,
       // and only a data request's soft redirect is still made relative:
       // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
-      const keepLocation =
-        Boolean(process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE) && !options.isDataRequest;
-      const relativize = (value: string) =>
-        keepLocation ? value : relativizeLocation(value, middlewareUrl.href);
-      const relativeLocation = relativize(location);
+      const keepLocation = skipProxyUrlNormalize && !options.isDataRequest;
+      const relativeLocation = keepLocation
+        ? location
+        : relativizeLocation(location, middlewareUrl.href);
 
       // Normalize trailing slash on middleware redirect Locations that came
       // from a plain `new URL(...)` rather than `request.nextUrl`. NextURL
       // already applies the policy at stringify time, but plain URLs bypass it.
       // Next.js formats a redirect Location from its own slash; only the
       // trailing-slash redirect would re-slash it on the next request, and
-      // `skipTrailingSlashRedirect` disables that redirect.
+      // `skipTrailingSlashRedirect` disables that redirect. A Location kept
+      // under `skipProxyUrlNormalize` stays exactly as middleware set it.
       let normalizedLocation = relativeLocation;
-      if (options.trailingSlash !== undefined && !options.skipTrailingSlashRedirect) {
+      if (
+        !keepLocation &&
+        options.trailingSlash !== undefined &&
+        !options.skipTrailingSlashRedirect
+      ) {
         try {
           const loc = new URL(relativeLocation, middlewareUrl);
           if (localhostOrigin(loc) === localhostOrigin(middlewareUrl)) {
@@ -735,7 +755,7 @@ async function executeMiddlewareModule(
             }
             if (normalized !== null) {
               loc.pathname = normalized;
-              normalizedLocation = relativize(loc.toString());
+              normalizedLocation = relativizeLocation(loc.toString(), middlewareUrl.href);
             }
           }
         } catch {

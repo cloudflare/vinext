@@ -1381,6 +1381,78 @@ describe("middleware on a loopback host", () => {
     }
   });
 
+  // Next.js's adapter takes `skipProxyUrlNormalize` as a param that wins over
+  // the define, and then sets `request.url` to the raw URL itself. The Pages
+  // dev server runs a host-side copy of the middleware runtime that the app's
+  // define never reaches, so it passes the option.
+  it("keeps the raw URL and the Location on the Pages dev path without the define", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const { runMiddleware } = await import("../packages/vinext/src/server/middleware.js");
+    expect(process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE).toBeUndefined();
+    const seen: string[] = [];
+    const runner = {
+      import: async () => ({
+        default(request: NextRequest) {
+          seen.push(request.url, request.nextUrl.href);
+          return NextResponse.redirect(new URL("/elsewhere", request.url));
+        },
+      }),
+    };
+    const run = (skipProxyUrlNormalize: boolean, isDataRequest = false) =>
+      runMiddleware(
+        runner as unknown as Parameters<typeof runMiddleware>[0],
+        "/fake/middleware.ts",
+        new Request("http://127.0.0.1:39063/start"),
+        undefined,
+        undefined,
+        undefined,
+        isDataRequest,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        skipProxyUrlNormalize,
+      );
+
+    const skipped = await run(true);
+    expect(seen).toEqual(["http://127.0.0.1:39063/start", "http://localhost:39063/start"]);
+    expect(skipped.redirectUrl).toBe("http://127.0.0.1:39063/elsewhere");
+    expect(skipped.response?.headers.get("Location")).toBe("http://127.0.0.1:39063/elsewhere");
+
+    const data = await run(true, true);
+    expect(data.response?.headers.get("x-nextjs-redirect")).toBe("/elsewhere");
+
+    seen.length = 0;
+    const normalized = await run(false);
+    expect(seen).toEqual(["http://localhost:39063/start", "http://localhost:39063/start"]);
+    expect(normalized.redirectUrl).toBe("/elsewhere");
+  });
+
+  // Next.js's adapter does all of its redirect Location normalization inside
+  // `if (!skipProxyUrlNormalize)`, so `trailingSlash` does not re-slash a kept
+  // Location. A data request's soft redirect is still formatted by NextURL.
+  it("leaves a kept Location's trailing slash alone under skipProxyUrlNormalize", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const redirectTo = (target: string, isDataRequest = false) =>
+      executeMiddleware({
+        isDataRequest,
+        isProxy: false,
+        module: {
+          default: (request: Request) => NextResponse.redirect(new URL(target, request.url)),
+        },
+        request: new Request("http://127.0.0.1:39063/start/"),
+        skipProxyUrlNormalize: true,
+        trailingSlash: true,
+      });
+
+    const kept = await redirectTo("/target");
+    expect(kept.redirectUrl).toBe("http://127.0.0.1:39063/target");
+    expect(kept.response?.headers.get("Location")).toBe("http://127.0.0.1:39063/target");
+
+    const data = await redirectTo("/target", true);
+    expect(data.response?.headers.get("x-nextjs-redirect")).toBe("/target/");
+  });
+
   // The host the request was made to still picks the i18n domain, as the
   // request's headers do for Next.js's NextURL, though the URL reports
   // `localhost`:
