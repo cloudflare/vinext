@@ -188,6 +188,17 @@ function applyDevPagesPreviewResponse(res: ServerResponse, preview: PagesPreview
 }
 
 const DEV_PAGES_CACHE_CONTROL = DEV_DOCUMENT_CACHE_CONTROL;
+
+/**
+ * Next.js dev answers a rendered 404 with its development page Cache-Control,
+ * over any value user code set. Preview and preview-cookie cleanup responses
+ * stay private, as in production's finalizePagesPreviewResponse.
+ */
+function devPagesNotFoundCacheControl(preview: PagesPreviewState): string {
+  return preview.data === false && !preview.shouldClear
+    ? DEV_PAGES_CACHE_CONTROL
+    : PAGES_PREVIEW_CACHE_CONTROL;
+}
 const PAGES_CACHE_ONE_YEAR_SECONDS = 31_536_000;
 
 function applyDevPagesCacheHeaders(
@@ -1383,14 +1394,7 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
-                // Next.js dev answers the rendered 404 with its development
-                // page Cache-Control, over any value user code set. Preview
-                // and preview-cookie cleanup responses stay private, as in
-                // production's finalizePagesPreviewResponse.
-                cacheControl:
-                  requestPreview.data === false && !requestPreview.shouldClear
-                    ? DEV_PAGES_CACHE_CONTROL
-                    : PAGES_PREVIEW_CACHE_CONTROL,
+                cacheControl: devPagesNotFoundCacheControl(requestPreview),
               },
             );
             return;
@@ -1561,6 +1565,7 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
+                cacheControl: devPagesNotFoundCacheControl(requestPreview),
               },
             );
             return;
@@ -1971,6 +1976,9 @@ export function createSSRHandler(
           // This is a dev-only code path (prod uses prod-server.ts), so
           // include the error message for debugging.
           res.statusCode = 500;
+          // Next.js sends its error fallbacks through base-server.ts `pipe()`,
+          // whose development branch sends `no-store`.
+          if (!res.headersSent) res.setHeader("Cache-Control", DEV_PAGES_CACHE_CONTROL);
           res.end(`Internal Server Error: ${(fallbackErr as Error).message}`);
         }
       } finally {

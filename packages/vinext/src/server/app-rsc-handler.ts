@@ -4019,13 +4019,16 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
             requestContext: preMiddlewareRequestContext,
           });
           if (serverActionResponses.has(response)) return withServerActionCacheControl(response);
-          if (options.isDev && renderedUnmatchedRouteResponses.has(response)) {
-            return withDevPageCacheControl(response);
+          if (unmatchedRouteResponses.has(response)) {
+            return options.isDev && renderedUnmatchedRouteResponses.has(response)
+              ? withDevPageCacheControl(response)
+              : withNeverCacheControl(response);
           }
-          if (interceptionResponseUncacheable || unmatchedRouteResponses.has(response)) {
-            return withNeverCacheControl(response);
-          }
-          return devPageResponses.has(response) ? withDevPageCacheControl(response) : response;
+          // Next.js sets the development `no-store` last, so it also wins over
+          // an uncacheable interception's never-cache policy.
+          if (devPageResponses.has(response)) return withDevPageCacheControl(response);
+          if (interceptionResponseUncacheable) return withNeverCacheControl(response);
+          return response;
         },
         {
           cacheComponents: options.createPprFallbackShells !== undefined,

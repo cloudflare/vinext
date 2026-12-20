@@ -18,9 +18,14 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { ViteDevServer } from "vite-plus";
+import path from "node:path";
 import { APP_FIXTURE_DIR, PAGES_FIXTURE_DIR, fetchRsc, startFixtureServer } from "./helpers.js";
 
 const TIMEOUT = 60_000;
+const ERROR_RENDER_THROWS_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-error-render-throws",
+);
 
 describe("dev Cache-Control (Pages Router)", () => {
   let server: ViteDevServer;
@@ -79,6 +84,32 @@ describe("dev Cache-Control (Pages Router)", () => {
       TIMEOUT,
     );
   }
+});
+
+// When pages/_error.tsx itself throws, the plain-text fallback still passes
+// through Next.js's development `pipe()` override.
+describe("dev Cache-Control (Pages Router, failing error page)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(ERROR_RENDER_THROWS_FIXTURE_DIR));
+  }, TIMEOUT);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it(
+    "sends no-store for the plain-text 500 fallback",
+    async () => {
+      const res = await fetch(`${baseUrl}/`);
+      await res.text();
+      expect(res.status).toBe(500);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
 });
 
 describe("dev Cache-Control (App Router)", () => {
@@ -159,6 +190,31 @@ describe("dev Cache-Control (App Router)", () => {
       expect(res.headers.get("cache-control")).toBe(
         "private, no-cache, no-store, max-age=0, must-revalidate",
       );
+    },
+    TIMEOUT,
+  );
+
+  // A hybrid app's Pages page goes through the same development override,
+  // also over a next.config Cache-Control.
+  it(
+    "sends no-store for a hybrid Pages document and data response over a config Cache-Control",
+    async () => {
+      const res = await fetch(`${baseUrl}/dev-cache-control-config`);
+      const html = await res.text();
+      expect(res.status).toBe(200);
+      // The rule applies, but not its Cache-Control.
+      expect(res.headers.get("x-dev-cache-control-config")).toBe("1");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+
+      const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
+      expect(buildId).toBeTruthy();
+      const data = await fetch(`${baseUrl}/_next/data/${buildId}/dev-cache-control-config.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      expect(await data.json()).toMatchObject({ pageProps: { rendered: true } });
+      expect(data.status).toBe(200);
+      expect(data.headers.get("x-dev-cache-control-config")).toBe("1");
+      expect(data.headers.get("cache-control")).toBe("no-store");
     },
     TIMEOUT,
   );

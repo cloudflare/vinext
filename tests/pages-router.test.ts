@@ -4260,13 +4260,26 @@ export default function Page(props) {
           expect.stringMatching(/^__prerender_bypass=; Expires=/),
           expect.stringMatching(/^__next_preview_data=; Expires=/),
         ]);
-        if (page === "gssp-not-found") {
+        if (page === "gssp-not-found" || !pathname.startsWith("/_next/data/")) {
           // A shared cache must not replay the cookie cleanup.
           expect(response.headers.get("cache-control")).toBe(
             "private, no-cache, no-store, max-age=0, must-revalidate",
           );
         }
       }
+    }
+  });
+
+  it("keeps the preview policy on rendered notFound documents", async () => {
+    const cookie = await enablePreview();
+    for (const page of ["gssp-not-found", "gsp-not-found"]) {
+      const response = await fetch(`${previewBaseUrl}/${page}`, { headers: { cookie } });
+      await response.text();
+      expect(response.status).toBe(404);
+      // Draft mode applies after the development `no-store`, as in Next.js.
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
     }
   });
 });

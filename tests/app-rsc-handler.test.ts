@@ -7818,6 +7818,8 @@ describe("createAppRscHandler", () => {
     const loginRoute = createPageRoute({ pattern: "/login", routeSegments: ["login"] });
     const dispatchMatchedPage = vi.fn(async () => new Response("member"));
     const handler = createHandler({
+      // Production's never-cache policy; dev sends no-store over it.
+      isDev: false,
       configHeaders: [],
       configRewrites: {
         beforeFiles: [],
@@ -8691,6 +8693,8 @@ describe("createAppRscHandler", () => {
     }));
     const dispatchMatchedPage = vi.fn(async () => new Response("secret"));
     const handler = createHandler({
+      // Production's never-cache policy; dev sends no-store over it.
+      isDev: false,
       configHeaders: [
         {
           source: "/photos/:path*",
@@ -8744,31 +8748,40 @@ describe("createAppRscHandler", () => {
     );
   });
 
-  it("renders the target directly for a context containing a raw query delimiter", async () => {
-    const targetRoute = createPageRoute({ pattern: "/photos/1", routeSegments: ["photos", "1"] });
-    const matchInterceptRoute = vi.fn(() => ({ route: createPageRoute(), params: {} }));
-    const dispatchMatchedPage = vi.fn(async () => new Response("secret"));
-    const handler = createHandler({
-      configHeaders: [],
-      dispatchMatchedPage,
-      matchInterceptRoute,
-      matchRoute: (pathname: string) =>
-        pathname === "/photos/1" ? { params: {}, route: targetRoute } : null,
-    });
+  // Next.js sets the development `no-store` last, over the never-cache policy.
+  it.each([
+    { isDev: false, cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate" },
+    { isDev: true, cacheControl: "no-store" },
+  ])(
+    "renders the target directly for a context containing a raw query delimiter (isDev: $isDev)",
+    async ({ isDev, cacheControl }) => {
+      const targetRoute = createPageRoute({ pattern: "/photos/1", routeSegments: ["photos", "1"] });
+      const matchInterceptRoute = vi.fn(() => ({ route: createPageRoute(), params: {} }));
+      const dispatchMatchedPage = vi.fn(async () => new Response("secret"));
+      const handler = createHandler({
+        isDev,
+        configHeaders: [],
+        dispatchMatchedPage,
+        matchInterceptRoute,
+        matchRoute: (pathname: string) =>
+          pathname === "/photos/1" ? { params: {}, route: targetRoute } : null,
+      });
 
-    const headers = createRscRequestHeaders({ interceptionContext: "/admin?bypass" });
-    const rscUrl = await createRscRequestUrl("/docs/photos/1", headers);
-    const response = await handler(new Request(`https://example.test${rscUrl}`, { headers }), null);
+      const headers = createRscRequestHeaders({ interceptionContext: "/admin?bypass" });
+      const rscUrl = await createRscRequestUrl("/docs/photos/1", headers);
+      const response = await handler(
+        new Request(`https://example.test${rscUrl}`, { headers }),
+        null,
+      );
 
-    expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe(
-      "private, no-cache, no-store, max-age=0, must-revalidate",
-    );
-    expect(matchInterceptRoute).not.toHaveBeenCalled();
-    expect(dispatchMatchedPage).toHaveBeenCalledWith(
-      expect.objectContaining({ interceptionContext: null, route: targetRoute }),
-    );
-  });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe(cacheControl);
+      expect(matchInterceptRoute).not.toHaveBeenCalled();
+      expect(dispatchMatchedPage).toHaveBeenCalledWith(
+        expect.objectContaining({ interceptionContext: null, route: targetRoute }),
+      );
+    },
+  );
 
   it("renders the target directly for a malformed encoded interception source", async () => {
     const targetRoute = createPageRoute({ pattern: "/photos/1", routeSegments: ["photos", "1"] });
@@ -8776,6 +8789,8 @@ describe("createAppRscHandler", () => {
     const dispatchMatchedPage = vi.fn(async () => new Response("secret"));
     const middlewarePaths: string[] = [];
     const handler = createHandler({
+      // Production's never-cache policy; dev sends no-store over it.
+      isDev: false,
       configHeaders: [],
       dispatchMatchedPage,
       matchInterceptRoute: (_pathname, sourcePathname) =>
@@ -8940,6 +8955,8 @@ describe("createAppRscHandler", () => {
         }),
     );
     const handler = createHandler({
+      // Production's never-cache policy; dev sends no-store over it.
+      isDev: false,
       configHeaders: [],
       dispatchMatchedPage,
       matchInterceptRoute,
@@ -8991,6 +9008,8 @@ describe("createAppRscHandler", () => {
         }),
     );
     const handler = createHandler({
+      // Production's never-cache policy; dev sends no-store over it.
+      isDev: false,
       configHeaders: [],
       dispatchMatchedPage,
       matchRoute: (pathname: string) =>
@@ -9134,6 +9153,8 @@ describe("createAppRscHandler", () => {
         }),
     );
     const handler = createHandler({
+      // Production's never-cache policy; dev sends no-store over it.
+      isDev: false,
       configHeaders: [],
       dispatchMatchedPage,
       matchInterceptRoute(pathname, sourcePathname) {
@@ -9840,6 +9861,8 @@ describe("createAppRscHandler", () => {
       const dispatchMatchedPage = vi.fn(async () => new Response("photo"));
       const middlewarePaths: string[] = [];
       const handler = createHandler({
+        // Production's never-cache policy; dev sends no-store over it.
+        isDev: false,
         configHeaders: [],
         dispatchMatchedPage,
         matchInterceptRoute: (_pathname, sourcePathname) =>
@@ -10490,6 +10513,8 @@ describe("createAppRscHandler", () => {
       const middlewarePaths: string[] = [];
       const interceptSourcePathnames: string[] = [];
       const handler = createHandler({
+        // Production's never-cache policy; dev sends no-store over it.
+        isDev: false,
         configHeaders: [],
         configRedirects:
           refusal === "config redirect"
@@ -15159,6 +15184,8 @@ describe("createAppRscHandler", () => {
         return null;
       };
       const handler = createHandler({
+        // Production's never-cache policy; dev sends no-store over it.
+        isDev: false,
         configHeaders: [],
         configRewrites: {
           beforeFiles: [],

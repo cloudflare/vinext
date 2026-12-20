@@ -99,7 +99,10 @@ async function startProductionServer(root: string): Promise<StartedServer> {
   };
 }
 
-async function expectInterceptionSourceAuthorization(baseUrl: string): Promise<void> {
+async function expectInterceptionSourceAuthorization(
+  baseUrl: string,
+  mode: "development" | "production",
+): Promise<void> {
   const direct = await fetch(`${baseUrl}/feed/secret`);
   expect(direct.status).toBe(403);
   expect(direct.headers.get("x-auth-guard")).toBe("blocked");
@@ -128,7 +131,11 @@ async function expectInterceptionSourceAuthorization(baseUrl: string): Promise<v
   }).toEqual({
     status: 200,
     authGuard: null,
-    cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+    // Never stored; development sends Next.js's `no-store` over the policy.
+    cacheControl:
+      mode === "development"
+        ? "no-store"
+        : "private, no-cache, no-store, max-age=0, must-revalidate",
     rendersTarget: true,
     exposedGuardedContent: false,
   });
@@ -209,7 +216,7 @@ async function expectInterceptionSourceAuthorization(baseUrl: string): Promise<v
 describe.each([
   ["development", startDevServer],
   ["production", startProductionServer],
-] as const)("interception source authorization (%s)", (_mode, startServer) => {
+] as const)("interception source authorization (%s)", (mode, startServer) => {
   let fixtureRoot = "";
   let server: StartedServer | undefined;
 
@@ -232,7 +239,7 @@ describe.each([
   // /vault owns the same intercept, and middleware guards only its exact path.
   it("does not authorize and render different interception source paths", async () => {
     if (!server) throw new Error("Interception authorization fixture server did not start");
-    await expectInterceptionSourceAuthorization(server.baseUrl);
+    await expectInterceptionSourceAuthorization(server.baseUrl, mode);
   }, 30_000);
 
   // next.config.mjs serves /login instead of /members/[id] from a plain-array
