@@ -709,7 +709,7 @@ describe("next/navigation shim", () => {
 
     (globalThis as any).window = win;
     (globalThis as any).document = {
-      getElementById: vi.fn(() => ({ scrollIntoView })),
+      getElementById: vi.fn(() => ({ checkVisibility: () => true, scrollIntoView })),
       getElementsByName: vi.fn(() => []),
     };
 
