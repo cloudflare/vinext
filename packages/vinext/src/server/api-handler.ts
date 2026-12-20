@@ -469,13 +469,7 @@ export async function handleApiRoute(
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,
       // `req.cookies`, etc. (Cf. NextRequestHint in next/src/server/web/adapter.ts.)
-      const edgeRequest = createEdgeApiRequest(
-        req,
-        res,
-        url,
-        params,
-        nextConfig?.requestPathname,
-      );
+      const edgeRequest = createEdgeApiRequest(req, res, url, params, nextConfig?.requestPathname);
       const nextRequest = new NextRequest(
         edgeRequest,
         nextConfig
