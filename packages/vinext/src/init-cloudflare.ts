@@ -2253,37 +2253,39 @@ function pinsSsrWorkerEnvironment(call: ESTree.CallExpression): boolean {
 
 /**
  * Vite resolves `build.outDir` against the config's `root`, while the legacy
- * scripts run from the package directory. Only an absent `root`, or a literal
- * one naming the package directory itself, puts dist/server where they look.
+ * scripts run from the package directory. Returns the root as a normalized
+ * path inside the package ("." when absent), or undefined when it isn't a
+ * literal init can follow: dynamic, absolute or outside the package.
  */
-function hasPackageRoot(config: AstObject): boolean {
+function literalPackageRoot(config: AstObject): string | undefined {
   const root = config.properties.filter(
     (property): property is AstProperty =>
       property.type === "Property" && propertyName(property) === "root",
   );
-  if (root.length === 0) return true;
-  if (root.length > 1) return false;
+  if (root.length === 0) return ".";
+  if (root.length > 1) return undefined;
   const value = root[0].value;
-  return (
-    value.type === "Literal" &&
-    typeof value.value === "string" &&
-    path.normalize(value.value || ".").replace(/\/+$/, "") === "."
-  );
+  if (value.type !== "Literal" || typeof value.value !== "string") return undefined;
+  if (path.isAbsolute(value.value)) return undefined;
+  const normalized = path.normalize(value.value || ".").replace(/\/+$/, "") || ".";
+  return normalized === ".." || normalized.startsWith("../") ? undefined : normalized;
 }
 
 type LegacyPagesWorkerOutDirPlan =
   | { kind: "present" }
-  | { kind: "insert"; object: AstObject; index: number }
+  | { kind: "insert"; object: AstObject; index: number; outDir: string }
   | { kind: "unsupported" };
 
 /**
  * Where the pinned Pages Router Worker environment builds. The legacy start and
  * deploy scripts read dist/server/wrangler.json, so the environment can only be
- * pinned when its outDir is, or can be set to, dist/server: an outDir set
- * elsewhere, or an environments shape that isn't a static object, is unsupported.
+ * pinned when its outDir, resolved against the config's root, is or can be set
+ * to dist/server: an outDir set elsewhere, or a root or environments shape that
+ * isn't static, is unsupported.
  */
 function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDirPlan {
-  if (!hasPackageRoot(config)) return { kind: "unsupported" };
+  const root = literalPackageRoot(config);
+  if (root === undefined) return { kind: "unsupported" };
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   let object = config;
   for (let index = 0; index < keys.length; index++) {
@@ -2292,13 +2294,18 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === keys[index],
     );
-    if (matches.length === 0) return { kind: "insert", object, index };
+    if (matches.length === 0) {
+      // The root holds no "..", so each of its segments is one directory down.
+      const up = root === "." ? "" : "../".repeat(root.split("/").length);
+      return { kind: "insert", object, index, outDir: `${up}${LEGACY_PAGES_WORKER_OUT_DIR}` };
+    }
     if (matches.length > 1) return { kind: "unsupported" };
     const value = matches[0].value;
     if (index === keys.length - 1) {
       return value.type === "Literal" &&
         typeof value.value === "string" &&
-        path.normalize(value.value).replace(/\/+$/, "") === LEGACY_PAGES_WORKER_OUT_DIR
+        !path.isAbsolute(value.value) &&
+        path.join(root, value.value).replace(/\/+$/, "") === LEGACY_PAGES_WORKER_OUT_DIR
         ? { kind: "present" }
         : { kind: "unsupported" };
     }
@@ -2311,22 +2318,23 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
 
 function insertLegacyPagesWorkerOutDir(
   output: MagicString,
-  { object, index }: { object: AstObject; index: number },
+  { object, index, outDir }: { object: AstObject; index: number; outDir: string },
   code: string,
 ): void {
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   const value = keys
     .slice(index + 1)
-    .reduceRight(
-      (inner, key) => `{ ${key}: ${inner} }`,
-      JSON.stringify(LEGACY_PAGES_WORKER_OUT_DIR),
-    );
+    .reduceRight((inner, key) => `{ ${key}: ${inner} }`, JSON.stringify(outDir));
   const entry = `${keys[index]}: ${value}`;
   const last = object.properties.at(-1) as AstNode | undefined;
+  // A one-line object gets the entry inline, unless another insertion (such as
+  // the plugins init adds) already put a comma after its last property: then
+  // insertObjectProperty places it after that insertion.
   if (
     last &&
     !code.slice(object.start, object.end).includes("\n") &&
-    !endsWithCommaIgnoringWhitespaceAndComments(code.slice(last.end, object.end - 1))
+    !endsWithCommaIgnoringWhitespaceAndComments(code.slice(last.end, object.end - 1)) &&
+    !insertedCommas.get(output)?.has(last.end)
   ) {
     output.appendLeft(last.end, `, ${entry}`);
     return;

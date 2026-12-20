@@ -987,8 +987,9 @@ export default {
         'environments: { ssr: { build: { ["outDir"]: "build/worker" } } },',
       ],
       ["a computed environments key", '["environments"]: { ssr: {} },'],
-      ["a root elsewhere", 'root: "src",'],
+      ["a root outside the package", 'root: "../app",'],
       ["a dynamic root", "root: shared.root,"],
+      ["an absolute root", 'root: "/srv/app",'],
     ])(
       "keeps the bare cloudflare() call and warns for %s, which dist/server scripts can't reach",
       (_name, environments) => {
@@ -1049,6 +1050,54 @@ export default {
       // The advice must not repeat the outDir that root moves elsewhere.
       expect(warning).toContain("resolves it against the config's root");
       expect(warning).toContain('"../dist/server"');
+    });
+
+    it("pins the Worker when a root-relative outDir reaches dist/server", () => {
+      const input = `import vinext from "vinext";
+export default {
+  root: "src",
+  environments: { ssr: { build: { outDir: "../dist/server" } } },
+  plugins: [vinext()],
+};
+`;
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(output.match(/\boutDir\s*:/g)).toHaveLength(1);
+      expect(warnings).toEqual([]);
+    });
+
+    it("adds a root-relative Worker outDir that reaches dist/server", () => {
+      const input = `import vinext from "vinext";
+export default { root: "./src/", plugins: [vinext()] };
+`;
+      const warnings: string[] = [];
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        warnings,
+      });
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(output).toContain('environments: { ssr: { build: { outDir: "../dist/server" } } }');
+      expect(warnings).toEqual([]);
+    });
+
+    it("adds environments next to the plugins init adds to a one-line config", () => {
+      const input = `export default { build: {} /* keep */ };
+`;
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+
+      expectValidConfig(output);
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(output).toContain('environments: { ssr: { build: { outDir: "dist/server" } } }');
+      expect(output).toContain("/* keep */");
+      expect(updateViteConfigForCloudflare("vite.config.ts", output, options)).toBe(output);
     });
 
     it("pins the Worker when root names the package directory", () => {
