@@ -296,15 +296,21 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
       options.isDraftMode ??
       (options.draftModeSecret !== undefined &&
         isDraftModeRequest(options.request, options.draftModeSecret));
-    setHeadersContext(
-      createStaticGenerationHeadersContext({
-        draftModeEnabled: isDraftMode,
-        draftModeSecret: options.draftModeSecret,
-        dynamicConfig: options.dynamicConfig,
-        routeKind: "route",
-        routePattern: options.routePattern,
-      }),
-    );
+    const context = createStaticGenerationHeadersContext({
+      draftModeEnabled: isDraftMode,
+      draftModeSecret: options.draftModeSecret,
+      dynamicConfig: options.dynamicConfig,
+      routeKind: "route",
+      routePattern: options.routePattern,
+    });
+    // A static export's build runs the handler with `dynamic = "error"`, where
+    // Next.js's markCurrentScopeAsDynamic() throws at the API's call site.
+    // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+    if (options.dynamicConfig === "error" && isBuildPrerender()) {
+      context.markDynamicError = (expression) =>
+        new Error(getAppRouteStaticGenerationErrorMessage(options.routePattern, expression));
+    }
+    setHeadersContext(context);
     options.setHeadersAccessPhase?.("route-handler");
   }
 }
@@ -596,10 +602,10 @@ async function executeAppRouteHandlerImpl(
     if (handlerDraftCookie != null) {
       markKnownDynamicAppRoute(options.routePattern);
     }
-    // In a static export's build, a dynamic API that only marks the route
-    // dynamic, such as unstable_noStore() or a no-store fetch, still fails
-    // the build under `dynamic = "error"`, as Next.js's
-    // markCurrentScopeAsDynamic() throws StaticGenBailoutError.
+    // In a static export's build, unstable_noStore() and a no-store fetch
+    // throw at their call site (`markDynamicError`). Any other dynamic usage
+    // the handler recorded still fails the build under `dynamic = "error"`,
+    // as Next.js's markCurrentScopeAsDynamic() throws StaticGenBailoutError.
     // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
     if (isBuildPrerender() && dynamicUsedInHandler) {
       throw new Error(getAppRouteStaticGenerationErrorMessage(options.routePattern));

@@ -44,6 +44,7 @@ import {
   isDraftModeEnabled,
   isInsideAnyCacheScope,
   markDynamicUsage,
+  throwIfMarkDynamicError,
 } from "./headers.js";
 import {
   _hasPendingRevalidatedTag,
@@ -951,8 +952,11 @@ function recordAutoNoCacheFetchObservation(
   markNoCacheConfigFetch(input, hasNoExplicitCacheConfig);
 }
 
-function markUncachedFetchForPageOutput(input: string | URL | Request): void {
+function markUncachedFetchForPageOutput(input: string | URL | Request, reason: string): void {
   if (isInsideAnyCacheScope()) return;
+  // Thrown before the request, so the caller can catch it, as from Next.js's
+  // markCurrentScopeAsDynamic() in patch-fetch.
+  throwIfMarkDynamicError(`\`${reason} fetch ${getFetchObservationUrl(input)}\``);
   addDynamicFetchObservation(input);
   // Next.js lowers the active prerender store to zero when an uncached fetch
   // makes the render dynamic. `force-static` is the exception: dynamic usage
@@ -1563,7 +1567,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
     ) {
       // Strip the `next` property before passing to real fetch
       const cleanInit = stripNextFromInit(init);
-      markUncachedFetchForPageOutput(input);
+      markUncachedFetchForPageOutput(input, skipReason);
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", skipReason);
     }
 
@@ -1619,7 +1623,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
         const routeRevalidate = _getState().currentFetchRevalidate;
         if (routeRevalidate === 0) {
           const cleanInit = stripNextFromInit(init);
-          markUncachedFetchForPageOutput(input);
+          markUncachedFetchForPageOutput(input, "revalidate: 0");
           return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "revalidate: 0");
         }
         // Tags aren't a cache config, so with cacheComponents Next.js leaves

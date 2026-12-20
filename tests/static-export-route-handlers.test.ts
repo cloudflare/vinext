@@ -117,6 +117,19 @@ describe("static export: Route Handlers", () => {
     expect(await read("api/network-error")).toBe("");
   });
 
+  // Next.js's markCurrentScopeAsDynamic() throws at the call site under
+  // `dynamic = "error"`, so the handler catches it and is written.
+  it("writes a handler that catches unstable_noStore() and a no-store fetch", async () => {
+    const lines = (await read("api/caught-no-store")).split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain(
+      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `unstable_noStore()`.',
+    );
+    expect(lines[1]).toContain(
+      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `cache: no-store fetch http://127.0.0.1:9/caught-no-store`.',
+    );
+  });
+
   it("writes a handler that exports dynamicParams = false under an alias", async () => {
     expect(JSON.parse(await read("api/aliased/first"))).toEqual({ id: "first" });
   });
@@ -152,6 +165,15 @@ describe("static export: Route Handlers", () => {
     expect(
       result?.routes.find((entry) => entry.route === "/api/destructured-methods"),
     ).toMatchObject({ status: "skipped", reason: "api" });
+  });
+
+  // Next.js's hasNonStaticMethods() sees a POST exported as a class.
+  it("leaves out a handler with a class POST", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/class-post"))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === "/api/class-post")).toMatchObject({
+      status: "skipped",
+      reason: "api",
+    });
   });
 
   // Next.js's `userland["GET"]` check sees no GET in `export const GET = undefined`.
@@ -207,6 +229,7 @@ describe("static export: Route Handlers", () => {
     expect(rendered?.map((route) => ("path" in route && route.path) || route.route).sort()).toEqual(
       [
         "/api/aliased/first",
+        "/api/caught-no-store",
         "/api/collapsed/%25252F",
         "/api/data.json",
         "/api/items/a%2Fb",
@@ -284,11 +307,12 @@ describe("static export: a Route Handler config Next.js rejects", () => {
         `${route}: export const dynamic = "force-dynamic" on page "${route}" cannot be used with "output: export".`,
       );
     }
-    // No static config, revalidate = 0, which isn't one, and a
+    // No static config, revalidate = 0 or undefined, which aren't one, and a
     // generateStaticParams that isn't a function (undefined, an object).
     for (const route of [
       "/api/unconfigured",
       "/api/revalidate-zero",
+      "/api/undefined-revalidate",
       "/api/undefined-static-params",
       "/api/object-static-params",
     ]) {

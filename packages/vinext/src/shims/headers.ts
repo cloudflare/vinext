@@ -53,6 +53,7 @@ export {
   markRenderRequestApiUsage,
   onRenderDynamicLatched,
   throwIfInsideCacheScope,
+  throwIfMarkDynamicError,
   throwIfStaticGenerationAccessError,
   type HeadersAccessPhase,
   type RenderDynamicLatch,
@@ -73,6 +74,13 @@ export type HeadersContext = {
    * revalidation throws, also from a cached function the generator calls.
    */
   staticParamsRoute?: string;
+  /**
+   * The error an API that only marks the scope dynamic (unstable_noStore(),
+   * a no-store fetch) throws at its call site, like Next.js's
+   * markCurrentScopeAsDynamic() under `dynamic = "error"`. Set for a Route
+   * Handler a static export's build runs.
+   */
+  markDynamicError?: (expression: string) => Error;
   draftModeEnabled?: boolean;
   forceStatic?: boolean;
   mutableCookies?: RequestCookies;
