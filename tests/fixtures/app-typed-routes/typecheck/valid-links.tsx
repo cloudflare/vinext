@@ -64,6 +64,8 @@ export function ValidRouter() {
   router.back();
   router.forward();
   router.refresh();
+  // vinext's own extension of the router.
+  const _bfcacheId: string = router.bfcacheId;
 
   return <Form action="/dashboard">Search</Form>;
 }

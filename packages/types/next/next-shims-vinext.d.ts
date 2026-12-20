@@ -60,4 +60,10 @@ declare module "next/dist/client/components/redirect-error.js" {
 
 declare module "next/dist/shared/lib/app-router-context.shared-runtime.js" {
   export * from "@vinext/types/next/upstream/dist/shared/lib/app-router-context.shared-runtime";
+  import type { AppRouterInstance as UpstreamAppRouterInstance } from "@vinext/types/next/upstream/dist/shared/lib/app-router-context.shared-runtime";
+  // With its own `bfcacheId`, as next/navigation's useRouter() declares above.
+  // oxlint-disable-next-line typescript/consistent-type-definitions -- extends the vendored interface
+  export interface AppRouterInstance extends UpstreamAppRouterInstance {
+    readonly bfcacheId: string;
+  }
 }
