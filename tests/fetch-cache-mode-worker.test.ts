@@ -8,14 +8,18 @@
  * because Cloudflare Workers throws on it (server/lib/patch-fetch.ts). vinext
  * drops a caller's own unsupported mode on workerd the same way.
  */
-import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  sourceVinextWorkerDeps,
+  testCacheDir,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -68,6 +72,7 @@ describe("segment fetchCache modes on the Workers runtime in dev", () => {
     )) as { cloudflare: CloudflarePluginFactory };
     server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       define: {
         "process.env.VINEXT_FETCH_CACHE_MODE_PROBE_URL": JSON.stringify(upstreamUrl),
@@ -95,7 +100,7 @@ describe("segment fetchCache modes on the Workers runtime in dev", () => {
   afterAll(async () => {
     await server?.close();
     await new Promise<void>((resolve) => (upstream ? upstream.close(() => resolve()) : resolve()));
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it.each([

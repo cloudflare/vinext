@@ -253,7 +253,9 @@ function writeHardNavigationLoopGuard(targetHref: string): boolean {
 export function clearHardNavigationLoopGuard(): void {
   try {
     window.sessionStorage.removeItem(HARD_NAVIGATION_LOOP_GUARD_KEY);
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode): there is no guard to clear.
+  }
 }
 
 export function navigateDocumentDirectly(href: string, mode: HardNavigationMode): void {

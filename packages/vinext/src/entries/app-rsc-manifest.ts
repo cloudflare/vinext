@@ -524,6 +524,7 @@ ${interceptEntries.join(",\n")}
 ${slotEntries.join(",\n")}
     },
     childrenSlot: ${JSON.stringify(route.childrenSlot ?? null)},
+    pageIsDefault: ${route.pageIsDefault === true},
     siblingIntercepts: [
 ${siblingInterceptEntries.join(",\n")}
     ],

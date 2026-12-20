@@ -238,7 +238,9 @@ function isReferencedAsset(server: ViteDevServer, url: string | undefined): bool
   let decodedBase = base;
   try {
     decodedBase = decodeURI(base);
-  } catch {}
+  } catch {
+    // A malformed base can't be decoded; match it as configured.
+  }
   const origin = server.config.server.origin?.replace(/\/+$/, "");
   const urls = [
     ...new Set(

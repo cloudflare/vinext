@@ -24,10 +24,11 @@ export function getRegisteredCacheContext(): CacheContextLike | null {
   return getCacheContext?.() ?? null;
 }
 
-/** Record a root-param dependency on the active public `"use cache"` scope. */
+/**
+ * Record a root-param dependency on the active `"use cache"` scope. Like
+ * Next.js, a private scope tracks it too: in dev its persisted entry is keyed
+ * by the root params it read.
+ */
 export function _recordUseCacheRootParamRead(name: string): void {
-  const context = getRegisteredCacheContext();
-  if (context && context.variant !== "private") {
-    context.readRootParamNames?.add(name);
-  }
+  getRegisteredCacheContext()?.readRootParamNames?.add(name);
 }

@@ -164,7 +164,7 @@ class InvalidStaticParamsError extends Error {}
 // Refs cloudflare/vinext#1982
 function parsePrerenderEndpointError(text: string): string {
   try {
-    const parsed = JSON.parse(text) as { error?: unknown };
+    const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === "object" && "error" in parsed) {
       return typeof parsed.error === "string" && parsed.error.length > 0
         ? parsed.error
@@ -2072,7 +2072,10 @@ export async function prerenderApp({
       }
     }
 
-    if (metadataRoutes.length > 0) {
+    // Metadata route artifacts seed a server's response cache, which a static
+    // export has none of: it copies static metadata files instead
+    // (emitStaticMetadataFiles).
+    if (mode !== "export" && metadataRoutes.length > 0) {
       const response = await fetch(`${baseUrl}${VINEXT_PRERENDER_METADATA_ROUTES_PATH}`, {
         headers: secretHeaders,
       });
@@ -2087,29 +2090,12 @@ export async function prerenderApp({
         throw new Error("[vinext] Invalid prerender metadata route response");
       }
       const queuedMetadataPaths = new Set<string>();
-      for (const metadataEntry of metadataEntries) {
-        if (
-          typeof metadataEntry !== "object" ||
-          metadataEntry === null ||
-          typeof Reflect.get(metadataEntry, "path") !== "string" ||
-          typeof Reflect.get(metadataEntry, "routePattern") !== "string" ||
-          !Array.isArray(Reflect.get(metadataEntry, "routeSegments"))
-        ) {
-          continue;
-        }
-        const {
-          path: metadataPath,
-          routePattern,
-          routeSegments,
-        } = metadataEntry as PrerenderableMetadataRoute;
-        if (
-          !metadataPath.startsWith("/") ||
-          !routePattern.startsWith("/") ||
-          routeSegments.some((segment) => typeof segment !== "string") ||
-          queuedMetadataPaths.has(metadataPath)
-        ) {
-          continue;
-        }
+      const queueMetadataPath = (
+        metadataPath: string,
+        routePattern: string,
+        routeSegments: string[],
+      ): void => {
+        if (!metadataPath.startsWith("/") || queuedMetadataPaths.has(metadataPath)) return;
         queuedMetadataPaths.add(metadataPath);
         urlsToRender.push({
           kind: "metadata",
@@ -2120,6 +2106,54 @@ export async function prerenderApp({
           revalidate: false,
           isSpeculative: false,
         });
+      };
+      for (const metadataEntry of metadataEntries) {
+        if (
+          typeof metadataEntry !== "object" ||
+          metadataEntry === null ||
+          typeof Reflect.get(metadataEntry, "routePattern") !== "string" ||
+          !Array.isArray(Reflect.get(metadataEntry, "routeSegments"))
+        ) {
+          continue;
+        }
+        const entry = metadataEntry as PrerenderableMetadataRoute;
+        const { routePattern, routeSegments } = entry;
+        if (
+          !routePattern.startsWith("/") ||
+          routeSegments.some((segment) => typeof segment !== "string")
+        ) {
+          continue;
+        }
+        if ("staticParams" in entry) {
+          // A metadata route under a dynamic segment is prerendered for its
+          // own generateStaticParams, like any Route Handler
+          // (build/static-paths/app.ts buildAppStaticPaths). With dynamic
+          // config, Next.js checks the params but prerenders none of them.
+          try {
+            if (!Array.isArray(entry.staticParams)) {
+              throw new InvalidStaticParamsError(
+                `generateStaticParams must return an array for ${routePattern}.`,
+              );
+            }
+            const staticParams = staticParamsFromJson(entry.staticParams) as unknown[];
+            for (const params of routeStaticParamSets({ pattern: routePattern }, staticParams)) {
+              const metadataPath = buildUrlFromParams(routePattern, params);
+              if (entry.validateOnly !== true) {
+                queueMetadataPath(metadataPath, routePattern, routeSegments);
+              }
+            }
+          } catch (e) {
+            results.push({
+              route: routePattern,
+              status: "error",
+              error: `Failed to call generateStaticParams(): ${(e as Error).message}`,
+              fatal: true,
+            });
+          }
+          continue;
+        }
+        if (typeof entry.path !== "string") continue;
+        queueMetadataPath(entry.path, routePattern, routeSegments);
       }
     }
 
@@ -2148,15 +2182,21 @@ export async function prerenderApp({
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
-          if (!response.ok) {
-            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
+          if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await response.body?.cancel();
             return {
               route: routePattern,
               status: "error",
               error: `Metadata route returned ${response.status}`,
-              ...(fatal ? { fatal: true as const } : {}),
+              fatal: true,
             };
+          }
+          // Like Next.js' exportAppRoute (export/routes/app-route.ts), a
+          // metadata route's 3xx or 404 response is stored, and any other
+          // status from 400 up leaves the route dynamic.
+          if (response.status >= 400 && response.status !== 404) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           const cacheControl = response.headers.get("cache-control") ?? "";
           const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
@@ -2626,11 +2666,8 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
   if (!value) return null;
 
   try {
-    const parsed = JSON.parse(value) as {
-      expire?: unknown;
-      revalidate?: unknown;
-      stale?: unknown;
-    };
+    const parsed: unknown = JSON.parse(value);
+    if (!isUnknownRecord(parsed)) return null;
     const cacheLife: PrerenderCacheLife = {};
     if (typeof parsed.revalidate === "number" && Number.isFinite(parsed.revalidate)) {
       cacheLife.revalidate = parsed.revalidate;

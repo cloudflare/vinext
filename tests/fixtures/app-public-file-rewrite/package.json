@@ -1,0 +1,5 @@
+{
+  "name": "app-public-file-rewrite-fixture",
+  "private": true,
+  "type": "module"
+}

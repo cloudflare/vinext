@@ -82,6 +82,12 @@ import {
   isAppPrefetchFetchClaimed,
   scheduleAppPrefetchFetch,
 } from "./internal/app-prefetch-fetch-queue.js";
+import {
+  beginPrefetchSetup,
+  endPrefetchSetup,
+  toAppPrefetchDestination,
+  type PendingPrefetchSetup,
+} from "./internal/app-prefetch-setup.js";
 
 type NavigateEvent = {
   url: URL;
@@ -224,13 +230,6 @@ export function useLinkStatus(): LinkStatusContextValue {
   return useContext(LinkStatusContext);
 }
 
-let linkPrefetchNavigationEpoch = 0;
-
-function notifyLinkNavigationStartAndCancelPrefetchSetup(): void {
-  linkPrefetchNavigationEpoch += 1;
-  notifyLinkNavigationStart();
-}
-
 // Register the link-status reset hook on the navigation runtime as soon as this
 // module evaluates on the client. `navigateClientSide` calls it at the start of
 // every App Router navigation (including router.push and shallow routing), so a
@@ -239,7 +238,7 @@ function notifyLinkNavigationStartAndCancelPrefetchSetup(): void {
 // it can be unit-tested without rendering a <Link>.
 if (typeof window !== "undefined") {
   registerNavigationRuntimeFunctions({
-    notifyLinkNavigationStart: notifyLinkNavigationStartAndCancelPrefetchSetup,
+    notifyLinkNavigationStart,
   });
 }
 
@@ -388,7 +387,6 @@ function prefetchUrl(
   owner?: LinkPrefetchInstance,
 ): void {
   if (typeof window === "undefined") return;
-  const navigationEpoch = linkPrefetchNavigationEpoch;
 
   const prefetchHref = getLinkPrefetchHref({
     href,
@@ -440,9 +438,17 @@ function prefetchUrl(
   }
 
   const runPrefetch = () => {
+    let appPrefetchSetup: PendingPrefetchSetup | null = null;
     void (async () => {
       if (hasLinkAppNavigationRuntime()) {
         if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
+        const destination = toAppPrefetchDestination(prefetchHref);
+        if (destination === null) return;
+        // Registered before the first await: App Router prefetches run this
+        // closure synchronously, so a navigation or cache invalidation in the
+        // same task already sees it. Released when the closure settles.
+        const setup = beginPrefetchSetup(destination);
+        appPrefetchSetup = setup;
 
         const [
           navigation,
@@ -468,9 +474,11 @@ function prefetchUrl(
         ]);
         if (routeManifestLoaded === false) return;
         // A pointer-intent prefetch and its click navigation can start in the
-        // same event turn. If navigation won the module-loading race, do not
-        // begin a second request after it consumes an equivalent cached route.
-        if (navigationEpoch !== linkPrefetchNavigationEpoch) return;
+        // same event turn. If navigation to this destination won the
+        // module-loading race, do not begin a second request after it consumes
+        // an equivalent cached route. A cache invalidation (router.refresh())
+        // cancels it too, so it cannot repopulate the pre-refresh generation.
+        if (setup.cancelled) return;
         const {
           getPrefetchInterceptionContext,
           getPrefetchCache,
@@ -574,7 +582,7 @@ function prefetchUrl(
           headers,
           rewrittenPrefetchHref,
         });
-        if (navigationEpoch !== linkPrefetchNavigationEpoch) return;
+        if (setup.cancelled) return;
         const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
         const prefetched = getPrefetchedUrls();
         // The exact request is still fresh as a learning-only prefetch,
@@ -609,7 +617,17 @@ function prefetchUrl(
             shellHeaders.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
           }
           const ownerLeaveCount = owner?.leaveCount;
-          const shellRscUrl = await createRscRequestUrl(fullHref, shellHeaders);
+          // This runs detached from, or after, the main setup, which may have
+          // settled and released its token already. Register its own so a
+          // cache invalidation or a navigation here still cancels it.
+          const shellSetup = beginPrefetchSetup(destination);
+          let shellRscUrl: string;
+          try {
+            shellRscUrl = await createRscRequestUrl(fullHref, shellHeaders);
+          } finally {
+            endPrefetchSetup(shellSetup);
+          }
+          if (shellSetup.cancelled) return;
           // The Link left meanwhile, so this prefetch was dropped.
           if (owner && owner.leaveCount !== ownerLeaveCount) return;
           const shellCacheKey = AppElementsWire.encodeCacheKey(shellRscUrl, interceptionContext);
@@ -844,9 +862,13 @@ function prefetchUrl(
           document.head.appendChild(link);
         }
       }
-    })().catch((error) => {
-      console.error("[vinext] RSC prefetch setup error:", error);
-    });
+    })()
+      .catch((error) => {
+        console.error("[vinext] RSC prefetch setup error:", error);
+      })
+      .finally(() => {
+        if (appPrefetchSetup !== null) endPrefetchSetup(appPrefetchSetup);
+      });
   };
 
   if (priority === "high" || hasLinkAppNavigationRuntime()) {
@@ -886,6 +908,7 @@ async function promotePrefetchEntriesForNavigation(href: string): Promise<void> 
   try {
     target = new URL(fullHref, window.location.href);
   } catch {
+    // An unparseable href has nothing to prefetch.
     return;
   }
   // Only the variants this Link's navigation would consume.
@@ -1916,5 +1939,10 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   );
   /* oxlint-enable eslint-plugin-react-hooks/rules-of-hooks */
 });
+
+// `next/link` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/link.js), so a CommonJS dependency's
+// `__importDefault(require("next/link")).default` is the component.
+export const __esModule = true;
 
 export default Link;

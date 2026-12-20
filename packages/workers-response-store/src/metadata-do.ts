@@ -272,6 +272,16 @@ function* batches<T>(values: readonly T[], size: number): Generator<T[]> {
   }
 }
 
+/**
+ * Parses a JSON column this Durable Object wrote itself (response headers,
+ * revalidator args, cache tags; see the entry writes below). The same code
+ * stores and reads these values, so lookups don't validate them again.
+ */
+function parseStoredColumn<T>(text: string): T {
+  // oxlint-disable-next-line vinext/no-json-parse-assertion
+  return JSON.parse(text) as T;
+}
+
 function storedEntryFromRow(row: EntryRow): StoredEntry | null {
   if (
     row.tombstoned ||
@@ -291,7 +301,7 @@ function storedEntryFromRow(row: EntryRow): StoredEntry | null {
     latestRevision: row.latest_revision,
     objectKey: row.object_key,
     statusText: row.status_text ?? "",
-    responseHeaders: JSON.parse(row.response_headers) as [string, string][],
+    responseHeaders: parseStoredColumn<[string, string][]>(row.response_headers),
     freshUntil: row.fresh_until,
     swrUntil: row.swr_until,
     revalidator:
@@ -299,10 +309,10 @@ function storedEntryFromRow(row: EntryRow): StoredEntry | null {
         ? null
         : {
             id: row.revalidator_id,
-            args: JSON.parse(row.revalidator_args ?? "[]") as SerializableValue[],
+            args: parseStoredColumn<SerializableValue[]>(row.revalidator_args ?? "[]"),
           },
     expiryBehavior: row.expiry_behavior === "miss" ? "miss" : "regenerate",
-    cacheTags: JSON.parse(row.cache_tags ?? "[]") as string[],
+    cacheTags: parseStoredColumn<string[]>(row.cache_tags ?? "[]"),
   };
 }
 
@@ -499,7 +509,7 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
             "SELECT key_hash, cache_tags FROM entries WHERE cache_tags IS NOT NULL",
           );
           for (const entry of entries) {
-            this.replaceEntryTags(entry.key_hash, JSON.parse(entry.cache_tags) as string[]);
+            this.replaceEntryTags(entry.key_hash, parseStoredColumn<string[]>(entry.cache_tags));
           }
           ctx.storage.sql.exec("INSERT INTO metadata_schema_migrations (version) VALUES (6)");
         }

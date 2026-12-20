@@ -1511,11 +1511,17 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-segment-config: {}
+
   tests/fixtures/app-cache-components-static: {}
+
+  tests/fixtures/app-cjs-esmodule-default: {}
 
   tests/fixtures/app-cjs-mjs-pages: {}
 
   tests/fixtures/app-cjs-nested-module-scope: {}
+
+  tests/fixtures/app-cjs-next-default-import: {}
 
   tests/fixtures/app-cjs-output-scope: {}
 
@@ -1550,6 +1556,8 @@ importers:
 
   tests/fixtures/app-layout-error: {}
 
+  tests/fixtures/app-metadata-image-prerender: {}
+
   tests/fixtures/app-multiple-root-layouts:
     dependencies:
       '@vitejs/plugin-rsc':
@@ -1577,7 +1585,11 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-proxy-headers-live-view: {}
+
   tests/fixtures/app-public-basepath: {}
+
+  tests/fixtures/app-public-file-rewrite: {}
 
   tests/fixtures/app-root-params-export: {}
 
@@ -1623,6 +1635,8 @@ importers:
       vinext:
         specifier: workspace:*
         version: link:../../../packages/vinext
+
+  tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:
     dependencies:
@@ -2329,6 +2343,8 @@ importers:
 
   tests/fixtures/multi-stage-http: {}
 
+  tests/fixtures/multi-stage-http-edge: {}
+
   tests/fixtures/og-font-package: {}
 
   tests/fixtures/optimize-imports-node-cjs: {}
@@ -2375,6 +2391,8 @@ importers:
 
   tests/fixtures/pages-build-outdir: {}
 
+  tests/fixtures/pages-cjs-dependency: {}
+
   tests/fixtures/pages-cjs-package-scope: {}
 
   tests/fixtures/pages-declaration-special-files: {}
@@ -2386,6 +2404,8 @@ importers:
   tests/fixtures/pages-prerender-node-serve: {}
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
+
+  tests/fixtures/pages-proxy-headers-live-view: {}
 
   tests/fixtures/pages-route-url-query: {}
 

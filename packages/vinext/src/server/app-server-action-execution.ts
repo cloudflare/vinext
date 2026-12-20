@@ -76,7 +76,9 @@ import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-r
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import {
   isServerActionNotFoundError,
+  mightBeServerActionId,
   respondServerActionNotFound,
+  type UnrecognizedServerActionStatus,
 } from "./server-action-not-found.js";
 import { internalServerErrorResponse, payloadTooLargeResponse } from "./http-error-responses.js";
 import { hasDigest } from "./app-rsc-errors.js";
@@ -286,6 +288,11 @@ export type HandleProgressiveServerActionRequestOptions = {
   getAndClearPendingCookies: () => string[];
   getDraftModeCookieHeader: () => string | null | undefined;
   forwardAction?: (actionId: string) => Promise<Response | null>;
+  /**
+   * plugin-rsc's action loader, given when there is no action-owner manifest
+   * (dev), so the action the form runs is checked before decoding.
+   */
+  loadServerAction?: (actionId: string) => Promise<unknown>;
   /** Whether these Server Actions belong to the current route. */
   validateActionReferences: (actionIds: readonly string[]) => boolean;
   /**
@@ -312,21 +319,24 @@ export type HandleProgressiveServerActionRequestOptions = {
  * Read the action a bound `$ACTION_REF_` submission names, which Next.js checks
  * before decoding (`areAllActionIdsValid()`). The bound arguments are left to
  * React, which resolves their references through the route-scoped manifest.
+ *
+ * Like Next.js' isInvalidStringActionDescriptor(), the descriptor must start
+ * with the literal `{"id":"` React writes, and only that leading id is read:
+ * the rest of the descriptor is left to React. The id is read as a JSON string
+ * token rather than up to the next quote, because plugin-rsc's dev ids are Vite
+ * module URLs, which React's JSON serialization may escape.
  */
 function readBoundProgressiveActionId(body: FormData, referencePrefix: string): string | null {
   const descriptors = body.getAll(`$ACTION_${referencePrefix}:0`);
   if (descriptors.length !== 1 || typeof descriptors[0] !== "string") return null;
-  let descriptor: unknown;
+  const idToken = /^\{"id":("(?:[^"\\]|\\.)*")/.exec(descriptors[0])?.[1];
+  if (idToken === undefined) return null;
   try {
-    descriptor = JSON.parse(descriptors[0]);
+    const actionId: unknown = JSON.parse(idToken);
+    return typeof actionId === "string" ? actionId : null;
   } catch {
     return null;
   }
-  const actionId =
-    typeof descriptor === "object" && descriptor !== null
-      ? Reflect.get(descriptor, "id")
-      : undefined;
-  return typeof actionId === "string" ? actionId : null;
 }
 
 /**
@@ -336,17 +346,23 @@ function readBoundProgressiveActionId(body: FormData, referencePrefix: string): 
  * carries it, so that module never loads. A denied lookup throws because React
  * retries a missing `module#a#b` as module `module#a` with export `b`, which
  * would reach a non-action export of an owned module.
+ *
+ * `onResolve` hears every id React resolves, which it does right before it
+ * imports that id's module.
  */
 function createRouteServerManifest(
   manifest: object,
   validateActionReferences: (actionIds: readonly string[]) => boolean,
+  onResolve?: (id: string) => void,
 ): object {
   return new Proxy(manifest, {
     get(target, id, receiver) {
       if (typeof id === "string" && !validateActionReferences([id])) {
         throw new Error(`Server reference "${id}" is not a Server Action of this route.`);
       }
-      return Reflect.get(target, id, receiver);
+      const entry = Reflect.get(target, id, receiver);
+      if (typeof id === "string" && entry) onResolve?.(id);
+      return entry;
     },
   });
 }
@@ -904,6 +920,28 @@ function normalizeDevServerReferenceId(id: string): string {
   return (cacheTag === -1 ? moduleId : moduleId.slice(0, cacheTag)) + id.slice(exportSeparator);
 }
 
+/**
+ * Whether `actionId` loads to a registered Server Action, as the fetch path
+ * checks before running one. False for an id plugin-rsc can't find.
+ */
+async function isServerActionAvailable(
+  actionId: string,
+  loadServerAction: (actionId: string) => Promise<unknown>,
+): Promise<boolean> {
+  let action: unknown;
+  try {
+    action = await loadOutsideRequestScopes(() => loadServerAction(actionId));
+  } catch (error) {
+    if (isServerActionNotFoundError(error, actionId)) return false;
+    throw error;
+  }
+  return (
+    isAppServerActionFunction(action) &&
+    (!requiresRegisteredServerReferenceMatch(actionId) ||
+      matchesRegisteredServerReference(action, actionId))
+  );
+}
+
 function requiresRegisteredServerReferenceMatch(actionId: string): boolean {
   const exportSeparator = actionId.indexOf("#");
   if (exportSeparator === -1) return true;
@@ -1162,9 +1200,10 @@ function createActionNotFoundResponse(
     clearRequestContext: () => void;
     getAndClearPendingCookies: () => string[];
   },
+  status?: UnrecognizedServerActionStatus,
 ): Response {
   options.getAndClearPendingCookies();
-  return respondServerActionNotFound(actionId, options.clearRequestContext);
+  return respondServerActionNotFound(actionId, options.clearRequestContext, status);
 }
 
 export function isProgressiveServerActionRequest(
@@ -1201,6 +1240,9 @@ export async function handleProgressiveServerActionRequest(
     return payloadTooLargeResponse();
   }
 
+  // The action id the form references, once read, so a decode failure below
+  // can classify it.
+  let directActionId: string | null = null;
   try {
     let body: FormData;
     try {
@@ -1226,51 +1268,125 @@ export async function handleProgressiveServerActionRequest(
       return payloadResponse;
     }
 
-    let actionKey: string | null = null;
+    // Like Next.js' areAllActionIdsValid(), check every action field before
+    // decoding: React's decodeAction() loads each one and runs the last.
+    const actionIds: string[] = [];
+    let seenActionRefs = 0;
+    let invalidActionField = false;
+    // Whether the field React runs is a bound `$ACTION_REF_`, whose descriptor
+    // React decodes before it loads the action.
+    let directActionIsBound = false;
     for (const key of body.keys()) {
-      if (key.startsWith("$ACTION_ID_") || key.startsWith("$ACTION_REF_")) actionKey = key;
+      let fieldActionId: string | null = null;
+      if (key.startsWith("$ACTION_ID_")) {
+        fieldActionId = key.slice("$ACTION_ID_".length);
+      } else if (key.startsWith("$ACTION_REF_")) {
+        // At most one from the <form> and one from its submitter.
+        if (++seenActionRefs > 2) {
+          invalidActionField = true;
+          break;
+        }
+        fieldActionId = readBoundProgressiveActionId(body, key.slice("$ACTION_REF_".length));
+        if (fieldActionId === null) {
+          invalidActionField = true;
+          break;
+        }
+      } else {
+        continue;
+      }
+      if (!mightBeServerActionId(fieldActionId)) {
+        invalidActionField = true;
+        break;
+      }
+      actionIds.push(fieldActionId);
+      directActionId = fieldActionId;
+      directActionIsBound = key.startsWith("$ACTION_REF_");
     }
-    let directActionId: string | null = null;
-    let invalidDirectActionReference = false;
-    if (actionKey?.startsWith("$ACTION_ID_")) {
-      directActionId = actionKey.slice("$ACTION_ID_".length);
-    } else if (actionKey?.startsWith("$ACTION_REF_")) {
-      directActionId = readBoundProgressiveActionId(body, actionKey.slice("$ACTION_REF_".length));
-      invalidDirectActionReference = directActionId === null;
-    }
-    if (invalidDirectActionReference) {
-      return createActionNotFoundResponse(null, {
-        clearRequestContext: options.clearRequestContext,
-        getAndClearPendingCookies: options.getAndClearPendingCookies,
-      });
+    if (invalidActionField) {
+      // A bound action descriptor that can't be read, too many of them, or a
+      // malformed action id is an invalid request: 400 before decoding.
+      return createActionNotFoundResponse(
+        null,
+        {
+          clearRequestContext: options.clearRequestContext,
+          getAndClearPendingCookies: options.getAndClearPendingCookies,
+        },
+        400,
+      );
     }
     if (directActionId !== null && options.forwardAction) {
       const forwardResponse = await options.forwardAction(directActionId);
       if (forwardResponse) return forwardResponse;
     }
-    if (directActionId !== null && !options.validateActionReferences([directActionId])) {
+    if (actionIds.length > 0 && !options.validateActionReferences(actionIds)) {
       return createActionNotFoundResponse(directActionId, {
         clearRequestContext: options.clearRequestContext,
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
     }
-
-    const serverManifest = createRouteServerManifest(
-      options.createServerManifest(),
-      options.validateActionReferences,
-    );
-    const action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
-    if (!isAppServerActionFunction(action)) {
-      // A multipart POST to a *page* is always a server-action attempt; a body
-      // that decodes to no action means the referenced action doesn't exist
-      // (e.g. the build has no server actions). Mirror Next.js' 404 +
-      // action-not-found rather than rendering the page. Unmatched routes
-      // fall through. See issue #1340.
-      if (options.hasPageRoute) {
-        return createActionNotFoundResponse(null, {
+    if (directActionId !== null && !directActionIsBound && options.loadServerAction) {
+      // Without an action-owner manifest (dev), the action React's
+      // decodeAction() will run (the last field) is checked the way the fetch
+      // path checks its id: by loading it. Earlier fields are left unloaded,
+      // as React leaves them. A bound action is checked after decoding below,
+      // as React loads it only once its descriptor decodes.
+      const available = await isServerActionAvailable(directActionId, options.loadServerAction);
+      if (!available) {
+        return createActionNotFoundResponse(directActionId, {
           clearRequestContext: options.clearRequestContext,
           getAndClearPendingCookies: options.getAndClearPendingCookies,
         });
+      }
+    }
+
+    // Whether React resolved the bound action's id, which it does only once
+    // the descriptor has decoded, right before it imports the module.
+    let boundActionResolved = false;
+    const serverManifest = createRouteServerManifest(
+      options.createServerManifest(),
+      options.validateActionReferences,
+      directActionIsBound
+        ? (id) => {
+            if (id === directActionId) boundActionResolved = true;
+          }
+        : undefined,
+    );
+    let action: unknown;
+    try {
+      action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
+    } catch (error) {
+      // Dev checks a bound action only after React has decoded its
+      // descriptor and loaded it, so a malformed descriptor never imports a
+      // module. React fails to bind an export the module doesn't have, which
+      // Next.js' areAllActionIdsValid() answers as unavailable.
+      if (
+        boundActionResolved &&
+        directActionId !== null &&
+        options.loadServerAction &&
+        !(await isServerActionAvailable(directActionId, options.loadServerAction))
+      ) {
+        return createActionNotFoundResponse(directActionId, {
+          clearRequestContext: options.clearRequestContext,
+          getAndClearPendingCookies: options.getAndClearPendingCookies,
+        });
+      }
+      throw error;
+    }
+    if (!isAppServerActionFunction(action)) {
+      // A multipart POST to a *page* is always a server-action attempt; a body
+      // that decodes to no action carries no action reference. Next.js'
+      // areAllActionIdsValid() rejects it as an invalid request (400 +
+      // action-not-found) rather than rendering the page. Unmatched routes
+      // fall through. See issue #1340.
+      if (options.hasPageRoute) {
+        return createActionNotFoundResponse(
+          null,
+          {
+            clearRequestContext: options.clearRequestContext,
+            getAndClearPendingCookies: options.getAndClearPendingCookies,
+          },
+          400,
+        );
       }
       return null;
     }
@@ -1446,7 +1562,7 @@ export async function handleProgressiveServerActionRequest(
     });
   } catch (error) {
     if (isServerActionNotFoundError(error, null)) {
-      return createActionNotFoundResponse(null, {
+      return createActionNotFoundResponse(directActionId, {
         clearRequestContext: options.clearRequestContext,
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
@@ -1567,6 +1683,15 @@ export async function handleServerActionRscRequest<
 
   const csrfResponse = validateCsrfOrigin(options.request, options.allowedOrigins);
   if (csrfResponse) return csrfResponse;
+
+  // Like Next.js' getActionModIdOrError(), reject a malformed id with 400
+  // before loading anything for it.
+  if (!mightBeServerActionId(actionId)) {
+    return createActionNotFoundResponse(actionId, {
+      clearRequestContext: options.clearRequestContext,
+      getAndClearPendingCookies: options.getAndClearPendingCookies,
+    });
+  }
 
   const contentLength = parseInt(options.request.headers.get("content-length") || "0", 10);
   if (contentLength > options.maxActionBodySize) {
