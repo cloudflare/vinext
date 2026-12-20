@@ -1185,7 +1185,7 @@ export async function buildAppRouteGraph(
     await addSlotAppPaths(allAppPaths, [...routes, ...ghostParentRoutes], appDir, scanMatcher);
     const topology = collectParallelRouteTopology(allAppPaths, appDir, scanMatcher);
     for (let i = routes.length - 1; i >= 0; i--) {
-      if (hasIncompleteParallelRoute(routes[i], appDir, topology)) routes.splice(i, 1);
+      if (hasIncompleteParallelRoute(routes[i], topology)) routes.splice(i, 1);
     }
   }
 
@@ -1264,6 +1264,12 @@ type ParallelRouteTopology = {
    * fill a slot's own nested slot, which the route graph doesn't model).
    */
   pagesByPattern: Map<string, string[]>;
+  /**
+   * Required catch-all pages, outside interception routes, deepest app path
+   * first, with the URL base Next.js's `normalizeCatchAllRoutes` matches
+   * against (`/blog/` for `blog/@slot/[...slug]/page`, `/` at the root).
+   */
+  catchAllPages: Array<{ appPath: string; basePath: string }>;
   /** Levels by their folders from app/ joined with `/`. */
   levelsByParent: Map<string, ParallelRouteLevel>;
 };
@@ -1336,6 +1342,7 @@ function collectParallelRouteTopology(
 ): ParallelRouteTopology {
   const levelsByParent = new Map<string, ParallelRouteLevel>();
   const pagesByPattern = new Map<string, string[]>();
+  const catchAllPages: Array<{ appPath: string; basePath: string; depth: number }> = [];
   const splitAppPaths = [...allAppPaths].map((appPath) => appPath.split("/"));
   for (const segments of splitAppPaths) {
     forEachAppPathPrefix(segments, (parentKey, segment) => {
@@ -1361,7 +1368,18 @@ function collectParallelRouteTopology(
     const pages = pagesByPattern.get(pattern);
     if (pages) pages.push(appPath);
     else pagesByPattern.set(pattern, [appPath]);
+    const last = url.urlSegments.at(-1);
+    if (last?.startsWith(":") && last.endsWith("+")) {
+      const base = url.urlSegments.slice(0, -1);
+      catchAllPages.push({
+        appPath,
+        basePath: base.length > 0 ? `/${base.join("/")}/` : "/",
+        depth: segments.length,
+      });
+    }
   }
+  // Next.js sorts by `split("/").length`, a stable sort keeping scan order.
+  catchAllPages.sort((left, right) => right.depth - left.depth);
   if (levelsByParent.size > 0) {
     // A level's own default.tsx is its children default. The page scan
     // doesn't list defaults outside slot folders, so probe for it.
@@ -1380,7 +1398,7 @@ function collectParallelRouteTopology(
     }
   }
 
-  return { allAppPaths, pagesByPattern, levelsByParent };
+  return { allAppPaths, pagesByPattern, catchAllPages, levelsByParent };
 }
 
 /**
@@ -1392,24 +1410,29 @@ function collectParallelRouteTopology(
  *
  * Ported from Next.js `hasIncompleteParallelRoute`
  * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
- * A route's pages here are its children page and its slots' pages, including
- * the catch-alls Next.js's `normalizeCatchAllRoutes` adds to it. Its
- * interception handling doesn't apply: interceptions aren't routes here.
+ * A route's pages here are the ones Next.js puts in its matcher: the pages at
+ * its URL pattern, plus the required catch-alls `normalizeCatchAllRoutes`
+ * adds to it, never other pages the route graph lets fill a slot (such as
+ * `@slot/[id]` at `/specific`). Its interception handling doesn't apply:
+ * interceptions aren't routes here.
  */
 function hasIncompleteParallelRoute(
   route: AppRouteGraphRoute,
-  appDir: string,
-  { allAppPaths, pagesByPattern, levelsByParent }: ParallelRouteTopology,
+  { allAppPaths, pagesByPattern, catchAllPages, levelsByParent }: ParallelRouteTopology,
 ): boolean {
   if (levelsByParent.size === 0 || (route.routePath && !route.pagePath)) return false;
   const matchedAppPaths = new Set(pagesByPattern.get(route.pattern));
-  const addPage = (file: string | null) => {
-    if (!file || !path.basename(file).startsWith("page.")) return;
-    const dir = path.relative(appDir, path.dirname(file));
-    matchedAppPaths.add(dir ? `${dir}/page` : "page");
-  };
-  addPage(route.pagePath);
-  for (const slot of route.parallelSlots) addPage(slot.pagePath);
+  // Ported from Next.js `normalizeCatchAllRoutes`: the first catch-all whose
+  // base the route starts with fills each slot that has no page yet.
+  for (const { appPath, basePath } of catchAllPages) {
+    if (
+      basePath !== route.pattern &&
+      route.pattern.startsWith(basePath) &&
+      ![...matchedAppPaths].some((matched) => hasMatchedSlots(matched, appPath))
+    ) {
+      matchedAppPaths.add(appPath);
+    }
+  }
 
   // The slots each level the route's pages pass through has a page in.
   const matchedSlotsByLevel = new Map<string, Set<string>>();
@@ -1437,6 +1460,16 @@ function hasIncompleteParallelRoute(
     }
   }
   return false;
+}
+
+/** Whether two app paths pass through the same named slots, in order (Next.js `hasMatchedSlots`). */
+function hasMatchedSlots(left: string, right: string): boolean {
+  const leftSlots = left.split("/").filter(isMatchableSlot);
+  const rightSlots = right.split("/").filter(isMatchableSlot);
+  return (
+    leftSlots.length === rightSlots.length &&
+    leftSlots.every((slot, index) => slot === rightSlots[index])
+  );
 }
 
 /** A named slot folder. `@children` is the children slot itself. */
