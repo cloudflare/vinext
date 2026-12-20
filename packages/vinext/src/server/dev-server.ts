@@ -2035,6 +2035,11 @@ async function renderErrorPage(
   // Next.js renders error documents through base-server.ts `pipe()`, whose
   // development branch sends `no-store` over renderError()'s own policy.
   const cacheControl = context.cacheControl ?? DEV_PAGES_CACHE_CONTROL;
+  // renderError() sets its never-cache policy before the error page's hooks
+  // run, so a response they end keeps it. A completed render replaces it.
+  if (!res.headersSent && !res.hasHeader("Cache-Control")) {
+    res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+  }
   const matcher = fileMatcher ?? createValidFileMatcher();
   // Try specific status page first, then _error, then fallback
   const candidates = statusCode === 404 ? ["404", "_error"] : ["_error"];

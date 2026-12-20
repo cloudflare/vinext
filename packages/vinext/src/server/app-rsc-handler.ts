@@ -3463,7 +3463,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         prefetchInlining: options.prefetchInlining,
       });
       options.clearRequestContext();
-      return applyMiddlewareContextToResponse(response, middlewareContext);
+      const treeResponse = applyMiddlewareContextToResponse(response, middlewareContext);
+      // Like a page response, a development route tree carries `no-store`.
+      if (options.isDev) markDevPageResponse(treeResponse);
+      return treeResponse;
     }
     const prerenderRouteParamsPayload = readTrustedPrerenderRouteParams(request);
     const prerenderRouteParamsMatch = matchPrerenderRouteParamsPayload(

@@ -22,9 +22,9 @@ import path from "node:path";
 import { APP_FIXTURE_DIR, PAGES_FIXTURE_DIR, fetchRsc, startFixtureServer } from "./helpers.js";
 
 const TIMEOUT = 60_000;
-const ERROR_RENDER_THROWS_FIXTURE_DIR = path.resolve(
+const ERROR_PAGE_FAILURES_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
-  "fixtures/pages-error-render-throws",
+  "fixtures/pages-error-page-failures",
 );
 
 describe("dev Cache-Control (Pages Router)", () => {
@@ -86,14 +86,13 @@ describe("dev Cache-Control (Pages Router)", () => {
   }
 });
 
-// When pages/_error.tsx itself throws, the plain-text fallback still passes
-// through Next.js's development `pipe()` override.
+// pages/_error.tsx itself fails.
 describe("dev Cache-Control (Pages Router, failing error page)", () => {
   let server: ViteDevServer;
   let baseUrl: string;
 
   beforeAll(async () => {
-    ({ server, baseUrl } = await startFixtureServer(ERROR_RENDER_THROWS_FIXTURE_DIR));
+    ({ server, baseUrl } = await startFixtureServer(ERROR_PAGE_FAILURES_FIXTURE_DIR));
   }, TIMEOUT);
 
   afterAll(async () => {
@@ -107,6 +106,22 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
       await res.text();
       expect(res.status).toBe(500);
       expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+
+  // Next.js's renderError() sets its never-cache policy before the error
+  // page's hooks run, and `pipe()` only sends `no-store` over it for a
+  // response it sends itself.
+  it(
+    "keeps the never-cache policy when the error page's getInitialProps ends the response",
+    async () => {
+      const res = await fetch(`${baseUrl}/?end-in-hook`);
+      expect(await res.text()).toBe("ended in getInitialProps");
+      expect(res.status).toBe(500);
+      expect(res.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
     },
     TIMEOUT,
   );
@@ -215,6 +230,25 @@ describe("dev Cache-Control (App Router)", () => {
       expect(data.status).toBe(200);
       expect(data.headers.get("x-dev-cache-control-config")).toBe("1");
       expect(data.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+
+  // Next.js sends `no-store` on every development App response, a segment
+  // prefetch's route tree included, over a next.config Cache-Control.
+  it(
+    "sends no-store for a route-tree prefetch over a config Cache-Control",
+    async () => {
+      const res = await fetch(`${baseUrl}/action-cache-control/config-policy`, {
+        headers: {
+          RSC: "1",
+          "Next-Router-Prefetch": "1",
+          "Next-Router-Segment-Prefetch": "/_tree",
+        },
+      });
+      await res.arrayBuffer();
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
     },
     TIMEOUT,
   );
