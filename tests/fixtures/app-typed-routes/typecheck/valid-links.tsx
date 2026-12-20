@@ -60,6 +60,10 @@ export function ValidRouter() {
   router.push("/docs/a/b");
   router.replace("/dashboard/settings");
   router.prefetch("/users/1");
+  // The rest of the router stays as next/navigation declares it.
+  router.back();
+  router.forward();
+  router.refresh();
 
   return <Form action="/dashboard">Search</Form>;
 }
