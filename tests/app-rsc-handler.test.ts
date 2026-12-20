@@ -496,15 +496,29 @@ describe("createAppRscHandler", () => {
 
     // Without middleware or a `basePath: false` rule, request normalization
     // answers a request outside the basePath before routing.
-    it("sends a request outside the basePath with no-store in development without basePath: false rules", async () => {
-      const handler = createHandler({ isDev: true, renderNotFound: async () => null });
+    // Next.js sets the development `no-store` last, also over an interception
+    // request's never-cache policy.
+    it.each([
+      { name: "document", headers: {} as Record<string, string> },
+      {
+        name: "intercepted RSC request",
+        headers: { RSC: "1", "X-Vinext-Interception-Context": "/feed" },
+      },
+    ])(
+      "sends a $name outside the basePath with no-store in development without basePath: false rules",
+      async ({ headers }) => {
+        const handler = createHandler({ isDev: true, renderNotFound: async () => null });
 
-      const response = await handler(new Request("https://example.test/elsewhere"), null);
+        const response = await handler(
+          new Request("https://example.test/elsewhere", { headers }),
+          null,
+        );
 
-      expect(response.status).toBe(404);
-      expect(response.headers.get("cache-control")).toBe("no-store");
-      await response.text();
-    });
+        expect(response.status).toBe(404);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        await response.text();
+      },
+    );
 
     it.each([
       { name: "dispatched directly", staged: false },
