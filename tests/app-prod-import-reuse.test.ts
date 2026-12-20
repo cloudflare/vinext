@@ -23,7 +23,14 @@ import vinext from "../packages/vinext/src/index.js";
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-prod-import-reuse");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
-const ROUTES = ["/", "/dynamic", "/api/hello", "/missing"];
+// Each route with its expected status and a piece of its body, so the measured
+// requests are known to reach the render or handler they are meant to.
+const ROUTES: { path: string; status: number; body: string }[] = [
+  { path: "/", status: 200, body: '<h1 id="home">Home</h1>' },
+  { path: "/dynamic", status: 200, body: '<h1 id="dynamic">Dynamic ' },
+  { path: "/api/hello", status: 200, body: '{"hello":"world"}' },
+  { path: "/missing", status: 404, body: "This page could not be found" },
+];
 
 function createFixture(): string {
   const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prod-import-reuse-"));
@@ -112,8 +119,10 @@ describe("production server dynamic imports", () => {
 
   async function hitAllRoutes(): Promise<void> {
     for (const route of ROUTES) {
-      const response = await fetch(new URL(route, baseUrl));
-      await response.arrayBuffer();
+      const response = await fetch(new URL(route.path, baseUrl));
+      const body = await response.text();
+      expect(response.status, route.path).toBe(route.status);
+      expect(body, route.path).toContain(route.body);
     }
     // A Pages API body in a non-UTF-8 charset is decoded with iconv-lite.
     const latin1 = await fetch(new URL("/api/echo", baseUrl), {
@@ -127,6 +136,17 @@ describe("production server dynamic imports", () => {
   it("does not call import() again for warmed-up requests", async () => {
     // Warm up: the first requests may legitimately load modules.
     for (let i = 0; i < 3; i++) await hitAllRoutes();
+
+    // The counter must see the lazy loads of the first requests, or the zero
+    // below would prove nothing: the RSC entry loads the SSR entry on its
+    // first HTML render.
+    const warmUp = await ask("report");
+    if (warmUp.type !== "report") throw new Error("unexpected reply");
+    const warmUpImports = warmUp.counts.map(([entry]) => entry);
+    expect(
+      warmUpImports.some((entry) => /ssr\/index\.js/.test(entry)),
+      `the counter saw no SSR entry import during warm-up:\n${warmUpImports.join("\n")}`,
+    ).toBe(true);
 
     await ask("reset");
     const iterations = 10;
