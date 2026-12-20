@@ -29,7 +29,12 @@ import { shouldKeepMiddlewareHeader } from "../utils/middleware-request-headers.
 import { dropEmptyMiddlewareSetCookie, processMiddlewareHeaders } from "./request-pipeline.js";
 import { badRequestResponse, internalServerErrorResponse } from "./http-error-responses.js";
 import { isOpenRedirectShaped } from "./open-redirect.js";
-import { isLocalhostHostname, localhostOrigin } from "../utils/localhost-url.js";
+import {
+  isLocalhostHostname,
+  localhostHost,
+  localhostOrigin,
+  parseLocalhostURL,
+} from "../utils/localhost-url.js";
 import {
   addBasePathToPathname,
   hasBasePath,
@@ -283,7 +288,7 @@ function stripMiddlewareHeadersFromResponse(response: Response): Response {
  * returned unchanged. Based on Next.js's `getRelativeURL` behaviour:
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/relativize-url.ts
  */
-function relativizeLocation(location: string, requestUrl: string): string {
+function relativizeLocation(location: string, requestUrl: string, isDataRequest = false): string {
   let parsed: URL;
   try {
     parsed = new URL(location, requestUrl);
@@ -292,7 +297,14 @@ function relativizeLocation(location: string, requestUrl: string): string {
   }
   const base = new URL(requestUrl);
   // Middleware sees a loopback host as `localhost`, as in Next.js.
-  if (localhostOrigin(parsed) !== localhostOrigin(base)) return parsed.toString();
+  if (localhostOrigin(parsed) !== localhostOrigin(base)) {
+    // Next.js formats the destination as a NextURL, which names a loopback
+    // host `localhost`, when it is on the request's host, and always for a
+    // data request's soft redirect.
+    return isDataRequest || localhostHost(parsed) === localhostHost(base)
+      ? parseLocalhostURL(parsed).toString()
+      : parsed.toString();
+  }
   // A leading double slash is a valid same-origin pathname while the URL is
   // absolute, but becomes a protocol-relative redirect if the origin is
   // removed. Keep the absolute form for every shape covered by the shared
@@ -728,7 +740,7 @@ async function executeMiddlewareModule(
       const keepLocation = skipProxyUrlNormalize && !options.isDataRequest;
       const relativeLocation = keepLocation
         ? location
-        : relativizeLocation(location, middlewareUrl.href);
+        : relativizeLocation(location, middlewareUrl.href, options.isDataRequest);
 
       // Normalize trailing slash on middleware redirect Locations that came
       // from a plain `new URL(...)` rather than `request.nextUrl`. NextURL
@@ -760,7 +772,11 @@ async function executeMiddlewareModule(
             }
             if (normalized !== null) {
               loc.pathname = normalized;
-              normalizedLocation = relativizeLocation(loc.toString(), middlewareUrl.href);
+              normalizedLocation = relativizeLocation(
+                loc.toString(),
+                middlewareUrl.href,
+                options.isDataRequest,
+              );
             }
           }
         } catch {
@@ -856,8 +872,12 @@ async function executeMiddlewareModule(
         rewritePath = rewritePathname + rewriteParsed.search;
       } else {
         // External rewrites are proxied as-is; don't smuggle local query params
-        // into the upstream URL.
-        rewritePath = rewriteParsed.href;
+        // into the upstream URL. Next.js formats one on the request's host (a
+        // different protocol) as a NextURL, naming a loopback host `localhost`.
+        rewritePath =
+          !skipProxyUrlNormalize && localhostHost(rewriteParsed) === localhostHost(middlewareUrl)
+            ? parseLocalhostURL(rewriteParsed).href
+            : rewriteParsed.href;
       }
     } catch {
       rewritePath = rewriteUrl;
