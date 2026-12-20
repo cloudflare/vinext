@@ -8283,7 +8283,9 @@ describe('"use cache" runtime', () => {
       vi.advanceTimersByTime(1_500);
       // The background regeneration's fetch tags stay out of the stale response.
       await expect(request()).resolves.toEqual({ tags: [], value: 1 });
-      expect(waitUntil).toHaveLength(1);
+      // The lookup this request leads, which a concurrent request may join, and
+      // the background regeneration.
+      expect(waitUntil).toHaveLength(2);
       expect(callCount).toBe(2);
       await expect(request()).resolves.toEqual({ tags: [], value: 2 });
     } finally {
@@ -10700,6 +10702,153 @@ describe('"use cache" runtime', () => {
         expect((thrown!.cause as Error).message).toContain("dynamic cache life");
       }
       expect(innerCalls).toBe(1);
+    });
+  });
+
+  // Next.js shares a failed fill with its metadata, so an outer cache that
+  // joins a failed dynamic inner fill and catches its error still fails the
+  // nested-dynamic check, as the leader's outer cache does.
+  it("throws nested-dynamic error for an outer cache that joins a failed dynamic inner fill (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+        await import("../packages/vinext/src/shims/cache.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let innerCalls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        innerCalls++;
+        cacheLife({ revalidate: 0 });
+        await gate;
+        throw new Error("inner failed");
+      }, "test:nested-shared-rejection-inner");
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        try {
+          return await innerCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-rejection-outer");
+
+      const settle = (promise: Promise<unknown>) =>
+        promise.then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+      const leader = settle(outerCached("leader"));
+      const joiner = settle(outerCached("joiner"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      for (const thrown of await Promise.all([leader, joiner])) {
+        expect(thrown).toBeDefined();
+        expect(thrown!.message).toContain("revalidate");
+        expect((thrown!.cause as Error).name).toContain("Nested dynamic");
+      }
+      expect(innerCalls).toBe(1);
+    });
+  });
+
+  // The nested-dynamic check runs once the middle cache's function has
+  // settled; a shared failure from it still carries the life it resolved.
+  it("throws nested-dynamic error for an outer cache that joins a fill failing the nested-dynamic check (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+        await import("../packages/vinext/src/shims/cache.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let middleCalls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 0 });
+        return "inner";
+      }, "test:nested-shared-validation-inner");
+      // No explicit cacheLife: it fails the nested-dynamic check.
+      const middleCached = registerCachedFunction(async () => {
+        middleCalls++;
+        await gate;
+        return innerCached();
+      }, "test:nested-shared-validation-middle");
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        try {
+          return await middleCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-validation-outer");
+
+      const settle = (promise: Promise<unknown>) =>
+        promise.then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+      const leader = settle(outerCached("leader"));
+      const joiner = settle(outerCached("joiner"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      for (const thrown of await Promise.all([leader, joiner])) {
+        expect(thrown).toBeDefined();
+        expect((thrown!.cause as Error).name).toContain("Nested dynamic");
+      }
+      expect(middleCalls).toBe(1);
+    });
+  });
+
+  // The middle cache hands its tags to its parent before the nested-dynamic
+  // check fails it; an outer cache that joins that failure gets them too.
+  it("gives an outer cache that joins a fill failing the nested-dynamic check its tags (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife, cacheTag } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { getCollectedFetchTags } = await import("../packages/vinext/src/shims/fetch-cache.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 0 });
+        return "inner";
+      }, "test:nested-shared-validation-tags-inner");
+      const middleCached = registerCachedFunction(async () => {
+        cacheTag("shared-middle-tag");
+        await gate;
+        return innerCached();
+      }, "test:nested-shared-validation-tags-middle");
+      // Explicit life: the outer cache keeps its fallback instead of failing.
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        cacheLife({ revalidate: 60, expire: 3600 });
+        try {
+          return await middleCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-validation-tags-outer");
+      const request = (caller: string) =>
+        runWithRequestContext(createRequestContext(), async () => ({
+          value: await outerCached(caller),
+          tags: getCollectedFetchTags(),
+        }));
+
+      const leader = request("leader");
+      const joiner = request("joiner");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      await expect(Promise.all([leader, joiner])).resolves.toEqual([
+        { value: "fallback-leader", tags: ["shared-middle-tag"] },
+        { value: "fallback-joiner", tags: ["shared-middle-tag"] },
+      ]);
     });
   });
 
