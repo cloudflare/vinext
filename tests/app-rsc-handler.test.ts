@@ -494,6 +494,18 @@ describe("createAppRscHandler", () => {
       await response.text();
     });
 
+    // Without middleware or a `basePath: false` rule, request normalization
+    // answers a request outside the basePath before routing.
+    it("sends a request outside the basePath with no-store in development without basePath: false rules", async () => {
+      const handler = createHandler({ isDev: true, renderNotFound: async () => null });
+
+      const response = await handler(new Request("https://example.test/elsewhere"), null);
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      await response.text();
+    });
+
     it.each([
       { name: "dispatched directly", staged: false },
       { name: "dispatched through the response stage", staged: true },
