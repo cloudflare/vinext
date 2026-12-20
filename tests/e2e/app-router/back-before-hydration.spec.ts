@@ -146,6 +146,44 @@ for (const { label, prefix } of [
       expect(currentUrl(page).search).toBe("?page=2");
     });
 
+    // Not ported from Next.js. Once the router is up, Next.js's patched
+    // pushState copies the current entry's __NA and tree onto a raw entry, so
+    // a traversal back onto that entry is replayed too.
+    test("reconciles when the traversed entry was written by a raw pushState after hydration", async ({
+      page,
+    }) => {
+      await page.goto(`${BASE}${homePath}`);
+      await waitForAppRouterHydration(page);
+      await page.evaluate((href) => window.history.pushState(null, "", href), `${homePath}?tp=1`);
+      expect(currentUrl(page).search).toBe("?tp=1");
+
+      await page.click("#to-post");
+      await waitForPage(page, "#post");
+
+      const releaseScripts = await stallScripts(page);
+      await page.reload({ waitUntil: "commit" });
+      await page.waitForSelector("#post");
+      await markStayed(page);
+
+      await page.goBack({ waitUntil: "commit" });
+      expect(currentUrl(page).pathname).toBe(homePath);
+      expect(currentUrl(page).search).toBe("?tp=1");
+
+      releaseScripts();
+
+      await waitForPage(page, "#home");
+      expect(currentUrl(page).search).toBe("?tp=1");
+      expect(await readStayed(page)).toBe(true);
+
+      await page.goForward();
+      await waitForPage(page, "#post");
+      expect(currentUrl(page).pathname).toBe(postPath);
+
+      await page.goBack();
+      await waitForPage(page, "#home");
+      expect(currentUrl(page).search).toBe("?tp=1");
+    });
+
     // Not ported from Next.js. In Next.js, the Router effect replays the missed
     // traversal synchronously, so a router navigation that a descendant queued
     // in a microtask during hydration starts after the replay and wins.

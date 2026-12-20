@@ -3,7 +3,6 @@ import {
   readHistoryStateTraversalIndex,
   type HistoryTraversalIntent,
 } from "./app-browser-state.js";
-import { isAppOwnedHistoryState } from "./app-history-state.js";
 import type { NavigationRuntimeNavigate } from "../client/navigation-runtime.js";
 
 type NavigationEntryLike = { key: string; url: string | null };
@@ -26,9 +25,12 @@ function readNavigationApi(): NavigationLike | undefined {
  * (packages/next/src/client/components/app-router.tsx, vercel/next.js#96252):
  * the activation entry is fixed for the document's lifetime and entry keys are
  * stable across replaceState, so until the listener is installed a key
- * mismatch means a traversal went unobserved. Only entries written by the App
- * Router can be restored; on any other entry the traversal is left unhandled.
- * Browsers without the Navigation API keep the traversal unhandled too.
+ * mismatch means a traversal went unobserved. Only entries carrying App Router
+ * metadata can be restored (Next.js's `__NA === true`): entries the router
+ * wrote, and raw History API entries that copied the router's metadata from
+ * the entry they replaced, as Next.js's copyNextJsInternalHistoryState copies
+ * `__NA`. On any other entry the traversal is left unhandled. Browsers without
+ * the Navigation API keep the traversal unhandled too.
  */
 export function readMissedTraversalActivationHref(): string | null {
   const navigation = readNavigationApi();
@@ -39,7 +41,7 @@ export function readMissedTraversalActivationHref(): string | null {
     activationEntry == null ||
     currentEntry == null ||
     activationEntry.key === currentEntry.key ||
-    !isAppOwnedHistoryState(window.history.state)
+    readHistoryStateTraversalIndex(window.history.state) === null
   ) {
     return null;
   }

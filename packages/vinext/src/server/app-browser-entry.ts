@@ -1660,15 +1660,22 @@ function BrowserRoot({
   }, [hydrationCachePublication]);
 
   // This effect snapshots treeState against the controller's current traversal
-  // index but only depends on [treeState]. The ordering works because the
-  // traversal-index commit runs inside the navigation commit effect (before
-  // setTreeStateValue fires), so the index is already current when this layout
-  // effect runs for the new treeState. If the commit ordering ever changes, the
-  // snapshot index may not match the traversed history entry, causing
-  // resolveRestore to read the wrong index on back.
+  // index but only depends on treeState (skipInitialHistoryWrite is fixed for
+  // the document). The ordering works because the traversal-index commit runs
+  // inside the navigation commit effect (before setTreeStateValue fires), so
+  // the index is already current when this layout effect runs for the new
+  // treeState. If the commit ordering ever changes, the snapshot index may not
+  // match the traversed history entry, causing resolveRestore to read the wrong
+  // index on back.
+  //
+  // After a missed traversal the current entry is the traversed-to one, so the
+  // initial render keeps its tree snapshot id off it, like its other history
+  // writes (see writeHydratedHistoryMetadata below).
   useLayoutEffect(() => {
-    historyController.rememberHistoryStateSnapshot(treeState);
-  }, [treeState]);
+    historyController.rememberHistoryStateSnapshot(treeState, {
+      writeHistoryState: treeState.renderId !== 0 || !skipInitialHistoryWrite,
+    });
+  }, [skipInitialHistoryWrite, treeState]);
 
   useEffect(() => {
     setWindowNextInternalSourcePage(AppElementsWire.readMetadata(treeState.elements).sourcePage);
@@ -3558,8 +3565,14 @@ function bootstrapHydration(
       }
       return decodeAppElementsPromise(createFromFetch<AppWireElements>(Promise.resolve(response)));
     },
-    claimCurrentHistoryTreeSnapshot: (historyUpdateMode, previousHistoryState) =>
-      historyController.claimCurrentHistoryTreeSnapshot(historyUpdateMode, previousHistoryState),
+    claimCurrentHistoryTreeSnapshot: (historyUpdateMode, previousHistoryState) => {
+      // A raw History API write. Next.js patches the History API in the effect
+      // that replays a missed traversal, so a raw write made before it carries
+      // no `__NA` and turns the replay off. vinext's patch is installed at boot
+      // and copies the router's metadata, so the write settles the check.
+      checkedMissedTraversalBeforeReplay = true;
+      historyController.claimCurrentHistoryTreeSnapshot(historyUpdateMode, previousHistoryState);
+    },
     commitAppOwnedHistoryStateWrite: (historyUpdateMode, previousHistoryState) =>
       historyController.commitAppOwnedHistoryStateWrite(historyUpdateMode, previousHistoryState),
     discardPendingNavigation: () => {
