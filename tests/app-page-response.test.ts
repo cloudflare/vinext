@@ -13,6 +13,7 @@ import {
 import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { withEnvVar } from "./env-test-helpers.js";
 
@@ -747,6 +748,18 @@ describe("mergeMiddlewareResponseHeaders", () => {
 
     expect(target.get("Cache-Control")).toBe("private, max-age=5");
     expect(target.get("X-Custom")).toBe("from-middleware");
+  });
+
+  it("drops vinext's route-handler own-policy marker", () => {
+    const target = new Headers();
+
+    mergeMiddlewareResponseHeaders(
+      target,
+      new Headers({ [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1", "X-Custom": "kept" }),
+    );
+
+    expect(target.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+    expect(target.get("X-Custom")).toBe("kept");
   });
 
   it("ignores empty middleware Link values", () => {
