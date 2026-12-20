@@ -24,6 +24,7 @@ import {
   getDataCacheHandler,
   MemoryCacheHandler,
   NoOpCacheHandler,
+  registerLazyDataCacheHandler,
   setDataCacheHandler,
   type CacheHandler,
   type CacheHandlerValue,
@@ -344,6 +345,49 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     });
 
     expect(reads).toEqual(["frozen-straddle-1", "frozen-straddle-2", "frozen-straddle-2"]);
+  });
+
+  it("reuses the regenerated entry written through a lazy adapter that fell back to memory", async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      // The adapter import registers nothing, so the proxy falls back to
+      // vinext's memory handler once a call has captured it.
+      let release!: () => void;
+      const loaded = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      registerLazyDataCacheHandler(() => loaded);
+      // Resolve it once the first read's lookup has started on the proxy.
+      const proxy = getDataCacheHandler();
+      const get = proxy.get.bind(proxy);
+      proxy.get = (...args) => {
+        const result = get(...args);
+        release();
+        return result;
+      };
+      const { cached, runs } = taggedCounter("lazy-fallback");
+      const reads = await inServerAction(async () => {
+        updateTag("pending-tag");
+        // On a frozen clock, the fill is dated with the revalidation.
+        return [await cached(), await cached(), await cached()];
+      });
+
+      expect(reads).toEqual(["lazy-fallback-1", "lazy-fallback-1", "lazy-fallback-1"]);
+      expect(runs()).toBe(1);
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
   });
 
   it("keeps a fill to the request that stored it", async () => {

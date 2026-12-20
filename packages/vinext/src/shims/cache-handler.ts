@@ -834,7 +834,11 @@ class LazyDataCacheHandler implements CacheHandler {
     data: IncrementalCacheValue | null,
     ctx?: Record<string, unknown>,
   ): Promise<void> {
-    await (await this.resolve()).set(key, data, ctx);
+    // Once loaded, forward at once: a built-in handler then holds the entry
+    // when `set()` returns, as `holdsCacheEntry` expects of a call that
+    // captured this proxy before it fell back to memory.
+    const loaded = this.loadedHandler;
+    await (loaded ?? (await this.resolve())).set(key, data, ctx);
   }
 
   async revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void> {
