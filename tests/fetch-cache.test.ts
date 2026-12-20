@@ -1807,7 +1807,9 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("lets later reads with no request scope refresh again once a refresh whose body never ends times out", async () => {
+  // Only Date is faked, so no timer fires: on Workers a timer set by the request
+  // that starts the refresh is canceled along with that request.
+  it("lets later reads with no request scope refresh again once a refresh whose body never ends passes its deadline", async () => {
     const url = "https://api.example.com/foreground-no-scope-hung-body";
     await fetch(url, { next: { revalidate: 1 } });
     expireAllFetchEntries();
@@ -1827,7 +1829,7 @@ describe("fetch cache shim", () => {
     );
     const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
       // The reader that starts the refresh gets the open origin response.
       const first = await fetch(url, { next: { revalidate: 1 } });
@@ -1845,7 +1847,7 @@ describe("fetch cache shim", () => {
       expect(joinedSettled).toBe(false);
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
-      vi.advanceTimersByTime(60_000);
+      vi.setSystemTime(Date.now() + 60_000);
       fetchMock.mockImplementation(defaultFetchMockImplementation);
       const later = await fetch(url, { next: { revalidate: 1 } });
       expect(((await later.json()) as { count: number }).count).toBe(2);
@@ -1859,6 +1861,51 @@ describe("fetch cache shim", () => {
       // The timed-out refresh finishing late doesn't overwrite the newer entry.
       const cachedAfter = await fetch(url, { next: { revalidate: 1 } });
       expect(((await cachedAfter.json()) as { count: number }).count).toBe(2);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a replacing refresh's value when the write of the refresh it replaced lands later", async () => {
+    const url = "https://api.example.com/foreground-no-scope-late-write";
+    await fetch(url, { next: { revalidate: 1 } });
+    expireAllFetchEntries();
+    cleanup?.();
+    cleanup = null;
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const originalSet = handler.set.bind(handler);
+    let releaseFirstWrite!: () => void;
+    const firstWriteGate = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
+    // The first refresh's write is slow to land.
+    const set = vi.spyOn(handler, "set").mockImplementationOnce(async (...args) => {
+      await firstWriteGate;
+      return originalSet(...args);
+    });
+    const readCount = async () =>
+      ((await (await fetch(url, { next: { revalidate: 1 } })).json()) as { count: number }).count;
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      // The first refresh has the whole body and starts its write.
+      expect(await readCount()).toBe(2);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+
+      // Past its deadline a later read replaces it, and stores its value first.
+      vi.advanceTimersByTime(60_000);
+      expect(await readCount()).toBe(3);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(2));
+      await set.mock.results[1]?.value;
+
+      // The first write lands last, with the older value; the newer one is
+      // stored again after it.
+      releaseFirstWrite();
+      await set.mock.results[0]?.value;
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(3));
+      await set.mock.results[2]?.value;
+      expect(await readCount()).toBe(3);
       expect(fetchMock).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();

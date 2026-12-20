@@ -31,6 +31,17 @@ export type BufferedFetchResponse = {
   url: string;
 };
 
+/** An in-flight foreground refresh of a stale fetch entry. */
+export type ForegroundFetchRefresh = {
+  promise: Promise<BufferedFetchResponse>;
+  /** When later reads stop joining it and start their own refresh (epoch ms). */
+  deadline: number;
+  /** Set once a later refresh replaces it; it then starts no cache write. */
+  superseded: boolean;
+  /** Its cache writes, once started. */
+  writes?: Promise<void>;
+};
+
 // ---------------------------------------------------------------------------
 // AsyncLocalStorage for request-scoped fetch cache state.
 // Uses Symbol.for() on globalThis so the storage is shared across Vite's
@@ -59,7 +70,7 @@ export type FetchCacheState = {
    * Next.js's `workStore.pendingRevalidates`: concurrent reads of the same
    * stale entry in one request share one origin request and one cache write.
    */
-  pendingForegroundFetchRefreshes: Map<string, Promise<BufferedFetchResponse>>;
+  pendingForegroundFetchRefreshes: Map<string, ForegroundFetchRefresh>;
   currentFetchDedupeEntries: Map<string, FetchDedupeEntry[]>;
   nextFetchId: number;
 };

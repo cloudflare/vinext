@@ -31,7 +31,7 @@ import { encodeCacheTags } from "../utils/encode-cache-tag.js";
 import { sha256Hex } from "../utils/hash.js";
 import { traceAppFetch } from "../server/app-fetch-tracing.js";
 import type { FrameworkSpan } from "../server/framework-tracer.js";
-import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
+import { shareIsolatePromise, tagPromiseWithRequest } from "../server/isolate-shared-promise.js";
 import {
   fallbackFetchCacheState as _fallbackState,
   fetchCacheAls as _als,
@@ -40,6 +40,7 @@ import {
   type FetchCacheMode,
   type BufferedFetchResponse,
   type FetchDedupeEntry,
+  type ForegroundFetchRefresh,
 } from "./fetch-cache-state.js";
 import {
   getHeadersContext,
@@ -757,7 +758,6 @@ const DEDUP_TIMEOUT_MS = 60_000;
 export function _resetPendingRefetches(): void {
   pendingRefetches.clear();
   noScopeForegroundRefreshes.clear();
-  evictedForegroundRefreshes.delete(noScopeForegroundRefreshes);
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,39 +1343,16 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
 const _NO_SCOPE_REFRESHES_KEY = Symbol.for("vinext.fetchCache.noScopeForegroundRefreshes");
 const noScopeForegroundRefreshes = (_gPending[_NO_SCOPE_REFRESHES_KEY] ??= new Map<
   string,
-  Promise<BufferedFetchResponse>
->()) as Map<string, Promise<BufferedFetchResponse>>;
+  ForegroundFetchRefresh
+>()) as Map<string, ForegroundFetchRefresh>;
 
 // The request's in-flight foreground refreshes. Work with no request scope (a
 // Pages API route, middleware) gets a throwaway fetch state, so it shares an
 // isolate-wide map instead, as the background path's `pendingRefetches` does.
-function getPendingForegroundFetchRefreshes(): Map<string, Promise<BufferedFetchResponse>> {
+function getPendingForegroundFetchRefreshes(): Map<string, ForegroundFetchRefresh> {
   const hasRequestScope =
     isInsideUnifiedScope() || _als.getStore() !== undefined || _fallbackState.isFetchDedupeActive;
   return hasRequestScope ? _getState().pendingForegroundFetchRefreshes : noScopeForegroundRefreshes;
-}
-
-/** Set once a later refresh of the same key replaces a timed-out one. */
-type ForegroundRefreshFence = { superseded: boolean };
-
-// Refreshes evicted from a map by the timeout and still running, by map and
-// cache key. A refresh that starts in their place supersedes them, so their
-// later write can't overwrite its newer value.
-const _EVICTED_REFRESHES_KEY = Symbol.for("vinext.fetchCache.evictedForegroundRefreshes");
-const evictedForegroundRefreshes = (_gPending[_EVICTED_REFRESHES_KEY] ??= new WeakMap<
-  Map<string, Promise<BufferedFetchResponse>>,
-  Map<string, ForegroundRefreshFence>
->()) as WeakMap<Map<string, Promise<BufferedFetchResponse>>, Map<string, ForegroundRefreshFence>>;
-
-function getEvictedForegroundRefreshes(
-  pendingRefreshes: Map<string, Promise<BufferedFetchResponse>>,
-): Map<string, ForegroundRefreshFence> {
-  let evicted = evictedForegroundRefreshes.get(pendingRefreshes);
-  if (!evicted) {
-    evicted = new Map();
-    evictedForegroundRefreshes.set(pendingRefreshes, evicted);
-  }
-  return evicted;
 }
 
 /** Carries a shared foreground refresh's origin error past the cache-read fallback. */
@@ -1448,21 +1425,24 @@ function responseFromBuffer(buffered: BufferedFetchResponse): Response {
  * @internal Exported for tests/fixtures/workerd-promise-context only.
  */
 export function refreshStaleFetchInForeground(
-  pendingRefreshes: Map<string, Promise<BufferedFetchResponse>>,
+  pendingRefreshes: Map<string, ForegroundFetchRefresh>,
   cacheKey: string,
   fetchFresh: () => Promise<Response>,
   write: (fresh: Response) => Promise<void>,
 ): Promise<Response> {
-  const pending = pendingRefreshes.get(cacheKey);
-  if (pending) return pending.then(responseFromBuffer);
+  // Buffering waits for the whole body, so a streaming or hung origin response
+  // would hold the slot forever. Like `pendingRefetches`, later reads start
+  // their own refresh after DEDUP_TIMEOUT_MS; the readers already holding the
+  // old one keep it. Readers check the deadline themselves: a timer can be
+  // canceled on Workers along with the request that set it.
+  const now = Date.now();
+  const replaced = pendingRefreshes.get(cacheKey);
+  if (replaced && now < replaced.deadline) return replaced.promise.then(responseFromBuffer);
+  // The replaced refresh starts no write after this, so its late finish can't
+  // overwrite this one's newer value.
+  if (replaced) replaced.superseded = true;
 
-  const evictedRefreshes = getEvictedForegroundRefreshes(pendingRefreshes);
-  const replaced = evictedRefreshes.get(cacheKey);
-  if (replaced) {
-    replaced.superseded = true;
-    evictedRefreshes.delete(cacheKey);
-  }
-  const fence: ForegroundRefreshFence = { superseded: false };
+  const ctx = getRequestExecutionContext();
   const fresh = fetchFresh()
     .catch((err: unknown) => {
       console.error("[vinext] fetch cache foreground refresh failed, retrying:", err);
@@ -1481,38 +1461,44 @@ export function refreshStaleFetchInForeground(
         redirected: response.redirected,
         url: response.url,
       };
-      // A refresh that started after this one timed out stores the newer
-      // value. A failed write keeps the fresh response rather than fetching
-      // again.
-      if (!fence.superseded) {
-        await write(responseFromBuffer(buffered)).catch((err) => {
+      // A refresh that replaced this one stores the newer value.
+      if (entry.superseded) return buffered;
+      // A failed write keeps the fresh response rather than fetching again.
+      const store = () =>
+        write(responseFromBuffer(buffered)).catch((err) => {
           console.error("[vinext] fetch cache write error:", err);
         });
-      }
+      const written = store();
+      // A write the replaced refresh started before this one replaced it can
+      // still land after this one (CacheHandler.set is asynchronous), so this
+      // value is stored again once that write settles, unless a newer refresh
+      // replaced this one too and does it instead.
+      const replacedWrites = replaced?.writes;
+      entry.writes = replacedWrites
+        ? shareIsolatePromise(
+            written.then(() => replacedWrites).then(() => (entry.superseded ? undefined : store())),
+            ctx,
+          )
+        : tagPromiseWithRequest(written);
+      await written;
       return buffered;
     })
     .finally(() => {
-      if (pendingRefreshes.get(cacheKey) === shared) pendingRefreshes.delete(cacheKey);
-      if (evictedRefreshes.get(cacheKey) === fence) evictedRefreshes.delete(cacheKey);
-      clearTimeout(evictionTimeout);
+      if (pendingRefreshes.get(cacheKey) === entry) pendingRefreshes.delete(cacheKey);
     });
   // With no request scope the map is the isolate's, and other requests await
   // the refresh, so it carries this request's tag (see isolate-shared-promise.ts).
   // The request's waitUntil keeps the cache write, which no reader waits for,
   // alive.
-  const shared = shareIsolatePromise(refresh, getRequestExecutionContext());
+  const shared = shareIsolatePromise(refresh, ctx);
   // Its readers handle a rejection.
   shared.catch(_noop);
-  pendingRefreshes.set(cacheKey, shared);
-  // Buffering waits for the whole body, so a streaming or hung origin response
-  // would hold the slot forever. Like `pendingRefetches`, later reads start
-  // their own refresh after DEDUP_TIMEOUT_MS; the reader holding the origin
-  // response keeps it.
-  const evictionTimeout = setTimeout(() => {
-    if (pendingRefreshes.get(cacheKey) !== shared) return;
-    pendingRefreshes.delete(cacheKey);
-    evictedRefreshes.set(cacheKey, fence);
-  }, DEDUP_TIMEOUT_MS);
+  const entry: ForegroundFetchRefresh = {
+    promise: shared,
+    deadline: now + DEDUP_TIMEOUT_MS,
+    superseded: false,
+  };
+  pendingRefreshes.set(cacheKey, entry);
   return fresh.then(({ response }) => response);
 }
 
