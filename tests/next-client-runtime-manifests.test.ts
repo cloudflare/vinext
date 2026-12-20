@@ -1,10 +1,9 @@
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 // use-params-app-pages is a hybrid app: App routes plus Pages routes, including
 // nested dynamic routes, directory index pages and a Pages API route.
@@ -64,7 +63,7 @@ describe("Next.js runtime build manifest (production)", () => {
 
   afterAll(async () => {
     await close?.();
-    await fsp.rm(fixtureRoot, { recursive: true, force: true });
+    await removeIsolatedFixture(fixtureRoot);
   });
 
   it("lists every Pages route in sortedPages", async () => {

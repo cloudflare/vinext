@@ -24,6 +24,7 @@ import {
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
 import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
+import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
@@ -717,17 +718,107 @@ function _decorateSuspendingRequestApiPromise<T extends object>(
   });
 }
 
-function _sealHeaders(headers: Headers): Headers {
-  return new Proxy(headers, {
+/**
+ * Internal request headers that userland `headers()` must not expose. They stay
+ * on the request headers for framework plumbing, and the sealed view omits
+ * them on read. Lowercase, as `_sealHeaders` matches them.
+ * Ported from Next.js `HIDDEN_REQUEST_HEADERS`:
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/async-storage/request-store.ts
+ */
+const HIDDEN_REQUEST_HEADERS: ReadonlySet<string> = new Set(
+  [...FLIGHT_HEADERS, NEXT_REQUEST_ID_HEADER, NEXT_HTML_REQUEST_ID_HEADER].map((header) =>
+    header.toLowerCase(),
+  ),
+);
+
+/** The read methods a sealed view provides itself instead of forwarding. */
+type SealedHeaderMethods = Pick<
+  Headers,
+  | "get"
+  | "has"
+  | "getSetCookie"
+  | "keys"
+  | "values"
+  | "entries"
+  | "forEach"
+  | typeof Symbol.iterator
+>;
+
+const _SEALED_HEADER_METHODS = new Set<PropertyKey>([
+  "get",
+  "has",
+  "getSetCookie",
+  "keys",
+  "values",
+  "entries",
+  "forEach",
+  Symbol.iterator,
+]);
+
+/**
+ * A read-only view of `headers` that omits the `hidden` header names from
+ * every read (`get`, `has`, `getSetCookie`, `forEach` and iteration).
+ *
+ * The view stays live: it neither copies nor mutates `headers`, so later
+ * writes to them show through it, and hidden headers stay available to the
+ * framework. The methods call into `headers` on every read rather than binding
+ * once, because the headers context's lazy proxy switches to a copy on its
+ * first write.
+ * Ported from Next.js `HeadersAdapter.seal`:
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/adapters/headers.ts
+ */
+function _sealHeaders(headers: Headers, hidden: ReadonlySet<string>): Headers {
+  const isHidden = (name: string): boolean => hidden.has(name.toLowerCase());
+
+  function* entries(): HeadersIterator<[string, string]> {
+    for (const entry of headers.entries()) {
+      if (!isHidden(entry[0])) yield entry;
+    }
+  }
+
+  // Built once per view so repeated access returns the same function. They are
+  // assigned after the proxy exists because `forEach` hands the proxy to its
+  // callback; creating the proxy runs no trap, so nothing reads them before.
+  let methods: SealedHeaderMethods;
+
+  const sealed = new Proxy(headers, {
     get(target, prop) {
       if (typeof prop === "string" && _HEADERS_MUTATING_METHODS.has(prop)) {
         throw new ReadonlyHeadersError();
+      }
+      if (_SEALED_HEADER_METHODS.has(prop)) {
+        return methods[prop as keyof SealedHeaderMethods];
       }
 
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
   }) as Headers;
+
+  methods = {
+    entries,
+    [Symbol.iterator]: entries,
+    get: (name) => (isHidden(name) ? null : headers.get(name)),
+    has: (name) => (isHidden(name) ? false : headers.has(name)),
+    getSetCookie: () => (isHidden("set-cookie") ? [] : headers.getSetCookie()),
+    *keys(): HeadersIterator<string> {
+      for (const name of headers.keys()) {
+        if (!isHidden(name)) yield name;
+      }
+    },
+    *values(): HeadersIterator<string> {
+      for (const [, value] of entries()) yield value;
+    },
+    // The native method passes the unsealed headers as the callback's `parent`
+    // argument, a mutable handle on them. Pass the sealed view instead.
+    forEach(callbackfn, thisArg) {
+      for (const [name, value] of entries()) {
+        callbackfn.call(thisArg, value, name, sealed);
+      }
+    },
+  };
+
+  return sealed;
 }
 
 function _wrapMutableCookies(cookies: RequestCookies): RequestCookies {
@@ -815,24 +906,32 @@ const _privateScopeHeaders = new WeakMap<PrivateUseCacheScope, Headers>();
 function _getPrivateScopeHeaders(ctx: HeadersContext | null, scope: PrivateUseCacheScope): Headers {
   let headers = _privateScopeHeaders.get(scope);
   if (!headers) {
-    headers = _sealHeaders(new Headers(scope.requestHeaders ?? _getReadonlyHeaders(ctx!)));
+    headers = _sealHeaders(
+      new Headers(scope.requestHeaders ?? _getReadonlyHeaders(ctx!)),
+      HIDDEN_REQUEST_HEADERS,
+    );
     _privateScopeHeaders.set(scope, headers);
   }
   return headers;
 }
 
 function _getReadonlyHeaders(ctx: HeadersContext): Headers {
-  if (!ctx.readonlyHeaders) {
-    const cleaned = new Headers(ctx.headers);
-    for (const header of FLIGHT_HEADERS) {
-      cleaned.delete(header);
-    }
-    cleaned.delete(NEXT_REQUEST_ID_HEADER);
-    cleaned.delete(NEXT_HTML_REQUEST_ID_HEADER);
-    ctx.readonlyHeaders = _sealHeaders(cleaned);
-  }
-
+  // A live view of the request headers, not a copy: writes to `ctx.headers`
+  // stay visible through it, and internal headers are hidden on read.
+  ctx.readonlyHeaders ??= _sealHeaders(ctx.headers, HIDDEN_REQUEST_HEADERS);
   return ctx.readonlyHeaders;
+}
+
+// The `headers()` views of middleware requests, by the NextRequest's headers.
+const _middlewareReadonlyHeaders = new WeakMap<Headers, Headers>();
+
+function _getMiddlewareReadonlyHeaders(requestHeaders: Headers): Headers {
+  let view = _middlewareReadonlyHeaders.get(requestHeaders);
+  if (!view) {
+    view = _sealHeaders(requestHeaders, HIDDEN_REQUEST_HEADERS);
+    _middlewareReadonlyHeaders.set(requestHeaders, view);
+  }
+  return view;
 }
 
 /**
@@ -938,7 +1037,13 @@ export function headers(): Promise<Headers> & Headers {
   // began, like the cookies below.
   const privateScope = getPrivateUseCacheScope();
   const headersContext = state.headersContext;
-  if (!headersContext && !privateScope?.requestHeaders) {
+  // Inside middleware, Next.js builds the request store from the NextRequest,
+  // whichever router the app uses, so `headers()` reads through to the headers
+  // middleware itself receives, even without a request headers context.
+  const middlewareRequestHeaders = getMiddlewareRequestHeaders();
+  const readsPrivateScope =
+    privateScope !== null && (privateScope.requestHeaders !== undefined || headersContext !== null);
+  if (!headersContext && !readsPrivateScope && !middlewareRequestHeaders) {
     return _decorateRejectedRequestApiPromise<Headers>(
       new Error(
         "headers() can only be called from a Server Component, Route Handler, " +
@@ -957,9 +1062,11 @@ export function headers(): Promise<Headers> & Headers {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
 
-  const readonlyHeaders = privateScope
-    ? _getPrivateScopeHeaders(headersContext, privateScope)
-    : _getReadonlyHeaders(headersContext!);
+  const readonlyHeaders = readsPrivateScope
+    ? _getPrivateScopeHeaders(headersContext, privateScope!)
+    : middlewareRequestHeaders
+      ? _getMiddlewareReadonlyHeaders(middlewareRequestHeaders)
+      : _getReadonlyHeaders(headersContext!);
   return _getOrCreateDecoratedRequestApiPromise(_decoratedHeadersPromises, readonlyHeaders);
 }
 

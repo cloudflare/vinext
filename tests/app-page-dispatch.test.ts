@@ -33,6 +33,7 @@ import { after, connection } from "../packages/vinext/src/shims/server.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 import { getCacheScopeRoute } from "../packages/vinext/src/shims/internal/headers-state.js";
+import { AppRouterScrollLeaf } from "../packages/vinext/src/shims/app-router-scroll.js";
 import { validateAppPageRouteDynamicParams } from "../packages/vinext/src/server/app-page-request.js";
 import type { AppPageMiddlewareContext } from "../packages/vinext/src/server/app-page-response.js";
 import type { AppPagePreparedRouteHead } from "../packages/vinext/src/server/app-page-head.js";
@@ -287,6 +288,9 @@ async function renderReactNodeText(node: unknown): Promise<string> {
   if (
     node.type === React.Fragment ||
     node.type === React.Suspense ||
+    // A "use client" wrapper: Flight serializes it as a client reference and
+    // renders its server children, never the component itself.
+    node.type === AppRouterScrollLeaf ||
     typeof node.type === "string"
   ) {
     return renderReactNodeText(node.props.children);

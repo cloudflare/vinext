@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { dispatchAppRouteHandler } from "../packages/vinext/src/server/app-route-handler-dispatch.js";
 import type { CachedRouteValue } from "../packages/vinext/src/shims/cache.js";
@@ -42,8 +42,12 @@ import {
   setCurrentFetchSoftTags,
 } from "../packages/vinext/src/shims/fetch-cache.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { notFound, redirect } from "../packages/vinext/src/shims/navigation-errors.js";
 import { withResponseStageCacheability } from "../packages/vinext/src/server/response-stage-cacheability.js";
-import { VINEXT_ROUTE_MISS_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { after, connection } from "../packages/vinext/src/shims/server.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
@@ -632,7 +636,7 @@ describe("app route handler dispatch", () => {
     expect(didClearRequestContext).toBe(true);
   });
 
-  it("keeps route-identity-divergent handlers out of origin and CDN caches", async () => {
+  it("keeps route-identity-divergent handlers out of the origin cache", async () => {
     const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
     const isrSet = vi.fn();
     const handlerSpy = vi.fn(
@@ -669,9 +673,235 @@ describe("app route handler dispatch", () => {
     expect(isrGet).not.toHaveBeenCalled();
     expect(isrSet).not.toHaveBeenCalled();
     expect(handlerSpy).toHaveBeenCalledOnce();
-    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    // Like Next.js's app-route template, the handler's own policy is sent as is.
+    expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=3600");
+    expect(response.headers.get(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe("1");
     await expect(response.text()).resolves.toBe("encoded catch-all");
   });
+
+  it("sends the never-cache policy for a bypassed handler without a policy of its own", async () => {
+    const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
+    const isrSet = vi.fn();
+    const response = await dispatchAppRouteHandler({
+      bypassSharedCache: true,
+      cleanPathname: "/api/about",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      isrGet,
+      isrRouteKey: (pathname) => `route:${pathname}`,
+      isrSet,
+      middlewareContext: { headers: null, status: null },
+      middlewareRequestHeaders: null,
+      params: { slug: ["about"] },
+      request: new Request("https://example.com/api/%61bout"),
+      route: {
+        pattern: "/api/:slug+",
+        routeHandler: { GET: () => new Response("encoded catch-all"), revalidate: 3600 },
+        routeSegments: ["api", "[...slug]"],
+      },
+      scheduleBackgroundRegeneration() {},
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(isrGet).not.toHaveBeenCalled();
+    expect(isrSet).not.toHaveBeenCalled();
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+    await expect(response.text()).resolves.toBe("encoded catch-all");
+  });
+
+  it("keeps a bypassed handler's proxied fetch() response policy when identity headers rebuild it", async () => {
+    // A raw reply without Content-Length or Transfer-Encoding, so the
+    // handler's immutable fetch() response reaches dispatch unrebuilt.
+    const upstream = createNetServer((socket) => {
+      socket.once("data", () => {
+        socket.end(
+          "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=60\r\nConnection: close\r\n\r\nproxied",
+        );
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/`;
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter("build-a"));
+    try {
+      const response = await dispatchAppRouteHandler({
+        bypassSharedCache: true,
+        cleanPathname: "/api/proxy",
+        clearRequestContext() {},
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: true,
+        isrGet: vi.fn(async () => null),
+        isrRouteKey: (pathname) => `route:${pathname}`,
+        isrSet: vi.fn(),
+        middlewareContext: { headers: null, status: null },
+        middlewareRequestHeaders: null,
+        params: null,
+        request: new Request("https://example.com/rewritten-proxy"),
+        route: {
+          pattern: "/api/proxy",
+          // fetch() responses have immutable headers.
+          routeHandler: { GET: () => fetch(upstreamUrl) },
+          routeSegments: ["api", "proxy"],
+        },
+        scheduleBackgroundRegeneration() {},
+        searchParams: new URLSearchParams(),
+      });
+
+      expect(response.headers.get("X-Vinext-Build-Id")).toBe("build-a");
+      expect(response.headers.get("Cache-Control")).toBe("private, max-age=60");
+      expect(response.headers.get(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe("1");
+      await expect(response.text()).resolves.toBe("proxied");
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      await new Promise((resolve) => upstream.close(resolve));
+    }
+  });
+
+  it("drops a middleware copy of the own-policy marker from a bypassed handler's response", async () => {
+    const response = await dispatchAppRouteHandler({
+      bypassSharedCache: true,
+      cleanPathname: "/api/about",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      isrGet: vi.fn(async () => null),
+      isrRouteKey: (pathname) => `route:${pathname}`,
+      isrSet: vi.fn(),
+      middlewareContext: {
+        headers: new Headers({
+          "Cache-Control": "public, max-age=3600",
+          [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+        }),
+        status: null,
+      },
+      middlewareRequestHeaders: null,
+      params: null,
+      request: new Request("https://example.com/api/%61bout", { method: "OPTIONS" }),
+      route: {
+        pattern: "/api/about",
+        routeHandler: { GET: () => new Response("unused") },
+        routeSegments: ["api", "about"],
+      },
+      scheduleBackgroundRegeneration() {},
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(204);
+    // Only dispatch marks a kept handler policy, so the request stage still
+    // reasserts the never-cache policy on this automatic response.
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+  });
+
+  it("leaves a bypassed handler's draft response unmarked", async () => {
+    const response = await dispatchAppRouteHandler({
+      bypassSharedCache: true,
+      cleanPathname: "/api/about",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      isrGet: vi.fn(async () => null),
+      isrRouteKey: (pathname) => `route:${pathname}`,
+      isrSet: vi.fn(),
+      middlewareContext: { headers: null, status: null },
+      middlewareRequestHeaders: null,
+      params: null,
+      request: new Request("https://example.com/api/%61bout", {
+        headers: { cookie: "__prerender_bypass=test-draft-secret" },
+      }),
+      route: {
+        pattern: "/api/about",
+        routeHandler: {
+          GET: () =>
+            new Response("draft", { headers: { "Cache-Control": "public, max-age=3600" } }),
+        },
+        routeSegments: ["api", "about"],
+      },
+      scheduleBackgroundRegeneration() {},
+      searchParams: new URLSearchParams(),
+    });
+
+    // Draft mode replaced the handler's own policy, so the request stage
+    // reasserts it after next.config headers, as Next.js's app-route does.
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+  });
+
+  it.each([
+    ["an automatic OPTIONS response", "OPTIONS", () => new Response("unused"), 204],
+    [
+      "a thrown redirect()",
+      "GET",
+      () => {
+        redirect("/login");
+      },
+      307,
+    ],
+    [
+      "a thrown notFound()",
+      "GET",
+      () => {
+        notFound();
+      },
+      404,
+    ],
+    [
+      "a handler error",
+      "GET",
+      () => {
+        throw new Error("bypassed handler failed");
+      },
+      500,
+    ],
+  ])(
+    "leaves %s of a bypassed handler unmarked for the request stage",
+    async (_label, method, GET, status) => {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const response = await dispatchAppRouteHandler({
+          bypassSharedCache: true,
+          cleanPathname: "/api/about",
+          clearRequestContext() {},
+          draftModeSecret: "test-draft-secret",
+          i18n: null,
+          isDevelopment: false,
+          isProduction: true,
+          isrGet: vi.fn(async () => null),
+          isrRouteKey: (pathname) => `route:${pathname}`,
+          isrSet: vi.fn(),
+          middlewareContext: { headers: null, status: null },
+          middlewareRequestHeaders: null,
+          params: null,
+          request: new Request("https://example.com/api/%61bout", { method }),
+          route: {
+            pattern: "/api/about",
+            routeHandler: { GET },
+            routeSegments: ["api", "about"],
+          },
+          scheduleBackgroundRegeneration() {},
+          searchParams: new URLSearchParams(),
+        });
+
+        expect(response.status).toBe(status);
+        // The request stage reasserts the never-cache policy after config headers.
+        expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
 
   it("keeps mixed-method handlers out of the normal ISR cache path", async () => {
     const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("unsafe-hit")));
