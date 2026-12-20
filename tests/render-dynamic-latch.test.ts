@@ -362,7 +362,9 @@ describe("render dynamic latch", () => {
           expect(await getValue()).toBe("stale");
           await Promise.all(refreshes);
 
-          expect(refreshes).toHaveLength(1);
+          // The refresh, and the fill of the cached function it reads, which a
+          // concurrent request could join.
+          expect(refreshes).toHaveLength(2);
           expect(getRequestContext().requestScopedCacheLife).toBeNull();
           expect(getCollectedFetchTags()).toEqual([]);
         });
@@ -380,7 +382,9 @@ describe("render dynamic latch", () => {
           }, "test:refresh-probe:outer");
 
           expect(await readOuter()).toBe("short");
-          expect(refreshes).toHaveLength(0);
+          // Only the enclosing fill and the fill of the cached function the
+          // refresh reads: no background refresh.
+          expect(refreshes).toHaveLength(2);
         });
       });
     });

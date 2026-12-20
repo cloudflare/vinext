@@ -1,9 +1,8 @@
-import fs from "node:fs";
 import path from "node:path";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, testCacheDir } from "./helpers.js";
+import { createIsolatedFixture, testCacheDir, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-ssr-collection");
 const CELL_COUNT = 60;
@@ -49,7 +48,7 @@ describe("App Router production SSR of a collection built from its children", ()
 
   afterAll(() => {
     server?.close();
-    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("server-renders every item of the collection", async () => {
@@ -102,7 +101,7 @@ describe("App Router dev SSR of a collection built from its children", () => {
 
   afterAll(async () => {
     await server?.close();
-    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
   });
 
   // Several requests: the first one compiles the page and is slow enough to
