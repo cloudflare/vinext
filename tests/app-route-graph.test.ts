@@ -903,6 +903,27 @@ describe("App Router route graph builder", () => {
       expect(outer?.pagePath).toBe(canonical(appDir, "same-name-slots/@team/[...outer]/page.tsx"));
     });
 
+    it("breaks a tie between equally deep catch-alls by app path order, as Next.js's sorted scan does", async () => {
+      // @team/(h)/a/[...slug] and (g)/a/@team/[...slug] are equally deep and
+      // pass through the same named slot. Next.js sorts app paths before its
+      // stable depth sort, so the (g) page comes first, fills its slot, and
+      // keeps the outer catch-all out (hasMatchedSlots).
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const route = findRoute(graph.routes, "/tie/a/foo");
+      const slot = (owner: string) =>
+        route.parallelSlots.find(
+          (candidate) => toSlash(path.relative(appDir, candidate.ownerDir)) === owner,
+        );
+      expect(slot("tie/(g)/a/@left")?.pagePath).toBe(
+        canonical(appDir, "tie/(g)/a/@left/foo/page.tsx"),
+      );
+      expect(slot("tie/(g)/a/@team")?.pagePath).toBe(
+        canonical(appDir, "tie/(g)/a/@team/[...slug]/page.tsx"),
+      );
+      expect(slot("tie/@team")?.pagePath).toBeNull();
+    });
+
     it("fills a sibling slot with its catch-all at the deepest file path, route groups included", async () => {
       // Next.js's normalizeCatchAllRoutes sorts catch-alls by
       // `appPath.split("/").length` before normalizing them, and the first one

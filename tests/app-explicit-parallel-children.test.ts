@@ -85,6 +85,16 @@ describe("explicit parallel-route children detection", () => {
     expect(html).not.toContain('id="same-name-outer-catchall"');
   });
 
+  it("breaks a tie between equally deep catch-alls by app path order", async () => {
+    const res = await fetch(`${baseUrl}/tie/a/foo`);
+    const html = await res.text();
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="tie-left-foo"');
+    expect(html).toContain('id="tie-inner-catchall"');
+    expect(html).toContain('id="tie-outer-default"');
+    expect(html).not.toContain('id="tie-outer-catchall"');
+  });
+
   it("fills a sibling slot with its catch-all at the deepest file path", async () => {
     // Next.js tries catch-alls deepest app path first, route groups included.
     const res = await fetch(`${baseUrl}/grouped-catchall/a/foo`);
