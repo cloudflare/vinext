@@ -19,6 +19,9 @@ const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-strict-rou
 const prunedRoutes: Array<[pathname: string, layoutId: string]> = [
   ["/named-catchall/anything", "named-catchall-layout"],
   ["/split-matcher/anything", "split-matcher-layout"],
+  // specific/page and @slot/[id]/page are separate matchers in Next.js, each
+  // missing its other slot, though @slot/[id] could render at /specific.
+  ["/literal-dynamic/specific", "literal-dynamic-layout"],
 ];
 
 describe("strict route matching", () => {

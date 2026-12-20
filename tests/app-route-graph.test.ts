@@ -803,13 +803,26 @@ describe("App Router route graph builder", () => {
     it("treats a literal folder ending in + as one static segment when mirroring", async () => {
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
 
-      const literal = findRoute(graph.routes, "/nested-only-literal/specific+");
+      // Strict route matching (the default) omits the route: Next.js groups
+      // specific+/page and @slot/[id]/page into separate matchers, so @slot,
+      // which has no default.tsx, has no page in this one.
+      expect(graph.routes.some((route) => route.pattern === "/nested-only-literal/specific+")).toBe(
+        false,
+      );
+      const loose = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
+        strictRouteMatching: false,
+      });
+      const literal = findRoute(loose.routes, "/nested-only-literal/specific+");
       expect(literal.parallelSlots.find((slot) => slot.name === "slot")?.pagePath).toBe(
         canonical(appDir, "nested-only-literal/@slot/[id]/page.tsx"),
       );
 
       // A literal folder ending in + also outranks a dynamic one when scored.
-      const scored = findRoute(graph.routes, "/nested-only-literal-dynamic/a/specific+");
+      // Strict matching omits this route for the same reason.
+      expect(
+        graph.routes.some((route) => route.pattern === "/nested-only-literal-dynamic/a/specific+"),
+      ).toBe(false);
+      const scored = findRoute(loose.routes, "/nested-only-literal-dynamic/a/specific+");
       expect(scored.parallelSlots.find((slot) => slot.name === "slot")?.pagePath).toBe(
         canonical(appDir, "nested-only-literal-dynamic/@slot/[id]/specific+/page.tsx"),
       );
