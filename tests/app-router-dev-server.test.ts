@@ -2869,23 +2869,6 @@ describe("App Router integration", () => {
       );
     });
 
-    // Next.js' areAllActionIdsValid() checks every action field, not only the
-    // last one, which React's decodeAction() runs.
-    it("rejects an MPA form whose earlier action field is unavailable", async () => {
-      const form = new FormData();
-      form.append(`$ACTION_ID_${unavailableActionId}`, "");
-      form.append("$ACTION_ID_/app/actions/actions.ts#redirectAction", "");
-      const res = await fetch(`${baseUrl}/about`, {
-        method: "POST",
-        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
-        body: form,
-        redirect: "manual",
-      });
-      expect(res.status).toBe(409);
-      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-      expect(await res.text()).toBe("Server Action unavailable.");
-    });
-
     it.each([
       { idType: "malformed", actionId: malformedActionId, status: 400 },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },

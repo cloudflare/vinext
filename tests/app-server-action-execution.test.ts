@@ -639,6 +639,61 @@ describe("app server action execution helpers", () => {
     expect(decodeAction).not.toHaveBeenCalled();
   });
 
+  // Without an action-owner manifest (dev), only the action React's
+  // decodeAction() runs, the last field, is loaded before decoding. Loading the
+  // others would evaluate modules React never loads, and plugin-rsc's
+  // registration would move a re-exported function's `$$id` to them.
+  it("loads only the action field React runs to check its availability", async () => {
+    const body = new FormData();
+    body.set("$ACTION_ID_/app/other-actions.ts#submit", "");
+    body.set("$ACTION_ID_/app/actions.ts#submit", "");
+    const action = Object.assign(
+      vi.fn(async () => "ok"),
+      { $$id: "/app/actions.ts#submit" },
+    );
+    const loadServerAction = vi.fn(async () => action);
+    const decodeAction = vi.fn(async () => action);
+
+    await handleProgressiveServerActionRequest(
+      createOptions({
+        decodeAction,
+        forwardAction: async () => null,
+        loadServerAction,
+        readFormDataWithLimit: async () => body,
+      }),
+    );
+
+    expect(loadServerAction).toHaveBeenCalledTimes(1);
+    expect(loadServerAction).toHaveBeenCalledWith("/app/actions.ts#submit");
+    expect(decodeAction).toHaveBeenCalledOnce();
+  });
+
+  it("rejects an unavailable action field React would run before decoding", async () => {
+    const body = new FormData();
+    body.set("$ACTION_ID_/app/actions.ts#$$hoist_0_missing", "");
+    const decodeAction = vi.fn();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = requireProgressiveActionResponse(
+        await handleProgressiveServerActionRequest(
+          createOptions({
+            decodeAction,
+            forwardAction: async () => null,
+            loadServerAction: async () => undefined,
+            readFormDataWithLimit: async () => body,
+          }),
+        ),
+      );
+
+      expect(response.status).toBe(409);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(decodeAction).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it("rejects outlined action metadata before decoding its module", async () => {
     const body = new FormData();
     body.set("$ACTION_REF_1", "");

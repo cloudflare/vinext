@@ -290,7 +290,7 @@ export type HandleProgressiveServerActionRequestOptions = {
   forwardAction?: (actionId: string) => Promise<Response | null>;
   /**
    * plugin-rsc's action loader, given when there is no action-owner manifest
-   * (dev), so each action field's availability is checked before decoding.
+   * (dev), so the action the form runs is checked before decoding.
    */
   loadServerAction?: (actionId: string) => Promise<unknown>;
   /** Whether these Server Actions belong to the current route. */
@@ -1314,17 +1314,17 @@ export async function handleProgressiveServerActionRequest(
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
     }
-    if (options.loadServerAction) {
-      // Without an action-owner manifest (dev), every action field is checked
-      // the way the fetch path checks its id: by loading it. React's
-      // decodeAction() loads each of them anyway.
-      for (const fieldActionId of new Set(actionIds)) {
-        if (!(await isServerActionAvailable(fieldActionId, options.loadServerAction))) {
-          return createActionNotFoundResponse(fieldActionId, {
-            clearRequestContext: options.clearRequestContext,
-            getAndClearPendingCookies: options.getAndClearPendingCookies,
-          });
-        }
+    if (directActionId !== null && options.loadServerAction) {
+      // Without an action-owner manifest (dev), the action React's
+      // decodeAction() will run (the last field) is checked the way the fetch
+      // path checks its id: by loading it. Earlier fields are left unloaded,
+      // as React leaves them.
+      const available = await isServerActionAvailable(directActionId, options.loadServerAction);
+      if (!available) {
+        return createActionNotFoundResponse(directActionId, {
+          clearRequestContext: options.clearRequestContext,
+          getAndClearPendingCookies: options.getAndClearPendingCookies,
+        });
       }
     }
 
