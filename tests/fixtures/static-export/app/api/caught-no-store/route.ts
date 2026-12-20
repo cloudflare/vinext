@@ -1,0 +1,26 @@
+import { unstable_noStore } from "next/cache";
+
+// Under Next.js's `dynamic = "error"` for exported handlers, unstable_noStore()
+// and a no-store fetch throw where they are called, so a handler can catch
+// them and still be written.
+export const revalidate = false;
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function GET() {
+  const caught: string[] = [];
+  try {
+    unstable_noStore();
+  } catch (error) {
+    caught.push(messageOf(error));
+  }
+  try {
+    // Never sent: the no-store fetch throws before its request.
+    await fetch("http://127.0.0.1:9/caught-no-store", { cache: "no-store" });
+  } catch (error) {
+    caught.push(messageOf(error));
+  }
+  return new Response(caught.join("\n"));
+}

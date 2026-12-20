@@ -201,6 +201,20 @@ export function throwIfStaticGenerationAccessError(): void {
   }
 }
 
+/**
+ * Throw where an API that only marks the scope dynamic is called, when the
+ * scope must stay static. A cache scope is a boundary of its own, so marking
+ * there has no effect.
+ * Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+ * (markCurrentScopeAsDynamic)
+ */
+export function throwIfMarkDynamicError(expression: string): void {
+  const markDynamicError = getHeadersShimState().headersContext?.markDynamicError;
+  if (markDynamicError && !isInsideAnyCacheScope()) {
+    throw markDynamicError(expression);
+  }
+}
+
 /** Whether `error` is the error a `dynamic = "error"` render throws on a dynamic API read. */
 export function isStaticGenerationAccessError(error: unknown): error is Error {
   const accessError = getHeadersShimState().headersContext?.accessError;

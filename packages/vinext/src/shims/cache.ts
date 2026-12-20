@@ -22,6 +22,7 @@ import {
   getHeadersAccessPhase,
   isDraftModeEnabled,
   markDynamicUsage as _markDynamic,
+  throwIfMarkDynamicError,
 } from "./headers.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { sha256Hex } from "../utils/hash.js";
@@ -272,6 +273,9 @@ export function unstable_noStore(): void {
   if (String(process.env.__NEXT_CACHE_COMPONENTS) === "true") {
     return;
   }
+  // Thrown here, so the caller can catch it, as from Next.js's
+  // markCurrentScopeAsDynamic().
+  throwIfMarkDynamicError("`unstable_noStore()`");
   // Signal dynamic usage so ISR-configured routes bypass the cache
   _markDynamic();
 }

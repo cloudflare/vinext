@@ -214,6 +214,8 @@ function hasRuntimeExportedNameInProgram(program: Program, name: string): boolea
   for (const node of program.body) {
     if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
     if (declarationHasBindingName(node.declaration, name)) return true;
+    // `export class POST {}` or an enum exports a truthy POST at runtime too.
+    if (declarationBindsRuntimeName(node.declaration, name)) return true;
     // `export const { POST } = handlers` exports POST at runtime too.
     if (
       node.declaration?.type === "VariableDeclaration" &&
@@ -987,7 +989,12 @@ export function getStaticExportRouteHandlerConfigError(
     const revalidateInitializer = findExportedConstInitializerInProgram(program, "revalidate");
     const revalidateValue =
       revalidateInitializer === null ? null : extractStaticNumberValue(revalidateInitializer);
-    if (typeof revalidateValue !== "number" || revalidateValue > 0) return null;
+    const revalidateExpression =
+      revalidateInitializer === null ? null : unwrapStaticExpression(revalidateInitializer);
+    // `revalidate = undefined` is no static config, as for `dynamic` above.
+    const isUndefined =
+      revalidateExpression?.type === "Identifier" && revalidateExpression.name === "undefined";
+    if (!isUndefined && (typeof revalidateValue !== "number" || revalidateValue > 0)) return null;
   }
   return `export const dynamic = "force-static"/export const revalidate not configured on route "${pathname}" with "output: export". See more info here: https://nextjs.org/docs/advanced-features/static-html-export`;
 }
