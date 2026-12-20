@@ -2886,7 +2886,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     await generateRouteTypes({
       root,
       appDir: hasAppDir ? appDir : null,
+      pagesDir: hasPagesDir ? pagesDir : null,
       pageExtensions: nextConfig.pageExtensions,
+      typedRoutes: nextConfig.typedRoutes,
+      redirects: nextConfig.unprocessedCustomRoutes.redirects,
+      rewrites: nextConfig.unprocessedCustomRoutes.rewrites,
     });
   }
 
@@ -4206,7 +4210,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               INSTRUMENTATION_CLIENT_EMPTY_MODULE,
             )
           : null;
-        if (env?.command === "build") {
+        // The hybrid build's nested Pages-only instance (__skipBuildLifecycle)
+        // sees no App Router: the top-level instance writes the route types.
+        if (env?.command === "build" && !internalOptions.__skipBuildLifecycle) {
           await writeRouteTypes();
         }
 
@@ -7989,6 +7995,8 @@ export const loadServerActionClient = ${
           ) {
             devPageRouteDataKinds.delete(toSlash(filePath));
             invalidateRouteCache(pagesDir);
+            // Typed links include Pages Router routes.
+            if (nextConfig.typedRoutes) regenerateAppRouteTypes();
             routeChanged = true;
           }
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
@@ -8053,6 +8061,8 @@ export const loadServerActionClient = ${
           ) {
             devPageRouteDataKinds.delete(toSlash(filePath));
             invalidateRouteCache(pagesDir);
+            // Typed links include Pages Router routes.
+            if (nextConfig.typedRoutes) regenerateAppRouteTypes();
             routeChanged = true;
           }
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
