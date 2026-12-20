@@ -216,22 +216,6 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
   return deferred;
 }
 
-// Responses that carry the Cache-Control their handler set. Every other
-// response of a handler that bypasses the shared cache (automatic OPTIONS,
-// 405, thrown redirect() or notFound(), a 500) is sent with the never-cache
-// policy by dispatch.
-const handlerCachePolicyResponses = new WeakSet<Response>();
-
-function markHandlerCachePolicy(response: Response, handlerSetCachePolicy: boolean): Response {
-  if (handlerSetCachePolicy) handlerCachePolicyResponses.add(response);
-  return response;
-}
-
-/** Whether a Route Handler response carries the Cache-Control its handler set. */
-export function hasAppRouteHandlerOwnCachePolicy(response: Response): boolean {
-  return handlerCachePolicyResponses.has(response);
-}
-
 export function applyDraftModeCachePolicy(response: Response, isDraftMode: boolean): Response {
   if (!isDraftMode) return response;
 
@@ -249,6 +233,12 @@ export function applyDraftModeCachePolicy(response: Response, isDraftMode: boole
 type ExecuteAppRouteHandlerOptions = {
   buildPageCacheTags: (pathname: string, extraTags: string[]) => string[];
   bypassSharedCache?: boolean;
+  /**
+   * Called when the response keeps the Cache-Control its handler set. Dispatch
+   * sends every other response of a handler that bypasses the shared cache
+   * with the never-cache policy.
+   */
+  onHandlerCachePolicy?: () => void;
   clearRequestContext: () => void;
   cleanPathname: string;
   executionContext: ExecutionContextLike | null;
@@ -647,24 +637,22 @@ async function executeAppRouteHandlerImpl(
       });
       copyLinkHeaderProvenance(response.headers, finalized.headers);
     }
+    if (preserveHandlerPolicy) options.onHandlerCachePolicy?.();
 
     if (!cleanupDeferredToBody) {
       options.clearRequestContext();
-      return markHandlerCachePolicy(finalized, preserveHandlerPolicy);
+      return finalized;
     }
 
-    return markHandlerCachePolicy(
-      deferAppRouteHandlerCleanup(finalized, async () => {
-        try {
-          await _drainPendingRevalidations();
-          options.consumeDynamicUsage();
-        } finally {
-          options.clearRequestContext();
-          options.setHeadersAccessPhase(previousHeadersPhase);
-        }
-      }),
-      preserveHandlerPolicy,
-    );
+    return deferAppRouteHandlerCleanup(finalized, async () => {
+      try {
+        await _drainPendingRevalidations();
+        options.consumeDynamicUsage();
+      } finally {
+        options.clearRequestContext();
+        options.setHeadersAccessPhase(previousHeadersPhase);
+      }
+    });
   } catch (error) {
     const pendingCookies = options.getAndClearPendingCookies();
     const handlerDraftCookie = options.getDraftModeCookieHeader();

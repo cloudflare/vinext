@@ -710,6 +710,49 @@ describe("app route handler dispatch", () => {
     await expect(response.text()).resolves.toBe("encoded catch-all");
   });
 
+  it("keeps a bypassed handler's proxied fetch() response policy when identity headers rebuild it", async () => {
+    const upstream = createServer((_request, response) => {
+      response.setHeader("Cache-Control", "public, max-age=3600");
+      response.end("proxied");
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/`;
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter("build-a"));
+    try {
+      const response = await dispatchAppRouteHandler({
+        bypassSharedCache: true,
+        cleanPathname: "/api/proxy",
+        clearRequestContext() {},
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: true,
+        isrGet: vi.fn(async () => null),
+        isrRouteKey: (pathname) => `route:${pathname}`,
+        isrSet: vi.fn(),
+        middlewareContext: { headers: null, status: null },
+        middlewareRequestHeaders: null,
+        params: null,
+        request: new Request("https://example.com/rewritten-proxy"),
+        route: {
+          pattern: "/api/proxy",
+          // fetch() responses have immutable headers.
+          routeHandler: { GET: () => fetch(upstreamUrl) },
+          routeSegments: ["api", "proxy"],
+        },
+        scheduleBackgroundRegeneration() {},
+        searchParams: new URLSearchParams(),
+      });
+
+      expect(response.headers.get("X-Vinext-Build-Id")).toBe("build-a");
+      expect(response.headers.get("Cache-Control")).toBe("public, max-age=3600");
+      await expect(response.text()).resolves.toBe("proxied");
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      await new Promise((resolve) => upstream.close(resolve));
+    }
+  });
+
   it.each([
     ["an automatic OPTIONS response", "OPTIONS", () => new Response("unused"), 204],
     [

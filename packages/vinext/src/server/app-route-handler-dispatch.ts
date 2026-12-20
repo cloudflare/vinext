@@ -49,7 +49,6 @@ import { readAppRouteHandlerCacheResponse } from "./app-route-handler-cache.js";
 import {
   applyDraftModeCachePolicy,
   executeAppRouteHandler,
-  hasAppRouteHandlerOwnCachePolicy,
   type AppRouteDebugLogger,
   type AppRouteHandlerFunction,
   type AppRouteParams,
@@ -265,9 +264,14 @@ async function runInRouteHandlerRevalidationContext(
 export async function dispatchAppRouteHandler(
   options: DispatchAppRouteHandlerOptions,
 ): Promise<Response> {
-  const response = await dispatchAppRouteHandlerImpl(options);
+  // Set per dispatch, so it holds however the response is rebuilt after
+  // execution (adapter identity headers, immutable fetch() responses).
+  const handlerPolicy = { kept: false };
+  const response = await dispatchAppRouteHandlerImpl(options, handlerPolicy);
   return traceResponseStart(
-    options.bypassSharedCache === true ? withBypassedCacheControl(response) : response,
+    options.bypassSharedCache === true && !handlerPolicy.kept
+      ? withBypassedCacheControl(response)
+      : response,
   );
 }
 
@@ -277,9 +281,7 @@ export async function dispatchAppRouteHandler(
  * Next.js sends it. Every other response it gives is never cached.
  */
 function withBypassedCacheControl(response: Response): Response {
-  if (hasAppRouteHandlerOwnCachePolicy(response) || isWebSocketUpgradeResponse(response)) {
-    return response;
-  }
+  if (isWebSocketUpgradeResponse(response)) return response;
   try {
     applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
     return response;
@@ -297,6 +299,7 @@ function withBypassedCacheControl(response: Response): Response {
 
 async function dispatchAppRouteHandlerImpl(
   options: DispatchAppRouteHandlerOptions,
+  handlerPolicy: { kept: boolean },
 ): Promise<Response> {
   const { route } = options;
   const handler = route.routeHandler;
@@ -555,6 +558,9 @@ async function dispatchAppRouteHandlerImpl(
       isRevalidation,
       basePath: options.basePath,
       bypassSharedCache: options.bypassSharedCache,
+      onHandlerCachePolicy() {
+        handlerPolicy.kept = true;
+      },
       buildPageCacheTags(pathname, extraTags) {
         return buildRouteHandlerPageCacheTags(pathname, extraTags, route.routeSegments);
       },
