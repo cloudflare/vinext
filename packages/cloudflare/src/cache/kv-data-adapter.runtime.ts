@@ -813,6 +813,13 @@ function validateCacheEntry(raw: unknown): KVCacheEntry | null {
     if (!obj.value || typeof obj.value !== "object") return null;
     const value = obj.value as Record<string, unknown>;
     if (typeof value.kind !== "string" || !VALID_KINDS.has(value.kind)) return null;
+    // Every FETCH reader (fetch cache, unstable_cache, "use cache") reads
+    // `data.headers` and `data.body` unguarded. `data.url` may be missing:
+    // the fetch cache falls back to the request URL.
+    if (value.kind === "FETCH") {
+      if (!isUnknownRecord(value.data)) return null;
+      if (!isUnknownRecord(value.data.headers) || typeof value.data.body !== "string") return null;
+    }
   }
 
   // Serve the same policy the other backends keep in memory (see StoredCacheControl).
