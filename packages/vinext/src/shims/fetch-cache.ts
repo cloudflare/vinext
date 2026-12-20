@@ -790,11 +790,37 @@ function responseFromBuffer(buffered: BufferedFetchResponse): Response {
   return response;
 }
 
+// The request's cache writes, by cache key, like Next.js's
+// `pendingRevalidates["cache-set-${cacheKey}"]` (`createCachedDynamicResponse`):
+// each write waits for the one before it, so a write that started earlier but
+// was slow can't overwrite a newer one.
+const getRequestFetchWrites = cacheForRequest(() => new Map<string, Promise<void>>());
+
+function queueFetchWrite(
+  writes: Map<string, Promise<void>>,
+  cacheKey: string,
+  write: () => Promise<void>,
+): Promise<void> {
+  const previous = writes.get(cacheKey);
+  const written = previous ? previous.then(write) : write();
+  const tail = written.then(
+    () => {},
+    () => {},
+  );
+  writes.set(cacheKey, tail);
+  void tail.then(() => {
+    if (writes.get(cacheKey) === tail) writes.delete(cacheKey);
+  });
+  return written;
+}
+
 type FetchRefresh = {
   /** The buffered fresh response, for the readers that share the refetch. */
   buffered: Promise<BufferedFetchResponse>;
   /** Settles once the fresh response has been written, or the refetch failed. */
   settled: Promise<void>;
+  /** Stops later reads in the request from sharing this refetch. */
+  release: () => void;
 };
 
 // Like Next.js's `doOriginalFetch(true)`, a stale entry's refetch doesn't take the
@@ -810,32 +836,37 @@ function startFetchRefresh(
   write: (response: Response) => Promise<void>,
 ): FetchRefresh {
   const refreshes = getRequestFetchRefreshes();
-  const buffered: Promise<BufferedFetchResponse> = refetch().then(async (response) => ({
-    body: response.body === null ? null : await response.arrayBuffer(),
-    headers: [...response.headers],
-    status: response.status,
-    statusText: response.statusText,
-    url: response.url,
-  }));
-  // Like Next.js, which tracks the write apart from the buffered response
-  // (`cache-set-${cacheKey}`), readers don't wait for the write.
-  const settled = buffered
-    .then(async (fresh) => {
+  const writes = getRequestFetchWrites();
+  // Like Next.js, the write takes its place in the request's writes for this
+  // key once the response arrives, and readers don't wait for it.
+  const started = refetch().then((response) => {
+    const buffered: Promise<BufferedFetchResponse> = (async () => ({
+      body: response.body === null ? null : await response.arrayBuffer(),
+      headers: [...response.headers],
+      status: response.status,
+      statusText: response.statusText,
+      url: response.url,
+    }))();
+    const written = queueFetchWrite(writes, cacheKey, async () => {
+      const fresh = await buffered;
       // A failed write keeps the fresh response rather than fetching again.
       await write(responseFromBuffer(fresh)).catch((err: unknown) => {
         console.error("[vinext] fetch cache write error:", err);
       });
-    })
-    .finally(() => {
-      if (refreshes.get(cacheKey) === buffered) refreshes.delete(cacheKey);
     });
+    return { buffered, written };
+  });
+  const buffered = started.then((refresh) => refresh.buffered);
+  const release = () => {
+    if (refreshes.get(cacheKey) === buffered) refreshes.delete(cacheKey);
+  };
+  const settled = started.then((refresh) => refresh.written).finally(release);
   // Its readers handle a failure.
   buffered.catch(() => {});
   settled.catch(() => {});
   refreshes.set(cacheKey, buffered);
-  return { buffered, settled };
+  return { buffered, settled, release };
 }
-
 // ---------------------------------------------------------------------------
 // Patching
 // ---------------------------------------------------------------------------
@@ -1846,7 +1877,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
           // Background refetch — deduped so only one in-flight refetch runs
           // per cache key, preventing thundering herd on popular endpoints.
           if (!pendingRefetches.has(cacheKey) && !getRequestFetchRefreshes().has(cacheKey)) {
-            const refetchPromise = startFetchRefresh(
+            const refresh = startFetchRefresh(
               cacheKey,
               () => originalFetch(input, toRuntimeFetchInit(withoutCallerSignal(fetchInit))),
               (freshResp) =>
@@ -1854,8 +1885,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
                   cloneForReturn: false,
                   staleEntry: cached,
                 }),
-            )
-              .settled.catch((err) => {
+            );
+            const refetchPromise = refresh.settled
+              .catch((err) => {
                 const url =
                   typeof input === "string"
                     ? input
@@ -1880,11 +1912,13 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
             // Safety net: if the upstream fetch hangs forever, force-clean the
             // dedup entry so future stale hits can retry instead of being
-            // permanently suppressed.
+            // permanently suppressed. That includes this request's entry, so its later
+            // reads don't wait on the hung refetch.
             const timeoutId = setTimeout(() => {
               if (pendingRefetches.get(cacheKey) === refetchPromise) {
                 pendingRefetches.delete(cacheKey);
               }
+              refresh.release();
             }, DEDUP_TIMEOUT_MS);
 
             getRequestExecutionContext()?.waitUntil(refetchPromise);
@@ -1938,17 +1972,19 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     const cacheValue = await buildFetchCacheValue(response, tags, revalidateSeconds);
     if (cacheValue) {
-      const write = handler
-        .set(cacheKey, cacheValue, {
+      // After the request's earlier writes of this key, such as a stale
+      // entry's refetch that is still being written.
+      const write = queueFetchWrite(getRequestFetchWrites(), cacheKey, () =>
+        handler.set(cacheKey, cacheValue, {
           fetchCache: true,
           tags,
           revalidate: revalidateSeconds,
           cacheRead,
           ...(staleEntry ? { staleEntry } : {}),
-        })
-        .catch((err) => {
-          console.error("[vinext] fetch cache write error:", err);
-        });
+        }),
+      ).catch((err) => {
+        console.error("[vinext] fetch cache write error:", err);
+      });
       // Next.js keeps the request alive for its pending fetch cache writes, so
       // an on-demand revalidation's fresh response is stored.
       getRequestExecutionContext()?.waitUntil(write);
