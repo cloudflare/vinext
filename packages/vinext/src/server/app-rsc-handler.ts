@@ -4021,7 +4021,14 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
             recordCacheability: dispatchResponseStage === undefined,
             requestContext: preMiddlewareRequestContext,
           });
-          if (serverActionResponses.has(response)) return withServerActionCacheControl(response);
+          if (serverActionResponses.has(response)) {
+            // Next.js's app-page-runtime.ts sends the development `no-store`
+            // after the action render too. A streamed redirect keeps its
+            // target's policy.
+            return options.isDev && !isStreamedActionRedirectResponse(response)
+              ? withDevPageCacheControl(response)
+              : withServerActionCacheControl(response);
+          }
           if (unmatchedRouteResponses.has(response)) {
             return options.isDev && renderedUnmatchedRouteResponses.has(response)
               ? withDevPageCacheControl(response)

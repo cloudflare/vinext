@@ -266,6 +266,61 @@ describe("dev Cache-Control (App Router)", () => {
     TIMEOUT,
   );
 
+  // Next.js's action handler sets its never-cache policy during the render,
+  // and app-page-runtime.ts then sends the development `no-store` over it.
+  it(
+    "sends no-store for Server Action responses",
+    async () => {
+      const html = await (await fetch(`${baseUrl}/action-cache-control`)).text();
+      const actionIds = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)].map((m) => m[1]);
+      const actionId = (name: string): string => {
+        const id = actionIds.find((candidate) => candidate.endsWith(`#${name}`));
+        if (!id) throw new Error(`action-cache-control did not render ${name}`);
+        return id;
+      };
+      const fetchAction = (id: string) =>
+        fetch(`${baseUrl}/action-cache-control`, {
+          method: "POST",
+          headers: {
+            Accept: "text/x-component",
+            "Content-Type": "text/plain;charset=UTF-8",
+            "Next-Action": id,
+            Origin: baseUrl,
+          },
+          body: "[]",
+          redirect: "manual",
+        });
+      const submitForm = (id: string) => {
+        const form = new FormData();
+        form.append(`$ACTION_ID_${id}`, "");
+        return fetch(`${baseUrl}/action-cache-control`, {
+          method: "POST",
+          headers: { Origin: baseUrl },
+          body: form,
+          redirect: "manual",
+        });
+      };
+
+      const cases: Array<[string, Promise<Response>, number]> = [
+        ["fetch action", fetchAction(actionId("setTheme")), 200],
+        ["failed fetch action", fetchAction(actionId("failAction")), 500],
+        ["unknown action", fetchAction("0000#missing"), 404],
+        ["form action", submitForm(actionId("setTheme")), 200],
+        ["form action redirect", submitForm(actionId("redirectToConfigPolicy")), 303],
+      ];
+      for (const [label, pending, status] of cases) {
+        const res = await pending;
+        await res.body?.cancel();
+        expect({
+          label,
+          status: res.status,
+          cacheControl: res.headers.get("cache-control"),
+        }).toEqual({ label, status, cacheControl: "no-store" });
+      }
+    },
+    TIMEOUT,
+  );
+
   // Next.js keeps development assets revalidatable, so the browser answers a
   // page load with a conditional request and reuses the stored body on 304.
   // Vite's own middleware serves the dev modules, with its own `ETag`.
