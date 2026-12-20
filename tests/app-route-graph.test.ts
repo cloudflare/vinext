@@ -998,6 +998,33 @@ describe("App Router route graph builder", () => {
       expect(slot("/optional-sibling/a/foo", "right")?.pagePath).toBeNull();
     });
 
+    it("doesn't fill a slot with a catch-all when a page in the route already passes through a same-named slot", async () => {
+      // Next.js's normalizeCatchAllRoutes skips a catch-all whose named slots
+      // (hasMatchedSlots) match a page already in the matcher. The inner
+      // settings/@team/member page makes /settings/member and passes through
+      // @team, so the outer @team/[...outer] stays out and renders its default.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const route = findRoute(graph.routes, "/same-name-slots/settings/member");
+      const teams = new Map(
+        route.parallelSlots
+          .filter((slot) => slot.name === "team")
+          .map((slot) => [toSlash(path.relative(appDir, slot.ownerDir)), slot]),
+      );
+      expect(teams.get("same-name-slots/settings/@team")?.pagePath).toBe(
+        canonical(appDir, "same-name-slots/settings/@team/member/page.tsx"),
+      );
+      expect(teams.get("same-name-slots/@team")?.pagePath).toBeNull();
+
+      // On the real /settings route, which has no @team page, the outer
+      // catch-all still fills the outer slot.
+      const settings = findRoute(graph.routes, "/same-name-slots/settings");
+      const outer = settings.parallelSlots.find(
+        (slot) => toSlash(path.relative(appDir, slot.ownerDir)) === "same-name-slots/@team",
+      );
+      expect(outer?.pagePath).toBe(canonical(appDir, "same-name-slots/@team/[...outer]/page.tsx"));
+    });
+
     it("fills a sibling slot with its catch-all at the deepest file path, route groups included", async () => {
       // Next.js's normalizeCatchAllRoutes sorts catch-alls by
       // `appPath.split("/").length` before normalizing them, and the first one
