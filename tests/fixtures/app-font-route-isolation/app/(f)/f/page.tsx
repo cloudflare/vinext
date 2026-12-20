@@ -1,6 +1,7 @@
 // Every font here sets `--font-order`. The layout's renders around the page,
-// `z-font` is imported before `a-font`, the page's own font loads after the
-// modules it imports, and `lazy-font` only once the page renders.
+// the page's own font takes the place of its `next/font` import, before
+// `z-font`, which is imported before `a-font`, and `lazy-font` loads only once
+// the page renders.
 import localFont from "next/font/local";
 import nextDynamic from "next/dynamic";
 import { zFont } from "./z-font";

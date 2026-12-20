@@ -200,9 +200,9 @@ async function fontStylesheetOrder(baseUrl: string) {
 const FONT_ORDER = [
   "rootFont",
   "layoutFont",
+  "pageFont",
   "zFont",
   "aFont",
-  "pageFont",
   "layoutLazyFont",
   "lazyFont",
 ];

@@ -1918,6 +1918,19 @@ function createStaticImageAsset(imagePath: string): { fileName: string; source: 
 const _shimsDir = path.resolve(__dirname, "shims") + "/";
 const _serverDir = path.resolve(__dirname, "server");
 const _fontGoogleShimPath = resolveShimModulePath(_shimsDir, "font-google");
+
+/**
+ * Whether a module id is one a `next/font` import resolves to: a loader shim,
+ * or the Google fonts virtual module `vinext:google-fonts` points it at.
+ */
+function isFontLoaderModuleId(id: string): boolean {
+  if (id.startsWith(RESOLVED_VIRTUAL_GOOGLE_FONTS)) return true;
+  const file = stripViteModuleQuery(id);
+  return (
+    file.startsWith(_shimsDir) &&
+    /^font-(?:google|local)\.[cm]?[jt]sx?$/.test(file.slice(_shimsDir.length))
+  );
+}
 const _appBrowserServerActionClientPath = resolveShimModulePath(
   _serverDir,
   "app-browser-server-action-client",
@@ -10572,6 +10585,7 @@ export const loadServerActionClient = ${
         getGlobalNotFoundFiles: () => fontOwnerGlobalNotFoundFiles,
         ownerKeys: fontOwnerKeys,
         fontCssStore: fontCss.store,
+        isFontLoaderModule: isFontLoaderModuleId,
       }),
     );
     plugins.push(createScanBuildCssPlugin());

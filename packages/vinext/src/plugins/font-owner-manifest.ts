@@ -105,6 +105,11 @@ export function createFontOwnerManifestPlugin(options: {
   ownerKeys: ReadonlySet<string>;
   /** The CSS the server owners' font CSS modules hold (see `plugins/font-css.ts`). */
   fontCssStore?: FontCssStore;
+  /**
+   * Whether a module is a `next/font` loader. An owner's fonts take the place
+   * of its first import of one among its imports.
+   */
+  isFontLoaderModule?: (id: string) => boolean;
 }): Plugin {
   let config: ResolvedConfig;
   let server: ViteDevServer | undefined;
@@ -191,6 +196,7 @@ export function createFontOwnerManifestPlugin(options: {
       clientReferences: ssrBuild?.clientReferences ?? new Map(),
       isOwner,
       ownerKey: (id) => fontOwnerKey(config.root, id),
+      isFontLoader: options.isFontLoaderModule,
       routes: rscBuild.routes,
       routelessFiles: rscBuild.routelessFiles,
       globalNotFoundFiles: rscBuild.globalNotFoundFiles,
@@ -282,8 +288,12 @@ export function createFontOwnerManifestPlugin(options: {
         const serverOwners = new Set<string>();
         const clientOwners = new Set<string>();
         const clientReferences: string[] = [];
-        // Server owners in the order they evaluate, as the build's manifest
-        // gives them: their stylesheets are linked in this order.
+        // Server owners in the order the build's manifest gives them, each at
+        // its first `next/font` import: their stylesheets are linked in this
+        // order.
+        const placeOwn = (id: string) => {
+          if (isOwner(id)) serverOwners.add(fontOwnerKey(config.root, id));
+        };
         await walkDevModuleGraph(
           rsc,
           roots.map(canonicalizeModuleId),
@@ -296,8 +306,9 @@ export function createFontOwnerManifestPlugin(options: {
             return true;
           },
           true,
-          (id) => {
-            if (isOwner(id)) serverOwners.add(fontOwnerKey(config.root, id));
+          placeOwn,
+          (importer, imported) => {
+            if (options.isFontLoaderModule?.(imported)) placeOwn(importer);
           },
         );
         await walkDevModuleGraph(ssr, clientReferences, (id, file) => {
@@ -450,10 +461,12 @@ async function walkDevModuleGraph(
   visit: (id: string, file: string | null) => boolean,
   transformMissing = true,
   leave?: (id: string) => void,
+  reach?: (importer: string, imported: string) => void,
 ): Promise<void> {
   const visited = new Set<string>();
-  // Depth first in import order: `leave` sees each module it walked through
-  // after its static imports, in the order they evaluate. The roots' static
+  // Depth first in import order: `reach` sees each static import of a module
+  // it walked through as the walk comes to it, before walking it, and `leave`
+  // sees the module after its static imports, in the order they evaluate. The roots' static
   // graphs all load before a render, which then loads the dynamic imports, so
   // those are walked once every root's static graph is, in the order their
   // importers evaluate. A module runner's transform lists the URLs of a
@@ -493,7 +506,9 @@ async function walkDevModuleGraph(
     while (frames.length > 0) {
       const frame = frames[frames.length - 1]!;
       if (frame.next < frame.imports.length) {
-        await enter(frame.imports[frame.next++]!);
+        const imported = frame.imports[frame.next++]!;
+        reach?.(frame.id, imported);
+        await enter(imported);
         continue;
       }
       frames.pop();

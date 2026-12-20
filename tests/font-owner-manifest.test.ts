@@ -101,6 +101,41 @@ describe("buildFontOwnerManifest", () => {
     expect(manifest.globalNotFound).toEqual([]);
   });
 
+  it("places an owner's fonts at its first next/font import", () => {
+    // As Next.js' font transform puts a module's font CSS imports where its
+    // first font loader import is (next-custom-transforms `fonts/mod.rs`).
+    const loader = "\0virtual:vinext-google-fonts?fonts=Inter";
+    const manifest = build({
+      rsc: graph([
+        ["/app/page.tsx", ["/app/before.ts", loader, "/app/after.ts"]],
+        ["/app/before.ts", []],
+        ["/app/after.ts", []],
+        // No loader import in the graph: after its imports.
+        ["/app/layout.tsx", ["/app/fonts.ts"]],
+        ["/app/fonts.ts", []],
+      ]),
+      ssr: graph(),
+      clientReferences: new Map(),
+      isOwner: (id) =>
+        [
+          "/app/page.tsx",
+          "/app/before.ts",
+          "/app/after.ts",
+          "/app/layout.tsx",
+          "/app/fonts.ts",
+        ].includes(id),
+      isFontLoader: (id) => id === loader,
+      routes: new Map([["/", files("/app/layout.tsx", "/app/page.tsx")]]),
+    });
+    expect(manifest.navigation["/"]?.route).toEqual([
+      "app/fonts.ts",
+      "app/layout.tsx",
+      "app/before.ts",
+      "app/page.tsx",
+      "app/after.ts",
+    ]);
+  });
+
   it("reads a client reference that is itself a route file from the SSR graph", () => {
     const manifest = build({
       rsc: graph([["/app/b/client.tsx", []]]),

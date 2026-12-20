@@ -221,6 +221,11 @@ export function buildFontOwnerManifest(options: {
   isOwner: (id: string) => boolean;
   ownerKey: (id: string) => string;
   /**
+   * Whether a module is a `next/font` loader. An owner's fonts take the
+   * place of its first import of one among its imports.
+   */
+  isFontLoader?: (id: string) => boolean;
+  /**
    * The canonical root files of each route's documents, and of each
    * intercepting route it renders (by interception ID), by route pattern.
    */
@@ -294,18 +299,26 @@ export function buildFontOwnerManifest(options: {
       reachesServerOwner.add(reaching);
     }
   }
-  // The server owners `files` reach, in the order their modules evaluate:
-  // depth first in import order, each module after its static imports. The
-  // files' static graphs all load before a render, which then loads the
-  // dynamic imports, so those come once every file's static graph has, in the
-  // order their importers evaluate. Their stylesheets are linked in this
-  // order, as Next.js orders the CSS a route's modules import, so a later
-  // font's rule still wins the cascade.
+  // The server owners `files` reach, in the order their font CSS is imported:
+  // depth first in import order, each owner's own at its first `next/font`
+  // import, where Next.js' font transform puts the CSS imports of its calls
+  // (or after its imports, when the graph has no such import). The files'
+  // static graphs all load before a render, which then loads the dynamic
+  // imports, so those come once every file's static graph has, in the order
+  // their importers evaluate. Their stylesheets are linked in this order, as
+  // Next.js orders the CSS a route's modules import, so a later font's rule
+  // still wins the cascade.
+  const isFontLoader = options.isFontLoader ?? (() => false);
   const evaluationOrder = (files: readonly string[]) => {
     const order = new Map<string, number>();
     const visited = new Set<string>();
     const frames: { id: string; next: number }[] = [];
     const pending: string[] = [];
+    const placeOwn = (id: string) => {
+      for (const key of serverOwnersByRscModule.get(id) ?? []) {
+        if (!order.has(key)) order.set(key, order.size);
+      }
+    };
     const enter = (id: string) => {
       if (visited.has(id) || !reachesServerOwner.has(id)) return;
       visited.add(id);
@@ -317,13 +330,13 @@ export function buildFontOwnerManifest(options: {
         const frame = frames[frames.length - 1]!;
         const imported = options.rsc.get(frame.id)?.imported ?? [];
         if (frame.next < imported.length) {
-          enter(imported[frame.next++]!);
+          const id = imported[frame.next++]!;
+          if (isFontLoader(id)) placeOwn(frame.id);
+          enter(id);
           continue;
         }
         frames.pop();
-        for (const key of serverOwnersByRscModule.get(frame.id) ?? []) {
-          if (!order.has(key)) order.set(key, order.size);
-        }
+        placeOwn(frame.id);
         pending.push(...(options.rsc.get(frame.id)?.dynamic ?? []));
       }
     };
