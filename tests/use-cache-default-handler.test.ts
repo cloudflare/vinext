@@ -635,6 +635,35 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     }
   });
 
+  // Whatever fails the lookup after a request leads it, the pending lookup
+  // settles, so a later request for the key isn't left waiting on it.
+  it("doesn't leave later requests waiting on a lookup that failed", async () => {
+    class MalformedEntryAdapter extends RemoteAdapter {
+      override async get(): Promise<CacheHandlerValue | null> {
+        // A FETCH value without the data headers vinext reads.
+        return { lastModified: Date.now(), value: { kind: "FETCH", data: {} } } as never;
+      }
+    }
+    setDataCacheHandler(new MalformedEntryAdapter());
+    const cached = registerCachedFunction(
+      async () => "value",
+      "test:cross-request-failed-lookup",
+      "remote",
+    );
+    const request = () => runWithRequestContext(createRequestContext(), () => cached());
+    const settles = (promise: Promise<unknown>) =>
+      Promise.race([
+        promise.then(
+          () => "settled",
+          () => "settled",
+        ),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 500)),
+      ]);
+
+    await expect(settles(request())).resolves.toBe("settled");
+    await expect(settles(request())).resolves.toBe("settled");
+  });
+
   // Next.js (use-cache-wrapper.ts, `saveToCacheHandler`) turns a `set()` that
   // throws synchronously into a rejected write, and still shares the entry.
   it("shares one fill when the adapter's set() throws synchronously", async () => {

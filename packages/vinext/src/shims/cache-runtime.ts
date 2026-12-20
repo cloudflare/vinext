@@ -1074,7 +1074,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
     }
 
-    return trackPprFallbackShellCacheTask(async (): Promise<TResult> => {
+    // The fill this call leads, once it registers one: whatever fails the call
+    // before the fill settles must still settle it, or later requests for the
+    // key would wait on it forever.
+    let registeredFillLeader: CacheFillLeader | undefined;
+    const lookupAndFill = async (): Promise<TResult> => {
       const codec = await getRscModule();
       const clientReferences = codec.createClientTemporaryReferenceSet();
       const serverReferences = codec.createTemporaryReferenceSet();
@@ -1389,6 +1393,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           : result;
       }
       const fillLeader = replay ? undefined : leadCacheFill(cacheKey);
+      registeredFillLeader = fillLeader;
 
       // Check cache — deserialize via RSC stream when available, JSON otherwise.
       // Pass soft tags so that revalidatePath() / revalidateTag() invalidation
@@ -1786,6 +1791,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         generation.catch((error: unknown) => fillLeader.fail(error, { cacheKey, rejected: false }));
       }
       return generation;
+    };
+    return trackPprFallbackShellCacheTask(() => {
+      const lookup = lookupAndFill();
+      // A failed function has already failed the fill (only the first
+      // settlement counts); any other failure lets joiners run their own lookup.
+      lookup.catch(() => registeredFillLeader?.settle(null));
+      return lookup;
     }, cacheVariant);
   };
 
