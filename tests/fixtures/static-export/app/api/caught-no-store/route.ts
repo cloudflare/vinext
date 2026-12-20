@@ -1,8 +1,9 @@
 import { unstable_noStore } from "next/cache";
+import { connection } from "next/server";
 
-// Under Next.js's `dynamic = "error"` for exported handlers, unstable_noStore()
-// and a no-store fetch throw where they are called, so a handler can catch
-// them and still be written.
+// Under Next.js's `dynamic = "error"` for exported handlers, unstable_noStore(),
+// a no-store fetch and connection() throw where they are called, so a handler
+// can catch them and still be written.
 export const revalidate = false;
 
 function messageOf(error: unknown): string {
@@ -19,6 +20,11 @@ export async function GET() {
   try {
     // Never sent: the no-store fetch throws before its request.
     await fetch("http://127.0.0.1:9/caught-no-store", { cache: "no-store" });
+  } catch (error) {
+    caught.push(messageOf(error));
+  }
+  try {
+    await connection();
   } catch (error) {
     caught.push(messageOf(error));
   }

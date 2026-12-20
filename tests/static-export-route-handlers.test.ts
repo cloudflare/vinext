@@ -117,16 +117,19 @@ describe("static export: Route Handlers", () => {
     expect(await read("api/network-error")).toBe("");
   });
 
-  // Next.js's markCurrentScopeAsDynamic() throws at the call site under
-  // `dynamic = "error"`, so the handler catches it and is written.
-  it("writes a handler that catches unstable_noStore() and a no-store fetch", async () => {
+  // Next.js's markCurrentScopeAsDynamic() and connection() throw at the call
+  // site under `dynamic = "error"`, so the handler catches it and is written.
+  it("writes a handler that catches unstable_noStore(), a no-store fetch and connection()", async () => {
     const lines = (await read("api/caught-no-store")).split("\n");
-    expect(lines).toHaveLength(2);
+    expect(lines).toHaveLength(3);
     expect(lines[0]).toContain(
       'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `unstable_noStore()`.',
     );
     expect(lines[1]).toContain(
       'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `cache: no-store fetch http://127.0.0.1:9/caught-no-store`.',
+    );
+    expect(lines[2]).toContain(
+      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `connection()`.',
     );
   });
 
@@ -176,14 +179,18 @@ describe("static export: Route Handlers", () => {
     });
   });
 
-  // Next.js's `userland["GET"]` check sees no GET in `export const GET = undefined`.
-  it("leaves out a handler whose GET is undefined without failing the export", async () => {
-    await expect(fs.access(path.join(root, "dist/client/api/undefined-get"))).rejects.toThrow();
-    expect(result?.routes.find((entry) => entry.route === "/api/undefined-get")).toMatchObject({
-      status: "skipped",
-      reason: "api",
-    });
-  });
+  // Next.js's `userland["GET"]` check sees no GET in `export const GET =
+  // undefined`, `export let GET = undefined` or an alias of an undefined local.
+  it.each(["undefined-get", "let-undefined-get", "aliased-undefined-get"])(
+    "leaves out a handler whose GET is undefined without failing the export: %s",
+    async (name) => {
+      await expect(fs.access(path.join(root, `dist/client/api/${name}`))).rejects.toThrow();
+      expect(result?.routes.find((entry) => entry.route === `/api/${name}`)).toMatchObject({
+        status: "skipped",
+        reason: "api",
+      });
+    },
+  );
 
   // `export { mode as dynamic }` may be "force-static", so the export doesn't
   // fail for it as for a handler with no static config.
