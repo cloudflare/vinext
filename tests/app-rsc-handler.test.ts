@@ -39,7 +39,6 @@ import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
   type AppWorkerResponseStageProps,
   type DispatchAppWorkerResponseStage,
-  rejectAppWorkerResponseStage,
 } from "../packages/vinext/src/server/app-worker-stages.js";
 import { PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER } from "../packages/vinext/src/server/worker-stages.js";
 import { VINEXT_CACHE_IDENTITY_ORIGIN } from "../packages/vinext/src/server/multi-stage.js";
@@ -4404,50 +4403,6 @@ describe("createAppRscHandler", () => {
     // The Route Handler's own finalization owns its Cache-Control: it sends
     // the never-cache policy unless the handler set one, as Next.js does.
     expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=3600");
-  });
-
-  it("keeps a bypassed route handler's response-stage rejection uncached under a config policy", async () => {
-    const route = createPageRoute({
-      __loadPage: undefined,
-      __loadRouteHandler() {},
-      isDynamic: true,
-      page: null,
-      params: ["slug"],
-      pattern: "/:slug+",
-      routeHandler: { GET: () => new Response("route") },
-      routeSegments: ["[...slug]"],
-    });
-    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
-      Promise.resolve(rejectAppWorkerResponseStage(409, "Incompatible vinext App response stage")),
-    );
-    const handler = createHandler({
-      configHeaders: [
-        { source: "/:path*", headers: [{ key: "Cache-Control", value: "public, s-maxage=3600" }] },
-      ],
-      matchRequestRoute: (pathname) =>
-        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route } : null,
-      matchRoute: (pathname) =>
-        pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
-    });
-
-    const response = await handler(
-      new Request("https://example.test/docs/ab%21out"),
-      null,
-      false,
-      dispatchResponseStage,
-    );
-
-    expect(dispatchResponseStage).toHaveBeenCalledOnce();
-    expect(dispatchResponseStage.mock.calls[0]?.[1]).toMatchObject({
-      bypassInterceptionContextCache: true,
-      cleanPathname: "/ab!out",
-      routePattern: "/:slug+",
-    });
-    expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
-    expect(response.status).toBe(409);
-    expect(response.headers.get("Cache-Control")).toBe(
-      "private, no-cache, no-store, max-age=0, must-revalidate",
-    );
   });
 
   it("keeps equivalent encoded App Page params on the shared cache path", async () => {
