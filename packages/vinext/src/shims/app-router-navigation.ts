@@ -2892,13 +2892,35 @@ export const appRouterInstance = _appRouter;
 // Helpers
 // ---------------------------------------------------------------------------
 
-// Remembers the Navigation API entry a raw History API write landed on, for
-// the App Router's missed-traversal check (readMissedTraversalActivationHref).
-function recordRawHistoryEntry(state: ClientNavigationState): void {
-  const navigation = (window as Window & { navigation?: { currentEntry?: { key: string } | null } })
-    .navigation;
-  const key = navigation?.currentEntry?.key;
-  if (key !== undefined) state.rawHistoryEntryKeys?.add(key);
+type NavigationEntryIdentity = { id: string; key: string };
+
+function readCurrentNavigationEntry(): NavigationEntryIdentity | null {
+  const navigation = (
+    window as Window & { navigation?: { currentEntry?: NavigationEntryIdentity | null } }
+  ).navigation;
+  return navigation?.currentEntry ?? null;
+}
+
+// Runs a raw History API write and remembers the Navigation API entry it
+// landed on, for the App Router's missed-traversal check
+// (readMissedTraversalActivationHref). The original method may be a wrapper
+// installed before boot that drops the write, or makes it and then throws, so
+// the write counts as landed when the current entry changed: a push makes a
+// new entry, a replace a new id under the same key.
+function writeRawHistoryEntry(state: ClientNavigationState, write: () => void): void {
+  if (state.rawHistoryEntryKeys === null) {
+    write();
+    return;
+  }
+  const entryIdBeforeWrite = readCurrentNavigationEntry()?.id;
+  try {
+    write();
+  } finally {
+    const entry = readCurrentNavigationEntry();
+    if (entry !== null && entry.id !== entryIdBeforeWrite) {
+      state.rawHistoryEntryKeys?.add(entry.key);
+    }
+  }
 }
 
 // Listen for popstate on the client
@@ -2961,13 +2983,14 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.originalPushState.call(
-        window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
-        unused,
-        url,
+      writeRawHistoryEntry(state, () =>
+        state.originalPushState.call(
+          window.history,
+          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          unused,
+          url,
+        ),
       );
-      recordRawHistoryEntry(state);
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "push",
         previousHistoryState,
@@ -3004,13 +3027,14 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.originalReplaceState.call(
-        window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
-        unused,
-        url,
+      writeRawHistoryEntry(state, () =>
+        state.originalReplaceState.call(
+          window.history,
+          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          unused,
+          url,
+        ),
       );
-      recordRawHistoryEntry(state);
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "replace",
         previousHistoryState,

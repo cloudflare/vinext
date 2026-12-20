@@ -70,6 +70,47 @@ async function stallDevErrorOverlay(page: Page): Promise<() => void> {
   return release;
 }
 
+type HistoryWrapperWindow = Window & { __historyWrapperNextWrite?: "noop" | "throw" };
+
+// Installs a History API wrapper before any page script, so vinext's patch
+// takes it as the original method. The next write after
+// armPreBootHistoryWrapper() is dropped ("noop"), or made and then followed by
+// a throw ("throw"); every other write passes through.
+async function installPreBootHistoryWrapper(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const wrapperWindow = window as HistoryWrapperWindow;
+    for (const method of ["pushState", "replaceState"] as const) {
+      const native = window.history[method].bind(window.history);
+      window.history[method] = function (data, unused, url) {
+        const mode = wrapperWindow.__historyWrapperNextWrite;
+        delete wrapperWindow.__historyWrapperNextWrite;
+        if (mode === "noop") return;
+        native(data, unused, url);
+        if (mode === "throw") throw new Error("history wrapper failed after writing");
+      };
+    }
+  });
+}
+
+function armPreBootHistoryWrapper(page: Page, mode: "noop" | "throw"): Promise<void> {
+  return page.evaluate((nextMode) => {
+    (window as HistoryWrapperWindow).__historyWrapperNextWrite = nextMode;
+  }, mode);
+}
+
+// Waits until hydration finished and no traversal it started is pending, so a
+// check that the page stayed put can't pass before a wrong replay commits. The
+// replay starts in the root's effect before __NEXT_HYDRATED is set.
+async function waitForHydrationToSettle(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () => window.__NEXT_HYDRATED === true && window.__VINEXT_RSC_PENDING__ == null,
+    null,
+    { timeout: 10_000 },
+  );
+  // Let a traversal that just resolved commit.
+  await page.waitForTimeout(500);
+}
+
 // Navigates client-side (creating a same-document sibling entry), then reloads
 // with scripts stalled, returning as soon as the new document has parsed.
 async function clickThenReloadStalled(
@@ -373,15 +414,12 @@ for (const { label, prefix } of [
 
         await page.evaluate((href) => window.history.pushState(null, "", href), `${homePath}?tp=1`);
         releaseOverlay();
-        await waitForAppRouterHydration(page);
-
-        await expect(async () => {
-          // A shallow entry: the URL moves, the reloaded page stays.
-          expect(await readStayed(page)).toBe(true);
-          expect(currentUrl(page).pathname).toBe(homePath);
-          expect(currentUrl(page).search).toBe("?tp=1");
-          expect(await page.locator("h1").textContent()).toBe("Post");
-        }).toPass();
+        await waitForHydrationToSettle(page);
+        // A shallow entry: the URL moves, the reloaded page stays.
+        expect(await readStayed(page)).toBe(true);
+        expect(currentUrl(page).pathname).toBe(homePath);
+        expect(currentUrl(page).search).toBe("?tp=1");
+        expect(await page.locator("h1").textContent()).toBe("Post");
       });
 
       // Not ported from Next.js. Next.js checks only the entry the browser is
@@ -412,6 +450,75 @@ for (const { label, prefix } of [
         await waitForPage(page, "#home");
         expect(currentUrl(page).pathname).toBe(homePath);
         expect(await readStayed(page)).toBe(true);
+      });
+
+      // Not ported from Next.js. vinext only tracks the entries a raw write
+      // really landed on: a wrapper installed before boot can drop a write, or
+      // make it and then throw.
+      test("replays a traversal when a pre-boot wrapper drops a raw write before bootstrap", async ({
+        page,
+      }) => {
+        await installPreBootHistoryWrapper(page);
+        await page.goto(`${BASE}${homePath}`);
+        await waitForAppRouterHydration(page);
+        await page.click("#to-post");
+        await waitForPage(page, "#post");
+
+        const releaseOverlay = await stallDevErrorOverlay(page);
+        await page.reload({ waitUntil: "commit" });
+        await page.waitForSelector("#post");
+        await page.waitForFunction(
+          () => window.history.replaceState.name === "patchedReplaceState",
+        );
+        await markStayed(page);
+
+        await page.goBack({ waitUntil: "commit" });
+        expect(currentUrl(page).pathname).toBe(homePath);
+        // Dropped by the wrapper: the traversed-to entry is untouched.
+        await armPreBootHistoryWrapper(page, "noop");
+        await page.evaluate(() =>
+          window.history.replaceState(null, "", `${window.location.pathname}?tp=1`),
+        );
+        expect(currentUrl(page).search).toBe("");
+        releaseOverlay();
+
+        await waitForPage(page, "#home");
+        expect(currentUrl(page).pathname).toBe(homePath);
+        expect(await readStayed(page)).toBe(true);
+      });
+
+      test("adopts a raw pushState a pre-boot wrapper makes and then throws on, before bootstrap", async ({
+        page,
+      }) => {
+        await installPreBootHistoryWrapper(page);
+        await page.goto(`${BASE}${homePath}`);
+        await waitForAppRouterHydration(page);
+        await page.click("#to-post");
+        await waitForPage(page, "#post");
+
+        const releaseOverlay = await stallDevErrorOverlay(page);
+        await page.reload({ waitUntil: "commit" });
+        await page.waitForSelector("#post");
+        await page.waitForFunction(() => window.history.pushState.name === "patchedPushState");
+        await markStayed(page);
+
+        await armPreBootHistoryWrapper(page, "throw");
+        const threw = await page.evaluate((href) => {
+          try {
+            window.history.pushState(null, "", href);
+            return false;
+          } catch {
+            return true;
+          }
+        }, `${homePath}?tp=1`);
+        expect(threw).toBe(true);
+        releaseOverlay();
+        await waitForHydrationToSettle(page);
+        // The write landed: a shallow entry, so the reloaded page stays.
+        expect(await readStayed(page)).toBe(true);
+        expect(currentUrl(page).pathname).toBe(homePath);
+        expect(currentUrl(page).search).toBe("?tp=1");
+        expect(await page.locator("h1").textContent()).toBe("Post");
       });
 
       test("handles a traversal onto a third-party entry", async ({ page }) => {
