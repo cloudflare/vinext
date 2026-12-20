@@ -130,7 +130,8 @@ export async function generateRouteTypes(
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await fs.writeFile(outPath, content, "utf-8");
   if (typedRoutes) {
-    const linkRoutes = await collectLinkRoutes(root, model, pagesDir, options);
+    // Only typed links scan the app files for their routes.
+    const linkRoutes = await collectLinkRoutes(root, appDir, pagesDir, options);
     await fs.writeFile(linkTypesPath, renderLinkTypes(linkRoutes), "utf-8");
   } else {
     // `next build` starts from an empty distDir, so turning the option off
@@ -210,10 +211,6 @@ type RouteTypeModel = {
   routeHandlerRoutes: string[];
   params: Map<string, ParamShape>;
   layoutSlots: Map<string, string[]>;
-  /** App Router pages typed links accept, as [Next.js route, absolute file]. */
-  linkPages: LinkRoute[];
-  /** App Router route handlers typed links accept, as [Next.js route, absolute file]. */
-  linkRouteHandlers: LinkRoute[];
 };
 
 function emptyRouteTypeModel(): RouteTypeModel {
@@ -223,8 +220,6 @@ function emptyRouteTypeModel(): RouteTypeModel {
     routeHandlerRoutes: [],
     params: new Map(),
     layoutSlots: new Map(),
-    linkPages: [],
-    linkRouteHandlers: [],
   };
 }
 
@@ -239,10 +234,6 @@ async function collectRouteTypeModel(
   const pageRouteSet = new Set<string>();
   const layoutRouteSet = new Set<string>();
   const routeHandlerRouteSet = new Set<string>();
-
-  const linkRoutes = await collectLinkAppRoutes(appDir, pageExtensions);
-  model.linkPages = linkRoutes.pages;
-  model.linkRouteHandlers = linkRoutes.routeHandlers;
 
   for (const route of segmentGraph.pages.values()) {
     const routeEntry = segmentGraph.routes.get(route.routeId);
@@ -550,10 +541,13 @@ type LinkRoute = [route: string, cause: string];
  */
 async function collectLinkRoutes(
   root: string,
-  model: RouteTypeModel,
+  appDir: string | null,
   pagesDir: string | null,
   options: GenerateRouteTypesOptions,
 ): Promise<LinkRoute[]> {
+  const appRoutes = appDir
+    ? await collectLinkAppRoutes(appDir, options.pageExtensions)
+    : { pages: [], routeHandlers: [] };
   const relativeFile = (file: string) => path.relative(root, file);
   const appEntries = (entries: readonly LinkRoute[]): LinkRoute[] =>
     entries.map(([route, file]) => [route, relativeFile(file)]);
@@ -583,13 +577,13 @@ async function collectLinkRoutes(
   const rewrites = options.rewrites;
 
   const routes: LinkRoute[] = [
-    ...appEntries(model.linkPages),
+    ...appEntries(appRoutes.pages),
     ...pageRoutes,
     ...customRouteEntries(options.redirects ?? []),
     ...customRouteEntries(
       rewrites ? [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback] : [],
     ),
-    ...appEntries(model.linkRouteHandlers),
+    ...appEntries(appRoutes.routeHandlers),
     ...apiRoutes,
   ];
 
