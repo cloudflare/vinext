@@ -1875,7 +1875,17 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       searchParams,
       setNavigationContext,
       renderMode,
-      renderWholeDocument,
+      // With ensureStatic = "navigation", Next.js serves a param the build
+      // didn't prerender from a blocking prerender, not a streamed shell, so
+      // the response carries the whole render's status: a notFound() behind
+      // Suspense answers 404. Next.js's dev server streams such a page.
+      renderWholeDocument:
+        renderWholeDocument === true${
+          cacheComponents
+            ? ` ||
+        (__segmentConfig.ensureStatic === "navigation" && process.env.NODE_ENV === "production")`
+            : ""
+        },
     });
   },
   async dispatchMatchedRouteHandler({

@@ -4,9 +4,13 @@ import { isEdgeApiRuntime } from "./edge-api-runtime.js";
 
 type AppRouteSegmentDynamic = "auto" | "error" | "force-dynamic" | "force-static";
 
+/** The `ensureStatic` levels that constrain a route, from least to most. */
+type AppRouteSegmentEnsureStatic = "shell" | "prefetch" | "navigation";
+
 type AppRouteSegmentConfigModule = {
   dynamic?: unknown;
   dynamicParams?: unknown;
+  ensureStatic?: unknown;
   fetchCache?: unknown;
   generateStaticParams?: unknown;
   revalidate?: unknown;
@@ -18,6 +22,7 @@ type EffectiveAppPageSegmentConfig = {
   dynamicConfig?: AppRouteSegmentDynamic;
   dynamicParamsConfig?: boolean;
   dynamicStaleTimeSeconds?: number;
+  ensureStatic?: AppRouteSegmentEnsureStatic;
   fetchCache?: FetchCacheMode;
   revalidateSeconds: number | null;
   runtime?: "edge" | "experimental-edge" | "nodejs";
@@ -191,6 +196,43 @@ export function resolveAppPageDynamicParamsConfig(
   return dynamicParamsConfig;
 }
 
+const ENSURE_STATIC_LEVELS: readonly AppRouteSegmentEnsureStatic[] = [
+  "shell",
+  "prefetch",
+  "navigation",
+];
+
+function isEnsureStaticLevel(value: unknown): value is AppRouteSegmentEnsureStatic {
+  return value === "shell" || value === "prefetch" || value === "navigation";
+}
+
+/**
+ * A route's `ensureStatic`: the most constrained level any of its segments
+ * sets, or `undefined` when none sets one. `"auto"` and `false` constrain
+ * nothing, as Next.js treats them once a route's config is resolved. Next.js
+ * also rejects a child segment that sets a less constrained level than its
+ * parent, and slots that disagree; vinext doesn't validate those here.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/segment-config/ensure-static.ts
+ */
+export function resolveAppPageEnsureStatic(
+  options: Pick<
+    ResolveAppPageSegmentConfigOptions,
+    "layouts" | "page" | "parallelBranches" | "parallelSegments"
+  >,
+): AppRouteSegmentEnsureStatic | undefined {
+  const segments = [...(options.layouts ?? []), options.page, ...getParallelSegments(options)];
+  let rank = -1;
+
+  for (const segment of segments) {
+    const ensureStatic = segment?.ensureStatic;
+    if (isEnsureStaticLevel(ensureStatic)) {
+      rank = Math.max(rank, ENSURE_STATIC_LEVELS.indexOf(ensureStatic));
+    }
+  }
+
+  return rank === -1 ? undefined : ENSURE_STATIC_LEVELS[rank];
+}
+
 function isCacheFetchCacheMode(value: FetchCacheMode): boolean {
   return value === "default-cache" || value === "force-cache" || value === "only-cache";
 }
@@ -215,6 +257,7 @@ export function resolveAppPageSegmentConfig(
   // Reduction strategies differ by field:
   // - dynamic: child segments override parents.
   // - dynamicParams: false is sticky across the route tree.
+  // - ensureStatic: the most constrained level wins.
   // - fetchCache: force/only modes take route-level precedence and reject conflicts.
   // - revalidate: the shortest numeric interval wins.
   const dynamicConfig = resolveAppPageDynamicConfig(options);
@@ -223,6 +266,8 @@ export function resolveAppPageSegmentConfig(
     revalidateSeconds: null,
   };
   config.dynamicParamsConfig = resolveAppPageDynamicParamsConfig(options);
+  const ensureStatic = resolveAppPageEnsureStatic(options);
+  if (ensureStatic !== undefined) config.ensureStatic = ensureStatic;
   let hasForceCache = false;
   let hasForceNoStore = false;
   let hasOnlyCache = false;
