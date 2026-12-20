@@ -615,9 +615,11 @@ test.describe("Next.js compat: App Router autoscroll", () => {
     await expectScroll(page, { x: 0, y: 500 });
   });
 
-  // Ported from Next.js:
-  // test/e2e/app-dir/navigation/navigation.test.ts
-  test("scrolls to top for a missing same-document fragment", async ({ page }) => {
+  // Next.js gives a hash-only navigation a fresh, forced scroll ref
+  // (app-router-state.ts) and handles it in the same InnerScrollHandler, whose
+  // leaf segment drops the intent when no rendered hash target exists:
+  // packages/next/src/client/components/layout-router.tsx
+  test("drops the scroll intent for a missing same-document fragment", async ({ page }) => {
     await page.goto(`${ROUTE_BASE}/uri-fragments`);
     await waitForControls(page);
     await page.evaluate(() => {
@@ -627,7 +629,9 @@ test.describe("Next.js compat: App Router autoscroll", () => {
 
     await push(page, "/nextjs-compat/router-autoscroll/uri-fragments#missing");
     await expect(page).toHaveURL(`${ROUTE_BASE}/uri-fragments#missing`);
-    await expectScroll(page, { x: 0, y: 0 });
+    // Give a scroll a frame to happen before checking it did not.
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    await expectScroll(page, { x: 0, y: 500 });
   });
 
   // Next.js' InnerScrollHandler scrolls any rendered hash target into view,

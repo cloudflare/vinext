@@ -11,7 +11,7 @@ import {
   markAppRouterScrollIntentRouteScrolled,
 } from "./app-router-scroll-state.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
-import { decodeHashFragment } from "./hash-scroll.js";
+import { decodeHashFragment, getHashFragmentDomNode } from "./hash-scroll.js";
 
 const AppRouterScrollCommitContext = React.createContext<number | null>(null);
 
@@ -79,50 +79,6 @@ function getScrollTargetState(
   return elementTop >= getScrollPaddingTop() && elementTop <= viewportHeight
     ? "in-viewport"
     : "out-of-viewport";
-}
-
-function isRenderedHashTarget(element: Element): boolean {
-  // A segment kept in a hidden <Activity> is `display: none`. Prefer
-  // `checkVisibility()` so empty inline anchors (`<a id="section" />`) still
-  // match while hidden subtrees are skipped.
-  if (typeof element.checkVisibility === "function") {
-    return element.checkVisibility();
-  }
-  return element.getClientRects().length > 0;
-}
-
-/**
- * Find the rendered DOM node for a decoded hash fragment: `top` is the top of
- * the page, otherwise the first rendered element with that id, then the first
- * rendered element with that name.
- */
-function getHashFragmentDomNode(hashFragment: string): Element | null {
-  if (hashFragment === "top") {
-    return document.body;
-  }
-
-  const byId = document.getElementById(hashFragment);
-  if (byId !== null) {
-    if (isRenderedHashTarget(byId)) {
-      return byId;
-    }
-    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
-      const matches = document.querySelectorAll(`#${CSS.escape(hashFragment)}`);
-      for (const match of matches) {
-        if (isRenderedHashTarget(match)) {
-          return match;
-        }
-      }
-    }
-  }
-
-  for (const match of document.getElementsByName(hashFragment)) {
-    if (isRenderedHashTarget(match)) {
-      return match;
-    }
-  }
-
-  return null;
 }
 
 function handlePotentialScroll(

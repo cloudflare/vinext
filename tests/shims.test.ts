@@ -19546,7 +19546,7 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
       withDocument(
         {
           documentElement,
-          getElementById: () => ({ scrollIntoView }),
+          getElementById: () => ({ checkVisibility: () => true, scrollIntoView }),
           getElementsByName: () => [],
           head: { children: [] },
         },
@@ -19644,7 +19644,7 @@ describe("app router scroll document-top fallback", () => {
           scrollTop: 0,
           style: { scrollBehavior: "" },
         },
-        getElementById: () => ({ scrollIntoView }),
+        getElementById: () => ({ checkVisibility: () => true, scrollIntoView }),
         getElementsByName: () => [],
         head: { querySelectorAll: () => [] },
       },
@@ -19690,6 +19690,65 @@ describe("app router scroll document-top fallback", () => {
         ["document", originalDocument],
         ["window", originalWindow],
         ["requestAnimationFrame", originalRequestAnimationFrame],
+      ] as const) {
+        if (descriptor) {
+          Object.defineProperty(globalThis, key, descriptor);
+        } else {
+          Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    }
+  });
+
+  // Next.js' InnerScrollHandler only scrolls to a rendered hash target, and
+  // drops the intent when none exists rather than scrolling to the top:
+  // packages/next/src/client/components/layout-router.tsx
+  it("scrolls an App Router hash only to a rendered target", async () => {
+    const { scrollToAppRouterHashTarget } =
+      await import("../packages/vinext/src/shims/hash-scroll.js");
+    const hiddenScrollIntoView = vi.fn();
+    const renderedScrollIntoView = vi.fn();
+    const hidden = { checkVisibility: () => false, scrollIntoView: hiddenScrollIntoView };
+    const rendered = { checkVisibility: () => true, scrollIntoView: renderedScrollIntoView };
+    const scrollTo = vi.fn();
+    let byId: unknown = null;
+    let allById: unknown[] = [];
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const originalCSS = Object.getOwnPropertyDescriptor(globalThis, "CSS");
+    Object.defineProperty(globalThis, "CSS", {
+      configurable: true,
+      value: { escape: (value: string) => value },
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        getElementById: () => byId,
+        getElementsByName: () => [],
+        querySelectorAll: () => allById,
+      },
+    });
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { scrollTo } });
+
+    try {
+      scrollToAppRouterHashTarget("#missing");
+      expect(scrollTo).not.toHaveBeenCalled();
+
+      byId = hidden;
+      allById = [hidden];
+      scrollToAppRouterHashTarget("#hidden");
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(hiddenScrollIntoView).not.toHaveBeenCalled();
+
+      allById = [hidden, rendered];
+      scrollToAppRouterHashTarget("#duplicate");
+      expect(hiddenScrollIntoView).not.toHaveBeenCalled();
+      expect(renderedScrollIntoView).toHaveBeenCalledWith({ behavior: "auto" });
+    } finally {
+      for (const [key, descriptor] of [
+        ["CSS", originalCSS],
+        ["document", originalDocument],
+        ["window", originalWindow],
       ] as const) {
         if (descriptor) {
           Object.defineProperty(globalThis, key, descriptor);

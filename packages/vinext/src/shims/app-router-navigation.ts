@@ -97,7 +97,7 @@ import {
   type HybridClientOwner,
 } from "./internal/hybrid-client-route-owner-direct.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
-import { retryScrollTo, scrollToHashTarget } from "./hash-scroll.js";
+import { retryScrollTo, scrollToAppRouterHashTarget } from "./hash-scroll.js";
 import {
   beginAppRouterScrollIntent,
   clearAppRouterScrollIntent,
@@ -2094,7 +2094,7 @@ export function applyAppRouterScrollFallback(intent: AppRouterScrollIntent): voi
     requestAnimationFrame(() => {
       if (!isLatestAppRouterScrollIntent(intent)) return;
       disableSmoothScrollDuringRouteTransition(() => {
-        scrollToHashTarget(hash);
+        scrollToAppRouterHashTarget(hash);
       });
     });
     return;
@@ -2313,7 +2313,7 @@ export async function navigateClientSide(
     clearAppNavigationFailureTarget(fullHref);
     commitClientNavigationState();
     if (earlyIntent.scroll) {
-      scrollToHashTarget(earlyIntent.hash);
+      scrollToAppRouterHashTarget(earlyIntent.hash);
     }
     return;
   }
