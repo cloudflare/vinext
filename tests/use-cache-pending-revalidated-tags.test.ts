@@ -306,16 +306,24 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     expect(runs()).toBe(2);
   });
 
-  it("reuses the regenerated entry when the handler's write fails", async () => {
+  it.each([
+    ["rejects", () => Promise.reject(new Error("write failed"))],
+    [
+      "throws synchronously",
+      (): Promise<void> => {
+        throw new Error("write failed");
+      },
+    ],
+  ])("reuses the regenerated entry when the handler's write %s", async (name, fail) => {
     class FailingWriteAdapter extends LaggingAdapter {
       failing = false;
       override set(...args: Parameters<LaggingAdapter["set"]>): Promise<void> {
-        return this.failing ? Promise.reject(new Error("write failed")) : super.set(...args);
+        return this.failing ? fail() : super.set(...args);
       }
     }
     const adapter = new FailingWriteAdapter();
     setDataCacheHandler(adapter);
-    const { cached, runs } = taggedCounter("failed-write");
+    const { cached, runs } = taggedCounter(`failed-write-${name}`);
     await inServerAction(() => cached());
     tick();
 
@@ -328,7 +336,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
       return [first, await cached()];
     });
 
-    expect(reads).toEqual(["failed-write-2", "failed-write-2"]);
+    expect(reads).toEqual([`failed-write-${name}-2`, `failed-write-${name}-2`]);
     expect(runs()).toBe(2);
   });
 
