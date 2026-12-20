@@ -796,7 +796,8 @@ describe("generateRouteTypes with typedRoutes", () => {
       // Static routes: App Router pages (route groups and slots dropped, only
       // %5F decoded, so app/x/%5Bslug%5D stays a literal static route),
       // Pages Router pages, App route handlers and, as in Next.js, Pages
-      // Router API routes by file path. Like Next.js, app/legacy/page.jsx
+      // Router API routes by file path, relative to .next/types like every
+      // file named here (../../pages/api/hello.ts). Like Next.js, app/legacy/page.jsx
       // (not a page.ts(x) or .md(x) file) and pages/api/index.ts (the
       // reserved /api page) are left out. As in Next.js, the (..) marker
       // below the @modal slot climbs from feed/foo, so it intercepts /feed/bar.
@@ -807,37 +808,37 @@ describe("generateRouteTypes with typedRoutes", () => {
       // file of a route names it: app/dashboard/@analytics/page.tsx sorts
       // before app/dashboard/page.tsx.
       expect(staticRoutes).toBe(`type StaticRoutes = 
-    | \`/\` // app/page.tsx
-    | \`/about\` // pages/about.tsx
-    | \`/api-test\` // app/api-test/route.ts
-    | \`/dashboard\` // app/dashboard/@analytics/page.tsx
-    | \`/dashboard/members\` // app/dashboard/@team/members/route.ts
-    | \`/dashboard/settings\` // app/dashboard/@analytics/settings/page.tsx
-    | \`/feed\` // app/feed/page.tsx
-    | \`/feed/%5Bslug%5D\` // app/feed/(.)%5Bslug%5D/page.tsx
-    | \`/feed/bar\` // app/feed/@modal/foo/(..)bar/page.tsx
-    | \`/feed/hooks\` // app/feed/(.)hooks/route.ts
-    | \`/feed/profile\` // app/feed/@modal/profile/page.tsx
-    | \`/x/%5Bslug%5D\` // app/x/%5Bslug%5D/page.tsx
-    | \`pages/api/hello.ts\` // pages/api/hello.ts
+    | \`../../pages/api/hello.ts\` // ../../pages/api/hello.ts
+    | \`/\` // ../../app/page.tsx
+    | \`/about\` // ../../pages/about.tsx
+    | \`/api-test\` // ../../app/api-test/route.ts
+    | \`/dashboard\` // ../../app/dashboard/@analytics/page.tsx
+    | \`/dashboard/members\` // ../../app/dashboard/@team/members/route.ts
+    | \`/dashboard/settings\` // ../../app/dashboard/@analytics/settings/page.tsx
+    | \`/feed\` // ../../app/feed/page.tsx
+    | \`/feed/%5Bslug%5D\` // ../../app/feed/(.)%5Bslug%5D/page.tsx
+    | \`/feed/bar\` // ../../app/feed/@modal/foo/(..)bar/page.tsx
+    | \`/feed/hooks\` // ../../app/feed/(.)hooks/route.ts
+    | \`/feed/profile\` // ../../app/feed/@modal/profile/page.tsx
+    | \`/x/%5Bslug%5D\` // ../../app/x/%5Bslug%5D/page.tsx
   `);
       // Dynamic routes, including redirect and rewrite sources converted from
       // path-to-regexp syntax, and the route app/feed/(.)item/[id] intercepts,
       // which has no page of its own. Like Next.js, the route
       // app/feed/(.)%5Bslug%5D intercepts stays a literal static route above.
       expect(dynamicRoutes).toBe(`type DynamicRoutes<T extends string = string> = 
-    | \`/_shop/\${OptionalCatchAllSlug<T>}\` // app/%5Fshop/[[...category]]/page.tsx
+    | \`/_shop/\${OptionalCatchAllSlug<T>}\` // ../../app/%5Fshop/[[...category]]/page.tsx
     | \`/api-legacy/\${SafeSlug<T>}/\${OptionalCatchAllSlug<T>}\` // /api-legacy/[version]/[[...endpoint]]
-    | \`/api/docs/\${CatchAllSlug<T>}\` // app/api/docs/[...slug]/route.ts
-    | \`/api/shop/\${OptionalCatchAllSlug<T>}\` // app/api/shop/[[...category]]/route.ts
-    | \`/api/users/\${SafeSlug<T>}\` // app/api/users/[id]/route.ts
+    | \`/api/docs/\${CatchAllSlug<T>}\` // ../../app/api/docs/[...slug]/route.ts
+    | \`/api/shop/\${OptionalCatchAllSlug<T>}\` // ../../app/api/shop/[[...category]]/route.ts
+    | \`/api/users/\${SafeSlug<T>}\` // ../../app/api/users/[id]/route.ts
     | \`/blog/\${SafeSlug<T>}/\${OptionalCatchAllSlug<T>}\` // /blog/[category]/[[...slug]]
     | \`/docs-old/\${CatchAllSlug<T>}\` // /docs-old/[...path]
-    | \`/docs/\${CatchAllSlug<T>}\` // app/docs/[...slug]/page.tsx
-    | \`/feed/item/\${SafeSlug<T>}\` // app/feed/(.)item/[id]/page.tsx
-    | \`/gallery/photo/\${SafeSlug<T>}\` // app/gallery/photo/[id]/page.tsx
-    | \`/project/\${SafeSlug<T>}\` // app/(logged-in)/project/[slug]/page.tsx
-    | \`/users/\${SafeSlug<T>}\` // pages/users/[id].tsx
+    | \`/docs/\${CatchAllSlug<T>}\` // ../../app/docs/[...slug]/page.tsx
+    | \`/feed/item/\${SafeSlug<T>}\` // ../../app/feed/(.)item/[id]/page.tsx
+    | \`/gallery/photo/\${SafeSlug<T>}\` // ../../app/gallery/photo/[id]/page.tsx
+    | \`/project/\${SafeSlug<T>}\` // ../../app/(logged-in)/project/[slug]/page.tsx
+    | \`/users/\${SafeSlug<T>}\` // ../../pages/users/[id].tsx
 
   `);
 
@@ -933,7 +934,7 @@ describe("generateRouteTypes with typedRoutes", () => {
     await withTypedRoutesProject(async (root) => {
       await generateRouteTypes({ root, pagesDir: null, typedRoutes: true });
       const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
-      expect(dts).toContain("| `/dashboard` // app/dashboard/@analytics/page.tsx");
+      expect(dts).toContain("| `/dashboard` // ../../app/dashboard/@analytics/page.tsx");
       expect(dts).not.toContain("pages/");
     });
   });
@@ -1007,8 +1008,10 @@ describe("generateRouteTypes with typedRoutes", () => {
 
         await eventually(async () => {
           const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
-          expect(dts).toContain("| `/about` // frontend/pages/about.tsx");
-          expect(dts).toContain("| `/dashboard` // frontend/app/dashboard/@analytics/page.tsx");
+          expect(dts).toContain("| `/about` // ../../frontend/pages/about.tsx");
+          expect(dts).toContain(
+            "| `/dashboard` // ../../frontend/app/dashboard/@analytics/page.tsx",
+          );
         });
       } finally {
         await server?.close();
@@ -1035,8 +1038,8 @@ describe("generateRouteTypes with typedRoutes", () => {
       expect(existsSync(path.join(root, "dist", "server", "entry.js"))).toBe(true);
 
       const linkTypes = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
-      expect(linkTypes).toContain("| `/about` // pages/about.tsx");
-      expect(linkTypes).toContain("| `/dashboard` // app/dashboard/@analytics/page.tsx");
+      expect(linkTypes).toContain("| `/about` // ../../pages/about.tsx");
+      expect(linkTypes).toContain("| `/dashboard` // ../../app/dashboard/@analytics/page.tsx");
       const routeTypes = await readFile(path.join(root, ".next", "types", "routes.d.ts"), "utf-8");
       expect(routeTypes).toContain('"/dashboard"');
     } finally {
@@ -1056,7 +1059,9 @@ describe("generateRouteTypes with typedRoutes", () => {
 
         const linkTypesPath = path.join(root, ".next", "types", "link.d.ts");
         await eventually(async () => {
-          expect(await readFile(linkTypesPath, "utf-8")).toContain("| `/about` // pages/about.tsx");
+          expect(await readFile(linkTypesPath, "utf-8")).toContain(
+            "| `/about` // ../../pages/about.tsx",
+          );
         });
 
         const contactPage = path.join(root, "pages/contact.tsx");
@@ -1065,7 +1070,7 @@ describe("generateRouteTypes with typedRoutes", () => {
 
         await eventually(async () => {
           expect(await readFile(linkTypesPath, "utf-8")).toContain(
-            "| `/contact` // pages/contact.tsx",
+            "| `/contact` // ../../pages/contact.tsx",
           );
         });
       } finally {

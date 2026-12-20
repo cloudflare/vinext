@@ -519,7 +519,12 @@ async function collectLinkRoutes(
   const appRoutes = appDir
     ? await collectLinkAppRoutes(appDir, options.pageExtensions)
     : { pages: [], routeHandlers: [] };
-  const relativeFile = (file: string) => path.relative(root, file);
+  // Like Next.js, files are named relative to `.next/types`: its typegen
+  // builds the manifest with `validatorFilePath` (`.next/types/validator.ts`),
+  // so a Pages API route is typed as `../../pages/api/hello.ts`
+  // (getRelativePath in createRouteTypesManifest).
+  const typesDir = path.join(root, ".next", "types");
+  const relativeFile = (file: string) => path.relative(typesDir, file);
   const appEntries = (entries: readonly LinkRoute[]): LinkRoute[] =>
     entries.map(([route, file]) => [route, relativeFile(file)]);
   const customRouteEntries = (sources: readonly CustomRouteSource[]): LinkRoute[] =>
