@@ -149,7 +149,11 @@ async function collectRouteTypeModel(
   appDir: string,
   pageExtensions?: readonly string[],
 ): Promise<RouteTypeModel> {
-  const graph = await appRouteGraph(appDir, pageExtensions);
+  // Next.js generates route types from every app path, before strict route
+  // matching omits incomplete matchers.
+  const graph = await appRouteGraph(appDir, pageExtensions, undefined, {
+    strictRouteMatching: false,
+  });
   const model = emptyRouteTypeModel();
   const segmentGraph = graph.routeManifest.segmentGraph;
   const layoutRouteKeys = createLayoutRouteKeyMap(segmentGraph.layouts.values());

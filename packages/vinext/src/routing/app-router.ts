@@ -19,6 +19,7 @@ import {
   buildAppRouteGraph,
   convertSegmentsToRouteParts,
   type AppRoute,
+  type AppRouteGraphOptions,
   type AppRouteGraphRoute,
   type RouteManifest,
 } from "./app-route-graph.js";
@@ -38,6 +39,7 @@ type AppRouteGraph = {
 let cachedGraph: AppRouteGraph | null = null;
 let cachedAppDir: string | null = null;
 let cachedPageExtensionsKey: string | null = null;
+let cachedStrictRouteMatching: boolean | null = null;
 let cacheGeneration = 0;
 
 export function invalidateAppRouteCache(): void {
@@ -45,6 +47,7 @@ export function invalidateAppRouteCache(): void {
   cachedGraph = null;
   cachedAppDir = null;
   cachedPageExtensionsKey = null;
+  cachedStrictRouteMatching = null;
 }
 
 /**
@@ -58,16 +61,23 @@ export async function appRouteGraph(
   appDir: string,
   pageExtensions?: readonly string[],
   matcher?: ValidFileMatcher,
+  options: AppRouteGraphOptions = {},
 ): Promise<AppRouteGraph> {
   matcher ??= createValidFileMatcher(pageExtensions);
   const pageExtensionsKey = JSON.stringify(matcher.extensions);
+  const strictRouteMatching = options.strictRouteMatching ?? true;
   while (true) {
-    if (cachedGraph && cachedAppDir === appDir && cachedPageExtensionsKey === pageExtensionsKey) {
+    if (
+      cachedGraph &&
+      cachedAppDir === appDir &&
+      cachedPageExtensionsKey === pageExtensionsKey &&
+      cachedStrictRouteMatching === strictRouteMatching
+    ) {
       return cachedGraph;
     }
 
     const scanGeneration = cacheGeneration;
-    const graph = await buildAppRouteGraph(appDir, matcher);
+    const graph = await buildAppRouteGraph(appDir, matcher, { strictRouteMatching });
     // A watcher may invalidate while the async filesystem scan is still in
     // flight. Retry instead of returning or caching that obsolete snapshot.
     // Watcher invalidations arrive in finite bursts, so intentionally wait for
@@ -77,6 +87,7 @@ export async function appRouteGraph(
     cachedGraph = graph;
     cachedAppDir = appDir;
     cachedPageExtensionsKey = pageExtensionsKey;
+    cachedStrictRouteMatching = strictRouteMatching;
     return graph;
   }
 }
@@ -88,8 +99,9 @@ export async function appRouter(
   appDir: string,
   pageExtensions?: readonly string[],
   matcher?: ValidFileMatcher,
+  options?: AppRouteGraphOptions,
 ): Promise<AppRouteGraphRoute[]> {
-  const graph = await appRouteGraph(appDir, pageExtensions, matcher);
+  const graph = await appRouteGraph(appDir, pageExtensions, matcher, options);
   return graph.routes;
 }
 

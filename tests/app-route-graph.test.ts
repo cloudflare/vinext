@@ -767,8 +767,14 @@ describe("App Router route graph builder", () => {
         }),
       ]);
 
-      // Nothing in @slot mirrors /nested-only-slot/other.
-      expect(findRoute(graph.routes, "/nested-only-slot/other").parallelSlots).toEqual([]);
+      // Nothing in @slot mirrors /nested-only-slot/other, and @slot has no
+      // default.tsx, so strict route matching (the default) omits the route
+      // (Next.js normalize-catchall-routes.ts, hasIncompleteParallelRoute).
+      expect(graph.routes.some((route) => route.pattern === "/nested-only-slot/other")).toBe(false);
+      const loose = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
+        strictRouteMatching: false,
+      });
+      expect(findRoute(loose.routes, "/nested-only-slot/other").parallelSlots).toEqual([]);
     });
 
     it("mirrors a route catch-all only with a slot page that covers every URL it matches", async () => {
@@ -783,8 +789,15 @@ describe("App Router route graph builder", () => {
 
       // @slot/[id]/[...slot] needs a segment after /a, so it can't fill the
       // slot for a/[[...slug]], which also matches /nested-only-optional/a.
-      const optional = findRoute(graph.routes, "/nested-only-optional/a/:slug*");
-      expect(optional.parallelSlots).toEqual([]);
+      // Strict route matching (the default) then omits the route, as @slot has
+      // no default.tsx either.
+      expect(graph.routes.some((route) => route.pattern === "/nested-only-optional/a/:slug*")).toBe(
+        false,
+      );
+      const loose = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
+        strictRouteMatching: false,
+      });
+      expect(findRoute(loose.routes, "/nested-only-optional/a/:slug*").parallelSlots).toEqual([]);
     });
 
     it("treats a literal folder ending in + as one static segment when mirroring", async () => {
@@ -808,6 +821,64 @@ describe("App Router route graph builder", () => {
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
 
       expect(findRoute(graph.routes, "/nested-only-inner/specific").parallelSlots).toEqual([]);
+    });
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/parallel-routes-pruned-matchers ("lists only retained routes in the build output")
+  // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers
+  describe("strict route matching", () => {
+    const appDir = path.resolve(import.meta.dirname, "fixtures/app-strict-route-matching/app");
+    const retained = [
+      "/named-catchall/foo",
+      "/named-only-catchalls/:slug+",
+      "/children-default/:slug+",
+      "/complete-catchalls/:slug+",
+      "/valid/:slug+",
+      "/valid/special",
+      "/optional-children-catchall/specific",
+      "/split-matcher/foo",
+      "/split-matcher/bar",
+      "/default-not-found/:slug+",
+      "/nested-parallel/specific",
+      "/grouped/specific",
+    ];
+    const omitted = ["/named-catchall/:slug+", "/split-matcher/:parts+"];
+
+    it("omits only the matchers that can't construct every slot", async () => {
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const patterns = graph.routes.map((route) => route.pattern);
+
+      expect(patterns).toEqual(expect.arrayContaining(retained));
+      for (const pattern of omitted) expect(patterns).not.toContain(pattern);
+    });
+
+    it("keeps every matcher with loose route matching", async () => {
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
+        strictRouteMatching: false,
+      });
+
+      expect(graph.routes.map((route) => route.pattern)).toEqual(
+        expect.arrayContaining([...retained, ...omitted]),
+      );
+    });
+
+    it("doesn't give a layout a children slot from a layout-only descendant", async () => {
+      // layout-only/empty has a layout but no page or default, so the named
+      // slot alone completes /layout-only/:slug+.
+      const graph = await buildAppRouteGraph(
+        path.resolve(import.meta.dirname, "fixtures/app-explicit-parallel-children/app"),
+        createValidFileMatcher(),
+      );
+
+      expect(graph.routes.map((route) => route.pattern)).toEqual(
+        expect.arrayContaining([
+          "/layout-only/:slug+",
+          "/named-only/:slug+",
+          "/nested/content/:slug+",
+          "/named-catchall/foo",
+        ]),
+      );
     });
   });
 
