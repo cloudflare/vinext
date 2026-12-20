@@ -693,13 +693,15 @@ async function renderAppPageLifecycleImpl(
     return dynamicUsageObserved;
   };
   // A document's done script runs in its HTML stream's scope, such as SSR's,
-  // whose dynamic usage flag isn't the render's. Usage that lands on the
-  // render's request scope after the shell, such as a short-stale "use cache"
-  // entry resolving late, must still make the document dynamic. Peek from the
-  // request scope, and keep what a consuming read already observed.
-  const peekDocumentDynamicUsage = bindRequestContext(
-    (): boolean => dynamicUsageObserved || peekRenderDynamicUsage(),
-  );
+  // whose dynamic usage flag isn't the render's. It must see usage from both:
+  // SSR's own, such as a Client Component calling noStore(), and usage that
+  // lands on the render's request scope after the shell, such as a
+  // short-stale "use cache" entry resolving late. Peek from the current scope
+  // and from the request scope, and keep what a consuming read already
+  // observed.
+  const peekRequestScopeDynamicUsage = bindRequestContext(peekRenderDynamicUsage);
+  const peekDocumentDynamicUsage = (): boolean =>
+    dynamicUsageObserved || peekRenderDynamicUsage() || peekRequestScopeDynamicUsage();
   const artifactCompatibility = createAppPageArtifactCompatibility(
     options.element,
     options.routePattern,
