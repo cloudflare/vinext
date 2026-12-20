@@ -1438,21 +1438,6 @@ function hasIncompleteParallelRoute(
   return false;
 }
 
-/** Whether two app paths pass through the same named slots, in order (Next.js `hasMatchedSlots`). */
-function hasMatchedSlots(left: string, right: string): boolean {
-  const leftSlots = left.split("/").filter(isMatchableSlot);
-  const rightSlots = right.split("/").filter(isMatchableSlot);
-  return (
-    leftSlots.length === rightSlots.length &&
-    leftSlots.every((slot, index) => slot === rightSlots[index])
-  );
-}
-
-/** A named slot folder. `@children` is the children slot itself. */
-function isMatchableSlot(segment: string): boolean {
-  return segment.startsWith("@") && segment !== "@children";
-}
-
 function getDefaultAppPath(parent: readonly string[], slot: string): string {
   return (slot === "children" ? [...parent, "default"] : [...parent, slot, "default"]).join("/");
 }
