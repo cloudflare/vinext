@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createBuilder } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { collectSubresourceIntegrityManifest } from "../packages/vinext/src/build/subresource-integrity.js";
 import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
@@ -164,6 +164,34 @@ describe("App Router production build with experimental.sri", () => {
     expect(scriptTags(html).length).toBeGreaterThan(0);
     expect(html).not.toContain("integrity=");
   });
+});
+
+describe("Pages Router production build with an unsupported experimental.sri algorithm", () => {
+  let fixtureDir = "";
+
+  afterAll(() => {
+    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+  });
+
+  it("fails the build, as both Next.js bundlers do without an App Router", async () => {
+    fixtureDir = await createIsolatedFixture(
+      path.resolve(import.meta.dirname, "./fixtures/pages-subresource-integrity-invalid"),
+      "vinext-sri-pages-",
+    );
+    fs.writeFileSync(path.join(fixtureDir, "package.json"), '{"private":true,"type":"module"}');
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const builder = await createBuilder({
+        root: fixtureDir,
+        configFile: false,
+        plugins: [vinext({ appDir: fixtureDir })],
+        logLevel: "silent",
+      });
+      await expect(builder.buildApp()).rejects.toThrow("Unsupported SRI algorithm: not-a-hash");
+    } finally {
+      warn.mockRestore();
+    }
+  }, 120_000);
 });
 
 describe("collectSubresourceIntegrityManifest", () => {
