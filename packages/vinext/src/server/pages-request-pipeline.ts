@@ -1383,11 +1383,10 @@ export async function runPagesRequest(
         defaultContentType: "application/json",
       };
     }
-    if (
-      (isDataReq || isDataRequest) &&
-      renderPageMatch &&
-      (middlewareStatus ?? response.status) === 200
-    ) {
+    // Next.js sets this in the route module's `prepare`, before the page
+    // renders, when the status so far is 200: a status getServerSideProps sets,
+    // a notFound or a failed render keeps it.
+    if ((isDataReq || isDataRequest) && renderPageMatch && (middlewareStatus ?? 200) === 200) {
       matchedPathHeaders["x-nextjs-matched-path"] = matchedPathnameForRoute(
         renderPageMatch?.route.pattern,
       );

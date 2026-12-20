@@ -827,7 +827,9 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/blog/[slug]");
   });
 
-  it("does not add matched-path routing metadata to failed data responses", async () => {
+  // Next.js decides the header in the route module's `prepare`, before the
+  // page renders, so a failed render keeps it.
+  it("keeps matched-path routing metadata on failed data responses", async () => {
     const result = await runPagesRequest(
       makeRequest("/ssr-page"),
       baseDeps({
@@ -844,7 +846,7 @@ describe("middleware", () => {
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
     expect(result.response.status).toBe(500);
-    expect(result.response.headers.get("x-nextjs-matched-path")).toBeNull();
+    expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/ssr-page-2");
   });
 
   it("does not add matched-path metadata when middleware overrides the response status", async () => {

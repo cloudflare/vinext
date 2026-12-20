@@ -3870,6 +3870,9 @@ export const config = { matcher: "${matcher}" };
       const data = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
       expect(data.status).toBe(401);
       expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
       expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
 
@@ -9532,6 +9535,9 @@ describe("Production server middleware (Pages Router)", () => {
       const data = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
       expect(data.status).toBe(401);
       expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
       expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
 

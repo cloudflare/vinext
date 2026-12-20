@@ -929,6 +929,15 @@ export function createSSRHandler(
       if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
       else if (route.pattern === "/500") res.statusCode = 500;
     }
+    // Like Next.js's route module `prepare`, decide the data request's
+    // matched path before the page renders: a status getServerSideProps sets,
+    // a notFound or a failed render keeps it.
+    if (isDataReq && (statusCode ?? res.statusCode) === 200) {
+      res.setHeader(
+        "x-nextjs-matched-path",
+        `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`,
+      );
+    }
     // Implements the Next.js `req.url` contract: data-fetching methods observe
     // the original request URL. For ordinary page requests this defaults to
     // `url`, so the assignment is a no-op.
@@ -1620,10 +1629,6 @@ export function createSSRHandler(
           if (typeof pageModule.getStaticProps === "function") {
             dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
-          }
-          if ((statusCode ?? 200) === 200) {
-            const matchedPathname = `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`;
-            dataHeaders["x-nextjs-matched-path"] = matchedPathname;
           }
           if (gsspExtraHeaders) {
             for (const [k, v] of Object.entries(gsspExtraHeaders)) {
