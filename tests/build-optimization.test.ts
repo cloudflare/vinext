@@ -6924,19 +6924,42 @@ describe("createStylesheetChunksPlugin", () => {
     expect([...group.viteMetadata.importedCss]).toEqual(["assets/cycle.css", "assets/root.css"]);
   });
 
-  it("drops a conflict warning only for a stylesheet whose copies match when they conflict", () => {
+  // The RSC build: a chunk that links the stylesheet, which plugin-rsc copies.
+  function rscBundleLinking(fileName: string, source: string) {
+    return {
+      "rsc-page.js": {
+        type: "chunk",
+        isEntry: false,
+        imports: [],
+        dynamicImports: [],
+        facadeModuleId: "/app/page.tsx",
+        moduleIds: ["/app/page.tsx"],
+        viteMetadata: { importedCss: new Set([fileName]) },
+      },
+      [fileName]: { type: "asset", source },
+    };
+  }
+
+  it("drops plugin-rsc's conflict warning once, when the copies match as they conflict", () => {
     const plugin = createStylesheetChunksPlugin() as unknown as Hooks;
     const fileName = "_next/static/css/abc.css";
-    runBuild(plugin, "rsc", { [fileName]: { type: "asset", source: ".a{color:red}" } });
+    runBuild(plugin, "rsc", rscBundleLinking(fileName, ".a{color:red}"));
+    runBuild(plugin, "client", { [fileName]: { type: "asset", source: ".a{color:red}" } });
+    expect(plugin.onLog("warn", conflict(fileName))).toBe(false);
+    // Another emission under the same name later is a real collision.
+    expect(plugin.onLog("warn", conflict(fileName))).toBeUndefined();
+    // Files plugin-rsc doesn't copy are left alone.
+    expect(plugin.onLog("warn", conflict("_next/static/css/other.css"))).toBeUndefined();
+  });
+
+  it("keeps the conflict warning when a later hook changed the client copy", () => {
+    const plugin = createStylesheetChunksPlugin() as unknown as Hooks;
+    const fileName = "_next/static/css/abc.css";
+    runBuild(plugin, "rsc", rscBundleLinking(fileName, ".a{color:red}"));
     const clientAsset = { type: "asset", source: ".a{color:red}" };
     runBuild(plugin, "client", { [fileName]: clientAsset });
-    expect(plugin.onLog("warn", conflict(fileName))).toBe(false);
-
-    // A later hook changed the client copy: the overwrite now loses it.
     clientAsset.source = ".a{color:red}/* client */";
     expect(plugin.onLog("warn", conflict(fileName))).toBeUndefined();
-    // Other files' conflicts are left alone.
-    expect(plugin.onLog("warn", conflict("_next/static/chunks/x.js"))).toBeUndefined();
   });
 });
 

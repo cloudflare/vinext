@@ -191,6 +191,9 @@ export function createStylesheetChunksPlugin(): Plugin {
   // comparison sees both stylesheets as every other hook left them.
   let rscBundle: Rolldown.OutputBundle | undefined;
   let clientBundle: Rolldown.OutputBundle | undefined;
+  // The client build's stylesheets plugin-rsc is still to copy over (the RSC
+  // build's chunks link them). Each conflict is dropped once, for that copy.
+  let pendingCopies = new Set<string>();
   return {
     name: "vinext:stylesheet-chunks",
     apply: "build",
@@ -200,7 +203,7 @@ export function createStylesheetChunksPlugin(): Plugin {
     onLog(_level, log) {
       if (log.code !== "FILE_NAME_CONFLICT" || !rscBundle || !clientBundle) return;
       const fileName = /The emitted file (\S+) overwrites/.exec(log.message)?.[1];
-      if (!fileName || !fileName.endsWith(".css")) return;
+      if (!fileName || !pendingCopies.delete(fileName)) return;
       const rscAsset = rscBundle[fileName];
       const clientAsset = clientBundle[fileName];
       if (
@@ -218,8 +221,18 @@ export function createStylesheetChunksPlugin(): Plugin {
         // however the App Router was found.
         if (!usesStylesheetChunks(this.environment.config.build.rolldownOptions.output)) return;
         orderStylesheets(bundle, (moduleId) => this.getModuleInfo(moduleId)?.importedIds ?? []);
-        if (this.environment.name === "rsc") rscBundle = bundle;
-        else clientBundle = bundle;
+        if (this.environment.name === "rsc") {
+          rscBundle = bundle;
+          return;
+        }
+        clientBundle = bundle;
+        pendingCopies = new Set();
+        for (const output of Object.values(rscBundle ?? {})) {
+          if (output.type !== "chunk") continue;
+          for (const fileName of output.viteMetadata?.importedCss ?? []) {
+            if (bundle[fileName]?.type === "asset") pendingCopies.add(fileName);
+          }
+        }
       },
     },
   };
