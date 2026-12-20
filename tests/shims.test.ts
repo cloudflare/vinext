@@ -14257,6 +14257,26 @@ describe("NextURL basePath and locale properties", () => {
     expect(url.domainLocale?.domain).toBe("example.fr");
   });
 
+  // Next.js's NextRequest hands NextURL only the headers the request carries,
+  // so without a Host header an href change re-analyzes the new hostname:
+  // packages/next/src/server/web/spec-extension/request.ts
+  it("re-analyzes a headerless NextRequest's domain locale after href reassignment", async () => {
+    const { NextRequest } = await import("../packages/vinext/src/shims/server.js");
+    const request = new NextRequest("https://example.com/about", {
+      nextConfig: {
+        i18n: {
+          locales: ["en", "fr"],
+          defaultLocale: "en",
+          domains: [{ domain: "example.fr", defaultLocale: "fr", locales: ["fr"] }],
+        },
+      },
+    });
+    expect(request.nextUrl.defaultLocale).toBe("en");
+    request.nextUrl.href = "https://example.fr/about";
+    expect(request.nextUrl.locale).toBe("fr");
+    expect(request.nextUrl.domainLocale?.domain).toBe("example.fr");
+  });
+
   it("locale detection is case-insensitive", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/FR/about", undefined, i18nConfig);
