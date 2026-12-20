@@ -798,6 +798,7 @@ function isDevelopment(): boolean {
  * were kept.
  */
 function readCompletedCacheInvocation(
+  handler: CacheHandler,
   key: string,
   softTags: readonly string[],
 ): CacheHandlerValue | undefined {
@@ -805,6 +806,13 @@ function readCompletedCacheInvocation(
   const completed = getRequestContext().completedCacheInvocations;
   const invocation = completed.get(key);
   if (invocation === undefined || _isOnDemandRevalidate()) return undefined;
+  // A lazy adapter proxy kept the entry while it was loading, as the configured
+  // adapter it stands for. One that resolved to vinext's fallback memory handler
+  // since is built in, and keeps nothing for the request.
+  if (isBuiltInUseCacheHandler(handler)) {
+    completed.delete(key);
+    return undefined;
+  }
   const { entry, revalidationOrder } = invocation;
   const tags = entry.value?.kind === "FETCH" ? (entry.value.tags ?? []) : [];
   if (_isRevalidatedSince([...tags, ...softTags], revalidationOrder)) {
@@ -1344,7 +1352,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // "use cache: private" uses per-request in-memory cache. In dev, a miss
       // there reads through the persisted private store below, and what it
       // serves is retained for the rest of the request.
-      let retainPrivateResult: ((entry: PrivateCacheEntry<TResult>) => void) | undefined;
+      // `revalidationOrder` dates the result: from before its lookup for a hit or
+      // a joined fill, from its generation start for a result it generated.
+      let retainPrivateResult:
+        | ((entry: PrivateCacheEntry<TResult>, revalidationOrder: number) => void)
+        | undefined;
       // Like Next.js's `shouldForceRevalidate`, a dev request sent with
       // `cache-control: no-cache` bypasses both the value retained earlier in
       // the request and the dev store, but still joins a pending invocation.
@@ -1435,13 +1447,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           );
           return (await pending).result;
         }
-        retainPrivateResult = (entry) => {
+        retainPrivateResult = (entry, entryRevalidationOrder) => {
           if (entry.serialized) {
             privateCache.set(privateKey, {
               outcome: Promise.resolve({ entry }),
               settled: true,
               tags: entry.tags,
-              revalidationOrder,
+              revalidationOrder: entryRevalidationOrder,
             } satisfies PrivateCacheSlot<TResult>);
           }
         };
@@ -1503,7 +1515,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const completedKey = completedCacheInvocationKey(coarseCacheKey, rootParams);
       const completed = isDevPrivate
         ? undefined
-        : readCompletedCacheInvocation(completedKey, softTags);
+        : readCompletedCacheInvocation(handler, completedKey, softTags);
       // An entry joined or read below is kept dated from before it was looked
       // up, so a revalidation made meanwhile still drops it.
       const readRevalidationOrder = _getRevalidationOrder();
@@ -1611,13 +1623,16 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             readRevalidationOrder,
           );
         }
-        retainPrivateResult?.({
-          result,
-          serialized: fill.serialized,
-          tags: fill.tags,
-          readRootParamNames: fill.readRootParamNames,
-          life: fill.cacheControl && cacheControlToLife(fill.cacheControl),
-        });
+        retainPrivateResult?.(
+          {
+            result,
+            serialized: fill.serialized,
+            tags: fill.tags,
+            readRootParamNames: fill.readRootParamNames,
+            life: fill.cacheControl && cacheControlToLife(fill.cacheControl),
+          },
+          readRevalidationOrder,
+        );
         return excludesShortStale
           ? excludeUnprefetchableEntry(fill.cacheControl?.stale, result)
           : result;
@@ -1969,13 +1984,16 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               }
             : null;
           fillLeader?.settle(written ? written.then(() => fill) : fill);
-          retainPrivateResult?.({
-            result: finalResult,
-            serialized: collectedResult?.cacheEntry ?? null,
-            tags: ctx.tags,
-            readRootParamNames: rootParamNames,
-            life: effectiveLife,
-          });
+          retainPrivateResult?.(
+            {
+              result: finalResult,
+              serialized: collectedResult?.cacheEntry ?? null,
+              tags: ctx.tags,
+              readRootParamNames: rootParamNames,
+              life: effectiveLife,
+            },
+            generationRevalidationOrder,
+          );
         }
         // A background regeneration doesn't feed the request that served the stale value.
         return propagate && excludesShortStale
@@ -2024,11 +2042,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             cacheControl,
           } satisfies SharedCacheFill;
           fillLeader?.settle(hit);
-          retainPrivateResult?.({
-            ...hit,
-            result,
-            life: hit.cacheControl && cacheControlToLife(hit.cacheControl),
-          });
+          retainPrivateResult?.(
+            {
+              ...hit,
+              result,
+              life: hit.cacheControl && cacheControlToLife(hit.cacheControl),
+            },
+            readRevalidationOrder,
+          );
           if (
             existing.cacheState === "stale" &&
             // The regeneration observed before the lookup may have finished since.

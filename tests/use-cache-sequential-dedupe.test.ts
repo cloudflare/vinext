@@ -45,6 +45,7 @@ import {
 } from "../packages/vinext/src/shims/headers.js";
 import { runStaticParamsGeneration } from "../packages/vinext/src/server/static-params-generation.js";
 import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
+import { getDevPrivateCacheHandler } from "../packages/vinext/src/shims/internal/dev-private-cache-handler.js";
 
 /** A data cache adapter (not vinext's own memory handler) that counts reads. */
 class CountingAdapter implements CacheHandler {
@@ -222,6 +223,41 @@ describe("use cache: sequential calls in one request", () => {
       expect(counter.executions).toBe(2);
     } finally {
       now.mockRestore();
+    }
+  });
+
+  it('"use cache: private" in dev keeps a result generated after its tag was revalidated during the lookup', async () => {
+    // A result the call generated is dated from its generation start, as
+    // Next.js dates an entry, not from before the dev store's lookup: a
+    // revalidation while the lookup was pending doesn't drop it.
+    vi.stubEnv("NODE_ENV", "development");
+    clearPrivateCache();
+    try {
+      const { counter, getData } = registerCounted(
+        "test:dev-private-revalidated-during-lookup",
+        "private",
+        "dev-private-lookup-tag",
+      );
+      const store = getDevPrivateCacheHandler();
+      const get = store.get.bind(store);
+      let lookups = 0;
+      const spy = vi.spyOn(store, "get").mockImplementation(async (...args) => {
+        if (lookups++ === 0) void revalidateTag("dev-private-lookup-tag");
+        return get(...args);
+      });
+      try {
+        const [first, second] = await runWithRequestContext(createRequestContext(), () =>
+          callTwice(getData),
+        );
+
+        expect(first).toBe("1:1");
+        expect(second).toBe("1:1");
+        expect(counter.executions).toBe(1);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
@@ -634,6 +670,52 @@ describe("use cache: sequential calls in one request", () => {
       expect(remote.counter.executions).toBe(1);
       expect(context.completedCacheInvocations.size).toBe(1);
       expect(adapter.gets).toBe(0);
+    } finally {
+      release();
+      await Promise.all(waitUntil);
+    }
+  });
+
+  it("drops the entry of a lazy adapter once it resolves to vinext's fallback memory handler", async () => {
+    // A configured adapter that registers nothing (its factory failed, and the
+    // generated registration caught it) leaves vinext's fallback memory handler,
+    // which is built in: an entry kept while the proxy was loading is dropped.
+    for (const name of [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+    ]) {
+      delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for(name)];
+    }
+    let release!: () => void;
+    const loaded = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    registerLazyDataCacheHandler(async () => {
+      await loaded;
+    });
+
+    const waitUntil: Promise<unknown>[] = [];
+    const remote = registerCounted("test:lazy-adapter-falls-back", "remote");
+    const context = createRequestContext({
+      currentFetchSoftTags: ["fallback-soft-tag"],
+      executionContext: { waitUntil: (promise) => void waitUntil.push(promise) },
+    });
+    try {
+      await runWithRequestContext(context, () =>
+        runInWorkStoreScope(async () => {
+          void revalidateTag("fallback-soft-tag");
+          await remote.getData({ id: 1 });
+          // Kept as the configured adapter's while the proxy loads.
+          expect(context.completedCacheInvocations.size).toBe(1);
+          release();
+          await Promise.all(waitUntil);
+          await remote.getData({ id: 1 });
+        }),
+      );
+
+      expect(context.completedCacheInvocations.size).toBe(0);
     } finally {
       release();
       await Promise.all(waitUntil);
