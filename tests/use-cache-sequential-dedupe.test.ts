@@ -507,6 +507,77 @@ describe("use cache: sequential calls in one request", () => {
       }
     });
 
+    it("drops a joined handler hit once the joiner revalidated its tag", async () => {
+      // A handler hit can be older than the lookup that read it: an adapter
+      // that hasn't seen the joiner's revalidation yet still returns the old
+      // entry. Next.js's joiner keeps the entry's own timestamp, from its
+      // generation, so the joiner's earlier revalidation still drops it.
+      class EventuallyConsistentAdapter extends CountingAdapter {
+        gate: Promise<void> | undefined;
+        onGet: (() => void) | undefined;
+        override async get(...args: Parameters<CacheHandler["get"]>) {
+          this.onGet?.();
+          await this.gate;
+          return super.get(...args);
+        }
+        override async revalidateTag() {}
+      }
+      const adapter = new EventuallyConsistentAdapter();
+      setCacheHandler(adapter);
+      const { counter, getData } = registerCounted(
+        "test:remote-dedup-joined-hit-revalidated",
+        "remote",
+        tag,
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = <T>(fn: () => Promise<T>) =>
+        runWithRequestContext(
+          createRequestContext({
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          fn,
+        );
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        // An earlier request stores the entry.
+        await expect(request(() => getData({ id: 1 }))).resolves.toBe("1:1");
+        await Promise.all(pending);
+
+        let release!: () => void;
+        adapter.gate = new Promise<void>((resolve) => (release = resolve));
+        let lookedUp!: () => void;
+        const leaderLookedUp = new Promise<void>((resolve) => (lookedUp = resolve));
+        adapter.onGet = lookedUp;
+        let revalidated!: () => void;
+        const joinerRevalidated = new Promise<void>((resolve) => (revalidated = resolve));
+        const joiner = request(async () => {
+          revalidateTag(tag);
+          revalidated();
+          await leaderLookedUp;
+          return callTwice(getData);
+        });
+        await joinerRevalidated;
+        // The leader's lookup starts after the joiner's revalidation.
+        const leader = request(() => getData({ id: 1 }));
+        await leaderLookedUp;
+        adapter.onGet = undefined;
+        // Let the joiner reach the pending lookup before it settles.
+        await sleep(10);
+        release();
+
+        await expect(leader).resolves.toBe("1:1");
+        // The first call is served the hit, as in Next.js. The second drops it
+        // and reads the handler again; the hit path then treats the entry as
+        // stale for this request and runs the body.
+        await expect(joiner).resolves.toEqual(["1:1", "1:2"]);
+        await Promise.all(pending);
+        expect(counter.executions).toBe(2);
+        expect(adapter.gets).toBe(3);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
     it("keeps it when the fill started after the joiner revalidated its tag", async () => {
       const { adapter, getData, request, leaderStarted, release, pending, runs } = setup(
         "test:remote-dedup-joined-after-revalidation",

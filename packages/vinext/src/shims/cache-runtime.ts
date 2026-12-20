@@ -642,8 +642,9 @@ type PrivateCacheSlot<TResult> = {
   /** The settled entry's tags, which decide whether a revalidation drops it. */
   tags: readonly string[];
   /**
-   * `_getRevalidationOrder()` taken before the result was generated or looked
-   * up, as Next.js dates an entry from its generation start.
+   * The result's date on the revalidation clock (`_getRevalidationOrder()`),
+   * taken before it was generated, as Next.js dates an entry from its
+   * generation start, or the date of the hit or joined fill that served it.
    */
   revalidationOrder: number;
 };
@@ -1026,15 +1027,26 @@ function regenerateInBackground(
   if (isInsideUnifiedScope()) getRequestContext().executionContext?.waitUntil(regeneration);
 }
 
+/**
+ * The date on the revalidation clock of an entry read from a handler. Next.js
+ * dates a hit with the timestamp of its generation, which can be long before
+ * the lookup, and the clock can't place that. So a hit counts as older than
+ * every revalidation: any revalidation of one of its tags in the request that
+ * keeps it drops it, as the handler hit path's own check does. The request that
+ * read it already checked that none was made before the read.
+ */
+const HANDLER_HIT_REVALIDATION_ORDER = 0;
+
 /** What a pending fill shares with the requests that join it. */
 type SharedCacheFill = {
   serialized: NonNullable<SerializedCacheResult["cacheEntry"]>;
   tags: readonly string[];
   /**
-   * The revalidation clock (`_getRevalidationOrder`) when the leader's read or
-   * generation started. A joiner keeps the entry with this date, as Next.js's
-   * joiner keeps the shared entry's timestamp, so a revalidation the joiner
-   * made after the fill started still drops it.
+   * The entry's date on the revalidation clock: when the leader's generation
+   * started, or `HANDLER_HIT_REVALIDATION_ORDER` for a handler hit. A joiner
+   * keeps the entry with this date, as Next.js's joiner keeps the shared
+   * entry's timestamp, so a revalidation the joiner made after the entry was
+   * generated still drops it.
    */
   revalidationOrder: number;
   readRootParamNames?: ReadonlySet<string>;
@@ -1359,8 +1371,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // "use cache: private" uses per-request in-memory cache. In dev, a miss
       // there reads through the persisted private store below, and what it
       // serves is retained for the rest of the request.
-      // `revalidationOrder` dates the result: from before its lookup for a hit or
-      // a joined fill, from its generation start for a result it generated.
+      // `revalidationOrder` dates the result: from its generation start for a
+      // result it generated, the leader's date for a joined fill, and
+      // `HANDLER_HIT_REVALIDATION_ORDER` for a hit.
       let retainPrivateResult:
         | ((entry: PrivateCacheEntry<TResult>, revalidationOrder: number) => void)
         | undefined;
@@ -1523,10 +1536,6 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const completed = isDevPrivate
         ? undefined
         : readCompletedCacheInvocation(handler, completedKey, softTags);
-      // An entry read below is kept dated from before it was looked up, so a
-      // revalidation made meanwhile still drops it. A joined fill keeps the
-      // leader's date instead.
-      const readRevalidationOrder = _getRevalidationOrder();
 
       // Like Next.js, join a concurrent request's pending lookup and fill for
       // the same key, or lead one. Production private caches and draft mode
@@ -2039,7 +2048,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           );
           if (!omitted) recordRequestScopedCacheControl(cacheControl);
           if (!completed && !isDevPrivate) {
-            retainCompletedCacheInvocation(handler, completedKey, existing, readRevalidationOrder);
+            retainCompletedCacheInvocation(
+              handler,
+              completedKey,
+              existing,
+              HANDLER_HIT_REVALIDATION_ORDER,
+            );
           }
           const hit = {
             serialized: {
@@ -2047,7 +2061,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               headers: existing.value.data.headers,
             },
             tags: existing.value.tags ?? [],
-            revalidationOrder: readRevalidationOrder,
+            revalidationOrder: HANDLER_HIT_REVALIDATION_ORDER,
             readRootParamNames: knownRootParamsByFunctionId.get(id),
             cacheControl,
           } satisfies SharedCacheFill;
@@ -2058,7 +2072,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               result,
               life: hit.cacheControl && cacheControlToLife(hit.cacheControl),
             },
-            readRevalidationOrder,
+            HANDLER_HIT_REVALIDATION_ORDER,
           );
           if (
             existing.cacheState === "stale" &&
