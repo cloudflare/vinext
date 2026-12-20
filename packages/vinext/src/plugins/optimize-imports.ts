@@ -25,6 +25,7 @@ import {
 } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { escapeRegExp } from "../utils/regex.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
 
 /**
@@ -294,6 +295,28 @@ type PackageInfo = {
   pkgJson: PackageJson;
 };
 
+function readExportsValue(value: unknown): ExportsValue | undefined {
+  if (typeof value === "string") return value;
+  if (!isUnknownRecord(value)) return undefined;
+  const entries: [string, ExportsValue][] = [];
+  for (const [key, nested] of Object.entries(value)) {
+    const exportsValue = readExportsValue(nested);
+    if (exportsValue !== undefined) entries.push([key, exportsValue]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function readPackageJson(value: unknown): PackageJson {
+  if (!isUnknownRecord(value)) return {};
+  const exports = readExportsValue(value.exports);
+  return {
+    name: typeof value.name === "string" ? value.name : undefined,
+    exports: typeof exports === "object" ? exports : undefined,
+    module: typeof value.module === "string" ? value.module : undefined,
+    main: typeof value.main === "string" ? value.main : undefined,
+  };
+}
+
 /**
  * Resolve a package name to its directory and parsed package.json.
  * Handles packages with strict `exports` fields that don't expose `./package.json`
@@ -310,7 +333,7 @@ async function resolvePackageInfo(
     try {
       const pkgJsonPath = req.resolve(`${packageName}/package.json`);
       const pkgDir = path.dirname(pkgJsonPath);
-      const pkgJson = JSON.parse(await fs.readFile(pkgJsonPath, "utf-8")) as PackageJson;
+      const pkgJson = readPackageJson(JSON.parse(await fs.readFile(pkgJsonPath, "utf-8")));
       return { pkgDir, pkgJson };
     } catch {
       // Package has strict exports — resolve main entry and walk up to find package.json
@@ -321,7 +344,7 @@ async function resolvePackageInfo(
         for (let i = 0; i < 10; i++) {
           const candidate = path.join(dir, "package.json");
           try {
-            const parsed = JSON.parse(await fs.readFile(candidate, "utf-8")) as PackageJson;
+            const parsed = readPackageJson(JSON.parse(await fs.readFile(candidate, "utf-8")));
             if (parsed.name === packageName) {
               return { pkgDir: dir, pkgJson: parsed };
             }
@@ -730,6 +753,40 @@ export async function buildBarrelExportMap(
   const cached = exportMapCache.get(entryPath);
   if (cached) return cached;
 
+  // The cache is only filled once a whole walk has finished, so modules that
+  // import the same barrel and are transformed at the same time would each walk
+  // it again. Share the walk in flight for this cache and entry instead.
+  let pending = pendingBarrelWalks.get(exportMapCache);
+  if (!pending) {
+    pending = new Map();
+    pendingBarrelWalks.set(exportMapCache, pending);
+  }
+  const inFlight = pending.get(entryPath);
+  if (inFlight) return inFlight;
+
+  const walk = walkBarrelEntry(entryPath, readFile, exportMapCache);
+  pending.set(entryPath, walk);
+  try {
+    return await walk;
+  } finally {
+    pending.delete(entryPath);
+  }
+}
+
+/**
+ * Barrel walks in progress, per export map cache and entry path. Keyed weakly
+ * by the cache so a cache that is dropped takes its pending walks with it.
+ */
+const pendingBarrelWalks = new WeakMap<
+  Map<string, BarrelExportMap>,
+  Map<string, Promise<BarrelExportMap | null>>
+>();
+
+async function walkBarrelEntry(
+  entryPath: string,
+  readFile: (filepath: string) => Promise<string | null>,
+  exportMapCache: Map<string, BarrelExportMap>,
+): Promise<BarrelExportMap | null> {
   // Verify the entry file is readable before delegating to the recursive helper.
   // This lets us return null (instead of an empty map) for unresolvable entries,
   // giving callers a clear signal that the package barrel could not be analyzed.
@@ -744,15 +801,7 @@ export async function buildBarrelExportMap(
   // readFile call for the entry file (it would otherwise read it a second time).
   // buildExportMapFromFile also stores the result in exportMapCache (keyed by
   // filePath === entryPath), so no additional cache.set is needed here.
-  const exportMap = await buildExportMapFromFile(
-    entryPath,
-    readFile,
-    exportMapCache,
-    visited,
-    content,
-  );
-
-  return exportMap;
+  return buildExportMapFromFile(entryPath, readFile, exportMapCache, visited, content);
 }
 
 /**

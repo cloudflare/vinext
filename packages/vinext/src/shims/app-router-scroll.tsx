@@ -44,7 +44,43 @@ function shouldSkipElement(element: HTMLElement): boolean {
   return rectProperties.every((property) => rect[property] === 0);
 }
 
-function topOfElementInViewport(element: HTMLElement, viewportHeight: number): boolean {
+/**
+ * Resolve the root scroll padding used as the top of the usable viewport.
+ *
+ * Ported from Next.js layout-router.tsx (`getScrollPaddingTopInPixels`):
+ * computed lengths serialize as pixels, but percentages remain relative to
+ * the scrollport. Values that still contain unresolved CSS math keep the
+ * previous boundary of 0.
+ */
+function getScrollPaddingTopInPixels(htmlElement: HTMLElement, viewportHeight: number): number {
+  const scrollPaddingTop = getComputedStyle(htmlElement).scrollPaddingTop;
+  const value = Number.parseFloat(scrollPaddingTop);
+
+  if (!Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+
+  if (scrollPaddingTop.endsWith("px")) {
+    return value;
+  }
+
+  if (scrollPaddingTop.endsWith("%")) {
+    return (value / 100) * viewportHeight;
+  }
+
+  return 0;
+}
+
+/**
+ * Whether the element's top edge sits in the usable viewport: below the root
+ * `scroll-padding-top` (e.g. a sticky header) and above the viewport bottom.
+ * The padding is read lazily, only once the element has client rects.
+ */
+function topOfElementInViewport(
+  element: HTMLElement,
+  viewportHeight: number,
+  getScrollPaddingTop: () => number,
+): boolean {
   const rects = element.getClientRects();
   if (rects.length === 0) {
     return false;
@@ -57,7 +93,7 @@ function topOfElementInViewport(element: HTMLElement, viewportHeight: number): b
     }
   }
 
-  return elementTop >= 0 && elementTop <= viewportHeight;
+  return elementTop >= getScrollPaddingTop() && elementTop <= viewportHeight;
 }
 
 function getHashFragmentDomNode(hash: string): Element | null {
@@ -103,15 +139,22 @@ function scrollToElement(target: HTMLElement, hash: string | null): void {
   }
 
   const htmlElement = document.documentElement;
+  // Reading clientHeight forces layout; it won't change during this function.
   const viewportHeight = htmlElement.clientHeight;
+  let scrollPaddingTop: number | null = null;
+  const getScrollPaddingTop = () => {
+    // Resolved once, after the geometry read, and reused for the second check.
+    scrollPaddingTop ??= getScrollPaddingTopInPixels(htmlElement, viewportHeight);
+    return scrollPaddingTop;
+  };
 
-  if (topOfElementInViewport(target, viewportHeight)) {
+  if (topOfElementInViewport(target, viewportHeight, getScrollPaddingTop)) {
     return;
   }
 
   htmlElement.scrollTop = 0;
 
-  if (!topOfElementInViewport(target, viewportHeight)) {
+  if (!topOfElementInViewport(target, viewportHeight, getScrollPaddingTop)) {
     target.scrollIntoView({ behavior: "auto", block: "start", inline: "nearest" });
   }
 }
@@ -212,6 +255,14 @@ export function AppRouterScrollCommitProvider({
       {children}
     </AppRouterScrollCommitContext.Provider>
   );
+}
+
+/**
+ * The id of the committed route tree (the browser entry's renderId): it
+ * changes each time a navigation commits. Null outside the App Router's tree.
+ */
+export function useAppRouterCommitId(): number | null {
+  return React.useContext(AppRouterScrollCommitContext);
 }
 
 export function AppRouterScrollTarget({ children }: { children: React.ReactNode }) {

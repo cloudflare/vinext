@@ -553,7 +553,8 @@ function findPackageInfo(
 
 function readPackageJson(filename: string): PackageJson | null {
   try {
-    return JSON.parse(fs.readFileSync(filename, "utf8")) as PackageJson;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(filename, "utf8"));
+    return isUnknownRecord(packageJson) ? packageJson : null;
   } catch {
     return null;
   }

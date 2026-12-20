@@ -54,6 +54,8 @@ export type OptimisticRouteTemplate = {
 type OptimisticNavigationPayload = {
   elements: AppElements;
   params: Record<string, string | string[]>;
+  /** The params the matched route declares, set in `routeParams` or not. */
+  routeParamNames: readonly string[];
   routeParams: Record<string, string | string[]>;
   template: OptimisticRouteTemplate;
   urlParts: readonly string[];
@@ -134,6 +136,61 @@ export function matchOptimisticRouteManifestRoute(options: {
 
   decodeMatchedParams(match.params);
   return match;
+}
+
+function isSameParamValue(
+  a: string | string[] | undefined,
+  b: string | string[] | undefined,
+): boolean {
+  // An optional catch-all with no value is left out on both sides.
+  const left = Array.isArray(a) && a.length === 0 ? undefined : a;
+  const right = Array.isArray(b) && b.length === 0 ? undefined : b;
+  if (left === undefined || right === undefined) return left === right;
+  if (typeof left === "string" || typeof right === "string") return left === right;
+  return left.length === right.length && left.every((part, index) => part === right[index]);
+}
+
+/**
+ * Whether a navigation's payload proves the template it predicted from wrong:
+ * the server rendered another route for the URL, or the predicted route with
+ * other params, as when middleware rewrites it. Like Next.js, which marks the
+ * predicted pattern with hasDynamicRewrite when the server's tree differs from
+ * the prediction in a segment or a param value (doSegmentsMatch in
+ * segment-cache/decode-server-response.ts). Every param the predicted route
+ * declares is compared, an optional catch-all with no value included, as
+ * Next.js keeps its empty segment. Both sides are navigation params, so an
+ * active parallel slot that overrides a param of the route with its own value
+ * overrides it on both. A payload that doesn't name the route the server
+ * matched, or params the caller can't read, say nothing about that part.
+ */
+export function isOptimisticRoutePredictionMismatch(options: {
+  elements: AppElements;
+  predictedRouteId: string;
+  /** The params the predicted route declares. */
+  predictedRouteParamNames: readonly string[];
+  /**
+   * The navigation params the template predicted from the URL: the route's,
+   * merged with its active slots' as the server merges them for
+   * `X-Vinext-Params`.
+   */
+  predictedParams: Readonly<Record<string, string | string[]>>;
+  /** The params the server rendered with (`X-Vinext-Params`), or null if unknown. */
+  renderedParams: Readonly<Record<string, string | string[]>> | null;
+}): boolean {
+  const renderedRouteId = AppElementsWire.readMetadata(options.elements).routeGraphId;
+  if (renderedRouteId !== null && renderedRouteId !== options.predictedRouteId) return true;
+  const renderedParams = options.renderedParams;
+  if (renderedParams === null) return false;
+  // The server's params can hold more than the route's own (a parallel
+  // slot's), so only the predicted route's params are compared.
+  const predictedParams = options.predictedParams;
+  return options.predictedRouteParamNames.some(
+    (name) =>
+      !isSameParamValue(
+        Object.hasOwn(predictedParams, name) ? predictedParams[name] : undefined,
+        Object.hasOwn(renderedParams, name) ? renderedParams[name] : undefined,
+      ),
+  );
 }
 
 function mergeParams(
@@ -666,6 +723,7 @@ export function resolveOptimisticNavigationPayload(options: {
   return {
     elements: createOptimisticRouteElements(template, navigationParams),
     params: navigationParams,
+    routeParamNames: match.route.paramNames,
     routeParams,
     template,
     urlParts: urlParts.normalized,
@@ -683,12 +741,23 @@ export type LearnedOptimisticRouteTemplate = {
  * it was derived from, and drops any result a learning started before the
  * clear resolves to. Sources that are still cached are learned again on the
  * next optimistic navigation.
+ *
+ * `retire()` stops predicting a route a navigation proved wrong, as when
+ * middleware rewrites URLs of its shape to another route. Like a Next.js
+ * pattern marked with hasDynamicRewrite, the route stays retired through
+ * `clear()` (refreshes, server actions) and is never learned again, until
+ * `forgetRetiredRoutes()`, which Next.js's resetKnownRoutes does on an HMR
+ * refresh. A retirement carries the epoch read with `getRetirementEpoch()`
+ * when the prediction was made, so a navigation that started before an HMR
+ * refresh can't retire a route of the new route graph.
  */
 export function createOptimisticRouteTemplateStore() {
   const templates = new Map<string, OptimisticRouteTemplate>();
   const learnedSources = new Set<string>();
   const learning = new Map<string, Promise<void>>();
+  const retiredRouteIds = new Set<string>();
   let generation = 0;
+  let retirementEpoch = 0;
 
   return {
     templates: templates as ReadonlyMap<string, OptimisticRouteTemplate>,
@@ -697,6 +766,20 @@ export function createOptimisticRouteTemplateStore() {
       templates.clear();
       learnedSources.clear();
       learning.clear();
+    },
+    forgetRetiredRoutes(): void {
+      retiredRouteIds.clear();
+      retirementEpoch++;
+    },
+    getRetirementEpoch(): number {
+      return retirementEpoch;
+    },
+    retire(routeId: string, epoch: number): void {
+      if (epoch !== retirementEpoch) return;
+      retiredRouteIds.add(routeId);
+      for (const [key, template] of templates) {
+        if (template.routeId === routeId) templates.delete(key);
+      }
     },
     hasSource(sourceKey: string): boolean {
       return learnedSources.has(sourceKey) || learning.has(sourceKey);
@@ -709,7 +792,10 @@ export function createOptimisticRouteTemplateStore() {
       const promise: Promise<void> = learnTemplate()
         .then((learned) => {
           if (learned === null || learnedGeneration !== generation) return;
-          templates.set(learned.key, learned.template);
+          // A source of a retired route stays learned, so it isn't read again.
+          if (!retiredRouteIds.has(learned.template.routeId)) {
+            templates.set(learned.key, learned.template);
+          }
           learnedSources.add(sourceKey);
         })
         .finally(() => {

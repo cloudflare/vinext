@@ -14,6 +14,7 @@ import {
   createOptimisticRouteTemplateStore,
   getOptimisticPrefetchSourceKey,
   getOptimisticRouteTemplateKey,
+  isOptimisticRoutePredictionMismatch,
   keepOptimisticStreamingMetadata,
   matchOptimisticRouteManifestRoute,
   resolveOptimisticNavigationParamsForHref,
@@ -26,6 +27,7 @@ import type {
   RouteManifestRoute,
   RouteManifestSlotBinding,
 } from "../packages/vinext/src/routing/app-route-graph.js";
+import { resolveAppPageNavigationParams } from "../packages/vinext/src/server/app-page-navigation-params.js";
 import {
   createBfcacheChildSegmentStateKey,
   createNestedBfcacheSlotSegmentId,
@@ -1692,6 +1694,262 @@ describe("optimistic route template store", () => {
     await laterPending;
     expect(store.templates.get(template.routeId)).toBe(template);
     expect(store.hasSource("source:/posts/1")).toBe(true);
+  });
+
+  it("stops predicting a retired route and never learns it again", async () => {
+    // Next.js marks the pattern with hasDynamicRewrite (markRouteEntryAsDynamicRewrite
+    // in segment-cache/cache.ts), and discoverKnownRoutePart keeps that pattern.
+    const store = createOptimisticRouteTemplateStore();
+    const retired = storedTemplate("route:/:locale/datasets/:id");
+    const other = storedTemplate("route:/posts/[id]");
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    await store.learn("source:/en/datasets/x+slots", async () => ({
+      key: "retired-with-slots",
+      template: retired,
+    }));
+    await store.learn("source:/posts/1", async () => ({ key: "other", template: other }));
+
+    store.retire(retired.routeId, store.getRetirementEpoch());
+
+    expect([...store.templates.keys()]).toEqual(["other"]);
+    expect(store.hasSource("source:/en/datasets/x")).toBe(true);
+
+    // Nor from the same prefetch learned again after a clear (a refresh or a
+    // server action), which Next.js's known routes survive too.
+    store.clear();
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    expect(store.templates.size).toBe(0);
+    expect(store.hasSource("source:/en/datasets/x")).toBe(true);
+
+    // An HMR refresh resets them, as Next.js's resetKnownRoutes does.
+    store.clear();
+    store.forgetRetiredRoutes();
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    expect(store.templates.get("retired")).toBe(retired);
+  });
+
+  it("drops a learning of a retired route that was in flight", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const learning = deferredLearning();
+    const pending = store.learn("source:/en/datasets/x", learning.learnTemplate);
+
+    store.retire("route:/:locale/datasets/:id", store.getRetirementEpoch());
+    learning.resolve(storedTemplate("route:/:locale/datasets/:id"));
+    await pending;
+
+    expect(store.templates.size).toBe(0);
+  });
+
+  it("ignores a retirement predicted before an HMR refresh reset the retired routes", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const template = storedTemplate("route:/:locale/datasets/:id");
+    await store.learn("source:/en/datasets/x", async () => ({ key: "datasets", template }));
+    const epochBeforeHmr = store.getRetirementEpoch();
+
+    // The navigation's payload resolves after the HMR refresh.
+    store.clear();
+    store.forgetRetiredRoutes();
+    store.retire(template.routeId, epochBeforeHmr);
+
+    await store.learn("source:/en/datasets/x", async () => ({ key: "datasets", template }));
+    expect(store.templates.get("datasets")).toBe(template);
+  });
+});
+
+describe("isOptimisticRoutePredictionMismatch", () => {
+  // app/[locale]/[...rest] and app/[locale]/datasets/[id], with middleware
+  // rewriting `/x` to `/ja/x`.
+  const payload = (renderedPathname: string, routeGraphId: string | null): AppElements =>
+    AppElementsWire.createMetadataEntries({
+      interceptionContext: null,
+      layoutIds: ["layout:/"],
+      rootLayoutTreePath: "/",
+      routeGraphId,
+      routeId: AppElementsWire.encodeRouteId(renderedPathname, null),
+    });
+  const datasetRoute = "route:/:locale/datasets/:id";
+
+  it("flags a payload a rewrite rendered with another route than the predicted one", () => {
+    // `/accounts/datasets/y` reads as `[locale]=accounts` + `datasets/[id]`,
+    // but the server rendered `/ja/accounts/datasets/y` with `[...rest]`.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/accounts/datasets/y", "route:/:locale/:rest+"),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "accounts", id: "y" },
+        renderedParams: { locale: "ja", rest: ["accounts", "datasets", "y"] },
+      }),
+    ).toBe(true);
+  });
+
+  it("flags a payload a rewrite rendered with the predicted route but other params", () => {
+    // `/xx/datasets/y` reads as `[locale]=xx`, but middleware rewrote it to
+    // `/ja/datasets/y`: same route, another param value. Next.js marks the
+    // pattern too (doSegmentsMatch compares param values).
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "xx", id: "y" },
+        renderedParams: { locale: "ja", id: "y" },
+      }),
+    ).toBe(true);
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/xx/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "xx", id: "y" },
+        renderedParams: { locale: "xx" },
+      }),
+    ).toBe(true);
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs/a/c", "route:/docs/:slug+"),
+        predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParamNames: ["slug"],
+        predictedParams: { slug: ["a", "b"] },
+        renderedParams: { slug: ["a", "c"] },
+      }),
+    ).toBe(true);
+  });
+
+  it("compares an optional catch-all the URL leaves empty", () => {
+    const docsRoute = "route:/docs/:slug*";
+    const check = (
+      predictedParams: Record<string, string | string[]>,
+      renderedParams: Record<string, string | string[]>,
+    ) =>
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs", docsRoute),
+        predictedRouteId: docsRoute,
+        predictedRouteParamNames: ["slug"],
+        predictedParams,
+        renderedParams,
+      });
+    // `/docs` rewritten to `/docs/a`, and `/docs/a` rewritten to `/docs` (the
+    // server sends no params header then, which the caller reads as `{}`).
+    expect(check({}, { slug: ["a"] })).toBe(true);
+    expect(check({ slug: ["a"] }, {})).toBe(true);
+    expect(check({}, {})).toBe(false);
+    expect(check({}, { slug: [] })).toBe(false);
+  });
+
+  it("accepts a payload the predicted route rendered with the predicted params", () => {
+    for (const pathname of ["/en/datasets/y", "/rewritten/en/datasets/y"]) {
+      expect(
+        isOptimisticRoutePredictionMismatch({
+          elements: payload(pathname, datasetRoute),
+          predictedRouteId: datasetRoute,
+          predictedRouteParamNames: ["locale", "id"],
+          predictedParams: { locale: "en", id: "y" },
+          // A parallel slot's params can ride along; they aren't compared.
+          renderedParams: { locale: "en", id: "y", tab: "info" },
+        }),
+      ).toBe(false);
+    }
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs/a/b", "route:/docs/:slug+"),
+        predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParamNames: ["slug"],
+        predictedParams: { slug: ["a", "b"] },
+        renderedParams: { slug: ["a", "b"] },
+      }),
+    ).toBe(false);
+  });
+
+  it("compares a route param a parallel slot overrides with the slot's value", () => {
+    // app/[id]/[...rest] with an active slot whose pattern also captures
+    // `id`, one segment later: for `/a/b/c` the route reads `id=a`, the slot
+    // `id=b`, and the server's X-Vinext-Params carries the slot's value.
+    const slotRoute = "route:/:id/:rest+";
+    const slotId = "slot:/@slot";
+    const slotPatternParts = [":other", ":id", ":catchAll+"];
+    const slotParamNames = ["other", "id", "catchAll"];
+    const routeManifest = manifest(
+      [
+        route({
+          id: slotRoute,
+          isDynamic: true,
+          paramNames: ["id", "rest"],
+          pattern: "/:id/:rest+",
+          patternParts: [":id", ":rest+"],
+          slotIds: [slotId],
+        }),
+      ],
+      [
+        {
+          defaultId: null,
+          id: `${slotRoute}::${slotId}`,
+          ownerLayoutId: "layout:/",
+          routeId: slotRoute,
+          routeSegments: ["[other]", "[id]", "[...catchAll]"],
+          slotId,
+          slotParamNames,
+          slotPatternParts,
+          state: "active",
+        },
+      ],
+    );
+    const serverRoute = {
+      params: ["id", "rest"],
+      slots: { [slotId]: { page: { default: () => null }, slotParamNames, slotPatternParts } },
+    };
+    const predictedParams = resolveOptimisticNavigationParamsForHref({
+      basePath: "",
+      href: "/a/b/c",
+      routeManifest,
+    });
+    if (predictedParams === null) throw new Error("expected a route match");
+    const renderedParams = resolveAppPageNavigationParams(
+      serverRoute,
+      { id: "a", rest: ["b", "c"] },
+      "/a/b/c",
+      null,
+    );
+    expect(renderedParams.id).toBe("b");
+
+    const check = (rendered: Record<string, string | string[]>) =>
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/a/b/c", slotRoute),
+        predictedRouteId: slotRoute,
+        predictedRouteParamNames: ["id", "rest"],
+        predictedParams,
+        renderedParams: rendered,
+      });
+    expect(check(renderedParams)).toBe(false);
+    // A rewrite to `/a/z/c` still changes the slot's `id`.
+    expect(
+      check(
+        resolveAppPageNavigationParams(serverRoute, { id: "a", rest: ["z", "c"] }, "/a/z/c", null),
+      ),
+    ).toBe(true);
+  });
+
+  it("says nothing about what the payload doesn't name", () => {
+    // No matched route: only the params are compared.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/accounts/datasets/y", null),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "accounts", id: "y" },
+        renderedParams: null,
+      }),
+    ).toBe(false);
+    // No params header: only the route is compared.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "xx", id: "y" },
+        renderedParams: null,
+      }),
+    ).toBe(false);
   });
 });
 

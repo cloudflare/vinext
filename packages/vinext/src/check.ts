@@ -219,6 +219,9 @@ const IMPORT_SUPPORT: Record<string, { status: Status; detail?: string }> = {
 
 // ── Config support map ─────────────────────────────────────────────────────
 
+const ADAPTER_PATH_DETAIL =
+  "ignored; Next.js Deployment Adapters don't run under vinext (modifyConfig and onBuildComplete are never called). Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets";
+
 const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   basePath: { status: "supported" },
   trailingSlash: { status: "supported" },
@@ -275,6 +278,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   cacheHandlers: {
     status: "unsupported",
     detail: "ignored; configure cache adapters with vinext({ cache }) in vite.config",
+  },
+  adapterPath: { status: "unsupported", detail: ADAPTER_PATH_DETAIL },
+  "experimental.adapterPath": {
+    status: "unsupported",
+    detail: `legacy alias of adapterPath; ${ADAPTER_PATH_DETAIL}`,
   },
   cacheLife: { status: "supported" },
   "experimental.cacheLife": {
@@ -537,6 +545,7 @@ function readGitignoreRule(dir: string): GitignoreRule | undefined {
   try {
     stat = fs.lstatSync(gitignore);
   } catch {
+    // No .gitignore in this directory.
     return;
   }
   if (!stat.isFile()) return;
@@ -1292,9 +1301,22 @@ function readPageExtensions(root: string): { exts: string[]; unresolved: boolean
  * Analyze next.config.js/mjs/ts for supported and unsupported options.
  */
 export function analyzeConfig(root: string): CheckItem[] {
+  // Next.js reads NEXT_ADAPTER_PATH as the default for `adapterPath`, with or
+  // without a config file (config-shared.ts defaultConfig).
+  const envItems: CheckItem[] = process.env.NEXT_ADAPTER_PATH
+    ? [
+        {
+          name: "NEXT_ADAPTER_PATH",
+          status: "unsupported",
+          detail: `environment variable is set (the default for adapterPath); ${ADAPTER_PATH_DETAIL}`,
+        },
+      ]
+    : [];
+
   const configPath = findNextConfigPath(root);
   if (!configPath) {
     return [
+      ...envItems,
       {
         name: "next.config",
         status: "supported",
@@ -1307,7 +1329,7 @@ export function analyzeConfig(root: string): CheckItem[] {
   // object. This is exact: a mention of an option name in a comment or string
   // value is not a property key, so it is never reported.
   const present = collectConfigKeys(fs.readFileSync(configPath, "utf-8"));
-  const items: CheckItem[] = [];
+  const items: CheckItem[] = [...envItems];
 
   // Top-level options: any CONFIG_SUPPORT key without a dot that is present
   // on the config object.

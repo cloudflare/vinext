@@ -2210,6 +2210,49 @@ describe("resolveNextConfig serverExternalPackages", () => {
     expect(resolved.serverExternalPackages).toEqual(["payload"]);
   });
 
+  it("reads outputFileTracingIncludes and outputFileTracingExcludes", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./node_modules/@types/node/**"], "/empty": [] },
+      outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./node_modules/@types/node/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+  });
+
+  it("lets the legacy experimental tracing keys win, as Next.js copies them over", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      experimental: {
+        outputFileTracingIncludes: { "/legacy": ["./legacy/**"] },
+        outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+      },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/legacy": ["./legacy/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+    // warnOptionHasBeenMovedOutOfExperimental in Next.js's server/config.ts.
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      "`experimental.outputFileTracingIncludes` has been moved to `outputFileTracingIncludes`. Please update your next.config.js file accordingly.",
+      "`experimental.outputFileTracingExcludes` has been moved to `outputFileTracingExcludes`. Please update your next.config.js file accordingly.",
+    ]);
+  });
+
+  it("keeps the top-level tracing keys when the legacy ones are null or undefined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      outputFileTracingExcludes: { "*": ["./excluded/**"] },
+      experimental: { outputFileTracingIncludes: undefined, outputFileTracingExcludes: null },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./top-level/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({ "*": ["./excluded/**"] });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("preserves transpilePackages for default external precedence", async () => {
     const resolved = await resolveNextConfig({
       transpilePackages: ["typescript", "shiki"],
@@ -2463,6 +2506,53 @@ describe("resolveNextConfig cachedNavigations", () => {
   });
 });
 
+describe("resolveNextConfig useCache", () => {
+  // Next.js copies cacheComponents into an unset experimental.useCache
+  // (packages/next/src/server/config.ts).
+  it("defaults experimental.useCache to cacheComponents", async () => {
+    expect((await resolveNextConfig({})).useCache).toBe(false);
+    expect((await resolveNextConfig({ cacheComponents: true })).useCache).toBe(true);
+  });
+
+  it("reads an explicit experimental.useCache and warns that it is deprecated", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await resolveNextConfig({ experimental: { useCache: true } })).useCache).toBe(true);
+      expect((await resolveNextConfig({ experimental: { useCache: false } })).useCache).toBe(false);
+      expect(warn).toHaveBeenCalledWith(
+        "`experimental.useCache` is deprecated. Please use the top-level `cacheComponents` option instead in next.config.js.",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns that experimental.useCache is not needed with cacheComponents", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const resolved = await resolveNextConfig({
+        cacheComponents: true,
+        experimental: { useCache: true },
+      });
+      expect(resolved.useCache).toBe(true);
+      expect(warn).toHaveBeenCalledWith(
+        '`experimental.useCache` is no longer needed, because `cacheComponents` already enables the `"use cache"` directive. You can remove it from next.config.js.',
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // Next.js test: test/unit/isolated/config.test.ts, "experimental.useCache config"
+  it("rejects disabling experimental.useCache with cacheComponents", async () => {
+    await expect(
+      resolveNextConfig({ cacheComponents: true, experimental: { useCache: false } }),
+    ).rejects.toThrow(
+      '`experimental.useCache` cannot be disabled when `cacheComponents` is enabled, because Cache Components relies on the `"use cache"` directive. Please remove it from next.config.js.',
+    );
+  });
+});
+
 describe("resolveNextConfig appNavFailHandling", () => {
   it("defaults experimental.appNavFailHandling to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2488,6 +2578,113 @@ describe("resolveNextConfig globalNotFound", () => {
       experimental: { globalNotFound: true },
     });
     expect(resolved.globalNotFound).toBe(true);
+  });
+});
+
+// Next.js reads `adapterPath` (moved out of `experimental`) and defaults it to
+// NEXT_ADAPTER_PATH (packages/next/src/server/config-shared.ts, server/config.ts).
+// vinext doesn't run Deployment Adapters, so it warns once and carries on.
+describe("resolveNextConfig adapterPath", () => {
+  const OLD_ENV = process.env.NEXT_ADAPTER_PATH;
+  const adapterWarning = (source: string) =>
+    `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
+    "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.";
+
+  beforeEach(() => {
+    delete process.env.NEXT_ADAPTER_PATH;
+  });
+
+  afterEach(() => {
+    if (OLD_ENV !== undefined) process.env.NEXT_ADAPTER_PATH = OLD_ENV;
+    else delete process.env.NEXT_ADAPTER_PATH;
+    vi.restoreAllMocks();
+  });
+
+  it("does not warn when no adapter is configured", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await resolveNextConfig({});
+    await resolveNextConfig(null);
+    process.env.NEXT_ADAPTER_PATH = "";
+    await resolveNextConfig({ adapterPath: "", experimental: { adapterPath: undefined } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  // Runs before any adapter warning is emitted, since each warns only once per
+  // process and a wrongly chosen source would otherwise be hidden.
+  it("lets an explicit empty value override the other sources", async () => {
+    // Next.js keeps a non-nullish `adapterPath: ""` over the NEXT_ADAPTER_PATH
+    // default, copies a non-nullish `experimental.adapterPath` over the
+    // top-level key, and loads no adapter when the result is empty.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await resolveNextConfig({ adapterPath: "" });
+    await resolveNextConfig({ experimental: { adapterPath: "" } });
+    await resolveNextConfig({ adapterPath: "./other.mjs", experimental: { adapterPath: "" } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns once for adapterPath and still resolves the config", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // A nullish experimental.adapterPath falls through to the top-level key:
+    // Next.js drops null/undefined config values before applying defaults.
+    await expect(
+      resolveNextConfig({
+        adapterPath: "./my-adapter.mjs",
+        experimental: { adapterPath: null } as never,
+        basePath: "/docs",
+      }),
+    ).resolves.toMatchObject({ basePath: "/docs" });
+    await resolveNextConfig({ adapterPath: "./my-adapter.mjs" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "adapterPath"'),
+    ]);
+  });
+
+  it("warns for the legacy experimental.adapterPath", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ experimental: { adapterPath: "./my-adapter.mjs" } }),
+    ).resolves.toMatchObject({ basePath: "" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "experimental.adapterPath"'),
+    ]);
+  });
+
+  it("warns once for NEXT_ADAPTER_PATH, with or without a config file", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await expect(resolveNextConfig(null)).resolves.toMatchObject({ basePath: "" });
+    await expect(resolveNextConfig({ basePath: "/docs" })).resolves.toMatchObject({
+      basePath: "/docs",
+    });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
+  });
+
+  it("falls through a nullish adapterPath to NEXT_ADAPTER_PATH", async () => {
+    // Next.js drops null/undefined config values before applying defaults.
+    // A fresh module, so the warning already emitted above isn't deduplicated.
+    vi.resetModules();
+    const fresh = await import("../packages/vinext/src/config/next-config.js");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await fresh.resolveNextConfig({ adapterPath: null } as never);
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
   });
 });
 
@@ -2841,6 +3038,7 @@ describe("detectNextIntlConfig", () => {
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
@@ -2865,6 +3063,8 @@ describe("detectNextIntlConfig", () => {
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       hashSalt: "",

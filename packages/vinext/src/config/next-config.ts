@@ -457,6 +457,13 @@ export type NextConfig = {
    * `experimental.serverComponentsExternalPackages`).
    */
   serverExternalPackages?: string[];
+  /**
+   * Extra files to ship with the server output, as globs relative to the
+   * project root, keyed by route glob.
+   */
+  outputFileTracingIncludes?: Record<string, string[]>;
+  /** Files to leave out of the server output, keyed by route glob. */
+  outputFileTracingExcludes?: Record<string, string[]>;
   /** Webpack config (ignored — we use Vite) */
   webpack?: unknown;
   /**
@@ -494,6 +501,11 @@ export type NextConfig = {
     prefetchInlining?: boolean | { maxBundleSize?: number; maxSize?: number };
     /** Header names forwarded by Pages Router `res.revalidate()` internal requests. */
     allowedRevalidateHeaderKeys?: string[];
+    /**
+     * Enables `"use cache"`. Defaults to the `cacheComponents` value.
+     * Deprecated in Next.js in favour of `cacheComponents`.
+     */
+    useCache?: boolean;
     [key: string]: unknown;
   };
   /**
@@ -585,6 +597,12 @@ export type ResolvedNextConfig = {
    * navigation responses. Requires `cacheComponents`.
    */
   cachedNavigations: boolean;
+  /**
+   * `experimental.useCache`, defaulting to `cacheComponents` as Next.js does.
+   * With `cacheComponents` off, it makes App Router entries reject the
+   * `runtime` route segment config.
+   */
+  useCache: boolean;
   appNavFailHandling: boolean;
   /**
    * Enables the experimental App Router gesture transition API:
@@ -648,6 +666,14 @@ export type ResolvedNextConfig = {
    * `experimental.serverComponentsExternalPackages` in next.config.
    */
   serverExternalPackages: string[];
+  /**
+   * `outputFileTracingIncludes` (or its legacy `experimental` key): globs
+   * relative to the project root, keyed by route glob, of files a server
+   * output (Nitro, `output: "standalone"`) ships beyond the traced ones.
+   */
+  outputFileTracingIncludes: Record<string, string[]>;
+  /** `outputFileTracingExcludes`: globs of files a server output leaves out. */
+  outputFileTracingExcludes: Record<string, string[]>;
   /** Enable sourcemaps for prerender error stack traces. Defaults to true. */
   enablePrerenderSourceMaps: boolean;
   /**
@@ -1111,6 +1137,37 @@ function warnConfigOnce(message: string): void {
   console.warn(message);
 }
 
+/**
+ * Warn that a Next.js Deployment Adapter is configured but won't run.
+ * Like Next.js, the first non-nullish source wins, even an empty string:
+ * `experimental.adapterPath` (copied over the top-level key), then
+ * `adapterPath`, then the `NEXT_ADAPTER_PATH` default, with or without a
+ * config file (server/config.ts assignDefaults and
+ * warnOptionHasBeenMovedOutOfExperimental, config-shared.ts defaultConfig).
+ * An adapter loads only when the result is truthy (`if (config.adapterPath)`
+ * in applyModifyConfig). vinext has no adapter API, so its hooks never run.
+ */
+function warnUnsupportedAdapterPath(config: NextConfig | null): void {
+  const experimental = readOptionalRecord(config?.experimental);
+  let source: string;
+  let value: unknown;
+  if (experimental?.adapterPath != null) {
+    source = 'next.config option "experimental.adapterPath"';
+    value = experimental.adapterPath;
+  } else if (config?.adapterPath != null) {
+    source = 'next.config option "adapterPath"';
+    value = config.adapterPath;
+  } else {
+    source = "environment variable NEXT_ADAPTER_PATH";
+    value = process.env.NEXT_ADAPTER_PATH;
+  }
+  if (!value) return;
+  warnConfigOnce(
+    `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
+      "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.",
+  );
+}
+
 function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
   const warnings = [
@@ -1141,13 +1198,41 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   }
   // Next.js drops nullish nested values before warning about a moved key.
   const experimental = readOptionalRecord(config.experimental);
-  for (const key of ["skipTrailingSlashRedirect", "cacheComponents", "cacheLife"] as const) {
+  for (const key of [
+    "skipTrailingSlashRedirect",
+    "cacheComponents",
+    "cacheLife",
+    "outputFileTracingIncludes",
+    "outputFileTracingExcludes",
+  ] as const) {
     if (experimental?.[key] != null) {
       warnConfigOnce(
         `\`experimental.${key}\` has been moved to \`${key}\`. Please update your ${configFileName} file accordingly.`,
       );
     }
   }
+}
+
+/**
+ * Resolves `experimental.useCache`, ported from Next.js's loadConfig
+ * (packages/next/src/server/config.ts): an explicit value is deprecated in
+ * favour of `cacheComponents` and can't disable `"use cache"` while
+ * `cacheComponents` is on, and an unset one takes the `cacheComponents` value.
+ */
+function resolveUseCache(value: unknown, cacheComponents: boolean, root: string): boolean {
+  if (typeof value !== "boolean") return cacheComponents;
+  const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
+  if (!value && cacheComponents) {
+    throw new Error(
+      `\`experimental.useCache\` cannot be disabled when \`cacheComponents\` is enabled, because Cache Components relies on the \`"use cache"\` directive. Please remove it from ${configFileName}.`,
+    );
+  }
+  warnConfigOnce(
+    cacheComponents
+      ? `\`experimental.useCache\` is no longer needed, because \`cacheComponents\` already enables the \`"use cache"\` directive. You can remove it from ${configFileName}.`
+      : `\`experimental.useCache\` is deprecated. Please use the top-level \`cacheComponents\` option instead in ${configFileName}.`,
+  );
+  return value;
 }
 
 export async function resolveNextConfigInput(
@@ -1584,6 +1669,16 @@ function readStringArray(value: unknown): string[] {
     : [];
 }
 
+function readGlobListRecord(value: unknown): Record<string, string[]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const result: Record<string, string[]> = {};
+  for (const [key, globs] of Object.entries(value)) {
+    const list = readStringArray(globs);
+    if (list.length > 0) result[key] = list;
+  }
+  return result;
+}
+
 /**
  * Convert lightningcss feature names from `experimental.lightningCssFeatures`
  * into a numeric bitmask consumable by the `lightningcss` `transform()` /
@@ -2008,6 +2103,7 @@ export async function resolveNextConfig(
   root: string = toSlash(process.cwd()),
   options: { dev?: boolean } = {},
 ): Promise<ResolvedNextConfig> {
+  warnUnsupportedAdapterPath(config);
   if (!config) {
     const buildId = await resolveBuildId(undefined);
     const deploymentId = resolveDeploymentId(undefined);
@@ -2026,6 +2122,7 @@ export async function resolveNextConfig(
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
@@ -2052,6 +2149,8 @@ export async function resolveNextConfig(
       reactMaxHeadersLength: DEFAULT_REACT_MAX_HEADERS_LENGTH,
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       enablePrerenderSourceMaps: true,
@@ -2231,6 +2330,7 @@ export async function resolveNextConfig(
   // Next.js copies a set legacy `experimental.cacheComponents` over the
   // top-level key (warnOptionHasBeenMovedOutOfExperimental).
   const cacheComponents = (experimental?.cacheComponents ?? config.cacheComponents) === true;
+  const useCache = resolveUseCache(experimental?.useCache, cacheComponents, root);
   const expireTime =
     typeof config.expireTime === "number" ? config.expireTime : DEFAULT_EXPIRE_TIME;
   const staleTimes = resolveStaleTimes(experimental);
@@ -2311,6 +2411,16 @@ export async function resolveNextConfig(
     experimental?.serverComponentsExternalPackages,
   );
   const serverExternalPackages = topLevelServerExternalPackages ?? legacyServerComponentsExternal;
+  // Next.js moved these out of experimental in 15 and still reads the old
+  // keys, copying them over the top-level ones
+  // (warnOptionHasBeenMovedOutOfExperimental in server/config.ts).
+  // Next.js drops null and undefined values from experimental before that.
+  const outputFileTracingIncludes = readGlobListRecord(
+    experimental?.outputFileTracingIncludes ?? config.outputFileTracingIncludes,
+  );
+  const outputFileTracingExcludes = readGlobListRecord(
+    experimental?.outputFileTracingExcludes ?? config.outputFileTracingExcludes,
+  );
   const transpilePackages = readStringArray(config.transpilePackages);
   const turbopackTranspilePackages = [...transpilePackages, ...DEFAULT_TRANSPILED_PACKAGES];
 
@@ -2473,6 +2583,7 @@ export async function resolveNextConfig(
     instrumentationServerValueInjections: webpackProbe.instrumentationServerValueInjections,
     cacheComponents,
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
+    useCache,
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
     prefetchInlining,
@@ -2507,6 +2618,8 @@ export async function resolveNextConfig(
         : DEFAULT_REACT_MAX_HEADERS_LENGTH,
     htmlLimitedBots,
     serverExternalPackages,
+    outputFileTracingIncludes,
+    outputFileTracingExcludes,
     cacheHandler,
     cacheMaxMemorySize,
     enablePrerenderSourceMaps: config.enablePrerenderSourceMaps ?? true,
@@ -2988,6 +3101,8 @@ function invokeLoaderSideEffects(rules: any[], root: string): void {
           loaderFn = (loaderFn as any).default;
         }
       } catch {
+        // Best effort: a loader that fails to load outside webpack is skipped,
+        // not invoked. Env vars its top-level code set before throwing stay set.
         return;
       }
     }

@@ -6,8 +6,9 @@ Cloudflare deployment tools and runtime adapters for
 This package provides Cloudflare-specific cache and image backends for vinext:
 
 - **`kvDataAdapter()`** (`@vinext/cloudflare/cache/kv-data-adapter`) — backs the
-  data cache (`fetch`, `"use cache"`, `unstable_cache`) with a Workers KV
-  namespace.
+  data cache (`fetch`, `"use cache: remote"`, `unstable_cache`) with a Workers
+  KV namespace. As in Next.js, plain `"use cache"` stays in each isolate's
+  memory.
 - **`workersCacheCdnAdapter()`** (`@vinext/cloudflare/cache/workers-cache-cdn-adapter`) — delegates
   page-level ISR serving and revalidation to Cloudflare Workers Cache through
   an automatically generated cache-enabled response entrypoint.

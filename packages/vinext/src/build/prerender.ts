@@ -154,7 +154,7 @@ class InvalidStaticParamsError extends Error {}
 // Refs cloudflare/vinext#1982
 function parsePrerenderEndpointError(text: string): string {
   try {
-    const parsed = JSON.parse(text) as { error?: unknown };
+    const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === "object" && "error" in parsed) {
       return typeof parsed.error === "string" && parsed.error.length > 0
         ? parsed.error
@@ -1460,6 +1460,7 @@ export async function prerenderPages({
       writePrerenderIndex(results, manifestDir, {
         buildId: config.buildId,
         trailingSlash: config.trailingSlash,
+        i18nDomains: config.i18n?.domains?.map(({ domain }) => domain),
       });
 
     return { routes: results };
@@ -2391,6 +2392,7 @@ export async function prerenderApp({
       writePrerenderIndex(results, manifestDir, {
         buildId: config.buildId,
         trailingSlash: config.trailingSlash,
+        i18nDomains: config.i18n?.domains?.map(({ domain }) => domain),
       });
 
     return {
@@ -2437,11 +2439,8 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
   if (!value) return null;
 
   try {
-    const parsed = JSON.parse(value) as {
-      expire?: unknown;
-      revalidate?: unknown;
-      stale?: unknown;
-    };
+    const parsed: unknown = JSON.parse(value);
+    if (!isUnknownRecord(parsed)) return null;
     const cacheLife: PrerenderCacheLife = {};
     if (typeof parsed.revalidate === "number" && Number.isFinite(parsed.revalidate)) {
       cacheLife.revalidate = parsed.revalidate;
@@ -2522,9 +2521,9 @@ function parseCacheControlSeconds(cacheControl: string, directive: string): numb
 export function writePrerenderIndex(
   routes: PrerenderRouteResult[],
   outDir: string,
-  options?: { buildId?: string; trailingSlash?: boolean },
+  options?: { buildId?: string; trailingSlash?: boolean; i18nDomains?: string[] },
 ): void {
-  const { buildId, trailingSlash } = options ?? {};
+  const { buildId, trailingSlash, i18nDomains } = options ?? {};
   // Produce a stripped-down version for the index (omit outputFiles detail)
   const indexRoutes = routes.map((r) => {
     if (r.status === "rendered") {
@@ -2555,6 +2554,9 @@ export function writePrerenderIndex(
   const index = {
     ...(buildId ? { buildId } : {}),
     ...(typeof trailingSlash === "boolean" ? { trailingSlash } : {}),
+    // The hosts a localized Pages route is also served under, as the build's
+    // config resolved them; the Node server reads its prerendered pages by them.
+    ...(i18nDomains && i18nDomains.length > 0 ? { i18nDomains } : {}),
     routes: indexRoutes,
     pregeneratedConcretePaths: buildPregeneratedConcretePathTable({ routes: indexRoutes }),
   };

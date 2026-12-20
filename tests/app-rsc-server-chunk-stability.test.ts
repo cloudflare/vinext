@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder, type PluginOption } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-stable-server-chunks");
 // app-basic links `vinext` itself, which the multi-stage entries import.
@@ -78,7 +78,7 @@ function compareBuilds(first: Map<string, string>, second: Map<string, string>) 
 describe("server chunk names across identical builds", () => {
   const fixtureDirs: string[] = [];
   afterAll(() => {
-    for (const dir of fixtureDirs) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of fixtureDirs) removeIsolatedFixtureSync(dir);
   });
 
   async function isolatedFixture(filter?: (src: string) => boolean): Promise<string> {

@@ -88,10 +88,18 @@ export type ISRCacheEntry = {
  * { value, isStale: true, isExpired: true } for entries that must be retained
  * as regeneration input but not served, or null for cache misses.
  */
-export async function isrGet(key: string): Promise<ISRCacheEntry | null> {
+/**
+ * `ctx.autoExport` marks the lookup of an automatically static Pages route's
+ * prerendered HTML.
+ */
+export async function isrGet(
+  key: string,
+  ctx?: { autoExport?: boolean },
+): Promise<ISRCacheEntry | null> {
   // Page-level reads go through the CDN cache adapter. The default adapter
   // reads the data cache; an edge adapter may return null so the CDN serves.
-  const result = await getCdnCacheAdapter().get(key);
+  const adapter = getCdnCacheAdapter();
+  const result = await (ctx ? adapter.get(key, ctx) : adapter.get(key));
   if (!result) return null;
   const isExpired = result.cacheState === "expired";
 
@@ -419,6 +427,15 @@ function buildCacheKey(prefix: string, pathname: string, suffix?: string): strin
 export function isrCacheKey(router: string, pathname: string, buildId?: string): string {
   const prefix = buildId ? `${router}:${buildId}` : router;
   return buildCacheKey(prefix, pathname);
+}
+
+/**
+ * The i18n part of a Pages ISR key: the locale, or the domain and the locale
+ * for a request on an `i18n.domains` host. A domain can serve prefixed locales
+ * as well as its default locale, so both dimensions are kept.
+ */
+export function pagesI18nCacheVariant(locale: string | undefined, domain?: string): string {
+  return domain ? JSON.stringify([domain.toLowerCase(), locale]) : `locale:${String(locale)}`;
 }
 
 /** Build and request time share the same locale-stripped Pages pathname identity. */

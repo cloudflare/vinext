@@ -1,13 +1,28 @@
-import { describe, it, expect } from "vite-plus/test";
+import { describe, it, expect, vi } from "vite-plus/test";
 import { createLogger, createServer, type ViteDevServer } from "vite-plus";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import fsPromises, {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
+import {
+  createIsolatedFixture,
+  PAGES_FIXTURE_DIR,
+  startFixtureServer,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const EMPTY_PAGE = "export default function Page() { return null; }\n";
 const EMPTY_LAYOUT = "export default function Layout({ children }: any) { return children; }\n";
@@ -684,4 +699,89 @@ describe("generateRouteTypes", () => {
       }
     });
   });
+});
+
+describe("dev route type generation on server close", () => {
+  // The dev server starts route type generation in the background. Once
+  // server.close() resolves it must have finished writing into the project,
+  // or removing the project right afterwards races it and fails with
+  // ENOTEMPTY when `.next/types` is recreated mid-removal.
+  it("waits for in-flight route type generation before server.close() resolves", async () => {
+    const tmpDir = await createIsolatedFixture(PAGES_FIXTURE_DIR, "vinext-close-typegen-");
+    const typesDir = toSlash(path.join(tmpDir, ".next", "types"));
+    const originalMkdir = fsPromises.mkdir.bind(fsPromises);
+    const originalWriteFile = fsPromises.writeFile.bind(fsPromises);
+    let markEntered!: () => void;
+    const entered = new Promise<void>((resolve) => (markEntered = resolve));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const events: string[] = [];
+    let pendingWrites = 0;
+
+    // Hold route type generation at its `mkdir(.next/types)` until released,
+    // so it is deterministically still in flight when close() starts.
+    const mkdirSpy = vi.spyOn(fsPromises, "mkdir").mockImplementation((async (
+      target: Parameters<typeof fsPromises.mkdir>[0],
+      options?: Parameters<typeof fsPromises.mkdir>[1],
+    ) => {
+      if (toSlash(String(target)) !== typesDir) return originalMkdir(target, options);
+      pendingWrites++;
+      try {
+        markEntered();
+        await released;
+        return await originalMkdir(target, options);
+      } finally {
+        pendingWrites--;
+      }
+    }) as typeof fsPromises.mkdir);
+    const writeFileSpy = vi.spyOn(fsPromises, "writeFile").mockImplementation((async (
+      ...args: Parameters<typeof fsPromises.writeFile>
+    ) => {
+      const target = typeof args[0] === "string" ? toSlash(args[0]) : null;
+      const inProject = target?.startsWith(`${toSlash(tmpDir)}/`) ?? false;
+      if (inProject) pendingWrites++;
+      try {
+        return await originalWriteFile(...args);
+      } finally {
+        if (inProject) {
+          pendingWrites--;
+          events.push(`write ${path.basename(target!)}`);
+        }
+      }
+    }) as typeof fsPromises.writeFile);
+
+    try {
+      await rm(path.join(tmpDir, ".next"), { recursive: true, force: true });
+      const { server } = await startFixtureServer(tmpDir, { appDir: null, listen: false });
+      await entered;
+
+      const closed = server.close().then(() => {
+        events.push("closed");
+        return "closed" as const;
+      });
+      // Without waiting for the blocked generation, close() resolves on its own.
+      const outcome = await Promise.race([
+        closed,
+        new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 1_000)),
+      ]);
+      expect(outcome).toBe("pending");
+
+      release();
+      await closed;
+      expect(pendingWrites).toBe(0);
+      expect(events.at(-1)).toBe("closed");
+      expect(events).toContain("write routes.d.ts");
+
+      // No retries: a write still in flight makes this fail with ENOTEMPTY.
+      await rm(tmpDir, { recursive: true });
+      expect(existsSync(tmpDir)).toBe(false);
+    } finally {
+      release();
+      mkdirSpy.mockRestore();
+      writeFileSpy.mockRestore();
+      // Only the cleanup retries: a released generation may still be writing
+      // when an assertion above has failed.
+      await removeIsolatedFixture(tmpDir);
+    }
+  }, 30_000);
 });

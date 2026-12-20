@@ -251,24 +251,26 @@ test("custom _error uses its 404 snapshot without reusing it for server errors",
   expect(await failure.text()).toContain('id="render-source">runtime</p>');
 });
 
-// Domain contexts can change defaultLocale and generated links even for the
-// same locale. Generic build snapshots must not be aliased across domains.
-test("i18n domains render their own context instead of a locale-only snapshot", async ({
-  request,
-}) => {
+// Next.js keys a Pages ISR entry by locale and path only
+// (`/${locale}${resolvedPathname}` in server/route-modules/pages/pages-handler.ts),
+// so `next start` serves the one `<locale>/<path>.html` build output on every
+// `i18n.domains` host, whatever that domain's defaultLocale.
+test("i18n domains are served the locale's build snapshot", async ({ request }) => {
   test.skip(deployed, "workers.dev routing cannot receive the configured i18n domain hosts");
-  for (const [host, defaultLocale] of [
-    ["en.example", "en"],
-    ["fr.example", "fr"],
+  for (const [host, pathname, locale] of [
+    ["en.example", "/en/", "en"],
+    ["fr.example", "/en/", "en"],
+    ["fr.example", "/", "fr"],
   ]) {
     // Request the trailing-slash URL directly: Playwright resets Host to the
     // redirect target when it follows the `/en` -> `/en/` redirect.
-    const response = await request.get(`${i18nBaseURL}/en/`, { headers: { Host: host } });
+    const response = await request.get(`${i18nBaseURL}${pathname}`, { headers: { Host: host } });
     expect(response.status()).toBe(200);
-    expect(response.headers()["x-vinext-cache"]).not.toBe("HIT");
+    expect(response.headers()["x-vinext-cache"]).toBe("HIT");
     const html = await response.text();
-    expect(html).toContain('id="locale">en</p>');
-    expect(html).toContain(`id="default-locale">${defaultLocale}</p>`);
+    expect(html).toContain(`id="locale">${locale}</p>`);
+    // Rendered at build time, with the build config's defaultLocale.
+    expect(html).toContain('id="default-locale">en</p>');
   }
 });
 
