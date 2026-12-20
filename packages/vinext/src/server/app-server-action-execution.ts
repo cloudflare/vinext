@@ -288,6 +288,11 @@ export type HandleProgressiveServerActionRequestOptions = {
   getAndClearPendingCookies: () => string[];
   getDraftModeCookieHeader: () => string | null | undefined;
   forwardAction?: (actionId: string) => Promise<Response | null>;
+  /**
+   * plugin-rsc's action loader, given when there is no action-owner manifest
+   * (dev), so each action field's availability is checked before decoding.
+   */
+  loadServerAction?: (actionId: string) => Promise<unknown>;
   /** Whether these Server Actions belong to the current route. */
   validateActionReferences: (actionIds: readonly string[]) => boolean;
   /**
@@ -909,6 +914,28 @@ function normalizeDevServerReferenceId(id: string): string {
   return (cacheTag === -1 ? moduleId : moduleId.slice(0, cacheTag)) + id.slice(exportSeparator);
 }
 
+/**
+ * Whether `actionId` loads to a registered Server Action, as the fetch path
+ * checks before running one. False for an id plugin-rsc can't find.
+ */
+async function isServerActionAvailable(
+  actionId: string,
+  loadServerAction: (actionId: string) => Promise<unknown>,
+): Promise<boolean> {
+  let action: unknown;
+  try {
+    action = await loadOutsideRequestScopes(() => loadServerAction(actionId));
+  } catch (error) {
+    if (isServerActionNotFoundError(error, actionId)) return false;
+    throw error;
+  }
+  return (
+    isAppServerActionFunction(action) &&
+    (!requiresRegisteredServerReferenceMatch(actionId) ||
+      matchesRegisteredServerReference(action, actionId))
+  );
+}
+
 function requiresRegisteredServerReferenceMatch(actionId: string): boolean {
   const exportSeparator = actionId.indexOf("#");
   if (exportSeparator === -1) return true;
@@ -1286,6 +1313,19 @@ export async function handleProgressiveServerActionRequest(
         clearRequestContext: options.clearRequestContext,
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
+    }
+    if (options.loadServerAction) {
+      // Without an action-owner manifest (dev), every action field is checked
+      // the way the fetch path checks its id: by loading it. React's
+      // decodeAction() loads each of them anyway.
+      for (const fieldActionId of new Set(actionIds)) {
+        if (!(await isServerActionAvailable(fieldActionId, options.loadServerAction))) {
+          return createActionNotFoundResponse(fieldActionId, {
+            clearRequestContext: options.clearRequestContext,
+            getAndClearPendingCookies: options.getAndClearPendingCookies,
+          });
+        }
+      }
     }
 
     const serverManifest = createRouteServerManifest(

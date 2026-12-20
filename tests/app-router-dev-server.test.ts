@@ -2779,15 +2779,10 @@ describe("App Router integration", () => {
         headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
         body: form,
       });
-      // The hoisted name is no longer exported, so React's decodeAction fails
-      // to resolve it. Like Next.js for an unknown progressive action, that
-      // surfaces as a 500 rather than running anything.
-      if (actionId.endsWith("#$$hoist_0_readInlineRecord")) {
-        expect(formAction.status).toBe(500);
-      } else {
-        expect(formAction.status).toBe(409);
-        expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
-      }
+      // Including the hoisted name, which its module no longer exports: like
+      // Next.js' areAllActionIdsValid(), the id is checked before decoding.
+      expect(formAction.status).toBe(409);
+      expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await formAction.text()).not.toContain(secret);
     }
   });
@@ -2872,6 +2867,23 @@ describe("App Router integration", () => {
       expect(await res.text()).toBe(
         status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
       );
+    });
+
+    // Next.js' areAllActionIdsValid() checks every action field, not only the
+    // last one, which React's decodeAction() runs.
+    it("rejects an MPA form whose earlier action field is unavailable", async () => {
+      const form = new FormData();
+      form.append(`$ACTION_ID_${unavailableActionId}`, "");
+      form.append("$ACTION_ID_/app/actions/actions.ts#redirectAction", "");
+      const res = await fetch(`${baseUrl}/about`, {
+        method: "POST",
+        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
+        body: form,
+        redirect: "manual",
+      });
+      expect(res.status).toBe(409);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(await res.text()).toBe("Server Action unavailable.");
     });
 
     it.each([
