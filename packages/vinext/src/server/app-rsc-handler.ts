@@ -2671,6 +2671,25 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   ): Promise<Response | null> => {
     if (!filesystemRouteEligible || !isPostRequest || !actionId) return null;
     if (routeMatch && isAppRouteHandlerRoute(routeMatch.route)) return null;
+    // Next.js doesn't support URL-encoded fetch actions: before it looks at the
+    // action id, it answers them with the root not-found page (404). An RSC
+    // request gets its page's Flight response first, as in Next.js, and an
+    // unmatched path falls through to its usual 404.
+    if (contentType === "application/x-www-form-urlencoded") {
+      if (!routeMatch || isRscRequest) return null;
+      const notFound = await options.renderNotFound({
+        isRscRequest,
+        middlewareContext,
+        request,
+        route: null,
+        scriptNonce,
+      });
+      if (notFound) return markServerActionResponse(markAppRscApplicationResponse(notFound));
+      options.clearRequestContext();
+      const headers = new Headers();
+      mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+      return markServerActionResponse(notFoundResponse({ headers }));
+    }
     if (!options.handleServerActionRequest) {
       return markServerActionResponse(
         respondServerActionNotFound(actionId, options.clearRequestContext),

@@ -2651,9 +2651,49 @@ describe("App Router integration", () => {
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    // `nonexistent-action` isn't shaped like a Server Action id: 400.
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Invalid Server Action request.");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // ("should error when POSTing a urlencoded action to a nonexistent page").
+  // Next.js doesn't support URL-encoded fetch actions and answers them with the
+  // not-found page before it classifies the action id.
+  it.each(["/non-existent-route", "/actions"])(
+    "answers a URL-encoded fetch action to %s with the not-found page",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          "next-action": "123",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "foo=bar",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+      await res.text();
+    },
+  );
+
+  // Next.js answers an RSC request before it calls the action handler, so a
+  // URL-encoded fetch action with `RSC: 1` gets its page's Flight response.
+  it("answers a URL-encoded RSC fetch action with the page's Flight response", async () => {
+    const res = await fetchRsc(baseUrl, "/actions", {
+      method: "POST",
+      headers: {
+        "next-action": "123",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: "foo=bar",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+    expect(res.headers.get("content-type")).toMatch(/^text\/x-component/);
+    await res.text();
   });
 
   it("allows server action POST without Origin header (non-fetch navigation)", async () => {
@@ -2666,7 +2706,7 @@ describe("App Router integration", () => {
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
@@ -2728,7 +2768,7 @@ describe("App Router integration", () => {
         headers: { "Content-Type": "text/plain;charset=UTF-8", "Next-Action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(fetchAction.status).toBe(404);
+      expect(fetchAction.status).toBe(409);
       expect(fetchAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await fetchAction.text()).not.toContain(secret);
 
@@ -2737,7 +2777,7 @@ describe("App Router integration", () => {
         headers: { "Content-Type": "text/plain", "x-rsc-action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(rscAction.status).toBe(404);
+      expect(rscAction.status).toBe(409);
       expect(rscAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await rscAction.text()).not.toContain(secret);
 
@@ -2749,28 +2789,22 @@ describe("App Router integration", () => {
         headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
         body: form,
       });
-      // The hoisted name is no longer exported, so React's decodeAction fails
-      // to resolve it. Like Next.js for an unknown progressive action, that
-      // surfaces as a 500 rather than running anything.
-      if (actionId.endsWith("#$$hoist_0_readInlineRecord")) {
-        expect(formAction.status).toBe(500);
-      } else {
-        expect(formAction.status).toBe(404);
-        expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
-      }
+      // Including the hoisted name, which its module no longer exports: like
+      // Next.js' areAllActionIdsValid(), the id is checked before decoding.
+      expect(formAction.status).toBe(409);
+      expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await formAction.text()).not.toContain(secret);
     }
   });
 
   it("returns action-not-found for an MPA form POST to a page with no decodable action", async () => {
-    // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
-    // ("should error when triggering an MPA action on an app with no server actions")
-    //
     // A multipart form POST to a *page* route is always a server-action
-    // attempt. When the body carries no action reference, it must surface as
-    // Next.js' 404 + x-nextjs-action-not-found rather than rendering the page.
-    // This exercises the entry-side route classification (matchRoute +
-    // __loadPage / __loadRouteHandler markers) end-to-end. See issue #1340.
+    // attempt. When the body carries no action reference, Next.js'
+    // areAllActionIdsValid() rejects it as an invalid request (400 +
+    // x-nextjs-action-not-found) rather than rendering the page. This
+    // exercises the entry-side route classification (matchRoute + __loadPage /
+    // __loadRouteHandler markers) end-to-end. See issue #1340.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
     const body = new FormData();
     body.append("test", "value");
     const res = await fetch(`${baseUrl}/about`, {
@@ -2778,9 +2812,98 @@ describe("App Router integration", () => {
       headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
       body,
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await res.text()).toBe("Invalid Server Action request.");
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // A malformed action id is a 400; a well-formed id that isn't in the current
+  // deployment is a 409. Dev ids are `<module URL>#<export>`.
+  describe("unrecognized Server Action ids", () => {
+    const unavailableActionId = "/app/actions/does-not-exist.ts#missingAction";
+    const malformedActionId = "123";
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      // plugin-rsc splits ids at every `#`, so an empty module or an extra
+      // separator can't name an action.
+      { idType: "empty-module", actionId: "#submit", status: 400 },
+      {
+        idType: "extra-separator",
+        actionId: "/app/actions/actions.ts#incrementLikes#x",
+        status: 400,
+      },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+    ])("rejects a fetch action with a $idType id", async ({ actionId, status }) => {
+      for (const request of [
+        { contentType: "text/plain;charset=UTF-8", body: "[]" as BodyInit },
+        { contentType: undefined, body: new FormData() as BodyInit },
+      ]) {
+        const res = await fetch(`${baseUrl}/about`, {
+          method: "POST",
+          headers: {
+            "Next-Action": actionId,
+            ...(request.contentType ? { "Content-Type": request.contentType } : undefined),
+          },
+          body: request.body,
+        });
+        expect(res.status).toBe(status);
+        expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+        expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+        expect(await res.text()).toBe(
+          status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+        );
+      }
+    });
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+    ])("rejects an MPA action with a $idType id", async ({ actionId, status }) => {
+      const form = new FormData();
+      form.append(`$ACTION_ID_${actionId}`, "");
+      const res = await fetch(`${baseUrl}/about`, {
+        method: "POST",
+        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
+        body: form,
+      });
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+      expect(await res.text()).toBe(
+        status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+      );
+    });
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      // The module exists, but doesn't export the named action.
+      {
+        idType: "missing-export",
+        actionId: "/app/actions/actions.ts#missingAction",
+        status: 409,
+      },
+    ])("rejects a bound MPA action with a $idType id", async ({ actionId, status }) => {
+      const form = new FormData();
+      form.append("$ACTION_REF_1", "");
+      form.append("$ACTION_1:0", JSON.stringify({ id: actionId, bound: "$@1" }));
+      form.append("$ACTION_1:1", "[]");
+      const res = await fetch(`${baseUrl}/about`, {
+        method: "POST",
+        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
+        body: form,
+      });
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(await res.text()).toBe(
+        status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+      );
+    });
   });
 
   // Next.js only runs Server Action handling for App pages, so a Route
@@ -2844,7 +2967,7 @@ describe("App Router integration", () => {
     const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
-        "x-rsc-action": "nonexistent-action",
+        "x-rsc-action": "/app/actions/does-not-exist.ts#staleAction",
         Origin: baseUrl,
         Host: new URL(baseUrl).host,
       },
@@ -2852,9 +2975,9 @@ describe("App Router integration", () => {
       signal: AbortSignal.timeout(5_000),
     });
 
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(409);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Server Action unavailable.");
   });
 
   it("blocks server action POST with Origin 'null' (CSRF via sandboxed context)", async () => {
