@@ -322,14 +322,9 @@ export function ensureAppRouteModulesLoaded<TRoute extends LazyLoadableRoute>(
 
   pushFieldLoad(loads, route as Record<string, unknown>, "page", loadPage);
   pushFieldLoad(loads, route as Record<string, unknown>, "routeHandler", loadRouteHandler);
-  // An App Route renders no layout, boundary or slot, and Next.js's App Route
-  // entry loads only the route module, so one that fails to load can't fail
-  // the handler.
-  // Ported from Next.js: packages/next/src/build/templates/app-route.ts
-  const isRouteHandlerOnly = !loadPage && route.page == null && loadRouteHandler != null;
-  if (!isRouteHandlerOnly) pushRouteSegmentLoads(loads, route);
+  pushRouteSegmentLoads(loads, route);
 
-  for (const slot of isRouteHandlerOnly ? [] : Object.values(route.slots ?? {})) {
+  for (const slot of Object.values(route.slots ?? {})) {
     pushFieldLoad(loads, slot as Record<string, unknown>, "page", slot.__loadPage);
     pushFieldLoad(loads, slot as Record<string, unknown>, "default", slot.__loadDefault);
     pushFieldLoad(loads, slot as Record<string, unknown>, "layout", slot.__loadLayout);

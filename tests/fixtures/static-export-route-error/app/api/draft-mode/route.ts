@@ -1,7 +1,7 @@
 import { draftMode } from "next/headers";
 
-// Next.js's draftMode().enable() throws DynamicServerError during a build
-// prerender, even under force-static, so the export writes nothing for it.
+// Next.js runs every exported handler with `dynamic = "error"`, even a
+// force-static one, so draftMode().enable() fails the export.
 export const dynamic = "force-static";
 
 export async function GET() {

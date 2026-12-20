@@ -1,6 +1,6 @@
 // Reads request data only on a pull after more than the 16 MiB a response
 // completion buffers, so the read happens after GET returned. Next.js's
-// export reads the whole body before it decides, and writes nothing for it.
+// export reads the whole body, so the read fails the export.
 export const revalidate = false;
 
 const PREFIX_BYTES = 16 * 1024 * 1024 + 1;

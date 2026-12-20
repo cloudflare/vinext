@@ -902,6 +902,56 @@ export function classifyAppRouteHandler(filePath: string): {
   };
 }
 
+/**
+ * Why Next.js fails a static export for this Route Handler's config, or null.
+ * Under `output: "export"`, Next.js rejects `dynamic = "force-dynamic"`, and a
+ * handler with GET that doesn't opt into static generation. Only a config the
+ * build reads for certain fails: a `dynamic` or `revalidate` it can't read, or
+ * an `export *`, keeps the handler out of the export instead.
+ *
+ * Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+ * (_onUserlandLoaded) and helpers/is-static-gen-enabled.ts
+ */
+export function getStaticExportRouteHandlerConfigError(
+  filePath: string,
+  pathname: string,
+): string | null {
+  let code: string;
+  try {
+    code = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  const program = parseRouteModule(code);
+  if (!program) return null;
+
+  const dynamicInitializer = findExportedConstInitializerInProgram(program, "dynamic");
+  const dynamicValue = extractStringFromConstInitializer(dynamicInitializer);
+  if (dynamicValue === "force-dynamic") {
+    return `export const dynamic = "force-dynamic" on page "${pathname}" cannot be used with "output: export". See more info here: https://nextjs.org/docs/advanced-features/static-html-export`;
+  }
+
+  if (!hasRuntimeExportedNameInProgram(program, "GET")) return null;
+  if (hasRuntimeExportAllInProgram(program)) return null;
+  if (hasRuntimeExportedNameInProgram(program, "generateStaticParams")) return null;
+  if (hasRuntimeExportedNameInProgram(program, "dynamic")) {
+    // A `dynamic` the build can't read may be "force-static" or "error".
+    const dynamicExpression =
+      dynamicInitializer === null ? null : unwrapStaticExpression(dynamicInitializer);
+    const isUndefined =
+      dynamicExpression?.type === "Identifier" && dynamicExpression.name === "undefined";
+    if (dynamicValue === null && !isUndefined) return null;
+    if (dynamicValue === "force-static" || dynamicValue === "error") return null;
+  }
+  if (hasRuntimeExportedNameInProgram(program, "revalidate")) {
+    const revalidateInitializer = findExportedConstInitializerInProgram(program, "revalidate");
+    const revalidateValue =
+      revalidateInitializer === null ? null : extractStaticNumberValue(revalidateInitializer);
+    if (typeof revalidateValue !== "number" || revalidateValue > 0) return null;
+  }
+  return `export const dynamic = "force-static"/export const revalidate not configured on route "${pathname}" with "output: export". See more info here: https://nextjs.org/docs/advanced-features/static-html-export`;
+}
+
 // ─── Row building ─────────────────────────────────────────────────────────────
 
 /**
