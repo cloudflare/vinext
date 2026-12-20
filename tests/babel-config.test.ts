@@ -16,6 +16,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { toSlash } from "pathslash";
 import { createServer, resolveConfig, type ResolvedConfig } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import { checkConventions } from "../packages/vinext/src/check.js";
@@ -544,6 +545,31 @@ describe("project Babel config", () => {
       ]),
     ).rejects.toThrow(/Invalid prefetch value "later-prefetch-value" on "\/"/);
   }, 120_000);
+
+  it("makes the Babel config a watch file of each worker bundle", async () => {
+    // Vite reuses a worker bundle in build --watch until one of its watch
+    // files changes, so the config has to be one of them.
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    (plugin.configResolved as (config: ResolvedConfig) => void)({
+      root: OPTIONS_FIXTURE,
+      command: "build",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const worker = plugin.api!.createWorkerPlugin().transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const watchFiles: string[] = [];
+    const file = path.join(OPTIONS_FIXTURE, "src/target.js");
+    const result = await worker.handler.call(
+      { addWatchFile: (watched: string) => watchFiles.push(watched) },
+      fs.readFileSync(file, "utf-8"),
+      file,
+    );
+    expect(result?.code).toContain('const target = "web"');
+    expect(watchFiles).toEqual([`${toSlash(OPTIONS_FIXTURE)}/.babelrc`]);
+  });
 
   it("compiles a production worker bundle with the Babel config", async () => {
     // Vite bundles each worker with its own plugin container (worker.plugins),

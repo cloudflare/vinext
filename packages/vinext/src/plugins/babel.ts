@@ -384,6 +384,9 @@ export function createBabelConfigPlugin(
             if (!configFile) return null;
             const filename = toSlash(stripViteModuleQuery(id));
             if (!isEligible(filename)) return null;
+            // Vite reuses a worker bundle in build --watch until one of its
+            // watch files changes.
+            this.addWatchFile(configFile);
             // Workers run in the browser.
             return transformWithBabel(code, filename, "web");
           },
