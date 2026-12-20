@@ -17,6 +17,7 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/pages-cjs-dependency-linked/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/
+!tests/fixtures/app-foreign-typescript/node_modules/
 dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**

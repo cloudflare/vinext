@@ -641,6 +641,8 @@ export type ResolvedNextConfig = {
   transpilePackages: string[];
   /** Packages treated as application code by Turbopack's foreign-code condition. */
   turbopackTranspilePackages: string[];
+  /** Globs of `turbopack.rules` (and `experimental.turbo.rules`). */
+  turbopackRuleGlobs: string[];
   /** Inline app CSS into production HTML (from experimental.inlineCss). */
   inlineCss: boolean;
   /** Whether `experimental.nextScriptWorkers` (Partytown for next/script) is on. */
@@ -2140,6 +2142,7 @@ export async function resolveNextConfig(
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: [...DEFAULT_TRANSPILED_PACKAGES],
+      turbopackRuleGlobs: [],
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
@@ -2502,6 +2505,10 @@ export async function resolveNextConfig(
     : Array.isArray(experimentalTurbo?.resolveExtensions)
       ? readStringArray(experimentalTurbo.resolveExtensions)
       : null;
+  const turbopackRuleGlobs = [
+    ...Object.keys(readOptionalRecord(turbopack?.rules) ?? {}),
+    ...Object.keys(readOptionalRecord(experimentalTurbo?.rules) ?? {}),
+  ];
 
   const buildId = await resolveBuildId(config.generateBuildId);
   const deploymentId = resolveDeploymentId(config.deploymentId);
@@ -2606,6 +2613,7 @@ export async function resolveNextConfig(
     optimizePackageImports,
     transpilePackages,
     turbopackTranspilePackages,
+    turbopackRuleGlobs,
     inlineCss,
     nextScriptWorkers,
     globalNotFound,
