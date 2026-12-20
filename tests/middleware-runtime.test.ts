@@ -1450,6 +1450,40 @@ describe("middleware on a loopback host", () => {
     expect((await rewriteTo(sameHost, true)).rewriteUrl).toBe("/target");
   });
 
+  // Next.js's adapter formats a redirect or rewrite destination on the
+  // request's host as a NextURL, naming a loopback host `localhost`, and a
+  // data request's soft redirect always:
+  // packages/next/src/server/web/adapter.ts
+  it("names a loopback destination localhost as a NextURL does", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const run = (
+      respond: () => Response,
+      extra: { isDataRequest?: boolean; skipProxyUrlNormalize?: boolean } = {},
+    ) =>
+      executeMiddleware({
+        isProxy: false,
+        module: { default: respond },
+        request: new Request("http://127.0.0.1:39063/start"),
+        ...extra,
+      });
+
+    const otherProtocol = () => NextResponse.redirect("https://127.0.0.1:39063/x");
+    expect((await run(otherProtocol)).redirectUrl).toBe("https://localhost:39063/x");
+
+    const otherPort = () => NextResponse.redirect("http://127.0.0.1:4000/x");
+    expect((await run(otherPort)).redirectUrl).toBe("http://127.0.0.1:4000/x");
+    for (const skipProxyUrlNormalize of [false, true]) {
+      const data = await run(otherPort, { isDataRequest: true, skipProxyUrlNormalize });
+      expect(data.response?.headers.get("x-nextjs-redirect")).toBe("http://localhost:4000/x");
+    }
+
+    const rewrite = () => NextResponse.rewrite("https://127.0.0.1:39063/target");
+    expect((await run(rewrite)).rewriteUrl).toBe("https://localhost:39063/target");
+    expect((await run(rewrite, { skipProxyUrlNormalize: true })).rewriteUrl).toBe(
+      "https://127.0.0.1:39063/target",
+    );
+  });
+
   // Next.js's adapter does all of its redirect Location normalization inside
   // `if (!skipProxyUrlNormalize)`, so `trailingSlash` does not re-slash a kept
   // Location. A data request's soft redirect is still formatted by NextURL.
