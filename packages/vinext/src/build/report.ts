@@ -232,7 +232,8 @@ function hasRuntimeExportedNameInProgram(program: Program, name: string): boolea
 
 /**
  * Whether the module exports `name` with a value that may be a function: not
- * `export const <name> = <literal>` or `= undefined`. Next.js checks
+ * `export const <name> =` a literal, a template, an object or array literal,
+ * or `undefined`. Next.js checks
  * `typeof mod.generateStaticParams == "function"`.
  */
 function exportsPossibleFunctionInProgram(program: Program, name: string): boolean {
@@ -242,6 +243,9 @@ function exportsPossibleFunctionInProgram(program: Program, name: string): boole
   const expression = unwrapStaticExpression(initializer);
   return !(
     expression.type === "Literal" ||
+    expression.type === "TemplateLiteral" ||
+    expression.type === "ObjectExpression" ||
+    expression.type === "ArrayExpression" ||
     (expression.type === "Identifier" && expression.name === "undefined")
   );
 }

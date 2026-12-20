@@ -177,6 +177,8 @@ describe("static export: Route Handlers", () => {
     "/api/stream-redirect",
     // Uses a "use cache" function with cacheLife({ revalidate: 0 }).
     "/api/cache-life-zero",
+    // force-static with a route-level revalidate = 0.
+    "/api/force-static-revalidate-zero",
   ])("writes no file for %s, which is dynamic", async (route) => {
     await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
@@ -274,11 +276,12 @@ describe("static export: a Route Handler config Next.js rejects", () => {
       );
     }
     // No static config, revalidate = 0, which isn't one, and a
-    // generateStaticParams that isn't a function.
+    // generateStaticParams that isn't a function (undefined, an object).
     for (const route of [
       "/api/unconfigured",
       "/api/revalidate-zero",
       "/api/undefined-static-params",
+      "/api/object-static-params",
     ]) {
       expect(message).toContain(
         `${route}: export const dynamic = "force-static"/export const revalidate not configured on route "${route}" with "output: export".`,
