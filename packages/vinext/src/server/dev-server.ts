@@ -1602,13 +1602,22 @@ export function createSSRHandler(
           }
 
           if (result && "notFound" in result && result.notFound) {
-            applyDevPagesCacheHeaders(
-              res,
-              isOnDemandRevalidate ? "REVALIDATED" : "HIT",
-              isDataReq
-                ? buildDevPagesTerminalCacheControl(staticPropsRevalidateSeconds, expireTime)
-                : DEV_PAGES_CACHE_CONTROL,
+            const notFoundCacheState = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
+            const terminalCacheControl = buildDevPagesTerminalCacheControl(
+              staticPropsRevalidateSeconds,
+              expireTime,
             );
+            if (isDataReq) {
+              applyDevPagesCacheHeaders(res, notFoundCacheState, terminalCacheControl);
+            } else {
+              // Next.js pages-handler.ts only fills a missing policy before
+              // `render404(..., false)`, so a response the error page's hooks
+              // end keeps it. A completed render sends the development policy.
+              res.setHeader(NEXTJS_CACHE_HEADER, notFoundCacheState);
+              if (!res.getHeader("Cache-Control")) {
+                res.setHeader("Cache-Control", terminalCacheControl);
+              }
+            }
             applyDevPagesPreviewResponse(res, requestPreview);
             if (isDataReq) {
               const deploymentId =

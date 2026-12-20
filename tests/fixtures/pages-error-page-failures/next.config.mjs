@@ -7,6 +7,10 @@ export default {
         source: "/not-found-page",
         headers: [{ key: "Cache-Control", value: "public, max-age=3600" }],
       },
+      {
+        source: "/static-not-found-page",
+        headers: [{ key: "Cache-Control", value: "public, max-age=3600" }],
+      },
     ];
   },
 };

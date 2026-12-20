@@ -128,16 +128,22 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
 
   // A notFound render goes through Next.js's pages-handler.ts
   // `render404(..., false)`, which leaves the response's policy as it is.
-  it(
-    "keeps the page's policy when an error hook ends a getServerSideProps notFound",
-    async () => {
-      const res = await fetch(`${baseUrl}/not-found-page?end-in-hook`);
-      expect(await res.text()).toBe("ended in getInitialProps");
-      expect(res.status).toBe(404);
-      expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
-    },
-    TIMEOUT,
-  );
+  // pages-handler.ts only fills a missing policy before it.
+  for (const [method, path] of [
+    ["getServerSideProps", "/not-found-page"],
+    ["getStaticProps", "/static-not-found-page"],
+  ]) {
+    it(
+      `keeps the page's policy when an error hook ends a ${method} notFound`,
+      async () => {
+        const res = await fetch(`${baseUrl}${path}?end-in-hook`);
+        expect(await res.text()).toBe("ended in getInitialProps");
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
+      },
+      TIMEOUT,
+    );
+  }
 });
 
 describe("dev Cache-Control (App Router)", () => {
