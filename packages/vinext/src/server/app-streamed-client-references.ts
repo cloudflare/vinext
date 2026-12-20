@@ -47,7 +47,7 @@ import {
   payloadElementKey,
   type RouteClientReferenceSet,
 } from "./app-client-reference-preloader.js";
-import { getInlineCss } from "./app-ssr-stream.js";
+import { getInlineCss, stylesheetHrefsInHtml } from "./app-ssr-stream.js";
 import { escapeHtmlAttr } from "./html.js";
 import { tagPromiseWithRequest } from "./isolate-shared-promise.js";
 import type { AssetCrossOrigin } from "./pages-client-assets.js";
@@ -70,6 +70,11 @@ export type StreamedClientReferences = {
    * stylesheets aren't linked yet, in the order `positions` gives.
    */
   unlinked: string[];
+  /**
+   * The references taken off `unlinked` before the shell's `<head>` has its
+   * stylesheets, in the order they were taken.
+   */
+  linkedBeforeHead: string[];
   linkedStylesheets: Set<string>;
   /** Each linked reference's elements (see `RouteClientReferenceSet.linkedElements`). */
   linkedElements: ReadonlyMap<string, readonly string[]>;
@@ -148,6 +153,7 @@ function linkStreamedStylesheetsBefore(render: StreamedClientReferences, id: str
       unreached.push(unlinked);
       continue;
     }
+    if (!render.headLinked) render.linkedBeforeHead.push(unlinked);
     const hrefs = referenceDeps.get(unlinked)?.css ?? [];
     for (const href of hrefs) render.linkedStylesheets.add(href);
     linkStylesheets(hrefs, render);
@@ -269,6 +275,7 @@ export function createStreamedClientReferences(
     streamed,
     positions: new Map(stylesheetOrder(route).map((id, index) => [id, index])),
     unlinked: unlinkedReferences(route, streamed),
+    linkedBeforeHead: [],
     linkedStylesheets: new Set(),
     linkedElements: linkedElements(route),
     payloadElements: new Set(),
@@ -288,6 +295,7 @@ export function resetStreamedClientReferences(
   if (!render) return;
   render.positions = new Map(stylesheetOrder(route).map((id, index) => [id, index]));
   render.unlinked = unlinkedReferences(route, render.streamed);
+  render.linkedBeforeHead = [];
   render.linkedStylesheets.clear();
   render.linkedElements = linkedElements(route);
   render.payloadElements.clear();
@@ -364,17 +372,34 @@ export function runWithStreamedClientReferences<R>(
  * of streamed and linked references after every reference it rendered. Those
  * of linked references it hasn't reached stay unlinked, for the elements that
  * reach them later (see `renderElementStylesheets`).
+ *
+ * With `headHtml`, the head the stream wrote ahead of these links, a sheet is
+ * left out only when that head links it. A reference's sheets count as linked
+ * once the render reads a reference after it, but the stream splices these
+ * links in a task after React writes its head, and a read in between only
+ * gets a late preload from React, never a head link. Trusting the count then
+ * leaves the page to reveal without those stylesheets.
  */
-export function renderStreamedStylesheets(render: StreamedClientReferences): string {
+export function renderStreamedStylesheets(
+  render: StreamedClientReferences,
+  headHtml?: string,
+): string {
   render.headLinked = true;
-  const hrefs = new Set<string>();
+  const inHead = headHtml === undefined ? null : stylesheetHrefsInHtml(headHtml);
+  const ids = inHead ? render.linkedBeforeHead : [];
+  render.linkedBeforeHead = [];
   render.unlinked = render.unlinked.filter((id) => {
     if (!isReached(render, id)) return true;
-    for (const href of referenceDeps.get(id)?.css ?? []) {
-      if (!render.linkedStylesheets.has(href)) hrefs.add(href);
-    }
+    ids.push(id);
     return false;
   });
+  if (inHead) ids.sort((a, b) => render.positions.get(a)! - render.positions.get(b)!);
+  const hrefs = new Set<string>();
+  for (const id of ids) {
+    for (const href of referenceDeps.get(id)?.css ?? []) {
+      if (inHead ? !inHead.has(href) : !render.linkedStylesheets.has(href)) hrefs.add(href);
+    }
+  }
   // React writes "" for anonymous.
   const crossOrigin = render.crossOrigin === "use-credentials" ? "use-credentials" : "";
   let html = "";

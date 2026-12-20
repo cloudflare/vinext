@@ -48,6 +48,11 @@ type RscEmbedTransformOptions = {
 };
 
 type HtmlInsertion = string | (() => string);
+/**
+ * The HTML spliced in before `</head>`. A function gets the head HTML the
+ * stream wrote ahead of it, or nothing when no `</head>` came.
+ */
+type HeadInsertion = string | ((headHtml?: string) => string);
 type InlineCssManifest = Record<string, string>;
 export type InitialNavigationCacheMetadata = {
   kind: "dynamic" | "static";
@@ -696,6 +701,27 @@ function replaceLinkTagsOutsideRawText(
   );
 }
 
+/**
+ * The hrefs of the stylesheets HTML links: its `<link rel="stylesheet">` tags
+ * outside raw text, and the `<style>` tags the inline CSS rewrite made of them.
+ */
+export function stylesheetHrefsInHtml(html: string): Set<string> {
+  const hrefs = new Set<string>();
+  replaceLinkTagsOutsideRawText(html, (tag) => {
+    const href = htmlAttributeHasToken(tag, "rel", "stylesheet")
+      ? getHtmlAttribute(tag, "href")
+      : null;
+    if (href) hrefs.add(href);
+    return tag;
+  });
+  for (const [tag] of html.matchAll(/<style\b[^>]*>/gi)) {
+    if (getHtmlAttribute(tag, "data-vinext-inline-css") === null) continue;
+    const href = getHtmlAttribute(tag, "data-href");
+    if (href) hrefs.add(href);
+  }
+  return hrefs;
+}
+
 export function rewriteInlineCssStylesheetLinks(
   html: string,
   inlineCssManifest: InlineCssManifest | undefined,
@@ -874,7 +900,7 @@ function indexOfAsciiBytes(bytes: Uint8Array, pattern: Uint8Array, from: number)
  */
 export function createTickBufferedTransform(
   rscEmbed: RscEmbedTransform,
-  injectHTML: HtmlInsertion = "",
+  injectHTML: HeadInsertion = "",
   injectAfterHeadOpenHTML: HtmlInsertion = "",
   inlineCssManifest?: InlineCssManifest,
   inlineCssPrependCss = "",
@@ -896,6 +922,8 @@ export function createTickBufferedTransform(
   let decoderMayHoldBytes = false;
   let pendingHtml = "";
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  // The head HTML of the batches written before the one with `</head>`.
+  let headHtmlBefore = "";
   // Computed once at transform creation: every flush is a hot path, so we
   // avoid re-running Object.keys() on the manifest per chunk. Gates both the
   // split-link boundary buffering and the inline-css link rewrite below.
@@ -963,8 +991,8 @@ export function createTickBufferedTransform(
     suffixStripped = true;
     return chunk.slice(0, index) + chunk.slice(index + DOCUMENT_CLOSE_SUFFIX.length);
   };
-  const readInsertion = (): string =>
-    typeof injectHTML === "function" ? injectHTML() : injectHTML;
+  const readInsertion = (headHtml?: string): string =>
+    typeof injectHTML === "function" ? injectHTML(headHtml) : injectHTML;
   const readPreHeadInsertion = (): string =>
     typeof injectAfterHeadOpenHTML === "function"
       ? injectAfterHeadOpenHTML()
@@ -1092,7 +1120,9 @@ export function createTickBufferedTransform(
           const rawHeadEnd = headEnd - (working.length - rawHtml.length);
           const byteHeadEnd = indexOfAsciiBytes(unchangedBytes, HEAD_CLOSE_BYTES, rawHeadEnd);
           controller.enqueue(
-            encoder.encode(before + readInlineCssPrependFallback() + readInsertion()),
+            encoder.encode(
+              before + readInlineCssPrependFallback() + readInsertion(headHtmlBefore + before),
+            ),
           );
           controller.enqueue(
             stripDocumentCloseSuffixBytes(unchangedBytes, byteHeadEnd, rawHtml, rawHeadEnd),
@@ -1102,7 +1132,12 @@ export function createTickBufferedTransform(
         }
         const after = stripDocumentCloseSuffix(working.slice(headEnd));
         controller.enqueue(
-          encoder.encode(before + readInlineCssPrependFallback() + readInsertion() + after),
+          encoder.encode(
+            before +
+              readInlineCssPrependFallback() +
+              readInsertion(headHtmlBefore + before) +
+              after,
+          ),
         );
         injected = true;
         return;
@@ -1114,6 +1149,7 @@ export function createTickBufferedTransform(
       return;
     }
     working = stripDocumentCloseSuffix(working);
+    if (!injected) headHtmlBefore += working;
     controller.enqueue(encoder.encode(working));
   };
 

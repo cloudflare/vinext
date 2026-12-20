@@ -1140,7 +1140,7 @@ export async function handleSsr(
             options?.scriptNonce,
           );
         };
-        const getInsertedHTML = (): string => {
+        const getInsertedHTML = (headHtml?: string): string => {
           const insertedHTML = renderInsertedHtml(renderServerInsertedHTML());
           const errorMetaHTML = errorMetaRenderer.flush();
           const initialDevServerErrorHTML = createInitialDevServerErrorScript(
@@ -1179,7 +1179,7 @@ export async function handleSsr(
               // The transform inlines Fizz's stylesheet links before it adds
               // this HTML, so inline the streamed ones here.
               rewriteInlineCssStylesheetLinks(
-                renderStreamedStylesheets(streamedReferences),
+                renderStreamedStylesheets(streamedReferences, headHtml),
                 inlineCssManifest,
                 "",
                 options?.scriptNonce,
