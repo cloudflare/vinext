@@ -261,14 +261,10 @@ export class NextRequest extends Request {
           })),
         }
       : undefined;
-    // The host the request was made to picks the i18n domain locale. NextURL
-    // reports a loopback hostname as `localhost`, so hand it the original one,
-    // as Next.js does by passing the request's headers to NextURL.
-    const hostHeader = requestHost ?? url.host;
     const urlConfig: NextURLConfig | undefined = _nextConfig
       ? {
           basePath: _nextConfig.basePath,
-          headers: { host: hostHeader },
+          headers: requestHost === undefined ? undefined : { host: requestHost },
           nextConfig: {
             i18n,
             trailingSlash: _nextConfig.trailingSlash,

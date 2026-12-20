@@ -29,7 +29,7 @@ import { shouldKeepMiddlewareHeader } from "../utils/middleware-request-headers.
 import { dropEmptyMiddlewareSetCookie, processMiddlewareHeaders } from "./request-pipeline.js";
 import { badRequestResponse, internalServerErrorResponse } from "./http-error-responses.js";
 import { isOpenRedirectShaped } from "./open-redirect.js";
-import { localhostOrigin } from "../utils/localhost-url.js";
+import { isLocalhostHostname, localhostOrigin } from "../utils/localhost-url.js";
 import {
   addBasePathToPathname,
   hasBasePath,
@@ -407,9 +407,14 @@ function createNextRequest(
     : undefined;
 
   // On the server's own origin the URL no longer names the host the client
-  // asked for, which still decides the i18n domain locale.
+  // asked for, which still decides the i18n domain locale. NextURL reports a
+  // loopback hostname as `localhost`, so hand it the original one too, as
+  // Next.js does by passing the request's Host header to NextURL.
   const requestUrl = new URL(request.url);
-  const requestHost = requestUrl.origin === url.origin ? undefined : requestUrl.host;
+  const requestHost =
+    requestUrl.origin !== url.origin || isLocalhostHostname(requestUrl.hostname)
+      ? requestUrl.host
+      : undefined;
   const reuseRequest = mwRequest instanceof NextRequest && (!mwRequest.body || mwRequest.bodyUsed);
   const nextRequest = reuseRequest
     ? (mwRequest as NextRequest)
