@@ -96,7 +96,7 @@ import {
   type HybridClientOwner,
 } from "./internal/hybrid-client-route-owner-direct.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
-import { retryScrollTo, scrollToHashTarget } from "./hash-scroll.js";
+import { retryScrollTo, scrollToAppRouterHashTarget } from "./hash-scroll.js";
 import {
   beginAppRouterScrollIntent,
   clearAppRouterScrollIntent,
@@ -2042,20 +2042,9 @@ export function applyAppRouterScrollFallback(intent: AppRouterScrollIntent): voi
     requestAnimationFrame(() => {
       if (!isLatestAppRouterScrollIntent(intent)) return;
       disableSmoothScrollDuringRouteTransition(() => {
-        scrollToHashTarget(hash);
+        scrollToAppRouterHashTarget(hash);
       });
     });
-    return;
-  }
-
-  // Next's legacy App Router scroll handler can fail to scroll when the
-  // target route's first DOM child is a React-hoisted stylesheet in <head>.
-  // The committed AppRouterScrollTarget detects that case for this navigation
-  // and marks the intent, so we must not mask the observable old-handler
-  // behavior by synthesizing a document-top scroll. The flag is per-intent: a
-  // hoisted stylesheet merely present in <head> for an unrelated navigation
-  // does not suppress this fallback.
-  if (intent.targetHoistedInHead) {
     return;
   }
 
@@ -2068,6 +2057,10 @@ function scheduleAppRouterScrollFallback(intent: AppRouterScrollIntent): void {
   queueMicrotask(() => {
     const pendingIntent = getPendingAppRouterScrollIntent();
     if (pendingIntent === null || pendingIntent.id !== intent.id) return;
+    // The route was scrolled, or had nothing to scroll, while its page is still
+    // suspended. The hash stays pending for the scroll target once the page
+    // mounts.
+    if (pendingIntent.routeScrolled || pendingIntent.heldForPage) return;
     const fallbackIntent = consumeAppRouterScrollIntent(intent);
     if (fallbackIntent) applyAppRouterScrollFallback(fallbackIntent);
   });
@@ -2268,7 +2261,7 @@ export async function navigateClientSide(
     clearAppNavigationFailureTarget(fullHref);
     commitClientNavigationState();
     if (earlyIntent.scroll) {
-      scrollToHashTarget(earlyIntent.hash);
+      scrollToAppRouterHashTarget(earlyIntent.hash);
     }
     return;
   }

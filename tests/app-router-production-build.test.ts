@@ -16,7 +16,13 @@ import {
 } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
-import { APP_FIXTURE_DIR, createIsolatedFixture, fetchRsc, testCacheDir } from "./helpers.js";
+import {
+  APP_FIXTURE_DIR,
+  createIsolatedFixture,
+  fetchRsc,
+  testCacheDir,
+  removeIsolatedFixtureSync,
+} from "./helpers.js";
 
 type BuiltAppHandler = (request: Request) => Promise<Response | string | null | undefined>;
 
@@ -110,7 +116,7 @@ describe("App Router Production build", () => {
   });
 
   afterAll(() => {
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("produces RSC/SSR/client bundles via vite build", async () => {

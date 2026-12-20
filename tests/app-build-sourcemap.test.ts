@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder, createLogger } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-flight-framing");
 
@@ -11,7 +11,7 @@ describe("App Router production build with build.sourcemap", () => {
   let fixtureDir = "";
 
   afterAll(() => {
-    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
   });
 
   // https://github.com/cloudflare/vinext/issues/4667

@@ -6,11 +6,10 @@
 // Next.js runs every Proxy with a request store built from its NextRequest
 // (server/web/adapter.ts), whichever router the app uses, so the same proxy
 // runs against an App Router and a Pages Router fixture.
-import fs from "node:fs/promises";
 import path from "node:path";
 import type { ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURES = [
   { name: "App Router", dir: "app-proxy-headers-live-view" },
@@ -32,7 +31,7 @@ describe.each(FIXTURES)("proxy-headers-live-view ($name dev)", ({ dir }) => {
 
   afterAll(async () => {
     await server?.close();
-    if (fixtureRoot) await fs.rm(fixtureRoot, { recursive: true, force: true });
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
   });
 
   it("should observe writes to NextRequest.headers in headers()", async () => {

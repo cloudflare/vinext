@@ -5,13 +5,12 @@
  * files already resolve the decoded path, so middleware, config headers, and
  * config redirects must see that same pathname for every spelling of it.
  */
-import fs from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixtureSync } from "./helpers.js";
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/encoded-unreserved-app");
 const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/encoded-unreserved-pages");
@@ -178,7 +177,7 @@ for (const [router, fixtureSourceDir] of [
 
     afterAll(() => {
       server?.close();
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     defineCanonicalPathnameTests({ baseUrl: () => baseUrl, mode: "production", router });

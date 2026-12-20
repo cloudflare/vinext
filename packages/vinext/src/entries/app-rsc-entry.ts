@@ -1984,6 +1984,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       decodeFormState: _decodeFormState,
       getAndClearPendingCookies,
       getDraftModeCookieHeader,
+      // Without an action-owner manifest (dev), the action the form runs is
+      // checked by loading it before the form is decoded.
+      loadServerAction: __VINEXT_ACTION_OWNERS() ? undefined : loadServerAction,
       forwardAction(__progressiveActionId) {
         return __forwardServerActionIfNeeded({
           actionId: __progressiveActionId,
