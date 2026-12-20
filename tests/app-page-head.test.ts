@@ -3544,3 +3544,50 @@ describe("app page head resolution", () => {
     });
   });
 });
+
+describe("experimental.parallelRouteMetadata branch selection", () => {
+  // Ported from Next.js: lib/metadata/resolve-metadata-parallel.ts, whose
+  // walkMetadataTree passes `state.definitionDepth` to each child and returns
+  // the selected descendant's. vinext's app router produces no route with a
+  // built-in `children` default below another fork, so this drives the head
+  // directly.
+  it("carries a definition between two forks up with the branch selected below them", async () => {
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      // An inner fork at `outer/inner`, whose `children` is the built-in
+      // default and whose layout, between the two forks, sets the title.
+      childrenBuiltinFallback: true,
+      layoutModules: [{}, {}, { metadata: { title: "inner layout title" } }],
+      layoutTreePositions: [0, 1, 2],
+      metadataRoutes: [],
+      pageModule: null,
+      parallelRouteMetadata: true,
+      parallelRoutes: [
+        // The outer fork's slot, with metadata of its own.
+        {
+          pageModule: { metadata: { title: "outer slot title" } },
+          params: {},
+          routeSegments: ["inner"],
+          slotPageSegments: ["inner"],
+          slotSegments: ["outer", "@outer"],
+          slotTreePositions: [1],
+        },
+        // The inner fork's slot, without any: it wins its fork over the
+        // built-in default and inherits the inner layout's definition.
+        {
+          pageModule: {},
+          params: {},
+          routeSegments: [],
+          slotPageSegments: [],
+          slotSegments: ["outer", "inner", "@inner"],
+          slotTreePositions: [0],
+        },
+      ],
+      params: {},
+      routePath: "/outer/inner",
+      routeSegments: ["outer", "inner"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(1);
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "inner layout title" });
+  });
+});

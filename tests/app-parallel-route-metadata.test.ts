@@ -184,17 +184,6 @@ describe.each([
     expect(new Set(titles(html))).toEqual(new Set(["Create Next App"]));
   }, 60_000);
 
-  it("carries a definition between two forks up with the branch selected below them", async () => {
-    // The inner fork selects @inner over the built-in `children` default. At
-    // the outer fork it still counts the inner layout's metadata, which is
-    // below that fork, so it beats @outer's own (resolve-metadata-parallel.ts
-    // passes `state.definitionDepth` down to each child).
-    const html = await render("/nested-forks/inner");
-    expect(html).toContain('<div id="inner-slot">inner slot</div>');
-    expect(html).toContain('<div id="outer-slot">outer slot</div>');
-    expect(new Set(titles(html))).toEqual(new Set(["inner layout title"]));
-  }, 60_000);
-
   it("starts a segment's image files before its generateMetadata() settles", async () => {
     const html = await render("/eager-files");
     expect(html).toContain('<div id="eager-files-children">eager files children</div>');
