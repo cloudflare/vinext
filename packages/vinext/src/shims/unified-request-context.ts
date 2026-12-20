@@ -65,8 +65,8 @@ export type UnifiedRequestContext = {
    * child scopes, so every scope of the request sees the same entries, except a
    * route handler's generateStaticParams and a page's dynamicParams check, which
    * run in a work store of their own, and a layout probe, which Next.js doesn't
-   * have. Each entry is dated with the request's revalidation order when its
-   * read or generation started (`_getRevalidationOrder`).
+   * have. Each entry is dated with the revalidation clock when its read or
+   * generation started (`_getRevalidationOrder`).
    */
   completedCacheInvocations: Map<string, { entry: CacheHandlerValue; revalidationOrder: number }>;
 
@@ -155,7 +155,6 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
     pendingRevalidatedTags: new Map(),
-    revalidationOrder: { seq: 0 },
     pendingRevalidations: new Set<Promise<void>>(),
     dynamicUsageDetected: false,
     // Seed from a pre-populated dynamicUsageDetected, since `...opts` below only
@@ -466,7 +465,7 @@ export function runWithUnifiedStateMutation<T>(
   // Map fields (pendingRevalidatedTags, _privateCache, completedCacheInvocations,
   // appPageRouteHeads), requestCache WeakMap, and object fields (headersContext,
   // i18nContext, serverContext, ssrContext, executionContext,
-  // requestScopedCacheLife, renderDynamicLatch, revalidationOrder) still share references with
+  // requestScopedCacheLife, renderDynamicLatch) still share references with
   // the parent until replaced. requestCache is intentionally shared — nested
   // scopes within the same request should see the same cached values.
   // renderDynamicLatch must stay shared: dynamic usage in an isolated child

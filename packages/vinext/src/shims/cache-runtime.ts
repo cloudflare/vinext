@@ -1030,6 +1030,13 @@ function regenerateInBackground(
 type SharedCacheFill = {
   serialized: NonNullable<SerializedCacheResult["cacheEntry"]>;
   tags: readonly string[];
+  /**
+   * The revalidation clock (`_getRevalidationOrder`) when the leader's read or
+   * generation started. A joiner keeps the entry with this date, as Next.js's
+   * joiner keeps the shared entry's timestamp, so a revalidation the joiner
+   * made after the fill started still drops it.
+   */
+  revalidationOrder: number;
   readRootParamNames?: ReadonlySet<string>;
   cacheControl?: CacheControlMetadata;
 };
@@ -1516,8 +1523,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const completed = isDevPrivate
         ? undefined
         : readCompletedCacheInvocation(handler, completedKey, softTags);
-      // An entry joined or read below is kept dated from before it was looked
-      // up, so a revalidation made meanwhile still drops it.
+      // An entry read below is kept dated from before it was looked up, so a
+      // revalidation made meanwhile still drops it. A joined fill keeps the
+      // leader's date instead.
       const readRevalidationOrder = _getRevalidationOrder();
 
       // Like Next.js, join a concurrent request's pending lookup and fill for
@@ -1620,7 +1628,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               },
               cacheControl: fill.cacheControl,
             },
-            readRevalidationOrder,
+            fill.revalidationOrder,
           );
         }
         retainPrivateResult?.(
@@ -1631,7 +1639,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             readRootParamNames: fill.readRootParamNames,
             life: fill.cacheControl && cacheControlToLife(fill.cacheControl),
           },
-          readRevalidationOrder,
+          fill.revalidationOrder,
         );
         return excludesShortStale
           ? excludeUnprefetchableEntry(fill.cacheControl?.stale, result)
@@ -1722,8 +1730,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
-        // Workers keeps the clock fixed between I/O, so a fill this request keeps
-        // is ordered against its revalidations by their count instead.
+        // Workers keeps the clock fixed between I/O, so a fill a request keeps is
+        // ordered against its revalidations by the revalidation clock instead.
         const generationRevalidationOrder = _getRevalidationOrder();
         const run = (onRejected?: (life: CacheLifeConfig) => void) => {
           let rejected = false;
@@ -1975,6 +1983,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             ? {
                 serialized,
                 tags: ctx.tags,
+                revalidationOrder: generationRevalidationOrder,
                 readRootParamNames: rootParamNames,
                 cacheControl: {
                   revalidate: revalidateSeconds,
@@ -2038,6 +2047,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               headers: existing.value.data.headers,
             },
             tags: existing.value.tags ?? [],
+            revalidationOrder: readRevalidationOrder,
             readRootParamNames: knownRootParamsByFunctionId.get(id),
             cacheControl,
           } satisfies SharedCacheFill;

@@ -442,6 +442,102 @@ describe("use cache: sequential calls in one request", () => {
     expect(adapter.gets).toBe(1);
   });
 
+  describe("a fill joined from a concurrent request keeps the leader's date", () => {
+    // Next.js's joiner keeps the shared entry, with the timestamp of the
+    // leader's generation start, as its own invocation (use-cache-wrapper.ts,
+    // `crossRequestPendingCacheInvocations`), so `shouldDiscardCacheEntry`
+    // compares the joiner's revalidations with when the fill started.
+    const tag = "dedup-joined-tag";
+    function setup(id: string) {
+      const adapter = new CountingAdapter();
+      setCacheHandler(adapter);
+      let runs = 0;
+      let started!: () => void;
+      const leaderStarted = new Promise<void>((resolve) => (started = resolve));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const getData = registerCachedFunction(
+        async (params: { id: number }) => {
+          cacheTag(tag);
+          const run = ++runs;
+          started();
+          await gate;
+          return `${params.id}:${run}`;
+        },
+        id,
+        "remote",
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = <T>(fn: () => Promise<T>) =>
+        runWithRequestContext(
+          createRequestContext({
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          fn,
+        );
+      return { adapter, getData, request, leaderStarted, release, pending, runs: () => runs };
+    }
+
+    it("drops it once the joiner revalidated its tag after the fill started", async () => {
+      const { adapter, getData, request, leaderStarted, release, pending, runs } = setup(
+        "test:remote-dedup-joined-revalidated",
+      );
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        const leader = request(() => getData({ id: 1 }));
+        await leaderStarted;
+        const joiner = request(async () => {
+          revalidateTag(tag);
+          return callTwice(getData);
+        });
+        // Let the joiner reach the pending fill before it settles.
+        await sleep(10);
+        release();
+
+        await expect(leader).resolves.toBe("1:1");
+        // The first call is served the fill, as in Next.js. The fill started
+        // before the joiner's revalidation, so the second call reads the handler
+        // again instead of reusing it.
+        await expect(joiner).resolves.toEqual(["1:1", "1:2"]);
+        await Promise.all(pending);
+        expect(runs()).toBe(2);
+        expect(adapter.gets).toBe(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("keeps it when the fill started after the joiner revalidated its tag", async () => {
+      const { adapter, getData, request, leaderStarted, release, pending, runs } = setup(
+        "test:remote-dedup-joined-after-revalidation",
+      );
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        let revalidated!: () => void;
+        const joinerRevalidated = new Promise<void>((resolve) => (revalidated = resolve));
+        const joiner = request(async () => {
+          revalidateTag(tag);
+          revalidated();
+          await leaderStarted;
+          return callTwice(getData);
+        });
+        await joinerRevalidated;
+        const leader = request(() => getData({ id: 1 }));
+        await leaderStarted;
+        await sleep(10);
+        release();
+
+        await expect(leader).resolves.toBe("1:1");
+        await expect(joiner).resolves.toEqual(["1:1", "1:1"]);
+        await Promise.all(pending);
+        expect(runs()).toBe(1);
+        expect(adapter.gets).toBe(1);
+      } finally {
+        now.mockRestore();
+      }
+    });
+  });
+
   it('"use cache: remote" bypasses the reused entry on an on-demand revalidation', async () => {
     const adapter = new CountingAdapter();
     setCacheHandler(adapter);
