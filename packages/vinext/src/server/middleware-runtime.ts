@@ -819,8 +819,13 @@ async function executeMiddlewareModule(
       const rewriteParsed = new URL(rewriteUrl, middlewareUrl);
       // Middleware sees a loopback host as `localhost`, so a rewrite built
       // from `request.url` or `request.nextUrl` names it that way. Next.js
-      // compares the two as NextURLs, which agree on it.
-      if (localhostOrigin(rewriteParsed) === localhostOrigin(middlewareUrl)) {
+      // compares the two as NextURLs, which agree on it. With
+      // `skipProxyUrlNormalize` it leaves the rewrite as set, and
+      // resolve-routes compares it with the raw request URL.
+      const sameOrigin = skipProxyUrlNormalize
+        ? rewriteParsed.origin === middlewareUrl.origin
+        : localhostOrigin(rewriteParsed) === localhostOrigin(middlewareUrl);
+      if (sameOrigin) {
         // Middleware constructs the rewrite-target URL itself (e.g. by
         // modifying `request.nextUrl` or by passing a fresh path). Whatever
         // search params that URL carries IS the final query — vinext must not

@@ -1428,6 +1428,28 @@ describe("middleware on a loopback host", () => {
     expect(normalized.redirectUrl).toBe("/elsewhere");
   });
 
+  // With `skipProxyUrlNormalize`, Next.js's adapter leaves
+  // `x-middleware-rewrite` as set and resolve-routes relativizes it against
+  // the raw server URL, so another loopback host stays external:
+  // packages/next/src/server/lib/router-utils/resolve-routes.ts
+  it("compares rewrite origins raw under skipProxyUrlNormalize", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const rewriteTo = (target: (request: Request) => string | URL, skip: boolean) =>
+      executeMiddleware({
+        isProxy: false,
+        module: { default: (request: Request) => NextResponse.rewrite(target(request)) },
+        request: new Request("http://127.0.0.1:39063/start"),
+        skipProxyUrlNormalize: skip,
+      });
+
+    const otherHost = () => "http://127.0.0.2:39063/target";
+    expect((await rewriteTo(otherHost, true)).rewriteUrl).toBe("http://127.0.0.2:39063/target");
+    expect((await rewriteTo(otherHost, false)).rewriteUrl).toBe("/target");
+
+    const sameHost = (request: Request) => new URL("/target", request.url);
+    expect((await rewriteTo(sameHost, true)).rewriteUrl).toBe("/target");
+  });
+
   // Next.js's adapter does all of its redirect Location normalization inside
   // `if (!skipProxyUrlNormalize)`, so `trailingSlash` does not re-slash a kept
   // Location. A data request's soft redirect is still formatted by NextURL.
