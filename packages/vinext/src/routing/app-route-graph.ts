@@ -2796,7 +2796,7 @@ function findMirroredSlotPage(
         ? patternsCompatible(slotUrl.urlSegments, routeUrl.urlSegments)
           ? scoreSlotPattern(slotUrl.urlSegments)
           : null
-        : scoreCatchAllPropagation(slotUrl.urlSegments, routeUrl.urlSegments);
+        : scoreCatchAllPropagation(slotUrl.urlSegments, routeUrl.urlSegments, slotSegments.length);
     if (score === null) continue;
     if (!best || score > best.score) {
       best = {
@@ -2858,15 +2858,20 @@ function patternsCompatible(slotParts: readonly string[], routeParts: readonly s
 
 /**
  * Whether Next.js's `normalizeCatchAllRoutes` puts a slot page in the matcher
- * for `routeParts`, and how specific it is when it does: a page at the same
- * URL pattern always (one matcher), or a required catch-all whose base path
- * (the parts before it, compared as they are, param names included) is a
- * proper prefix of the route, the longest base first. Next.js leaves optional
- * catch-alls and dynamic pages out (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
+ * for `routeParts`, and how it ranks when it does: a page at the same URL
+ * pattern always (one matcher), or a required catch-all whose base path (the
+ * parts before it, compared as they are, param names included) is a proper
+ * prefix of the route. Next.js tries catch-alls deepest file path first
+ * (`appPath.split("/").length`, route groups and `@children` included) and
+ * the first one that fits fills the slot, so `rawDepth` (the page's segments
+ * below the slot directory) ranks them, ties keeping scan order. Next.js
+ * leaves optional catch-alls and dynamic pages out
+ * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
  */
 function scoreCatchAllPropagation(
   slotParts: readonly string[],
   routeParts: readonly string[],
+  rawDepth: number,
 ): number | null {
   if (
     slotParts.length === routeParts.length &&
@@ -2878,7 +2883,7 @@ function scoreCatchAllPropagation(
   if (last === undefined || !isCatchAllPart(last, "+")) return null;
   const base = slotParts.slice(0, -1);
   if (routeParts.length <= base.length) return null;
-  return base.every((part, index) => part === routeParts[index]) ? base.length : null;
+  return base.every((part, index) => part === routeParts[index]) ? rawDepth : null;
 }
 
 /** Whether a pattern part is a catch-all (`+`) or optional catch-all (`*`) param, not a literal like `specific+`. */
