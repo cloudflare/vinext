@@ -225,6 +225,18 @@ function devPagesNotFoundCacheControl(preview: PagesPreviewState): string {
  * run, but a preview-cookie cleanup stays private even when a hook ends the
  * response, as in production's finalizePagesPreviewResponse.
  */
+/**
+ * Next.js derives draft mode for every Pages route, error pages included
+ * (route-module.ts), and pages-handler.ts sends the private draft-mode policy
+ * over the development `no-store` when the request carries valid preview data.
+ */
+function devPagesErrorCacheControl(req: IncomingMessage): string {
+  const preview = getPagesPreviewState(req.headers.cookie, {
+    isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
+  });
+  return preview.data === false ? DEV_PAGES_CACHE_CONTROL : PAGES_PREVIEW_CACHE_CONTROL;
+}
+
 function keepDevPagesPreviewCleanupPrivate(res: ServerResponse, preview: PagesPreviewState): void {
   if (preview.shouldClear) res.setHeader("Cache-Control", PAGES_PREVIEW_CACHE_CONTROL);
 }
@@ -2133,8 +2145,9 @@ async function renderErrorPage(
 ): Promise<void> {
   attachPagesRequestCookies(req);
   // Next.js renders error documents through base-server.ts `pipe()`, whose
-  // development branch sends `no-store` over renderError()'s own policy.
-  const cacheControl = context.cacheControl ?? DEV_PAGES_CACHE_CONTROL;
+  // development branch sends `no-store` over renderError()'s own policy, or
+  // the private draft-mode policy under a valid preview.
+  const cacheControl = context.cacheControl ?? devPagesErrorCacheControl(req);
   // renderError() sets its never-cache policy before the error page's hooks
   // run, over any policy already set, so a response they end keeps it. A
   // completed render replaces it. A notFound render goes through

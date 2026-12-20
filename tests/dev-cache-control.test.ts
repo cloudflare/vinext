@@ -88,6 +88,27 @@ describe("dev Cache-Control (Pages Router)", () => {
       },
       TIMEOUT,
     );
+
+    // Next.js derives draft mode for the error page too, and pages-handler.ts
+    // sends the private draft-mode policy over the development `no-store`.
+    it(
+      `sends the private preview policy for the ${status} document of ${route} under a valid preview`,
+      async () => {
+        const previewRes = await fetch(`${baseUrl}/api/encoded-isr-preview`);
+        await previewRes.text();
+        const cookie = previewRes.headers
+          .getSetCookie()
+          .map((value) => value.split(";", 1)[0])
+          .join("; ");
+        expect(cookie).toContain("__prerender_bypass=");
+
+        const res = await fetch(`${baseUrl}${route}`, { headers: { cookie } });
+        await res.text();
+        expect(res.status).toBe(status);
+        expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
+      },
+      TIMEOUT,
+    );
   }
 });
 
