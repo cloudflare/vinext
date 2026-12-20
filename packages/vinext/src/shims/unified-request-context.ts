@@ -140,7 +140,8 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     actionRevalidationKind: 0,
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
-    pendingRevalidatedTags: new Map<string, number>(),
+    pendingRevalidatedTags: new Map(),
+    requestCacheFills: { seq: 0, fills: new Map() },
     pendingRevalidations: new Set<Promise<void>>(),
     dynamicUsageDetected: false,
     // Seed from a pre-populated dynamicUsageDetected, since `...opts` below only
@@ -450,7 +451,7 @@ export function runWithUnifiedStateMutation<T>(
   // Map fields (pendingRevalidatedTags, _privateCache, appPageRouteHeads),
   // requestCache WeakMap, and object fields (headersContext,
   // i18nContext, serverContext, ssrContext, executionContext,
-  // requestScopedCacheLife, renderDynamicLatch) still share references with
+  // requestScopedCacheLife, renderDynamicLatch, requestCacheFills) still share references with
   // the parent until replaced. requestCache is intentionally shared — nested
   // scopes within the same request should see the same cached values.
   // renderDynamicLatch must stay shared: dynamic usage in an isolated child

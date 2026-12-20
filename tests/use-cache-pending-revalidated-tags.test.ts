@@ -9,6 +9,10 @@
  * tags is the only thing that can discard an entry. The clock is driven by
  * hand: entries and revalidations are dated with `Date.now()`.
  *
+ * Workers keeps `Date.now()` fixed between I/O, so the frozen-clock cases move
+ * no time between a revalidation and the fills after it: the request then
+ * orders them by a counter, not by their dates.
+ *
  * The end-to-end case (a Server Action's `updateTag()` and its re-render) is
  * tests/e2e/app-router-prod/use-cache-action-dedupe.spec.ts.
  */
@@ -163,6 +167,103 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     });
 
     expect(reads).toEqual(["again-1", "again-1", "again-2"]);
+  });
+
+  it("reuses the regenerated entry when the clock doesn't move (Workers)", async () => {
+    const { cached, runs } = taggedCounter("frozen");
+    await inServerAction(() => cached());
+    tick();
+
+    const reads = await inServerAction(async () => {
+      const beforeRevalidation = [await cached(), await cached()];
+      updateTag("pending-tag");
+      // No time passes from here on.
+      return { beforeRevalidation, afterRevalidation: [await cached(), await cached()] };
+    });
+
+    expect(reads).toEqual({
+      beforeRevalidation: ["frozen-1", "frozen-1"],
+      afterRevalidation: ["frozen-2", "frozen-2"],
+    });
+    expect(runs()).toBe(2);
+  });
+
+  it("reuses the regenerated entry on a frozen clock with the built-in memory handler", async () => {
+    // Its own tag check counts an entry dated with the revalidation as expired.
+    setDataCacheHandler(new MemoryCacheHandler());
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("frozen-memory-tag");
+        return `memory-${++runs}`;
+      },
+      "test:pending-revalidated-tags:frozen-memory",
+      "remote",
+    );
+    await inServerAction(() => cached());
+    tick();
+
+    const reads = await inServerAction(async () => {
+      updateTag("frozen-memory-tag");
+      return [await cached(), await cached()];
+    });
+
+    expect(reads).toEqual(["memory-2", "memory-2"]);
+    expect(runs).toBe(2);
+  });
+
+  it("orders a revalidation after a fill on a frozen clock", async () => {
+    const { cached } = taggedCounter("frozen-again");
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      const first = [await cached(), await cached()];
+      updateTag("pending-tag");
+      return [...first, await cached(), await cached()];
+    });
+
+    expect(reads).toEqual(["frozen-again-1", "frozen-again-1", "frozen-again-2", "frozen-again-2"]);
+  });
+
+  it("discards a fill that a revalidation interrupted on a frozen clock", async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("pending-tag");
+        const value = `frozen-straddle-${++runs}`;
+        if (runs === 1) updateTag("pending-tag");
+        return value;
+      },
+      "test:pending-revalidated-tags:frozen-straddle",
+      "remote",
+    );
+
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      return [await cached(), await cached(), await cached()];
+    });
+
+    expect(reads).toEqual(["frozen-straddle-1", "frozen-straddle-2", "frozen-straddle-2"]);
+  });
+
+  it("keeps a fill to the request that stored it", async () => {
+    setDataCacheHandler(new MemoryCacheHandler());
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("own-request-tag");
+        return `own-request-${++runs}`;
+      },
+      "test:pending-revalidated-tags:own-request",
+      "remote",
+    );
+    await inServerAction(async () => {
+      updateTag("own-request-tag");
+      await cached();
+    });
+    // Another request, at the same instant: the handler counts the entry,
+    // dated with the revalidation, as expired, and only the request that
+    // stored it knows it came after.
+    expect(await inServerAction(() => cached())).toBe("own-request-2");
   });
 
   it("compares a revalidated path's implicit tag with the entry's date too", async () => {

@@ -1,4 +1,5 @@
 import { getCdnCacheAdapter } from "./cdn-cache.js";
+import type { CacheHandlerValue } from "./cache-handler.js";
 import { type CacheLifeConfig, parseCacheLifeProfiles } from "../utils/cache-life-profiles.js";
 import { getHeadersAccessPhase } from "./internal/headers-state.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
@@ -36,6 +37,26 @@ export type PendingCdnTagInvalidation = Readonly<{
   dataInvalidation: Promise<void>;
 }>;
 
+type PendingRevalidatedTag = {
+  /** When the tag was last revalidated, on the clock entries are dated with. */
+  revalidatedAt: number;
+  /** Its place in the request's order (`RequestCacheFills.seq`). */
+  seq: number;
+};
+
+type RequestCacheFill = {
+  entry: CacheHandlerValue;
+  tags: readonly string[];
+  /** The request's order when the fill began. */
+  seq: number;
+};
+
+type RequestCacheFills = {
+  /** Counts the request's revalidations. */
+  seq: number;
+  fills: Map<string, RequestCacheFill>;
+};
+
 export type CacheState = {
   actionRevalidationKind: ActionRevalidationKind;
   /**
@@ -51,7 +72,13 @@ export type CacheState = {
    * revalidated (`Date.now()`, the clock cache entries are dated with). Like
    * Next.js's `workStore.pendingRevalidatedTags[].revalidatedAt`.
    */
-  pendingRevalidatedTags: Map<string, number>;
+  pendingRevalidatedTags: Map<string, PendingRevalidatedTag>;
+  /**
+   * The order of this request's revalidations and the `"use cache"` entries it
+   * stored after one, by a counter rather than the clock. Shared by nested
+   * scopes, like the other reference-typed fields.
+   */
+  requestCacheFills: RequestCacheFills;
   pendingRevalidations: Set<Promise<void>>;
   requestScopedCacheLife: CacheLifeConfig | null;
   unstableCacheRevalidation: UnstableCacheRevalidationMode;
@@ -69,7 +96,8 @@ const fallbackState = (globalState[FALLBACK_KEY] ??= {
   actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
   isOnDemandRevalidate: false,
   pendingCdnTagInvalidations: [],
-  pendingRevalidatedTags: new Map<string, number>(),
+  pendingRevalidatedTags: new Map(),
+  requestCacheFills: { seq: 0, fills: new Map() },
   pendingRevalidations: new Set<Promise<void>>(),
   requestScopedCacheLife: null,
   unstableCacheRevalidation: "foreground",
@@ -96,7 +124,8 @@ export function _runWithCacheState<T>(fn: () => T | Promise<T>): T | Promise<T> 
     actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
-    pendingRevalidatedTags: new Map<string, number>(),
+    pendingRevalidatedTags: new Map(),
+    requestCacheFills: { seq: 0, fills: new Map() },
     pendingRevalidations: new Set<Promise<void>>(),
     requestScopedCacheLife: null,
     unstableCacheRevalidation: "foreground",
@@ -154,7 +183,10 @@ function hasRequestScopedCacheState(): boolean {
  */
 export function _markPendingRevalidatedTag(tag: string): void {
   if (!hasRequestScopedCacheState()) return;
-  getCacheState().pendingRevalidatedTags.set(tag, Date.now());
+  const state = getCacheState();
+  const order = state.requestCacheFills;
+  order.seq += 1;
+  state.pendingRevalidatedTags.set(tag, { revalidatedAt: Date.now(), seq: order.seq });
 }
 
 /**
@@ -193,7 +225,7 @@ export function _isRevalidatedAfter(
   const pendingTags = getCacheState().pendingRevalidatedTags;
   if (pendingTags.size === 0) return false;
   return tags.some((tag) => {
-    const revalidatedAt = pendingTags.get(tag);
+    const revalidatedAt = pendingTags.get(tag)?.revalidatedAt;
     // A handler may return an entry without a usable date, which can't be
     // shown to postdate the revalidation.
     return (
@@ -201,6 +233,65 @@ export function _isRevalidatedAfter(
       !(typeof entryTimestamp === "number" && entryTimestamp > revalidatedAt)
     );
   });
+}
+
+/**
+ * The request's own state, never the process-wide fallback: what a request
+ * stores for itself must not outlive it.
+ */
+function getOwnRequestCacheState(): CacheState | undefined {
+  if (isInsideUnifiedScope()) return getRequestContext();
+  return cacheAls.getStore();
+}
+
+/**
+ * Start a `"use cache"` fill. Returns a function that records the entry the
+ * fill stores, so later reads in this request can reuse it by order instead
+ * of by date. Dates can't order a fill after a revalidation that got the same
+ * timestamp: Workers keeps `Date.now()` fixed between I/O, and Node's moves in
+ * whole milliseconds. A cache handler's own tag check and
+ * `_isRevalidatedAfter` would then both count the fresh entry as stale, and
+ * every read would regenerate it again.
+ *
+ * Records only while the request has revalidated a tag, which is when dates
+ * can disagree with the order. A recorded fill is reused until one of its
+ * tags is revalidated after the fill began.
+ *
+ * @internal
+ */
+export function _beginRequestCacheFill():
+  | ((key: string, entry: CacheHandlerValue, tags: readonly string[]) => void)
+  | undefined {
+  const state = getOwnRequestCacheState();
+  if (!state) return undefined;
+  const { pendingRevalidatedTags, requestCacheFills } = state;
+  const seq = requestCacheFills.seq;
+  return (key, entry, tags) => {
+    if (pendingRevalidatedTags.size === 0) return;
+    requestCacheFills.fills.set(key, { entry, tags, seq });
+  };
+}
+
+/**
+ * The entry this request stored under `key` after revalidating a tag, unless
+ * one of its tags, or of `softTags`, was revalidated since its fill began.
+ *
+ * @internal
+ */
+export function _getRequestCacheFill(
+  key: string,
+  softTags: readonly string[],
+): CacheHandlerValue | undefined {
+  const state = getOwnRequestCacheState();
+  const fill = state?.requestCacheFills.fills.get(key);
+  if (!state || !fill) return undefined;
+  const pendingTags = state.pendingRevalidatedTags;
+  const isRevalidatedSince = (tag: string) => (pendingTags.get(tag)?.seq ?? 0) > fill.seq;
+  if (fill.tags.some(isRevalidatedSince) || softTags.some(isRevalidatedSince)) {
+    state.requestCacheFills.fills.delete(key);
+    return undefined;
+  }
+  return fill.entry;
 }
 
 /**

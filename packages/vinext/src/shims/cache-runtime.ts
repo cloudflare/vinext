@@ -36,6 +36,8 @@ import {
 } from "./cache-handler.js";
 import {
   cacheLifeProfiles,
+  _beginRequestCacheFill,
+  _getRequestCacheFill,
   _isRevalidatedAfter,
   _isOnDemandRevalidate,
   _setRequestScopedCacheLife,
@@ -1297,16 +1299,28 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
+      // An entry this request stored after revalidating one of its tags, which
+      // later reads reuse by order rather than by date (see
+      // `_beginRequestCacheFill`).
+      let requestFill: CacheHandlerValue | undefined;
       if (!_isOnDemandRevalidate() && !forceRevalidateDevPrivate) {
-        try {
-          existing = await handler.get(cacheKey, {
-            kind: "FETCH",
-            softTags,
-            cacheRead,
-            ...missPastRevalidateCtx,
-          });
-        } catch (error) {
-          console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
+        requestFill = isDevPrivate ? undefined : _getRequestCacheFill(cacheKey, softTags);
+        if (requestFill) {
+          existing = requestFill;
+        } else {
+          try {
+            existing = await handler.get(cacheKey, {
+              kind: "FETCH",
+              softTags,
+              cacheRead,
+              ...missPastRevalidateCtx,
+            });
+          } catch (error) {
+            console.error(
+              "[vinext] use cache: handler.get failed; treating as a cache miss:",
+              error,
+            );
+          }
         }
       }
       const redirectValue = existing?.value;
@@ -1347,6 +1361,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
+        const recordRequestFill = propagate && !isDevPrivate ? _beginRequestCacheFill() : undefined;
         const run = (onRejected?: (life: CacheLifeConfig) => void) =>
           runCachedFunctionWithContext(
             callFn,
@@ -1492,7 +1507,20 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               });
             }
             const stored = write.then(
-              () => undefined,
+              () => {
+                // Only what a handler keeps: it stores no `revalidate: 0` entry,
+                // and plain "use cache" no `expire: 0` one.
+                if (revalidateSeconds === 0 || effectiveLife.expire === 0) return;
+                recordRequestFill?.(
+                  cacheValue.data.url,
+                  {
+                    lastModified: timestamp,
+                    value: cacheValue,
+                    cacheControl: cacheContext.cacheControl,
+                  },
+                  ctx.tags,
+                );
+              },
               () => {
                 // A handler failure skips caching but must not fail the render.
               },
@@ -1550,7 +1578,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         existing.value.kind === "FETCH" &&
         existing.value.data.headers[VINEXT_RSC_MARKER_HEADER] === "1" &&
         isServableCacheState(existing.cacheState) &&
-        !_isRevalidatedAfter([...(existing.value.tags ?? []), ...softTags], existing.lastModified)
+        (existing === requestFill ||
+          !_isRevalidatedAfter(
+            [...(existing.value.tags ?? []), ...softTags],
+            existing.lastModified,
+          ))
       ) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));
