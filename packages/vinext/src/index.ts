@@ -4034,7 +4034,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               INSTRUMENTATION_CLIENT_EMPTY_MODULE,
             )
           : null;
-        if (env?.command === "build") {
+        // The hybrid build's nested Pages-only instance (__skipBuildLifecycle)
+        // sees no App Router: the top-level instance writes the route types.
+        if (env?.command === "build" && !internalOptions.__skipBuildLifecycle) {
           await writeRouteTypes();
         }
 

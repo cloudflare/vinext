@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vite-plus/test";
-import { createLogger, createServer, type ViteDevServer } from "vite-plus";
+import { createBuilder, createLogger, createServer, type ViteDevServer } from "vite-plus";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import os from "node:os";
@@ -22,6 +22,7 @@ import {
   PHASE_PRODUCTION_BUILD,
   resolveNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
+import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/lifecycle.js";
 import { unloadDotenv } from "../packages/vinext/src/config/dotenv.js";
 import { generateRouteTypes, resolveProjectRouteDirs } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
@@ -1073,6 +1074,34 @@ describe("generateRouteTypes with typedRoutes", () => {
       }
     });
   }, 30_000);
+
+  // A hybrid production build runs a second, Pages-only vinext instance for
+  // the Pages Router server. It must not rewrite the types without the App
+  // Router routes.
+  it("keeps both routers' routes after a hybrid production build", async () => {
+    const root = await createIsolatedFixture(TYPED_ROUTES_FIXTURE, "vinext-typed-routes-hybrid-");
+    try {
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [vinext({ appDir: root })],
+        logLevel: "silent",
+        // Run vinext's build lifecycle, as `vinext build` does.
+        [VINEXT_BUILD_LIFECYCLE_CONFIG]: {},
+      } as Parameters<typeof createBuilder>[0]);
+      await builder.buildApp();
+      // The hybrid Pages Router server bundle was built.
+      expect(existsSync(path.join(root, "dist", "server", "entry.js"))).toBe(true);
+
+      const linkTypes = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
+      expect(linkTypes).toContain("| `/about` // pages/about.tsx");
+      expect(linkTypes).toContain("| `/dashboard` // app/dashboard/page.tsx");
+      const routeTypes = await readFile(path.join(root, ".next", "types", "routes.d.ts"), "utf-8");
+      expect(routeTypes).toContain('"/dashboard"');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   it("updates typed links when Pages Router files are added in dev", async () => {
     await withTypedRoutesProject(async (root) => {
