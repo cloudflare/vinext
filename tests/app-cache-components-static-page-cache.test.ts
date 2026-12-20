@@ -114,6 +114,20 @@ describe("cacheComponents static page without cacheLife", () => {
     }
   });
 
+  it("classes a page dynamic when its short-stale 'use cache' entry resolves after the shell", async () => {
+    // The cold call resolves only after the shell, with its Suspense fallback,
+    // has streamed, so the entry makes the render dynamic late. The done
+    // script must still say so, as on the warm render, which resolves at once.
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(`${baseUrl}/short-stale-cache-slow`);
+      const body = await response.text();
+      expect(body).toContain("short-stale slow value");
+      expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+      expect(body).toContain('"initialCacheKind":"dynamic"');
+    }
+  });
+
   it("never stores a page that catches a short-stale 'use cache' rejection", async () => {
     // Next.js keeps a rejected function's errored stream as an entry with the
     // life it resolved, and leaves it out of prerenders like any other entry
