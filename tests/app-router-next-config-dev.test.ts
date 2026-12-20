@@ -150,6 +150,14 @@ describe("App Router next.config.js features (dev server integration)", () => {
     expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
   });
 
+  it("keeps a rewritten Route Handler's automatic OPTIONS response uncached", async () => {
+    const res = await fetch(`${baseUrl}/rewrite-cache-control/before`, { method: "OPTIONS" });
+    expect(res.status).toBe(204);
+    expect(res.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+  });
+
   it("keeps a rewritten Route Handler without a policy of its own uncached", async () => {
     const res = await fetch(`${baseUrl}/after-files-upload`);
     expect(res.status).toBe(200);

@@ -42,6 +42,7 @@ import {
   setCurrentFetchSoftTags,
 } from "../packages/vinext/src/shims/fetch-cache.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { notFound, redirect } from "../packages/vinext/src/shims/navigation-errors.js";
 import { withResponseStageCacheability } from "../packages/vinext/src/server/response-stage-cacheability.js";
 import { VINEXT_ROUTE_MISS_HEADER } from "../packages/vinext/src/server/headers.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
@@ -708,6 +709,71 @@ describe("app route handler dispatch", () => {
     );
     await expect(response.text()).resolves.toBe("encoded catch-all");
   });
+
+  it.each([
+    ["an automatic OPTIONS response", "OPTIONS", () => new Response("unused"), 204],
+    [
+      "a thrown redirect()",
+      "GET",
+      () => {
+        redirect("/login");
+      },
+      307,
+    ],
+    [
+      "a thrown notFound()",
+      "GET",
+      () => {
+        notFound();
+      },
+      404,
+    ],
+    [
+      "a handler error",
+      "GET",
+      () => {
+        throw new Error("bypassed handler failed");
+      },
+      500,
+    ],
+  ])(
+    "sends the never-cache policy for %s of a bypassed handler",
+    async (_label, method, GET, status) => {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const response = await dispatchAppRouteHandler({
+          bypassSharedCache: true,
+          cleanPathname: "/api/about",
+          clearRequestContext() {},
+          draftModeSecret: "test-draft-secret",
+          i18n: null,
+          isDevelopment: false,
+          isProduction: true,
+          isrGet: vi.fn(async () => null),
+          isrRouteKey: (pathname) => `route:${pathname}`,
+          isrSet: vi.fn(),
+          middlewareContext: { headers: null, status: null },
+          middlewareRequestHeaders: null,
+          params: null,
+          request: new Request("https://example.com/api/%61bout", { method }),
+          route: {
+            pattern: "/api/about",
+            routeHandler: { GET },
+            routeSegments: ["api", "about"],
+          },
+          scheduleBackgroundRegeneration() {},
+          searchParams: new URLSearchParams(),
+        });
+
+        expect(response.status).toBe(status);
+        expect(response.headers.get("Cache-Control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
 
   it("keeps mixed-method handlers out of the normal ISR cache path", async () => {
     const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("unsafe-hit")));

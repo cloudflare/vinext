@@ -49,6 +49,7 @@ import { readAppRouteHandlerCacheResponse } from "./app-route-handler-cache.js";
 import {
   applyDraftModeCachePolicy,
   executeAppRouteHandler,
+  hasAppRouteHandlerOwnCachePolicy,
   type AppRouteDebugLogger,
   type AppRouteHandlerFunction,
   type AppRouteParams,
@@ -71,7 +72,12 @@ import { buildPageCacheTags } from "./implicit-tags.js";
 import { runStaticParamsGeneration } from "./static-params-generation.js";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { reportRequestError } from "./instrumentation.js";
-import { applyCdnResponseBuildIdentityHeaders } from "./cache-control.js";
+import {
+  applyCdnResponseBuildIdentityHeaders,
+  applyCdnResponseHeaders,
+  NEVER_CACHE_CONTROL,
+} from "./cache-control.js";
+import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
 import {
   isOnDemandRevalidateRequest,
@@ -259,7 +265,34 @@ async function runInRouteHandlerRevalidationContext(
 export async function dispatchAppRouteHandler(
   options: DispatchAppRouteHandlerOptions,
 ): Promise<Response> {
-  return traceResponseStart(await dispatchAppRouteHandlerImpl(options));
+  const response = await dispatchAppRouteHandlerImpl(options);
+  return traceResponseStart(
+    options.bypassSharedCache === true ? withBypassedCacheControl(response) : response,
+  );
+}
+
+/**
+ * A handler that bypasses the shared cache (reached through a rewrite or
+ * another spelling of its path) keeps the Cache-Control it set itself, as
+ * Next.js sends it. Every other response it gives is never cached.
+ */
+function withBypassedCacheControl(response: Response): Response {
+  if (hasAppRouteHandlerOwnCachePolicy(response) || isWebSocketUpgradeResponse(response)) {
+    return response;
+  }
+  try {
+    applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return response;
+  } catch {
+    // Response.redirect() and some middleware responses have immutable headers.
+    const headers = new Headers(response.headers);
+    applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    });
+  }
 }
 
 async function dispatchAppRouteHandlerImpl(
