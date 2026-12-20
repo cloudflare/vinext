@@ -14,6 +14,7 @@ import {
   buildAppFixture,
   buildPagesFixture,
   createIsolatedFixture,
+  removeIsolatedFixture,
   startFixtureServer,
 } from "./helpers.js";
 
@@ -200,7 +201,7 @@ type ServerTarget = {
  * which app-router-production-server.test.ts builds and serves from when the
  * two files share a CI shard.
  */
-async function buildIsolatedAppFixture(): Promise<string> {
+async function buildIsolatedAppFixture(): Promise<{ root: string; entryPath: string }> {
   const distDir = path.join(APP_FIXTURE_DIR, "dist");
   const root = await createIsolatedFixture(
     APP_FIXTURE_DIR,
@@ -208,7 +209,20 @@ async function buildIsolatedAppFixture(): Promise<string> {
     (src) => src !== distDir && !src.startsWith(distDir + path.sep),
     path.join(APP_FIXTURE_DIR, "node_modules"),
   );
-  return buildAppFixture(root);
+  return { root, entryPath: await buildAppFixture(root) };
+}
+
+/** Serve the isolated app-basic build, removing its copy once the server has closed. */
+async function startIsolatedAppProdServer() {
+  const { root, entryPath } = await buildIsolatedAppFixture();
+  const target = await startBuiltProdServer(entryPath);
+  return {
+    ...target,
+    close: async () => {
+      await target.close();
+      await removeIsolatedFixture(root);
+    },
+  };
 }
 
 async function startBuiltProdServer(entryPath: string) {
@@ -269,7 +283,7 @@ const targets: ServerTarget[] = [
     probes: [APP_ROUTE_PROBE],
     externalRewrites: APP_EXTERNAL_REWRITES,
     renderAbort: { page: "/render-abort", probe: "/api/render-abort-probe" },
-    start: async () => startBuiltProdServer(await buildIsolatedAppFixture()),
+    start: startIsolatedAppProdServer,
   },
   {
     // Served by @vitejs/plugin-rsc through srvx, which owns this signal.
