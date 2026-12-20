@@ -191,6 +191,7 @@ describe("dev Cache-Control (Pages Router, custom 404 with getStaticProps)", () 
       async () => {
         const res = await fetch(`${baseUrl}/${page}?end-in-hook`);
         expect(await res.text()).toBe("ended in getInitialProps");
+        expect(res.status).toBe(404);
         expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
       },
       TIMEOUT,
