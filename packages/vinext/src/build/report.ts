@@ -214,6 +214,13 @@ function hasRuntimeExportedNameInProgram(program: Program, name: string): boolea
   for (const node of program.body) {
     if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
     if (declarationHasBindingName(node.declaration, name)) return true;
+    // `export const { POST } = handlers` exports POST at runtime too.
+    if (
+      node.declaration?.type === "VariableDeclaration" &&
+      node.declaration.declarations.some((declarator) => patternBindsName(declarator.id, name))
+    ) {
+      return true;
+    }
 
     for (const specifier of node.specifiers) {
       if (specifier.exportKind === "type") continue;
@@ -221,6 +228,22 @@ function hasRuntimeExportedNameInProgram(program: Program, name: string): boolea
     }
   }
   return false;
+}
+
+/**
+ * Whether the module exports `name` with a value that may be a function: not
+ * `export const <name> = <literal>` or `= undefined`. Next.js checks
+ * `typeof mod.generateStaticParams == "function"`.
+ */
+function exportsPossibleFunctionInProgram(program: Program, name: string): boolean {
+  if (!hasRuntimeExportedNameInProgram(program, name)) return false;
+  const initializer = findExportedConstInitializerInProgram(program, name);
+  if (initializer === null) return true;
+  const expression = unwrapStaticExpression(initializer);
+  return !(
+    expression.type === "Literal" ||
+    (expression.type === "Identifier" && expression.name === "undefined")
+  );
 }
 
 function hasRuntimeExportAllInProgram(program: Program): boolean {
@@ -898,7 +921,7 @@ export function classifyAppRouteHandler(filePath: string): {
         dynamicValue === "error" ||
         revalidateValue === Infinity ||
         (revalidateValue !== null && revalidateValue > 0) ||
-        hasRuntimeExportedNameInProgram(program, "generateStaticParams")),
+        exportsPossibleFunctionInProgram(program, "generateStaticParams")),
   };
 }
 
@@ -933,7 +956,7 @@ export function getStaticExportRouteHandlerConfigError(
 
   if (!hasRuntimeExportedNameInProgram(program, "GET")) return null;
   if (hasRuntimeExportAllInProgram(program)) return null;
-  if (hasRuntimeExportedNameInProgram(program, "generateStaticParams")) return null;
+  if (exportsPossibleFunctionInProgram(program, "generateStaticParams")) return null;
   if (hasRuntimeExportedNameInProgram(program, "dynamic")) {
     // A `dynamic` the build can't read may be "force-static" or "error".
     const dynamicExpression =

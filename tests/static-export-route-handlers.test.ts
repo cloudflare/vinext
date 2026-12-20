@@ -144,6 +144,16 @@ describe("static export: Route Handlers", () => {
     });
   });
 
+  // Next.js's hasNonStaticMethods() sees a POST exported by destructuring.
+  it("leaves out a handler with a destructured POST", async () => {
+    await expect(
+      fs.access(path.join(root, "dist/client/api/destructured-methods")),
+    ).rejects.toThrow();
+    expect(
+      result?.routes.find((entry) => entry.route === "/api/destructured-methods"),
+    ).toMatchObject({ status: "skipped", reason: "api" });
+  });
+
   // `export { mode as dynamic }` may be "force-static", so the export doesn't
   // fail for it as for a handler with no static config.
   it("leaves out a handler whose dynamic the build can't read", async () => {
@@ -231,6 +241,8 @@ describe("static export: a Route Handler that throws", () => {
       "/api/force-static-headers",
       // draftMode().enable() under force-static.
       "/api/draft-mode",
+      // unstable_noStore(), which `dynamic = "error"` rejects too.
+      "/api/no-store",
     ]) {
       expect((error as Error).message).toContain(route);
       await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
@@ -255,11 +267,19 @@ describe("static export: a Route Handler config Next.js rejects", () => {
     );
     expect(error).toBeInstanceOf(Error);
     const message = (error as Error).message;
-    expect(message).toContain(
-      '/api/force-dynamic: export const dynamic = "force-dynamic" on page "/api/force-dynamic" cannot be used with "output: export".',
-    );
-    // No static config, and revalidate = 0, which isn't one.
-    for (const route of ["/api/unconfigured", "/api/revalidate-zero"]) {
+    // Even beside a static signal (revalidate = false).
+    for (const route of ["/api/force-dynamic", "/api/force-dynamic-revalidate"]) {
+      expect(message).toContain(
+        `${route}: export const dynamic = "force-dynamic" on page "${route}" cannot be used with "output: export".`,
+      );
+    }
+    // No static config, revalidate = 0, which isn't one, and a
+    // generateStaticParams that isn't a function.
+    for (const route of [
+      "/api/unconfigured",
+      "/api/revalidate-zero",
+      "/api/undefined-static-params",
+    ]) {
       expect(message).toContain(
         `${route}: export const dynamic = "force-static"/export const revalidate not configured on route "${route}" with "output: export".`,
       );

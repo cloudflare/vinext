@@ -596,6 +596,14 @@ async function executeAppRouteHandlerImpl(
     if (handlerDraftCookie != null) {
       markKnownDynamicAppRoute(options.routePattern);
     }
+    // In a static export's build, a dynamic API that only marks the route
+    // dynamic, such as unstable_noStore() or a no-store fetch, still fails
+    // the build under `dynamic = "error"`, as Next.js's
+    // markCurrentScopeAsDynamic() throws StaticGenBailoutError.
+    // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+    if (isBuildPrerender() && dynamicUsedInHandler) {
+      throw new Error(getAppRouteStaticGenerationErrorMessage(options.routePattern));
+    }
 
     // The route's cache tags, shared by the adapter's response policy (so edge
     // adapters can purge by tag) and the ISR write below. Cheap + side-effect free.
@@ -787,12 +795,20 @@ async function executeAppRouteHandlerImpl(
     });
     // A request read before redirect() or notFound() makes the response
     // depend on the request, so no provider policy may share it.
-    if (specialError && options.consumeDynamicUsage()) {
+    const dynamicUsedBeforeSpecialError = specialError !== null && options.consumeDynamicUsage();
+    if (dynamicUsedBeforeSpecialError) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
     options.clearRequestContext();
+    // As on the normal path, a static export's build fails when the handler
+    // marked itself dynamic before it redirected or called notFound().
+    // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+    const buildDynamicUsageError =
+      dynamicUsedBeforeSpecialError && isBuildPrerender()
+        ? new Error(getAppRouteStaticGenerationErrorMessage(options.routePattern))
+        : null;
 
-    if (specialError) {
+    if (specialError && !buildDynamicUsageError) {
       // A static export writes nothing when the body threw it while the build
       // read it: Next.js's exportAppRoute treats a router error from
       // `response.blob()` as dynamic usage.
@@ -846,9 +862,10 @@ async function executeAppRouteHandlerImpl(
       );
     }
 
-    logRequestError("[vinext] Route handler error:", error);
+    const handlerError = buildDynamicUsageError ?? error;
+    logRequestError("[vinext] Route handler error:", handlerError);
     await options.reportRequestError(
-      error,
+      handlerError,
       {
         path: options.cleanPathname,
         method: options.request.method,
