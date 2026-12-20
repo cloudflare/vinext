@@ -25,7 +25,7 @@ import {
   RedirectBoundary,
   UnauthorizedBoundary,
 } from "vinext/shims/error-boundary";
-import { AppRouterScrollTarget } from "vinext/shims/app-router-scroll";
+import { AppRouterScrollLeaf, AppRouterScrollTarget } from "vinext/shims/app-router-scroll";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import DefaultForbidden from "vinext/shims/default-forbidden";
 import DefaultNotFound from "vinext/shims/default-not-found";
@@ -1573,12 +1573,15 @@ export function buildAppPageElements<
   const pageContent = renderElementWithMetadataOutlet
     ? renderElementWithMetadataOutlet(streamingMetadataOutlet)
     : options.element;
+  // The scroll leaf mounts with the page content, inside its loading
+  // boundaries, so the route's scroll target can tell a suspended page apart.
+  const pageLeafContent = <AppRouterScrollLeaf>{pageContent}</AppRouterScrollLeaf>;
   const pageElement = PageLoadingComponent ? (
     <Suspense key={routeResetKey} fallback={<PageLoadingComponent />}>
-      {pageContent}
+      {pageLeafContent}
     </Suspense>
   ) : (
-    pageContent
+    pageLeafContent
   );
   if (!retainedElementIds.has(pageElementId)) {
     elements[pageElementId] = isPrefetchLoadingShell
@@ -1623,10 +1626,15 @@ export function buildAppPageElements<
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
       const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      // The route's scroll target renders inside this boundary, so its fallback
+      // would unmount it. Next.js wraps each segment's loading boundary in a
+      // scroll handler; this one keeps a pending hash for the page.
       templateElement = (
-        <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
-          {templateElement}
-        </Suspense>
+        <AppRouterScrollTarget>
+          <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
+            {templateElement}
+          </Suspense>
+        </AppRouterScrollTarget>
       );
     }
     elements[templateEntry.id] = renderAfterAppDependencies(templateElement, [
@@ -1700,10 +1708,15 @@ export function buildAppPageElements<
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
       const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      // The route's scroll target renders inside this boundary, so its fallback
+      // would unmount it. Next.js wraps each segment's loading boundary in a
+      // scroll handler; this one keeps a pending hash for the page.
       layoutElement = (
-        <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
-          {layoutElement}
-        </Suspense>
+        <AppRouterScrollTarget>
+          <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
+            {layoutElement}
+          </Suspense>
+        </AppRouterScrollTarget>
       );
     }
     elements[layoutEntry.id] = renderAfterAppDependencies(layoutElement, [
@@ -2174,7 +2187,7 @@ export function buildAppPageElements<
 
   if (isPrefetchLoadingShell) {
     // A prefetch loading shell is a cached payload, not a committed navigation,
-    // so it intentionally does not mount AppRouterScrollTarget — the scroll/focus
+    // so it intentionally does not mount AppRouterScrollTarget — the scroll
     // effect belongs to the real render that replaces this shell (handled in the
     // else branch below).
     if (prefetchLoadingComponent === null) {
@@ -2220,15 +2233,23 @@ export function buildAppPageElements<
       );
     }
 
-    // Mount the scroll/focus target *outside* the loading Suspense so it does
-    // not suspend with the page content. Next.js places ScrollAndMaybeFocusHandler
+    // Mount the scroll target *outside* the loading Suspense so it does
+    // not suspend with the page content. Next.js places its ScrollHandler
     // above the LoadingBoundary for the same reason: the handler must stay
     // committed while the loading.js fallback renders, so the default-navigation
     // scroll fires against the loading boundary's DOM (`should apply scroll when
     // loading.js is used`) and again when the final content commits — rather than
     // relying on a raw post-navigation scrollTo fallback that only runs after the
     // streamed content resolves.
-    routeChildren = <AppRouterScrollTarget>{routeChildren}</AppRouterScrollTarget>;
+    //
+    // A loading.tsx beside page.tsx is wrapped by Next.js' leaf scroll handler,
+    // which drops a hash it can't find yet; one above the page's segment is
+    // wrapped by an ancestor handler, which keeps the hash pending.
+    routeChildren = (
+      <AppRouterScrollTarget wrapsLeafLoadingBoundary={routeLoadingComponent !== null}>
+        {routeChildren}
+      </AppRouterScrollTarget>
+    );
   }
 
   const lastLayoutErrorModule =
