@@ -756,6 +756,7 @@ const DEDUP_TIMEOUT_MS = 60_000;
 export function _resetPendingRefetches(): void {
   pendingRefetches.clear();
   noScopeForegroundRefreshes.clear();
+  evictedForegroundRefreshes.delete(noScopeForegroundRefreshes);
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,6 +1354,29 @@ function getPendingForegroundFetchRefreshes(): Map<string, Promise<BufferedFetch
   return hasRequestScope ? _getState().pendingForegroundFetchRefreshes : noScopeForegroundRefreshes;
 }
 
+/** Set once a later refresh of the same key replaces a timed-out one. */
+type ForegroundRefreshFence = { superseded: boolean };
+
+// Refreshes evicted from a map by the timeout and still running, by map and
+// cache key. A refresh that starts in their place supersedes them, so their
+// later write can't overwrite its newer value.
+const _EVICTED_REFRESHES_KEY = Symbol.for("vinext.fetchCache.evictedForegroundRefreshes");
+const evictedForegroundRefreshes = (_gPending[_EVICTED_REFRESHES_KEY] ??= new WeakMap<
+  Map<string, Promise<BufferedFetchResponse>>,
+  Map<string, ForegroundRefreshFence>
+>()) as WeakMap<Map<string, Promise<BufferedFetchResponse>>, Map<string, ForegroundRefreshFence>>;
+
+function getEvictedForegroundRefreshes(
+  pendingRefreshes: Map<string, Promise<BufferedFetchResponse>>,
+): Map<string, ForegroundRefreshFence> {
+  let evicted = evictedForegroundRefreshes.get(pendingRefreshes);
+  if (!evicted) {
+    evicted = new Map();
+    evictedForegroundRefreshes.set(pendingRefreshes, evicted);
+  }
+  return evicted;
+}
+
 /** Carries a shared foreground refresh's origin error past the cache-read fallback. */
 class SharedFetchRefreshError extends Error {
   constructor(cause: unknown) {
@@ -1846,6 +1870,13 @@ function createPatchedFetch(): typeof globalThis.fetch {
             return recordFetchOutcome(responseFromBuffer(buffered), "miss", cacheReason);
           }
           const staleForWrite = cached;
+          const evictedRefreshes = getEvictedForegroundRefreshes(pendingRefreshes);
+          const replaced = evictedRefreshes.get(cacheKey);
+          if (replaced) {
+            replaced.superseded = true;
+            evictedRefreshes.delete(cacheKey);
+          }
+          const fence: ForegroundRefreshFence = { superseded: false };
           const fetchFresh = createUnsignaledFetch(input, fetchInit);
           const fresh = fetchFresh()
             .catch((err: unknown) => {
@@ -1865,21 +1896,26 @@ function createPatchedFetch(): typeof globalThis.fetch {
                 redirected: response.redirected,
                 url: response.url,
               };
-              // A failed write keeps the fresh response rather than fetching again.
-              await writeFetchCacheResponse(
-                handler,
-                cacheKey,
-                responseFromBuffer(buffered),
-                tags,
-                revalidateSeconds,
-                { cloneForReturn: false, staleEntry: staleForWrite },
-              ).catch((err) => {
-                console.error("[vinext] fetch cache write error:", err);
-              });
+              // A refresh that started after this one timed out stores the
+              // newer value. A failed write keeps the fresh response rather
+              // than fetching again.
+              if (!fence.superseded) {
+                await writeFetchCacheResponse(
+                  handler,
+                  cacheKey,
+                  responseFromBuffer(buffered),
+                  tags,
+                  revalidateSeconds,
+                  { cloneForReturn: false, staleEntry: staleForWrite },
+                ).catch((err) => {
+                  console.error("[vinext] fetch cache write error:", err);
+                });
+              }
               return buffered;
             })
             .finally(() => {
               if (pendingRefreshes.get(cacheKey) === ownRefresh) pendingRefreshes.delete(cacheKey);
+              if (evictedRefreshes.get(cacheKey) === fence) evictedRefreshes.delete(cacheKey);
               clearTimeout(evictionTimeout);
             });
           pendingRefreshes.set(cacheKey, ownRefresh);
@@ -1888,7 +1924,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
           // later reads start their own refresh after DEDUP_TIMEOUT_MS; the
           // reader holding the origin response keeps it.
           const evictionTimeout = setTimeout(() => {
-            if (pendingRefreshes.get(cacheKey) === ownRefresh) pendingRefreshes.delete(cacheKey);
+            if (pendingRefreshes.get(cacheKey) !== ownRefresh) return;
+            pendingRefreshes.delete(cacheKey);
+            evictedRefreshes.set(cacheKey, fence);
           }, DEDUP_TIMEOUT_MS);
           // Its readers handle a rejection; this keeps the write alive.
           const settled = ownRefresh.then(_noop, _noop);

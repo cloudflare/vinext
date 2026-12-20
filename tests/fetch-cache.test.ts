@@ -1855,6 +1855,11 @@ describe("fetch cache shim", () => {
       closeBody();
       expect(await first.text()).toBe("partial");
       expect(await (await joined).text()).toBe("partial");
+
+      // The timed-out refresh finishing late doesn't overwrite the newer entry.
+      const cachedAfter = await fetch(url, { next: { revalidate: 1 } });
+      expect(((await cachedAfter.json()) as { count: number }).count).toBe(2);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }
