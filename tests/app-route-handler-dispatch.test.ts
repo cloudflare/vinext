@@ -764,6 +764,43 @@ describe("app route handler dispatch", () => {
     }
   });
 
+  it("drops a middleware copy of the own-policy marker from a bypassed handler's response", async () => {
+    const response = await dispatchAppRouteHandler({
+      bypassSharedCache: true,
+      cleanPathname: "/api/about",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      isrGet: vi.fn(async () => null),
+      isrRouteKey: (pathname) => `route:${pathname}`,
+      isrSet: vi.fn(),
+      middlewareContext: {
+        headers: new Headers({
+          "Cache-Control": "public, max-age=3600",
+          [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+        }),
+        status: null,
+      },
+      middlewareRequestHeaders: null,
+      params: null,
+      request: new Request("https://example.com/api/%61bout", { method: "OPTIONS" }),
+      route: {
+        pattern: "/api/about",
+        routeHandler: { GET: () => new Response("unused") },
+        routeSegments: ["api", "about"],
+      },
+      scheduleBackgroundRegeneration() {},
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(204);
+    // Only dispatch marks a kept handler policy, so the request stage still
+    // reasserts the never-cache policy on this automatic response.
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+  });
+
   it("leaves a bypassed handler's draft response unmarked", async () => {
     const response = await dispatchAppRouteHandler({
       bypassSharedCache: true,

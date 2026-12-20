@@ -72,7 +72,10 @@ import { runStaticParamsGeneration } from "./static-params-generation.js";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { reportRequestError } from "./instrumentation.js";
 import { applyCdnResponseBuildIdentityHeaders } from "./cache-control.js";
-import { markAppRouteHandlerOwnCachePolicy } from "./route-handler-cache-policy-marker.js";
+import {
+  markAppRouteHandlerOwnCachePolicy,
+  takeAppRouteHandlerOwnCachePolicyMarker,
+} from "./route-handler-cache-policy-marker.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
 import {
   isOnDemandRevalidateRequest,
@@ -267,10 +270,11 @@ export async function dispatchAppRouteHandler(
   // A bypassed handler keeps the Cache-Control it set itself, as Next.js sends
   // it. The request stage reasserts the never-cache policy on every other
   // bypassed response, after next.config headers.
+  // Dispatch alone decides the marker: any other copy of it is dropped.
   return traceResponseStart(
     options.bypassSharedCache === true && handlerPolicy.kept
       ? markAppRouteHandlerOwnCachePolicy(response)
-      : response,
+      : takeAppRouteHandlerOwnCachePolicyMarker(response).response,
   );
 }
 
