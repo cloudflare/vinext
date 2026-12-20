@@ -31,6 +31,7 @@ import {
   rscRequestPath,
   startGzipUpstream,
   testCacheDir,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 
 const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
@@ -2442,7 +2443,7 @@ describe("App Router Production server (startProdServer)", () => {
           Reflect.deleteProperty(globalThis, key);
         }
       }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 
@@ -2578,7 +2579,7 @@ describe("App Router Production server (startProdServer)", () => {
           Reflect.deleteProperty(globalThis, key);
         }
       }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 
@@ -2708,7 +2709,7 @@ describe("App Router Production server (startProdServer)", () => {
           Reflect.deleteProperty(globalThis, key);
         }
       }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 
@@ -3096,7 +3097,7 @@ describe("App Router Production server (startProdServer)", () => {
       expect(await protectedImageRes.text()).toBe("The requested resource isn't a valid image.");
     } finally {
       basePathServer?.close();
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 

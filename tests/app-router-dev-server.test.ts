@@ -2221,6 +2221,16 @@ describe("App Router integration", () => {
     expect(cacheControl).toBeNull();
   });
 
+  it("classes a document dynamic when a Client Component calls noStore() during SSR", async () => {
+    // noStore() runs while SSR renders the Client Component, so only the SSR
+    // scope records the usage; the done script must still report it.
+    const res = await fetch(`${baseUrl}/client-no-store-test`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Client noStore value");
+    expect(html).toContain('"initialCacheKind":"dynamic"');
+  });
+
   it("export const dynamic = 'force-static' sets long-lived Cache-Control", async () => {
     const res = await fetch(`${baseUrl}/static-test`);
     expect(res.status).toBe(200);

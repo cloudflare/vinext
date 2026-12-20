@@ -107,6 +107,96 @@ describe("styled-jsx compatibility plugin", () => {
     expect(buildConfig.environments.client.optimizeDeps.include).toBeUndefined();
   });
 
+  it("loads Next's styled-jsx natively in dev server environments that load React natively", async () => {
+    const plugin = createStyledJsxPlugin(process.cwd());
+    (plugin.configResolved as (config: object) => void)({
+      root: process.cwd(),
+      command: "serve",
+      environments: {},
+    });
+    const resolveId = plugin.resolveId as {
+      handler(this: unknown, source: string, importer?: string, options?: object): Promise<unknown>;
+    };
+    const load = plugin.load as { handler(id: string): string };
+    const environment = (name: string, external: string[]) => ({
+      environment: { name, config: { consumer: "server", resolve: { external } } },
+    });
+
+    const nativeId = await resolveId.handler.call(
+      environment("ssr", ["react", "react-dom"]),
+      "styled-jsx",
+      undefined,
+      {},
+    );
+    expect(nativeId).toMatch(/^\0vinext-styled-jsx-native:.*\/styled-jsx\/index\.js$/);
+    const wrapper = load.handler(nativeId as string);
+    expect(wrapper).toContain('import { createRequire } from "node:module";');
+    expect(wrapper).toContain("export default styledJsx;");
+    expect(wrapper).toMatch(/export const \{[^}]*\bStyleRegistry\b[^}]*\} = styledJsx;/);
+    expect(wrapper).toMatch(/export const \{[^}]*\bcreateStyleRegistry\b[^}]*\} = styledJsx;/);
+
+    // A server environment that bundles React (Workers) keeps the file path.
+    const bundledId = await resolveId.handler.call(
+      environment("ssr", []),
+      "styled-jsx",
+      undefined,
+      {},
+    );
+    expect(bundledId).toMatch(/\/styled-jsx\/index\.js$/);
+    expect(bundledId).not.toMatch(/^\0/);
+  });
+
+  it("routes the app's server styled-jsx imports through the render's registry wrapper", async () => {
+    const plugin = createStyledJsxPlugin(process.cwd());
+    const resolveId = plugin.resolveId as {
+      handler(this: unknown, source: string, importer?: string, options?: object): Promise<unknown>;
+    };
+    const load = plugin.load as { handler(id: string): string };
+    const environment = (name: string, consumer: string) => ({
+      environment: { name, config: { consumer, resolve: { external: [] } } },
+    });
+
+    const wrapperId = await resolveId.handler.call(
+      environment("ssr", "server"),
+      "styled-jsx",
+      "/app/pages/index.jsx",
+      {},
+    );
+    expect(wrapperId).toBe("\0virtual:vinext-styled-jsx");
+    const wrapper = load.handler(wrapperId as string);
+    expect(wrapper).toContain("export function StyleRegistry(props)");
+    expect(wrapper).toContain("registry: collector.registry");
+    expect(wrapper).toContain("export function useStyleRegistry()");
+    expect(wrapper).toContain('import style from "virtual:vinext-styled-jsx-style";');
+
+    // `styled-jsx/style`, from compiled app code or a precompiled dependency.
+    for (const importer of ["/app/pages/index.jsx", "/app/node_modules/lib/index.js"]) {
+      for (const source of ["styled-jsx/style", "styled-jsx/style.js"]) {
+        const styleId = await resolveId.handler.call(
+          environment("ssr", "server"),
+          source,
+          importer,
+          {},
+        );
+        expect(styleId).toBe("\0virtual:vinext-styled-jsx-style");
+      }
+    }
+
+    // The wrappers themselves, the browser and React Server Components get
+    // styled-jsx's own modules.
+    for (const source of ["styled-jsx", "styled-jsx/style"]) {
+      for (const [context, importer] of [
+        [environment("ssr", "server"), "\0virtual:vinext-styled-jsx"],
+        [environment("ssr", "server"), "\0virtual:vinext-styled-jsx-style"],
+        [environment("rsc", "server"), "/app/pages/index.jsx"],
+        [environment("client", "client"), "/app/pages/index.jsx"],
+      ] as const) {
+        const id = await resolveId.handler.call(context, source, importer, {});
+        expect(id).not.toMatch(/^\0virtual:/);
+      }
+    }
+  });
+
   it("leaves ordinary style tags untouched when Next is not installed", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-no-next-"));
     temporaryDirectories.push(root);
@@ -262,6 +352,22 @@ describe("styled-jsx compatibility plugin", () => {
     expect(result.code).toContain('from "styled-jsx/style"');
     expect(result.code).toContain("button.jsx-");
     expect(result.code).not.toContain("styled-jsx/css");
+  });
+
+  it("renders server styled-jsx through the Pages render's collector", async () => {
+    const plugin = createStyledJsxPlugin(process.cwd());
+    const resolveId = plugin.resolveId as { handler(source: string): Promise<string | null> };
+    const load = plugin.load as { handler(id: string): string };
+
+    const resolved = await resolveId.handler("virtual:vinext-styled-jsx-style");
+    expect(resolved).toBe("\0virtual:vinext-styled-jsx-style");
+    const wrapper = load.handler(resolved!);
+    expect(wrapper).toContain('import JSXStyle from "styled-jsx/style";');
+    expect(wrapper).toContain(
+      'import { StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";',
+    );
+    expect(wrapper).toContain("collector.registry ??= createStyleRegistry();");
+    expect(wrapper).toContain("VinextJSXStyle.dynamic = JSXStyle.dynamic;");
   });
 
   it("transforms global style tags", async () => {

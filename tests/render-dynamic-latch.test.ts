@@ -362,7 +362,9 @@ describe("render dynamic latch", () => {
           expect(await getValue()).toBe("stale");
           await Promise.all(refreshes);
 
-          expect(refreshes).toHaveLength(1);
+          // The refresh, and the fill of the cached function it reads, which a
+          // concurrent request could join.
+          expect(refreshes).toHaveLength(2);
           expect(getRequestContext().requestScopedCacheLife).toBeNull();
           expect(getCollectedFetchTags()).toEqual([]);
         });
@@ -373,14 +375,19 @@ describe("render dynamic latch", () => {
         await runScenario(async (refreshes) => {
           const readOuter = registerCachedFunction(async () => {
             cacheLife({ stale: 45, revalidate: 60, expire: 300 });
+            // This function's own fill is already kept alive, and settles only
+            // once it returns.
+            const before = refreshes.length;
             const value = await getValue();
             // Let the refresh finish while the enclosing cache is still open.
-            await Promise.all(refreshes);
+            await Promise.all(refreshes.slice(before));
             return value;
           }, "test:refresh-probe:outer");
 
           expect(await readOuter()).toBe("stale");
-          expect(refreshes).toHaveLength(1);
+          // The enclosing fill, the refresh and the fill of the cached function
+          // the refresh reads.
+          expect(refreshes).toHaveLength(3);
           expect(getRequestContext().requestScopedCacheLife?.stale).toBe(45);
         });
       });

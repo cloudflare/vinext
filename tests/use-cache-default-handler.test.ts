@@ -551,6 +551,219 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     }
   });
 
+  // Next.js (use-cache-wrapper.ts, `crossRequestPendingCacheInvocations` and
+  // `skipCrossRequestDedupe`): concurrent requests for the same key share one
+  // fill for every kind except production private caches and draft mode.
+  it.each([
+    ["use cache", ""],
+    ["use cache: remote", "remote"],
+  ])('shares one fill between concurrent cold production requests for "%s"', async (_, variant) => {
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(
+      async (id: string) => {
+        const run = ++runs;
+        await gate;
+        return `row:${id}:${run}`;
+      },
+      `test:cross-request-fill:${variant}`,
+      variant,
+    );
+    const pending: Promise<unknown>[] = [];
+    const request = () =>
+      runWithRequestContext(
+        createRequestContext({
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        }),
+        () => cached("a"),
+      );
+
+    const results = Promise.all([request(), request(), request()]);
+    // Let every request reach its cache lookup before the fill settles.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    await expect(results).resolves.toEqual(["row:a:1", "row:a:1", "row:a:1"]);
+    expect(runs).toBe(1);
+    await Promise.all(pending);
+    // Only the leader writes; the default kind stays off the adapter.
+    expect(adapter.calls.filter((call) => call.startsWith("set "))).toHaveLength(
+      variant === "remote" ? 1 : 0,
+    );
+  });
+
+  // Next.js (use-cache-wrapper.ts, `crossRequestPendingCacheInvocations`): the
+  // leader registers before its handler lookup, so concurrent requests for a
+  // warm entry share that lookup.
+  it('shares one adapter lookup between concurrent requests for a warm "use cache: remote" entry', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async (id: string) => `row:${id}:${++runs}`,
+      "test:cross-request-warm-lookup",
+      "remote",
+    );
+    const pending: Promise<unknown>[] = [];
+    const request = () =>
+      runWithRequestContext(
+        createRequestContext({
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        }),
+        () => cached("a"),
+      );
+    await expect(request()).resolves.toBe("row:a:1");
+    await Promise.all(pending);
+
+    // Hold the next lookup open until every request has reached it.
+    const get = adapter.get.bind(adapter);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const spy = vi.spyOn(adapter, "get").mockImplementation(async (...args) => {
+      await gate;
+      return get(...args);
+    });
+    try {
+      const results = Promise.all([request(), request(), request()]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      await expect(results).resolves.toEqual(["row:a:1", "row:a:1", "row:a:1"]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(runs).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // Whatever fails the lookup after a request leads it, the pending lookup
+  // settles, so a later request for the key isn't left waiting on it.
+  it("doesn't leave later requests waiting on a lookup that failed", async () => {
+    class MalformedEntryAdapter extends RemoteAdapter {
+      override async get(): Promise<CacheHandlerValue | null> {
+        // A FETCH value without the data headers vinext reads.
+        return { lastModified: Date.now(), value: { kind: "FETCH", data: {} } } as never;
+      }
+    }
+    setDataCacheHandler(new MalformedEntryAdapter());
+    const cached = registerCachedFunction(
+      async () => "value",
+      "test:cross-request-failed-lookup",
+      "remote",
+    );
+    const request = () => runWithRequestContext(createRequestContext(), () => cached());
+    const settles = (promise: Promise<unknown>) =>
+      Promise.race([
+        promise.then(
+          () => "settled",
+          () => "settled",
+        ),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 500)),
+      ]);
+
+    await expect(settles(request())).resolves.toBe("settled");
+    await expect(settles(request())).resolves.toBe("settled");
+  });
+
+  // Next.js (use-cache-wrapper.ts, `saveToCacheHandler`) turns a `set()` that
+  // throws synchronously into a rejected write, and still shares the entry.
+  it("shares one fill when the adapter's set() throws synchronously", async () => {
+    class ThrowingSetAdapter extends RemoteAdapter {
+      override set(): Promise<void> {
+        throw new Error("set failed");
+      }
+    }
+    setDataCacheHandler(new ThrowingSetAdapter());
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(
+      async () => {
+        const run = ++runs;
+        await gate;
+        return `value-${run}`;
+      },
+      "test:cross-request-fill-throwing-set",
+      "remote",
+    );
+    const request = () => runWithRequestContext(createRequestContext(), () => cached());
+
+    const results = Promise.all([request(), request(), request()]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    await expect(results).resolves.toEqual(["value-1", "value-1", "value-1"]);
+    expect(runs).toBe(1);
+  });
+
+  it("fails the joiners of a failed production fill with the leader's error", async () => {
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(
+      async () => {
+        runs++;
+        await gate;
+        throw new Error("fill failed");
+      },
+      "test:cross-request-fill-error",
+      "remote",
+    );
+    const request = () => runWithRequestContext(createRequestContext(), () => cached());
+
+    const first = request();
+    const joiner = request();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+    await expect(first).rejects.toThrow("fill failed");
+    await expect(joiner).rejects.toThrow("fill failed");
+    expect(runs).toBe(1);
+  });
+
+  // Next.js's `skipCrossRequestDedupe`: a draft mode request neither leads a
+  // fill others join nor joins a public one, and production private caches
+  // never share one.
+  it("keeps draft mode requests and production private caches out of shared fills", async () => {
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fill = async () => {
+      const run = ++runs;
+      await gate;
+      return `value-${run}`;
+    };
+    const remote = registerCachedFunction(fill, "test:cross-request-fill-draft", "remote");
+    const privateFn = registerCachedFunction(fill, "test:cross-request-fill-private", "private");
+    const request = <T>(fn: () => Promise<T>, draftModeEnabled = false) =>
+      runWithRequestContext(
+        createRequestContext({
+          headersContext: {
+            ...headersContextFromRequest(new Request("http://localhost/")),
+            draftModeEnabled,
+          },
+        }),
+        fn,
+      );
+
+    const draftFirst = request(() => remote(), true);
+    const publicLeader = request(() => remote());
+    const draftJoiner = request(() => remote(), true);
+    const privateFirst = request(() => privateFn());
+    const privateSecond = request(() => privateFn());
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    const values = await Promise.all([
+      draftFirst,
+      publicLeader,
+      draftJoiner,
+      privateFirst,
+      privateSecond,
+    ]);
+    // Each request ran its own fill.
+    expect(runs).toBe(5);
+    expect(new Set(values).size).toBe(5);
+  });
+
   it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {
     let runs = 0;
     const cached = registerCachedFunction(async () => `value-${++runs}`, "test:default-kind-sized");

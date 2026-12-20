@@ -74,6 +74,42 @@ describe('"use cache" root-param entry generation', () => {
     knownRootParams?.clear();
   });
 
+  // Next.js keeps a failed shared entry's root params, so a concurrent request
+  // with other root params retries under its own key instead of failing with
+  // the leader's error, and one with the same root params shares the failure.
+  it("retries a failed shared fill under the joiner's own root params", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { getRootParam, runWithRootParamsScope } =
+      await import("../packages/vinext/src/shims/root-params.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const runs: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(async () => {
+      const lang = String(await getRootParam("lang"));
+      runs.push(lang);
+      await gate;
+      throw new Error(`failed:${lang}`);
+    }, "test:cross-request-failed-fill-root-params");
+    const request = (lang: string) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runWithRootParamsScope({ lang }, () => cached()),
+      );
+
+    const en = request("en");
+    const sameRoot = request("en");
+    const fr = request("fr");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    await expect(en).rejects.toThrow("failed:en");
+    await expect(sameRoot).rejects.toThrow("failed:en");
+    await expect(fr).rejects.toThrow("failed:fr");
+    expect(runs).toEqual(["en", "fr"]);
+  });
+
   // Ported from Next.js: test/e2e/app-dir/app-root-params-getters/use-cache.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-root-params-getters/use-cache.test.ts
   it("tracks root params read by a returned lazy Server Component", async () => {
