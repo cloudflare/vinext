@@ -2730,6 +2730,34 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
   };
+  const babelConfigPlugin = createBabelConfigPlugin({
+    getNextConfig: () => nextConfig,
+    vinextRuntimeDir: __dirname,
+    // Module ids are real paths: compare them with the canonical
+    // directories, as the route transforms do, so a symlinked pages/ or
+    // app/ is recognised.
+    isRouteFile: async (file) => {
+      const canonicalFile = canonicalizePageTransformPath(file);
+      if (
+        (hasPagesDir &&
+          isPathInside(canonicalPagesDir, canonicalFile) &&
+          fileMatcher.isPageFile(canonicalFile)) ||
+        (canonicalMiddlewarePath !== null && canonicalMiddlewarePath === canonicalFile)
+      ) {
+        return true;
+      }
+      // Only the segment files route discovery found: a module named like
+      // one in a private folder (`app/_components/page.js`) isn't a route.
+      return (
+        hasAppDir &&
+        isPathInside(canonicalAppDir, canonicalFile) &&
+        (fileMatcher.isAppRouterPage(canonicalFile) ||
+          fileMatcher.isAppLayoutFile(canonicalFile) ||
+          fileMatcher.isAppDefaultFile(canonicalFile)) &&
+        (await getAppSegmentConfigFiles()).has(canonicalFile)
+      );
+    },
+  });
   // Next.js statically checks the `prefetch` route segment config of App
   // pages and layouts: its value, that the module is a Server Component,
   // and that cacheComponents is enabled. Every App segment module reaches
@@ -2752,7 +2780,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         if (!hasAppDir || this.environment?.name !== "rsc") return null;
         const modulePath = stripViteModuleQuery(id);
         const scriptSource = isAppSegmentScriptSource(modulePath);
-        if (scriptSource !== (stage === "pre")) return null;
+        // A script source is checked as written, and, when the project's
+        // Babel config compiled it, its compiled value too, as a Next build
+        // parses each route's loaded modules after its loaders ran.
+        const compiledScript =
+          stage === "post" && scriptSource && babelConfigPlugin.api!.isActive();
+        if (scriptSource !== (stage === "pre") && !compiledScript) return null;
         const canonicalId = canonicalizePageTransformPath(modulePath);
         if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
         // Only the segment files route discovery found: an ordinary module
@@ -2762,7 +2795,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Defaults, and sources Next.js doesn't statically analyse (MDX),
         // are checked only by Next's parse of each route's loaded modules:
         // in every build, and in dev only for dynamic routes.
-        const valueOnly = segmentFile.valueOnly === true || !scriptSource;
+        const valueOnly = segmentFile.valueOnly === true || !scriptSource || compiledScript;
         if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
         validateAppSegmentConfig(code, {
           cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
@@ -3613,27 +3646,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // A project Babel config runs before every compilation transform, as
     // Turbopack's Babel loader does ahead of SWC, so syntax only it
     // understands (Flow, a plugin's output) reaches them as plain JS/TS.
-    createBabelConfigPlugin({
-      getNextConfig: () => nextConfig,
-      vinextRuntimeDir: __dirname,
-      // Module ids are real paths: compare them with the canonical
-      // directories, as the route transforms do, so a symlinked pages/ or
-      // app/ is recognised.
-      isRouteFile: (file) => {
-        const canonicalFile = canonicalizePageTransformPath(file);
-        return (
-          (hasPagesDir &&
-            isPathInside(canonicalPagesDir, canonicalFile) &&
-            fileMatcher.isPageFile(canonicalFile)) ||
-          (hasAppDir &&
-            isPathInside(canonicalAppDir, canonicalFile) &&
-            (fileMatcher.isAppRouterPage(canonicalFile) ||
-              fileMatcher.isAppLayoutFile(canonicalFile) ||
-              fileMatcher.isAppDefaultFile(canonicalFile))) ||
-          (canonicalMiddlewarePath !== null && canonicalMiddlewarePath === canonicalFile)
-        );
-      },
-    }),
+    babelConfigPlugin,
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3

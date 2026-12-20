@@ -13,6 +13,7 @@
  * workspace doesn't install.
  */
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createServer, type ResolvedConfig } from "vite";
@@ -28,6 +29,15 @@ const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-co
 const MJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-mjs");
 const CJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-cjs");
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
+const FALLBACK_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-fallback");
+const APP_SEGMENT_CONFIG_COMPILED_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-babel-segment-config-compiled",
+);
+const APP_FLOW_PRIVATE_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-babel-flow-private",
+);
 const APP_SEGMENT_CONFIG_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/app-babel-segment-config",
@@ -115,33 +125,64 @@ describe("project Babel config", () => {
     );
   }, 120_000);
 
-  it("stops applying a config that build --watch sees deleted", async () => {
+  /**
+   * A copy of a fixture in a temporary directory beside a link to
+   * babel-config-options, whose preset the configs list, so a test can delete
+   * a config file. Returns a transform of the copy's src/target.js after
+   * `configResolved` of a build, and the copy's root.
+   */
+  function watchedBuildCopy(fixture: string) {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-babel-watch-"));
+    buildDirs.push(parent);
+    const root = path.join(parent, path.basename(fixture));
+    fs.cpSync(fixture, root, { recursive: true });
+    if (fixture !== OPTIONS_FIXTURE) {
+      fs.symlinkSync(OPTIONS_FIXTURE, path.join(parent, path.basename(OPTIONS_FIXTURE)), "dir");
+    }
     const plugin = createBabelConfigPlugin({
       getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+      // The copy has no node_modules: use the workspace's @babel/core.
+      resolveBabelCore: () => createRequire(import.meta.url).resolve("@babel/core"),
     });
-    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
-    configResolved({
-      root: OPTIONS_FIXTURE,
+    (plugin.configResolved as (config: ResolvedConfig) => void)({
+      root,
       command: "build",
       logger: { info() {} },
     } as unknown as ResolvedConfig);
     const transform = plugin.transform as {
       handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
     };
-    const file = path.join(OPTIONS_FIXTURE, "src/target.js");
-    const code = fs.readFileSync(file, "utf-8");
+    const file = path.join(root, "src/target.js");
     const run = () =>
       transform.handler.call(
         { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
-        code,
+        fs.readFileSync(file, "utf-8"),
         file,
       );
+    const deleteConfig = (name: string) => {
+      fs.rmSync(path.join(root, name));
+      (plugin.watchChange as (id: string, change: { event: string }) => void)(
+        path.join(root, name),
+        { event: "delete" },
+      );
+    };
+    return { run, deleteConfig };
+  }
 
+  it("stops applying a config that build --watch sees deleted", async () => {
+    const { run, deleteConfig } = watchedBuildCopy(OPTIONS_FIXTURE);
     expect((await run())?.code).toContain('const target = "web"');
-    (plugin.watchChange as (id: string, change: { event: string }) => void)(
-      path.join(OPTIONS_FIXTURE, ".babelrc"),
-      { event: "delete" },
-    );
+    deleteConfig(".babelrc");
+    expect(await run()).toBeNull();
+  });
+
+  it("applies the next config in Turbopack's order when build --watch sees one deleted", async () => {
+    // With .babelrc gone, babel.config.json is the config Next would pick.
+    const { run, deleteConfig } = watchedBuildCopy(FALLBACK_FIXTURE);
+    expect((await run())?.code).toContain('const target = "web"');
+    deleteConfig(".babelrc");
+    expect((await run())?.code).toContain('const target = "web"');
+    deleteConfig("babel.config.json");
     expect(await run()).toBeNull();
   });
 
@@ -313,6 +354,16 @@ describe("project Babel config", () => {
     expect(optimizerPluginName(OPTIONS_FIXTURE)).not.toBe(name);
     expect(optimizerPluginName(FIXTURE, ["flow-typed-lib"])).not.toBe(name);
     expect(optimizerPluginName(FIXTURE, ["b", "a"])).toBe(optimizerPluginName(FIXTURE, ["a", "b"]));
+    // Babel picks a config's `env` block by BABEL_ENV, which Vite's own
+    // optimizer hash leaves out.
+    const babelEnv = process.env.BABEL_ENV;
+    try {
+      process.env.BABEL_ENV = "vinext-test-env";
+      expect(optimizerPluginName(FIXTURE)).not.toBe(name);
+    } finally {
+      if (babelEnv === undefined) delete process.env.BABEL_ENV;
+      else process.env.BABEL_ENV = babelEnv;
+    }
   });
 
   it("runs the optimizer pass ahead of the configured optimizer plugins", () => {
@@ -344,6 +395,29 @@ describe("project Babel config", () => {
     await expect(buildAppFixture(APP_SEGMENT_CONFIG_FIXTURE)).rejects.toThrow(
       /Invalid prefetch value "not-a-prefetch-value" on "\/"/,
     );
+  }, 120_000);
+
+  it("checks route segment configs on the module Babel compiled too, in a build", async () => {
+    // Next's build parses each route's loaded modules (collectSegments), after
+    // its loaders ran: a Babel plugin that makes a valid value invalid fails it.
+    await expect(
+      buildAppFixture(APP_SEGMENT_CONFIG_COMPILED_FIXTURE, { cacheComponents: true }),
+    ).rejects.toThrow(/Invalid prefetch value "not-a-prefetch-value" on "\/"/);
+  }, 120_000);
+
+  it("compiles Babel-only syntax in a page-named module of a private folder", async () => {
+    // app/_components/page.js isn't a route, so vinext reads nothing from its
+    // source before Babel runs.
+    const entryPath = await buildAppFixture(APP_FLOW_PRIVATE_FIXTURE);
+    const serverDir = path.dirname(entryPath);
+    buildDirs.push(path.dirname(serverDir));
+    const server = fs
+      .readdirSync(serverDir, { recursive: true, encoding: "utf-8" })
+      .filter((file) => file.endsWith(".js"))
+      .map((file) => fs.readFileSync(path.join(serverDir, file), "utf-8"))
+      .join("\n");
+    expect(server).toContain("Private Babel");
+    expect(server).not.toMatch(/\btype Props\b/);
   }, 120_000);
 
   it("validates middleware exports on the source, before Babel", () => {

@@ -146,7 +146,7 @@ type BabelConfigPluginOptions = {
    * Whether vinext reads this file's exports or segment config from its
    * source (pages, App Router page/layout/default/route files, middleware).
    */
-  isRouteFile?: (filename: string) => boolean;
+  isRouteFile?: (filename: string) => boolean | Promise<boolean>;
 };
 
 /** The project's Babel config file, as Turbopack finds it: in the root only. */
@@ -164,12 +164,15 @@ export function findBabelConfigFile(root: string): string | null {
 
 /**
  * A hash of what the dev optimizer's Babel pass depends on, the Babel config
- * files in the root and `transpilePackages`, for its cache key: Vite hashes
- * only the names of `optimizeDeps` plugins into it.
+ * files in the root, `transpilePackages` and the env name Babel picks a
+ * config's `env` block by, for its cache key: Vite hashes only the names of
+ * `optimizeDeps` plugins into it.
  */
 function optimizerPassHash(root: string, transpilePackages: readonly string[]): string {
   const hash = createHash("sha256");
   hash.update(JSON.stringify([...transpilePackages].sort())).update("\0");
+  // Babel's default `envName` (@babel/core `getEnv`), as no `envName` is passed.
+  hash.update(process.env.BABEL_ENV || process.env.NODE_ENV || "development").update("\0");
   for (const name of BABEL_CONFIG_FILES) {
     try {
       const content = fs.readFileSync(path.join(root, name));
@@ -206,7 +209,14 @@ function resolveProjectBabelCore(root: string): string | null {
   }
 }
 
-export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plugin {
+export type BabelConfigPluginApi = {
+  /** Whether the project's Babel config transforms the app's files. */
+  isActive(): boolean;
+};
+
+export function createBabelConfigPlugin(
+  options: BabelConfigPluginOptions,
+): Plugin<BabelConfigPluginApi> {
   const resolveBabelCore = options.resolveBabelCore ?? resolveProjectBabelCore;
   let root = "";
   let configFile: string | null = null;
@@ -323,11 +333,41 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
     return findBabelConfigFile(configRoot) !== null;
   }
 
+  /**
+   * The config file Turbopack would pick in the root, checked as Next's loader
+   * checks it, or null when there is none.
+   */
+  function selectConfigFile(): string | null {
+    const found = findBabelConfigFile(root);
+    if (!found) return null;
+    if (!JSON_CONFIG_RE.test(found) && !JS_CONFIG_RE.test(found)) {
+      // Next's loader fails every module with an .mjs config (get-config.ts).
+      throw new Error(
+        `[vinext] Found a Babel config at ${path.basename(found)}, but the Next.js Babel loader ` +
+          "does not support .mjs config files.",
+      );
+    }
+
+    babelCorePath = resolveBabelCore(root);
+    if (!babelCorePath) {
+      throw new Error(
+        `[vinext] Found a Babel config at ${path.basename(found)}, but @babel/core is not installed.\n` +
+          `Next.js runs this config over your app's files. To do the same, run: ` +
+          `${detectPackageManager(root)} @babel/core\n` +
+          "To build without it, set `experimental.turbopackUseBuiltinBabel: false` in your next.config.",
+      );
+    }
+    return found;
+  }
+
   let configRoot = "";
 
   return {
     name: "vinext:babel",
     enforce: "pre",
+    api: {
+      isActive: () => configFile !== null,
+    },
     // `vite preview` serves a finished build and transforms nothing.
     apply: (_config, env) => env.isPreview !== true,
 
@@ -387,27 +427,10 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       if (nextConfig?.turbopackUseBuiltinBabel === false) return;
       transpilePackages = nextConfig?.turbopackTranspilePackages ?? [];
 
-      const found = findBabelConfigFile(root);
-      if (!found) return;
-      if (!JSON_CONFIG_RE.test(found) && !JS_CONFIG_RE.test(found)) {
-        // Next's loader fails every module with an .mjs config (get-config.ts).
-        throw new Error(
-          `[vinext] Found a Babel config at ${path.basename(found)}, but the Next.js Babel loader ` +
-            "does not support .mjs config files.",
-        );
+      configFile = selectConfigFile();
+      if (configFile) {
+        config.logger.info(`[vinext] Using external babel configuration from ${configFile}`);
       }
-
-      babelCorePath = resolveBabelCore(root);
-      if (!babelCorePath) {
-        throw new Error(
-          `[vinext] Found a Babel config at ${path.basename(found)}, but @babel/core is not installed.\n` +
-            `Next.js runs this config over your app's files. To do the same, run: ` +
-            `${detectPackageManager(root)} @babel/core\n` +
-            "To build without it, set `experimental.turbopackUseBuiltinBabel: false` in your next.config.",
-        );
-      }
-      configFile = found;
-      config.logger.info(`[vinext] Using external babel configuration from ${configFile}`);
     },
 
     watchChange(id, change) {
@@ -415,9 +438,10 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       // `build --watch` keeps the build cache across rebuilds: drop the output
       // of the old config.
       if (buildCache) buildCache = createTransformCache();
-      // A deleted config no longer applies. Adding one needs a restart.
+      // A deleted config no longer applies, but one it took precedence over
+      // still does. Adding one needs a restart.
       if (change.event === "delete") {
-        configFile = null;
+        configFile = selectConfigFile();
         customConfig = null;
       }
     },
@@ -437,7 +461,7 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
         // vinext reads route files' exports from their source before Babel
         // runs. Stop, as a build without the Babel config would, rather than
         // miss a `getServerSideProps` or segment config it can't parse.
-        if (options.isRouteFile?.(filename) && !canAnalyzeRouteSource(code)) {
+        if ((await options.isRouteFile?.(filename)) && !canAnalyzeRouteSource(code)) {
           throw new Error(
             `[vinext] Can't read the exports of ${path.relative(root, filename)}: it uses syntax ` +
               "that only your Babel config can parse, and vinext reads the exports and segment " +
