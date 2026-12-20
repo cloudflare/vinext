@@ -82,7 +82,7 @@ import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
  * prerender secret, so another request the prerender server answers (a
  * handler fetching another one) runs as at request time.
  */
-function isBuildPrerender(): boolean {
+export function isBuildPrerender(): boolean {
   return (
     process.env.VINEXT_PRERENDER === "1" && getRequestExecutionContext()?.isBuildPrerender === true
   );

@@ -201,6 +201,55 @@ describe("app route handler dispatch", () => {
     }
   });
 
+  // A static export's build calls the handler directly, as Next.js's
+  // exportAppRoute does, so a stored response never answers in its place.
+  // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+  it("runs the handler instead of reading the route cache for a static export's build", async () => {
+    const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("stored")));
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const response = await runWithExecutionContext(
+        { waitUntil() {}, isBuildPrerender: true },
+        () =>
+          // The build's `dynamic = "error"` replaces the headers context, so
+          // keep it in a request context of its own.
+          runWithRequestContext(createRequestContext(), () =>
+            dispatchAppRouteHandler({
+              cleanPathname: "/api/exported",
+              clearRequestContext() {},
+              draftModeSecret: "test-draft-secret",
+              i18n: null,
+              isDevelopment: false,
+              isProduction: true,
+              isrGet,
+              isrRouteKey: (pathname) => "route:" + pathname,
+              async isrSet() {},
+              middlewareContext: { headers: null, status: null },
+              middlewareRequestHeaders: null,
+              params: null,
+              request: new Request("https://example.com/api/exported"),
+              route: {
+                pattern: "/api/exported",
+                routeHandler: {
+                  revalidate: false,
+                  GET: () => new Response("fresh"),
+                },
+                routeSegments: ["api", "exported"],
+              },
+              scheduleBackgroundRegeneration() {},
+              searchParams: new URLSearchParams(),
+            }),
+          ),
+      );
+
+      expect(isrGet).not.toHaveBeenCalled();
+      expect(response.headers.get("x-vinext-prerender-route-handler")).toBe("%2Fapi%2Fexported");
+      await expect(response.text()).resolves.toBe("fresh");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([
     { label: "revalidate = 0", revalidate: 0 },
     { label: "revalidate = false", revalidate: false },
