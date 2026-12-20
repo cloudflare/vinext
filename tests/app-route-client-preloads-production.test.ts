@@ -509,6 +509,36 @@ describe("App Router production SSR route client reference preloads", () => {
     expect(hrefs.indexOf(slowHref)).toBeGreaterThan(hrefs.indexOf(fastHref));
   });
 
+  // The Flight client may read a client reference just after React writes
+  // the shell's head, before the stream transform splices the streamed
+  // links in. React can then only preload what that read links, so the
+  // splice must still link it. Whether a read lands there depends on timing,
+  // so this renders the page many times.
+  it("links streamed and later components' stylesheets in the head when a reference is read just after the shell", async () => {
+    const panelHref = cssHref(".race-panel");
+    const lateHref = cssHref(".race-late");
+    expect(panelHref).not.toBe(lateHref);
+    const failures: string[] = [];
+    for (let delay = 0; delay <= 4; delay++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const html = await (await fetch(`${baseUrl}/streamed-race?delay=${delay}`)).text();
+        expect(html).toContain('data-testid="race-panel"');
+        expect(html).toContain('data-testid="race-late"');
+        const headHrefs = stylesheetHrefs(html.slice(0, html.indexOf("</head>")));
+        expect(new Set(headHrefs).size).toBe(headHrefs.length);
+        const missing = [
+          ["panel", panelHref],
+          ["late", lateHref],
+        ].filter(([, href]) => !headHrefs.includes(href!));
+        if (missing.length > 0) {
+          const names = missing.map(([name]) => name).join(", ");
+          failures.push(`delay=${delay} attempt=${attempt}: ${names}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
   it.each([
     // Turbopack's order: the component imported last wins (webpack's build
     // lets the top-level-await one win here).
