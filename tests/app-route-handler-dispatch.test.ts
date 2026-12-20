@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { dispatchAppRouteHandler } from "../packages/vinext/src/server/app-route-handler-dispatch.js";
 import type { CachedRouteValue } from "../packages/vinext/src/shims/cache.js";
@@ -711,9 +711,14 @@ describe("app route handler dispatch", () => {
   });
 
   it("keeps a bypassed handler's proxied fetch() response policy when identity headers rebuild it", async () => {
-    const upstream = createServer((_request, response) => {
-      response.setHeader("Cache-Control", "public, max-age=3600");
-      response.end("proxied");
+    // A raw reply without Content-Length or Transfer-Encoding, so the
+    // handler's immutable fetch() response reaches dispatch unrebuilt.
+    const upstream = createNetServer((socket) => {
+      socket.once("data", () => {
+        socket.end(
+          "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=60\r\nConnection: close\r\n\r\nproxied",
+        );
+      });
     });
     await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
     const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/`;
@@ -745,7 +750,7 @@ describe("app route handler dispatch", () => {
       });
 
       expect(response.headers.get("X-Vinext-Build-Id")).toBe("build-a");
-      expect(response.headers.get("Cache-Control")).toBe("public, max-age=3600");
+      expect(response.headers.get("Cache-Control")).toBe("private, max-age=60");
       await expect(response.text()).resolves.toBe("proxied");
     } finally {
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());
