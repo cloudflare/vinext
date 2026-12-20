@@ -337,9 +337,10 @@ async function waitForCondition(
 }
 
 // Building a fixture takes about 30 s on CI and close to a minute on a slower
-// machine, so a test that needs its own build makes it with useFixtureBuild,
-// in a hook with this timeout. The test's own timeout covers only its server
-// and its requests.
+// machine, so every hook that builds one gets this timeout: the shared
+// app-basic build, and each test that needs its own build, which makes it with
+// useFixtureBuild. The test's own timeout covers only its server and its
+// requests.
 const FIXTURE_BUILD_TIMEOUT_MS = 180_000;
 
 type CopiedFixture = { root: string; remove: () => void };
@@ -615,7 +616,7 @@ describe("App Router Production server (startProdServer)", () => {
       }
       throw error;
     }
-  }, 60000);
+  }, FIXTURE_BUILD_TIMEOUT_MS);
 
   afterAll(async () => {
     server?.close();
