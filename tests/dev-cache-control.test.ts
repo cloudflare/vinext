@@ -111,8 +111,8 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
   );
 
   // Next.js's renderError() sets its never-cache policy before the error
-  // page's hooks run, and `pipe()` only sends `no-store` over it for a
-  // response it sends itself.
+  // page's hooks run, over the next.config `Cache-Control` the fixture sets,
+  // and `pipe()` only sends `no-store` over it for a response it sends itself.
   it(
     "keeps the never-cache policy when the error page's getInitialProps ends the response",
     async () => {
