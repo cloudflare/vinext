@@ -143,7 +143,9 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
   // Image sources that redirect. The image endpoint follows a redirect up to
   // images.maximumRedirects. Coverage: tests/app-router-production-server.test.ts
-  if (pathname === "/image-source-redirect.png") {
+  // A route-shaped source, with no image extension, as in Next.js'
+  // test/e2e/image-optimizer-internal-redirect ("/redirect-relative").
+  if (pathname === "/image-source-redirect.png" || pathname === "/image-source-redirect") {
     return NextResponse.redirect(new URL("/heart.png", request.url));
   }
   if (pathname === "/image-source-redirect-loop.png") {
@@ -783,6 +785,7 @@ export const config = {
   matcher: [
     "/about",
     "/image-source-redirect.png",
+    "/image-source-redirect",
     "/image-source-redirect-loop.png",
     "/api/request-signal",
     "/exists-but-not-routed",

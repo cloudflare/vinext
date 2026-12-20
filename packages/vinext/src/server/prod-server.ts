@@ -2238,62 +2238,70 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       } catch {
         // A malformed source is never served.
       }
-      if (!isSafeSourcePath(sourcePathname ?? sourceHref)) {
-        sendUnsafeContentType();
+      if (sourcePathname === null) {
+        if (!isSafeSourcePath(sourceHref)) sendUnsafeContentType();
+        else sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
         return;
       }
-      const assetLookupPath =
-        sourcePathname !== null
-          ? resolveAppRouterAssetPath(sourcePathname, appAssetPathPrefix, appRouterAssetPrefix)
-          : null;
-      if (assetLookupPath && (await serveSource(assetLookupPath))) return;
+      // Only the file served is checked for its type: a route-shaped source,
+      // such as one that redirects, is routed first, as in Next.js.
+      const assetLookupPath = resolveAppRouterAssetPath(
+        sourcePathname,
+        appAssetPathPrefix,
+        appRouterAssetPrefix,
+      );
+      if (assetLookupPath !== null) {
+        if (!isSafeSourcePath(assetLookupPath)) {
+          sendUnsafeContentType();
+          return;
+        }
+        if (await serveSource(assetLookupPath)) return;
+      }
 
       // Any other source goes through the application pipeline as a GET
       // without the caller's headers, like Next.js' fetchInternalImage, so
       // middleware admits it. Only a public file that pipeline selects is
       // served.
-      if (sourcePathname !== null) {
-        const sourceResponse = await rscHandler(
-          new Request(sourceUrl, { signal: request.signal }),
-          createNodeExecutionContext(resolveTrustedNodeRevalidateOrigin(req, host, port), {
-            middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
-          }),
+      const sourceResponse = await rscHandler(
+        new Request(sourceUrl, { signal: request.signal }),
+        createNodeExecutionContext(resolveTrustedNodeRevalidateOrigin(req, host, port), {
+          middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
+        }),
+      );
+      const sourceSignal = isImageSourceBodyStatus(sourceResponse.status)
+        ? readStaticFileSignal(sourceResponse)
+        : null;
+      cancelResponseBody(sourceResponse, request.signal.reason);
+      if (request.signal.aborted) return;
+      if (!sourceResponse.ok) {
+        const redirect = resolveImageSourceRedirect(
+          sourceResponse.status,
+          sourceResponse.headers.get("Location"),
+          remainingRedirects,
         );
-        const sourceSignal = isImageSourceBodyStatus(sourceResponse.status)
-          ? readStaticFileSignal(sourceResponse)
-          : null;
-        cancelResponseBody(sourceResponse, request.signal.reason);
-        if (request.signal.aborted) return;
-        if (!sourceResponse.ok) {
-          const redirect = resolveImageSourceRedirect(
-            sourceResponse.status,
-            sourceResponse.headers.get("Location"),
-            remainingRedirects,
-          );
-          if (redirect !== null && "url" in redirect) {
-            sourceHref = redirect.url;
-            remainingRedirects--;
-            continue;
-          }
-          if (redirect !== null) {
-            sendImageError(redirect.status, redirect.message);
-            return;
-          }
-          sendImageError(
-            internalResponseErrorStatus(sourceResponse.status),
-            INTERNAL_RESPONSE_INVALID_MESSAGE,
-          );
+        if (redirect !== null && "url" in redirect) {
+          sourceHref = redirect.url;
+          remainingRedirects--;
+          continue;
+        }
+        if (redirect !== null) {
+          sendImageError(redirect.status, redirect.message);
           return;
         }
-        if (sourceSignal !== null) {
-          // Middleware can rewrite the source to a file of another type.
-          if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
-            sendUnsafeContentType();
-            return;
-          }
-          // The signal is the file's URL pathname, which tryServeStatic decodes.
-          if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
+        sendImageError(
+          internalResponseErrorStatus(sourceResponse.status),
+          INTERNAL_RESPONSE_INVALID_MESSAGE,
+        );
+        return;
+      }
+      if (sourceSignal !== null) {
+        // Middleware can rewrite the source to a file of another type.
+        if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
+          sendUnsafeContentType();
+          return;
         }
+        // The signal is the file's URL pathname, which tryServeStatic decodes.
+        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
       }
       sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
       return;
@@ -3307,23 +3315,33 @@ async function createPagesRouterRequestHandler(
               } catch {
                 // A malformed source is never served.
               }
-              if (!isSafeSourcePath(sourcePathname ?? sourceHref)) {
-                sendUnsafeContentType();
+              if (sourcePathname === null) {
+                if (!isSafeSourcePath(sourceHref)) sendUnsafeContentType();
+                else {
+                  res.writeHead(400);
+                  res.end(INVALID_IMAGE_SOURCE_MESSAGE);
+                }
                 return true;
               }
+              // Only the file served is checked for its type: a route-shaped
+              // source, such as one that redirects, is routed first, as in
+              // Next.js.
               const assetLookupPath =
-                sourcePathname !== null
-                  ? (resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
-                    resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles))
-                  : null;
-              if (assetLookupPath && (await serveSource(assetLookupPath))) return true;
+                resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
+                resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles);
+              if (assetLookupPath !== null) {
+                if (!isSafeSourcePath(assetLookupPath)) {
+                  sendUnsafeContentType();
+                  return true;
+                }
+                if (await serveSource(assetLookupPath)) return true;
+              }
 
               // Any other source goes through the pipeline as a GET without
               // the caller's headers, like Next.js' fetchInternalImage, so
               // middleware admits it. Only a public file that pipeline selects
               // is served.
-              const source =
-                sourcePathname !== null ? await resolvePublicImageSource(sourceUrl) : null;
+              const source = await resolvePublicImageSource(sourceUrl);
               if (webRequest.signal.aborted) return true;
               if (source !== null && "status" in source) {
                 const redirect = resolveImageSourceRedirect(

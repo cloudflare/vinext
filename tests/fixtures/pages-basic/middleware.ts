@@ -71,7 +71,9 @@ export function middleware(request: NextRequest) {
   ) {
     return NextResponse.next({ headers: { "cache-control": "private, no-store" } });
   }
-  if (url.pathname === "/image-source-redirect.png") {
+  // `/image-source-redirect` is route-shaped, with no image extension, as in
+  // Next.js' test/e2e/image-optimizer-internal-redirect ("/redirect-relative").
+  if (url.pathname === "/image-source-redirect.png" || url.pathname === "/image-source-redirect") {
     return NextResponse.redirect(new URL("/heart.png", request.url));
   }
   if (url.pathname === "/image-source-rewrite.png") {

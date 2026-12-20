@@ -8948,14 +8948,19 @@ describe("Production server middleware (Pages Router)", () => {
 
   // Ported from Next.js: fetchInternalImage follows a local source's redirect
   // (packages/next/src/server/image-optimizer.ts).
+  // A source with no image extension is routed before its type is checked.
+  // Ported from Next.js: test/e2e/image-optimizer-internal-redirect
+  // ("should follow a relative redirect from a relative image src").
   it("follows a redirect middleware answers an image source with", async () => {
-    const res = await fetch(
-      `${prodUrl}/_next/image?url=${encodeURIComponent("/image-source-redirect.png")}&w=640&q=75`,
-      { headers: { accept: "image/webp" } },
-    );
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("image/png");
-    await res.arrayBuffer();
+    for (const source of ["/image-source-redirect.png", "/image-source-redirect"]) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      expect(res.status, source).toBe(200);
+      expect(res.headers.get("content-type"), source).toContain("image/png");
+      await res.arrayBuffer();
+    }
   });
 
   it("does not answer an image source with middleware's status when a matched page can override it", async () => {

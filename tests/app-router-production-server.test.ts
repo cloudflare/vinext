@@ -2889,6 +2889,16 @@ describe("App Router Production server (startProdServer)", () => {
     expect(redirected.headers.get("content-type")).toContain("image/png");
     await redirected.arrayBuffer();
 
+    // A source with no image extension is routed before its type is checked.
+    // Ported from Next.js: test/e2e/image-optimizer-internal-redirect
+    // ("should follow a relative redirect from a relative image src").
+    const routeShaped = await fetch(imagePath("/image-source-redirect"), {
+      headers: { Accept: "image/webp" },
+    });
+    expect(routeShaped.status).toBe(200);
+    expect(routeShaped.headers.get("content-type")).toContain("image/png");
+    await routeShaped.arrayBuffer();
+
     const loop = await fetch(imagePath("/image-source-redirect-loop.png"));
     expect(loop.status).toBe(508);
     expect(await loop.text()).toBe('"url" parameter is valid but internal response is invalid');
