@@ -4108,6 +4108,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS"] = JSON.stringify(
           nextConfig.cachedNavigations,
         );
+        // Like Next.js's define-env, `skipProxyUrlNormalize` reaches every
+        // bundle as `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`: NextRequest keeps the
+        // raw request URL, and middleware redirects keep their Location.
+        defines["process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE"] = JSON.stringify(
+          nextConfig.skipProxyUrlNormalize,
+        );
 
         // User-defined compile-time constants from `compiler.define` in
         // next.config. Applied to BOTH client and server bundles via Vite's
@@ -8351,6 +8357,7 @@ export const loadServerActionClient = ${
                         opts.isStaleDataRequest,
                         nextConfig?.skipTrailingSlashRedirect,
                         opts.restoreLocaleRootTrailingSlash,
+                        nextConfig?.skipProxyUrlNormalize,
                       );
 
                       // Forward middleware context to the RSC entry so it can
@@ -9232,13 +9239,6 @@ export const loadServerActionClient = ${
         // `process.env.NEXT_RUNTIME` to construct revalidation paths would then
         // compute `'/nodejs'` correctly instead of `''` (issue #1365).
         serverDefines["process.env.NEXT_RUNTIME"] = JSON.stringify("nodejs");
-
-        // Like Next.js's define-env, `skipProxyUrlNormalize` reaches the
-        // runtime as `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`: NextRequest keeps
-        // the raw request URL, and middleware redirects keep their Location.
-        serverDefines["process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE"] = JSON.stringify(
-          nextConfig.skipProxyUrlNormalize,
-        );
 
         // Next evaluates App Page prerenders with NEXT_PHASE set to
         // phase-production-build, then evaluates ISR regeneration in the
