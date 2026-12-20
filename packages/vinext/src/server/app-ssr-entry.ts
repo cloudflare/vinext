@@ -1126,6 +1126,9 @@ export async function handleSsr(
           return traceMetaHTML;
         };
         let didInjectHeadHTML = false;
+        // The head's links for the streamed and linked references' stylesheets
+        // (set below, before React writes its head).
+        let streamedStylesheetsHTML = "";
         let headHidQuery = false;
         let didSendRenderedSearch = false;
         // A render that turns dynamic after the head hid its query won't be
@@ -1179,7 +1182,7 @@ export async function handleSsr(
               // The transform inlines Fizz's stylesheet links before it adds
               // this HTML, so inline the streamed ones here.
               rewriteInlineCssStylesheetLinks(
-                renderStreamedStylesheets(streamedReferences),
+                streamedStylesheetsHTML,
                 inlineCssManifest,
                 "",
                 options?.scriptNonce,
@@ -1208,6 +1211,13 @@ export async function handleSsr(
         if (shouldDelayInitialHtmlPull) {
           await waitAtLeastOneReactRenderTask();
         }
+
+        // The pipe below pulls React's stream as it starts, which writes the
+        // shell's head; a stylesheet linked after that only gets a late
+        // preload. So the head's streamed stylesheets are decided here, not
+        // when the transform splices them a tick or more later, by when a
+        // reference the Flight client read would count as linked.
+        streamedStylesheetsHTML = renderStreamedStylesheets(streamedReferences);
 
         const finalStream = deferUntilStreamConsumed(
           htmlStream.pipeThrough(

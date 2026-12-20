@@ -364,6 +364,48 @@ describe("use cache: sequential calls in one request", () => {
     }
   });
 
+  it('"use cache: remote" keeps a fill joined from a concurrent request for the rest of the request', async () => {
+    // Next.js registers a call as its request's invocation before it joins
+    // another request's pending fill (use-cache-wrapper.ts,
+    // `crossRequestPendingCacheInvocations`), so the joined result is a
+    // completed invocation and the joiner's next call doesn't read the handler.
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const getData = registerCachedFunction(
+      async (params: { id: number }) => {
+        const run = ++runs;
+        await gate;
+        return `${params.id}:${run}`;
+      },
+      "test:remote-dedup-joined-fill",
+      "remote",
+    );
+    const pending: Promise<unknown>[] = [];
+    const request = <T>(fn: () => Promise<T>) =>
+      runWithRequestContext(
+        createRequestContext({
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        }),
+        fn,
+      );
+
+    const leader = request(() => getData({ id: 1 }));
+    const joiner = request(() => callTwice(getData));
+    // Let both requests reach their lookup before the fill settles.
+    await sleep(10);
+    release();
+
+    await expect(leader).resolves.toBe("1:1");
+    await expect(joiner).resolves.toEqual(["1:1", "1:1"]);
+    await Promise.all(pending);
+    expect(runs).toBe(1);
+    // Only the leader read the adapter.
+    expect(adapter.gets).toBe(1);
+  });
+
   it('"use cache: remote" bypasses the reused entry on an on-demand revalidation', async () => {
     const adapter = new CountingAdapter();
     setCacheHandler(adapter);

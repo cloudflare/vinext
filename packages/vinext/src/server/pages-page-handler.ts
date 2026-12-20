@@ -114,6 +114,11 @@ import {
 } from "./pages-get-initial-props.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
+import {
+  createPagesStyleRegistry,
+  isEdgeRuntimePage,
+  type StyledJsxCollectorContext,
+} from "./pages-styled-jsx.js";
 
 export async function renderTracedPagesPageResponse(
   options: Parameters<typeof renderPagesPageResponse>[0],
@@ -410,6 +415,8 @@ export type CreatePagesPageHandlerOptions = {
   AppComponent: ComponentType | null;
   /** The `_document` page component (or null). */
   DocumentComponent: ComponentType | null;
+  /** `StyledJsxCollectorContext` from `vinext/shims/styled-jsx-registry`. */
+  styledJsx?: StyledJsxCollectorContext | null;
 };
 
 // Internal render options (mirrors the options shape passed to `renderPage`).
@@ -420,6 +427,12 @@ type RenderPageOptions = {
   originalUrl?: string;
   renderErrorPageOnMiss?: boolean;
   __isInternalErrorRender?: boolean;
+  /**
+   * Whether the page whose error an internal error render shows runs on the
+   * edge runtime. Next.js renders that error page from the failing page's
+   * edge entry (`build/templates/edge-ssr.ts`), so it keeps the edge runtime.
+   */
+  __isEdgeRuntime?: boolean;
   __forcedRoute?: PageRoute;
   /** Source-page cache lifetime forwarded while rendering a notFound error page. */
   __notFoundRevalidateSeconds?: number | false;
@@ -510,6 +523,7 @@ export function createPagesPageHandler(
     enhancePageElement,
     AppComponent,
     DocumentComponent,
+    styledJsx,
   } = opts;
 
   function renderToStringAsync(element: ReactNode): Promise<string> {
@@ -740,6 +754,7 @@ export function createPagesPageHandler(
 
     const { route, params } = match;
     const pageModule = traceFindPageComponents(route.pattern, () => route.module);
+    const isEdgeRuntime = options?.__isEdgeRuntime ?? isEdgeRuntimePage(pageModule);
     const isStaticPropsRoute = typeof pageModule.getStaticProps === "function";
     const pagesReadiness = buildPagesReadinessNextData({
       pageModule,
@@ -1098,6 +1113,11 @@ export function createPagesPageHandler(
         // way Next.js re-runs its full render — instead of patching the cached
         // shell. Declared before the data step because regeneration starts
         // inside it.
+        // The render's styled-jsx registry, as Next.js's `jsxStyleRegistry`:
+        // the `AppTree` that `_app.getInitialProps` renders registers in it
+        // too. A request renders once: in the foreground, or, when it serves a
+        // stale entry, in the background regeneration.
+        const styleRegistry = createPagesStyleRegistry(styledJsx);
         const buildPageResponseOptions = (
           render: PageRenderInput,
         ): Parameters<typeof renderPagesPageResponse>[0] => {
@@ -1141,6 +1161,8 @@ export function createPagesPageHandler(
               return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
             },
             DocumentComponent,
+            styleRegistry,
+            isEdgeRuntime,
             err: err instanceof Error ? err : undefined,
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,
@@ -1220,7 +1242,9 @@ export function createPagesPageHandler(
           createRegenerationReqRes: createPageReqRes,
           createAppTree(appTreeProps) {
             const el = createPageElement(PageComponent, AppComponent, appTreeProps);
-            return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            const tree =
+              typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            return styleRegistry?.wrap(tree) ?? tree;
           },
           createPageElement(currentProps) {
             const el = createPageElement(PageComponent, AppComponent, currentProps);
@@ -1597,6 +1621,7 @@ export function createPagesPageHandler(
                   asPath: url,
                   renderErrorPageOnMiss: false,
                   __isInternalErrorRender: true,
+                  __isEdgeRuntime: isEdgeRuntime,
                   __forcedRoute: errorRoute,
                   err: e instanceof Error ? e : new Error(String(e)),
                 },

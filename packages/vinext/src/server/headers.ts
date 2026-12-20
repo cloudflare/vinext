@@ -117,6 +117,14 @@ export const VINEXT_SPECIAL_ERROR_STATUS_HEADER = "x-vinext-special-error-status
  */
 export const VINEXT_ROUTE_MISS_HEADER = "x-vinext-route-miss";
 
+/**
+ * Marks a Route Handler response that bypassed the shared cache (a rewrite or
+ * another spelling of its path) but keeps the Cache-Control its handler set.
+ * The request stage strips it, and reasserts the never-cache policy on every
+ * bypassed Route Handler response without it.
+ */
+export const VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER = "x-vinext-route-handler-cache-policy";
+
 /** URL-encoded rendered path and search after middleware/config rewrites. */
 export const VINEXT_RENDERED_PATH_AND_SEARCH_HEADER = "X-Vinext-Rendered-Path-And-Search";
 

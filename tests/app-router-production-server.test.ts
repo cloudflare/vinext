@@ -31,6 +31,7 @@ import {
   rscRequestPath,
   startGzipUpstream,
   testCacheDir,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 
 const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
@@ -2035,7 +2036,7 @@ describe("App Router Production server (startProdServer)", () => {
     const cases: Array<[string, Promise<Response>, number]> = [
       ["fetch action", fetchAction("/action-cache-control", actionId("setTheme")), 200],
       ["failed fetch action", fetchAction("/action-cache-control", actionId("failAction")), 500],
-      ["unknown action", fetchAction("/action-cache-control", "0000#missing"), 404],
+      ["unknown action", fetchAction("/action-cache-control", "0123456789ab#missing"), 409],
       // A next.config rule or middleware policy for the page doesn't replace it.
       [
         "fetch action on a config policy path",
@@ -2442,7 +2443,7 @@ describe("App Router Production server (startProdServer)", () => {
           Reflect.deleteProperty(globalThis, key);
         }
       }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 
@@ -2578,7 +2579,7 @@ describe("App Router Production server (startProdServer)", () => {
           Reflect.deleteProperty(globalThis, key);
         }
       }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 
@@ -2708,7 +2709,7 @@ describe("App Router Production server (startProdServer)", () => {
           Reflect.deleteProperty(globalThis, key);
         }
       }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 
@@ -3096,7 +3097,7 @@ describe("App Router Production server (startProdServer)", () => {
       expect(await protectedImageRes.text()).toBe("The requested resource isn't a valid image.");
     } finally {
       basePathServer?.close();
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      removeIsolatedFixtureSync(fixtureRoot);
     }
   });
 
@@ -4064,9 +4065,119 @@ describe("App Router Production server (startProdServer)", () => {
     });
     const payload = await response.text();
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(payload).not.toContain("VICTIM_PRIVATE_RECORD");
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // Production ids are `<12-hex reference key>#<export>`: a malformed id is a
+  // 400, a well-formed id that isn't in this build is a 409.
+  it.each([
+    { idType: "malformed", actionId: "123", status: 400, body: "Invalid Server Action request." },
+    {
+      idType: "well-formed but unavailable",
+      actionId: "0123456789ab#missingAction",
+      status: 409,
+      body: "Server Action unavailable.",
+    },
+  ])("rejects fetch and MPA actions with a $idType id", async ({ actionId, status, body }) => {
+    const fetchAction = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", "Next-Action": actionId },
+      body: "[]",
+    });
+    expect(fetchAction.status).toBe(status);
+    expect(fetchAction.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(fetchAction.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await fetchAction.text()).toBe(body);
+
+    const form = new FormData();
+    form.append(`$ACTION_ID_${actionId}`, "");
+    const formAction = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { Origin: baseUrl },
+      body: form,
+    });
+    expect(formAction.status).toBe(status);
+    expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(formAction.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await formAction.text()).toBe(body);
+  });
+
+  // Next.js' getActionModIdOrError() runs before a non-multipart fetch body is
+  // read, so a stale action answers 409 rather than the body-size error. In a
+  // build, the action-owner manifest settles that before the body limit.
+  it("rejects a stale non-multipart fetch action with 409 before its body limit", async () => {
+    // The server answers without reading the body, then drops the connection,
+    // so this request gets a socket of its own rather than one fetch() could
+    // hand to the next test.
+    const res = await rawHttpRequest(new URL("/about", baseUrl), {
+      method: "POST",
+      agent: false,
+      headers: {
+        connection: "close",
+        "content-type": "text/plain;charset=UTF-8",
+        "next-action": "0123456789ab#missingAction",
+      },
+      body: `"${"x".repeat(2 * 1024 * 1024)}"`,
+    });
+    expect(res.status).toBe(409);
+    expect(res.headers["x-nextjs-action-not-found"]).toBe("1");
+    expect(res.body.toString()).toBe("Server Action unavailable.");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // Next.js answers a URL-encoded fetch action with the not-found page before
+  // it classifies the action id, ahead of action forwarding.
+  it.each(["/non-existent-route", "/about"])(
+    "answers a URL-encoded fetch action to %s with the not-found page",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          "next-action": "0123456789ab#missingAction",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "foo=bar",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+      await res.text();
+    },
+  );
+
+  // Next.js answers an RSC request before it calls the action handler, so a
+  // URL-encoded fetch action with `RSC: 1` gets its page's Flight response.
+  it("answers a URL-encoded RSC fetch action with the page's Flight response", async () => {
+    const res = await fetchRsc(baseUrl, "/about", {
+      method: "POST",
+      headers: {
+        "next-action": "0123456789ab#missingAction",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: "foo=bar",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+    expect(res.headers.get("content-type")).toMatch(/^text\/x-component/);
+    await res.text();
+  });
+
+  it("rejects an MPA form POST that carries no Server Action with 400", async () => {
+    const form = new FormData();
+    form.append("test", "value");
+    const res = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { Origin: baseUrl },
+      body: form,
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(await res.text()).toBe("Invalid Server Action request.");
   });
 
   it("middleware request header overrides still apply after middleware calls headers() first", async () => {

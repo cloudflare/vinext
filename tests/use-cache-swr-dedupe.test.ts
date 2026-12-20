@@ -79,6 +79,9 @@ describe("use cache background revalidation dedupe", () => {
     const settle = async () => {
       while (waitUntil.length > 0) await Promise.all(waitUntil.splice(0));
     };
+    // Only the work kept alive so far, not a lookup that starts later: a request
+    // that leads a lookup keeps it alive too, for the requests that join it.
+    const settleStarted = () => Promise.all(waitUntil.splice(0));
     const nextRead = () => {
       const started = deferred();
       readStarted.push(started);
@@ -96,6 +99,7 @@ describe("use cache background revalidation dedupe", () => {
       registerCachedFunction,
       request,
       settle,
+      settleStarted,
       nextRead,
       nextWrite,
     };
@@ -161,7 +165,7 @@ describe("use cache background revalidation dedupe", () => {
   it("a slow read that returns an entry stale at lookup start does not regenerate again", async () => {
     const regenerating = deferred();
     const release = deferred();
-    const { call, calls, settle, gates, nextRead } = await setupRemote(
+    const { call, calls, settle, settleStarted, gates, nextRead } = await setupRemote(
       "test:swr-dedupe-slow-read",
       async (n) => {
         if (n !== 2) return;
@@ -178,12 +182,13 @@ describe("use cache background revalidation dedupe", () => {
 
     // A read starts during the regeneration, and returns the entry it found stale only once
     // the regeneration has finished and stored its value.
+    const regeneration = settleStarted();
     gates.read = deferred();
     const reading = nextRead();
     const slowRead = call();
     await reading;
     release.resolve();
-    await settle();
+    await regeneration;
     expect(calls()).toBe(2);
     gates.read.resolve();
     gates.read = undefined;
