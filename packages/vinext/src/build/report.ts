@@ -250,6 +250,15 @@ function exportsPossibleFunctionInProgram(program: Program, name: string): boole
   );
 }
 
+/** Whether `export const <name> =` a falsy literal or `undefined`. */
+function exportsFalsyConst(program: Program, name: string): boolean {
+  const initializer = findExportedConstInitializerInProgram(program, name);
+  if (initializer === null) return false;
+  const expression = unwrapStaticExpression(initializer);
+  if (expression.type === "Identifier") return expression.name === "undefined";
+  return expression.type === "Literal" && !expression.value;
+}
+
 function hasRuntimeExportAllInProgram(program: Program): boolean {
   return program.body.some(
     (node) => node.type === "ExportAllDeclaration" && node.exportKind !== "type",
@@ -958,7 +967,11 @@ export function getStaticExportRouteHandlerConfigError(
     return `export const dynamic = "force-dynamic" on page "${pathname}" cannot be used with "output: export". See more info here: https://nextjs.org/docs/advanced-features/static-html-export`;
   }
 
-  if (!hasRuntimeExportedNameInProgram(program, "GET")) return null;
+  // Next.js checks `userland["GET"]`, so a GET exported as a falsy literal or
+  // `undefined` isn't one.
+  if (!hasRuntimeExportedNameInProgram(program, "GET") || exportsFalsyConst(program, "GET")) {
+    return null;
+  }
   if (hasRuntimeExportAllInProgram(program)) return null;
   if (exportsPossibleFunctionInProgram(program, "generateStaticParams")) return null;
   if (hasRuntimeExportedNameInProgram(program, "dynamic")) {
