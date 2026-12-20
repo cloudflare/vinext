@@ -10,7 +10,11 @@ import {
   resolveAppPageStaticGenerationRuntime,
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
-import { withoutInterceptionMarker } from "../routing/route-pattern.js";
+import {
+  routePattern as filesystemRoutePattern,
+  withoutInterceptionMarker,
+} from "../routing/route-pattern.js";
+import { isInvisibleSegment } from "../routing/utils.js";
 import { compareFolderNames } from "../utils/compare.js";
 import {
   resolveAppPageGenerateStaticParamsSources,
@@ -92,6 +96,19 @@ export type AppPageInterceptSegmentConfig = {
  * source that shares none of that tree, the other slots show their defaults
  * too, and the owner's default is one of its segments.
  */
+/**
+ * The route Next.js names an interception's work store, and so its errors:
+ * its page's path as normalizeAppPath gives it, without groups and slots,
+ * with the interception marker (`/feed/(.)photos/[id]`).
+ */
+export function appPageInterceptRoutePattern(
+  config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
+): string {
+  return filesystemRoutePattern(
+    config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
+  );
+}
+
 export function resolveAppPageInterceptSegmentConfig(
   route: AppPageInterceptSegmentConfigRoute,
   interceptOpts: AppPageInterceptSegmentConfigOptions,

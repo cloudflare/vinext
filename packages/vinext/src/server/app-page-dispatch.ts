@@ -55,8 +55,6 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
-import { routePattern as filesystemRoutePattern } from "../routing/route-pattern.js";
-import { isInvisibleSegment } from "../routing/utils.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
   buildAppPageSpecialErrorResponse,
@@ -70,6 +68,7 @@ import { buildRscRedirectFlightStream } from "./app-rsc-redirect-flight.js";
 import { resolveAppPageMethodResponse } from "./app-page-method.js";
 import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
+  appPageInterceptRoutePattern,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfig,
 } from "./app-page-intercept-segment-config.js";
@@ -862,11 +861,8 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
     // The interception renders below the source's root layout.
     rootParamNames: configRoute.rootParamNames ?? [],
     routeSegments: config.routeSegments,
-    // Next.js renders an interception as its own page, and names it as
-    // normalizeAppPath does: without groups and slots, with the marker.
-    staticParamsRoutePattern: filesystemRoutePattern(
-      config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
-    ),
+    // Next.js renders an interception as its own page, and names it so.
+    staticParamsRoutePattern: appPageInterceptRoutePattern(config),
   };
   if (interceptState.kind === "source-route") {
     return { ...options, interceptState, interceptStaticParams };

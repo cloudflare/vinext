@@ -3932,6 +3932,71 @@ describe("app server action execution helpers", () => {
     forceDynamicSpy.mockRestore();
   });
 
+  it("names the intercepting route in cache-scope errors of an intercepted action and its re-render", async () => {
+    // Next.js runs the action in the intercepting page's work store,
+    // app/feed/@modal/(.)photos/[id], named /feed/(.)photos/[id].
+    const { getCacheScopeRoute } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    const sourceRoute: TestRoute = {
+      id: "feed",
+      page: {},
+      params: [],
+      pattern: "/feed",
+      routeSegments: ["feed"],
+    };
+    const routes: Record<string, string | undefined> = {};
+
+    // The handler records the source route before the action.
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/feed" }),
+      () =>
+        handleServerActionRscRequest(
+          createRscOptions({
+            buildPageElement: vi.fn(() => {
+              routes.rerender = getCacheScopeRoute();
+              return "intercepted-page";
+            }),
+            cleanPathname: "/photos/42",
+            currentRouteMatch: { params: {}, route: sourceRoute },
+            currentRoutePathname: "/photos/42",
+            findIntercept() {
+              return {
+                matchedParams: { id: "42" },
+                page: { default: "modal-photo" },
+                slotKey: "modal",
+                sourceRouteIndex: 0,
+              };
+            },
+            getSourceRoute() {
+              return sourceRoute;
+            },
+            loadServerAction() {
+              return Promise.resolve(async () => {
+                routes.action = getCacheScopeRoute();
+                // A revalidating action re-renders the page.
+                await Promise.resolve(revalidatePath("/photos/42"));
+                return "done";
+              });
+            },
+            toInterceptOpts(intercept) {
+              return {
+                interceptBranchSegments: ["(.)photos", "[id]"],
+                interceptPage: intercept.page,
+                interceptSlotKey: intercept.slotKey,
+                slot: intercept.slotKey,
+              };
+            },
+          }),
+        ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(routes).toEqual({
+      action: "/feed/(.)photos/[id]",
+      rerender: "/feed/(.)photos/[id]",
+    });
+  });
+
   // Like an intercepted navigation, the whole intercepting route re-renders
   // under its source's params, root params included.
   it("re-renders a whole intercepting route under its source's root params", async () => {

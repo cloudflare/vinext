@@ -6,6 +6,7 @@ import {
 import {
   isDraftModeRequest,
   setHeadersContext,
+  setRequestRoutePattern,
   type HeadersAccessPhase,
 } from "vinext/shims/headers";
 import {
@@ -52,6 +53,7 @@ import {
 } from "./app-page-request.js";
 import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
 import {
+  appPageInterceptRoutePattern,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfigOptions,
   type AppPageInterceptSegmentConfigRoute,
@@ -1544,6 +1546,48 @@ async function renderFetchActionBodyExceededResponse<
   );
 }
 
+/**
+ * The page an action's re-render renders, with the interception's segment
+ * config when it renders one: an intercepted re-render takes its config from
+ * the interception's own loader tree, as on an intercepted navigation.
+ */
+async function resolveActionRerender<
+  TElement,
+  TRoute extends AppServerActionRoute,
+  TInterceptOpts,
+  TTemporaryReferences,
+  TPage,
+>(
+  options: HandleServerActionRscRequestOptions<
+    TElement,
+    TRoute,
+    TInterceptOpts,
+    TTemporaryReferences,
+    TPage
+  >,
+  match: AppServerActionMatch<TRoute>,
+) {
+  const target = await resolveAppPageActionRerenderTarget({
+    cleanPathname: options.currentRoutePathname,
+    currentParams: match.params,
+    currentRoute: match.route,
+    findIntercept: options.findIntercept,
+    getRouteParamNames: options.getRouteParamNames,
+    getSourceRoute: options.getSourceRoute,
+    isRscRequest: true,
+    toInterceptOpts: options.toInterceptOpts,
+  });
+  // Hydrate the re-render target before reading its page module.
+  await options.ensureRouteLoaded?.(target.route, target.interceptOpts);
+  const interceptConfig = target.interceptOpts
+    ? resolveAppPageInterceptSegmentConfig(
+        target.route as AppPageInterceptSegmentConfigRoute,
+        target.interceptOpts as unknown as AppPageInterceptSegmentConfigOptions,
+      )
+    : null;
+  return { interceptConfig, target };
+}
+
 export async function handleServerActionRscRequest<
   TElement,
   TRoute extends AppServerActionRoute,
@@ -1674,6 +1718,15 @@ export async function handleServerActionRscRequest<
       setCurrentFetchSoftTags(
         buildServerActionPageTags(options.currentRouteMatch.route, options.cleanPathname),
       );
+    }
+    // The page the action's re-render renders. An intercepted action runs in
+    // the intercepting page's work store in Next.js, so the action and its
+    // re-render name that route in cache-scope errors.
+    const actionRerender = options.currentRouteMatch
+      ? await resolveActionRerender(options, options.currentRouteMatch)
+      : null;
+    if (actionRerender?.interceptConfig) {
+      setRequestRoutePattern(appPageInterceptRoutePattern(actionRerender.interceptConfig));
     }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {
@@ -1879,18 +1932,9 @@ export async function handleServerActionRscRequest<
     let renderedPathAndSearch: string | null = null;
     let actionRerenderIsEdgeRuntime = options.isEdgeRuntime;
     const actionRerenderIsRscRequest = true;
-    if (match) {
-      const { route: actionRoute, params: actionParams } = match;
-      const actionRerenderTarget = await resolveAppPageActionRerenderTarget({
-        cleanPathname: options.currentRoutePathname,
-        currentParams: actionParams,
-        currentRoute: actionRoute,
-        findIntercept: options.findIntercept,
-        getRouteParamNames: options.getRouteParamNames,
-        getSourceRoute: options.getSourceRoute,
-        isRscRequest: actionRerenderIsRscRequest,
-        toInterceptOpts: options.toInterceptOpts,
-      });
+    if (match && actionRerender) {
+      const { target: actionRerenderTarget, interceptConfig: actionInterceptConfig } =
+        actionRerender;
 
       // Use the full navigationParams (not narrowed params) as the merge base so
       // interception-specific extras from a source-route intercept survive the
@@ -1904,19 +1948,6 @@ export async function handleServerActionRscRequest<
         options.cleanPathname,
         actionRerenderTarget.interceptOpts as Parameters<typeof resolveAppPageNavigationParams>[3],
       );
-      // Hydrate the re-render target before reading its page module.
-      await options.ensureRouteLoaded?.(
-        actionRerenderTarget.route,
-        actionRerenderTarget.interceptOpts,
-      );
-      // An intercepted re-render renders the interception, which takes its
-      // config from its own loader tree, as on an intercepted navigation.
-      const actionInterceptConfig = actionRerenderTarget.interceptOpts
-        ? resolveAppPageInterceptSegmentConfig(
-            actionRerenderTarget.route as AppPageInterceptSegmentConfigRoute,
-            actionRerenderTarget.interceptOpts as unknown as AppPageInterceptSegmentConfigOptions,
-          )
-        : null;
       if (actionInterceptConfig) actionRerenderIsEdgeRuntime = actionInterceptConfig.isEdgeRuntime;
       const actionRerenderDynamicConfig = actionInterceptConfig
         ? actionInterceptConfig.dynamicConfig
