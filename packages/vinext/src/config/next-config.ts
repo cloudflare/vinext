@@ -22,6 +22,7 @@ import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { findViteConfigPath } from "../utils/project.js";
+import { loadDotenv, unloadDotenv } from "./dotenv.js";
 import { findVinextRouteRootConfigInPlugins, type VinextRouteRootConfig } from "./prerender.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
@@ -569,10 +570,16 @@ export async function findVinextNextConfigInPlugins(
  * outside Vite: the Vite config's `root`, which the plugin resolves its
  * project from; its next.config, which an inline `vinext({ nextConfig })` in
  * the Vite config replaces; and the plugin's `appDir` and `disableAppRouter`.
+ *
+ * Like the plugin's config hook, it reloads dotenv from the Vite config's
+ * `envDir` (the project root by default) in `mode` before it loads
+ * next.config. Errors loading the Vite config propagate, as they do in dev
+ * and build.
  */
 export async function loadProjectConfig(
   root: string,
   phase: string,
+  mode: string,
 ): Promise<{
   root: string;
   nextConfig: NextConfig | null;
@@ -580,31 +587,36 @@ export async function loadProjectConfig(
 }> {
   const viteConfigPath = findViteConfigPath(root);
   let projectRoot = root;
+  let envDir: string | false | undefined;
   let inline: NextConfigInput | null = null;
   let routeRoot: VinextRouteRootConfig | null = null;
   if (viteConfigPath) {
-    try {
-      const { loadConfigFromFile } = await import("vite");
-      const loaded = await loadConfigFromFile(
-        {
-          command: phase === PHASE_DEVELOPMENT_SERVER ? "serve" : "build",
-          mode: "production",
-          isSsrBuild: false,
-          isPreview: false,
-        },
-        viteConfigPath,
-        root,
-        "silent",
-      );
-      // As `vinext init` does, a Vite config `root` resolves from the CLI root.
-      if (typeof loaded?.config.root === "string") {
-        projectRoot = path.resolve(root, loaded.config.root);
-      }
-      inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
-      routeRoot = await findVinextRouteRootConfigInPlugins(loaded?.config.plugins);
-    } catch {
-      // A Vite config whose plugins can't load here: next.config decides.
+    const { loadConfigFromFile } = await import("vite");
+    const loaded = await loadConfigFromFile(
+      {
+        command: phase === PHASE_DEVELOPMENT_SERVER ? "serve" : "build",
+        mode,
+        isSsrBuild: false,
+        isPreview: false,
+      },
+      viteConfigPath,
+      root,
+      "silent",
+    );
+    // As `vinext init` does, a Vite config `root` resolves from the CLI root.
+    if (typeof loaded?.config.root === "string") {
+      projectRoot = path.resolve(root, loaded.config.root);
     }
+    envDir = loaded?.config.envDir;
+    inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
+    routeRoot = await findVinextRouteRootConfigInPlugins(loaded?.config.plugins);
+  }
+  // Values loaded from another directory must not shadow this envDir's;
+  // variables set before vinext loaded stay. Like Vite, a relative envDir
+  // resolves from the project root, and `false` loads no dotenv files.
+  unloadDotenv();
+  if (envDir !== false) {
+    loadDotenv({ root: envDir ? path.resolve(projectRoot, envDir) : projectRoot, mode });
   }
   const nextConfig = inline
     ? await resolveNextConfigInput(inline, phase)

@@ -22,6 +22,7 @@ import {
   PHASE_PRODUCTION_BUILD,
   resolveNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
+import { unloadDotenv } from "../packages/vinext/src/config/dotenv.js";
 import { generateRouteTypes, resolveProjectRouteDirs } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
 import { createIsolatedFixture, PAGES_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
@@ -227,6 +228,9 @@ void [Boundary, LegacyBoundary, InferredBoundary, ErrorPage, errorProps, info];
 
 const TYPED_ROUTES_INLINE_CONFIG_FIXTURE = fileURLToPath(
   new URL("./fixtures/app-typed-routes-inline-config", import.meta.url),
+);
+const VITE_CONFIG_THROWS_FIXTURE = fileURLToPath(
+  new URL("./fixtures/vite-config-throws", import.meta.url),
 );
 
 const TYPED_ROUTES_FIXTURE = fileURLToPath(new URL("./fixtures/app-typed-routes", import.meta.url));
@@ -802,7 +806,8 @@ describe("generateRouteTypes with typedRoutes", () => {
       // Pages Router pages, App route handlers and, as in Next.js, Pages
       // Router API routes by file path. Like Next.js, app/legacy/page.jsx
       // (not a page.ts(x) or .md(x) file) and pages/api/index.ts (the
-      // reserved /api page) are left out.
+      // reserved /api page) are left out. As in Next.js, the (..) marker
+      // below the @modal slot climbs from feed/foo, so it intercepts /feed/bar.
       expect(staticRoutes).toBe(`type StaticRoutes = 
     | \`/\` // app/page.tsx
     | \`/about\` // pages/about.tsx
@@ -811,6 +816,7 @@ describe("generateRouteTypes with typedRoutes", () => {
     | \`/dashboard/settings\` // app/dashboard/settings/page.tsx
     | \`/feed\` // app/feed/page.tsx
     | \`/feed/%5Bslug%5D\` // app/feed/(.)%5Bslug%5D/page.tsx
+    | \`/feed/bar\` // app/feed/@modal/foo/(..)bar/page.tsx
     | \`/x/%5Bslug%5D\` // app/x/%5Bslug%5D/page.tsx
     | \`pages/api/hello.ts\` // pages/api/hello.ts
   `);
@@ -938,8 +944,16 @@ describe("generateRouteTypes with typedRoutes", () => {
       await cp(TYPED_ROUTES_INLINE_CONFIG_FIXTURE, root, { recursive: true });
       await linkPackage(root, "vinext");
 
-      // The fixture's Vite config sets root: "site" and appDir: "frontend".
-      const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD);
+      // The fixture's Vite config sets root: "site" and appDir: "frontend",
+      // and its inline nextConfig turns typedRoutes on only when it sees
+      // site/.env.production, which the plugin loads from that root.
+      expect(process.env.VINEXT_TEST_TYPED_ROUTES).toBeUndefined();
+      let projectConfig: Awaited<ReturnType<typeof loadProjectConfig>>;
+      try {
+        projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD, "production");
+      } finally {
+        unloadDotenv();
+      }
       const projectRoot = path.join(root, "site");
       expect(projectConfig.root).toBe(projectRoot);
       const config = await resolveNextConfig(projectConfig.nextConfig, projectConfig.root);
@@ -962,6 +976,12 @@ describe("generateRouteTypes with typedRoutes", () => {
       expect(dts).toContain("| `/about` // frontend/pages/about.tsx");
     });
   }, 30_000);
+
+  it("fails on a Vite config that fails to load, as dev and build do", async () => {
+    await expect(
+      loadProjectConfig(VITE_CONFIG_THROWS_FIXTURE, PHASE_PRODUCTION_BUILD, "production"),
+    ).rejects.toThrow("broken vite config");
+  });
 
   it("leaves the App Router out under disableAppRouter, like the plugin", async () => {
     await withTypedRoutesProject(async (root) => {

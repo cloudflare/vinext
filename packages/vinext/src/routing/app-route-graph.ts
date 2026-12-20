@@ -3083,6 +3083,7 @@ function collectInterceptingPages(
       interceptRoot,
       routeDir,
       appDir,
+      interceptParentDir,
     );
     if (targetPattern) {
       const sourceMatchPattern = computeInterceptSourceMatchPattern(interceptParentDir, appDir);
@@ -3235,6 +3236,7 @@ function computeInterceptTarget(
   interceptRoot: string,
   routeDir: string,
   appDir: string,
+  interceptParentDir: string,
 ): { pattern: string; params: string[]; segments: string[] } | null {
   // Determine the base segments for target resolution.
   // We work on route segments (not filesystem paths) so that route groups
@@ -3244,7 +3246,6 @@ function computeInterceptTarget(
   let baseParts: string[];
   switch (convention) {
     case ".": {
-      const interceptParentDir = path.dirname(interceptRoot);
       // Use raw filesystem segments here. Invisible segments (@slot, route
       // groups) and dynamic [param] syntax are resolved by the single
       // convertSegmentsToRouteParts call below; feeding already-converted
@@ -3254,16 +3255,8 @@ function computeInterceptTarget(
     }
     case "..":
     case "../..": {
-      const levelsToClimb = convention === ".." ? 1 : 2;
-      let climbed = 0;
-      let cutIndex = routeSegments.length;
-      while (cutIndex > 0 && climbed < levelsToClimb) {
-        cutIndex--;
-        if (!isInvisibleSegment(routeSegments[cutIndex])) {
-          climbed++;
-        }
-      }
-      if (climbed < levelsToClimb) {
+      const cutIndex = climbVisibleSegments(routeSegments, convention === ".." ? 1 : 2);
+      if (cutIndex === null) {
         const interceptionRoute = formatInterceptionRoutePath(
           routeSegments,
           convention,
@@ -3301,7 +3294,39 @@ function computeInterceptTarget(
   const { urlSegments, params } = convertedTarget;
 
   const pattern = "/" + urlSegments.join("/");
-  return { pattern: pattern === "/" ? "/" : pattern, params, segments: allSegments };
+
+  // The raw segments of the intercepted route, as Next.js's
+  // extractInterceptionRouteInformation resolves it: (..) and (..)(..) climb
+  // from the intercepting route, the marker's parent directory with groups
+  // and slots dropped, so a marker nested below a slot
+  // (app/feed/@modal/foo/(..)bar) climbs from feed/foo, not feed.
+  let segments = allSegments;
+  if (convention === ".." || convention === "../..") {
+    const parentSegments = path
+      .relative(appDir, interceptParentDir)
+      .split(path.sep)
+      .filter(Boolean);
+    const parentCutIndex = climbVisibleSegments(parentSegments, convention === ".." ? 1 : 2);
+    if (parentCutIndex !== null) {
+      segments = [...parentSegments.slice(0, parentCutIndex), interceptSegment, ...nestedParts];
+    }
+  }
+
+  return { pattern: pattern === "/" ? "/" : pattern, params, segments };
+}
+
+/**
+ * The index to cut `segments` at to climb `levels` visible segments (route
+ * groups and slots don't count), or null when there aren't that many.
+ */
+function climbVisibleSegments(segments: readonly string[], levels: number): number | null {
+  let climbed = 0;
+  let cutIndex = segments.length;
+  while (cutIndex > 0 && climbed < levels) {
+    cutIndex--;
+    if (!isInvisibleSegment(segments[cutIndex])) climbed++;
+  }
+  return climbed < levels ? null : cutIndex;
 }
 
 function formatInterceptionRoutePath(

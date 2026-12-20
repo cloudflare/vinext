@@ -284,14 +284,16 @@ async function typegen() {
   if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");
 
   const root = path.resolve(parsed.positionals?.[0] ?? process.cwd());
+  // As in the plugin's early pass, the Vite config sees the CLI root's dotenv.
   loadDotenv({
     root,
     mode: "production",
   });
-  // Like the plugin, the Vite config's root holds the project, an inline
-  // vinext({ nextConfig }) replaces next.config.*, and vinext({ appDir,
-  // disableAppRouter }) decide the route directories.
-  const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD);
+  // Like the plugin, the Vite config's root holds the project, its envDir
+  // holds the dotenv files next.config sees, an inline vinext({ nextConfig })
+  // replaces next.config.*, and vinext({ appDir, disableAppRouter }) decide
+  // the route directories.
+  const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD, "production");
   const projectRoot = projectConfig.root;
   const resolvedNextConfig = await resolveNextConfig(projectConfig.nextConfig, projectRoot);
   const routeDirs = resolveProjectRouteDirs(projectRoot, projectConfig.routeRoot ?? {});
