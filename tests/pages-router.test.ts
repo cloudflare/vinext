@@ -9590,11 +9590,16 @@ describe("Production server middleware (Pages Router)", () => {
     // A direct `/500` request already has status 500 when the page is
     // prepared, as in dev, so its data URL (answered with the HTML document)
     // gets no matched path.
-    it("adds no matched path to the /500 data response", async () => {
+    it("decides the matched path for the /500 and /404 data responses", async () => {
       const page = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/500.json`);
       expect(page.status).toBe(500);
       expect(page.headers.get("content-type")).toContain("text/html");
       expect(page.headers.get("x-nextjs-matched-path")).toBeNull();
+
+      // Next.js sets a direct `/404` request's status only when it is not a
+      // data request (base-server.ts), so the `/404` data URL keeps it, as in dev.
+      const notFoundPage = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/404.json`);
+      expect(notFoundPage.headers.get("x-nextjs-matched-path")).toBe("/404");
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {

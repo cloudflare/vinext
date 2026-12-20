@@ -885,10 +885,15 @@ describe("middleware", () => {
     expect(errorPageNotModified.response.headers.get("content-type")).toBeNull();
   });
 
-  // The page handler gives a direct `/404` or `/500` request that status
-  // before the page renders, so, as in Next.js's route module `prepare`, its
-  // data request gets no matched path, staged or added after render.
-  it.each(["/404", "/500"])("adds no matched path to a %s data request", async (pattern) => {
+  // A direct `/500` request has status 500 before the page renders, so, as in
+  // Next.js's route module `prepare`, its data request gets no matched path,
+  // staged or added after render. Next.js sets a direct `/404` request's
+  // status only when it is not a data request (base-server.ts), so a `/404`
+  // data request gets it.
+  it.each([
+    ["/404", "/404"],
+    ["/500", null],
+  ])("stages the matched path for a %s data request as %s", async (pattern, expected) => {
     const renderPage = vi.fn(
       async (_request: Request, _url: string, _options: unknown, staged?: Headers) =>
         new Response(staged?.get("x-nextjs-matched-path") ?? "", {
@@ -907,8 +912,8 @@ describe("middleware", () => {
 
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
-    expect(await result.response.text()).toBe("");
-    expect(result.response.headers.get("x-nextjs-matched-path")).toBeNull();
+    expect(await result.response.text()).toBe(expected ?? "");
+    expect(result.response.headers.get("x-nextjs-matched-path")).toBe(expected);
   });
 
   it("does not add matched-path metadata when middleware overrides the response status", async () => {
