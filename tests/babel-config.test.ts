@@ -29,6 +29,10 @@ const OPTIONS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config
 const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-ignore");
 const MJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-mjs");
 const CJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-cjs");
+const FALSY_PRESETS_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/babel-config-falsy-presets",
+);
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
 const ROOT_ESM_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-esm");
 const FALLBACK_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-fallback");
@@ -373,6 +377,31 @@ describe("project Babel config", () => {
 
     expect((await transformIn("client", "client"))?.code).toContain('const target = "web"');
     expect((await transformIn("ssr", "server"))?.code).toContain('const target = "node"');
+  });
+
+  it("treats a falsy presets value as absent", async () => {
+    // Next's loader forwards `presets` only when it's truthy (get-config.ts
+    // `getFreshConfig`, `if (customConfig?.presets)`), so `presets: false`
+    // doesn't reach Babel, which would reject it.
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    configResolved({
+      root: FALSY_PRESETS_FIXTURE,
+      command: "serve",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const file = path.join(FALSY_PRESETS_FIXTURE, "src/target.js");
+    const result = await transform.handler.call(
+      { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
+      fs.readFileSync(file, "utf-8"),
+      file,
+    );
+    expect(result?.code).toContain('const target = "web"');
   });
 
   it("resolves a root babel.config.* against Next's placeholder file name", async () => {

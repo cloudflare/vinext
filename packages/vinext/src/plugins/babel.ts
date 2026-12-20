@@ -110,7 +110,8 @@ function standaloneOptions(customConfig: CustomBabelConfig | undefined): Record<
   // Babel rejects keys set to undefined.
   if (customConfig?.target !== undefined) options.target = customConfig.target;
   if (customConfig?.env !== undefined) options.env = customConfig.env;
-  if (customConfig?.presets !== undefined) options.presets = customConfig.presets;
+  // Next forwards presets only when truthy (`if (customConfig?.presets)`).
+  if (customConfig?.presets) options.presets = customConfig.presets;
   return options;
 }
 
