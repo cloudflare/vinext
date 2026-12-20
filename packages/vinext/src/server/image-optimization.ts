@@ -736,6 +736,8 @@ export async function handleImageOptimization(
   // when dangerouslyAllowSVG is explicitly enabled in next.config.js.
   const sourceContentType = source.headers.get("Content-Type");
   if (!isSafeImageContentType(sourceContentType, imageConfig?.dangerouslyAllowSVG)) {
+    // Cancel the replay stream too, so MIME sniffing releases its source reader.
+    void source.body.cancel().catch(() => {});
     return imageTypeNotAllowedResponse();
   }
 
@@ -850,6 +852,7 @@ export async function handleImageOptimization(
 
     const refetchedContentType = refetchedSource.headers.get("Content-Type");
     if (!isSafeImageContentType(refetchedContentType, imageConfig?.dangerouslyAllowSVG)) {
+      void refetchedSource.body.cancel().catch(() => {});
       return imageTypeNotAllowedResponse();
     }
 

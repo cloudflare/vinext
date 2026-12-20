@@ -41,6 +41,7 @@ describe.each(["app", "pages"] as const)(
     let optimizerKey: string;
     let buildServer: (mode: "configured" | "none" | "throws", outDir: string) => Promise<Server>;
     const upstreamCredentials: boolean[] = [];
+    const onRejectedSourceClose = vi.fn();
 
     const fixtureOptimizer = () =>
       (globalThis as unknown as Record<symbol, ImageOptimizer>)[Symbol.for(optimizerKey)];
@@ -49,7 +50,12 @@ describe.each(["app", "pages"] as const)(
       setImageOptimizer(null);
       upstream = createServer((req, res) => {
         upstreamCredentials.push(Boolean(req.headers.cookie || req.headers.authorization));
-        if (req.url?.startsWith("/not-image")) {
+        if (req.url?.startsWith("/streaming-non-image")) {
+          const type = req.url.endsWith("/svg") ? "image/svg+xml" : "text/html";
+          res.on("close", onRejectedSourceClose);
+          res.writeHead(200, { "Content-Type": type });
+          res.write("<!doctype html>" + " ".repeat(1024));
+        } else if (req.url?.startsWith("/not-image")) {
           res.writeHead(200, { "Content-Type": "text/html" });
           res.end("not an image");
         } else {
@@ -435,6 +441,17 @@ describe.each(["app", "pages"] as const)(
       } finally {
         transform.mockRestore();
       }
+    });
+
+    it.each(["html", "svg"])("cancels a streaming rejected rewrite source (%s)", async (kind) => {
+      onRejectedSourceClose.mockClear();
+      const source = encodeURIComponent(`/media/streaming-non-image/${kind}`);
+      const response = await fetch(`${baseUrl}/_next/image?url=${source}&w=64&q=75`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      expect(response.status).toBe(400);
+      await response.text();
+      await vi.waitFor(() => expect(onRejectedSourceClose).toHaveBeenCalledOnce());
     });
 
     it.each(["none", "throws"] as const)(
