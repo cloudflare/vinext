@@ -593,6 +593,48 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     );
   });
 
+  // Next.js (use-cache-wrapper.ts, `crossRequestPendingCacheInvocations`): the
+  // leader registers before its handler lookup, so concurrent requests for a
+  // warm entry share that lookup.
+  it('shares one adapter lookup between concurrent requests for a warm "use cache: remote" entry', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async (id: string) => `row:${id}:${++runs}`,
+      "test:cross-request-warm-lookup",
+      "remote",
+    );
+    const pending: Promise<unknown>[] = [];
+    const request = () =>
+      runWithRequestContext(
+        createRequestContext({
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        }),
+        () => cached("a"),
+      );
+    await expect(request()).resolves.toBe("row:a:1");
+    await Promise.all(pending);
+
+    // Hold the next lookup open until every request has reached it.
+    const get = adapter.get.bind(adapter);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const spy = vi.spyOn(adapter, "get").mockImplementation(async (...args) => {
+      await gate;
+      return get(...args);
+    });
+    try {
+      const results = Promise.all([request(), request(), request()]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      await expect(results).resolves.toEqual(["row:a:1", "row:a:1", "row:a:1"]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(runs).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   // Next.js (use-cache-wrapper.ts, `saveToCacheHandler`) turns a `set()` that
   // throws synchronously into a rejected write, and still shares the entry.
   it("shares one fill when the adapter's set() throws synchronously", async () => {
