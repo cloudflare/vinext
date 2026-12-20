@@ -187,8 +187,14 @@ export function buildNextDataPropsJsonResponse(
   headers.set("Content-Type", "application/json");
   // Fetch rejects any body with these statuses. Next.js sends the payload on a
   // Node response, which drops it for 204 and 304, so keep the status (as the
-  // Pages Node compat layer does for 205 too) and send no body.
+  // Pages Node compat layer does for 205 too) and send no body. Framing headers
+  // getServerSideProps set would describe bytes that never arrive.
   const body = status === 204 || status === 205 || status === 304 ? null : json;
+  if (body === null) {
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    headers.delete("transfer-encoding");
+  }
   return new Response(body, {
     status,
     statusText: init?.statusText,

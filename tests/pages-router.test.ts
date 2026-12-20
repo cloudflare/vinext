@@ -3906,23 +3906,36 @@ export const config = { matcher: "${matcher}" };
       });
 
       // Node sends a body with 205, and fetch hides it, so read it raw. The
-      // dev data response drops it, as the production fetch response does.
-      const resetContent = await new Promise<{ status: number; body: string }>(
-        (resolve, reject) => {
-          httpGet(
-            `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=205`,
-            (res) => {
-              const chunks: Buffer[] = [];
-              res.on("data", (chunk: Buffer) => chunks.push(chunk));
-              res.on("end", () =>
-                resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }),
-              );
-              res.on("error", reject);
-            },
-          ).on("error", reject);
-        },
-      );
-      expect(resetContent).toEqual({ status: 205, body: "" });
+      // dev data response drops it, as the production fetch response does,
+      // with the framing headers getServerSideProps set: a Content-Length
+      // left behind makes the client wait for bytes that never arrive. Node
+      // frames the empty body itself, with a zero-length chunk.
+      const getRaw = (query: string) =>
+        new Promise<{ status: number; body: string; length?: string; encoding?: string }>(
+          (resolve, reject) => {
+            const req = httpGet(
+              `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?${query}`,
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.on("end", () =>
+                  resolve({
+                    status: res.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString(),
+                    length: res.headers["content-length"],
+                    encoding: res.headers["content-encoding"],
+                  }),
+                );
+                res.on("error", reject);
+              },
+            ).on("error", reject);
+            req.setTimeout(5000, () => req.destroy(new Error(`timed out: ${query}`)));
+          },
+        );
+      const bodyless = { status: 205, body: "", length: undefined, encoding: undefined };
+      await expect(getRaw("status=205")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1&redirect=1")).resolves.toEqual(bodyless);
     });
 
     it("returns { pageProps } JSON for a getStaticProps page", async () => {

@@ -283,12 +283,9 @@ function writeGsspRedirect(
     if (deploymentId) {
       dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
     }
-    // Serialize first, as for a data response: Node drops the body for 204
-    // and 304 but not for 205, which production sends with no body.
+    // Serialize first, as for a data response.
     const dataJson = JSON.stringify({ ...redirectProps });
-    const dataStatus = options.dataStatus ?? 200;
-    res.writeHead(dataStatus, dataHeaders);
-    res.end(dataStatus === 205 ? undefined : dataJson);
+    endDevPagesDataResponse(res, options.dataStatus ?? 200, dataHeaders, dataJson);
     return;
   }
 
@@ -299,6 +296,31 @@ function writeGsspRedirect(
     ...(resolved.statusCode === 308 ? { Refresh: `0;url=${location}` } : {}),
   });
   res.end(location);
+}
+
+/**
+ * End a `_next/data` JSON response. Node drops the body for 204 and 304 but
+ * not for 205, which production sends with no body; there, framing headers
+ * getServerSideProps set would describe bytes that never arrive.
+ */
+function endDevPagesDataResponse(
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string | string[] | number>,
+  json: string,
+): void {
+  if (status !== 205) {
+    res.writeHead(status, headers);
+    res.end(json);
+    return;
+  }
+  const framing = new Set(["content-encoding", "content-length", "transfer-encoding"]);
+  const bodylessHeaders = Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !framing.has(name.toLowerCase())),
+  );
+  for (const name of framing) res.removeHeader(name);
+  res.writeHead(status, bodylessHeaders);
+  res.end();
 }
 
 function stripDevPagesNotFoundFramingHeaders(res: ServerResponse): void {
@@ -1663,12 +1685,9 @@ export function createSSRHandler(
             }
           }
           // Serialize first, so props JSON can't serialize still fail the
-          // request. Node drops the body for 204 and 304 but not for 205;
-          // drop it there too, as the production fetch response does.
+          // request.
           const dataJson = JSON.stringify(renderProps);
-          const dataStatus = statusCode ?? 200;
-          res.writeHead(dataStatus, dataHeaders);
-          res.end(dataStatus === 205 ? undefined : dataJson);
+          endDevPagesDataResponse(res, statusCode ?? 200, dataHeaders, dataJson);
           _renderEnd = now();
           return;
         }
