@@ -82,8 +82,15 @@ export function reportToOverlay(
   const expand = options.expand ?? true;
   // As in Next.js's mergeErrorEvent, a duplicate leaves the overlay as it is.
   // Returns the entry it matched (inserted: false), else the new entry's id.
+  // A key matches when either side is a Console Error; runtime reports stay
+  // one entry each, as before (selectUnreportedInitialDevServerErrors counts
+  // them per React report).
   if (error.dedupeKey !== undefined) {
-    const existing = snapshot.errors.find((entry) => entry.dedupeKey === error.dedupeKey);
+    const existing = snapshot.errors.find(
+      (entry) =>
+        entry.dedupeKey === error.dedupeKey &&
+        (entry.source === "console-error" || error.source === "console-error"),
+    );
     if (existing) return { id: existing.id, inserted: false };
   }
   const id = nextErrorId++;

@@ -450,6 +450,26 @@ test.describe("Dev error overlay", () => {
     await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
     await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    // The value has no stack, so the entry shows none, as in Next.js.
+    await expect(page.getByTestId("vinext-dev-error-stack-container")).toHaveCount(0);
+    await expect(page.getByTestId("vinext-dev-error-code-frame")).toHaveCount(0);
+  });
+
+  test("keeps an unlogged Error equal to a logged one, then thrown, as one Console Error", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-then-throw-twin");
+    await expect.poll(() => pageErrors).toContain("only the first one logged");
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "only the first one logged",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
 
   test("keeps an Error logged and then thrown in the same render as one Console Error", async ({

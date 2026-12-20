@@ -143,6 +143,17 @@ describe("createConsoleErrorStack", () => {
       createConsoleErrorStack({ name: "Error", message: "boom", stack: undefined }, null),
     ).toBe(undefined);
   });
+
+  it("keeps the stack of an Error with an empty message, whose header has no colon", () => {
+    // V8's stack for `new Error()`.
+    const stack = "Error\n    at onClick (http://localhost/app/page.tsx:7:17)";
+    expect(
+      createConsoleErrorStack(
+        { name: "Error", message: "", stack },
+        "\n    at Owner (http://localhost/app/owner.tsx:1:1)",
+      ),
+    ).toBe(`${stack}\n    at Owner (http://localhost/app/owner.tsx:1:1)`);
+  });
 });
 
 // Ported from Next.js's dev-overlay/shared.ts (mergeErrorEvent,
@@ -262,5 +273,22 @@ describe("reportToOverlay expand option", () => {
     // Once dismissed, the same issue shows again.
     dismissOverlay();
     expect(reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false }).inserted).toBe(true);
+  });
+
+  it("matches a key across a Console Error and a runtime report, but not between runtime reports", () => {
+    const consoleEntry = reportToOverlay({ ...error, dedupeKey: "k" }, { expand: false });
+    expect(reportToOverlay({ ...error, source: "window-error", dedupeKey: "k" })).toEqual({
+      id: consoleEntry.id,
+      inserted: false,
+    });
+    dismissOverlay();
+
+    const caught = reportToOverlay({ ...error, source: "caught", dedupeKey: "k" });
+    expect(reportToOverlay({ ...error, source: "uncaught", dedupeKey: "k" }).inserted).toBe(true);
+    expect(reportToOverlay({ ...error, dedupeKey: "k" }, { expand: false })).toEqual({
+      id: caught.id,
+      inserted: false,
+    });
+    expect(getOverlaySnapshot().errors).toHaveLength(2);
   });
 });

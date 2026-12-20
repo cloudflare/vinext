@@ -188,6 +188,14 @@ export function captureOwnerStack(): string | null {
   }
 }
 
+// An error's `String(error)`, which also heads its V8 stack: Error.prototype.
+// toString leaves out the ": " when the name or the message is empty.
+function errorHeader(error: { name: string; message: string }): string {
+  if (!error.message) return error.name;
+  if (!error.name) return error.message;
+  return `${error.name}: ${error.message}`;
+}
+
 // The stack the overlay shows for a console error: the error's header line,
 // its own frames and then React's owner stack. A message spanning several
 // lines (a hydration diff) is left out of the stack, so its lines are not
@@ -196,7 +204,7 @@ export function createConsoleErrorStack(
   error: { name: string; message: string; stack: string | undefined },
   ownerStack: string | null,
 ): string | undefined {
-  const header = `${error.name}: ${error.message}`;
+  const header = errorHeader(error);
   const firstLine = header.split("\n", 1)[0]!;
   let frames = "";
   if (error.stack) {
@@ -218,16 +226,16 @@ export function getStackIgnoringStrictMode(stack: string | undefined): string | 
   return stack?.split(REACT_ERROR_STACK_BOTTOM_FRAME_REGEX)[0];
 }
 
-// What makes two console errors the same issue, as in Next.js's
-// mergeErrorEvent: the same `name: message`, the same stack (ignoring the
-// frames StrictMode changes) and the same owner stack.
+// What makes two reports the same issue, as in Next.js's
+// pushErrorFilterDuplicates: the same `String(error)`, the same stack
+// (ignoring the frames StrictMode changes) and the same owner stack.
 export function createConsoleErrorDedupeKey(
   error: { name: string; message: string },
   ownStack: string | undefined,
   ownerStack: string | null,
 ): string {
   return JSON.stringify([
-    `${error.name}: ${error.message}`,
+    errorHeader(error),
     getStackIgnoringStrictMode(ownStack) ?? null,
     ownerStack,
   ]);

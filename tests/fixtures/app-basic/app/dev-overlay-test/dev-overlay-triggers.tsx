@@ -80,14 +80,34 @@ export function DevOverlayTriggers() {
         Trigger two console errors from one call site, then throw the second
       </button>
       <button
+        data-testid="trigger-console-error-then-throw-twin"
+        onClick={() => {
+          // Two equal Errors from one call site: only the first is logged,
+          // and throwing the second is the same issue as its Console Error.
+          // Both outside React, so neither has an owner stack.
+          setTimeout(() => {
+            const [logged, thrown] = [1, 2].map(() => new Error("only the first one logged"));
+            console.error(logged);
+            setTimeout(() => {
+              throw thrown;
+            }, 0);
+          }, 0);
+        }}
+      >
+        Trigger a console error, then throw an equal Error
+      </button>
+      <button
         data-testid="trigger-console-error-like-then-reject"
         onClick={() => {
           // An error-like value that isn't an Error instance (as from another
-          // realm): logged, then rejected, it stays one Console Error.
-          const errorLike = { name: "Error", message: "error-like logged then rejected" };
-          console.error(errorLike);
+          // realm): logged, then rejected, it stays one Console Error. Logged
+          // outside React, it has no owner stack, and no stack of its own.
           setTimeout(() => {
-            void Promise.reject(errorLike);
+            const errorLike = { name: "Error", message: "error-like logged then rejected" };
+            console.error(errorLike);
+            setTimeout(() => {
+              void Promise.reject(errorLike);
+            }, 0);
           }, 0);
         }}
       >

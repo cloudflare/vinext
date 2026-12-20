@@ -463,7 +463,21 @@ function reportDevError(
       : typeof error === "string"
         ? error
         : safeStringify(error);
-  const stack = options.stack ?? (error instanceof Error ? error.stack : undefined);
+  // An explicit stack wins even when undefined: an error-like value logged
+  // without a stack keeps none, not the stack of the Error built for it.
+  const stack =
+    "stack" in options ? options.stack : error instanceof Error ? error.stack : undefined;
+  // A thrown, rejected or caught error is the same issue as a Console Error
+  // with the same key, as in Next.js's pushErrorFilterDuplicates.
+  const dedupeKey =
+    options.dedupeKey ??
+    (options.source !== "vite" && options.source !== "server" && isError(error)
+      ? createConsoleErrorDedupeKey(
+          { name: String(error.name), message: String(error.message) },
+          typeof error.stack === "string" ? error.stack : undefined,
+          captureOwnerStack(),
+        )
+      : undefined);
 
   ensureMounted();
   const { id, inserted } = reportToOverlay(
@@ -477,7 +491,7 @@ function reportDevError(
       codeFrame: undefined,
       componentStack: options.componentStack,
       ...(options.environmentName ? { environmentName: options.environmentName } : {}),
-      ...(options.dedupeKey !== undefined ? { dedupeKey: options.dedupeKey } : {}),
+      ...(dedupeKey !== undefined ? { dedupeKey } : {}),
     },
     { expand: options.expand },
   );
