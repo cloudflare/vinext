@@ -51,7 +51,6 @@ import {
   _setRequestScopedCacheLife,
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
-import { cacheForRequest } from "./cache-for-request.js";
 import {
   getRequestContext,
   isInsideUnifiedScope,
@@ -754,88 +753,6 @@ const DEDUP_TIMEOUT_MS = 60_000;
 /** @internal Reset dedup state — exposed for test isolation only. */
 export function _resetPendingRefetches(): void {
   pendingRefetches.clear();
-}
-
-type BufferedFetchResponse = {
-  // Null when the response had no body (a HEAD response, a 204), like
-  // Next.js's `bufferResponse`.
-  body: ArrayBuffer | null;
-  headers: [string, string][];
-  status: number;
-  statusText: string;
-  url: string;
-};
-
-// The request's refetches of stale entries, by cache key, background and
-// foreground alike, like Next.js's `workStore.pendingRevalidates`. Each
-// resolves to the buffered fresh response without waiting for the cache write,
-// and, as in Next.js, leaves the map once the response is buffered.
-const getRequestFetchRefreshes = cacheForRequest(
-  () => new Map<string, Promise<BufferedFetchResponse>>(),
-);
-
-function responseFromBuffer(buffered: BufferedFetchResponse): Response {
-  const nullBody = buffered.status === 204 || buffered.status === 205 || buffered.status === 304;
-  const response = new Response(nullBody ? null : buffered.body, {
-    headers: buffered.headers,
-    status: buffered.status,
-    statusText: buffered.statusText,
-  });
-  Object.defineProperty(response, "url", {
-    value: buffered.url,
-    configurable: true,
-    enumerable: true,
-    writable: false,
-  });
-  return response;
-}
-
-type FetchRefresh = {
-  /** The buffered fresh response, for the readers that share the refetch. */
-  buffered: Promise<BufferedFetchResponse>;
-  /** Settles once the fresh response has been written, or the refetch failed. */
-  settled: Promise<void>;
-  /** Stops later reads in the request from sharing this refetch. */
-  release: () => void;
-};
-
-// Like Next.js's `doOriginalFetch(true)`, a stale entry's refetch doesn't take the
-// caller's signal: the request's other readers share it, so one caller aborting
-// mustn't reject them. A null signal also replaces a Request input's.
-function withoutCallerSignal(init: RequestInit | undefined): RequestInit {
-  return { ...init, signal: null };
-}
-
-function startFetchRefresh(
-  cacheKey: string,
-  refetch: () => Promise<Response>,
-  write: (response: Response) => Promise<void>,
-): FetchRefresh {
-  const refreshes = getRequestFetchRefreshes();
-  const buffered: Promise<BufferedFetchResponse> = refetch().then(async (response) => ({
-    body: response.body === null ? null : await response.arrayBuffer(),
-    headers: [...response.headers],
-    status: response.status,
-    statusText: response.statusText,
-    url: response.url,
-  }));
-  const release = () => {
-    if (refreshes.get(cacheKey) === buffered) refreshes.delete(cacheKey);
-  };
-  // Like Next.js, the entry goes once the response is buffered or the refetch
-  // fails, and the write is tracked apart from it (`cache-set-${cacheKey}`), so
-  // readers don't wait for the write.
-  buffered.then(release, release);
-  const settled = buffered.then(async (fresh) => {
-    // A failed write keeps the fresh response rather than fetching again.
-    await write(responseFromBuffer(fresh)).catch((err: unknown) => {
-      console.error("[vinext] fetch cache write error:", err);
-    });
-  });
-  // Its readers handle a failure.
-  settled.catch(() => {});
-  refreshes.set(cacheKey, buffered);
-  return { buffered, settled, release };
 }
 
 // ---------------------------------------------------------------------------
@@ -1793,8 +1710,6 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // A stale entry this fetch refreshes, kept for the miss path below if the
     // refresh fails.
     let staleEntry: CacheHandlerValue | undefined;
-    // Whether that stale entry is refetched before this fetch returns.
-    let refreshStaleInForeground = false;
     // Passed to this fetch's read and its write, so a handler can tell a write
     // filling what that read missed.
     const cacheRead = {};
@@ -1841,99 +1756,69 @@ function createPatchedFetch(): typeof globalThis.fetch {
       if (cached?.value && cached.value.kind === "FETCH" && cached.cacheState === "stale") {
         staleEntry = cached;
         if (shouldRefreshStaleFetchInForeground()) {
-          refreshStaleInForeground = true;
-        } else {
-          const staleData = cached.value.data;
+          const freshResponse = await dedupeFetch(input, fetchInit);
+          // A failed write keeps the fresh response rather than fetching again.
+          await writeFetchCacheResponse(handler, cacheKey, freshResponse, tags, revalidateSeconds, {
+            staleEntry: cached,
+          }).catch((err) => {
+            console.error("[vinext] fetch cache write error:", err);
+          });
+          return recordFetchOutcome(freshResponse, "miss", cacheReason);
+        }
 
-          // Background refetch — deduped so only one in-flight refetch runs
-          // per cache key, preventing thundering herd on popular endpoints.
-          if (!pendingRefetches.has(cacheKey) && !getRequestFetchRefreshes().has(cacheKey)) {
-            const refresh = startFetchRefresh(
-              cacheKey,
-              () => originalFetch(input, toRuntimeFetchInit(withoutCallerSignal(fetchInit))),
-              (freshResp) =>
-                writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
-                  cloneForReturn: false,
-                  staleEntry: cached,
-                }),
-            );
-            const refetchPromise = refresh.settled
-              .catch((err) => {
-                const url =
-                  typeof input === "string"
-                    ? input
-                    : input instanceof URL
-                      ? input.toString()
-                      : input.url;
-                console.error(
-                  `[vinext] fetch cache background revalidation failed for ${url} (key=${cacheKey.slice(0, 12)}...):`,
-                  err,
-                );
-              })
-              .finally(() => {
-                // Only clear if we still own the slot — the timeout may have
-                // already replaced it with a newer refetch promise.
-                if (pendingRefetches.get(cacheKey) === refetchPromise) {
-                  pendingRefetches.delete(cacheKey);
-                }
-                clearTimeout(timeoutId);
+        const staleData = cached.value.data;
+
+        // Background refetch — deduped so only one in-flight refetch runs
+        // per cache key, preventing thundering herd on popular endpoints.
+        if (!pendingRefetches.has(cacheKey)) {
+          const refetchPromise = originalFetch(input, toRuntimeFetchInit(fetchInit))
+            .then(async (freshResp) => {
+              await writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
+                cloneForReturn: false,
+                staleEntry: cached,
               });
-
-            pendingRefetches.set(cacheKey, refetchPromise);
-
-            // Safety net: if the upstream fetch hangs forever, force-clean the
-            // dedup entry so future stale hits can retry instead of being
-            // permanently suppressed. That includes this request's entry, so its later
-            // reads don't wait on the hung refetch.
-            const timeoutId = setTimeout(() => {
+            })
+            .catch((err) => {
+              const url =
+                typeof input === "string"
+                  ? input
+                  : input instanceof URL
+                    ? input.toString()
+                    : input.url;
+              console.error(
+                `[vinext] fetch cache background revalidation failed for ${url} (key=${cacheKey.slice(0, 12)}...):`,
+                err,
+              );
+            })
+            .finally(() => {
+              // Only clear if we still own the slot — the timeout may have
+              // already replaced it with a newer refetch promise.
               if (pendingRefetches.get(cacheKey) === refetchPromise) {
                 pendingRefetches.delete(cacheKey);
               }
-              refresh.release();
-            }, DEDUP_TIMEOUT_MS);
+              clearTimeout(timeoutId);
+            });
 
-            getRequestExecutionContext()?.waitUntil(refetchPromise);
-          }
+          pendingRefetches.set(cacheKey, refetchPromise);
 
-          // Return stale data immediately
-          return recordFetchOutcome(buildCachedFetchResponse(staleData, input), "hit", cacheReason);
+          // Safety net: if the upstream fetch hangs forever, force-clean the
+          // dedup entry so future stale hits can retry instead of being
+          // permanently suppressed.
+          const timeoutId = setTimeout(() => {
+            if (pendingRefetches.get(cacheKey) === refetchPromise) {
+              pendingRefetches.delete(cacheKey);
+            }
+          }, DEDUP_TIMEOUT_MS);
+
+          getRequestExecutionContext()?.waitUntil(refetchPromise);
         }
+
+        // Return stale data immediately
+        return recordFetchOutcome(buildCachedFetchResponse(staleData, input), "hit", cacheReason);
       }
     } catch (cacheErr) {
       // Cache read failed — fall through to network
       console.error("[vinext] fetch cache read error:", cacheErr);
-    }
-
-    // Outside the read's catch, so a failed refetch rejects once, as Next.js's
-    // foreground revalidation does. Like Next.js, it shares the request's
-    // refetch of the entry, background or foreground, so this cache key isn't
-    // fetched and written twice.
-    if (refreshStaleInForeground && staleEntry) {
-      const refreshedEntry = staleEntry;
-      const pendingRefresh = getRequestFetchRefreshes().get(cacheKey);
-      if (pendingRefresh) {
-        return recordFetchOutcome(responseFromBuffer(await pendingRefresh), "miss", cacheReason);
-      }
-      // Like Next.js, the read that starts the refetch gets its own branch of
-      // the response as soon as it arrives, so a streamed body isn't buffered
-      // first. The other branch is buffered for later readers and the write.
-      const responses = dedupeFetch(input, withoutCallerSignal(fetchInit)).then(
-        cloneDedupeResponse,
-      );
-      const { settled } = startFetchRefresh(
-        cacheKey,
-        () => responses.then(([forRefresh]) => forRefresh),
-        (freshResponse) =>
-          writeFetchCacheResponse(handler, cacheKey, freshResponse, tags, revalidateSeconds, {
-            cloneForReturn: false,
-            staleEntry: refreshedEntry,
-          }),
-      );
-      // The caller reads its branch itself, so keep the request alive for the
-      // write, as on a miss.
-      getRequestExecutionContext()?.waitUntil(settled.catch(() => {}));
-      const [, forCaller] = await responses;
-      return recordFetchOutcome(forCaller, "miss", cacheReason);
     }
 
     // Cache miss — fetch from network

@@ -1418,55 +1418,11 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const staleEntry = await get.mock.results[0]?.value;
     expect(staleEntry).toMatchObject({ cacheState: "stale" });
-    // The write runs once the refetched body is buffered, after the caller has it.
-    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+    expect(set).toHaveBeenCalledOnce();
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
-  // Like Next.js's `bufferResponse` (patch-fetch.ts), the refetched response keeps a null
-  // body: a successful HEAD response is a 200 without one.
-  it("a foreground fetch refresh of a HEAD request returns a null body", async () => {
-    const headResponse = (count: number) => {
-      const response = new Response(null, {
-        status: 200,
-        headers: { "x-count": String(count) },
-      });
-      Object.defineProperty(response, "url", { value: "https://api.example.com/foreground-head" });
-      return response;
-    };
-    fetchMock.mockImplementationOnce(async () => headResponse(1));
-    const res1 = await fetch("https://api.example.com/foreground-head", {
-      method: "HEAD",
-      next: { revalidate: 1 },
-    });
-    expect(res1.headers.get("x-count")).toBe("1");
-
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    expect(store.size).toBe(1);
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
-    fetchMock.mockImplementationOnce(async () => headResponse(2));
-
-    await runWithRequestContext(createRequestContext(), async () => {
-      setRefreshStaleFetchesInForeground(true);
-      const res2 = await fetch("https://api.example.com/foreground-head", {
-        method: "HEAD",
-        next: { revalidate: 1 },
-      });
-      expect(res2.status).toBe(200);
-      expect(res2.headers.get("x-count")).toBe("2");
-      expect(res2.body).toBeNull();
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  // Like Next.js's foreground revalidation (patch-fetch.ts, `isForegroundRevalidate`), a
-  // failed refetch of a stale entry rejects the fetch once: it isn't retried as a miss.
-  it("a failed foreground fetch refresh rejects without a retry or a write", async () => {
+  it("a failed foreground fetch refresh still passes the stale entry to the fallback write", async () => {
     await fetch("https://api.example.com/foreground-stale-retry", {
       next: { revalidate: 1 },
     });
@@ -1477,260 +1433,25 @@ describe("fetch cache shim", () => {
       entry.revalidateAt = Date.now() - 1000;
     }
     startNewFetchCacheScope();
+    const get = vi.spyOn(handler, "get");
     const set = vi.spyOn(handler, "set");
     fetchMock.mockRejectedValueOnce(new Error("upstream reset"));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
     await runWithRequestContext(createRequestContext(), async () => {
       setRefreshStaleFetchesInForeground(true);
-      await expect(
-        fetch("https://api.example.com/foreground-stale-retry", {
-          next: { revalidate: 1 },
-        }),
-      ).rejects.toThrow("upstream reset");
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(set).not.toHaveBeenCalled();
-  });
-
-  // Like Next.js's foreground revalidation (patch-fetch.ts, `cloneResponse`), the read that
-  // starts the refetch gets the response before its body ends, and the write still
-  // stores the whole body.
-  it("a foreground fetch refresh returns the response before its body ends", async () => {
-    await fetch("https://api.example.com/foreground-streamed", {
-      next: { revalidate: 1 },
-    });
-
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
-    const set = vi.spyOn(handler, "set");
-    const encoder = new TextEncoder();
-    let closeBody!: () => void;
-    fetchMock.mockImplementationOnce(async () => {
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(encoder.encode("first,"));
-          closeBody = () => {
-            controller.enqueue(encoder.encode("last"));
-            controller.close();
-          };
-        },
+      const res2 = await fetch("https://api.example.com/foreground-stale-retry", {
+        next: { revalidate: 1 },
       });
-      return new Response(body, { status: 200 });
+      expect((await res2.json()).count).toBe(2);
     });
-    const waitUntil: Promise<unknown>[] = [];
-
-    await runWithRequestContext(
-      createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
-      async () => {
-        setRefreshStaleFetchesInForeground(true);
-        // Resolves while the body is still open.
-        const fresh = await fetch("https://api.example.com/foreground-streamed", {
-          next: { revalidate: 1 },
-        });
-        const reader = fresh.body!.getReader();
-        const first = await reader.read();
-        expect(new TextDecoder().decode(first.value)).toBe("first,");
-        expect(set).not.toHaveBeenCalled();
-        closeBody();
-        const rest = await reader.read();
-        expect(new TextDecoder().decode(rest.value)).toBe("last");
-        expect((await reader.read()).done).toBe(true);
-      },
-    );
-    await Promise.all(waitUntil);
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(set).toHaveBeenCalledOnce();
-    const stored = set.mock.calls[0]?.[1] as { data: { body: string } };
-    expect(Buffer.from(stored.data.body, "base64").toString()).toBe("first,last");
-  });
-
-  // Like Next.js's `workStore.pendingRevalidates`, a read that must refetch a stale entry
-  // first awaits the request's background refetch of it, rather than fetching it again.
-  it("a foreground fetch refresh shares the request's background refetch of the entry", async () => {
-    await fetch("https://api.example.com/background-then-foreground", {
-      next: { revalidate: 1 },
-    });
-
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
-    const set = vi.spyOn(handler, "set");
-    const waitUntil: Promise<unknown>[] = [];
-    // Keep the background refetch in flight until the foreground read has started.
-    let releaseRefetch!: () => void;
-    const refetchReleased = new Promise<void>((resolve) => (releaseRefetch = resolve));
-    fetchMock.mockImplementationOnce(async (input, init) => {
-      await refetchReleased;
-      return defaultFetchMockImplementation(input, init);
-    });
-
-    await runWithRequestContext(
-      createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
-      async () => {
-        const stale = await fetch("https://api.example.com/background-then-foreground", {
-          next: { revalidate: 1 },
-        });
-        expect((await stale.json()).count).toBe(1);
-        setRefreshStaleFetchesInForeground(true);
-        const freshResponse = fetch("https://api.example.com/background-then-foreground", {
-          next: { revalidate: 1 },
-        });
-        // Let the foreground read find the stale entry before the refetch finishes.
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        releaseRefetch();
-        const fresh = await freshResponse;
-        expect((await fresh.json()).count).toBe(2);
-      },
-    );
-    await Promise.all(waitUntil);
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(set).toHaveBeenCalledOnce();
-  });
-
-  // Like Next.js (patch-fetch.ts), which drops `pendingRevalidates[cacheKey]` once the
-  // response is buffered and tracks the cache write apart under `cache-set-${cacheKey}`,
-  // a later read whose entry is still stale, because the write is blocked, refetches on
-  // its own, and neither read waits for a write.
-  it("a later read doesn't wait for a foreground fetch refresh's cache write", async () => {
-    await fetch("https://api.example.com/foreground-blocked-write", {
-      next: { revalidate: 1 },
-    });
-
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
-    const originalSet = handler.set.bind(handler);
-    let releaseWrite!: () => void;
-    const writeReleased = new Promise<void>((resolve) => (releaseWrite = resolve));
-    const set = vi.spyOn(handler, "set").mockImplementation(async (...args) => {
-      await writeReleased;
-      return originalSet(...args);
-    });
-    const waitUntil: Promise<unknown>[] = [];
-
-    await runWithRequestContext(
-      createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
-      async () => {
-        setRefreshStaleFetchesInForeground(true);
-        const leader = await fetch("https://api.example.com/foreground-blocked-write", {
-          next: { revalidate: 1 },
-        });
-        expect((await leader.json()).count).toBe(2);
-        // The refetch is buffered and its write is blocked.
-        await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
-
-        const follower = await fetch("https://api.example.com/foreground-blocked-write", {
-          next: { revalidate: 1 },
-        });
-        expect((await follower.json()).count).toBe(3);
-      },
-    );
+    consoleError.mockRestore();
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    releaseWrite();
-    await Promise.all(waitUntil);
-    expect(set).toHaveBeenCalledTimes(2);
-  });
-
-  // Like Next.js's `doOriginalFetch(true)` (patch-fetch.ts), a stale entry's refetch
-  // doesn't take the caller's signal, so the caller that starts it aborting doesn't
-  // reject the request's other readers.
-  describe("a stale refetch ignores the signal of the read that started it", () => {
-    const url = "https://api.example.com/stale-refetch-signal";
-    let releaseRefetch!: () => void;
-
-    async function makeStale() {
-      await fetch(url, { next: { revalidate: 1 } });
-      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-      const store = (handler as any).store as Map<string, any>;
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
-      }
-      startNewFetchCacheScope();
-      const refetchReleased = new Promise<void>((resolve) => (releaseRefetch = resolve));
-      // Rejects if the signal it is sent with, as the runtime would see it, aborts.
-      fetchMock.mockImplementationOnce(async (input, init) => {
-        const { signal } = new Request(input, init);
-        await refetchReleased;
-        signal.throwIfAborted();
-        return defaultFetchMockImplementation(input, init);
-      });
-      return handler;
-    }
-
-    it.each([
-      [
-        "a URL and a signal in init",
-        (signal: AbortSignal) => fetch(url, { signal, next: { revalidate: 1 } }),
-      ],
-      [
-        "a Request carrying the signal",
-        (signal: AbortSignal) => fetch(new Request(url, { signal }), { next: { revalidate: 1 } }),
-      ],
-    ])("in the foreground, with %s", async (_name, fetchWithSignal) => {
-      const handler = await makeStale();
-      const set = vi.spyOn(handler, "set");
-      const waitUntil: Promise<unknown>[] = [];
-      const controller = new AbortController();
-
-      await runWithRequestContext(
-        createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
-        async () => {
-          setRefreshStaleFetchesInForeground(true);
-          const leader = fetchWithSignal(controller.signal);
-          // Let the leader start the refetch before the follower reads the stale entry.
-          await new Promise((resolve) => setTimeout(resolve, 10));
-          const follower = fetch(url, { next: { revalidate: 1 } });
-          await new Promise((resolve) => setTimeout(resolve, 10));
-          controller.abort();
-          releaseRefetch();
-          expect((await (await follower).json()).count).toBe(2);
-          expect((await (await leader).json()).count).toBe(2);
-        },
-      );
-      await Promise.all(waitUntil);
-
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(set).toHaveBeenCalledOnce();
-    });
-
-    it("in the background, shared with a later foreground read", async () => {
-      const handler = await makeStale();
-      const set = vi.spyOn(handler, "set");
-      const waitUntil: Promise<unknown>[] = [];
-      const controller = new AbortController();
-
-      await runWithRequestContext(
-        createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
-        async () => {
-          const stale = await fetch(url, { signal: controller.signal, next: { revalidate: 1 } });
-          expect((await stale.json()).count).toBe(1);
-          controller.abort();
-          setRefreshStaleFetchesInForeground(true);
-          const fresh = fetch(url, { next: { revalidate: 1 } });
-          await new Promise((resolve) => setTimeout(resolve, 10));
-          releaseRefetch();
-          expect((await (await fresh).json()).count).toBe(2);
-        },
-      );
-      await Promise.all(waitUntil);
-
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(set).toHaveBeenCalledOnce();
-    });
+    const staleEntry = await get.mock.results[0]?.value;
+    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
   it("a miss passes the token its read was given to the write filling it", async () => {
@@ -2231,68 +1952,6 @@ describe("fetch cache shim", () => {
       vi.useRealTimers();
     }
   });
-
-  // The count the fresh read sees: a refetch that hangs before it has a response
-  // never counts a request.
-  it.each([
-    ["before the response", 2],
-    ["in the body", 2],
-    ["in the cache write", 3],
-  ] as const)(
-    "the dedup timeout also lets the same request refetch an entry whose refetch hangs %s",
-    async (hang, freshCount) => {
-      vi.useFakeTimers();
-      try {
-        const url = `https://api.example.com/dedup-hang-in-request-${hang.replaceAll(" ", "-")}`;
-        await fetch(url, { next: { revalidate: 1 } });
-
-        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-        const store = (handler as any).store as Map<string, any>;
-        for (const [, entry] of store) {
-          entry.revalidateAt = Date.now() - 1000;
-        }
-        startNewFetchCacheScope();
-        const originalSet = handler.set.bind(handler);
-        const set = vi.spyOn(handler, "set");
-        if (hang === "before the response") {
-          fetchMock.mockImplementationOnce(() => new Promise(() => {}));
-        } else if (hang === "in the body") {
-          fetchMock.mockImplementationOnce(
-            async () => new Response(new ReadableStream({ start() {} }), { status: 200 }),
-          );
-        } else {
-          set.mockImplementationOnce(() => new Promise(() => {}));
-        }
-        set.mockImplementation(originalSet);
-
-        await runWithRequestContext(createRequestContext(), async () => {
-          // Stale hit: the background refetch hangs.
-          const stale = await fetch(url, { next: { revalidate: 1 } });
-          expect((await stale.json()).count).toBe(1);
-          await vi.advanceTimersByTimeAsync(0);
-          expect(fetchMock).toHaveBeenCalledTimes(2);
-
-          await vi.advanceTimersByTimeAsync(60_000);
-
-          // A later read in the same request refetches the entry rather than
-          // waiting on the hung refetch, and stores what it fetched.
-          setRefreshStaleFetchesInForeground(true);
-          const fresh = await fetch(url, { next: { revalidate: 1 } });
-          expect((await fresh.json()).count).toBe(freshCount);
-          await vi.waitFor(() =>
-            expect(set).toHaveBeenCalledTimes(hang === "in the cache write" ? 2 : 1),
-          );
-        });
-        expect(fetchMock).toHaveBeenCalledTimes(3);
-        const [stored] = [...store.values()].filter((entry) => entry.value?.data?.url === url);
-        expect(JSON.parse(Buffer.from(stored.value.data.body, "base64").toString()).count).toBe(
-          freshCount,
-        );
-      } finally {
-        vi.useRealTimers();
-      }
-    },
-  );
 
   it("hung fetch settling after timeout does not evict replacement refetch", async () => {
     vi.useFakeTimers();
