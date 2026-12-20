@@ -196,6 +196,9 @@ function errorHeader(error: { name: string; message: string }): string {
   return `${error.name}: ${error.message}`;
 }
 
+// A V8 frame ("    at fn (file:1:2)") or a Firefox/Safari one ("fn@file:1:2").
+const STACK_FRAME_LINE = /^\s*at |@.+:\d+:\d+$/;
+
 // The stack the overlay shows for a console error: the error's header line,
 // its own frames and then React's owner stack. A message spanning several
 // lines (a hydration diff) is left out of the stack, so its lines are not
@@ -208,9 +211,16 @@ export function createConsoleErrorStack(
   const firstLine = header.split("\n", 1)[0]!;
   let frames = "";
   if (error.stack) {
-    frames = error.stack.startsWith(header)
-      ? error.stack.slice(header.length)
-      : `\n${error.stack.replace(/^\n+/, "")}`;
+    if (error.stack.startsWith(header)) {
+      frames = error.stack.slice(header.length);
+    } else {
+      // A stack without the current header: a Firefox or Safari stack, which
+      // has none, or a V8 stack captured before the message or name changed.
+      // Only its frames are kept, so an old header isn't read as a frame.
+      const lines = error.stack.split("\n");
+      const firstFrame = lines.findIndex((line) => STACK_FRAME_LINE.test(line));
+      frames = firstFrame === -1 ? "" : `\n${lines.slice(firstFrame).join("\n")}`;
+    }
   }
   if (!frames && !ownerStack) return error.stack;
   return `${firstLine}${frames.replace(/\n+$/, "")}${ownerStack ?? ""}`;

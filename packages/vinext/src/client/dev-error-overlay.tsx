@@ -105,11 +105,16 @@ function shownEntry(error: unknown): ReportedError | undefined {
 // logs an error, then throws it) still shows as its Console Error.
 const pendingConsoleErrors = new WeakSet<object>();
 
+// Logged errors tied to an entry by a console report: a Console Error, or an
+// equal entry another channel added first, which the console report matched.
+const consoleReportedErrors = new WeakSet<object>();
+
 // A logged Error that is later thrown, rejected or caught by React stays the
-// one Console Error entry, as Next.js's overlay drops the later report.
+// one entry it was tied to, as Next.js's overlay drops the later report.
 function isShownAsConsoleError(error: unknown): boolean {
-  if (error && typeof error === "object" && pendingConsoleErrors.has(error)) return true;
-  return shownEntry(error)?.source === "console-error";
+  if (!error || typeof error !== "object") return false;
+  if (pendingConsoleErrors.has(error)) return true;
+  return consoleReportedErrors.has(error) && shownEntry(error) !== undefined;
 }
 
 function rememberReported(error: unknown): void {
@@ -498,7 +503,10 @@ function reportDevError(
   // A duplicate's object is tied to the entry it matched, so a later throw of
   // it stays that one entry too.
   const identity = options.identity === undefined ? error : options.identity;
-  if (identity && typeof identity === "object") entryIdByError.set(identity, id);
+  if (identity && typeof identity === "object") {
+    entryIdByError.set(identity, id);
+    if (options.source === "console-error") consoleReportedErrors.add(identity);
+  }
   if (!inserted) return;
 
   void resolveBrowserStackTrace(stack).then((mappedStackTrace) => {

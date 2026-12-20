@@ -472,6 +472,27 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
 
+  test("keeps an Error logged after an equal one was thrown, then thrown too, as one entry", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-throw-then-console-error-twin-then-throw");
+    // Both Errors were thrown...
+    await expect
+      .poll(() => pageErrors.filter((m) => m === "thrown, then an equal one logged").length)
+      .toBe(2);
+    // ...and the overlay holds the one entry the first throw added.
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Unhandled Script Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "thrown, then an equal one logged",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
   test("keeps an Error logged and then thrown in the same render as one Console Error", async ({
     page,
   }) => {

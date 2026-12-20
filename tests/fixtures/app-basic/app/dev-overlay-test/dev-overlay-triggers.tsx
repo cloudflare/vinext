@@ -97,6 +97,27 @@ export function DevOverlayTriggers() {
         Trigger a console error, then throw an equal Error
       </button>
       <button
+        data-testid="trigger-throw-then-console-error-twin-then-throw"
+        onClick={() => {
+          // An Error thrown first, then an equal one logged and thrown: the
+          // logged one matches the thrown one's entry and stays that entry.
+          setTimeout(() => {
+            const [first, second] = [1, 2].map(() => new Error("thrown, then an equal one logged"));
+            setTimeout(() => {
+              throw first;
+            }, 0);
+            setTimeout(() => {
+              console.error(second);
+              setTimeout(() => {
+                throw second;
+              }, 0);
+            }, 50);
+          }, 0);
+        }}
+      >
+        Throw an Error, then log and throw an equal one
+      </button>
+      <button
         data-testid="trigger-console-error-like-then-reject"
         onClick={() => {
           // An error-like value that isn't an Error instance (as from another

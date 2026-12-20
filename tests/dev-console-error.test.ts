@@ -144,6 +144,19 @@ describe("createConsoleErrorStack", () => {
     ).toBe(undefined);
   });
 
+  it("keeps only the frames of a stack captured before the message changed", () => {
+    expect(
+      createConsoleErrorStack(
+        {
+          name: "Error",
+          message: "new",
+          stack: "Error: old\n    at onClick (http://localhost/app/page.tsx:7:17)",
+        },
+        null,
+      ),
+    ).toBe("Error: new\n    at onClick (http://localhost/app/page.tsx:7:17)");
+  });
+
   it("keeps the stack of an Error with an empty message, whose header has no colon", () => {
     // V8's stack for `new Error()`.
     const stack = "Error\n    at onClick (http://localhost/app/page.tsx:7:17)";
