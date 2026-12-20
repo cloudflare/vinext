@@ -253,12 +253,44 @@ function exportsPossibleFunctionInProgram(program: Program, name: string): boole
 }
 
 /** Whether `export const <name> =` a falsy literal or `undefined`. */
-function exportsFalsyConst(program: Program, name: string): boolean {
-  const initializer = findExportedConstInitializerInProgram(program, name);
-  if (initializer === null) return false;
-  const expression = unwrapStaticExpression(initializer);
-  if (expression.type === "Identifier") return expression.name === "undefined";
-  return expression.type === "Literal" && !expression.value;
+/**
+ * Whether `name` is exported as a variable whose value is a falsy literal,
+ * `undefined` or no initializer at all, directly (`export const`, `let` or
+ * `var`) or through a local alias (`export { local as GET }`).
+ */
+function exportsFalsyValue(program: Program, name: string): boolean {
+  const isFalsy = (initializer: Expression | null | undefined): boolean => {
+    if (!initializer) return true;
+    const expression = unwrapStaticExpression(initializer);
+    if (expression.type === "Identifier") return expression.name === "undefined";
+    return expression.type === "Literal" && !expression.value;
+  };
+  const topLevelBindingIsFalsy = (local: string): boolean => {
+    for (const node of program.body) {
+      const declaration = node.type === "ExportNamedDeclaration" ? node.declaration : node;
+      if (declaration?.type !== "VariableDeclaration") continue;
+      for (const declarator of declaration.declarations) {
+        if (bindingName(declarator.id) === local) return isFalsy(declarator.init);
+      }
+    }
+    return false;
+  };
+  for (const node of program.body) {
+    if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
+    if (node.declaration?.type === "VariableDeclaration") {
+      for (const declarator of node.declaration.declarations) {
+        if (bindingName(declarator.id) === name) return isFalsy(declarator.init);
+      }
+    }
+    if (node.source) continue;
+    for (const specifier of node.specifiers) {
+      if (specifier.exportKind === "type") continue;
+      if (moduleExportNameValue(specifier.exported ?? specifier.local) !== name) continue;
+      const local = moduleExportNameValue(specifier.local);
+      return local !== null && topLevelBindingIsFalsy(local);
+    }
+  }
+  return false;
 }
 
 function hasRuntimeExportAllInProgram(program: Program): boolean {
@@ -970,8 +1002,8 @@ export function getStaticExportRouteHandlerConfigError(
   }
 
   // Next.js checks `userland["GET"]`, so a GET exported as a falsy literal or
-  // `undefined` isn't one.
-  if (!hasRuntimeExportedNameInProgram(program, "GET") || exportsFalsyConst(program, "GET")) {
+  // `undefined`, directly or through a local alias, isn't one.
+  if (!hasRuntimeExportedNameInProgram(program, "GET") || exportsFalsyValue(program, "GET")) {
     return null;
   }
   if (hasRuntimeExportAllInProgram(program)) return null;

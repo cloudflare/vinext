@@ -1483,6 +1483,12 @@ export async function connection(): Promise<void> {
   if (headersContext?.forceStatic) {
     return;
   }
+  // Under a static export's `dynamic = "error"`, Next.js throws before
+  // tracking, so the caller can catch it.
+  // Ported from Next.js: packages/next/src/server/request/connection.ts
+  if (headersContext?.markDynamicError) {
+    throw headersContext.markDynamicError("`connection()`");
+  }
   markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");
   markDynamicUsage();
