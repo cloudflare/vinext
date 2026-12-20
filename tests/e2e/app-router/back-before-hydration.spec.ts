@@ -56,6 +56,20 @@ function currentUrl(page: Page): URL {
   return new URL(page.url());
 }
 
+// Holds bootstrap on the dev error overlay, which the entry imports after its
+// runtime (and the History API patch) has loaded.
+async function stallDevErrorOverlay(page: Page): Promise<() => void> {
+  let release = () => {};
+  const stalled = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(/dev-error-overlay/, async (route) => {
+    await stalled;
+    await route.continue();
+  });
+  return release;
+}
+
 // Navigates client-side (creating a same-document sibling entry), then reloads
 // with scripts stalled, returning as soon as the new document has parsed.
 async function clickThenReloadStalled(
@@ -351,16 +365,7 @@ for (const { label, prefix } of [
         await page.click("#to-post");
         await waitForPage(page, "#post");
 
-        // Holds bootstrap on the dev error overlay, which the entry imports
-        // after its runtime (and the History API patch) has loaded.
-        let releaseOverlay = () => {};
-        const overlayStalled = new Promise<void>((resolve) => {
-          releaseOverlay = resolve;
-        });
-        await page.route(/dev-error-overlay/, async (route) => {
-          await overlayStalled;
-          await route.continue();
-        });
+        const releaseOverlay = await stallDevErrorOverlay(page);
         await page.reload({ waitUntil: "commit" });
         await page.waitForSelector("#post");
         await page.waitForFunction(() => window.history.pushState.name === "patchedPushState");
@@ -377,6 +382,36 @@ for (const { label, prefix } of [
           expect(currentUrl(page).search).toBe("?tp=1");
           expect(await page.locator("h1").textContent()).toBe("Post");
         }).toPass();
+      });
+
+      // Not ported from Next.js. Next.js checks only the entry the browser is
+      // on: a raw write before its History API patch drops `__NA` from that
+      // entry alone, so a later traversal onto an App Router entry is still
+      // replayed.
+      test("replays a traversal onto an App Router entry after a raw write before bootstrap", async ({
+        page,
+      }) => {
+        await page.goto(`${BASE}${homePath}`);
+        await waitForAppRouterHydration(page);
+        await page.click("#to-post");
+        await waitForPage(page, "#post");
+
+        const releaseOverlay = await stallDevErrorOverlay(page);
+        await page.reload({ waitUntil: "commit" });
+        await page.waitForSelector("#post");
+        await page.waitForFunction(
+          () => window.history.replaceState.name === "patchedReplaceState",
+        );
+        await markStayed(page);
+
+        await page.evaluate(() => window.history.replaceState(null, "", window.location.href));
+        await page.goBack({ waitUntil: "commit" });
+        expect(currentUrl(page).pathname).toBe(homePath);
+        releaseOverlay();
+
+        await waitForPage(page, "#home");
+        expect(currentUrl(page).pathname).toBe(homePath);
+        expect(await readStayed(page)).toBe(true);
       });
 
       test("handles a traversal onto a third-party entry", async ({ page }) => {

@@ -34,10 +34,12 @@ function readNavigationApi(): NavigationLike | undefined {
  * the Navigation API keep the traversal unhandled too.
  *
  * Next.js patches the History API only in the effect that replays a missed
- * traversal, so a raw write made in this document before then carries no
- * `__NA`, and the check fails from then on. vinext's patch is installed when
- * its runtime loads and copies the router's metadata onto every raw write, so
- * any raw write it saw in this document fails the check the same way.
+ * traversal, so a raw write made in this document before then leaves its entry
+ * without `__NA`, and the check fails while the browser is on that entry.
+ * vinext's patch is installed when its runtime loads and copies the router's
+ * metadata onto every raw write, so the entries raw writes landed on fail the
+ * check the same way. A traversal onto any other App Router entry is still a
+ * missed one.
  */
 export function readMissedTraversalActivationHref(): string | null {
   const navigation = readNavigationApi();
@@ -48,7 +50,7 @@ export function readMissedTraversalActivationHref(): string | null {
     activationEntry == null ||
     currentEntry == null ||
     activationEntry.key === currentEntry.key ||
-    getClientNavigationState()?.rawHistoryWriteSeen === true ||
+    getClientNavigationState()?.rawHistoryEntryKeys?.has(currentEntry.key) === true ||
     readHistoryStateTraversalIndex(window.history.state) === null
   ) {
     return null;
@@ -58,6 +60,12 @@ export function readMissedTraversalActivationHref(): string | null {
 
 export function hasMissedTraversal(): boolean {
   return readMissedTraversalActivationHref() !== null;
+}
+
+/** Ends the raw-write tracking the check needs, once it no longer runs. */
+export function stopTrackingRawHistoryEntries(): void {
+  const state = getClientNavigationState();
+  if (state) state.rawHistoryEntryKeys = null;
 }
 
 type RestoreScrollPosition = (

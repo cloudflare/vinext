@@ -183,6 +183,7 @@ import {
   createPopstateRestoreHandler,
   hasMissedTraversal,
   readMissedTraversalActivationHref,
+  stopTrackingRawHistoryEntries,
   restoreSynchronousPopstateScrollPosition,
   shouldCommitPopstateUrlWithoutNavigation,
 } from "./app-browser-popstate.js";
@@ -1639,11 +1640,14 @@ function BrowserRoot({
   // listener here is installed before hydration starts; this effect is the
   // matching point.
   useEffect(() => {
-    if (checkedMissedTraversalBeforeReplay) return;
-    checkedMissedTraversalBeforeReplay = true;
-    if (hasMissedTraversal()) {
-      replayMissedTraversal?.();
+    if (!checkedMissedTraversalBeforeReplay) {
+      checkedMissedTraversalBeforeReplay = true;
+      if (hasMissedTraversal()) {
+        replayMissedTraversal?.();
+      }
     }
+    // The last missed-traversal check has run.
+    stopTrackingRawHistoryEntries();
   }, []);
 
   // Next.js publishes its deploy-test hydration marker from a passive effect in

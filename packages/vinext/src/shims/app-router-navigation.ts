@@ -2892,6 +2892,15 @@ export const appRouterInstance = _appRouter;
 // Helpers
 // ---------------------------------------------------------------------------
 
+// Remembers the Navigation API entry a raw History API write landed on, for
+// the App Router's missed-traversal check (readMissedTraversalActivationHref).
+function recordRawHistoryEntry(state: ClientNavigationState): void {
+  const navigation = (window as Window & { navigation?: { currentEntry?: { key: string } | null } })
+    .navigation;
+  const key = navigation?.currentEntry?.key;
+  if (key !== undefined) state.rawHistoryEntryKeys?.add(key);
+}
+
 // Listen for popstate on the client
 if (!isServer) {
   const state = getClientNavigationState();
@@ -2952,13 +2961,13 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.rawHistoryWriteSeen = true;
       state.originalPushState.call(
         window.history,
         createExternalHistoryStatePreservingMetadata(data, window.history.state),
         unused,
         url,
       );
+      recordRawHistoryEntry(state);
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "push",
         previousHistoryState,
@@ -2995,13 +3004,13 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.rawHistoryWriteSeen = true;
       state.originalReplaceState.call(
         window.history,
         createExternalHistoryStatePreservingMetadata(data, window.history.state),
         unused,
         url,
       );
+      recordRawHistoryEntry(state);
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "replace",
         previousHistoryState,
