@@ -934,8 +934,21 @@ describe("App Router route graph builder", () => {
     it("doesn't fill a sibling slot with a dynamic or optional catch-all page", async () => {
       // Next.js's normalizeCatchAllRoutes adds only required catch-alls to a
       // matcher made from another slot's page, so @right stays unmatched at
-      // /foo, and @left/foo stays out of the [id] matcher.
-      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      // /foo, and @left/foo stays out of the [id] matcher. Those matchers are
+      // then incomplete, so strict route matching (the default) omits them.
+      const strict = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const patterns = strict.routes.map((route) => route.pattern);
+      for (const pattern of [
+        "/dynamic-sibling/foo",
+        "/dynamic-sibling/:id",
+        "/optional-sibling/a/foo",
+      ]) {
+        expect(patterns).not.toContain(pattern);
+      }
+
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
+        strictRouteMatching: false,
+      });
       const slot = (pattern: string, name: string) =>
         findRoute(graph.routes, pattern).parallelSlots.find((candidate) => candidate.name === name);
 
