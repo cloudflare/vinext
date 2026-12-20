@@ -632,7 +632,7 @@ describe("app route handler dispatch", () => {
     expect(didClearRequestContext).toBe(true);
   });
 
-  it("keeps route-identity-divergent handlers out of origin and CDN caches", async () => {
+  it("keeps route-identity-divergent handlers out of the origin cache", async () => {
     const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
     const isrSet = vi.fn();
     const handlerSpy = vi.fn(
@@ -669,7 +669,43 @@ describe("app route handler dispatch", () => {
     expect(isrGet).not.toHaveBeenCalled();
     expect(isrSet).not.toHaveBeenCalled();
     expect(handlerSpy).toHaveBeenCalledOnce();
-    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    // Like Next.js's app-route template, the handler's own policy is sent as is.
+    expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=3600");
+    await expect(response.text()).resolves.toBe("encoded catch-all");
+  });
+
+  it("sends the never-cache policy for a bypassed handler without a policy of its own", async () => {
+    const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
+    const isrSet = vi.fn();
+    const response = await dispatchAppRouteHandler({
+      bypassSharedCache: true,
+      cleanPathname: "/api/about",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      isrGet,
+      isrRouteKey: (pathname) => `route:${pathname}`,
+      isrSet,
+      middlewareContext: { headers: null, status: null },
+      middlewareRequestHeaders: null,
+      params: { slug: ["about"] },
+      request: new Request("https://example.com/api/%61bout"),
+      route: {
+        pattern: "/api/:slug+",
+        routeHandler: { GET: () => new Response("encoded catch-all"), revalidate: 3600 },
+        routeSegments: ["api", "[...slug]"],
+      },
+      scheduleBackgroundRegeneration() {},
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(isrGet).not.toHaveBeenCalled();
+    expect(isrSet).not.toHaveBeenCalled();
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     await expect(response.text()).resolves.toBe("encoded catch-all");
   });
 

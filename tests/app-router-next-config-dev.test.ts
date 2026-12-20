@@ -136,6 +136,29 @@ describe("App Router next.config.js features (dev server integration)", () => {
     });
   });
 
+  // Next.js sends a Route Handler's own Cache-Control as is, whatever URL
+  // reached it: packages/next/src/build/templates/app-route.ts only fills it
+  // in when the handler set none.
+  it.each([
+    ["requested directly", "/api/rewrite-cache-control"],
+    ["reached through a beforeFiles rewrite", "/rewrite-cache-control/before"],
+    ["reached through an afterFiles rewrite", "/rewrite-cache-control/after"],
+  ])("keeps a Route Handler's own Cache-Control %s", async (_label, pathname) => {
+    const res = await fetch(`${baseUrl}${pathname}`);
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual([]);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
+  });
+
+  it("keeps a rewritten Route Handler without a policy of its own uncached", async () => {
+    const res = await fetch(`${baseUrl}/after-files-upload`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("special-header")).toBe("vinext is great");
+    expect(res.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+  });
+
   it("applies custom headers from next.config.js on API routes", async () => {
     const res = await fetch(`${baseUrl}/api/hello`);
     expect(res.headers.get("x-custom-header")).toBe("vinext-app");

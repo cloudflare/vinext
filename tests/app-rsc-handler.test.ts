@@ -4372,7 +4372,11 @@ describe("createAppRscHandler", () => {
       routeSegments: ["[...slug]"],
     });
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
-      Promise.resolve(new Response("encoded route")),
+      Promise.resolve(
+        new Response("encoded route", {
+          headers: { "Cache-Control": "public, s-maxage=3600" },
+        }),
+      ),
     );
     const handler = createHandler({
       configHeaders: [],
@@ -4396,7 +4400,9 @@ describe("createAppRscHandler", () => {
       routePattern: "/:slug+",
     });
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
-    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    // The Route Handler's own finalization owns its Cache-Control: it sends
+    // the never-cache policy unless the handler set one, as Next.js does.
+    expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=3600");
   });
 
   it("keeps equivalent encoded App Page params on the shared cache path", async () => {

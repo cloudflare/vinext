@@ -3365,7 +3365,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         // differs so every local and split response stage skips shared reads and
         // writes without changing the worker protocol.
         bypassInterceptionContextCache = true;
-        setInterceptionResponseUncacheable(true);
+        // A Route Handler's own finalization sends the never-cache policy for
+        // a bypassed response, unless the handler set a Cache-Control of its
+        // own, which Next.js sends as is (build/templates/app-route.ts).
+        if (!isAppRouteHandlerRoute(route)) setInterceptionResponseUncacheable(true);
       }
     }
     // Next.js keys App ISR by the resolved pathname:
