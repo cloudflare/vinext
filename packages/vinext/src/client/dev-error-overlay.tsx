@@ -183,8 +183,8 @@ export function installDevErrorOverlay(): void {
 // as an attribute-only hydration mismatch, through console.error alone. Every
 // browser console.error is shown as a "Console Error" and still reaches the
 // console; one logging a navigation signal (redirect(), notFound()) is
-// dropped, as in Next.js. The Pages Router doesn't install this: Next.js's
-// Pages Router overlay doesn't show console errors either.
+// dropped, as in Next.js. The Pages Router installs
+// interceptPagesDevConsoleErrors instead.
 export function interceptDevConsoleErrors(): void {
   if (typeof window === "undefined" || originalConsoleError) return;
   const original: ConsoleErrorMethod = window.console.error;
@@ -199,6 +199,50 @@ export function interceptDevConsoleErrors(): void {
     }
     original.apply(window.console, args);
   };
+}
+
+// Ported from Next.js's Pages Router overlay setup
+// (next-devtools/userspace/pages/pages-dev-overlay-setup.tsx,
+// nextJsHandleConsoleError and handleError): a console.error whose second
+// argument is an Error with a string stack shows that Error as a runtime
+// error, except a ModuleBuildError or ModuleNotFoundError. Anything else,
+// such as a hydration warning logged as strings, only reaches the console,
+// as in Next.js ("TODO: Surfaces non-errors logged via console.error").
+export function interceptPagesDevConsoleErrors(): void {
+  if (typeof window === "undefined" || originalConsoleError) return;
+  const original: ConsoleErrorMethod = window.console.error;
+  originalConsoleError = original;
+  window.console.error = function error(...args: unknown[]): void {
+    const maybeError = args[1];
+    if (
+      maybeError instanceof Error &&
+      typeof maybeError.stack === "string" &&
+      maybeError.name !== "ModuleBuildError" &&
+      maybeError.name !== "ModuleNotFoundError"
+    ) {
+      reportPagesConsoleError(maybeError);
+    }
+    original.apply(window.console, args);
+  };
+}
+
+function reportPagesConsoleError(error: Error): void {
+  // An Error the overlay shows already, or whose report is queued, stays one
+  // entry.
+  if (shownEntry(error) || pendingConsoleErrors.has(error)) return;
+  // Report from a microtask: the log may come from a render, and the overlay
+  // must not update its store synchronously then. Until then, a throw of the
+  // same Error is dropped, and once it is shown, so is a later throw or a
+  // React catch of it.
+  pendingConsoleErrors.add(error);
+  pendingConsoleReports++;
+  queueMicrotask(() => {
+    pendingConsoleReports--;
+    pendingConsoleErrors.delete(error);
+    consoleReportedErrors.add(error);
+    if (shownEntry(error)) return;
+    reportDevError(error, { source: "caught" });
+  });
 }
 
 function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void {
