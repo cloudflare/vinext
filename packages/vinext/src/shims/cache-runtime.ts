@@ -618,19 +618,41 @@ type PrivateCacheEntry<TResult> = {
 };
 
 /**
- * Hand a retained private result's metadata to the enclosing cache scope, like
- * Next.js's `serveJoinedCacheEntry` for a completed invocation: a private
- * parent that reuses it then records the tags, root params and life its first
- * execution would have. At the top level, the request already got them from
- * that first execution.
+ * What a "use cache: private" invocation left in the request's private cache:
+ * its entry, or, while it is still shared with concurrent callers, its error
+ * with the life it resolved before failing.
+ */
+type PrivateCacheOutcome<TResult> =
+  | { entry: PrivateCacheEntry<TResult> }
+  | { error: unknown; life: CacheLifeConfig | undefined };
+
+/**
+ * A request's private cache slot. `settled` tells a completed entry, which a
+ * forced revalidation bypasses, from a pending invocation, which every
+ * concurrent caller joins, like Next.js's separate pending and completed
+ * invocation maps.
+ */
+type PrivateCacheSlot<TResult> = {
+  outcome: Promise<PrivateCacheOutcome<TResult>>;
+  settled: boolean;
+};
+
+/**
+ * Hand a joined or retained private result's metadata to the caller's own
+ * scope, like Next.js's `serveJoinedCacheEntry`: a private parent that reuses
+ * it then records the tags, root params and life its own execution would
+ * have. At the top level its life still reaches the request, since the
+ * invocation that produced it may have run inside a parent whose explicit
+ * `cacheLife()` overrode it.
  */
 function replayPrivateCacheMetadata(entry: PrivateCacheEntry<unknown>): void {
   const parentCtx = cacheContextStorage.getStore();
-  if (!parentCtx) return;
-  for (const tag of entry.tags) {
-    if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+  if (parentCtx) {
+    for (const tag of entry.tags) {
+      if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+    }
+    propagateRootParamNamesToParent(entry.readRootParamNames);
   }
-  propagateRootParamNamesToParent(entry.readRootParamNames);
   if (entry.life) propagateCacheLife(parentCtx, entry.life);
 }
 
@@ -1173,15 +1195,31 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       let retainPrivateResult: ((entry: PrivateCacheEntry<TResult>) => void) | undefined;
       // Like Next.js's `shouldForceRevalidate`, a dev request sent with
       // `cache-control: no-cache` bypasses both the value retained earlier in
-      // the request and the dev store. It still executes and stores.
+      // the request and the dev store, but still joins a pending invocation.
+      // It still executes and stores.
       const forceRevalidateDevPrivate = isDevPrivate && isDevNoCacheRequest();
       if (cacheVariant === "private") {
+        // Each entry is the invocation's promise, registered before it runs,
+        // so a concurrent call with the same key in this request joins the
+        // pending invocation and a later one reuses the completed entry, like
+        // Next.js's request-scoped pending and completed invocation maps
+        // (use-cache-wrapper.ts, ResolvableSharedCacheResult).
         const privateCache = _getPrivateState()._privateCache!;
         const privateKey = cacheKey;
-        const privateHit = forceRevalidateDevPrivate
-          ? undefined
-          : (privateCache.get(privateKey) as PrivateCacheEntry<TResult> | undefined);
-        if (privateHit !== undefined) {
+        const privateSlot = privateCache.get(privateKey) as PrivateCacheSlot<TResult> | undefined;
+        if (privateSlot !== undefined && !(forceRevalidateDevPrivate && privateSlot.settled)) {
+          const outcome = await privateSlot.outcome;
+          if ("error" in outcome) {
+            // A failed invocation still hands its life to the enclosing scope
+            // (runCachedFunctionWithContext's `finally`), so a joiner records
+            // the life its own execution would have: in its private parent, or
+            // at the top level in the request.
+            if (outcome.life) {
+              propagateCacheLife(cacheContextStorage.getStore(), outcome.life);
+            }
+            throw outcome.error;
+          }
+          const privateHit = outcome.entry;
           replayPrivateCacheMetadata(privateHit);
           // The private cache is heterogeneous across cached functions; the key
           // includes this function's stable id, so a hit belongs to this TResult.
@@ -1197,20 +1235,49 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
         // Like Next.js, a draft mode request neither reads nor writes the dev store.
         if (!isDevPrivate || isDraftModeEnabled()) {
-          const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
-          if (execution.cacheable) {
-            privateCache.set(privateKey, {
-              result: execution.result,
-              serialized: execution.serialized,
-              tags: execution.ctx.tags,
-              readRootParamNames: execution.ctx.readRootParamNames,
-              life: execution.effectiveLife,
-            } satisfies PrivateCacheEntry<TResult>);
-          }
-          return execution.result;
+          let rejectedLife: CacheLifeConfig | undefined;
+          const pending = executeWithContext(callFn, callArgs, cacheVariant, rsc, (life) => {
+            rejectedLife = life;
+          });
+          const outcome: Promise<PrivateCacheOutcome<TResult>> = pending.then(
+            (execution) => ({
+              entry: {
+                result: execution.result,
+                serialized: execution.serialized,
+                tags: execution.ctx.tags,
+                readRootParamNames: execution.ctx.readRootParamNames,
+                life: execution.effectiveLife,
+              },
+            }),
+            (error: unknown) => ({ error, life: rejectedLife }),
+          );
+          const slot: PrivateCacheSlot<TResult> = { outcome, settled: false };
+          privateCache.set(privateKey, slot);
+          // A failed or unserializable invocation leaves nothing for a later
+          // call to reuse: drop it so the next call runs again. Callers that
+          // joined while it was pending share its outcome.
+          const dropPending = () => {
+            if (privateCache.get(privateKey) === slot) privateCache.delete(privateKey);
+          };
+          pending.then(
+            (execution) => {
+              slot.settled = true;
+              if (!execution.cacheable) dropPending();
+            },
+            () => {
+              slot.settled = true;
+              dropPending();
+            },
+          );
+          return (await pending).result;
         }
         retainPrivateResult = (entry) => {
-          if (entry.serialized) privateCache.set(privateKey, entry);
+          if (entry.serialized) {
+            privateCache.set(privateKey, {
+              outcome: Promise.resolve({ entry }),
+              settled: true,
+            } satisfies PrivateCacheSlot<TResult>);
+          }
         };
       }
 
