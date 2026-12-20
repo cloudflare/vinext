@@ -2925,12 +2925,18 @@ describe("App Router Production server (startProdServer)", () => {
       ["url=%2Flogo%2Flogo.svg&w=64&q=75", 400],
       // Next.js keeps a missing source's 404.
       ["url=%2Fmissing.png&w=64&q=75", 404],
+      // A missing build asset keeps its 404 too: Next.js' fetchInternalImage
+      // rejects the status before it checks the type.
+      ["url=%2F_next%2Fstatic%2Fmissing.js&w=64&q=75", 404],
     ] as const) {
       const res = await fetch(`${baseUrl}/_next/image?${query}`);
       expect(res.status, query).toBe(status);
       expect(res.headers.get("x-nextjs-cache"), query).toBeNull();
       expect(res.headers.get("x-vinext-cache"), query).toBeNull();
-      await res.arrayBuffer();
+      const body = await res.text();
+      if (status === 404) {
+        expect(body, query).toBe('"url" parameter is valid but internal response is invalid');
+      }
     }
   });
 

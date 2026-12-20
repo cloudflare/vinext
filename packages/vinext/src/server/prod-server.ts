@@ -868,6 +868,13 @@ function staticCacheLookupPath(pathname: string): string | null {
   return lookupPath;
 }
 
+/** Whether tryServeStatic, given this cache, finds a file for the pathname. */
+function hasStaticFile(cache: StaticFileCache, pathname: string): boolean {
+  if (pathname === "/") return false;
+  const lookupPath = staticCacheLookupPath(pathname);
+  return lookupPath !== null && cache.lookup(lookupPath) !== undefined;
+}
+
 /**
  * Give a Node image passthrough Next.js's image Cache-Control instead of the
  * public-file default: a build asset keeps its immutable default, and a public
@@ -2250,7 +2257,9 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         appAssetPathPrefix,
         appRouterAssetPrefix,
       );
-      if (assetLookupPath !== null) {
+      // A missing build asset goes through the pipeline, which answers its
+      // 404 before any type check, as in Next.js.
+      if (assetLookupPath !== null && hasStaticFile(staticCache, assetLookupPath)) {
         if (!isSafeSourcePath(assetLookupPath)) {
           sendUnsafeContentType();
           return;
@@ -3329,7 +3338,9 @@ async function createPagesRouterRequestHandler(
               const assetLookupPath =
                 resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
                 resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles);
-              if (assetLookupPath !== null) {
+              // A missing build asset goes through the pipeline, which answers
+              // its 404 before any type check, as in Next.js.
+              if (assetLookupPath !== null && hasStaticFile(staticCache, assetLookupPath)) {
                 if (!isSafeSourcePath(assetLookupPath)) {
                   sendUnsafeContentType();
                   return true;

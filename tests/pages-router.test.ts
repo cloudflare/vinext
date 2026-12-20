@@ -8963,6 +8963,17 @@ describe("Production server middleware (Pages Router)", () => {
     }
   });
 
+  // Ported from Next.js: fetchInternalImage rejects a source's status outside
+  // 200-299 before it checks the type (packages/next/src/server/image-optimizer.ts).
+  it("keeps the 404 of a missing build asset source with a non-image extension", async () => {
+    const res = await fetch(
+      `${prodUrl}/_next/image?url=${encodeURIComponent("/_next/static/missing.js")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
   it("does not answer an image source with middleware's status when a matched page can override it", async () => {
     // The image handler doesn't render the page, so its own 307 is unknown
     // here. Middleware's 404 is not final and must not be sent; the source
