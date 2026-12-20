@@ -19,9 +19,9 @@
   **Cause:** Vite 8 now defaults to Oxc and Rolldown.
   **Fix:** Prefer `oxc`, `optimizeDeps.rolldownOptions`, and `build.rolldownOptions` / `worker.rolldownOptions` in custom Vite config.
 
-- **Symptom:** a package only breaks on Vite 8 with a bad `default` import from CommonJS.
-  **Cause:** Vite 8 made CommonJS default import handling more consistent.
-  **Fix:** Fix the import or package if possible. As a temporary workaround, set `legacy.inconsistentCjsInterop: true`.
+- **Symptom:** a package only breaks in `vinext dev` with a bad `default` import from CommonJS (`useMedia is not a function`, `Element type is invalid ... but got: object`).
+  **Cause:** vinext enables `legacy.inconsistentCjsInterop` for production builds only, so a default import of a CommonJS package flagged `__esModule` gets `exports.default` in builds but `module.exports` in dev in a `"type": "module"` app.
+  **Fix:** Use the package's named export (`import { useMedia } from "use-media"`), or unwrap it yourself: `import * as mod from "react-player"`, then `mod.default?.default ?? mod.default`. Setting `legacy.inconsistentCjsInterop: true` yourself applies it in dev too, but only to the browser, and Vite then gives `undefined` for a default import of a package flagged `__esModule` without a `default`.
 
 - **Symptom:** older browsers stop working after migration.
   **Cause:** Vite 8 raised the default `build.target` browser baseline.

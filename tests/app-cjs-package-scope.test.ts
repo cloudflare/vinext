@@ -15,11 +15,24 @@ import fs from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { createBuilder, type Plugin, type UserConfig, type ViteDevServer } from "vite";
+import {
+  createBuilder,
+  createServer,
+  type Plugin,
+  type UserConfig,
+  type ViteDevServer,
+} from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
 import vinext, { type VinextOptions } from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  fetchHtml,
+  sourceVinextWorkerDeps,
+  startFixtureServer,
+  removeIsolatedFixtureSync,
+} from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-cjs-package-scope");
 const PAGES_FIXTURE_SOURCE_DIR = path.resolve(
@@ -199,7 +212,7 @@ describe('A root package.json with "type": "commonjs"', () => {
 
     afterAll(() => {
       server?.close();
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("pins the server output to ESM with a nested package scope", () => {
@@ -270,7 +283,7 @@ describe('A root package.json with "type": "commonjs"', () => {
 
       afterAll(() => {
         server?.close();
-        if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+        if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
       });
 
       it("emits a server entry that plain Node loads as ESM", () => {
@@ -322,7 +335,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("keeps an emitted package.json, pinned to ESM", () => {
@@ -363,7 +376,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("pins the server output directory to ESM", () => {
@@ -381,7 +394,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     let fixtureDir: string | undefined;
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("fails the build instead of emitting a server Node can't load", async () => {
@@ -436,7 +449,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("pins the real output directory to ESM", () => {
@@ -464,7 +477,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("builds and emits a server entry that plain Node loads", () => {
@@ -481,7 +494,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     let fixtureDir: string | undefined;
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("fails the build instead of replacing the project's package.json", async () => {
@@ -519,7 +532,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 180_000);
 
     afterAll(() => {
-      if (build) fs.rmSync(build.fixtureDir, { recursive: true, force: true });
+      if (build) removeIsolatedFixtureSync(build.fixtureDir);
     });
 
     it("prerenders from the host-owned index.mjs Worker entry", () => {
@@ -538,7 +551,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 180_000);
 
     afterAll(() => {
-      if (build) fs.rmSync(build.fixtureDir, { recursive: true, force: true });
+      if (build) removeIsolatedFixtureSync(build.fixtureDir);
     });
 
     it("prerenders from the host-owned index.mjs Worker and its ssr/index.js child", () => {
@@ -552,6 +565,103 @@ describe('A root package.json with "type": "commonjs"', () => {
     });
   });
 
+  describe("Cloudflare App Router with an auxiliary Worker", () => {
+    let fixtureDir: string | undefined;
+    let devFixtureDir: string | undefined;
+    let devServer: ViteDevServer | undefined;
+
+    afterAll(async () => {
+      await devServer?.close();
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (devFixtureDir) removeIsolatedFixtureSync(devFixtureDir);
+    });
+
+    it("keeps the CDN adapter's exports out of the auxiliary Worker's entry in dev", async () => {
+      devFixtureDir = await createIsolatedFixture(
+        CF_APP_FIXTURE_SOURCE_DIR,
+        "vinext-cf-app-aux-worker-dev-",
+        undefined,
+        path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+      );
+      const { cloudflare } = (await import(
+        pathToFileURL(
+          path.join(devFixtureDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"),
+        ).href
+      )) as {
+        cloudflare: (options?: {
+          inspectorPort?: false;
+          viteEnvironment?: { name: string; childEnvironments?: string[] };
+          auxiliaryWorkers?: { config: { name: string; main: string } }[];
+        }) => Plugin;
+      };
+      devServer = await createServer({
+        root: devFixtureDir,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: devFixtureDir, cache: { cdn: workersCacheCdnAdapter() } }),
+          cloudflare({
+            inspectorPort: false,
+            viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
+            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+          }),
+          sourceVinextWorkerDeps(),
+        ],
+        server: { host: "127.0.0.1", port: 0 },
+        logLevel: "silent",
+      });
+
+      const workerEntry = "virtual:cloudflare/worker-entry";
+      const aux = await devServer.environments.aux_worker!.transformRequest(workerEntry);
+      expect(aux?.code).toBeDefined();
+      expect(aux!.code).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
+      const entry = await devServer.environments.rsc!.transformRequest(workerEntry);
+      expect(entry?.code).toMatch(/VinextCachedResponse/);
+    }, 180_000);
+
+    it("pins the rsc output's module type, not the auxiliary Worker's", async () => {
+      fixtureDir = await createIsolatedFixture(
+        CF_APP_FIXTURE_SOURCE_DIR,
+        "vinext-cf-app-cjs-aux-worker-",
+        undefined,
+        path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+      );
+      const { cloudflare } = (await import(
+        pathToFileURL(path.join(fixtureDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"))
+          .href
+      )) as {
+        cloudflare: (options?: {
+          inspectorPort?: false;
+          viteEnvironment?: { name: string; childEnvironments?: string[] };
+          auxiliaryWorkers?: { config: { name: string; main: string } }[];
+        }) => Plugin;
+      };
+      const builder = await createBuilder({
+        root: fixtureDir,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: fixtureDir }),
+          cloudflare({
+            inspectorPort: false,
+            viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
+            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+          }),
+        ],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const auxDir = path.join(fixtureDir, "dist", "aux_worker");
+      expect(fs.readdirSync(auxDir)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/^index\.m?js$/)]),
+      );
+      expect(fs.existsSync(path.join(auxDir, "package.json"))).toBe(false);
+      const serverPackage = path.join(fixtureDir, "dist", "server", "package.json");
+      expect(JSON.parse(fs.readFileSync(serverPackage, "utf-8"))).toMatchObject({
+        type: "module",
+      });
+    }, 180_000);
+  });
+
   describe("Pages Router production", () => {
     let fixtureDir: string;
     let server: Server | undefined;
@@ -562,7 +672,7 @@ describe('A root package.json with "type": "commonjs"', () => {
 
     afterAll(() => {
       server?.close();
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("emits a server entry that plain Node loads as ESM", () => {

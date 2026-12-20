@@ -141,14 +141,20 @@ export function deferResponseStoreAdmission(
   const releaseSource = () => {
     try {
       source.releaseLock();
-    } catch {}
+    } catch {
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
+    }
   };
   const releaseWriter = () => {
     if (writerReleased) return;
     writerReleased = true;
     try {
       writer.releaseLock();
-    } catch {}
+    } catch {
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
+    }
   };
   const cancelSource = (reason: unknown) => {
     try {

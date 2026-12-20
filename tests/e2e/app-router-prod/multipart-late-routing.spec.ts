@@ -59,7 +59,7 @@ test("checks progressive actions on a dynamic page after Pages arbitration", asy
   request,
 }) => {
   const noAction = await request.post("/photos/1", { multipart: { name: "no action" } });
-  expect(noAction.status()).toBe(404);
+  expect(noAction.status()).toBe(400);
   expect(noAction.headers()["x-nextjs-action-not-found"]).toBe("1");
 
   const crossOrigin = await request.post("/photos/1", {

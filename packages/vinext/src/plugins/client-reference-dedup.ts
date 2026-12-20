@@ -163,8 +163,14 @@ function matchesLegacyEntry(legacyEntry: string, relativePath: string): boolean 
 }
 
 /**
- * Convert an absolute package file path into the least lossy bare import
- * specifier that can be handed back to Vite's dependency optimizer.
+ * Convert an absolute package file path into a bare import specifier that
+ * loads the same module, so it can be handed back to Vite's dependency
+ * optimizer.
+ *
+ * Returns `null` when no such specifier is known: a file that no `exports`
+ * entry maps, or a package whose package.json can't be read. Redirecting
+ * those to the package root would replace the file's exports with the
+ * root's, so they keep their original path.
  */
 export async function extractPackageImportSpecifier(
   absolutePath: string,
@@ -187,13 +193,11 @@ export async function extractPackageImportSpecifier(
     packageJson = null;
   }
 
-  if (!packageJson) {
-    return { packageName, specifier: packageName };
-  }
+  if (!packageJson) return null;
 
   if ("exports" in packageJson) {
     const exportedSpecifier = findExportSpecifier(packageName, packageJson.exports, relativePath);
-    return { packageName, specifier: exportedSpecifier ?? packageName };
+    return exportedSpecifier ? { packageName, specifier: exportedSpecifier } : null;
   }
 
   const specifier = matchesLegacyEntry(getLegacyEntry(packageJson), relativePath)
@@ -214,6 +218,10 @@ const PROXY_MARKER = "virtual:vite-rsc/client-in-server-package-proxy/";
  * and redirects them through bare specifier imports. This ensures the browser
  * loads the pre-bundled version (from `.vite/deps/`) rather than the raw ESM
  * file, preventing module duplication and broken React contexts.
+ *
+ * Only files that a package exports (or that a package without `exports`
+ * allows as deep imports) are redirected. Unexported internals keep their
+ * original path; `optimizeDeps.exclude` is the remedy for those packages.
  *
  * Dev-only — production builds use the SSR manifest which handles this correctly.
  */

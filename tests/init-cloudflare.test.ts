@@ -1305,6 +1305,38 @@ export default { plugins: [vinext({ imageOptimization: true })] };
     ).toBe(output);
   });
 
+  it("rejects a Wrangler config whose kv_namespaces is not an array", () => {
+    const input = `{\n  "name": "existing",\n  "kv_namespaces": { "binding": "OTHER" }\n}\n`;
+    expect(() =>
+      updateWranglerConfigForCloudflare(input, {
+        dataCache: "kv",
+        cdnCache: "none",
+        imageOptimization: "none",
+      }),
+    ).toThrow("invalid kv_namespaces value");
+  });
+
+  it("rejects a Wrangler config with a kv_namespaces entry that is not an object", () => {
+    const input = `{\n  "name": "existing",\n  "kv_namespaces": [null]\n}\n`;
+    expect(() =>
+      updateWranglerConfigForCloudflare(input, {
+        dataCache: "kv",
+        cdnCache: "none",
+        imageOptimization: "none",
+      }),
+    ).toThrow("invalid kv_namespaces value");
+  });
+
+  it("rejects a Wrangler config that is not an object", () => {
+    expect(() =>
+      updateWranglerConfigForCloudflare("null\n", {
+        dataCache: "kv",
+        cdnCache: "none",
+        imageOptimization: "none",
+      }),
+    ).toThrow("must be an object");
+  });
+
   it("adds a Worker entry and assets to an existing Wrangler config", () => {
     const options = {
       dataCache: "none" as const,

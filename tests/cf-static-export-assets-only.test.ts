@@ -13,7 +13,12 @@ import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startWorkerdWorker, type WorkerdWorker } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  removeIsolatedFixture,
+  startWorkerdWorker,
+  type WorkerdWorker,
+} from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-static-export");
 const TRAILING_SLASH_FIXTURE_DIR = path.resolve(
@@ -66,7 +71,7 @@ describe("static export on Workers: assets only", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("builds without the Cloudflare plugin and emits no Worker", async () => {
@@ -145,7 +150,7 @@ describe("static export on Workers: trailingSlash", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("serves an exported dynamic page at its trailing-slash URL", async () => {
@@ -196,7 +201,7 @@ describe("static export with middleware", () => {
         );
       } finally {
         warn.mockRestore();
-        await fs.rm(root, { recursive: true, force: true });
+        await removeIsolatedFixture(root);
       }
     },
     240_000,

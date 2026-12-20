@@ -59,8 +59,11 @@ const __imageSizes: number[] = (() => {
 // image config, so a tie in findClosestQuality resolves to the lower quality.
 const __imageQualities: number[] | null = (() => {
   try {
-    const qualities: number[] | null = JSON.parse(process.env.__VINEXT_IMAGE_QUALITIES ?? "null");
-    return Array.isArray(qualities) ? qualities.sort((a, b) => a - b) : null;
+    const qualities: unknown = JSON.parse(process.env.__VINEXT_IMAGE_QUALITIES ?? "null");
+    if (!Array.isArray(qualities)) return null;
+    return qualities
+      .filter((quality): quality is number => typeof quality === "number")
+      .sort((a, b) => a - b);
   } catch {
     return null;
   }

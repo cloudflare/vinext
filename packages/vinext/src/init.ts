@@ -44,6 +44,7 @@ import {
 import type { CloudflareInitOptions, InitPlatform } from "./init-platform.js";
 import { getPluginReactUpgradeDeps } from "./utils/plugin-react-version.js";
 import { findPackageVersion, getReactUpgradeDeps } from "./utils/react-version.js";
+import { isUnknownRecord } from "./utils/record.js";
 
 export { getReactUpgradeDeps } from "./utils/react-version.js";
 
@@ -546,27 +547,42 @@ function parseDependencySpecifier(specifier: string): {
   return { name: specifier, version: "latest", hasExplicitVersion: false };
 }
 
+function dependencyMap(
+  pkg: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const dependencies = pkg[key];
+  return isUnknownRecord(dependencies) ? dependencies : undefined;
+}
+
 function addDependencyEntries(root: string, deps: string[], { dev }: { dev: boolean }): string[] {
   if (deps.length === 0) return [];
 
   const pkgPath = path.join(root, "package.json");
   if (!fs.existsSync(pkgPath)) return [];
 
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
-    dependencies?: Record<string, string>;
-    devDependencies?: Record<string, string>;
-  };
+  const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+  if (!isUnknownRecord(pkg)) {
+    throw new Error("Cannot add dependencies: package.json must contain a JSON object.");
+  }
   const targetKey = dev ? "devDependencies" : "dependencies";
-  const target = (pkg[targetKey] ??= {});
+  // Fail visibly rather than overwrite a malformed field or skip required entries.
+  if (pkg[targetKey] != null && !isUnknownRecord(pkg[targetKey])) {
+    throw new Error(`Cannot add dependencies: "${targetKey}" in package.json must be an object.`);
+  }
+  const target = dependencyMap(pkg, targetKey) ?? {};
+  pkg[targetKey] = target;
+  const dependencies = dependencyMap(pkg, "dependencies");
+  const devDependencies = dependencyMap(pkg, "devDependencies");
   const added: string[] = [];
 
   for (const dep of deps) {
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
     const existingTarget =
-      pkg.dependencies?.[name] !== undefined
-        ? pkg.dependencies
-        : pkg.devDependencies?.[name] !== undefined
-          ? pkg.devDependencies
+      dependencies?.[name] !== undefined
+        ? dependencies
+        : devDependencies?.[name] !== undefined
+          ? devDependencies
           : undefined;
 
     if (existingTarget) {
@@ -590,12 +606,13 @@ function addDependencyEntries(root: string, deps: string[], { dev }: { dev: bool
 /** The spec in the manifest sections `isDepInstalled` reads. */
 function readDeclaredDependency(root: string, name: string): string | undefined {
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8")) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-      peerDependencies?: Record<string, string>;
-    };
-    return pkg.dependencies?.[name] ?? pkg.devDependencies?.[name] ?? pkg.peerDependencies?.[name];
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
+    if (!isUnknownRecord(pkg)) return undefined;
+    const declared =
+      dependencyMap(pkg, "dependencies")?.[name] ??
+      dependencyMap(pkg, "devDependencies")?.[name] ??
+      dependencyMap(pkg, "peerDependencies")?.[name];
+    return typeof declared === "string" ? declared : undefined;
   } catch {
     return undefined;
   }
@@ -916,6 +933,11 @@ export async function init(options: InitOptions): Promise<InitResult> {
       new Promise<string>((resolve, reject) => {
         const child = spawn(cmd, {
           cwd: opts.cwd,
+          // `exec` takes the install command as one string (the detected
+          // package manager plus JSON-quoted dependency specs), and on Windows
+          // package managers are `.cmd` shims, which Node only spawns through
+          // a shell.
+          // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
           stdio: ["inherit", "pipe", "pipe"],
         });

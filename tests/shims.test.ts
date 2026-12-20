@@ -709,7 +709,7 @@ describe("next/navigation shim", () => {
 
     (globalThis as any).window = win;
     (globalThis as any).document = {
-      getElementById: vi.fn(() => ({ scrollIntoView })),
+      getElementById: vi.fn(() => ({ checkVisibility: () => true, scrollIntoView })),
       getElementsByName: vi.fn(() => []),
     };
 
@@ -4370,6 +4370,155 @@ describe("next/headers shim", () => {
     expect(reqHeaders.get("x-nextjs-request-id")).toBe("dev-request");
     expect(reqHeaders.get("x-nextjs-html-request-id")).toBe("dev-html-request");
     setHeadersContext(null);
+  });
+
+  describe("headers() live view of the request headers", () => {
+    // Ported from Next.js (vercel/next.js#97166):
+    // packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    async function withRequestHeaders(
+      init: HeadersInit,
+      fn: (reqHeaders: Headers, view: Headers) => void | Promise<void>,
+    ): Promise<void> {
+      const { setHeadersContext, headers } =
+        await import("../packages/vinext/src/shims/headers.js");
+      const reqHeaders = new Headers(init);
+      setHeadersContext({ headers: reqHeaders, cookies: new Map() });
+      try {
+        await fn(reqHeaders, await headers());
+      } finally {
+        setHeadersContext(null);
+      }
+    }
+
+    const internalHeaders = {
+      "content-type": "application/json",
+      rsc: "1",
+      "x-nextjs-request-id": "req-1",
+      "x-custom-header": "custom",
+    };
+
+    it("omits internal headers from every read operation", async () => {
+      await withRequestHeaders(internalHeaders, (_reqHeaders, view) => {
+        expect(view.get("rsc")).toBeNull();
+        expect(view.get("RSC")).toBeNull();
+        expect(view.get("x-nextjs-request-id")).toBeNull();
+        expect(view.has("rsc")).toBe(false);
+        expect(view.has("X-NextJS-Request-Id")).toBe(false);
+
+        expect([...view.keys()]).toEqual(["content-type", "x-custom-header"]);
+        expect([...view.values()]).toEqual(["application/json", "custom"]);
+        const visible = [
+          ["content-type", "application/json"],
+          ["x-custom-header", "custom"],
+        ];
+        expect([...view.entries()]).toEqual(visible);
+        expect([...view]).toEqual(visible);
+
+        const seen: string[] = [];
+        view.forEach((value, name, parent) => {
+          seen.push(`${name}=${value}`);
+          expect(parent).toBe(view);
+        });
+        expect(seen).toEqual(["content-type=application/json", "x-custom-header=custom"]);
+
+        expect(Object.fromEntries(view)).toEqual({
+          "content-type": "application/json",
+          "x-custom-header": "custom",
+        });
+        expect([...new Headers(view).keys()]).toEqual(["content-type", "x-custom-header"]);
+      });
+    });
+
+    it("passes the sealed view, not the request headers, to forEach callbacks", async () => {
+      await withRequestHeaders({ "content-type": "application/json" }, (reqHeaders, view) => {
+        const parents: Headers[] = [];
+        view.forEach((_value, _name, parent) => {
+          parents.push(parent);
+        });
+
+        expect(parents).toHaveLength(1);
+        expect(parents[0]).toBe(view);
+        expect(() => parents[0].set("x-escaped", "yes")).toThrow(/Headers cannot be modified/);
+        expect(reqHeaders.get("x-escaped")).toBeNull();
+      });
+    });
+
+    it("returns the same method instance on repeated access", async () => {
+      await withRequestHeaders({ "content-type": "application/json" }, (_reqHeaders, view) => {
+        const methods = [
+          "get",
+          "has",
+          "getSetCookie",
+          "keys",
+          "values",
+          "entries",
+          "forEach",
+          Symbol.iterator,
+        ] as const;
+        for (const method of methods) {
+          expect(Reflect.get(view, method)).toBe(Reflect.get(view, method));
+        }
+      });
+    });
+
+    it("keeps set-cookie visible through getSetCookie", async () => {
+      await withRequestHeaders([["set-cookie", "a=1"]], (_reqHeaders, view) => {
+        expect(view.getSetCookie()).toEqual(["a=1"]);
+      });
+    });
+
+    it("neither copies nor mutates the request headers", async () => {
+      await withRequestHeaders(internalHeaders, (reqHeaders, view) => {
+        expect(view.get("content-type")).toBe("application/json");
+        expect(reqHeaders.get("rsc")).toBe("1");
+        expect(reqHeaders.get("x-nextjs-request-id")).toBe("req-1");
+        expect(() => view.delete("rsc")).toThrow(/Headers cannot be modified/);
+        expect(reqHeaders.get("rsc")).toBe("1");
+      });
+    });
+
+    it("stays a live view of the request headers", async () => {
+      const { headers } = await import("../packages/vinext/src/shims/headers.js");
+      await withRequestHeaders(internalHeaders, async (reqHeaders, view) => {
+        reqHeaders.set("x-added-after-seal", "live");
+        expect(view.get("x-added-after-seal")).toBe("live");
+
+        reqHeaders.delete("x-custom-header");
+        expect(view.get("x-custom-header")).toBeNull();
+
+        // Internal headers stay hidden, no matter when they are written.
+        reqHeaders.set("rsc", "2");
+        expect(view.get("rsc")).toBeNull();
+        expect(reqHeaders.get("rsc")).toBe("2");
+
+        // A later headers() call returns the same live view.
+        expect(await headers()).toBe(view);
+      });
+    });
+
+    it("observes writes made through a lazy request headers context", async () => {
+      // headersContextFromRequest switches to a copy of the request headers on
+      // its first write. The view must keep reading through it afterwards.
+      const { headersContextFromRequest, setHeadersContext, headers } =
+        await import("../packages/vinext/src/shims/headers.js");
+      const ctx = headersContextFromRequest(
+        new Request("http://localhost/", { headers: { "x-custom-header": "custom" } }),
+      );
+      setHeadersContext(ctx);
+      try {
+        const view = await headers();
+        expect(view.get("x-added")).toBeNull();
+        ctx.headers.set("x-added", "live");
+        ctx.headers.set("x-nextjs-request-id", "req-1");
+        expect(view.get("x-added")).toBe("live");
+        expect(view.get("x-custom-header")).toBe("custom");
+        expect(view.get("x-nextjs-request-id")).toBeNull();
+        expect(ctx.headers.get("x-nextjs-request-id")).toBe("req-1");
+      } finally {
+        setHeadersContext(null);
+      }
+    });
   });
 
   it("headers() supports the legacy sync access pattern", async () => {
@@ -8134,7 +8283,9 @@ describe('"use cache" runtime', () => {
       vi.advanceTimersByTime(1_500);
       // The background regeneration's fetch tags stay out of the stale response.
       await expect(request()).resolves.toEqual({ tags: [], value: 1 });
-      expect(waitUntil).toHaveLength(1);
+      // The lookup this request leads, which a concurrent request may join, and
+      // the background regeneration.
+      expect(waitUntil).toHaveLength(2);
       expect(callCount).toBe(2);
       await expect(request()).resolves.toEqual({ tags: [], value: 2 });
     } finally {
@@ -8989,6 +9140,95 @@ describe('"use cache" runtime', () => {
     const r3 = await cached();
     expect(r3).toEqual({ count: 2 });
   });
+
+  it("hands a failed private invocation's life to each parent that joined it", async () => {
+    const { registerCachedFunction, clearPrivateCache, getCacheContext } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
+    clearPrivateCache();
+
+    let childRuns = 0;
+    const child = registerCachedFunction(
+      async () => {
+        childRuns++;
+        cacheLife({ stale: 30, revalidate: 60, expire: 120 });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new Error("child failed");
+      },
+      "test:private-failing-child",
+      "private",
+    );
+    // Differently keyed parents, so both execute and call the child concurrently.
+    const parent = registerCachedFunction(
+      async (id: string) => {
+        const error = await child().then(
+          () => undefined,
+          (reason: Error) => reason.message,
+        );
+        return {
+          id,
+          error,
+          nestedRevalidate: getCacheContext()!.nestedLifeConfigs.map((life) => life.revalidate),
+        };
+      },
+      "test:private-joining-parent",
+      "private",
+    );
+
+    const [a, b] = await Promise.all([parent("a"), parent("b")]);
+    // The second parent joined the first one's pending child invocation.
+    expect(childRuns).toBe(1);
+    expect(a.error).toBe("child failed");
+    expect(b.error).toBe("child failed");
+    expect(a.nestedRevalidate).toEqual([60]);
+    expect(b.nestedRevalidate).toEqual([60]);
+  });
+
+  for (const fails of [false, true]) {
+    it(`hands a ${fails ? "failed" : "completed"} nested private invocation's life to a top-level joiner's request`, async () => {
+      const { registerCachedFunction, clearPrivateCache } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { cacheLife, _peekRequestScopedCacheLife, _runWithCacheState } =
+        await import("../packages/vinext/src/shims/cache.js");
+      clearPrivateCache();
+
+      let childRuns = 0;
+      const child = registerCachedFunction(
+        async () => {
+          childRuns++;
+          cacheLife({ stale: 30, revalidate: 60, expire: 120 });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          if (fails) throw new Error("child failed");
+          return "child";
+        },
+        `test:private-nested-leader-child:${fails}`,
+        "private",
+      );
+      // The parent's explicit life overrides the child's, so the child's life
+      // reaches the request only through the top-level call.
+      const parent = registerCachedFunction(
+        async () => {
+          cacheLife({ stale: 3000, revalidate: 6000, expire: 12000 });
+          return child().catch(() => "caught");
+        },
+        `test:private-nested-leader-parent:${fails}`,
+        "private",
+      );
+
+      await _runWithCacheState(async () => {
+        await Promise.all([
+          parent(),
+          // Starts once the parent's child call leads, then joins it.
+          (async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return child().catch(() => "caught");
+          })(),
+        ]);
+        expect(childRuns).toBe(1);
+        expect(_peekRequestScopedCacheLife()).toEqual({ stale: 30, revalidate: 60, expire: 120 });
+      });
+    });
+  }
 
   it("private variant suspends prerendering before user code", async () => {
     const { registerCachedFunction } =
@@ -10462,6 +10702,153 @@ describe('"use cache" runtime', () => {
         expect((thrown!.cause as Error).message).toContain("dynamic cache life");
       }
       expect(innerCalls).toBe(1);
+    });
+  });
+
+  // Next.js shares a failed fill with its metadata, so an outer cache that
+  // joins a failed dynamic inner fill and catches its error still fails the
+  // nested-dynamic check, as the leader's outer cache does.
+  it("throws nested-dynamic error for an outer cache that joins a failed dynamic inner fill (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+        await import("../packages/vinext/src/shims/cache.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let innerCalls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        innerCalls++;
+        cacheLife({ revalidate: 0 });
+        await gate;
+        throw new Error("inner failed");
+      }, "test:nested-shared-rejection-inner");
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        try {
+          return await innerCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-rejection-outer");
+
+      const settle = (promise: Promise<unknown>) =>
+        promise.then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+      const leader = settle(outerCached("leader"));
+      const joiner = settle(outerCached("joiner"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      for (const thrown of await Promise.all([leader, joiner])) {
+        expect(thrown).toBeDefined();
+        expect(thrown!.message).toContain("revalidate");
+        expect((thrown!.cause as Error).name).toContain("Nested dynamic");
+      }
+      expect(innerCalls).toBe(1);
+    });
+  });
+
+  // The nested-dynamic check runs once the middle cache's function has
+  // settled; a shared failure from it still carries the life it resolved.
+  it("throws nested-dynamic error for an outer cache that joins a fill failing the nested-dynamic check (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+        await import("../packages/vinext/src/shims/cache.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let middleCalls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 0 });
+        return "inner";
+      }, "test:nested-shared-validation-inner");
+      // No explicit cacheLife: it fails the nested-dynamic check.
+      const middleCached = registerCachedFunction(async () => {
+        middleCalls++;
+        await gate;
+        return innerCached();
+      }, "test:nested-shared-validation-middle");
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        try {
+          return await middleCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-validation-outer");
+
+      const settle = (promise: Promise<unknown>) =>
+        promise.then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+      const leader = settle(outerCached("leader"));
+      const joiner = settle(outerCached("joiner"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      for (const thrown of await Promise.all([leader, joiner])) {
+        expect(thrown).toBeDefined();
+        expect((thrown!.cause as Error).name).toContain("Nested dynamic");
+      }
+      expect(middleCalls).toBe(1);
+    });
+  });
+
+  // The middle cache hands its tags to its parent before the nested-dynamic
+  // check fails it; an outer cache that joins that failure gets them too.
+  it("gives an outer cache that joins a fill failing the nested-dynamic check its tags (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife, cacheTag } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { getCollectedFetchTags } = await import("../packages/vinext/src/shims/fetch-cache.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 0 });
+        return "inner";
+      }, "test:nested-shared-validation-tags-inner");
+      const middleCached = registerCachedFunction(async () => {
+        cacheTag("shared-middle-tag");
+        await gate;
+        return innerCached();
+      }, "test:nested-shared-validation-tags-middle");
+      // Explicit life: the outer cache keeps its fallback instead of failing.
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        cacheLife({ revalidate: 60, expire: 3600 });
+        try {
+          return await middleCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-validation-tags-outer");
+      const request = (caller: string) =>
+        runWithRequestContext(createRequestContext(), async () => ({
+          value: await outerCached(caller),
+          tags: getCollectedFetchTags(),
+        }));
+
+      const leader = request("leader");
+      const joiner = request("joiner");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      await expect(Promise.all([leader, joiner])).resolves.toEqual([
+        { value: "fallback-leader", tags: ["shared-middle-tag"] },
+        { value: "fallback-joiner", tags: ["shared-middle-tag"] },
+      ]);
     });
   });
 
@@ -19183,35 +19570,6 @@ describe("next/amp shim", () => {
 });
 
 describe("app router scroll intent state", () => {
-  it("captures the head elements that existed before navigation", async () => {
-    const { beginAppRouterScrollIntent, clearAppRouterScrollIntent } =
-      await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-
-    const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
-    const existingStylesheet = {} as Element;
-    const existingMetadata = {} as Element;
-    Object.defineProperty(globalThis, "document", {
-      configurable: true,
-      value: { head: { children: [existingStylesheet, existingMetadata] } },
-    });
-
-    try {
-      clearAppRouterScrollIntent();
-      const intent = beginAppRouterScrollIntent(null);
-
-      expect(intent.headElements).not.toBeNull();
-      expect(intent.headElements?.has(existingStylesheet)).toBe(true);
-      expect(intent.headElements?.has(existingMetadata)).toBe(true);
-    } finally {
-      clearAppRouterScrollIntent();
-      if (originalDocumentDescriptor) {
-        Object.defineProperty(globalThis, "document", originalDocumentDescriptor);
-      } else {
-        Reflect.deleteProperty(globalThis, "document");
-      }
-    }
-  });
-
   it("clears a staged scroll intent when a same-document navigation supersedes it", async () => {
     const {
       beginAppRouterScrollIntent,
@@ -19225,60 +19583,6 @@ describe("app router scroll intent state", () => {
 
     clearAppRouterScrollIntent();
     expect(getPendingAppRouterScrollIntent()).toBeNull();
-  });
-
-  it("marks only the claimed commit's intent as head-hoisted", async () => {
-    const {
-      beginAppRouterScrollIntent,
-      claimAppRouterScrollIntentForCommit,
-      clearAppRouterScrollIntent,
-      consumeAppRouterScrollIntent,
-      getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
-    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-
-    clearAppRouterScrollIntent();
-
-    const intent = beginAppRouterScrollIntent(null);
-    expect(intent.targetHoistedInHead).toBe(false);
-
-    // The committed scroll target only runs once a commit id is claimed, so a
-    // not-yet-claimed intent must never be marked.
-    markAppRouterScrollIntentHeadHoisted(intent, 7);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
-
-    claimAppRouterScrollIntentForCommit(intent, 7);
-
-    // A scroll target from a different (e.g. stale) commit must not mark it.
-    markAppRouterScrollIntentHeadHoisted(intent, 6);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
-
-    markAppRouterScrollIntentHeadHoisted(intent, 7);
-    const consumed = consumeAppRouterScrollIntent(intent, 7);
-    expect(consumed?.targetHoistedInHead).toBe(true);
-    expect(getPendingAppRouterScrollIntent()).toBeNull();
-  });
-
-  it("does not mark a stale intent reference as head-hoisted", async () => {
-    const {
-      beginAppRouterScrollIntent,
-      claimAppRouterScrollIntentForCommit,
-      clearAppRouterScrollIntent,
-      getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
-    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-
-    clearAppRouterScrollIntent();
-
-    const staleIntent = beginAppRouterScrollIntent(null);
-    const latestIntent = beginAppRouterScrollIntent(null);
-    claimAppRouterScrollIntentForCommit(latestIntent, 3);
-
-    // A scroll target committed for an earlier navigation must not poison the
-    // navigation that replaced it.
-    markAppRouterScrollIntentHeadHoisted(staleIntent, 3);
-    expect(getPendingAppRouterScrollIntent()?.id).toBe(latestIntent.id);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
   });
 
   it("only lets the claimed render commit consume its own scroll intent", async () => {
@@ -19380,6 +19684,78 @@ describe("app router scroll intent state", () => {
     const consumed = consumeAppRouterScrollIntent(intent);
     expect(consumed?.id).toBe(intent.id);
     expect(getPendingAppRouterScrollIntent()).toBeNull();
+  });
+
+  it("keeps the hash pending after an ancestor scrolls the route for its own commit only", async () => {
+    const {
+      beginAppRouterScrollIntent,
+      claimAppRouterScrollIntentForCommit,
+      clearAppRouterScrollIntent,
+      getPendingAppRouterScrollIntent,
+      markAppRouterScrollIntentRouteScrolled,
+    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
+
+    clearAppRouterScrollIntent();
+
+    const intent = beginAppRouterScrollIntent("#target");
+    expect(getPendingAppRouterScrollIntent()?.routeScrolled).toBe(false);
+    claimAppRouterScrollIntentForCommit(intent, 7);
+
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 6)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()?.routeScrolled).toBe(false);
+
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 7)).toBe(true);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      commitId: 7,
+      hash: "#target",
+      id: intent.id,
+      routeScrolled: true,
+    });
+
+    // A newer navigation replaces the pending hash.
+    const nextIntent = beginAppRouterScrollIntent(null);
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 7)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      hash: null,
+      id: nextIntent.id,
+      routeScrolled: false,
+    });
+  });
+
+  it("holds the hash for the page without marking the route scrolled, for its own commit only", async () => {
+    const {
+      beginAppRouterScrollIntent,
+      claimAppRouterScrollIntentForCommit,
+      clearAppRouterScrollIntent,
+      getPendingAppRouterScrollIntent,
+      markAppRouterScrollIntentHeldForPage,
+    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
+
+    clearAppRouterScrollIntent();
+
+    const intent = beginAppRouterScrollIntent("#target");
+    expect(getPendingAppRouterScrollIntent()?.heldForPage).toBe(false);
+    claimAppRouterScrollIntentForCommit(intent, 7);
+
+    expect(markAppRouterScrollIntentHeldForPage(intent, 6)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()?.heldForPage).toBe(false);
+
+    expect(markAppRouterScrollIntentHeldForPage(intent, 7)).toBe(true);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      commitId: 7,
+      hash: "#target",
+      heldForPage: true,
+      id: intent.id,
+      routeScrolled: false,
+    });
+
+    // A newer navigation replaces the held hash.
+    const nextIntent = beginAppRouterScrollIntent(null);
+    expect(markAppRouterScrollIntentHeldForPage(intent, 7)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      heldForPage: false,
+      id: nextIntent.id,
+    });
   });
 });
 
@@ -19557,7 +19933,7 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
       withDocument(
         {
           documentElement,
-          getElementById: () => ({ scrollIntoView }),
+          getElementById: () => ({ checkVisibility: () => true, scrollIntoView }),
           getElementsByName: () => [],
           head: { children: [] },
         },
@@ -19584,9 +19960,8 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
 
 describe("app router scroll document-top fallback", () => {
   // applyAppRouterScrollFallback runs in navigateClientSide after a committed
-  // navigation declined to consume its scroll intent. It must scroll the
-  // document to the top UNLESS this navigation's committed target was a
-  // React-hoisted node in <head> (marked per-intent by AppRouterScrollTarget).
+  // navigation declined to consume its scroll intent. It scrolls the document
+  // to the top.
   function withScrollFallbackEnv(
     head: { querySelectorAll: () => unknown[] },
     run: (documentElement: { scrollTop: number }) => void,
@@ -19623,9 +19998,7 @@ describe("app router scroll document-top fallback", () => {
     }
   }
 
-  // A document head that already contains a React-hoisted precedence stylesheet
-  // — exactly the state in which the old global head scan wrongly suppressed the
-  // fallback for every navigation.
+  // A document head that already contains a React-hoisted precedence stylesheet.
   const headWithHoistedStylesheet = {
     querySelectorAll: () => [
       {
@@ -19658,7 +20031,7 @@ describe("app router scroll document-top fallback", () => {
           scrollTop: 0,
           style: { scrollBehavior: "" },
         },
-        getElementById: () => ({ scrollIntoView }),
+        getElementById: () => ({ checkVisibility: () => true, scrollIntoView }),
         getElementsByName: () => [],
         head: { querySelectorAll: () => [] },
       },
@@ -19714,102 +20087,79 @@ describe("app router scroll document-top fallback", () => {
     }
   });
 
+  // Next.js' InnerScrollHandler only scrolls to a rendered hash target, and
+  // drops the intent when none exists rather than scrolling to the top:
+  // packages/next/src/client/components/layout-router.tsx
+  it("scrolls an App Router hash only to a rendered target", async () => {
+    const { scrollToAppRouterHashTarget } =
+      await import("../packages/vinext/src/shims/hash-scroll.js");
+    const hiddenScrollIntoView = vi.fn();
+    const renderedScrollIntoView = vi.fn();
+    const hidden = { checkVisibility: () => false, scrollIntoView: hiddenScrollIntoView };
+    const rendered = { checkVisibility: () => true, scrollIntoView: renderedScrollIntoView };
+    const scrollTo = vi.fn();
+    let byId: unknown = null;
+    let allById: unknown[] = [];
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const originalCSS = Object.getOwnPropertyDescriptor(globalThis, "CSS");
+    Object.defineProperty(globalThis, "CSS", {
+      configurable: true,
+      value: { escape: (value: string) => value },
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        getElementById: () => byId,
+        getElementsByName: () => [],
+        querySelectorAll: () => allById,
+      },
+    });
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { scrollTo } });
+
+    try {
+      scrollToAppRouterHashTarget("#missing");
+      expect(scrollTo).not.toHaveBeenCalled();
+
+      byId = hidden;
+      allById = [hidden];
+      scrollToAppRouterHashTarget("#hidden");
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(hiddenScrollIntoView).not.toHaveBeenCalled();
+
+      allById = [hidden, rendered];
+      scrollToAppRouterHashTarget("#duplicate");
+      expect(hiddenScrollIntoView).not.toHaveBeenCalled();
+      expect(renderedScrollIntoView).toHaveBeenCalledWith({ behavior: "auto" });
+    } finally {
+      for (const [key, descriptor] of [
+        ["CSS", originalCSS],
+        ["document", originalDocument],
+        ["window", originalWindow],
+      ] as const) {
+        if (descriptor) {
+          Object.defineProperty(globalThis, key, descriptor);
+        } else {
+          Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    }
+  });
+
   it("scrolls to the document top even when hoisted stylesheets exist in <head>", async () => {
     const { beginAppRouterScrollIntent, clearAppRouterScrollIntent } =
       await import("../packages/vinext/src/shims/app-router-scroll-state.js");
     const { applyAppRouterScrollFallback } =
       await import("../packages/vinext/src/shims/app-router-navigation.js");
 
-    // Regression: an ordinary navigation whose intent was never marked as
-    // head-hoisted must still scroll to the document top. The presence of a
-    // hoisted stylesheet in <head> for some unrelated reason must not suppress
-    // it — the suppression decision is per-intent, not a global head scan.
+    // A hoisted stylesheet in <head> must not suppress the document-top scroll.
     clearAppRouterScrollIntent();
     const intent = beginAppRouterScrollIntent(null);
-    expect(intent.targetHoistedInHead).toBe(false);
 
     withScrollFallbackEnv(headWithHoistedStylesheet, (documentElement) => {
       applyAppRouterScrollFallback(intent);
       expect(documentElement.scrollTop).toBe(0);
     });
-  });
-
-  it("does not scroll to the document top when this navigation's target was hoisted into <head>", async () => {
-    const { applyAppRouterScrollFallback } =
-      await import("../packages/vinext/src/shims/app-router-navigation.js");
-
-    const intent = {
-      commitId: 1,
-      hash: null,
-      headElements: null,
-      id: 1,
-      targetHoistedInHead: true,
-    };
-
-    withScrollFallbackEnv({ querySelectorAll: () => [] }, (documentElement) => {
-      applyAppRouterScrollFallback(intent);
-      expect(documentElement.scrollTop).toBe(500);
-    });
-  });
-
-  it("full chain: marked head-hoisted intent survives claim→consume and suppresses the document-top fallback", async () => {
-    const {
-      beginAppRouterScrollIntent,
-      claimAppRouterScrollIntentForCommit,
-      clearAppRouterScrollIntent,
-      consumeAppRouterScrollIntent,
-      getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
-    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-    const { applyAppRouterScrollFallback } =
-      await import("../packages/vinext/src/shims/app-router-navigation.js");
-
-    // Start with a clean slate — no leftover intent from a prior test.
-    clearAppRouterScrollIntent();
-
-    // ── begin ──────────────────────────────────────────────────────────
-    // navigateClientSide stages an intent before sending the RSC navigation.
-    const originalIntent = beginAppRouterScrollIntent(null);
-    expect(originalIntent.targetHoistedInHead).toBe(false);
-
-    // ── claim ──────────────────────────────────────────────────────────
-    // The render commit claims the intent, writing its commit id.
-    claimAppRouterScrollIntentForCommit(originalIntent, 9);
-
-    // ── mark (head-hoisted) ───────────────────────────────────────────
-    // AppRouterScrollTarget finds the committed node is a React-hoisted
-    // resource in <head> and marks this navigation's intent.
-    markAppRouterScrollIntentHeadHoisted(originalIntent, 9);
-
-    // ── consume ────────────────────────────────────────────────────────
-    // navigateClientSide reads the consumable result.
-    const consumed = consumeAppRouterScrollIntent(originalIntent, 9);
-    expect(consumed).not.toBeNull();
-    expect(consumed!.targetHoistedInHead).toBe(true);
-    expect(consumed!.id).toBe(originalIntent.id);
-    expect(getPendingAppRouterScrollIntent()).toBeNull();
-
-    // ── apply fallback ─────────────────────────────────────────────────
-    // navigateClientSide calls the fallback with the consumed intent.
-    withScrollFallbackEnv({ querySelectorAll: () => [] }, (documentElement) => {
-      applyAppRouterScrollFallback(consumed!);
-      // targetHoistedInHead is true → fallback declines document-top scroll.
-      expect(documentElement.scrollTop).toBe(500);
-    });
-
-    // ══════════════════════════════════════════════════════════════════
-    // Regression guard
-    // ══════════════════════════════════════════════════════════════════
-    // markAppRouterScrollIntentHeadHoisted replaces the store.pending
-    // object with a spread copy to keep the type Readonly. The reference
-    // handed back by beginAppRouterScrollIntent still points at the old
-    // object where targetHoistedInHead is false. If a future refactor
-    // accidentally passes the original (stale) intent to the fallback
-    // instead of the consumed one, the flag check silently passes and the
-    // document scrolls to top — incorrectly masking the old-handler
-    // behaviour whose observable contract the upstream deploy-suite
-    // depends on.
-    expect(originalIntent.targetHoistedInHead).toBe(false);
   });
 });
 
@@ -33244,6 +33594,98 @@ describe("cache scope guards for dynamic APIs", () => {
           expect((await cookies()).get("test-cookie")?.value).toBe("allowed");
         },
       );
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it('gives each "use cache: private" execution its own readonly cookies', async () => {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cookies, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");
+
+    // Ported from Next.js: use-cache-wrapper.ts creates each private-cache work
+    // unit with `RequestCookiesAdapter.fresh(outerWorkUnitStore.cookies)`.
+    const privateScope = <T>(fn: () => Promise<T>) =>
+      cacheContextStorage.run(
+        {
+          tags: [],
+          lifeConfigs: [],
+          nestedLifeConfigs: [],
+          variant: "private",
+          hasExplicitRevalidate: false,
+          hasExplicitExpire: false,
+          dynamicNestedCacheError: undefined,
+        },
+        fn,
+      );
+    try {
+      setHeadersContext({
+        headers: new Headers({ cookie: "test-cookie=allowed" }),
+        cookies: new Map([["test-cookie", "allowed"]]),
+      });
+
+      const outer = cookies();
+      const [firstA, firstB] = await privateScope(async () => [cookies(), cookies()]);
+      const [second] = await privateScope(async () => [cookies()]);
+
+      // One execution reuses its own promise...
+      expect(firstA).toBe(firstB);
+      // ...but no other execution, or the request, shares it or its object.
+      expect(second).not.toBe(firstA);
+      expect(outer).not.toBe(firstA);
+      expect(await second).not.toBe(await firstA);
+      expect(await outer).not.toBe(await firstA);
+      // Each reads the same request cookies, read-only.
+      expect((await firstA).get("test-cookie")?.value).toBe("allowed");
+      expect((await second).get("test-cookie")?.value).toBe("allowed");
+      const secondCookies = await second;
+      expect(() => secondCookies.set("a", "b")).toThrow("Cookies can only be modified");
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it('gives each "use cache: private" execution its own readonly headers', async () => {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { headers, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");
+
+    // Ported from Next.js: use-cache-wrapper.ts creates each private-cache work
+    // unit with `HeadersAdapter.fresh(outerWorkUnitStore.headers)`.
+    const privateScope = <T>(fn: () => Promise<T>) =>
+      cacheContextStorage.run(
+        {
+          tags: [],
+          lifeConfigs: [],
+          nestedLifeConfigs: [],
+          variant: "private",
+          hasExplicitRevalidate: false,
+          hasExplicitExpire: false,
+          dynamicNestedCacheError: undefined,
+        },
+        fn,
+      );
+    try {
+      setHeadersContext({
+        headers: new Headers({ "x-tenant": "t1" }),
+        cookies: new Map(),
+      });
+
+      const outer = headers();
+      const [firstA, firstB] = await privateScope(async () => [headers(), headers()]);
+      const [second] = await privateScope(async () => [headers()]);
+
+      // One execution reuses its own promise...
+      expect(firstA).toBe(firstB);
+      // ...but no other execution, or the request, shares it or its object.
+      expect(second).not.toBe(firstA);
+      expect(outer).not.toBe(firstA);
+      expect(await second).not.toBe(await firstA);
+      expect(await outer).not.toBe(await firstA);
+      // Each reads the same request headers, read-only.
+      expect((await firstA).get("x-tenant")).toBe("t1");
+      expect((await second).get("x-tenant")).toBe("t1");
+      const secondHeaders = await second;
+      expect(() => secondHeaders.set("a", "b")).toThrow();
     } finally {
       setHeadersContext(null);
     }

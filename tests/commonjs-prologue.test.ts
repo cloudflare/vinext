@@ -14,7 +14,12 @@ import path from "node:path";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  fetchHtml,
+  startFixtureServer,
+  removeIsolatedFixtureSync,
+} from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/commonjs-prologue");
 
@@ -76,7 +81,7 @@ describe("CommonJS conversion keeps the module prologue first (production)", () 
 
   afterAll(() => {
     server?.close();
-    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("renders hashbang modules and a Client Component that uses require()", async () => {

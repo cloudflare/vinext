@@ -3024,6 +3024,17 @@ describe("init — dependency installation", () => {
     });
   });
 
+  it.each(["dependencies", "devDependencies"])(
+    "fails visibly when %s isn't an object without installing",
+    async (key) => {
+      setupProject(tmpDir, { router: "app", extraPkg: { [key]: "not-an-object" } });
+      await expect(runInit(tmpDir, { install: false })).rejects.toThrow(
+        `"${key}" in package.json must be an object`,
+      );
+      expect(readPkg(tmpDir)).toMatchObject({ [key]: "not-an-object" });
+    },
+  );
+
   // vinext requires Vite 8 (`assertSupportedViteVersion`, peer `^8.0.0`).
   it.each([
     ["^7.0.0", "^8"],

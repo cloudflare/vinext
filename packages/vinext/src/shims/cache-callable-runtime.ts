@@ -34,6 +34,9 @@ async function decryptArguments(
 ): Promise<CacheFlightArguments> {
   const serialized = await decryptActionBoundArgs(Promise.resolve(encrypted));
   if (typeof serialized !== "string") throw new Error("Invalid cache function arguments");
+  // decryptActionBoundArgs authenticates (AES-GCM) with this deployment's key, so
+  // the payload is one encryptActionBoundArgs produced from a CacheFlightArguments.
+  // oxlint-disable-next-line vinext/no-json-parse-assertion
   const value = JSON.parse(serialized) as CacheFlightArguments;
   if (value?.version !== 1) throw new Error("Invalid cache function arguments");
   return value;
@@ -120,6 +123,9 @@ async function decryptCacheCaptures(
     Promise.resolve(encrypted as string | PromiseLike<string>),
   );
   if (typeof serialized !== "string") throw new Error("Invalid cache capture arguments");
+  // Authenticated like decryptArguments above: the payload is the envelope
+  // encryptCaptures serialized.
+  // oxlint-disable-next-line vinext/no-json-parse-assertion
   const payload = JSON.parse(serialized) as {
     version: number;
     referenceId: string;

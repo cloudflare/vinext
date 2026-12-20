@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "pathslash";
 import { findPackageVersion, isVersionBelow, MINIMUM_REACT_VERSION } from "./react-version.js";
+import { isUnknownRecord } from "./record.js";
 
 // 0.5.37 binds encrypted "use server" closures to their action id
 // (vitejs/vite-plugin-react#1499). Older versions let one inline Server
@@ -38,13 +39,11 @@ export function needsAppReactServerDom(dir: string, pluginRscVersion: string): b
     manifest = path.join(parent, "package.json");
   }
   try {
-    const pkg = JSON.parse(fs.readFileSync(manifest, "utf-8")) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-    };
+    const pkg: unknown = JSON.parse(fs.readFileSync(manifest, "utf-8"));
     if (
-      !pkg.dependencies?.["react-server-dom-webpack"] &&
-      !pkg.devDependencies?.["react-server-dom-webpack"]
+      !isUnknownRecord(pkg) ||
+      (!(isUnknownRecord(pkg.dependencies) && pkg.dependencies["react-server-dom-webpack"]) &&
+        !(isUnknownRecord(pkg.devDependencies) && pkg.devDependencies["react-server-dom-webpack"]))
     ) {
       return true;
     }

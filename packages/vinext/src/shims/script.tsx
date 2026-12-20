@@ -671,4 +671,9 @@ function Script(props: ScriptProps): React.ReactElement | null {
   return null;
 }
 
+// `next/script` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/script.js), so a CommonJS dependency's
+// `__importDefault(require("next/script")).default` is the component.
+export const __esModule = true;
+
 export default Script;

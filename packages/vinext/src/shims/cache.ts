@@ -560,8 +560,12 @@ function serializeUnstableCacheResult(value: unknown): string {
 }
 
 function deserializeUnstableCacheResult(body: string): unknown {
-  const wrapper = JSON.parse(body) as CacheResultWrapper;
-  return "undef" in wrapper ? undefined : wrapper.v;
+  const wrapper: unknown = JSON.parse(body);
+  if (wrapper === null || typeof wrapper !== "object") {
+    throw new TypeError("Invalid unstable_cache entry");
+  }
+  if ("undef" in wrapper) return undefined;
+  return "v" in wrapper ? wrapper.v : undefined;
 }
 
 type UnstableCacheReadResult = { ok: true; value: unknown } | { ok: false };

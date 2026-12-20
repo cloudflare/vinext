@@ -25,6 +25,7 @@ import {
 } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { escapeRegExp } from "../utils/regex.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
 
 /**
@@ -294,6 +295,28 @@ type PackageInfo = {
   pkgJson: PackageJson;
 };
 
+function readExportsValue(value: unknown): ExportsValue | undefined {
+  if (typeof value === "string") return value;
+  if (!isUnknownRecord(value)) return undefined;
+  const entries: [string, ExportsValue][] = [];
+  for (const [key, nested] of Object.entries(value)) {
+    const exportsValue = readExportsValue(nested);
+    if (exportsValue !== undefined) entries.push([key, exportsValue]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function readPackageJson(value: unknown): PackageJson {
+  if (!isUnknownRecord(value)) return {};
+  const exports = readExportsValue(value.exports);
+  return {
+    name: typeof value.name === "string" ? value.name : undefined,
+    exports: typeof exports === "object" ? exports : undefined,
+    module: typeof value.module === "string" ? value.module : undefined,
+    main: typeof value.main === "string" ? value.main : undefined,
+  };
+}
+
 /**
  * Resolve a package name to its directory and parsed package.json.
  * Handles packages with strict `exports` fields that don't expose `./package.json`
@@ -310,7 +333,7 @@ async function resolvePackageInfo(
     try {
       const pkgJsonPath = req.resolve(`${packageName}/package.json`);
       const pkgDir = path.dirname(pkgJsonPath);
-      const pkgJson = JSON.parse(await fs.readFile(pkgJsonPath, "utf-8")) as PackageJson;
+      const pkgJson = readPackageJson(JSON.parse(await fs.readFile(pkgJsonPath, "utf-8")));
       return { pkgDir, pkgJson };
     } catch {
       // Package has strict exports — resolve main entry and walk up to find package.json
@@ -321,7 +344,7 @@ async function resolvePackageInfo(
         for (let i = 0; i < 10; i++) {
           const candidate = path.join(dir, "package.json");
           try {
-            const parsed = JSON.parse(await fs.readFile(candidate, "utf-8")) as PackageJson;
+            const parsed = readPackageJson(JSON.parse(await fs.readFile(candidate, "utf-8")));
             if (parsed.name === packageName) {
               return { pkgDir: dir, pkgJson: parsed };
             }

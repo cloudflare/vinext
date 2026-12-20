@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { build } from "vite-plus";
 import path from "node:path";
-import fsp from "node:fs/promises";
 import http from "node:http";
 import vinext from "../packages/vinext/src/index.js";
 import {
@@ -9,6 +8,7 @@ import {
   PAGES_I18N_DOMAINS_FIXTURE_DIR,
   createIsolatedFixture,
   requestNodeServerWithHost,
+  removeIsolatedFixture,
 } from "./helpers.js";
 
 const TEST_REVALIDATE_SECRET = "22".repeat(32);
@@ -170,7 +170,7 @@ describe("Pages i18n domain routing (production)", () => {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));
     }
     if (tmpDir) {
-      await fsp.rm(tmpDir, { recursive: true, force: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 15000);
 
@@ -379,7 +379,7 @@ describe("Pages i18n domain routing with basePath (production)", () => {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));
     }
     if (tmpDir) {
-      await fsp.rm(tmpDir, { recursive: true, force: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 15000);
 
