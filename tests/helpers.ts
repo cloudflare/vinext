@@ -680,6 +680,8 @@ export async function buildPagesFixture(
 export async function buildAppFixture(
   fixtureDir: string,
   nextConfig?: NextConfigInput,
+  // Plugins registered after vinext(), as a user's would be.
+  appendPlugins: PluginOption[] = [],
 ): Promise<string> {
   const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-app-build-"));
 
@@ -692,7 +694,10 @@ export async function buildAppFixture(
     root: fixtureDir,
     cacheDir: testCacheDir(fixtureDir),
     configFile: false,
-    plugins: [vinext({ appDir: fixtureDir, rscOutDir, ssrOutDir, clientOutDir, nextConfig })],
+    plugins: [
+      vinext({ appDir: fixtureDir, rscOutDir, ssrOutDir, clientOutDir, nextConfig }),
+      ...appendPlugins,
+    ],
     logLevel: "silent",
   });
   await builder.buildApp();

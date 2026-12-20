@@ -2770,10 +2770,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // compiled it to the module Next loads. Next checks that module's value
   // after compiling it, so the "post" check runs after the RSC transform's
   // segment config check (vinext:validate-cache-components-compiled-entries).
+  // It is also a post-ordered hook, so it runs after the unordered transforms
+  // of `enforce: "post"` plugins registered after vinext() too, and sees the
+  // final compiled module.
   const createAppSegmentConfigPlugin = (stage: "pre" | "post"): Plugin => ({
     name: "vinext:validate-app-segment-config",
     enforce: stage,
     transform: {
+      order: stage === "post" ? "post" : undefined,
       filter: {
         id: { exclude: VIRTUAL_MODULE_ID_RE },
         code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,

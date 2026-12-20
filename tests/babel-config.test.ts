@@ -421,6 +421,26 @@ describe("project Babel config", () => {
     ).rejects.toThrow(/Invalid prefetch value "not-a-prefetch-value" on "\/"/);
   }, 120_000);
 
+  it("checks the compiled segment config after a later post transform", async () => {
+    // The value Next reads is the final loaded module's: a user `enforce:
+    // "post"` plugin registered after vinext() changes it before the check.
+    await expect(
+      buildAppFixture(APP_SEGMENT_CONFIG_COMPILED_FIXTURE, { cacheComponents: true }, [
+        {
+          name: "test:later-post-transform",
+          enforce: "post",
+          transform(code) {
+            if (!code.includes("not-a-prefetch-value")) return null;
+            return {
+              code: code.replaceAll("not-a-prefetch-value", "later-prefetch-value"),
+              map: null,
+            };
+          },
+        },
+      ]),
+    ).rejects.toThrow(/Invalid prefetch value "later-prefetch-value" on "\/"/);
+  }, 120_000);
+
   it("compiles Babel-only syntax in a page-named module of a private folder", async () => {
     // app/_components/page.js isn't a route, so vinext reads nothing from its
     // source before Babel runs.
