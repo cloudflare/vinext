@@ -1103,6 +1103,35 @@ export default {
       expect(warnings.join("\n")).toContain("does not build the Cloudflare Worker to dist/server");
     });
 
+    it.each([
+      ["build/worker", false],
+      ["./dist/server/", true],
+    ])(
+      "with cache warming, pins an ssr outDir of %s only when it is dist/server (pinned: %s)",
+      (outDir, pinned) => {
+        // Two-stage warming deploys only a generated config under the Vite build directory.
+        const input = `import vinext from "vinext";
+export default {
+  environments: { ssr: { build: { outDir: "${outDir}" } } },
+  plugins: [vinext()],
+};
+`;
+        const warnings: string[] = [];
+        const workerOutput: { dir?: string } = {};
+        const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+          ...options,
+          cache: { ...options.cache, cdnCache: "workers-cache", warmCdnCache: true },
+          warnings,
+          workerOutput,
+        });
+
+        expectValidConfig(output);
+        expect(output.includes('viteEnvironment: { name: "ssr" }')).toBe(pinned);
+        expect(workerOutput.dir).toBe(pinned ? "dist/server" : undefined);
+        expect(warnings.length > 0).toBe(!pinned);
+      },
+    );
+
     it("adds environments next to the plugins init adds to a one-line config", () => {
       const input = `export default { build: {} /* keep */ };
 `;

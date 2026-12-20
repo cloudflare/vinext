@@ -2305,7 +2305,10 @@ type LegacyPagesWorkerOutDirPlan =
  * than the package directory, or an outDir or environments shape init can't
  * read statically, is unsupported.
  */
-function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDirPlan {
+function planLegacyPagesWorkerOutDir(
+  config: AstObject,
+  warmCdnCache: boolean,
+): LegacyPagesWorkerOutDirPlan {
   if (!hasPackageRoot(config)) return { kind: "unsupported" };
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   let object = config;
@@ -2324,8 +2327,11 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
       }
       if (path.isAbsolute(value.value)) return { kind: "unsupported" };
       const dir = path.normalize(value.value).replace(/\/+$/, "");
-      // The scripts name the directory unquoted, and the package root itself
-      // would put the built wrangler.json beside the app's own config.
+      // Two-stage cache warming only deploys the generated config under the
+      // Vite build directory (resolveGeneratedWranglerArtifact), so a warmed
+      // deploy keeps dist/server. The scripts name the directory unquoted, and
+      // the package root would put the built wrangler.json beside the app's own.
+      if (warmCdnCache && dir !== LEGACY_PAGES_WORKER_OUT_DIR) return { kind: "unsupported" };
       return dir && dir !== "." && /^[\w@./-]+$/.test(dir)
         ? { kind: "present", dir }
         : { kind: "unsupported" };
@@ -3323,7 +3329,9 @@ export function updateViteConfigForCloudflare(
   // the config can't be read statically, it says the scripts need pointing.
   const legacyPages = !options.isAppRouter && cacheOptions.legacyWrangler === true;
   const existingCloudflareCall = findPluginCall(config, cloudflareBinding);
-  const workerOutDir = legacyPages ? planLegacyPagesWorkerOutDir(config) : undefined;
+  const workerOutDir = legacyPages
+    ? planLegacyPagesWorkerOutDir(config, cacheOptions.warmCdnCache === true)
+    : undefined;
   const cloudflareCallEnvironment = existingCloudflareCall
     ? cloudflareCallWorkerEnvironment(existingCloudflareCall)
     : "unnamed";

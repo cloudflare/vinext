@@ -518,6 +518,28 @@ describe("addScripts", () => {
     },
   );
 
+  it("updates the cache-warming flag on a legacy deploy script it wrote for a custom Worker output", () => {
+    setupProject(tmpDir, {
+      router: "pages",
+      extraPkg: {
+        scripts: {
+          "deploy:vinext": "vinext-cloudflare deploy --config build/worker/wrangler.json",
+        },
+      },
+    });
+
+    addScripts(tmpDir, 3001, "cloudflare", {
+      legacyWrangler: true,
+      warmCdnCache: true,
+      workerConfigPath: "build/worker/wrangler.json",
+    });
+
+    const pkg = readPkg(tmpDir) as { scripts: Record<string, string> };
+    expect(pkg.scripts["deploy:vinext"]).toBe(
+      "vinext-cloudflare deploy --config build/worker/wrangler.json --warm-cache",
+    );
+  });
+
   it("uses custom port", () => {
     setupProject(tmpDir, { router: "app" });
 
