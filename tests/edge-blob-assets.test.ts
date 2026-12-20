@@ -9,8 +9,9 @@
  * the file (server/web/sandbox/fetch-inline-assets.ts). Node.js routes keep the
  * `file:` URL. Besides the ported Pages API route cases, the fixture covers the
  * other edge entries: middleware, an App route handler, an App page that
- * inherits the edge runtime from its layout, a dynamic metadata route and the
- * root not-found. The remote-URL cases are left out: they need the network.
+ * inherits the edge runtime from its layout and a dynamic metadata route, and
+ * that a Node.js route keeps the `file:` URL, also in a file it shares with an
+ * edge entry. The remote-URL cases are left out: they need the network.
  */
 import fs from "node:fs";
 import type { Server } from "node:http";
@@ -114,23 +115,40 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expect(body).toContain(`Host: ${TEXT}`);
   });
 
-  it("serves assets to an edge root not-found", async () => {
-    const res = await fetch(`${getBaseUrl()}/missing`);
-    const body = await res.text();
-    expect(res.status, body.slice(0, 500)).toBe(404);
-    expect(body).toContain(`<p id="not-found-asset">${TEXT}`);
-  });
+  // On Workers, `import.meta.url` is no URL to resolve a Node.js route's
+  // relative path against, as before.
+  const expectNodeProtocol = (protocol: string | undefined, label: string) => {
+    if (options.workers) expect(protocol, label).not.toBe("blob:");
+    else expect(protocol, label).toBe("file:");
+  };
 
   it("keeps the file: URL in Node.js routes", async () => {
     for (const pathname of ["/api/node", "/app-api/node"]) {
       const res = await fetch(`${getBaseUrl()}${pathname}`);
       expect(res.status, pathname).toBe(200);
-      const protocol = await res.text();
-      // On Workers, `import.meta.url` is no URL to resolve a Node.js route's
-      // relative path against, as before.
-      if (options.workers) expect(protocol, pathname).not.toBe("blob:");
-      else expect(protocol, pathname).toBe("file:");
+      expectNodeProtocol(await res.text(), pathname);
     }
+  });
+
+  it("keeps the file: URL in a Node.js page's files that edge entries share", async () => {
+    // The root not-found, which is also the edge `/_not-found` entry, rendered
+    // by a Node.js page's `notFound()`.
+    const missing = await fetch(`${getBaseUrl()}/missing`);
+    const missingBody = await missing.text();
+    expect(missing.status, missingBody.slice(0, 500)).toBe(404);
+    expectNodeProtocol(
+      /<p id="not-found-asset" data-protocol="([^"]*)"/.exec(missingBody)?.[1],
+      "/missing",
+    );
+
+    // A layout of an edge page and this Node.js sibling page.
+    const sibling = await fetch(`${getBaseUrl()}/shared/node`);
+    const siblingBody = await sibling.text();
+    expect(sibling.status, siblingBody.slice(0, 500)).toBe(200);
+    expectNodeProtocol(
+      /<div id="shared-layout" data-protocol="([^"]*)"/.exec(siblingBody)?.[1],
+      "/shared/node",
+    );
   });
 }
 

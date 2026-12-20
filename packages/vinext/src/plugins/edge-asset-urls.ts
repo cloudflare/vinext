@@ -11,8 +11,8 @@
  *
  * Vite's own asset URL transform only runs for the client, so in a server
  * build the expression kept naming the source file. This plugin applies
- * Next.js's rule to each server module that route discovery names as a file
- * of an edge route (see routing/edge-route-modules.ts): it rewrites the
+ * Next.js's rule to each server module that route discovery names only as a
+ * file of edge routes (see routing/edge-route-modules.ts): it rewrites the
  * expression to `new URL("blob:<name>")`, where `<name>` is the file's
  * basename with a content hash (`text-file.0123456789abcdef.txt`, webpack's
  * `[name].[hash].[ext]`), and imports a generated module that inlines the
@@ -92,7 +92,7 @@ function edgeAssetModuleKey(name: string): string {
  * Create the `vinext:edge-asset-urls` plugin.
  *
  * @param isEdgeRouteModule - Whether the file at a module's path (no query)
- *   belongs to a route that runs on the edge runtime.
+ *   belongs only to routes that run on the edge runtime.
  */
 export function createEdgeAssetUrlsPlugin(options: {
   isEdgeRouteModule: (filePath: string) => boolean | Promise<boolean>;

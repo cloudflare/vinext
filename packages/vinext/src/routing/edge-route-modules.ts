@@ -5,8 +5,12 @@
  * compilation, and only that compilation turns `new URL("<file>",
  * import.meta.url)` into an emitted asset (webpack-config.ts, the `url`
  * dependency rule under `isEdgeServer`). vinext compiles every route into one
- * server graph, so `vinext:edge-asset-urls` asks, per module, whether the
- * route graph vinext already scanned names it as a file of an edge route.
+ * server graph, where a module is transformed once for every route that loads
+ * it, so `vinext:edge-asset-urls` asks, per module, whether the route graph
+ * vinext already scanned names it only as a file of edge routes. A file that
+ * an edge route shares with a Node.js route (a layout of edge and Node.js
+ * sibling pages, the root `not-found` of a Node.js page's tree) keeps its
+ * `file:` URL, as the Node.js route's compilation would give it.
  *
  * Runtimes are read the way Next.js decides an entry's compiler
  * (`runDependingOnPageType` in build/entries.ts):
@@ -139,8 +143,9 @@ function isMdx(filePath: string): boolean {
 }
 
 /**
- * Whether any route `entries` names runs on the edge runtime. Reads the
- * sources it needs, once each.
+ * Whether every route `entries` names runs on the edge runtime, so the one
+ * transform of their shared file is the edge compilation's for all of them.
+ * Reads the sources it needs, once each.
  */
 export function isEdgeRouteEntryList(entries: readonly EdgeRouteEntry[]): boolean {
   const sources = new Map<string, string | null>();
@@ -165,7 +170,7 @@ export function isEdgeRouteEntryList(entries: readonly EdgeRouteEntry[]): boolea
     return source === null ? null : extractPagesRuntime(source);
   };
 
-  return entries.some((entry) => {
+  return entries.every((entry) => {
     switch (entry.kind) {
       case "pages":
         return isEdgeApiRuntime(pagesRuntime(entry.filePath) ?? undefined);
