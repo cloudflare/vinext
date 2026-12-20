@@ -40,6 +40,12 @@ export function optimize(fn, args) {
 export function isTurbofanned(fn) {
   return %ActiveTierIsTurbofan(fn);
 }
+export async function optimizeOnNextCallAfter(fn, run) {
+  %PrepareFunctionForOptimization(fn);
+  for (let i = 0; i < 20; i++) await run();
+  %OptimizeFunctionOnNextCall(fn);
+  return true;
+}
 `;
 
 type MiniflareInstance = {
@@ -148,4 +154,31 @@ describe("isolate-shared loads on the Cloudflare Workers runtime", () => {
     },
     30_000,
   );
+
+  // fetch() with no request scope, as in a Pages API route, shares a foreground
+  // refresh of a stale fetch cache entry with other requests reading the key.
+  it("resumes each request joining a foreground fetch cache refresh in its own context", async () => {
+    const scenario = "fetchCacheRefresh";
+    const run = crypto.randomUUID();
+    const start = get(`/start?run=${run}`, scenario);
+    while ((await (await get(`/started?run=${run}`, scenario)).text()) !== "true") {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const joins = [0, 1].map(async () => {
+      const response = await get("/join", scenario);
+      return `${response.status} ${(await response.text()).split("\n")[0]}`;
+    });
+
+    const started = await (await start).json();
+    // TurboFan code created the refresh, and both requests joined it rather
+    // than fetching the origin again.
+    expect(started).toEqual({
+      primed: true,
+      created: true,
+      stillTurbofanned: true,
+      joined: 2,
+      originFetches: 1,
+    });
+    expect(await Promise.all(joins)).toEqual(["200 upstream ok", "200 upstream ok"]);
+  }, 30_000);
 });
