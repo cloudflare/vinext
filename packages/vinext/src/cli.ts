@@ -293,7 +293,14 @@ async function typegen() {
   // holds the dotenv files next.config sees, an inline vinext({ nextConfig })
   // replaces next.config.*, and vinext({ appDir, disableAppRouter }) decide
   // the route directories.
-  const projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD, "production");
+  // Like `vite build <root>`, a directory given here wins over the Vite
+  // config's root.
+  const projectConfig = await loadProjectConfig(
+    root,
+    PHASE_PRODUCTION_BUILD,
+    "production",
+    parsed.positionals?.[0] !== undefined,
+  );
   const projectRoot = projectConfig.root;
   const resolvedNextConfig = await resolveNextConfig(projectConfig.nextConfig, projectRoot);
   const routeDirs = resolveProjectRouteDirs(projectRoot, projectConfig.routeRoot ?? {});

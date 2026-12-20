@@ -810,18 +810,23 @@ describe("generateRouteTypes with typedRoutes", () => {
       // reserved /api page) are left out. As in Next.js, the (..) marker
       // below the @modal slot climbs from feed/foo, so it intercepts /feed/bar.
       // Route handlers below a slot or an interception marker count too, as
-      // in Next.js: app/dashboard/@team/members and app/feed/(.)hooks.
+      // in Next.js: app/dashboard/@team/members and app/feed/(.)hooks, and so
+      // do slot pages with no page of their own: app/feed/@modal/profile.
+      // Like Next.js, which reads app files in sorted path order, the first
+      // file of a route names it: app/dashboard/@analytics/page.tsx sorts
+      // before app/dashboard/page.tsx.
       expect(staticRoutes).toBe(`type StaticRoutes = 
     | \`/\` // app/page.tsx
     | \`/about\` // pages/about.tsx
     | \`/api-test\` // app/api-test/route.ts
-    | \`/dashboard\` // app/dashboard/page.tsx
+    | \`/dashboard\` // app/dashboard/@analytics/page.tsx
     | \`/dashboard/members\` // app/dashboard/@team/members/route.ts
-    | \`/dashboard/settings\` // app/dashboard/settings/page.tsx
+    | \`/dashboard/settings\` // app/dashboard/@analytics/settings/page.tsx
     | \`/feed\` // app/feed/page.tsx
     | \`/feed/%5Bslug%5D\` // app/feed/(.)%5Bslug%5D/page.tsx
     | \`/feed/bar\` // app/feed/@modal/foo/(..)bar/page.tsx
     | \`/feed/hooks\` // app/feed/(.)hooks/route.ts
+    | \`/feed/profile\` // app/feed/@modal/profile/page.tsx
     | \`/x/%5Bslug%5D\` // app/x/%5Bslug%5D/page.tsx
     | \`pages/api/hello.ts\` // pages/api/hello.ts
   `);
@@ -937,7 +942,7 @@ describe("generateRouteTypes with typedRoutes", () => {
     await withTypedRoutesProject(async (root) => {
       await generateRouteTypes({ root, pagesDir: null, typedRoutes: true });
       const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
-      expect(dts).toContain("| `/dashboard` // app/dashboard/page.tsx");
+      expect(dts).toContain("| `/dashboard` // app/dashboard/@analytics/page.tsx");
       expect(dts).not.toContain("pages/");
     });
   });
@@ -984,6 +989,28 @@ describe("generateRouteTypes with typedRoutes", () => {
       const dts = await readFile(result.linkTypesPath!, "utf-8");
       expect(dts).toContain("| `/` // frontend/app/page.tsx");
       expect(dts).toContain("| `/about` // frontend/pages/about.tsx");
+    });
+  }, 30_000);
+
+  // `vinext typegen <dir>`, like `vite build <dir>`, keeps the given root.
+  it("keeps an explicitly given root over the Vite config's root", async () => {
+    await withTempProject(async (root) => {
+      await cp(TYPED_ROUTES_INLINE_CONFIG_FIXTURE, root, { recursive: true });
+      await linkPackage(root, "vinext");
+      const nodeEnv = process.env.NODE_ENV;
+      try {
+        const projectConfig = await loadProjectConfig(
+          root,
+          PHASE_PRODUCTION_BUILD,
+          "production",
+          true,
+        );
+        expect(projectConfig.root).toBe(root);
+        expect(projectConfig.routeRoot?.appDir).toBe("frontend");
+      } finally {
+        unloadDotenv();
+        Reflect.set(process.env, "NODE_ENV", nodeEnv);
+      }
     });
   }, 30_000);
 
@@ -1076,7 +1103,7 @@ describe("generateRouteTypes with typedRoutes", () => {
         await eventually(async () => {
           const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
           expect(dts).toContain("| `/about` // frontend/pages/about.tsx");
-          expect(dts).toContain("| `/dashboard` // frontend/app/dashboard/page.tsx");
+          expect(dts).toContain("| `/dashboard` // frontend/app/dashboard/@analytics/page.tsx");
         });
       } finally {
         await server?.close();
@@ -1104,7 +1131,7 @@ describe("generateRouteTypes with typedRoutes", () => {
 
       const linkTypes = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
       expect(linkTypes).toContain("| `/about` // pages/about.tsx");
-      expect(linkTypes).toContain("| `/dashboard` // app/dashboard/page.tsx");
+      expect(linkTypes).toContain("| `/dashboard` // app/dashboard/@analytics/page.tsx");
       const routeTypes = await readFile(path.join(root, ".next", "types", "routes.d.ts"), "utf-8");
       expect(routeTypes).toContain('"/dashboard"');
     } finally {

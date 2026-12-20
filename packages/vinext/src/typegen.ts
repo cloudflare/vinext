@@ -240,31 +240,9 @@ async function collectRouteTypeModel(
   const layoutRouteSet = new Set<string>();
   const routeHandlerRouteSet = new Set<string>();
 
-  // Typed links take App Router routes the way Next.js maps app files to
-  // routes (createPagesMapping, processAppRoutes and createRouteTypesManifest
-  // in packages/next/src/build/route-discovery.ts and route-types-utils.ts):
-  // the raw directory names, with only `%5F` decoded; intercepting pages
-  // resolved to the route they intercept; and pages only from `page.ts`,
-  // `page.tsx`, `.mdx` and `.md` files.
-  const addLinkPage = (route: string, file: string) => {
-    if (NEXT_TYPED_PAGE_FILE_RE.test(file)) model.linkPages.push([route, file]);
-  };
-  model.linkRouteHandlers = await collectLinkRouteHandlers(appDir, pageExtensions);
-  for (const route of graph.routes) {
-    const linkRoute = nextAppRoute(route.routeSegments);
-    // A synthetic slot sub-route's page is a fallback from another route;
-    // its own pages are the slot pages below.
-    if (route.pagePath && !route.childrenSlot?.synthetic) addLinkPage(linkRoute, route.pagePath);
-    for (const slot of route.parallelSlots) {
-      if (slot.pagePath) addLinkPage(linkRoute, slot.pagePath);
-      for (const intercept of slot.interceptingRoutes) {
-        addLinkPage(interceptTargetRoute(intercept), intercept.pagePath);
-      }
-    }
-    for (const intercept of route.siblingIntercepts) {
-      addLinkPage(interceptTargetRoute(intercept), intercept.pagePath);
-    }
-  }
+  const linkRoutes = await collectLinkAppRoutes(appDir, pageExtensions);
+  model.linkPages = linkRoutes.pages;
+  model.linkRouteHandlers = linkRoutes.routeHandlers;
 
   for (const route of segmentGraph.pages.values()) {
     const routeEntry = segmentGraph.routes.get(route.routeId);
@@ -629,13 +607,6 @@ const RESERVED_PAGE = /^\/(_app|_error|_document|api(\/|$))/;
 // App files whose routes Next.js types as pages (createRouteTypesManifest).
 const NEXT_TYPED_PAGE_FILE_RE = /(?:page\.ts|page\.tsx|\.mdx|\.md)$/;
 
-/** The route an intercepting page intercepts, spelled from its raw segments like other routes. */
-function interceptTargetRoute(intercept: { targetPattern: string; targetSegments?: string[] }) {
-  return intercept.targetSegments
-    ? nextAppRoute(intercept.targetSegments)
-    : patternToNextFormat(intercept.targetPattern);
-}
-
 /**
  * A route's raw directory segments as a Next.js app route: route groups and
  * `@slot` segments dropped, `%5F` decoded to `_` (normalizeAppPath and
@@ -650,38 +621,46 @@ function nextAppRoute(routeSegments: readonly string[]): string {
 }
 
 /**
- * App route handlers as typed links take them, from every `route.*` file
- * outside private `_` folders, including those below `@slot`s and
- * interception markers, which the route graph doesn't route. Like other app
- * routes, groups and slots are dropped, and an intercepting handler resolves
- * to the route it intercepts.
+ * The App Router pages and route handlers typed links accept, as Next.js maps
+ * app files to routes: every `page.*` and `route.*` file outside private `_`
+ * folders, read in sorted path order (the first file of a route names it),
+ * including those below `@slot`s and interception markers. Route groups and
+ * slots are dropped, only `%5F` is decoded, an intercepting route resolves to
+ * the route it intercepts, and pages come only from `page.ts`, `page.tsx`,
+ * `.mdx` and `.md` files.
  *
- * Ported from Next.js: collectAppFiles and processAppRoutes in
- * packages/next/src/build/route-discovery.ts, and resolveInterceptingRoute in
+ * Ported from Next.js: collectAppFiles, createPagesMapping and
+ * processAppRoutes in packages/next/src/build/route-discovery.ts, and
+ * createRouteTypesManifest and resolveInterceptingRoute in
  * packages/next/src/server/lib/router-utils/route-types-utils.ts
  */
-async function collectLinkRouteHandlers(
+async function collectLinkAppRoutes(
   appDir: string,
   pageExtensions?: readonly string[],
-): Promise<LinkRoute[]> {
-  const files: string[] = [];
-  for await (const file of scanWithExtensions(
-    "**/route",
-    appDir,
-    normalizePageExtensions(pageExtensions),
-    (name) => name.startsWith("_"),
-  )) {
-    files.push(file);
+): Promise<{ pages: LinkRoute[]; routeHandlers: LinkRoute[] }> {
+  const extensions = normalizePageExtensions(pageExtensions);
+  const isPrivate = (name: string) => name.startsWith("_");
+  const files: { file: string; kind: "page" | "route" }[] = [];
+  for (const kind of ["page", "route"] as const) {
+    for await (const file of scanWithExtensions(`**/${kind}`, appDir, extensions, isPrivate)) {
+      files.push({ file, kind });
+    }
   }
-  return files.sort(compareStrings).map((file) => {
+  files.sort((a, b) => compareStrings(a.file, b.file));
+  const pages: LinkRoute[] = [];
+  const routeHandlers: LinkRoute[] = [];
+  for (const { file, kind } of files) {
+    if (kind === "page" && !NEXT_TYPED_PAGE_FILE_RE.test(file)) continue;
     const route = nextAppRoute(
       path
         .dirname(file)
         .split("/")
         .filter((s) => s !== "."),
     );
-    return [resolveInterceptingRoute(route), path.join(appDir, file)];
-  });
+    const entry: LinkRoute = [resolveInterceptingRoute(route), path.join(appDir, file)];
+    (kind === "page" ? pages : routeHandlers).push(entry);
+  }
+  return { pages, routeHandlers };
 }
 
 // Ported from Next.js: packages/next/src/shared/lib/router/utils/interception-routes.ts

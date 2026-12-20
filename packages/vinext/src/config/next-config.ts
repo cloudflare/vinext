@@ -581,6 +581,8 @@ export async function loadProjectConfig(
   root: string,
   phase: string,
   mode: string,
+  /** Whether `root` was given explicitly, like `vite build <root>`. */
+  inlineRoot = false,
 ): Promise<{
   root: string;
   nextConfig: NextConfig | null;
@@ -609,7 +611,8 @@ export async function loadProjectConfig(
       "silent",
     );
     // As `vinext init` does, a Vite config `root` resolves from the CLI root.
-    if (typeof loaded?.config.root === "string") {
+    // Like Vite's inline root, an explicitly given root wins over it.
+    if (!inlineRoot && typeof loaded?.config.root === "string") {
       projectRoot = path.resolve(root, loaded.config.root);
     }
     // Like Vite without a --mode flag, the config's own `mode` wins.
