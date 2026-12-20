@@ -404,7 +404,12 @@ async function executeAppRouteHandlerImpl(
               kind: "handler" as const,
               handlerResult: await runAppRouteHandler({
                 ...options,
-                dynamicConfig: options.handler.dynamic,
+                // Under `output: "export"`, Next.js runs every exported
+                // handler with `dynamic = "error"`, so request data, draft
+                // mode or connection() fails the build. Only a static
+                // export's build renders a Route Handler.
+                // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+                dynamicConfig: isBuildPrerender() ? "error" : options.handler.dynamic,
               }),
             };
           } catch (error) {
@@ -721,26 +726,16 @@ async function executeAppRouteHandlerImpl(
     // owns fail-closed policy until the completed response is authorized.
     const preserveHandlerPolicy = handlerSetCachePolicy;
     const applyNeverCache = responseMustStayPrivate && !preserveHandlerPolicy;
-    // Like Next.js's exportAppRoute, a static export writes no body for a
-    // handler that used request data. Tell the build through its internal
-    // cache-life channel, which survives a handler's own Cache-Control.
+    // Tell a static export's build to write no file through its internal
+    // cache-life channel, which survives a handler's own Cache-Control: when
+    // request-specific config routing answered, or when an outermost "use
+    // cache" whose cacheLife has revalidate 0 lowered the route's collected
+    // revalidate to 0, which exportAppRoute reports as dynamic. Read after
+    // the body, which may have used it.
     // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     const markPrerenderDynamic =
       isBuildPrerender() &&
-      Boolean(
-        options.handler.dynamic === "force-dynamic" ||
-        dynamicUsedInHandler ||
-        requestCacheabilityVeto ||
-        // Next.js's draftMode().enable()/disable() throws DynamicServerError
-        // in a build prerender, even under force-static.
-        // Ported from Next.js: packages/next/src/server/request/draft-mode.ts
-        handlerDraftCookie != null ||
-        // An outermost "use cache" whose cacheLife has revalidate 0 lowers
-        // the route's collected revalidate to 0, which exportAppRoute
-        // reports as dynamic. Read after the body, which may have used it.
-        // Ported from Next.js: packages/next/src/export/routes/app-route.ts
-        _peekRequestScopedCacheLife()?.revalidate === 0,
-      );
+      Boolean(requestCacheabilityVeto || _peekRequestScopedCacheLife()?.revalidate === 0);
     if (applyNeverCache || isBuildPrerender()) {
       const headers = new Headers(finalized.headers);
       if (applyNeverCache) applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
@@ -792,18 +787,15 @@ async function executeAppRouteHandlerImpl(
     });
     // A request read before redirect() or notFound() makes the response
     // depend on the request, so no provider policy may share it.
-    const dynamicUsedBeforeSpecialError = specialError !== null && options.consumeDynamicUsage();
-    if (dynamicUsedBeforeSpecialError) {
+    if (specialError && options.consumeDynamicUsage()) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
     options.clearRequestContext();
 
     if (specialError) {
-      // As on the normal path, a static export writes nothing for a handler
-      // that read request data before it redirected or called notFound().
-      // Nor when the body threw it while the build read it: Next.js's
-      // exportAppRoute treats a router error from `response.blob()` as
-      // dynamic usage.
+      // A static export writes nothing when the body threw it while the build
+      // read it: Next.js's exportAppRoute treats a router error from
+      // `response.blob()` as dynamic usage.
       // Ported from Next.js: packages/next/src/export/routes/app-route.ts
       const markSpecialResponse = (specialResponse: Response): Response => {
         if (!isBuildPrerender()) return specialResponse;
@@ -812,9 +804,7 @@ async function executeAppRouteHandlerImpl(
           VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
           encodePrerenderRouteHandlerMarker(options.routePattern),
         );
-        if (dynamicUsedBeforeSpecialError || prerenderReadingBody || handlerDraftCookie != null) {
-          applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
-        }
+        if (prerenderReadingBody) applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
         return new Response(specialResponse.body, {
           headers,
           status: specialResponse.status,

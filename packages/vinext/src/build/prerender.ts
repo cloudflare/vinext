@@ -35,6 +35,7 @@ import {
   classifyAppRouteHandler,
   extractExportConstString,
   getAppRouteRenderEntryPath,
+  getStaticExportRouteHandlerConfigError,
   readExportedBoolean,
 } from "./report.js";
 import {
@@ -106,6 +107,7 @@ import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
 import { normalizeTrailingSlashPathname } from "../server/request-pipeline.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -610,13 +612,18 @@ function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean
 function isExportableRouteHandler(routePath: string): boolean {
   const { hasGet, staticGenerationEnabled } = classifyAppRouteHandler(routePath);
   if (!hasGet || !staticGenerationEnabled) return false;
+  return !isEdgeRouteHandler(routePath);
+}
+
+/** Whether a Route Handler sets `export const runtime` to an Edge runtime, or can't be read. */
+function isEdgeRouteHandler(routePath: string): boolean {
   let runtime: string | null = null;
   try {
     runtime = extractExportConstString(fs.readFileSync(routePath, "utf8"), "runtime");
   } catch {
-    return false;
+    return true;
   }
-  return runtime !== "edge" && runtime !== "experimental-edge";
+  return runtime === "edge" || runtime === "experimental-edge";
 }
 
 /**
@@ -1774,6 +1781,21 @@ export async function prerenderApp({
       const kind = exportsRouteHandler ? ("route" as const) : undefined;
 
       if (!renderEntryPath && route.routePath && !exportsRouteHandler) {
+        // Next.js fails a static export for a force-dynamic handler, or one
+        // with GET that doesn't opt into static generation. An Edge handler
+        // is left out, as before.
+        // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+        const configError =
+          mode === "export" && !isEdgeRouteHandler(route.routePath)
+            ? getStaticExportRouteHandlerConfigError(
+                route.routePath,
+                patternToNextFormat(route.pattern),
+              )
+            : null;
+        if (configError) {
+          results.push({ route: route.pattern, status: "error", error: configError });
+          continue;
+        }
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
       }

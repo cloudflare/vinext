@@ -688,7 +688,7 @@ describe("buildReportRows", () => {
             revalidate: false,
             router: "route",
           },
-          { route: "/api/request-headers", status: "skipped", reason: "dynamic" },
+          { route: "/api/stream-redirect", status: "skipped", reason: "dynamic" },
         ],
       },
     });
@@ -698,7 +698,7 @@ describe("buildReportRows", () => {
       type: "static",
     });
     // Not written: still a server route.
-    expect(rows.find((row) => row.pattern === "/api/request-headers")).toMatchObject({
+    expect(rows.find((row) => row.pattern === "/api/stream-redirect")).toMatchObject({
       type: "api",
     });
     // The export wrote it, not a speculative render, so the report doesn't

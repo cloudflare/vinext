@@ -1,5 +1,6 @@
-// Reads request data, so Next.js's export writes no body for it, even with
-// the handler's own Cache-Control.
+// Reads request data. Next.js runs every exported handler with
+// `dynamic = "error"`, so this fails the export, even with the handler's own
+// Cache-Control.
 export const revalidate = false;
 
 export async function GET(request: Request) {

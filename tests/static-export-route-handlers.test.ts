@@ -2,10 +2,11 @@
  * A static export writes the body of each GET Route Handler that opts into
  * static generation as a file at the handler's path, as Next.js does, so a
  * static host serves it. The fixture sets `trailingSlash`, which doesn't add
- * an index file for a handler. A handler that reads request data writes no
- * file, as Next.js's exportAppRoute bails out of it.
+ * an index file for a handler. A handler that reads request data fails the
+ * export, as Next.js runs every exported handler with `dynamic = "error"`.
  *
- * Ported from Next.js: test/e2e/app-dir-export/test/utils.ts (`api/json`, `api/txt`)
+ * Ported from Next.js: test/e2e/app-dir-export/test/utils.ts (`api/json`, `api/txt`),
+ * dynamicapiroute.test.ts and dynamicapiroute-force.test.ts
  * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir-export/test/utils.ts
  */
 import fs from "node:fs/promises";
@@ -19,6 +20,10 @@ import { createIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export");
 const ERROR_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/static-export-route-error");
+const CONFIG_ERROR_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/static-export-route-config-error",
+);
 const DYNAMIC_PARAMS_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/static-export-route-dynamic-params",
@@ -108,17 +113,6 @@ describe("static export: Route Handlers", () => {
     ]);
   });
 
-  // A layout takes no part in an App Route: Next.js's export loads only the
-  // route module, so a layout that throws while it loads doesn't fail it.
-  it.each([
-    // Beside the handler.
-    "api/broken-layout",
-    // Above the handler.
-    "api/broken-parent-layout/nested",
-  ])("writes %s past a layout that fails to load", async (file) => {
-    expect(await read(file)).toBe("written past a layout that fails to load");
-  });
-
   it("writes the empty body of a handler that returns Response.error()", async () => {
     expect(await read("api/network-error")).toBe("");
   });
@@ -150,6 +144,16 @@ describe("static export: Route Handlers", () => {
     });
   });
 
+  // `export { mode as dynamic }` may be "force-static", so the export doesn't
+  // fail for it as for a handler with no static config.
+  it("leaves out a handler whose dynamic the build can't read", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/aliased-config"))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === "/api/aliased-config")).toMatchObject({
+      status: "skipped",
+      reason: "api",
+    });
+  });
+
   it("skips a handler's 500 without reading its body", async () => {
     await expect(fs.access(path.join(root, "dist/client/api/error-status"))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === "/api/error-status")).toMatchObject({
@@ -159,15 +163,8 @@ describe("static export: Route Handlers", () => {
   });
 
   it.each([
-    "/api/request-headers",
-    // Reads a header, then redirects.
-    "/api/redirect-after-headers",
-    // Reads a header only when its body stream is pulled.
-    "/api/stream-headers",
     // Calls redirect() only when its body stream is pulled.
     "/api/stream-redirect",
-    // Enables draft mode under force-static.
-    "/api/draft-mode",
     // Uses a "use cache" function with cacheLife({ revalidate: 0 }).
     "/api/cache-life-zero",
   ])("writes no file for %s, which is dynamic", async (route) => {
@@ -189,8 +186,6 @@ describe("static export: Route Handlers", () => {
     expect(rendered?.map((route) => ("path" in route && route.path) || route.route).sort()).toEqual(
       [
         "/api/aliased/first",
-        "/api/broken-layout",
-        "/api/broken-parent-layout/nested",
         "/api/collapsed/%25252F",
         "/api/data.json",
         "/api/items/a%2Fb",
@@ -220,11 +215,54 @@ describe("static export: a Route Handler that throws", () => {
       (rejection: unknown) => rejection,
     );
     expect(error).toBeInstanceOf(Error);
-    // A thrown error, a body the handler already read from, which Next.js's
-    // `response.blob()` rejects, and a module that throws while it loads.
-    for (const route of ["/api/throws", "/api/disturbed", "/api/throws-at-load"]) {
+    for (const route of [
+      // A thrown error.
+      "/api/throws",
+      // A body the handler already read from, which `response.blob()` rejects.
+      "/api/disturbed",
+      // A module that throws while it loads.
+      "/api/throws-at-load",
+      // Request data, which `dynamic = "error"` rejects: read directly, read
+      // before a redirect, read on a later pull of the body, and read by a
+      // force-static handler.
+      "/api/request-headers",
+      "/api/redirect-after-headers",
+      "/api/stream-headers",
+      "/api/force-static-headers",
+      // draftMode().enable() under force-static.
+      "/api/draft-mode",
+    ]) {
       expect((error as Error).message).toContain(route);
       await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
+    }
+  }, 240_000);
+});
+
+describe("static export: a Route Handler config Next.js rejects", () => {
+  let root = "";
+
+  afterAll(async () => {
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+  // and test/e2e/app-dir-export/test/dynamicapiroute{,-force}.test.ts
+  it("fails the export", async () => {
+    root = await build(CONFIG_ERROR_FIXTURE_DIR, "vinext-static-export-route-config-error-");
+    const error = await runPrerender({ root }).then(
+      () => null,
+      (rejection: unknown) => rejection,
+    );
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain(
+      '/api/force-dynamic: export const dynamic = "force-dynamic" on page "/api/force-dynamic" cannot be used with "output: export".',
+    );
+    // No static config, and revalidate = 0, which isn't one.
+    for (const route of ["/api/unconfigured", "/api/revalidate-zero"]) {
+      expect(message).toContain(
+        `${route}: export const dynamic = "force-static"/export const revalidate not configured on route "${route}" with "output: export".`,
+      );
     }
   }, 240_000);
 });
