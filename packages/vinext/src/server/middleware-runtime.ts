@@ -747,11 +747,12 @@ async function executeMiddlewareModule(
       // already applies the policy at stringify time, but plain URLs bypass it.
       // Next.js formats a redirect Location from its own slash; only the
       // trailing-slash redirect would re-slash it on the next request, and
-      // `skipTrailingSlashRedirect` disables that redirect. A Location kept
-      // under `skipProxyUrlNormalize` stays exactly as middleware set it.
+      // `skipTrailingSlashRedirect` disables that redirect. Under
+      // `skipProxyUrlNormalize` the destination keeps its own slash, a data
+      // request's soft redirect included, as NextURL formats it.
       let normalizedLocation = relativeLocation;
       if (
-        !keepLocation &&
+        !skipProxyUrlNormalize &&
         options.trailingSlash !== undefined &&
         !options.skipTrailingSlashRedirect
       ) {

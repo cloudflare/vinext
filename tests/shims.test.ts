@@ -14277,6 +14277,31 @@ describe("NextURL basePath and locale properties", () => {
     expect(request.nextUrl.domainLocale?.domain).toBe("example.fr");
   });
 
+  // Next.js's NextRequest hands NextURL its headers, so a Host header names the
+  // host a loopback request was made to, though NextURL reports `localhost`:
+  // packages/next/src/server/web/spec-extension/request.ts
+  it("picks a loopback i18n domain from a NextRequest's Host header", async () => {
+    const { NextRequest } = await import("../packages/vinext/src/shims/server.js");
+    const nextConfig = {
+      i18n: {
+        locales: ["en", "fr"],
+        defaultLocale: "en",
+        domains: [{ domain: "127.0.0.1", defaultLocale: "fr" }],
+      },
+    };
+    const withHost = new NextRequest("http://127.0.0.1:3000/x", {
+      headers: { host: "127.0.0.1:3000" },
+      nextConfig,
+    });
+    expect(withHost.nextUrl.hostname).toBe("localhost");
+    expect(withHost.nextUrl.domainLocale?.domain).toBe("127.0.0.1");
+    expect(withHost.nextUrl.locale).toBe("fr");
+
+    const headerless = new NextRequest("http://127.0.0.1:3000/x", { nextConfig });
+    expect(headerless.nextUrl.domainLocale).toBeUndefined();
+    expect(headerless.nextUrl.locale).toBe("en");
+  });
+
   it("locale detection is case-insensitive", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/FR/about", undefined, i18nConfig);
