@@ -5037,6 +5037,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // factories and legacy plugin arrays, so return only vinext's
             // plugin here rather than copying user plugins and duplicating them.
             plugins: () => [
+              // The project's Babel config, first, as in the main pipeline.
+              babelConfigPlugin.api!.createWorkerPlugin(),
               createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
               createWorkerServerOnlyImportsPlugin(),
               ...(rscPluginModulePromise && resolvedRscPath

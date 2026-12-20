@@ -39,6 +39,7 @@ const APP_SEGMENT_CONFIG_COMPILED_LINKED_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/app-babel-segment-config-compiled-linked",
 );
+const APP_FLOW_WORKER_FIXTURE = path.resolve(import.meta.dirname, "fixtures/app-babel-flow-worker");
 const APP_FLOW_PRIVATE_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/app-babel-flow-private",
@@ -542,6 +543,22 @@ describe("project Babel config", () => {
         },
       ]),
     ).rejects.toThrow(/Invalid prefetch value "later-prefetch-value" on "\/"/);
+  }, 120_000);
+
+  it("compiles a production worker bundle with the Babel config", async () => {
+    // Vite bundles each worker with its own plugin container (worker.plugins),
+    // and Next runs Babel over the app's browser modules, workers included.
+    const entryPath = await buildAppFixture(APP_FLOW_WORKER_FIXTURE);
+    const outDir = path.dirname(path.dirname(entryPath));
+    buildDirs.push(outDir);
+    const clientDir = path.join(outDir, "client");
+    const workers = fs
+      .readdirSync(clientDir, { recursive: true, encoding: "utf-8" })
+      .filter((file) => file.endsWith(".js"))
+      .map((file) => fs.readFileSync(path.join(clientDir, file), "utf-8"))
+      .filter((code) => code.includes("Flow worker message"));
+    expect(workers).toHaveLength(1);
+    expect(workers[0]).not.toMatch(/\btype Message\b/);
   }, 120_000);
 
   it("compiles Babel-only syntax in a page-named module of a private folder", async () => {

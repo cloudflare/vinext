@@ -44,6 +44,7 @@ export default defineConfig({
       "packages/types/next/upstream/**",
       // Flow syntax, which only the fixture's Babel config can parse.
       "tests/fixtures/app-babel-flow-private/app/_components/page.js",
+      "tests/fixtures/app-babel-flow-worker/app/flow-worker.js",
       "tests/fixtures/pages-babel-flow/lib/mycomponent.js",
       "tests/fixtures/pages-babel-flow/pages/api/flow.js",
       "tests/fixtures/pages-babel-flow/linked/flow-linked-lib/index.js",

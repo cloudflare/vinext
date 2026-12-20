@@ -212,6 +212,11 @@ function resolveProjectBabelCore(root: string): string | null {
 export type BabelConfigPluginApi = {
   /** Whether the project's Babel config transforms the app's files. */
   isActive(): boolean;
+  /**
+   * The same Babel pass for a production worker bundle, which Vite builds
+   * with its own plugin container from `worker.plugins`.
+   */
+  createWorkerPlugin(): Plugin;
 };
 
 export function createBabelConfigPlugin(
@@ -370,6 +375,20 @@ export function createBabelConfigPlugin(
     enforce: "pre",
     api: {
       isActive: () => configFile !== null,
+      createWorkerPlugin: () => ({
+        name: "vinext:babel-worker",
+        enforce: "pre",
+        transform: {
+          filter: { id: { include: BABEL_SOURCE_RE, exclude: [/^\0/, SPECIAL_QUERY_RE] } },
+          handler(code, id) {
+            if (!configFile) return null;
+            const filename = toSlash(stripViteModuleQuery(id));
+            if (!isEligible(filename)) return null;
+            // Workers run in the browser.
+            return transformWithBabel(code, filename, "web");
+          },
+        },
+      }),
     },
     // `vite preview` serves a finished build and transforms nothing.
     apply: (_config, env) => env.isPreview !== true,
