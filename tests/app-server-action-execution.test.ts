@@ -603,8 +603,9 @@ describe("app server action execution helpers", () => {
   });
 
   // plugin-rsc's dev ids are Vite module URLs, and React writes the descriptor
-  // with JSON.stringify(), so an id can hold JSON escapes. The id React decodes
-  // is the parsed one, including when a descriptor repeats its "id" key.
+  // with JSON.stringify(), so an id can hold JSON escapes. Like Next.js'
+  // isInvalidStringActionDescriptor(), only the leading id is read; the rest of
+  // the descriptor is left to React.
   it.each([
     {
       name: "an escaped quote in a dev id",
@@ -612,11 +613,11 @@ describe("app server action execution helpers", () => {
       actionId: '/app/a"b.ts#submit',
     },
     {
-      name: "a repeated id key",
-      descriptor: '{"id":"0123456789ab#first","id":"0123456789ab#second","bound":null}',
-      actionId: "0123456789ab#second",
+      name: "malformed JSON after the id",
+      descriptor: '{"id":"0123456789ab#test"',
+      actionId: "0123456789ab#test",
     },
-  ])("reads the bound action id React decodes, with $name", async ({ descriptor, actionId }) => {
+  ])("reads the leading bound action id, with $name", async ({ descriptor, actionId }) => {
     const body = new FormData();
     body.set("$ACTION_REF_1", "");
     body.set("$ACTION_1:0", descriptor);
@@ -735,10 +736,10 @@ describe("app server action execution helpers", () => {
       status: 400,
     },
     {
-      name: "a bound descriptor that is not JSON",
+      name: "a bound descriptor whose id string is unterminated",
       fields: [
         ["$ACTION_REF_1", ""],
-        ["$ACTION_1:0", '{"id":"0123456789ab#test"'],
+        ["$ACTION_1:0", '{"id":"0123456789ab#test\\"}'],
       ],
       status: 400,
     },
