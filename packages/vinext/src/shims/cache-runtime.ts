@@ -29,6 +29,7 @@
 
 import { cache as reactCache } from "react";
 import {
+  cacheHandlerRevalidationCount,
   getUseCacheHandler,
   holdsCacheEntry,
   type CachedFetchValue,
@@ -1386,12 +1387,26 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // waits on another fill's write nor reaches another request.
       let requestFill: CacheHandlerValue | undefined;
       if (!_isOnDemandRevalidate() && !forceRevalidateDevPrivate && !isDevPrivate) {
-        requestFill = _getRequestCacheFill(cacheKey, softTags);
-        // The fill only orders the entry after the request's revalidations: a
-        // built-in handler must still hold it, so the request reuses no more
-        // than the handler keeps (nothing at `cacheMaxMemorySize: 0`).
-        if (requestFill?.value && holdsCacheEntry(handler, cacheKey, requestFill.value) === false) {
-          requestFill = undefined;
+        const fill = _getRequestCacheFill(cacheKey, softTags);
+        // The fill only orders the entry after the revalidations before it: a
+        // built-in handler must still hold it fresh, so the request reuses no
+        // more than the handler would serve (nothing at `cacheMaxMemorySize:
+        // 0`, nor once it expires or another request invalidates its tags).
+        // Otherwise the read goes through the handler.
+        if (
+          fill &&
+          !(
+            fill.entry.value &&
+            holdsCacheEntry(
+              handler,
+              cacheKey,
+              fill.entry.value,
+              fill.handlerRevalidations,
+              softTags,
+            ) === false
+          )
+        ) {
+          requestFill = fill.entry;
         }
       }
 
@@ -1565,7 +1580,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
-        const recordRequestFill = propagate && !isDevPrivate ? _beginRequestCacheFill() : undefined;
+        // A built-in handler's revalidations so far are ordered before this fill.
+        const handlerRevalidations =
+          propagate && !isDevPrivate ? cacheHandlerRevalidationCount(handler) : undefined;
+        const recordRequestFill =
+          propagate && !isDevPrivate ? _beginRequestCacheFill(handlerRevalidations) : undefined;
         const run = (onRejected?: (life: CacheLifeConfig) => void) => {
           let rejected = false;
           let settledCacheControl: CacheControlMetadata | undefined;
@@ -1777,12 +1796,19 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             // and keeps its metadata when the write fails (`pendingCompletion`
             // in use-cache-wrapper.ts). Only what a handler keeps: it stores no
             // `revalidate: 0` entry, and plain "use cache" no `expire: 0` one,
-            // and a built-in handler may keep nothing or drop an oversized
-            // entry (its `set()` has stored it, or not, by now).
+            // and a built-in handler may keep nothing, drop an oversized entry
+            // (its `set()` has stored it, or not, by now) or have applied a
+            // revalidation of its tags since the fill began.
             if (
               revalidateSeconds !== 0 &&
               effectiveLife.expire !== 0 &&
-              holdsCacheEntry(handler, cacheValue.data.url, cacheValue) !== false
+              holdsCacheEntry(
+                handler,
+                cacheValue.data.url,
+                cacheValue,
+                handlerRevalidations,
+                softTags,
+              ) !== false
             ) {
               recordRequestFill?.(
                 cacheValue.data.url,

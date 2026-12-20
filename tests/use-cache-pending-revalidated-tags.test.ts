@@ -26,7 +26,12 @@ import {
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
-import { cacheTag, revalidatePath, updateTag } from "../packages/vinext/src/shims/cache.js";
+import {
+  cacheLife,
+  cacheTag,
+  revalidatePath,
+  updateTag,
+} from "../packages/vinext/src/shims/cache.js";
 import { setCurrentFetchSoftTags } from "../packages/vinext/src/shims/fetch-cache.js";
 import { setHeadersAccessPhase } from "../packages/vinext/src/shims/headers.js";
 import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
@@ -212,6 +217,59 @@ describe('"use cache" after a tag revalidated in the same request', () => {
 
     expect(reads).toEqual(["memory-2", "memory-2"]);
     expect(runs).toBe(2);
+  });
+
+  it("keeps no fill the built-in memory handler has since expired", async () => {
+    setDataCacheHandler(new MemoryCacheHandler());
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("expiring-memory-tag");
+        cacheLife({ revalidate: 1, expire: 2 });
+        return `expiring-${++runs}`;
+      },
+      "test:pending-revalidated-tags:expiring-memory",
+      "remote",
+    );
+
+    const reads = await inServerAction(async () => {
+      updateTag("expiring-memory-tag");
+      const first = await cached();
+      // Past the entry's expire time, which the handler no longer serves fresh.
+      tick(3_000);
+      return [first, await cached()];
+    });
+
+    expect(reads).toEqual(["expiring-1", "expiring-2"]);
+    expect(runs).toBe(2);
+  });
+
+  it("keeps no fill whose tag another request revalidated in the built-in memory handler", async () => {
+    const handler = new MemoryCacheHandler();
+    setDataCacheHandler(handler);
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("concurrent-memory-tag");
+        return `concurrent-${++runs}`;
+      },
+      "test:pending-revalidated-tags:concurrent-memory",
+      "remote",
+    );
+
+    const reads = await inServerAction(async () => {
+      // An unrelated revalidation is enough for this request to keep its fills.
+      updateTag("unrelated-tag");
+      const first = await cached();
+      const second = await cached();
+      tick();
+      // Another request revalidates the entry's tag after the fill.
+      await handler.revalidateTag("concurrent-memory-tag");
+      tick();
+      return [first, second, await cached()];
+    });
+
+    expect(reads).toEqual(["concurrent-1", "concurrent-1", "concurrent-2"]);
   });
 
   it("orders a revalidation after a fill on a frozen clock", async () => {

@@ -49,6 +49,11 @@ type RequestCacheFill = {
   tags: readonly string[];
   /** The request's order when the fill began. */
   seq: number;
+  /**
+   * A built-in handler's revalidation count when the fill began
+   * (`cacheHandlerRevalidationCount`).
+   */
+  handlerRevalidations: number | undefined;
 };
 
 type RequestCacheFills = {
@@ -259,16 +264,16 @@ function getOwnRequestCacheState(): CacheState | undefined {
  *
  * @internal
  */
-export function _beginRequestCacheFill():
-  | ((key: string, entry: CacheHandlerValue, tags: readonly string[]) => void)
-  | undefined {
+export function _beginRequestCacheFill(
+  handlerRevalidations: number | undefined,
+): ((key: string, entry: CacheHandlerValue, tags: readonly string[]) => void) | undefined {
   const state = getOwnRequestCacheState();
   if (!state) return undefined;
   const { pendingRevalidatedTags, requestCacheFills } = state;
   const seq = requestCacheFills.seq;
   return (key, entry, tags) => {
     if (pendingRevalidatedTags.size === 0) return;
-    requestCacheFills.fills.set(key, { entry, tags, seq });
+    requestCacheFills.fills.set(key, { entry, tags, seq, handlerRevalidations });
   };
 }
 
@@ -281,7 +286,7 @@ export function _beginRequestCacheFill():
 export function _getRequestCacheFill(
   key: string,
   softTags: readonly string[],
-): CacheHandlerValue | undefined {
+): Pick<RequestCacheFill, "entry" | "handlerRevalidations"> | undefined {
   const state = getOwnRequestCacheState();
   const fill = state?.requestCacheFills.fills.get(key);
   if (!state || !fill) return undefined;
@@ -291,7 +296,7 @@ export function _getRequestCacheFill(
     state.requestCacheFills.fills.delete(key);
     return undefined;
   }
-  return fill.entry;
+  return fill;
 }
 
 /**

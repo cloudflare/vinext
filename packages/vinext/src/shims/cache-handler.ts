@@ -298,12 +298,31 @@ export function hasPrerenderedPagesReader(): boolean {
 
 /** A built-in handler's check that it still holds a value it was given. */
 const HOLDS_ENTRY = Symbol.for("vinext.cacheHandlerHoldsEntry");
+/** A built-in handler's count of the tag revalidations it has applied. */
+const REVALIDATION_COUNT = Symbol.for("vinext.cacheHandlerRevalidationCount");
 
 /**
- * Whether `handler` still holds `value` under `key`, whatever its tags say:
- * `false` for a handler that keeps nothing (the no-op handler, a memory handler
- * sized zero) or a memory handler that dropped or evicted it, and `undefined`
- * for a handler that can't tell, such as a remote adapter.
+ * How many tag revalidations a built-in handler has applied so far, to order a
+ * fill that begins now after them (`holdsCacheEntry`), or `undefined` for a
+ * handler that doesn't count them, such as a remote adapter.
+ *
+ * @internal
+ */
+export function cacheHandlerRevalidationCount(handler: CacheHandler): number | undefined {
+  const count = (handler as Partial<Record<typeof REVALIDATION_COUNT, unknown>>)[
+    REVALIDATION_COUNT
+  ];
+  return typeof count === "function" ? Number(count.call(handler)) : undefined;
+}
+
+/**
+ * Whether `handler` still holds `value` under `key` as a fresh entry, counting
+ * only the tag revalidations it applied after the fill that stored it began
+ * (after `since`, from `cacheHandlerRevalidationCount`). Those before are
+ * ordered before the fill, even when the clock gave them its date. `false` for
+ * a handler that keeps nothing (the no-op handler, a memory handler sized
+ * zero), a memory handler that dropped, evicted, expired or invalidated it,
+ * and `undefined` for a handler that can't tell, such as a remote adapter.
  *
  * @internal
  */
@@ -311,10 +330,14 @@ export function holdsCacheEntry(
   handler: CacheHandler,
   key: string,
   value: IncrementalCacheValue,
+  since: number | undefined,
+  softTags: readonly string[],
 ): boolean | undefined {
   if (isolateLocalStorage(handler) === "none") return false;
   const holds = (handler as Partial<Record<typeof HOLDS_ENTRY, unknown>>)[HOLDS_ENTRY];
-  return typeof holds === "function" ? Boolean(holds.call(handler, key, value)) : undefined;
+  return typeof holds === "function"
+    ? Boolean(holds.call(handler, key, value, since ?? 0, softTags))
+    : undefined;
 }
 
 /** Whether `handler` is the built-in memory handler, from any module instance. */
@@ -349,6 +372,9 @@ export class MemoryCacheHandler implements CacheHandler {
   readonly [MEMORY_CACHE_HANDLER_BRAND] = true;
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
+  /** The tag revalidations applied so far, and each tag's latest among them. */
+  private revalidationCount = 0;
+  private tagRevalidationOrder = new Map<string, number>();
   private readonly maxMemoryCacheSize: number;
   private currentMemoryCacheSize = 0;
 
@@ -359,9 +385,36 @@ export class MemoryCacheHandler implements CacheHandler {
     this[ISOLATE_LOCAL_HANDLER] = this.maxMemoryCacheSize === 0 ? "none" : "memory";
   }
 
-  /** See `holdsCacheEntry`. Doesn't count as a read for eviction. */
-  [HOLDS_ENTRY](key: string, value: IncrementalCacheValue): boolean {
-    return this.store.get(key)?.value === value;
+  /** See `cacheHandlerRevalidationCount`. */
+  [REVALIDATION_COUNT](): number {
+    return this.revalidationCount;
+  }
+
+  /**
+   * See `holdsCacheEntry`. Like `readEntry`, but a tag revalidated before
+   * `since` doesn't count, and an entry `readEntry` would serve stale or not at
+   * all isn't held, so the read goes through `get()`. Doesn't count as a read
+   * for eviction.
+   */
+  [HOLDS_ENTRY](
+    key: string,
+    value: IncrementalCacheValue,
+    since: number,
+    softTags: readonly string[],
+  ): boolean {
+    const entry = this.store.get(key);
+    if (!entry || entry.value !== value) return false;
+    const now = Date.now();
+    if (
+      (entry.revalidateAt !== null && now > entry.revalidateAt) ||
+      (entry.expireAt !== null && now > entry.expireAt)
+    ) {
+      return false;
+    }
+    const isInvalidatedSince = (tag: string) =>
+      (this.tagRevalidationOrder.get(tag) ?? 0) > since &&
+      (this.isTagExpired(tag, entry.lastModified, now) || this.isTagStale(tag, entry.lastModified));
+    return !entry.tags.some(isInvalidatedSince) && !softTags.some(isInvalidatedSince);
   }
 
   // Like Next.js's memory caches, the key counts too: "use cache" keys carry the
@@ -604,7 +657,9 @@ export class MemoryCacheHandler implements CacheHandler {
     // Invalidation is lazy, so a marker is the only thing keeping older
     // entries from being served. Like Next.js's tags manifest, markers are
     // never evicted: dropping one would revive every older entry it covers.
+    this.revalidationCount += 1;
     for (const tag of tagList) {
+      this.tagRevalidationOrder.set(tag, this.revalidationCount);
       const existing = this.tagsManifest.get(tag) ?? {};
       if (durations) {
         // A cacheLife profile serves older entries stale while they
