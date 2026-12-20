@@ -9,6 +9,7 @@ import {
 } from "./cache-control.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import { NEXTJS_CACHE_HEADER, VINEXT_CACHE_HEADER } from "./headers.js";
+import { CACHEABILITY_RENDER_ERROR_REASON } from "./cacheability-manifest.js";
 import {
   createEmptyAppPageRenderObservationState,
   type AppPageRenderObservationState,
@@ -340,7 +341,7 @@ function finalizeEvaluatedAppPageResponse(
       ineligible = {
         cacheable: false,
         classificationFailure: true,
-        reason: "render reported an error",
+        reason: CACHEABILITY_RENDER_ERROR_REASON,
       };
     } else if (usedDynamicApi) {
       ineligible = {
