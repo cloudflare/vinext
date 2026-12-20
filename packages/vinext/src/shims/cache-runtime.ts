@@ -900,9 +900,19 @@ type SharedCacheFill = {
 class SharedCacheFillRejection {
   constructor(
     readonly error: unknown,
-    readonly cacheControl: CacheControlMetadata | undefined,
+    readonly metadata: SharedCacheFillFailure,
   ) {}
 }
+
+/** What a joiner of a failed fill needs to fail as the leader did. */
+type SharedCacheFillFailure = {
+  /** The key the failed entry resolved to, with the root params it read. */
+  cacheKey: string;
+  /** The life the leader's function resolved, when it settled. */
+  cacheControl?: CacheControlMetadata;
+  /** Whether the function itself rejected, which a short-stale render leaves out. */
+  rejected: boolean;
+};
 
 const _PENDING_CACHE_FILLS_KEY = Symbol.for("vinext.cacheRuntime.pendingCacheFills");
 
@@ -931,7 +941,7 @@ type CacheFillLeader = {
    * Fail the fill with the leader's error and the life its function resolved,
    * so its joiners fail with it too.
    */
-  fail: (error: unknown, cacheControl?: CacheControlMetadata) => void;
+  fail: (error: unknown, metadata: SharedCacheFillFailure) => void;
   /**
    * Also register the fill under `key`: the root-param-specific key, once the
    * fill shows which root params it read. A request that computes that key
@@ -947,7 +957,7 @@ function leadCacheFill(key: string): CacheFillLeader {
   let fail!: CacheFillLeader["fail"];
   const settled = new Promise<SharedCacheFill | null>((resolve, reject) => {
     settle = resolve;
-    fail = (error, cacheControl) => reject(new SharedCacheFillRejection(error, cacheControl));
+    fail = (error, metadata) => reject(new SharedCacheFillRejection(error, metadata));
   });
   // A joiner may await this from another request, which in workerd needs the
   // leader's request kept alive and the promise tagged with it.
@@ -1316,7 +1326,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           if (!rootParams) break;
           const rootParamsCacheKey =
             coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, fillRootParamNames);
-          if (rootParamsCacheKey !== cacheKey) {
+          // A failed entry is shared under the key it resolved to: a joiner
+          // with the same root params fails with it, as in Next.js, and one
+          // with other root params retries under its own key.
+          if (rootParamsCacheKey !== (rejection ? rejection.metadata.cacheKey : cacheKey)) {
             cacheKey = rootParamsCacheKey;
             continue;
           }
@@ -1324,13 +1337,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         if (rejection) {
           // The joiner applies the failed entry's life as the leader does
           // (`runCachedFunctionWithContext`, `excludeUnprefetchableRejection`),
-          // with the claim a hit makes, nested-dynamic marker included.
-          const { cacheControl } = rejection;
+          // with the claim a hit makes, nested-dynamic marker included. Only a
+          // rejection of the function itself is left out of a short-stale render.
+          const { cacheControl, rejected } = rejection.metadata;
           if (cacheControl) {
             if (!(excludesShortStale && isOmittedFromRender(cacheControl.stale))) {
               recordRequestScopedCacheControl(cacheControl);
             }
-            if (excludesShortStale && isUnprefetchableInRender(cacheControl.stale)) {
+            if (rejected && excludesShortStale && isUnprefetchableInRender(cacheControl.stale)) {
               markDynamicUsage();
               const suspended =
                 createPprFallbackShellSuspensePromise<TResult>('dynamic "use cache"');
@@ -1441,32 +1455,48 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
         const run = (onRejected?: (life: CacheLifeConfig) => void) => {
-          let rejectedCacheControl: CacheControlMetadata | undefined;
+          let rejected = false;
+          let settledCacheControl: CacheControlMetadata | undefined;
+          let settledRootParamNames: ReadonlySet<string> | undefined;
           const running = runCachedFunctionWithContext(
             callFn,
             callArgs,
             cacheVariant,
             (value) => serializeCacheResult(value, rsc),
-            (life, ctx) => {
+            (life) => {
+              rejected = true;
+              onRejected?.(life);
+            },
+            devPrivateRequest ?? undefined,
+            (life, settledCtx) => {
               // Like Next.js, whose failed entry keeps the root params it read,
               // a joiner selects its key from them before it fails.
-              if (ctx.readRootParamNames && ctx.readRootParamNames.size > 0) {
-                addKnownRootParamNames(id, ctx.readRootParamNames);
-              }
-              rejectedCacheControl = {
+              settledRootParamNames =
+                settledCtx.readRootParamNames && settledCtx.readRootParamNames.size > 0
+                  ? addKnownRootParamNames(id, settledCtx.readRootParamNames)
+                  : knownRootParamsByFunctionId.get(id);
+              settledCacheControl = {
                 revalidate: life.revalidate ?? cacheLifeProfiles.default.revalidate ?? 900,
                 expire: life.expire,
                 stale: life.stale,
               };
-              onRejected?.(life);
             },
-            devPrivateRequest ?? undefined,
           );
           // Like Next.js, the joiners of a failed fill fail with the leader's
-          // error and its life, even when the leader's own render suspends on
-          // it instead.
+          // error and its metadata, even when the leader's own render suspends
+          // on it instead, and when a check after the function settled failed.
           if (propagate && fillLeader) {
-            running.catch((error: unknown) => fillLeader.fail(error, rejectedCacheControl));
+            running.catch((error: unknown) =>
+              fillLeader.fail(error, {
+                cacheKey:
+                  settledRootParamNames && settledRootParamNames.size > 0 && rootParams
+                    ? coarseCacheKey +
+                      computeRootParamsCacheKeySuffix(rootParams, settledRootParamNames)
+                    : cacheKey,
+                cacheControl: settledCacheControl,
+                rejected,
+              }),
+            );
           }
           return running;
         };
@@ -1727,7 +1757,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
       const generation = generate(true, existing?.cacheState ? existing : undefined);
       // Like Next.js, the joiners of a failed fill fail with the leader's error.
-      if (fillLeader) generation.catch((error: unknown) => fillLeader.fail(error));
+      if (fillLeader) {
+        generation.catch((error: unknown) => fillLeader.fail(error, { cacheKey, rejected: false }));
+      }
       return generation;
     }, cacheVariant);
   };
@@ -1984,13 +2016,15 @@ async function runCachedFunctionWithContext<
     result: PromiseLike<Awaited<ReturnType<T>>>,
     context: CacheContext,
   ) => Promise<TCollected>,
-  /**
-   * Called with the resolved life and the scope's context when `fn` rejects,
-   * before the rejection propagates.
-   */
-  onRejected?: (life: CacheLifeConfig, ctx: CacheContext) => void,
+  /** Called with the resolved life when `fn` rejects, before the rejection propagates. */
+  onRejected?: (life: CacheLifeConfig) => void,
   // A private scope's request headers and cookies, when the caller already took them.
   privateRequest?: ReturnType<typeof getRequestHeadersAndCookies>,
+  /**
+   * Called with the resolved life and the scope's context once `fn` settles,
+   * before any check that can still fail the call.
+   */
+  onSettled?: (life: CacheLifeConfig, ctx: CacheContext) => void,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
   const parentCtx = cacheContextStorage.getStore();
 
@@ -2097,7 +2131,8 @@ async function runCachedFunctionWithContext<
     ) {
       parentCtx.dynamicNestedCacheError ??= eagerError;
     }
-    if (rejected) onRejected?.(effectiveLife, ctx);
+    onSettled?.(effectiveLife, ctx);
+    if (rejected) onRejected?.(effectiveLife);
   }
 
   if (ctx.invalidDynamicUsageError) {

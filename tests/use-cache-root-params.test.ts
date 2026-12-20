@@ -76,7 +76,7 @@ describe('"use cache" root-param entry generation', () => {
 
   // Next.js keeps a failed shared entry's root params, so a concurrent request
   // with other root params retries under its own key instead of failing with
-  // the leader's error.
+  // the leader's error, and one with the same root params shares the failure.
   it("retries a failed shared fill under the joiner's own root params", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
@@ -99,11 +99,13 @@ describe('"use cache" root-param entry generation', () => {
       );
 
     const en = request("en");
+    const sameRoot = request("en");
     const fr = request("fr");
     await new Promise((resolve) => setTimeout(resolve, 10));
     release();
 
     await expect(en).rejects.toThrow("failed:en");
+    await expect(sameRoot).rejects.toThrow("failed:en");
     await expect(fr).rejects.toThrow("failed:fr");
     expect(runs).toEqual(["en", "fr"]);
   });

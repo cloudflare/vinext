@@ -10663,6 +10663,55 @@ describe('"use cache" runtime', () => {
     });
   });
 
+  // The nested-dynamic check runs once the middle cache's function has
+  // settled; a shared failure from it still carries the life it resolved.
+  it("throws nested-dynamic error for an outer cache that joins a fill failing the nested-dynamic check (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+        await import("../packages/vinext/src/shims/cache.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let middleCalls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 0 });
+        return "inner";
+      }, "test:nested-shared-validation-inner");
+      // No explicit cacheLife: it fails the nested-dynamic check.
+      const middleCached = registerCachedFunction(async () => {
+        middleCalls++;
+        await gate;
+        return innerCached();
+      }, "test:nested-shared-validation-middle");
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        try {
+          return await middleCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-validation-outer");
+
+      const settle = (promise: Promise<unknown>) =>
+        promise.then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+      const leader = settle(outerCached("leader"));
+      const joiner = settle(outerCached("joiner"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      for (const thrown of await Promise.all([leader, joiner])) {
+        expect(thrown).toBeDefined();
+        expect((thrown!.cause as Error).name).toContain("Nested dynamic");
+      }
+      expect(middleCalls).toBe(1);
+    });
+  });
+
   it("does not throw outside prerender/dev even with a nested dynamic inner cache", async () => {
     // Verifies the prerender gate: in production runtime SSR (no
     // VINEXT_PRERENDER, NODE_ENV !== "development"), nesting a dynamic
