@@ -4106,6 +4106,23 @@ describe("App Router Production server (startProdServer)", () => {
     expect(await formAction.text()).toBe(body);
   });
 
+  // Next.js' getActionModIdOrError() runs before a non-multipart fetch body is
+  // read, so a stale action answers 409 rather than the body-size error. In a
+  // build, the action-owner manifest settles that before the body limit.
+  it("rejects a stale non-multipart fetch action with 409 before its body limit", async () => {
+    const res = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Next-Action": "0123456789ab#missingAction",
+      },
+      body: `"${"x".repeat(2 * 1024 * 1024)}"`,
+    });
+    expect(res.status).toBe(409);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(await res.text()).toBe("Server Action unavailable.");
+  });
+
   it("rejects an MPA form POST that carries no Server Action with 400", async () => {
     const form = new FormData();
     form.append("test", "value");

@@ -602,6 +602,42 @@ describe("app server action execution helpers", () => {
     expect(decodeAction).not.toHaveBeenCalled();
   });
 
+  // plugin-rsc's dev ids are Vite module URLs, and React writes the descriptor
+  // with JSON.stringify(), so an id can hold JSON escapes. The id React decodes
+  // is the parsed one, including when a descriptor repeats its "id" key.
+  it.each([
+    {
+      name: "an escaped quote in a dev id",
+      descriptor: JSON.stringify({ id: '/app/a"b.ts#submit', bound: null }),
+      actionId: '/app/a"b.ts#submit',
+    },
+    {
+      name: "a repeated id key",
+      descriptor: '{"id":"0123456789ab#first","id":"0123456789ab#second","bound":null}',
+      actionId: "0123456789ab#second",
+    },
+  ])("reads the bound action id React decodes, with $name", async ({ descriptor, actionId }) => {
+    const body = new FormData();
+    body.set("$ACTION_REF_1", "");
+    body.set("$ACTION_1:0", descriptor);
+    const decodeAction = vi.fn();
+    const forwardAction = vi.fn(async () => new Response("forwarded"));
+
+    const response = requireProgressiveActionResponse(
+      await handleProgressiveServerActionRequest(
+        createOptions({
+          decodeAction,
+          forwardAction,
+          readFormDataWithLimit: async () => body,
+        }),
+      ),
+    );
+
+    expect(await response.text()).toBe("forwarded");
+    expect(forwardAction).toHaveBeenCalledWith(actionId);
+    expect(decodeAction).not.toHaveBeenCalled();
+  });
+
   it("rejects outlined action metadata before decoding its module", async () => {
     const body = new FormData();
     body.set("$ACTION_REF_1", "");
@@ -695,6 +731,14 @@ describe("app server action execution helpers", () => {
       fields: [
         ["$ACTION_REF_1", ""],
         ["$ACTION_1:0", '{"bound":null,"id":"0123456789ab#test"}'],
+      ],
+      status: 400,
+    },
+    {
+      name: "a bound descriptor that is not JSON",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", '{"id":"0123456789ab#test"'],
       ],
       status: 400,
     },

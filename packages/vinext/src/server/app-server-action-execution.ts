@@ -316,16 +316,24 @@ export type HandleProgressiveServerActionRequestOptions = {
  * React, which resolves their references through the route-scoped manifest.
  *
  * Like Next.js' isInvalidStringActionDescriptor(), the descriptor must start
- * with the literal `{"id":"` React writes, and the id runs to the next quote.
+ * with the literal `{"id":"` React writes. The id is then read as JSON rather
+ * than up to the next quote: plugin-rsc's dev ids are Vite module URLs, which
+ * React's JSON serialization may escape.
  */
 function readBoundProgressiveActionId(body: FormData, referencePrefix: string): string | null {
   const descriptors = body.getAll(`$ACTION_${referencePrefix}:0`);
   if (descriptors.length !== 1 || typeof descriptors[0] !== "string") return null;
   const descriptor = descriptors[0];
-  const idPrefix = '{"id":"';
-  if (!descriptor.startsWith(idPrefix)) return null;
-  const idEnd = descriptor.indexOf('"', idPrefix.length);
-  return idEnd === -1 ? null : descriptor.slice(idPrefix.length, idEnd);
+  if (!descriptor.startsWith('{"id":"')) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(descriptor);
+  } catch {
+    return null;
+  }
+  const actionId =
+    typeof parsed === "object" && parsed !== null ? Reflect.get(parsed, "id") : undefined;
+  return typeof actionId === "string" ? actionId : null;
 }
 
 /**
