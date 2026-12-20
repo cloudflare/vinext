@@ -38,13 +38,15 @@ export type ForegroundFetchRefresh = {
   deadline: number;
   /** Set once a later refresh replaces it; it then starts no cache write. */
   superseded: boolean;
-  /** Set once it has its response or failed; later reads no longer join it. */
+  /** Set once its first cache write settles, or it failed; later reads no longer join it. */
   settled: boolean;
   /** Cache writes of the refreshes it replaced that it stores its value after. */
   previousWrites?: Promise<void>;
+  /** The refresh it replaced, whose rewrite it drops once it has stored its value. */
+  replaced?: ForegroundFetchRefresh;
   /** Its cache writes, once started. */
   writes?: Promise<void>;
-  /** Stores its value again; dropped once it is done or a later refresh replaces it. */
+  /** Stores its value again; dropped once it is done or a later refresh stores its value. */
   rewrite?: () => Promise<void>;
 };
 

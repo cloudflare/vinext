@@ -1019,6 +1019,7 @@ async function buildFetchCacheValue(
   };
 }
 
+/** Stores a fetch response; resolves `false` when the response isn't cacheable. */
 async function writeFetchCacheResponse(
   handler: CacheHandler,
   cacheKey: string,
@@ -1026,9 +1027,9 @@ async function writeFetchCacheResponse(
   tags: string[],
   revalidateSeconds: number,
   options?: { cloneForReturn?: boolean; staleEntry?: CacheHandlerValue },
-): Promise<void> {
+): Promise<boolean> {
   const cacheValue = await buildFetchCacheValue(response, tags, revalidateSeconds, options);
-  if (!cacheValue) return;
+  if (!cacheValue) return false;
 
   await handler.set(cacheKey, cacheValue, {
     fetchCache: true,
@@ -1037,6 +1038,7 @@ async function writeFetchCacheResponse(
     // The stale entry this write refreshes, so a handler can tell a refresh from a write.
     ...(options?.staleEntry ? { staleEntry: options.staleEntry } : {}),
   });
+  return true;
 }
 
 async function lowerFetchCacheRevalidateIfNeeded(
@@ -1428,7 +1430,7 @@ export function refreshStaleFetchInForeground(
   pendingRefreshes: Map<string, ForegroundFetchRefresh>,
   cacheKey: string,
   fetchFresh: () => Promise<Response>,
-  write: (fresh: Response) => Promise<void>,
+  write: (fresh: Response) => Promise<boolean>,
 ): Promise<Response> {
   // Buffering waits for the whole body, so a streaming or hung origin response
   // would hold the slot forever. Like `pendingRefetches`, later reads start
@@ -1440,20 +1442,24 @@ export function refreshStaleFetchInForeground(
   if (replaced && !replaced.settled && now < replaced.deadline) {
     return replaced.promise.then(responseFromBuffer);
   }
-  // The replaced refresh starts no write after this and drops the rewrite it
-  // still has pending, so it can't overwrite this one's newer value. A write it,
-  // or a refresh it replaced, already started can still land after this one's
-  // (CacheHandler.set is asynchronous), so this one stores its value again
-  // once those settle.
+  // The replaced refresh starts no write after this, so it can't overwrite this
+  // one's newer value. A write it, or a refresh it replaced, already started can
+  // still land after this one's (CacheHandler.set is asynchronous), so this one
+  // stores its value again once those settle. Their own pending rewrites stay
+  // until this one has stored a value: if it fails or isn't cacheable, they
+  // still put their newer value back over an older write.
   const previousWrites = replaced ? (replaced.writes ?? replaced.previousWrites) : undefined;
-  if (replaced) {
-    replaced.superseded = true;
-    replaced.rewrite = undefined;
-  }
+  if (replaced) replaced.superseded = true;
 
   const ctx = getRequestExecutionContext();
   const release = () => {
     if (pendingRefreshes.get(cacheKey) === entry) pendingRefreshes.delete(cacheKey);
+  };
+  // Once this one's value is stored, the refreshes it replaced drop their
+  // rewrites, which would put an older value back.
+  const dropReplacedRewrites = () => {
+    for (let older = entry.replaced; older; older = older.replaced) older.rewrite = undefined;
+    entry.replaced = undefined;
   };
   let rewriting = false;
   const fresh = fetchFresh()
@@ -1465,26 +1471,33 @@ export function refreshStaleFetchInForeground(
       const [response, copy] = cloneDedupeResponse(origin);
       return { response, copy };
     });
-  const refresh = fresh
-    .then(async ({ response, copy }) => {
-      // The origin response's own metadata, which a clone (such as a
-      // memoized fetch's) may not carry.
-      const buffered = {
-        ...(await bufferFetchResponse(copy)),
-        redirected: response.redirected,
-        url: response.url,
-      };
+  // Joining readers get the buffered copy as soon as it has the whole body;
+  // none of them waits for the cache write.
+  const buffered = fresh.then(async ({ response, copy }): Promise<BufferedFetchResponse> => ({
+    ...(await bufferFetchResponse(copy)),
+    // The origin response's own metadata, which a clone (such as a
+    // memoized fetch's) may not carry.
+    redirected: response.redirected,
+    url: response.url,
+  }));
+  const stored = buffered
+    .then(async (value) => {
       // A refresh that replaced this one stores the newer value.
-      if (entry.superseded) return buffered;
+      if (entry.superseded) return;
       // A failed write keeps the fresh response rather than fetching again.
       const store = () =>
-        write(responseFromBuffer(buffered)).catch((err) => {
-          console.error("[vinext] fetch cache write error:", err);
-        });
+        write(responseFromBuffer(value)).then(
+          (cached) => {
+            if (cached) dropReplacedRewrites();
+          },
+          (err) => {
+            console.error("[vinext] fetch cache write error:", err);
+          },
+        );
       const written = store();
       if (previousWrites) {
-        // The rewrite, unless a newer refresh replaces this one first and
-        // does it instead.
+        // The rewrite, unless a newer refresh that replaced this one has
+        // stored its value by then.
         rewriting = true;
         entry.rewrite = store;
         entry.writes = shareIsolatePromise(
@@ -1502,19 +1515,21 @@ export function refreshStaleFetchInForeground(
         entry.writes = tagPromiseWithRequest(written);
       }
       await written;
-      return buffered;
     })
+    // Its readers handle a failed refresh.
+    .catch(_noop)
     .finally(() => {
       // Later reads stop joining it. With a rewrite pending it stays in the
       // map until that settles, so a later refresh still finds and replaces it.
       entry.settled = true;
       if (!rewriting) release();
     });
-  // With no request scope the map is the isolate's, and other requests await
-  // the refresh, so it carries this request's tag (see isolate-shared-promise.ts).
   // The request's waitUntil keeps the cache write, which no reader waits for,
   // alive.
-  const shared = shareIsolatePromise(refresh, ctx);
+  void shareIsolatePromise(stored, ctx);
+  // With no request scope the map is the isolate's, and other requests await
+  // the refresh, so it carries this request's tag (see isolate-shared-promise.ts).
+  const shared = tagPromiseWithRequest(buffered);
   // Its readers handle a rejection.
   shared.catch(_noop);
   const entry: ForegroundFetchRefresh = {
@@ -1523,6 +1538,7 @@ export function refreshStaleFetchInForeground(
     superseded: false,
     settled: false,
     previousWrites,
+    replaced,
   };
   pendingRefreshes.set(cacheKey, entry);
   return fresh.then(({ response }) => response);
