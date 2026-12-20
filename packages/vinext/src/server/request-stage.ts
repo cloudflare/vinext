@@ -17,6 +17,8 @@ const loadRequestStage = /* @__PURE__ */ memoizeProductionImport(
  * @param ctx - The calling request's execution context, when it is not
  *   installed with `runWithExecutionContext()`: the first load is shared by
  *   every request in the isolate and must keep its request alive on workerd.
+ *   On workerd, a call with no context (none given, none in scope) imports
+ *   the stage afresh instead of sharing an import nothing holds.
  */
 export function loadVinextRequestStage<Env = unknown, Context = unknown>(
   ctx?: Partial<Pick<ExecutionContextLike, "waitUntil">> | null,

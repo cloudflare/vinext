@@ -55,6 +55,16 @@ export function tagPromiseWithRequest<T>(promise: Promise<T>): Promise<T> {
 }
 
 /**
+ * The context `shareIsolatePromise()` registers with: `ctx` when it has a
+ * `waitUntil()`, otherwise the one in scope.
+ */
+export function sharingContext(
+  ctx?: Partial<Pick<ExecutionContextLike, "waitUntil">> | null,
+): Partial<Pick<ExecutionContextLike, "waitUntil">> | null {
+  return typeof ctx?.waitUntil === "function" ? ctx : getRequestExecutionContext();
+}
+
+/**
  * Register `promise` with the creating request's `waitUntil()` and return a
  * promise that follows it, tagged with the creating request (see
  * `tagPromiseWithRequest`). Memoize the returned promise, not `promise`.
@@ -66,8 +76,7 @@ export function shareIsolatePromise<T>(
   promise: Promise<T>,
   ctx?: Partial<Pick<ExecutionContextLike, "waitUntil">> | null,
 ): Promise<T> {
-  const context = typeof ctx?.waitUntil === "function" ? ctx : getRequestExecutionContext();
-  context?.waitUntil?.(promise.then(ignore, ignore));
+  sharingContext(ctx)?.waitUntil?.(promise.then(ignore, ignore));
   return tagPromiseWithRequest(promise);
 }
 
