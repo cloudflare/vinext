@@ -2872,6 +2872,12 @@ describe("App Router integration", () => {
     it.each([
       { idType: "malformed", actionId: malformedActionId, status: 400 },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      // The module exists, but doesn't export the named action.
+      {
+        idType: "missing-export",
+        actionId: "/app/actions/actions.ts#missingAction",
+        status: 409,
+      },
     ])("rejects a bound MPA action with a $idType id", async ({ actionId, status }) => {
       const form = new FormData();
       form.append("$ACTION_REF_1", "");

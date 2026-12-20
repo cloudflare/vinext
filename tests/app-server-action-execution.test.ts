@@ -697,6 +697,44 @@ describe("app server action execution helpers", () => {
     }
   });
 
+  // Like Next.js' areAllActionIdsValid(), a bound action whose module lacks the
+  // export is unavailable (409). Dev checks it once React has decoded the
+  // descriptor, resolved the id and failed to bind the missing export.
+  it("rejects an unavailable bound action once React has decoded its descriptor", async () => {
+    const body = new FormData();
+    body.set("$ACTION_REF_1", "");
+    body.set("$ACTION_1:0", JSON.stringify({ id: "/app/actions.ts#missing", bound: "$@1" }));
+    body.set("$ACTION_1:1", "[]");
+    const loadServerAction = vi.fn(async () => undefined);
+    const decodeAction = vi.fn(async (_body: FormData, serverManifest: object) => {
+      Reflect.get(serverManifest, "/app/actions.ts#missing");
+      throw new TypeError("Cannot read properties of undefined (reading 'bind')");
+    });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = requireProgressiveActionResponse(
+        await handleProgressiveServerActionRequest(
+          createOptions({
+            // plugin-rsc's dev manifest resolves any `<module>#<export>` id.
+            createServerManifest: () =>
+              new Proxy({}, { get: (_target, id) => ({ id, chunks: [], async: true }) }),
+            decodeAction,
+            forwardAction: async () => null,
+            loadServerAction,
+            readFormDataWithLimit: async () => body,
+          }),
+        ),
+      );
+
+      expect(response.status).toBe(409);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(loadServerAction).toHaveBeenCalledExactlyOnceWith("/app/actions.ts#missing");
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it("rejects an unavailable action field React would run before decoding", async () => {
     const body = new FormData();
     body.set("$ACTION_ID_/app/actions.ts#$$hoist_0_missing", "");

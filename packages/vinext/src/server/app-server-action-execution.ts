@@ -346,17 +346,23 @@ function readBoundProgressiveActionId(body: FormData, referencePrefix: string): 
  * carries it, so that module never loads. A denied lookup throws because React
  * retries a missing `module#a#b` as module `module#a` with export `b`, which
  * would reach a non-action export of an owned module.
+ *
+ * `onResolve` hears every id React resolves, which it does right before it
+ * imports that id's module.
  */
 function createRouteServerManifest(
   manifest: object,
   validateActionReferences: (actionIds: readonly string[]) => boolean,
+  onResolve?: (id: string) => void,
 ): object {
   return new Proxy(manifest, {
     get(target, id, receiver) {
       if (typeof id === "string" && !validateActionReferences([id])) {
         throw new Error(`Server reference "${id}" is not a Server Action of this route.`);
       }
-      return Reflect.get(target, id, receiver);
+      const entry = Reflect.get(target, id, receiver);
+      if (typeof id === "string" && entry) onResolve?.(id);
+      return entry;
     },
   });
 }
@@ -1322,8 +1328,8 @@ export async function handleProgressiveServerActionRequest(
       // Without an action-owner manifest (dev), the action React's
       // decodeAction() will run (the last field) is checked the way the fetch
       // path checks its id: by loading it. Earlier fields are left unloaded,
-      // as React leaves them, and so is a bound action, which React loads only
-      // once its descriptor decodes.
+      // as React leaves them. A bound action is checked after decoding below,
+      // as React loads it only once its descriptor decodes.
       const available = await isServerActionAvailable(directActionId, options.loadServerAction);
       if (!available) {
         return createActionNotFoundResponse(directActionId, {
@@ -1333,11 +1339,39 @@ export async function handleProgressiveServerActionRequest(
       }
     }
 
+    // Whether React resolved the bound action's id, which it does only once
+    // the descriptor has decoded, right before it imports the module.
+    let boundActionResolved = false;
     const serverManifest = createRouteServerManifest(
       options.createServerManifest(),
       options.validateActionReferences,
+      directActionIsBound
+        ? (id) => {
+            if (id === directActionId) boundActionResolved = true;
+          }
+        : undefined,
     );
-    const action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
+    let action: unknown;
+    try {
+      action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
+    } catch (error) {
+      // Dev checks a bound action only after React has decoded its
+      // descriptor and loaded it, so a malformed descriptor never imports a
+      // module. React fails to bind an export the module doesn't have, which
+      // Next.js' areAllActionIdsValid() answers as unavailable.
+      if (
+        boundActionResolved &&
+        directActionId !== null &&
+        options.loadServerAction &&
+        !(await isServerActionAvailable(directActionId, options.loadServerAction))
+      ) {
+        return createActionNotFoundResponse(directActionId, {
+          clearRequestContext: options.clearRequestContext,
+          getAndClearPendingCookies: options.getAndClearPendingCookies,
+        });
+      }
+      throw error;
+    }
     if (!isAppServerActionFunction(action)) {
       // A multipart POST to a *page* is always a server-action attempt; a body
       // that decodes to no action carries no action reference. Next.js'
