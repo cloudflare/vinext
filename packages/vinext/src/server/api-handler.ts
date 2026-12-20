@@ -43,6 +43,7 @@ import {
 } from "./pages-node-compat.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
+import { loopbackRequestHost } from "../utils/localhost-url.js";
 
 /**
  * Extend the Node.js request with Next.js-style helpers.
@@ -468,10 +469,18 @@ export async function handleApiRoute(
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,
       // `req.cookies`, etc. (Cf. NextRequestHint in next/src/server/web/adapter.ts.)
+      const edgeRequest = createEdgeApiRequest(
+        req,
+        res,
+        url,
+        params,
+        nextConfig?.requestPathname,
+      );
       const nextRequest = new NextRequest(
-        createEdgeApiRequest(req, res, url, params, nextConfig?.requestPathname),
+        edgeRequest,
         nextConfig
           ? {
+              requestHost: loopbackRequestHost(edgeRequest.url),
               nextConfig: {
                 basePath: nextConfig.basePath,
                 i18n: nextConfig.i18n ?? undefined,
