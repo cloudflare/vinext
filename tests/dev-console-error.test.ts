@@ -1,8 +1,12 @@
+import { createElement } from "react";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  captureErrorOwnerStack,
   createConsoleErrorDedupeKey,
   createConsoleErrorStack,
+  errorToString,
   formatConsoleArgs,
   getConsoleErrorValue,
   getStackIgnoringStrictMode,
@@ -144,6 +148,24 @@ describe("createConsoleErrorStack", () => {
     ).toBe(undefined);
   });
 
+  it("shows no stack when the error's stack has no frame", () => {
+    // V8's stack with Error.stackTraceLimit = 0: only its header.
+    expect(
+      createConsoleErrorStack({ name: "Error", message: "boom", stack: "Error: boom" }, null),
+    ).toBe(undefined);
+    // A header captured before the message changed, and no frame.
+    expect(
+      createConsoleErrorStack({ name: "Error", message: "new", stack: "Error: old" }, null),
+    ).toBe(undefined);
+    // React's owner stack still shows, under the current header.
+    expect(
+      createConsoleErrorStack(
+        { name: "Error", message: "boom", stack: "Error: boom" },
+        "\n    at Owner (http://localhost/app/owner.tsx:1:1)",
+      ),
+    ).toBe("Error: boom\n    at Owner (http://localhost/app/owner.tsx:1:1)");
+  });
+
   it("keeps only the frames of a stack captured before the message changed", () => {
     expect(
       createConsoleErrorStack(
@@ -187,31 +209,68 @@ describe("createConsoleErrorDedupeKey", () => {
       "    at updateFunctionComponent (http://localhost/react-dom.js:30:1)",
     );
     expect(getStackIgnoringStrictMode(mount)).toBe(getStackIgnoringStrictMode(update));
-    expect(createConsoleErrorDedupeKey({ name: "Error", message: "boom" }, mount, null)).toBe(
-      createConsoleErrorDedupeKey({ name: "Error", message: "boom" }, update, null),
+    expect(createConsoleErrorDedupeKey("Error: boom", mount, null)).toBe(
+      createConsoleErrorDedupeKey("Error: boom", update, null),
     );
   });
 
   it("keeps distinct messages, call sites and owner stacks apart", () => {
     const stack = renderStack("");
-    const key = createConsoleErrorDedupeKey({ name: "Error", message: "boom" }, stack, null);
-    expect(createConsoleErrorDedupeKey({ name: "Error", message: "other" }, stack, null)).not.toBe(
-      key,
-    );
+    const key = createConsoleErrorDedupeKey("Error: boom", stack, null);
+    expect(createConsoleErrorDedupeKey("Error: other", stack, null)).not.toBe(key);
     expect(
       createConsoleErrorDedupeKey(
-        { name: "Error", message: "boom" },
+        "Error: boom",
         stack.replace("page.tsx:4:11", "page.tsx:9:3"),
         null,
       ),
     ).not.toBe(key);
     expect(
       createConsoleErrorDedupeKey(
-        { name: "Error", message: "boom" },
+        "Error: boom",
         stack,
         "\n    at Layout (http://localhost/app/layout.tsx:3:1)",
       ),
     ).not.toBe(key);
+  });
+
+  it("compares an error's own toString(), as mergeErrorEvent compares '' + error", () => {
+    const stack = renderStack("");
+    const first = Object.assign(new Error("boom"), { stack, toString: () => "first" });
+    const second = Object.assign(new Error("boom"), { stack, toString: () => "second" });
+    expect(errorToString(first)).toBe("first");
+    expect(createConsoleErrorDedupeKey(errorToString(first), stack, null)).not.toBe(
+      createConsoleErrorDedupeKey(errorToString(second), stack, null),
+    );
+    expect(errorToString(new Error("boom"))).toBe("Error: boom");
+  });
+
+  it("falls back to the default header for a value whose toString() throws", () => {
+    const value = Object.assign(Object.create(null) as object, { name: "TypeError", message: "x" });
+    expect(errorToString(value as { name: string; message: string })).toBe("TypeError: x");
+  });
+});
+
+// Ported from Next.js's stitched-error.ts (setOwnerStackIfAvailable).
+describe("captureErrorOwnerStack", () => {
+  it("keeps the owner stack an error got during render for a later report outside it", () => {
+    const logged = new Error("boom");
+    let inRender: string | null = null;
+    function OwnerStackChild(): null {
+      inRender = captureErrorOwnerStack(logged);
+      return null;
+    }
+    function OwnerStackParent() {
+      return createElement(OwnerStackChild);
+    }
+    renderToString(createElement(OwnerStackParent));
+
+    expect(inRender).toContain("OwnerStackParent");
+    // Outside React's render captureOwnerStack() returns null; the captured
+    // stack isn't replaced by it.
+    expect(captureErrorOwnerStack(logged)).toBe(inRender);
+    expect(captureErrorOwnerStack(new Error("boom"))).toBe(null);
+    expect(captureErrorOwnerStack(null)).toBe(null);
   });
 });
 

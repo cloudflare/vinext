@@ -176,7 +176,7 @@ export function getConsoleErrorValue(args: readonly unknown[]): unknown {
 // React's owner stack (the components that rendered the one logging),
 // available in development builds of React 19 while React is rendering or
 // running an effect. Next.js appends it to the error's own stack.
-export function captureOwnerStack(): string | null {
+function captureOwnerStack(): string | null {
   const capture = (ReactModule as { captureOwnerStack?: () => string | null }).captureOwnerStack;
   if (typeof capture !== "function") return null;
   try {
@@ -188,12 +188,36 @@ export function captureOwnerStack(): string | null {
   }
 }
 
-// An error's `String(error)`, which also heads its V8 stack: Error.prototype.
+// Ported from Next.js's stitched-error.ts (setOwnerStackIfAvailable): the
+// owner stack each logged or thrown error got. A later report of the same
+// error made outside React's render, where captureOwnerStack() returns null,
+// keeps the one captured first, and a captured stack is never replaced by null.
+const ownerStacks = new WeakMap<object, string | null>();
+
+export function captureErrorOwnerStack(error: object | null): string | null {
+  const ownerStack = captureOwnerStack();
+  if (!error) return ownerStack;
+  if (ownerStack || !ownerStacks.has(error)) ownerStacks.set(error, ownerStack);
+  return ownerStacks.get(error) ?? null;
+}
+
+// The default `String(error)`, which also heads its V8 stack: Error.prototype.
 // toString leaves out the ": " when the name or the message is empty.
 function errorHeader(error: { name: string; message: string }): string {
   if (!error.message) return error.name;
   if (!error.name) return error.message;
   return `${error.name}: ${error.message}`;
+}
+
+// `String(error)`, as Next.js's mergeErrorEvent compares `'' + error`, so an error's own
+// toString() counts. A value whose toString() throws (an object without a
+// prototype) falls back to the default Error header.
+export function errorToString(error: ErrorLike): string {
+  try {
+    return String(error as unknown);
+  } catch {
+    return errorHeader({ name: String(error.name), message: String(error.message) });
+  }
 }
 
 // A V8 frame ("    at fn (file:1:2)") or a Firefox/Safari one ("fn@file:1:2").
@@ -222,8 +246,11 @@ export function createConsoleErrorStack(
       frames = firstFrame === -1 ? "" : `\n${lines.slice(firstFrame).join("\n")}`;
     }
   }
-  if (!frames && !ownerStack) return error.stack;
-  return `${firstLine}${frames.replace(/\n+$/, "")}${ownerStack ?? ""}`;
+  frames = frames.replace(/\n+$/, "");
+  // A stack with no frame (Error.stackTraceLimit = 0 leaves only its header)
+  // shows none, so its header line isn't read as a frame.
+  if (!frames && !ownerStack) return undefined;
+  return `${firstLine}${frames}${ownerStack ?? ""}`;
 }
 
 // Ported from Next.js's dev-overlay/shared.ts: React calls user code below a
@@ -237,18 +264,14 @@ export function getStackIgnoringStrictMode(stack: string | undefined): string | 
 }
 
 // What makes two reports the same issue, as in Next.js's
-// pushErrorFilterDuplicates: the same `String(error)`, the same stack
-// (ignoring the frames StrictMode changes) and the same owner stack.
+// pushErrorFilterDuplicates: the same `'' + error` (errorToString), the same
+// stack (ignoring the frames StrictMode changes) and the same owner stack.
 export function createConsoleErrorDedupeKey(
-  error: { name: string; message: string },
+  errorString: string,
   ownStack: string | undefined,
   ownerStack: string | null,
 ): string {
-  return JSON.stringify([
-    errorHeader(error),
-    getStackIgnoringStrictMode(ownStack) ?? null,
-    ownerStack,
-  ]);
+  return JSON.stringify([errorString, getStackIgnoringStrictMode(ownStack) ?? null, ownerStack]);
 }
 
 // React's replayed server logs format as "[ Server ] message"; the overlay

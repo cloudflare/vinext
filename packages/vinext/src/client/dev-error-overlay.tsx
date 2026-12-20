@@ -21,9 +21,10 @@ import {
   isValidNavigationSignalError,
 } from "../utils/navigation-signal.js";
 import {
-  captureOwnerStack,
+  captureErrorOwnerStack,
   createConsoleErrorDedupeKey,
   createConsoleErrorStack,
+  errorToString,
   formatConsoleArgs,
   getConsoleErrorValue,
   isError,
@@ -203,32 +204,33 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   // anything else as the formatted console message.
   let error: Error;
   let ownStack: string | undefined;
-  // Next.js's mergeErrorEvent compares the message with the "[ Server ] "
-  // prefix still on it, so the same text from two environments stays apart.
-  let keyMessage: string | undefined;
+  // The `'' + error` Next.js's mergeErrorEvent compares: a logged error's own
+  // string, else the message with the "[ Server ] " prefix still on it, so the
+  // same text from two environments stays apart.
+  let errorString: string;
   if (maybeError instanceof Error) {
     error = maybeError;
     ownStack = maybeError.stack;
+    errorString = errorToString(maybeError);
   } else if (isError(maybeError)) {
     error = new Error(String(maybeError.message));
     error.name = String(maybeError.name);
     ownStack = typeof maybeError.stack === "string" ? maybeError.stack : undefined;
+    errorString = errorToString(maybeError);
   } else {
-    keyMessage = formatConsoleArgs(args);
-    error = new Error(stripEnvironmentPrefix(keyMessage, environmentName));
+    const message = formatConsoleArgs(args);
+    error = new Error(stripEnvironmentPrefix(message, environmentName));
     ownStack = error.stack;
+    errorString = String(new Error(message));
   }
-  // React's owner is only set while console.error runs, so read it now.
-  const ownerStack = captureOwnerStack();
+  // React's owner is only set while console.error runs, so read it now. A
+  // logged error keeps the owner stack it got first, as in Next.js.
+  const ownerStack = captureErrorOwnerStack(loggedError);
   const stack = createConsoleErrorStack(
     { name: error.name, message: error.message, stack: ownStack },
     ownerStack,
   );
-  const dedupeKey = createConsoleErrorDedupeKey(
-    { name: error.name, message: keyMessage ?? error.message },
-    ownStack,
-    ownerStack,
-  );
+  const dedupeKey = createConsoleErrorDedupeKey(errorString, ownStack, ownerStack);
   // Like Next.js's handleConsoleError, report from a microtask: React may be
   // rendering, and the overlay must not update its store synchronously then.
   // Until then, a report of the logged error from another channel is dropped.
@@ -478,9 +480,9 @@ function reportDevError(
     options.dedupeKey ??
     (options.source !== "vite" && options.source !== "server" && isError(error)
       ? createConsoleErrorDedupeKey(
-          { name: String(error.name), message: String(error.message) },
+          errorToString(error),
           typeof error.stack === "string" ? error.stack : undefined,
-          captureOwnerStack(),
+          captureErrorOwnerStack(error),
         )
       : undefined);
 
