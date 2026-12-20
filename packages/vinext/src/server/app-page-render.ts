@@ -984,8 +984,26 @@ async function renderAppPageLifecycleImpl(
         })
       : undefined;
     let requestCacheLifeForPrerender: AppPageRequestCacheLife | null = null;
-    if (shouldWaitForAllReady) {
-      await settleCapturedRscRenderForCacheMetadata(capturedRscDataRef.value);
+    if (shouldWaitForAllReady || options.isPrerender === true) {
+      // A speculative prerender stops waiting once the render turns dynamic,
+      // as its document does: it is skipped then.
+      await settleCapturedRscRenderForCacheMetadata(
+        capturedRscDataRef.value,
+        options.isSpeculativePrerender === true ? peekRenderDynamicUsage : undefined,
+      );
+    }
+    // The prerender writes a 2xx payload as the route's RSC artifact. Next.js
+    // fails the build on a render error (app-render.tsx throws
+    // `renderError.thrownValue` when `isBuildTimePrerendering`), so it answers
+    // as its document does and the prerender writes nothing.
+    if (options.isPrerender === true && hasCapturedRenderError()) {
+      void rscForResponse.cancel().catch(() => {});
+      const failed = new Response(null, {
+        headers: { "Cache-Control": NEVER_CACHE_CONTROL },
+        status: 500,
+      });
+      applyCdnResponseHeaders(failed.headers, { cacheControl: NEVER_CACHE_CONTROL });
+      return failed;
     }
     if (shouldReadRequestCacheLifeForPrerender) {
       requestCacheLifeForPrerender = readRequestCacheLifeForPrerender(options);
