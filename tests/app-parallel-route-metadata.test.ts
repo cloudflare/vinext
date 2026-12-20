@@ -183,6 +183,32 @@ describe.each([
     const html = await render("/slot-not-found/not-found-metadata/slot-error");
     expect(new Set(titles(html))).toEqual(new Set(["Create Next App"]));
   }, 60_000);
+
+  it("carries a definition between two forks up with the branch selected below them", async () => {
+    // The inner fork selects @inner over the built-in `children` default. At
+    // the outer fork it still counts the inner layout's metadata, which is
+    // below that fork, so it beats @outer's own (resolve-metadata-parallel.ts
+    // passes `state.definitionDepth` down to each child).
+    const html = await render("/nested-forks/inner");
+    expect(html).toContain('<div id="inner-slot">inner slot</div>');
+    expect(html).toContain('<div id="outer-slot">outer slot</div>');
+    expect(new Set(titles(html))).toEqual(new Set(["inner layout title"]));
+  }, 60_000);
+
+  it("starts a segment's image files before its generateMetadata() settles", async () => {
+    const html = await render("/eager-files");
+    expect(html).toContain('<div id="eager-files-children">eager files children</div>');
+    expect(new Set(titles(html))).toEqual(new Set(["image metadata started eagerly"]));
+  }, 60_000);
+
+  it("recovers a selected slot's not-found head from a convention above its fork", async () => {
+    // The route's nearest not-found.tsx is on `children`'s side, below the
+    // fork; the slot's branch reaches the one above it, in a folder without a
+    // layout.
+    const html = await render("/fork-not-found/fork/child");
+    expect(titles(html)).toContain("segment not found title");
+    expect(titles(html)).not.toContain("children not found title");
+  }, 60_000);
 });
 
 describe("App Router metadata without experimental.parallelRouteMetadata", () => {

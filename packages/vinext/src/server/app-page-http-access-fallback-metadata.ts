@@ -401,8 +401,27 @@ type RouteNotFoundHeadPlanRoute<TModule extends AppPageHeadModule> = {
   notFounds?: readonly (TModule | null | undefined)[] | null;
   notFoundTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
+  segmentNotFounds?: readonly (TModule | null | undefined)[] | null;
   segmentNotFoundTreePositions?: readonly number[] | null;
 };
+
+/**
+ * The deepest not-found.tsx on the route's own folders at or above
+ * `forkDepth`, whether or not its segment has a layout, as Next.js's walk
+ * carries the nearest `errorLayer` down to a fork.
+ */
+function resolveSegmentNotFoundAtOrAbove<TModule extends AppPageHeadModule>(
+  route: RouteNotFoundHeadPlanRoute<TModule>,
+  forkDepth: number,
+): { module: TModule; treePosition: number } | null {
+  let deepest: { module: TModule; treePosition: number } | null = null;
+  for (const [index, module] of (route.segmentNotFounds ?? []).entries()) {
+    const treePosition = route.segmentNotFoundTreePositions?.[index];
+    if (!module || treePosition === undefined || treePosition > forkDepth) continue;
+    if (!deepest || treePosition > deepest.treePosition) deepest = { module, treePosition };
+  }
+  return deepest;
+}
 
 /**
  * The not-found head a route's own head falls back to. Like Next.js's
@@ -437,6 +456,15 @@ export function createRouteNotFoundHeadPlanOptions<TModule extends AppPageHeadMo
   );
   let boundaryModule = onBranch(route.notFoundTreePosition) ? (route.notFound ?? null) : null;
   let boundaryTreePosition = boundaryModule ? route.notFoundTreePosition : null;
+  if (!boundaryModule && forkDepth !== null) {
+    // The route's nearest not-found is below the slot's fork: the slot's
+    // branch takes the deepest one on the folders it shares, layout or not.
+    const segmentBoundary = resolveSegmentNotFoundAtOrAbove(route, forkDepth);
+    if (segmentBoundary) {
+      boundaryModule = segmentBoundary.module;
+      boundaryTreePosition = segmentBoundary.treePosition;
+    }
+  }
   if (!boundaryModule) {
     const parentBoundary = resolveAppPageParentHttpAccessBoundary({
       layoutIndex:

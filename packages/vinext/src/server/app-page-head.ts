@@ -2157,8 +2157,8 @@ function moduleDefinesHead(module: AppPageHeadModule | null | undefined): boolea
  * reads it. Depths count loader-tree segments from the root layout's: a
  * folder's segment is its depth, route groups included, a page is one segment
  * below its folder, and a slot adds a `(__SLOT__)` segment below its fork.
- * `definitionDepth` is -1 when nothing below the fork defines head data: the
- * branches at one fork share what is above it, so comparing it never decides.
+ * `definitionDepth` is the deepest segment on the branch's whole path that
+ * defines head data, or -1 for none.
  */
 export type AppPageHeadForkBranch = {
   definitionDepth: number;
@@ -2404,7 +2404,20 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
           new Set(),
         ).merged;
 
+  // Start a branch's image files now, into the shared cache its merges and
+  // its final head read, as Next.js's collectMetadataAndViewport starts each
+  // segment's resolveStaticMetadata() before its generators. Unlike the
+  // merged head, no generator waits for them: a generateMetadata() may wait
+  // for its own folder's generateImageMetadata().
+  const startFiles = (
+    outputOptions: AppPageMetadataOutputOptions,
+    sources: readonly AppPageHeadSource[],
+  ): Promise<null> | null => {
+    const files = startBranchImageFiles(outputOptions, headDataCache, sources);
+    return files ? files.then(() => null) : null;
+  };
   const branchErrors = (
+    files: Promise<null> | null,
     metadataErrors: readonly Promise<null>[],
     viewportErrors: readonly Promise<null>[],
     metadata: Promise<Metadata | null>,
@@ -2417,8 +2430,9 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
     );
     // Like Next.js's createOutletPromise, the first of metadata's and
     // viewport's errors fails the outlet, which settles once both resolve.
+    // A rejected image file fails it without waiting for any generator.
     const errors = Promise.all([
-      allInOrder([...metadataErrors, headError]),
+      allInOrder([...(files ? [files] : []), ...metadataErrors, headError]),
       allInOrder([...viewportErrors]),
     ]).then(() => null);
     void errors.catch(() => null);
@@ -2452,27 +2466,36 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
       options.pageModule ? (results[routeLayoutCount] ?? null) : null,
       Boolean(options.pageModule),
     );
+  const childrenFiles = startFiles(options, routeMetadataSources(route.segments.map(() => null)));
   const childrenMetadata = finalizeBranch(
     routeMetadata.resolved,
     routeMetadata.results,
     routeMetadataSources,
     options,
   );
-  let childrenDefinitionDepth = -1;
-  for (let depth = 0; depth <= routeSegments.length; depth++) {
-    if (hasHeadFiles(routeSegments.slice(0, depth))) childrenDefinitionDepth = depth;
-  }
-  for (const input of layoutInputs) {
-    if (moduleDefinesHead(input.module)) {
-      childrenDefinitionDepth = Math.max(childrenDefinitionDepth, input.treePosition);
+  // The deepest definition on the route's folders down to `depth`, which
+  // every branch below a fork at `depth` inherits, as Next.js passes
+  // `state.definitionDepth` down its walk.
+  const routeDefinitionDepth = (depth: number) => {
+    let definitionDepth = -1;
+    for (let position = 0; position <= Math.min(depth, routeSegments.length); position++) {
+      if (hasHeadFiles(routeSegments.slice(0, position))) definitionDepth = position;
     }
-  }
+    for (const input of layoutInputs) {
+      if (input.treePosition <= depth && moduleDefinesHead(input.module)) {
+        definitionDepth = Math.max(definitionDepth, input.treePosition);
+      }
+    }
+    return definitionDepth;
+  };
+  let childrenDefinitionDepth = routeDefinitionDepth(routeSegments.length);
   if (options.pageModule && moduleDefinesHead(options.pageModule)) {
     childrenDefinitionDepth = routeSegments.length + 1;
   }
   const children: AppPageParallelHeadBranch = {
     definitionDepth: childrenDefinitionDepth,
     errors: branchErrors(
+      childrenFiles,
       routeMetadata.errors,
       routeViewport.errors,
       childrenMetadata,
@@ -2529,11 +2552,15 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
         routeSegmentsApply(sharedDirectory, file.routeSegments),
     );
     const results = [...routeMetadata.results.slice(0, sharedCount), ...slotMetadata.results];
-    const metadata = finalizeBranch(slotMetadata.resolved, results, slotMetadataSources, {
-      ...options,
-      metadataRoutes,
-    });
-    let definitionDepth = -1;
+    const slotOutputOptions = { ...options, metadataRoutes };
+    const slotFiles = startFiles(slotOutputOptions, slotMetadataSources(results.map(() => null)));
+    const metadata = finalizeBranch(
+      slotMetadata.resolved,
+      results,
+      slotMetadataSources,
+      slotOutputOptions,
+    );
+    let definitionDepth = routeDefinitionDepth(forkDepth);
     let keyPathLength = forkDepth + 1;
     if (parallelRoute.pageModule) {
       // Below its fork, a slot's branch starts with its `(__SLOT__)` segment,
@@ -2562,6 +2589,7 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
     const branch: AppPageParallelHeadBranch = {
       definitionDepth,
       errors: branchErrors(
+        slotFiles,
         [...routeMetadata.errors.slice(0, sharedCount), ...slotMetadata.errors],
         [...routeViewport.errors.slice(0, sharedCount), ...slotViewport.errors],
         metadata,
