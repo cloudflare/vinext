@@ -984,6 +984,25 @@ describe("App Router route graph builder", () => {
       expect(slot("/dynamic-sibling/:id", "left")?.pagePath).toBeNull();
       expect(slot("/optional-sibling/a/foo", "right")?.pagePath).toBeNull();
     });
+
+    it("fills a sibling slot with its catch-all at the deepest file path, route groups included", async () => {
+      // Next.js's normalizeCatchAllRoutes sorts catch-alls by
+      // `appPath.split("/").length` before normalizing them, and the first one
+      // that covers the route fills the slot. @right/(g1)/(g2)/[...broad] is
+      // deeper on disk than @right/a/[...narrow], so it wins at /a/foo.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const route = findRoute(graph.routes, "/grouped-catchall/a/foo");
+      expect(route.parallelSlots.find((slot) => slot.name === "left")?.pagePath).toBe(
+        canonical(appDir, "grouped-catchall/@left/a/foo/page.tsx"),
+      );
+      expect(route.parallelSlots.find((slot) => slot.name === "right")).toMatchObject({
+        pagePath: canonical(appDir, "grouped-catchall/@right/(g1)/(g2)/[...broad]/page.tsx"),
+        routeSegments: ["(g1)", "(g2)", "[...broad]"],
+        slotPatternParts: ["grouped-catchall", ":broad+"],
+        slotParamNames: ["broad"],
+      });
+    });
   });
 
   // Regression for https://github.com/cloudflare/vinext/issues/1535

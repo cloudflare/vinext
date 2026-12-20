@@ -76,6 +76,16 @@ describe("explicit parallel-route children detection", () => {
     expect(payload).toContain("named specific page");
   });
 
+  it("fills a sibling slot with its catch-all at the deepest file path", async () => {
+    // Next.js tries catch-alls deepest app path first, route groups included.
+    const res = await fetch(`${baseUrl}/grouped-catchall/a/foo`);
+    const html = await res.text();
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="grouped-catchall-left"');
+    expect(html).toContain('id="grouped-catchall-broad"');
+    expect(html).not.toContain('id="grouped-catchall-narrow"');
+  });
+
   it("renders the same slots for a soft navigation to the nested route", async () => {
     const res = await fetchRsc(baseUrl, "/nested/content/anything");
     const payload = await res.text();
