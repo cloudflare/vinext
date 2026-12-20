@@ -106,6 +106,17 @@ function shownEntry(error: unknown): ReportedError | undefined {
 // logs an error, then throws it) still shows as its Console Error.
 const pendingConsoleErrors = new WeakSet<object>();
 
+// Console reports still queued. While any is, a runtime report waits behind
+// them, as Next.js queues every report in order: a render that logs an Error
+// and then throws an equal one shows the earlier Console Error.
+let pendingConsoleReports = 0;
+
+// Runs `report` now, or after the queued console reports when there are any.
+function afterQueuedConsoleReports(report: () => void): void {
+  if (pendingConsoleReports > 0) queueMicrotask(report);
+  else report();
+}
+
 // Logged errors tied to an entry by a console report: a Console Error, or an
 // equal entry another channel added first, which the console report matched.
 const consoleReportedErrors = new WeakSet<object>();
@@ -196,7 +207,15 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   // message, and its value isn't tracked. A logged error the overlay shows
   // already, from any channel, stays one entry.
   const loggedError = isError(maybeError) ? maybeError : null;
-  if (loggedError && shownEntry(loggedError)) return;
+  // React's owner is only set while console.error runs, so read it now. A
+  // logged error keeps the owner stack it got first, as in Next.js.
+  const ownerStack = captureErrorOwnerStack(loggedError);
+  if (loggedError && shownEntry(loggedError)) {
+    // The log ties the error to the entry it shows already, so throwing it
+    // again stays that one entry.
+    consoleReportedErrors.add(loggedError);
+    return;
+  }
 
   // A log React replays from the server names its environment ("Server").
   const { environmentName } = parseConsoleArgs(args);
@@ -223,9 +242,6 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
     ownStack = error.stack;
     errorString = String(new Error(message));
   }
-  // React's owner is only set while console.error runs, so read it now. A
-  // logged error keeps the owner stack it got first, as in Next.js.
-  const ownerStack = captureErrorOwnerStack(loggedError);
   const stack = createConsoleErrorStack(
     { name: error.name, message: error.message, stack: ownStack },
     ownerStack,
@@ -235,7 +251,9 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   // rendering, and the overlay must not update its store synchronously then.
   // Until then, a report of the logged error from another channel is dropped.
   if (loggedError) pendingConsoleErrors.add(loggedError);
+  pendingConsoleReports++;
   queueMicrotask(() => {
+    pendingConsoleReports--;
     if (loggedError) {
       pendingConsoleErrors.delete(loggedError);
       // An earlier queued log of the same error may have shown it since.
@@ -347,20 +365,24 @@ export function reportInitialDevServerErrors(): void {
 
   window.__VINEXT_INITIAL_DEV_ERRORS__ = [];
 
-  for (const payload of selectUnreportedInitialDevServerErrors(
-    errors,
-    getOverlaySnapshot().errors,
-    rootErrorBoundaryCaught,
-  )) {
-    const error = new Error(payload.message);
-    if (payload.name) {
-      error.name = payload.name;
+  // React's reports of the browser's render wait behind queued console
+  // reports, so compare with the entries once they are in.
+  afterQueuedConsoleReports(() => {
+    for (const payload of selectUnreportedInitialDevServerErrors(
+      errors,
+      getOverlaySnapshot().errors,
+      rootErrorBoundaryCaught,
+    )) {
+      const error = new Error(payload.message);
+      if (payload.name) {
+        error.name = payload.name;
+      }
+      if (payload.stack) {
+        error.stack = payload.stack;
+      }
+      reportDevError(error, { source: "server" });
     }
-    if (payload.stack) {
-      error.stack = payload.stack;
-    }
-    reportDevError(error, { source: "server" });
-  }
+  });
 }
 
 type ViteHmrHotContext = {
@@ -486,6 +508,21 @@ function reportDevError(
         )
       : undefined);
 
+  if (options.source === "console-error" || options.source === "vite") {
+    insertDevError(error, options, message, stack, dedupeKey);
+  } else {
+    // A runtime report keeps its place behind queued console reports.
+    afterQueuedConsoleReports(() => insertDevError(error, options, message, stack, dedupeKey));
+  }
+}
+
+function insertDevError(
+  error: unknown,
+  options: Parameters<typeof reportDevError>[1],
+  message: string,
+  stack: string | undefined,
+  dedupeKey: string | undefined,
+): void {
   ensureMounted();
   const { id, inserted } = reportToOverlay(
     {

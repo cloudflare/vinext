@@ -66,6 +66,20 @@ export function DevOverlayTriggers() {
         Trigger console error then throw
       </button>
       <button
+        data-testid="trigger-console-error-then-throw-twin-sync"
+        onClick={() => {
+          // Two equal Errors from one call site: the first logged, then the
+          // second thrown in the same task, which React reports to the window
+          // at once. The earlier Console Error is the one entry, as in
+          // Next.js, where every report is queued in order.
+          const [logged, thrown] = [1, 2].map(() => new Error("logged, then an equal one thrown"));
+          console.error(logged);
+          throw thrown;
+        }}
+      >
+        Trigger a console error, then throw an equal Error in the same task
+      </button>
+      <button
         data-testid="trigger-console-error-twins-then-throw"
         onClick={() => {
           // Two Errors from one call site share a dedupe key, so they are one

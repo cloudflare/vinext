@@ -516,6 +516,52 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
 
+  test("keeps an Error logged and then an equal one thrown in the same task as one Console Error", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-error-then-throw-twin-sync").click();
+    // React reports the throw to the window before the console report's
+    // microtask runs; the earlier, collapsed Console Error still wins.
+    await expect.poll(() => pageErrors).toContain("logged, then an equal one thrown");
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged, then an equal one thrown",
+    );
+  });
+
+  test("keeps a caught Error that is logged and then thrown again as one entry", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-throw-log-rethrow").click();
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Runtime Error");
+
+    // The dialog covers the page, so click the boundary's button directly.
+    await page.getByTestId("log-then-rethrow").dispatchEvent("click");
+    // The thrower rendered again and the boundary caught it again.
+    await expect(page.getByTestId("log-then-rethrow")).toBeVisible();
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "thrown, logged, thrown again",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
   test("shows the same logged Error again once the overlay is dismissed", async ({ page }) => {
     await page.goto(`${BASE}/dev-overlay-test`);
     await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
