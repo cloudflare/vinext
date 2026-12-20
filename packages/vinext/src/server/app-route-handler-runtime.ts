@@ -168,9 +168,13 @@ const TRACKED_REQUEST_READS = new Map<TrackedRequestRead<RequestDynamicAccess>, 
 
 const NODE_INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
+// `cf` is served from the prototype even for a request without Workers
+// metadata. It is never the request's own property, so enumerating the request
+// can't tell whether it has `cf`, and every read of it is tracked.
 const INTERCEPTED_REQUEST_KEYS: readonly PropertyKey[] = [
   "nextUrl",
   "clone",
+  "cf",
   NODE_INSPECT_CUSTOM,
   ...TRACKED_REQUEST_READS.keys(),
 ];
@@ -197,11 +201,14 @@ function getInterceptingRequestPrototype(base: object): object {
   const prototype = Object.create(base) as object;
   for (const key of INTERCEPTED_REQUEST_KEYS) {
     const descriptor = getResolvedPropertyDescriptor(base, key);
-    if (descriptor === undefined) continue;
+    if (descriptor === undefined && key !== "cf") continue;
     // Keep native assignment: a method assigned on the request becomes its
     // own enumerable data property, and a getter-only property stays so.
     let set: ((this: object, value: unknown) => void) | undefined;
-    if (descriptor.get === undefined && descriptor.set === undefined) {
+    if (
+      descriptor === undefined ||
+      (descriptor.get === undefined && descriptor.set === undefined)
+    ) {
       set = function (value) {
         Reflect.set(base, key, value, this);
       };
@@ -212,7 +219,7 @@ function getInterceptingRequestPrototype(base: object): object {
     }
     Object.defineProperty(prototype, key, {
       configurable: true,
-      enumerable: descriptor.enumerable,
+      enumerable: descriptor?.enumerable ?? false,
       get(this: object): unknown {
         const readOriginal = (): unknown => {
           const current = getResolvedPropertyDescriptor(base, key);
@@ -545,15 +552,20 @@ export function createTrackedAppRouteRequest(
     cloneTrackedRequest: () => NextRequest,
     isOwnRead: () => boolean,
     runOwn: <T>(read: () => T) => T,
+    readCf: () => unknown,
   ): boolean => {
     const prototype = Reflect.getPrototypeOf(request);
+    const ownCf = Reflect.getOwnPropertyDescriptor(request, "cf");
     if (
       prototype === null ||
       !Reflect.isExtensible(request) ||
-      INTERCEPTED_REQUEST_KEYS.some((key) => Object.hasOwn(request, key))
+      ownCf?.configurable === false ||
+      INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key))
     ) {
       return false;
     }
+    // The prototype's getter serves cf through readCf from now on.
+    if (ownCf !== undefined) Reflect.deleteProperty(request, "cf");
 
     const bindOwn = (value: unknown): unknown => {
       if (typeof value !== "function") return value;
@@ -561,6 +573,8 @@ export function createTrackedAppRouteRequest(
     };
     let trackedNextUrl: NextURL | null = null;
     requestReadInterceptors.set(request, (key, readOriginal) => {
+      // NextRequest's ip/geo reading cf counted as a cf read before, too.
+      if (key === "cf") return readCf();
       if (isOwnRead()) return readOriginal();
       switch (key) {
         case "nextUrl":
@@ -706,7 +720,13 @@ export function createTrackedAppRouteRequest(
     // edge runtime, those reads of internal state are not tracked.
     if (
       requestMode === "auto" &&
-      trackRequestReads(nextRequest, cloneTrackedRequest, () => ownReadDepth > 0, runOwn)
+      trackRequestReads(
+        nextRequest,
+        cloneTrackedRequest,
+        () => ownReadDepth > 0,
+        runOwn,
+        controlledCfGetter,
+      )
     ) {
       return nextRequest;
     }

@@ -309,11 +309,12 @@ describe("app route handler runtime helpers", () => {
     );
 
     // Without proxy trust or Cloudflare metadata the headers are ignored, but
-    // reading ip/geo is still dynamic request access.
+    // reading ip/geo is still dynamic request access, and so is their read of
+    // the absent cf.
     expect(tracked.request.ip).toBeUndefined();
     expect(tracked.request.geo).toBeUndefined();
     expect(tracked.didAccessDynamicRequest()).toBe(true);
-    expect(accesses).toEqual(["request.ip", "request.geo"]);
+    expect(accesses).toEqual(["request.ip", "request.cf", "request.geo", "request.cf"]);
   });
 
   it("reads request.ip and request.geo from Cloudflare metadata", () => {
@@ -363,11 +364,9 @@ describe("app route handler runtime helpers", () => {
         absentAccesses.push(access);
       },
     });
-    // Without Cloudflare metadata (outside Workers) there is no cf to read,
-    // so reading the absent property is not request data.
     expect(Reflect.get(withoutCf.request, "cf")).toBeUndefined();
-    expect(withoutCf.didAccessDynamicRequest()).toBe(false);
-    expect(absentAccesses).toEqual([]);
+    expect(withoutCf.didAccessDynamicRequest()).toBe(true);
+    expect(absentAccesses).toEqual(["request.cf"]);
 
     const forceStatic = createTrackedAppRouteRequest(createRequest(), {
       requestMode: "force-static",
@@ -445,11 +444,13 @@ describe("app route handler runtime helpers", () => {
     ];
 
     for (const withCf of [false, true]) {
-      for (const read of reads) {
-        // The handler gets the request itself, so checking whether it has cf
-        // does not read the metadata; reading its value does (see above).
+      for (const [index, read] of reads.entries()) {
+        // The handler gets the request itself, with cf served from its
+        // prototype whether or not it has Workers metadata. Checking for cf
+        // therefore answers the same for every request and reads nothing;
+        // reading its value is tracked (see above).
         const tracked = createTrackedAppRouteRequest(createRequest(withCf));
-        expect(read(tracked.request)).toBe(withCf);
+        expect(read(tracked.request)).toBe(index === 0);
         expect(tracked.didAccessDynamicRequest()).toBe(false);
 
         const forceStatic = createTrackedAppRouteRequest(createRequest(withCf), {
@@ -466,17 +467,12 @@ describe("app route handler runtime helpers", () => {
       }
     }
 
-    const withCf = createTrackedAppRouteRequest(createRequest(true));
-    expect(Object.keys(withCf.request)).toContain("cf");
-    expect(withCf.didAccessDynamicRequest()).toBe(false);
-    expect(Object.fromEntries(Object.entries(withCf.request))).toHaveProperty("cf", {
-      country: "AU",
-    });
-    expect(withCf.didAccessDynamicRequest()).toBe(true);
-
-    const withoutCf = createTrackedAppRouteRequest(createRequest(false));
-    expect(Object.keys(withoutCf.request)).not.toContain("cf");
-    expect(withoutCf.didAccessDynamicRequest()).toBe(false);
+    for (const withCf of [false, true]) {
+      const tracked = createTrackedAppRouteRequest(createRequest(withCf));
+      expect(Object.keys(tracked.request)).not.toContain("cf");
+      expect(Object.fromEntries(Object.entries(tracked.request))).not.toHaveProperty("cf");
+      expect(tracked.didAccessDynamicRequest()).toBe(false);
+    }
 
     const absentDynamicError = createTrackedAppRouteRequest(createRequest(false), {
       requestMode: "error",
@@ -505,8 +501,10 @@ describe("app route handler runtime helpers", () => {
     });
     const tracked = createTrackedAppRouteRequest(request);
 
+    // cf is served from the prototype, so deleting the (absent) own property
+    // leaves it readable, as for a prototype getter on a plain object.
     expect(Reflect.deleteProperty(tracked.request, "cf")).toBe(true);
-    expect(Reflect.get(tracked.request, "cf")).toBeUndefined();
+    expect(Reflect.get(tracked.request, "cf")).toEqual({ country: "AU" });
 
     const replacement = { country: "GB" };
     Object.defineProperty(tracked.request, "cf", {
@@ -731,38 +729,29 @@ describe("app route handler runtime helpers", () => {
     });
     const tracked = createTrackedAppRouteRequest(request);
 
-    const descriptor = Object.getOwnPropertyDescriptor(tracked.request, "cf");
-    expect(descriptor).toMatchObject({ configurable: true, enumerable: true });
+    expect(Object.getOwnPropertyDescriptor(tracked.request, "cf")).toBeUndefined();
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(tracked.request) as object,
+      "cf",
+    );
+    expect(descriptor).toMatchObject({ configurable: true, enumerable: false });
     expect(tracked.didAccessDynamicRequest()).toBe(false);
     expect(descriptor?.get?.call(tracked.request)).toBe(cf);
     expect(tracked.didAccessDynamicRequest()).toBe(true);
   });
 
-  it("keeps request.cf tracked after partial descriptor updates", () => {
-    const cf = { country: "AU" };
-    const createTracked = (requestMode: "auto" | "error" = "auto") => {
-      const request = new Request("https://example.com/demo");
-      Object.defineProperty(request, "cf", {
-        value: cf,
-        enumerable: true,
-        configurable: true,
-      });
-      return createTrackedAppRouteRequest(request, {
-        requestMode,
-        staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
-      });
-    };
-
-    const locked = createTracked();
-    Object.defineProperty(locked.request, "cf", { configurable: false });
-    expect(Object.getOwnPropertyDescriptor(locked.request, "cf")).toMatchObject({
-      configurable: false,
+  it("rejects partial request.cf descriptor updates for dynamic error", () => {
+    const request = new Request("https://example.com/demo");
+    Object.defineProperty(request, "cf", {
+      value: { country: "AU" },
+      enumerable: true,
+      configurable: true,
     });
-    expect(locked.didAccessDynamicRequest()).toBe(false);
-    expect(Reflect.get(locked.request, "cf")).toBe(cf);
-    expect(locked.didAccessDynamicRequest()).toBe(true);
+    const dynamicError = createTrackedAppRouteRequest(request, {
+      requestMode: "error",
+      staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+    });
 
-    const dynamicError = createTracked("error");
     expect(() => Object.defineProperty(dynamicError.request, "cf", { writable: true })).toThrow(
       "dynamic access: request.cf",
     );
