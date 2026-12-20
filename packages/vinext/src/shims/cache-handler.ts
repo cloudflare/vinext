@@ -127,11 +127,18 @@ const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
 type IsolateLocalStorage = "memory" | "none";
 
 /**
- * Marks the no-op handler prerendering installs, which turns plain "use cache"
- * off. A `Symbol.for` brand for the same reason as the one above; a memory
- * handler sized zero keeps nothing either, but an app's is an adapter.
+ * Marks a no-op handler, which turns plain "use cache" off when it is the data
+ * handler. A `Symbol.for` brand for the same reason as the one above.
  */
 const NO_OP_HANDLER = Symbol.for("vinext.noOpCacheHandler");
+
+/**
+ * Marks a no-op handler vinext made itself (the one prerendering installs, or
+ * plain "use cache"'s own store sized zero), as Next.js tells its built-in
+ * handlers apart by identity. `vinext/cache` exports `NoOpCacheHandler`, and
+ * one an app sets is an adapter, like a memory handler it sets.
+ */
+const FRAMEWORK_NO_OP_HANDLER = Symbol.for("vinext.frameworkNoOpCacheHandler");
 
 export class NoOpCacheHandler implements CacheHandler {
   readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "none";
@@ -148,6 +155,26 @@ export class NoOpCacheHandler implements CacheHandler {
   ): Promise<void> {}
 
   async revalidateTag(_tags: string | string[], _durations?: { expire?: number }): Promise<void> {}
+}
+
+/**
+ * A no-op handler counted as vinext's own (see `FRAMEWORK_NO_OP_HANDLER`), for
+ * the handler prerendering installs.
+ *
+ * @internal
+ */
+export function createFrameworkNoOpCacheHandler(): NoOpCacheHandler {
+  const handler = new NoOpCacheHandler();
+  Object.defineProperty(handler, FRAMEWORK_NO_OP_HANDLER, { value: true });
+  return handler;
+}
+
+function isFrameworkNoOpHandler(handler: CacheHandler): boolean {
+  return (
+    (handler as Partial<Record<typeof FRAMEWORK_NO_OP_HANDLER, unknown>>)[
+      FRAMEWORK_NO_OP_HANDLER
+    ] === true
+  );
 }
 
 type MemoryEntry = {
@@ -306,8 +333,8 @@ const LOADED_HANDLER = Symbol.for("vinext.lazyCacheHandlerLoaded");
 
 /**
  * `handler`, or the handler a lazy adapter proxy fell back to, when vinext made
- * it itself: prerendering's no-op handler or one of vinext's own memory
- * handlers. `undefined` for a handler an app registered or set, a
+ * it itself: one of vinext's own no-op or memory handlers. `undefined` for a
+ * handler an app registered or set, a `NoOpCacheHandler` or
  * `MemoryCacheHandler` included. Like Next.js's `isBuiltInCacheHandler`
  * (server/use-cache/handlers.ts), which counts only the handlers
  * `initializeCacheHandlers()` creates.
@@ -318,7 +345,7 @@ function builtInUseCacheHandler(handler: CacheHandler): CacheHandler | undefined
     typeof loaded === "function"
       ? ((loaded.call(handler) as CacheHandler | undefined) ?? handler)
       : handler;
-  return isNoOpHandler(target) || isFrameworkMemoryHandler(target) ? target : undefined;
+  return isFrameworkNoOpHandler(target) || isFrameworkMemoryHandler(target) ? target : undefined;
 }
 
 /**
@@ -843,7 +870,7 @@ function getDefaultKindMemoryHandler(): CacheHandler {
   const maxSize = globalSizes[DEFAULT_KIND_MAX_SIZE_KEY];
   return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??=
     maxSize === 0
-      ? new NoOpCacheHandler()
+      ? createFrameworkNoOpCacheHandler()
       : markFrameworkMemoryHandler(new MemoryCacheHandler(maxSize)));
 }
 

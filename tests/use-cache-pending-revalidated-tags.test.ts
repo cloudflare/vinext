@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   configureMemoryCacheHandler,
   configureUseCacheMemorySize,
+  createFrameworkNoOpCacheHandler,
   getDataCacheHandler,
   MemoryCacheHandler,
   NoOpCacheHandler,
@@ -81,7 +82,7 @@ function inServerAction<T>(fn: () => Promise<T>): Promise<T> {
   });
 }
 
-function taggedCounter(id: string) {
+function taggedCounter(id: string, kind = "remote") {
   let runs = 0;
   const cached = registerCachedFunction(
     async () => {
@@ -89,7 +90,7 @@ function taggedCounter(id: string) {
       return `${id}-${++runs}`;
     },
     `test:pending-revalidated-tags:${id}`,
-    "remote",
+    kind,
   );
   return { cached, runs: () => runs };
 }
@@ -411,12 +412,17 @@ describe('"use cache" after a tag revalidated in the same request', () => {
   });
 
   it.each([
-    ["the no-op handler", () => setDataCacheHandler(new NoOpCacheHandler())],
+    ["the no-op handler", () => setDataCacheHandler(createFrameworkNoOpCacheHandler())],
     ["the built-in memory handler sized zero", () => useBuiltInMemoryHandler(0)],
     ["the built-in memory handler too small for the entry", () => useBuiltInMemoryHandler(1)],
-  ])("keeps no fill that %s doesn't store", async (_name, install) => {
+    [
+      'plain "use cache" sized zero',
+      () => configureUseCacheMemorySize({ cacheMaxMemorySize: 0 }),
+      "",
+    ],
+  ])("keeps no fill that %s doesn't store", async (_name, install, kind?: string) => {
     install();
-    const { cached, runs } = taggedCounter(`not-stored-${_name}`);
+    const { cached, runs } = taggedCounter(`not-stored-${_name}`, kind);
     const reads = await inServerAction(async () => {
       updateTag("pending-tag");
       tick();
@@ -453,6 +459,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
   // Next.js retains completed invocations for every handler that isn't built
   // in, whatever it stores (`isBuiltInCacheHandler` in use-cache-wrapper.ts).
   it.each([
+    ["no-op handler", () => new NoOpCacheHandler()],
     ["a memory handler sized zero", () => new MemoryCacheHandler({ cacheMaxMemorySize: 0 })],
     ["a memory handler too small for the entry", () => new MemoryCacheHandler(1)],
   ])("keeps a fill that an app's %s doesn't store", async (name, createHandler) => {

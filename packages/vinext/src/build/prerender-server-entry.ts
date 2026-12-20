@@ -15,7 +15,7 @@
  * import time).
  */
 import { startProdServer } from "../server/prod-server.js";
-import { NoOpCacheHandler, setCacheHandler } from "vinext/shims/cache-handler";
+import { createFrameworkNoOpCacheHandler, setCacheHandler } from "vinext/shims/cache-handler";
 import { registerPrerenderCloudflareLoader } from "./prerender-cloudflare-loader.js";
 import { installSocketErrorBackstop } from "../server/socket-error-backstop.js";
 
@@ -40,7 +40,7 @@ async function main(): Promise<void> {
   // handler is a process-global (globalThis + Symbol.for), so setting it here
   // makes this child render byte-identically to the in-process server — no ISR
   // / unstable_cache / fetch-cache reuse across routes within a worker.
-  setCacheHandler(new NoOpCacheHandler());
+  setCacheHandler(createFrameworkNoOpCacheHandler());
   if (process.env.VINEXT_PRERENDER_SOURCE_MAPS === "1") {
     // Mirror the build process before the server bundle loads.
     process.setSourceMapsEnabled(true);
