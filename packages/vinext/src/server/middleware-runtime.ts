@@ -700,9 +700,15 @@ async function executeMiddlewareModule(
     const location = response.headers.get("Location") ?? response.headers.get("location");
     if (location) {
       // Make same-host Location relative for parity with Next.js, which only
-      // emits absolute URLs for cross-origin redirects:
+      // emits absolute URLs for cross-origin redirects. With
+      // `skipProxyUrlNormalize` it leaves the Location as middleware set it,
+      // and only a data request's soft redirect is still made relative:
       // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
-      const relativeLocation = relativizeLocation(location, middlewareUrl.href);
+      const keepLocation =
+        Boolean(process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE) && !options.isDataRequest;
+      const relativize = (value: string) =>
+        keepLocation ? value : relativizeLocation(value, middlewareUrl.href);
+      const relativeLocation = relativize(location);
 
       // Normalize trailing slash on middleware redirect Locations that came
       // from a plain `new URL(...)` rather than `request.nextUrl`. NextURL
@@ -729,7 +735,7 @@ async function executeMiddlewareModule(
             }
             if (normalized !== null) {
               loc.pathname = normalized;
-              normalizedLocation = relativizeLocation(loc.toString(), middlewareUrl.href);
+              normalizedLocation = relativize(loc.toString());
             }
           }
         } catch {

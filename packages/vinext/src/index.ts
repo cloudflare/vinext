@@ -9233,6 +9233,13 @@ export const loadServerActionClient = ${
         // compute `'/nodejs'` correctly instead of `''` (issue #1365).
         serverDefines["process.env.NEXT_RUNTIME"] = JSON.stringify("nodejs");
 
+        // Like Next.js's define-env, `skipProxyUrlNormalize` reaches the
+        // runtime as `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`: NextRequest keeps
+        // the raw request URL, and middleware redirects keep their Location.
+        serverDefines["process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE"] = JSON.stringify(
+          nextConfig.skipProxyUrlNormalize,
+        );
+
         // Next evaluates App Page prerenders with NEXT_PHASE set to
         // phase-production-build, then evaluates ISR regeneration in the
         // production-server phase. A staged probe shares a Worker bundle with
