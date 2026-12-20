@@ -46,6 +46,9 @@ describe("cache-scope diagnostics match Next.js", () => {
       draftModeEnableInUseCache: `Route "${route}": \`draftMode().enable()\` can't be called inside \`"use cache"\`. Draft mode can be read inside a cached function, but enabling or disabling it must happen outside.\nLearn more: ${NEXT_REQUEST_IN_USE_CACHE}`,
       // Next.js: packages/next/src/server/use-cache/use-cache-wrapper.ts
       privateCacheInUnstableCache: `Route "${route}": \`"use cache: private"\` can't be used inside \`unstable_cache()\` because \`unstable_cache()\` uses a shared cache that can't contain private request data. Call the private cached function outside \`unstable_cache()\`.\nLearn more: ${USE_CACHE_PRIVATE_COMPOSITION}`,
+      // Next.js: trackDynamic() in packages/next/src/server/route-modules/app-route/module.ts
+      // rejects request reads in a private cache too, with the "use cache" message.
+      requestUrlInPrivateCache: `Route "${route}": \`request.url\` can't be read inside \`"use cache"\`. Read it outside the cached function and pass what you need as an argument.\nLearn more: ${NEXT_REQUEST_IN_USE_CACHE}`,
     });
   }, 60_000);
 

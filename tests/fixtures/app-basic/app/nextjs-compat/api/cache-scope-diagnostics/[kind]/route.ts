@@ -1,6 +1,6 @@
 import { unstable_cache } from "next/cache";
 import { cookies, draftMode, headers } from "next/headers";
-import { connection } from "next/server";
+import { connection, type NextRequest } from "next/server";
 
 // Each misuse happens inside a cache scope and is caught outside it, so the
 // handler can report the diagnostic Next.js would show for it. The dynamic
@@ -45,6 +45,15 @@ const privateCacheInUnstableCache = unstable_cache(
   ["nextjs-compat-cache-scope-diagnostics-private"],
 );
 
+// Set by GET before the call: reading `request` through a module variable
+// keeps it out of the cached function's arguments, which can't hold it.
+let readRequest: () => unknown = () => undefined;
+
+async function requestUrlInPrivateCache() {
+  "use cache: private";
+  return String(readRequest());
+}
+
 async function message(run: () => Promise<unknown>) {
   try {
     await run();
@@ -54,7 +63,8 @@ async function message(run: () => Promise<unknown>) {
   }
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  readRequest = () => request.url;
   return Response.json({
     headersInUseCache: await message(headersInUseCache),
     cookiesInUseCache: await message(cookiesInUseCache),
@@ -62,5 +72,6 @@ export async function GET() {
     connectionInPrivateCache: await message(connectionInPrivateCache),
     draftModeEnableInUseCache: await message(draftModeEnableInUseCache),
     privateCacheInUnstableCache: await message(privateCacheInUnstableCache),
+    requestUrlInPrivateCache: await message(requestUrlInPrivateCache),
   });
 }

@@ -380,7 +380,9 @@ export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
 
 /**
  * Throw if a Route Handler reads request data (`expression`, such as
- * `request.cookies`) inside a public "use cache" or unstable_cache().
+ * `request.cookies`) inside "use cache", "use cache: private" or
+ * unstable_cache(). Unlike `cookies()`/`headers()`, the request object's
+ * reads are rejected in a private cache too.
  * Ported from Next.js: trackDynamic() in
  * packages/next/src/server/route-modules/app-route/module.ts
  */
@@ -391,7 +393,7 @@ export function throwIfRouteHandlerRequestInsideCacheScope(expression: string): 
       createRouteHandlerRequestInUnstableCacheError(getCacheScopeRoute(), expression),
     );
   }
-  if (cacheCtx !== null && cacheCtx.variant !== "private") {
+  if (cacheCtx !== null) {
     throwUseCacheError(
       cacheCtx,
       createRouteHandlerRequestInUseCacheError(getCacheScopeRoute(), expression),
