@@ -35,6 +35,7 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
+import { setHeadersContext } from "../packages/vinext/src/shims/headers.js";
 
 /** A data cache adapter (not vinext's own memory handler) that counts reads. */
 class CountingAdapter implements CacheHandler {
@@ -103,6 +104,61 @@ describe("use cache: sequential calls in one request", () => {
 
     expect(second).toBe(first);
     expect(executions).toBe(1);
+  });
+
+  it('"use cache: private" runs its body again once its tag is revalidated in the request', async () => {
+    // Next.js discards a completed invocation, private ones included, whose tag
+    // was revalidated since (`shouldDiscardCacheEntry`), e.g. by `updateTag()`
+    // in a server action before the re-render.
+    clearPrivateCache();
+    const { counter, getData } = registerCounted(
+      "test:private-dedup-revalidated",
+      "private",
+      "private-dedup-tag",
+    );
+
+    const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+      const a = await getData({ id: 1 });
+      revalidateTag("private-dedup-tag");
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(first).toBe("1:1");
+    expect(second).toBe("1:2");
+    expect(counter.executions).toBe(2);
+  });
+
+  it('"use cache: private" runs its body on every call on an on-demand revalidation', async () => {
+    clearPrivateCache();
+    const { counter, getData } = registerCounted("test:private-dedup-on-demand", "private");
+
+    const [first, second] = await runWithRequestContext(
+      createRequestContext({ isOnDemandRevalidate: true }),
+      () => callTwice(getData),
+    );
+
+    expect(first).toBe("1:1");
+    expect(second).toBe("1:2");
+    expect(counter.executions).toBe(2);
+  });
+
+  it('"use cache: private" runs its body on every call in draft mode', async () => {
+    clearPrivateCache();
+    const { counter, getData } = registerCounted("test:private-dedup-draft", "private");
+
+    const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+      setHeadersContext({ cookies: new Map(), draftModeEnabled: true, headers: new Headers() });
+      try {
+        return await callTwice(getData);
+      } finally {
+        setHeadersContext(null);
+      }
+    });
+
+    expect(first).toBe("1:1");
+    expect(second).toBe("1:2");
+    expect(counter.executions).toBe(2);
   });
 
   it('"use cache: remote" with an adapter reaches the adapter once for two sequential calls', async () => {

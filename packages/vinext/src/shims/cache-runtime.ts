@@ -782,6 +782,37 @@ function readCompletedCacheInvocation(
 }
 
 /**
+ * A "use cache: private" result this request already produced, under the same
+ * conditions as a retained shared entry above, which is how Next.js treats
+ * every completed invocation, private ones included (use-cache-wrapper.ts): it
+ * is bypassed when the request bypasses caches (`shouldForceRevalidate`: an
+ * on-demand revalidation, draft mode, or a dev `cache-control: no-cache`
+ * request), and dropped once a tag it carries, or one of the request's soft
+ * tags, was revalidated earlier in the request. The call then executes again
+ * and retains its new result.
+ */
+function readRetainedPrivateEntry<TResult>(
+  privateCache: Map<string, unknown>,
+  key: string,
+  forceRevalidateDevPrivate: boolean,
+): PrivateCacheEntry<TResult> | undefined {
+  const entry = privateCache.get(key) as PrivateCacheEntry<TResult> | undefined;
+  if (
+    entry === undefined ||
+    forceRevalidateDevPrivate ||
+    _isOnDemandRevalidate() ||
+    isDraftModeEnabled()
+  ) {
+    return undefined;
+  }
+  if (_hasPendingRevalidatedTag([...entry.tags, ...getCurrentFetchSoftTags()])) {
+    privateCache.delete(key);
+    return undefined;
+  }
+  return entry;
+}
+
+/**
  * Keep a shared entry for the rest of the request where a later call would
  * otherwise read the handler again. Like Next.js, which retains completed
  * invocations only for kinds whose handler isn't built in
@@ -1242,9 +1273,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       if (cacheVariant === "private") {
         const privateCache = _getPrivateState()._privateCache!;
         const privateKey = cacheKey;
-        const privateHit = forceRevalidateDevPrivate
-          ? undefined
-          : (privateCache.get(privateKey) as PrivateCacheEntry<TResult> | undefined);
+        const privateHit = readRetainedPrivateEntry<TResult>(
+          privateCache,
+          privateKey,
+          forceRevalidateDevPrivate,
+        );
         if (privateHit !== undefined) {
           replayPrivateCacheMetadata(privateHit);
           // The private cache is heterogeneous across cached functions; the key
