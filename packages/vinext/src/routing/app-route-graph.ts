@@ -1354,8 +1354,12 @@ function collectParallelRouteTopology(
       });
     }
   }
-  // Next.js sorts by `split("/").length`, a stable sort keeping scan order.
-  catchAllPages.sort((left, right) => right.depth - left.depth);
+  // Next.js sorts the app paths it scans (recursiveReadDir's
+  // `pathnames.sort()`), then by `split("/").length` with a stable sort, so
+  // equally deep catch-alls go in app path order.
+  catchAllPages.sort(
+    (left, right) => right.depth - left.depth || compareStrings(left.appPath, right.appPath),
+  );
   if (levelsByParent.size > 0) {
     // A level's own default.tsx is its children default. The page scan
     // doesn't list defaults outside slot folders, so probe for it.
