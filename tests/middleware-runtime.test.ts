@@ -1334,6 +1334,53 @@ describe("middleware on a loopback host", () => {
     expect(result.rewriteUrl).toBe("http://127.0.0.1:4000/target");
   });
 
+  // With `skipProxyUrlNormalize`, Next.js keeps `request.url` raw (NextRequest
+  // reads `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`) and leaves a redirect's
+  // Location as middleware set it; only a data request's soft redirect is
+  // still made relative:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
+  it("keeps the raw URL and the Location under skipProxyUrlNormalize", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    vi.stubEnv("__NEXT_NO_MIDDLEWARE_URL_NORMALIZE", "true");
+    try {
+      const seen: string[] = [];
+      const fromNextUrl = await executeMiddleware({
+        isProxy: false,
+        module: {
+          default(request: NextRequest) {
+            seen.push(request.url, request.nextUrl.href);
+            return NextResponse.redirect(request.nextUrl);
+          },
+        },
+        request: new Request("http://127.0.0.1:39063/start"),
+      });
+      expect(seen).toEqual(["http://127.0.0.1:39063/start", "http://localhost:39063/start"]);
+      expect(fromNextUrl.redirectUrl).toBe("http://localhost:39063/start");
+      expect(fromNextUrl.response?.headers.get("Location")).toBe("http://localhost:39063/start");
+
+      const sameHost = await executeMiddleware({
+        isProxy: false,
+        module: {
+          default: (request: Request) => NextResponse.redirect(new URL("/elsewhere", request.url)),
+        },
+        request: new Request("http://127.0.0.1:39063/start"),
+      });
+      expect(sameHost.redirectUrl).toBe("http://127.0.0.1:39063/elsewhere");
+
+      const data = await executeMiddleware({
+        isDataRequest: true,
+        isProxy: false,
+        module: {
+          default: (request: Request) => NextResponse.redirect(new URL("/elsewhere", request.url)),
+        },
+        request: new Request("http://127.0.0.1:39063/start"),
+      });
+      expect(data.response?.headers.get("x-nextjs-redirect")).toBe("/elsewhere");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   // The host the request was made to still picks the i18n domain, as the
   // request's headers do for Next.js's NextURL, though the URL reports
   // `localhost`:
