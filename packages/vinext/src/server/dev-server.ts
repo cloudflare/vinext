@@ -982,6 +982,11 @@ export function createSSRHandler(
         if (hasMiddleware) {
           notFoundHeaders["x-nextjs-matched-path"] =
             `${locale ? `/${locale}` : ""}${localeStrippedUrl}`;
+        } else {
+          // Next.js's router-server.ts renders /404 for this miss, and
+          // pages-handler.ts sends it with the development `no-store`. Its
+          // middleware soft miss answers before that, with no Cache-Control.
+          notFoundHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
         }
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
         res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);

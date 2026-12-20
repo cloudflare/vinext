@@ -477,9 +477,11 @@ import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
 import {
+  isNonHtmlSubresourceRequest,
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
 } from "./server/http-error-responses.js";
+import { DEV_DOCUMENT_CACHE_CONTROL } from "./server/cache-control.js";
 import type { Options as VitePluginReactOptions } from "@vitejs/plugin-react";
 import MagicString from "magic-string";
 import path, { toSlash } from "pathslash";
@@ -8664,6 +8666,11 @@ export const loadServerActionClient = ${
                     req.method,
                     req.headers["sec-fetch-dest"],
                   );
+                  // Next.js's router-server.ts renders /404 for this miss, and
+                  // pages-handler.ts sends it with the development `no-store`.
+                  if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+                    notFound.headers.set("Cache-Control", DEV_DOCUMENT_CACHE_CONTROL);
+                  }
                   if (!nextConfig?.skipProxyUrlNormalize) {
                     await writeWebResponseToNodeRes(res, notFound);
                     return;

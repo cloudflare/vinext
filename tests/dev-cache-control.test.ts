@@ -204,6 +204,40 @@ describe("dev Cache-Control (Pages Router, custom 404 with getStaticProps)", () 
     await server?.close();
   });
 
+  // Without middleware, Next.js's router-server.ts renders /404 for a
+  // `_next/data` request no page matches, and pages-handler.ts sends it with
+  // the development `no-store`.
+  it(
+    "sends no-store for a _next/data request no page matches",
+    async () => {
+      const page = await (await fetch(`${baseUrl}/gsp-not-found`)).text();
+      const buildId = /"buildId":"([^"]+)"/.exec(page)?.[1];
+      expect(buildId).toBeTruthy();
+
+      const res = await fetch(`${baseUrl}/_next/data/${buildId}/does-not-exist.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      await res.text();
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+
+  // A stale build ID's data URL reaches the same router-server.ts 404 case.
+  it(
+    "sends no-store for a _next/data request with a stale build ID",
+    async () => {
+      const res = await fetch(`${baseUrl}/_next/data/stale-build-id/gsp-not-found.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      await res.text();
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+
   for (const page of ["gsp-not-found", "gssp-not-found"]) {
     // Next.js's pages-handler.ts only fills a missing /404 policy, so a
     // response `_app.getInitialProps` ends keeps the page's.
