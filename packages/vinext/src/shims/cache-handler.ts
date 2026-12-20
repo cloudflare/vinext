@@ -301,28 +301,52 @@ const HOLDS_ENTRY = Symbol.for("vinext.cacheHandlerHoldsEntry");
 /** A built-in handler's count of the tag revalidations it has applied. */
 const REVALIDATION_COUNT = Symbol.for("vinext.cacheHandlerRevalidationCount");
 
+/** A lazy adapter proxy's handler, once it has loaded one. */
+const LOADED_HANDLER = Symbol.for("vinext.lazyCacheHandlerLoaded");
+
+/**
+ * `handler`, or the handler a lazy adapter proxy fell back to, when vinext made
+ * it itself: prerendering's no-op handler or one of vinext's own memory
+ * handlers. `undefined` for a handler an app registered or set, a
+ * `MemoryCacheHandler` included. Like Next.js's `isBuiltInCacheHandler`
+ * (server/use-cache/handlers.ts), which counts only the handlers
+ * `initializeCacheHandlers()` creates.
+ */
+function builtInUseCacheHandler(handler: CacheHandler): CacheHandler | undefined {
+  const loaded = (handler as Partial<Record<typeof LOADED_HANDLER, unknown>>)[LOADED_HANDLER];
+  const target =
+    typeof loaded === "function"
+      ? ((loaded.call(handler) as CacheHandler | undefined) ?? handler)
+      : handler;
+  return isNoOpHandler(target) || isFrameworkMemoryHandler(target) ? target : undefined;
+}
+
 /**
  * How many tag revalidations a built-in handler has applied so far, to order a
  * fill that begins now after them (`holdsCacheEntry`), or `undefined` for a
- * handler that doesn't count them, such as a remote adapter.
+ * handler an app supplied, such as a remote adapter.
  *
  * @internal
  */
 export function cacheHandlerRevalidationCount(handler: CacheHandler): number | undefined {
-  const count = (handler as Partial<Record<typeof REVALIDATION_COUNT, unknown>>)[
+  const builtIn = builtInUseCacheHandler(handler);
+  const count = (builtIn as Partial<Record<typeof REVALIDATION_COUNT, unknown>> | undefined)?.[
     REVALIDATION_COUNT
   ];
-  return typeof count === "function" ? Number(count.call(handler)) : undefined;
+  return typeof count === "function" ? Number(count.call(builtIn)) : undefined;
 }
 
 /**
- * Whether `handler` still holds `value` under `key` as a fresh entry, counting
- * only the tag revalidations it applied after the fill that stored it began
- * (after `since`, from `cacheHandlerRevalidationCount`). Those before are
- * ordered before the fill, even when the clock gave them its date. `false` for
- * a handler that keeps nothing (the no-op handler, a memory handler sized
- * zero), a memory handler that dropped, evicted, expired or invalidated it,
- * and `undefined` for a handler that can't tell, such as a remote adapter.
+ * Whether a built-in `handler` still holds `value` under `key` as a fresh
+ * entry, counting only the tag revalidations it applied after the fill that
+ * stored it began (after `since`, from `cacheHandlerRevalidationCount`). Those
+ * before are ordered before the fill, even when the clock gave them its date.
+ * `false` for a built-in handler that keeps nothing (the no-op handler, its
+ * memory handler sized zero), or a memory handler that dropped, evicted,
+ * expired or invalidated it. `undefined` for a handler an app supplied (a
+ * remote adapter, or a `MemoryCacheHandler` it registered or set), whose
+ * fills the request keeps whatever it stores, as Next.js retains completed
+ * invocations for every handler that isn't built in (`use-cache-wrapper.ts`).
  *
  * @internal
  */
@@ -333,11 +357,13 @@ export function holdsCacheEntry(
   since: number | undefined,
   softTags: readonly string[],
 ): boolean | undefined {
-  if (isolateLocalStorage(handler) === "none") return false;
-  const holds = (handler as Partial<Record<typeof HOLDS_ENTRY, unknown>>)[HOLDS_ENTRY];
+  const builtIn = builtInUseCacheHandler(handler);
+  if (!builtIn) return undefined;
+  if (isolateLocalStorage(builtIn) === "none") return false;
+  const holds = (builtIn as Partial<Record<typeof HOLDS_ENTRY, unknown>>)[HOLDS_ENTRY];
   return typeof holds === "function"
-    ? Boolean(holds.call(handler, key, value, since ?? 0, softTags))
-    : undefined;
+    ? Boolean(holds.call(builtIn, key, value, since ?? 0, softTags))
+    : false;
 }
 
 /** Whether `handler` is the built-in memory handler, from any module instance. */
@@ -707,8 +733,9 @@ function createFallbackMemoryHandler(): MemoryCacheHandler {
 }
 
 /**
- * Marks a memory handler vinext made itself (the fallback, or the one
- * `configureMemoryCacheHandler` installs), as Next.js tells its built-in
+ * Marks a memory handler vinext made itself (the fallback, the one
+ * `configureMemoryCacheHandler` installs, or plain "use cache"'s own store),
+ * as Next.js tells its built-in
  * handlers apart by identity. Plain "use cache" shares only these; a memory
  * handler an app registers or sets is a data cache adapter like any other. A
  * `Symbol.for` brand, so duplicated stage modules recognise each other's.
@@ -737,6 +764,11 @@ class LazyDataCacheHandler implements CacheHandler {
   private loadedHandler: CacheHandler | undefined;
 
   constructor(private readonly load: () => Promise<void>) {}
+
+  /** See `builtInUseCacheHandler`. */
+  [LOADED_HANDLER](): CacheHandler | undefined {
+    return this.loadedHandler;
+  }
 
   private resolve(): Promise<CacheHandler> {
     return (this.resolved ??= shareIsolatePromise(
@@ -810,7 +842,9 @@ function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undef
 function getDefaultKindMemoryHandler(): CacheHandler {
   const maxSize = globalSizes[DEFAULT_KIND_MAX_SIZE_KEY];
   return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??=
-    maxSize === 0 ? new NoOpCacheHandler() : new MemoryCacheHandler(maxSize));
+    maxSize === 0
+      ? new NoOpCacheHandler()
+      : markFrameworkMemoryHandler(new MemoryCacheHandler(maxSize)));
 }
 
 /**

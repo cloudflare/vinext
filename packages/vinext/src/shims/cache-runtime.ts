@@ -1392,7 +1392,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // built-in handler must still hold it fresh, so the request reuses no
         // more than the handler would serve (nothing at `cacheMaxMemorySize:
         // 0`, nor once it expires or another request invalidates its tags).
-        // Otherwise the read goes through the handler.
+        // Otherwise the read goes through the handler. A handler an app
+        // supplied can't be asked, so its fill is reused, as Next.js reuses a
+        // completed invocation.
         if (
           fill &&
           !(
@@ -1794,21 +1796,24 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             // still missing or stale there. A failed write keeps it too. Like
             // Next.js, which retains the invocation while its write is pending
             // and keeps its metadata when the write fails (`pendingCompletion`
-            // in use-cache-wrapper.ts). Only what a handler keeps: it stores no
-            // `revalidate: 0` entry, and plain "use cache" no `expire: 0` one,
-            // and a built-in handler may keep nothing, drop an oversized entry
-            // (its `set()` has stored it, or not, by now) or have applied a
-            // revalidation of its tags since the fill began.
+            // in use-cache-wrapper.ts). With a handler an app supplied, kept
+            // whatever it stores, as Next.js retains completed invocations for
+            // every handler that isn't built in (`holdsCacheEntry` can't tell).
+            // With a built-in handler, only what it keeps: it stores no
+            // `revalidate: 0` or "use cache" `expire: 0` entry, and it may keep
+            // nothing, drop an oversized entry (its `set()` has stored it, or
+            // not, by now) or have applied a revalidation of its tags since
+            // the fill began.
+            const held = holdsCacheEntry(
+              handler,
+              cacheValue.data.url,
+              cacheValue,
+              handlerRevalidations,
+              softTags,
+            );
             if (
-              revalidateSeconds !== 0 &&
-              effectiveLife.expire !== 0 &&
-              holdsCacheEntry(
-                handler,
-                cacheValue.data.url,
-                cacheValue,
-                handlerRevalidations,
-                softTags,
-              ) !== false
+              held === undefined ||
+              (held && revalidateSeconds !== 0 && effectiveLife.expire !== 0)
             ) {
               recordRequestFill?.(
                 cacheValue.data.url,

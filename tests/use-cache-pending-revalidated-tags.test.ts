@@ -18,6 +18,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  configureMemoryCacheHandler,
+  configureUseCacheMemorySize,
+  getDataCacheHandler,
   MemoryCacheHandler,
   NoOpCacheHandler,
   setDataCacheHandler,
@@ -57,6 +60,15 @@ class LaggingAdapter implements CacheHandler {
   async revalidateTag(): Promise<void> {}
 }
 
+// Installs vinext's own memory handler, as an app with no data cache adapter
+// gets. A `MemoryCacheHandler` an app sets is an adapter, like Next.js's
+// user-configured handlers.
+function useBuiltInMemoryHandler(cacheMaxMemorySize?: number): MemoryCacheHandler {
+  delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.cacheHandler")];
+  configureMemoryCacheHandler({ cacheMaxMemorySize });
+  return getDataCacheHandler() as MemoryCacheHandler;
+}
+
 let now = 1_000_000;
 const tick = (ms = 10) => {
   now += ms;
@@ -90,6 +102,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     setDataCacheHandler(new MemoryCacheHandler());
+    configureUseCacheMemorySize();
   });
 
   it("discards the entry from before the revalidation once, then reuses the regenerated one", async () => {
@@ -197,7 +210,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
 
   it("reuses the regenerated entry on a frozen clock with the built-in memory handler", async () => {
     // Its own tag check counts an entry dated with the revalidation as expired.
-    setDataCacheHandler(new MemoryCacheHandler());
+    useBuiltInMemoryHandler();
     let runs = 0;
     const cached = registerCachedFunction(
       async () => {
@@ -220,7 +233,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
   });
 
   it("keeps no fill the built-in memory handler has since expired", async () => {
-    setDataCacheHandler(new MemoryCacheHandler());
+    useBuiltInMemoryHandler();
     let runs = 0;
     const cached = registerCachedFunction(
       async () => {
@@ -245,8 +258,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
   });
 
   it("keeps no fill whose tag another request revalidated in the built-in memory handler", async () => {
-    const handler = new MemoryCacheHandler();
-    setDataCacheHandler(handler);
+    const handler = useBuiltInMemoryHandler();
     let runs = 0;
     const cached = registerCachedFunction(
       async () => {
@@ -306,7 +318,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
   });
 
   it("keeps a fill to the request that stored it", async () => {
-    setDataCacheHandler(new MemoryCacheHandler());
+    useBuiltInMemoryHandler();
     let runs = 0;
     const cached = registerCachedFunction(
       async () => {
@@ -399,11 +411,11 @@ describe('"use cache" after a tag revalidated in the same request', () => {
   });
 
   it.each([
-    ["the no-op handler", () => new NoOpCacheHandler()],
-    ["a memory handler sized zero", () => new MemoryCacheHandler({ cacheMaxMemorySize: 0 })],
-    ["a memory handler too small for the entry", () => new MemoryCacheHandler(1)],
-  ])("keeps no fill that %s doesn't store", async (_name, createHandler) => {
-    setDataCacheHandler(createHandler());
+    ["the no-op handler", () => setDataCacheHandler(new NoOpCacheHandler())],
+    ["the built-in memory handler sized zero", () => useBuiltInMemoryHandler(0)],
+    ["the built-in memory handler too small for the entry", () => useBuiltInMemoryHandler(1)],
+  ])("keeps no fill that %s doesn't store", async (_name, install) => {
+    install();
     const { cached, runs } = taggedCounter(`not-stored-${_name}`);
     const reads = await inServerAction(async () => {
       updateTag("pending-tag");
@@ -419,8 +431,7 @@ describe('"use cache" after a tag revalidated in the same request', () => {
 
   it("keeps no fill the memory handler has since evicted", async () => {
     // Room for one entry: the second fill evicts the first.
-    const handler = new MemoryCacheHandler(1);
-    setDataCacheHandler(handler);
+    const handler = useBuiltInMemoryHandler(1);
     vi.spyOn(
       handler as unknown as { estimateEntrySize: () => number },
       "estimateEntrySize",
@@ -437,6 +448,74 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     });
 
     expect(reads).toEqual(["evicted-a-1", "evicted-a-2"]);
+  });
+
+  // Next.js retains completed invocations for every handler that isn't built
+  // in, whatever it stores (`isBuiltInCacheHandler` in use-cache-wrapper.ts).
+  it.each([
+    ["a memory handler sized zero", () => new MemoryCacheHandler({ cacheMaxMemorySize: 0 })],
+    ["a memory handler too small for the entry", () => new MemoryCacheHandler(1)],
+  ])("keeps a fill that an app's %s doesn't store", async (name, createHandler) => {
+    setDataCacheHandler(createHandler());
+    const { cached, runs } = taggedCounter(`app-handler-${name}`);
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      tick();
+      const first = await cached();
+      tick();
+      return [first, await cached()];
+    });
+
+    expect(reads).toEqual([`app-handler-${name}-1`, `app-handler-${name}-1`]);
+    expect(runs()).toBe(1);
+  });
+
+  it.each([
+    ["revalidate: 0", { revalidate: 0 }],
+    ["expire: 0", { stale: 0, revalidate: 0, expire: 0 }],
+  ])("keeps a %s fill with an app's handler", async (name, life) => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("pending-tag");
+        cacheLife(life);
+        return `zero-life-${++runs}`;
+      },
+      `test:pending-revalidated-tags:zero-life-${name}`,
+      "remote",
+    );
+    // On a frozen clock, the adapter's copy is dated with the revalidation, so
+    // only the request's own fill can be reused.
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      return [await cached(), await cached()];
+    });
+
+    expect(reads).toEqual(["zero-life-1", "zero-life-1"]);
+    expect(runs).toBe(1);
+  });
+
+  it("keeps no zero-life fill with the built-in memory handler", async () => {
+    useBuiltInMemoryHandler();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("pending-tag");
+        cacheLife({ revalidate: 0 });
+        return `built-in-zero-life-${++runs}`;
+      },
+      "test:pending-revalidated-tags:built-in-zero-life",
+      "remote",
+    );
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      tick();
+      const first = await cached();
+      tick();
+      return [first, await cached()];
+    });
+
+    expect(reads).toEqual(["built-in-zero-life-1", "built-in-zero-life-2"]);
   });
 
   it("compares a revalidated path's implicit tag with the entry's date too", async () => {
