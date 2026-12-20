@@ -2231,10 +2231,10 @@ function ensureCloudflareViteEnvironment(
     return;
   }
   if (firstArgument.type === "SpreadElement" || firstArgument.type !== "ObjectExpression") {
-    // A Pages Router Worker runs in any environment: keep the app's options.
-    if (!isAppRouter) return;
     throw new Error(
-      "The cloudflare() plugin options must be a static object for vinext init to configure the App Router Vite environment.",
+      isAppRouter
+        ? "The cloudflare() plugin options must be a static object for vinext init to configure the App Router Vite environment."
+        : "The cloudflare() plugin options must be a static object for vinext init to configure the Pages Router Worker environment.",
     );
   }
   const argumentObject = firstArgument as AstObject;
@@ -2244,7 +2244,6 @@ function ensureCloudflareViteEnvironment(
   );
   const existingViteEnvironment = viteEnvironmentProperties.at(-1);
   if (existingViteEnvironment) {
-    if (!isAppRouter) return;
     const propertyIndex = argumentObject.properties.lastIndexOf(existingViteEnvironment);
     if (
       argumentObject.properties
@@ -2257,7 +2256,9 @@ function ensureCloudflareViteEnvironment(
     }
     if (existingViteEnvironment.value.type !== "ObjectExpression") {
       throw new Error(
-        'The cloudflare() viteEnvironment option must be a static object with name: "rsc" and childEnvironments containing "ssr".',
+        isAppRouter
+          ? 'The cloudflare() viteEnvironment option must be a static object with name: "rsc" and childEnvironments containing "ssr".'
+          : 'The cloudflare() viteEnvironment option must be a static object with name: "ssr".',
       );
     }
     const environmentObject = existingViteEnvironment.value as AstObject;
@@ -2265,6 +2266,20 @@ function ensureCloudflareViteEnvironment(
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === "name",
     );
+    if (!isAppRouter) {
+      const name = nameProperties[0];
+      if (
+        environmentObject.properties.some((property) => property.type === "SpreadElement") ||
+        nameProperties.length !== 1 ||
+        name?.value.type !== "Literal" ||
+        name.value.value !== "ssr"
+      ) {
+        throw new Error(
+          'The cloudflare() viteEnvironment option must statically set name: "ssr" so the legacy Wrangler scripts find the Pages Router Worker in dist/server.',
+        );
+      }
+      return;
+    }
     const childEnvironmentProperties = environmentObject.properties.filter(
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === "childEnvironments",

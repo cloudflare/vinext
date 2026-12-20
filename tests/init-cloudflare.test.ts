@@ -950,18 +950,47 @@ export default { plugins: [vinext(), ${call}] };
       }
     });
 
-    it("keeps an existing viteEnvironment or dynamic cloudflare() options", () => {
-      for (const setup of [
-        'cloudflare({ viteEnvironment: { name: "worker" } })',
-        "cloudflare(cloudflareOptions)",
-      ]) {
-        const input = `import vinext from "vinext";
+    it("keeps an existing ssr viteEnvironment", () => {
+      const input = `import vinext from "vinext";
 import { cloudflare } from "@cloudflare/vite-plugin";
+export default { plugins: [vinext(), cloudflare({ viteEnvironment: { name: "ssr" } })] };
+`;
+      expect(updateViteConfigForCloudflare("vite.config.ts", input, legacy)).toBe(input);
+    });
+
+    it.each([
+      ['cloudflare({ viteEnvironment: { name: "worker" } })', /must statically set name: "ssr"/],
+      ["cloudflare({ viteEnvironment: { name: environmentName } })", /must statically set name/],
+      ["cloudflare({ viteEnvironment: { ...environment } })", /must statically set name/],
+      ["cloudflare({ viteEnvironment: environment })", /must be a static object with name/],
+      [
+        'cloudflare({ viteEnvironment: { name: "ssr" }, ...cloudflareOptions })',
+        /must appear after any spread properties/,
+      ],
+      ["cloudflare(cloudflareOptions)", /options must be a static object/],
+    ])("rejects %s, which would build the Worker outside dist/server", (setup, message) => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+const environmentName = "ssr";
+const environment = { name: environmentName };
 const cloudflareOptions = {};
 export default { plugins: [vinext(), ${setup}] };
 `;
-        expect(updateViteConfigForCloudflare("vite.config.ts", input, legacy)).toBe(input);
-      }
+      expect(() => updateViteConfigForCloudflare("vite.config.ts", input, legacy)).toThrow(message);
+    });
+
+    it("leaves the viteEnvironment of a non-legacy Pages Router config alone", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+const cloudflareOptions = {};
+export default { plugins: [vinext(), cloudflare(cloudflareOptions)] };
+`;
+      expect(
+        updateViteConfigForCloudflare("vite.config.ts", input, {
+          ...legacy,
+          cache: { ...legacy.cache, legacyWrangler: false },
+        }),
+      ).toBe(input);
     });
 
     it("pins the ssr environment in a generated config", () => {
