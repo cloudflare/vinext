@@ -1671,7 +1671,10 @@ describe("fetch cache shim", () => {
     }
 
     it.each([
-      ["a URL and a signal in init", (signal: AbortSignal) => fetch(url, { signal, next: { revalidate: 1 } })],
+      [
+        "a URL and a signal in init",
+        (signal: AbortSignal) => fetch(url, { signal, next: { revalidate: 1 } }),
+      ],
       [
         "a Request carrying the signal",
         (signal: AbortSignal) => fetch(new Request(url, { signal }), { next: { revalidate: 1 } }),
