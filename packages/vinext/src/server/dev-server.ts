@@ -924,16 +924,10 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
-    // Like Next.js base-server.ts, a direct /404 or /500 page request answers
-    // with that status. Next exempts only /404 data requests. As in the prod
-    // handler, a middleware rewrite status wins.
-    if (statusCode === undefined) {
-      if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
-      else if (route.pattern === "/500") res.statusCode = 500;
-    }
-    // Like Next.js's route module `prepare`, decide the data request's
-    // matched path before the page renders: a status getServerSideProps sets,
-    // a notFound or a failed render keeps it.
+    // Like Next.js (base-server.ts, then the route module's `prepare`), decide
+    // the data request's matched path before the page renders, and before a
+    // direct /404 or /500 request gets its status: a status getServerSideProps
+    // sets, a notFound or a failed render keeps it.
     if (isDataReq && (statusCode ?? res.statusCode) === 200) {
       // Like Next.js's removeTrailingSlash, a locale root is `/fr`, not `/fr/`.
       const routePathname = patternToNextFormat(route.pattern);
@@ -945,6 +939,13 @@ export function createSSRHandler(
             : `/${locale}${routePathname}`
           : routePathname,
       );
+    }
+    // Like Next.js base-server.ts, a direct /404 or /500 page request answers
+    // with that status. Next exempts only /404 data requests. As in the prod
+    // handler, a middleware rewrite status wins.
+    if (statusCode === undefined) {
+      if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
+      else if (route.pattern === "/500") res.statusCode = 500;
     }
     // Implements the Next.js `req.url` contract: data-fetching methods observe
     // the original request URL. For ordinary page requests this defaults to

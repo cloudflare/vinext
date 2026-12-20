@@ -1641,6 +1641,9 @@ describe("Pages Router integration", () => {
     const res = await fetch(`${baseUrl}/_next/data/test-build-id/500.json`);
     expect(res.status).toBe(500);
     expect(res.headers.get("content-type")).toContain("text/html");
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct /500 request its status.
+    expect(res.headers.get("x-nextjs-matched-path")).toBe("/500");
     expect(await res.text()).toContain("custom pages/500");
   });
 
@@ -9609,14 +9612,14 @@ describe("Production server middleware (Pages Router)", () => {
       expect(unserializable.status).toBe(500);
     });
 
-    // A direct `/500` request already has status 500 when the page is
-    // prepared, as in dev, so its data URL (answered with the HTML document)
-    // gets no matched path.
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct `/500` request its status, so its data URL
+    // (answered with the HTML document) keeps it, as in dev.
     it("decides the matched path for the /500 and /404 data responses", async () => {
       const page = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/500.json`);
       expect(page.status).toBe(500);
       expect(page.headers.get("content-type")).toContain("text/html");
-      expect(page.headers.get("x-nextjs-matched-path")).toBeNull();
+      expect(page.headers.get("x-nextjs-matched-path")).toBe("/500");
 
       // Next.js sets a direct `/404` request's status only when it is not a
       // data request (base-server.ts), so the `/404` data URL keeps it, as in dev.

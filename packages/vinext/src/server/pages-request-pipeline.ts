@@ -1227,14 +1227,10 @@ export async function runPagesRequest(
     // `prepare`, before the page renders, when the status so far is 200, so
     // getServerSideProps sees it on `res`, and a status it sets, a notFound or
     // a failed render keeps it.
-    // A direct `/500` request already has status 500 when it is prepared, so
-    // it gets none. Next.js sets a direct `/404` request's status only when it
-    // is not a data request (base-server.ts), so a `/404` data request keeps it.
+    // Next.js's base-server.ts sets it before it gives a direct `/404` or
+    // `/500` request its status, so their data requests keep it too.
     const matchedPathForRender = (match: PageRouteMatch | null): string | null =>
-      (isDataReq || isDataRequest) &&
-      match &&
-      match.route.pattern !== "/500" &&
-      (middlewareStatus ?? 200) === 200
+      (isDataReq || isDataRequest) && match && (middlewareStatus ?? 200) === 200
         ? matchedPathnameForRoute(match.route.pattern)
         : null;
     // Convert staged middleware headers to a Web Headers object for renderPage.

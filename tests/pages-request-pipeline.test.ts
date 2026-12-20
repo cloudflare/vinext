@@ -885,14 +885,12 @@ describe("middleware", () => {
     expect(errorPageNotModified.response.headers.get("content-type")).toBeNull();
   });
 
-  // A direct `/500` request has status 500 before the page renders, so, as in
-  // Next.js's route module `prepare`, its data request gets no matched path,
-  // staged or added after render. Next.js sets a direct `/404` request's
-  // status only when it is not a data request (base-server.ts), so a `/404`
-  // data request gets it.
+  // Next.js's base-server.ts sets the matched path while the status is still
+  // 200, before it gives a direct `/404` or `/500` request its status, so
+  // their data requests get it, staged and after render.
   it.each([
     ["/404", "/404"],
-    ["/500", null],
+    ["/500", "/500"],
   ])("stages the matched path for a %s data request as %s", async (pattern, expected) => {
     const renderPage = vi.fn(
       async (_request: Request, _url: string, _options: unknown, staged?: Headers) =>
@@ -912,7 +910,7 @@ describe("middleware", () => {
 
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
-    expect(await result.response.text()).toBe(expected ?? "");
+    expect(await result.response.text()).toBe(expected);
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe(expected);
   });
 
