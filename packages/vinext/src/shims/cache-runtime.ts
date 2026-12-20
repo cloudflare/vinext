@@ -22,7 +22,9 @@
  * Cache variants:
  * - "use cache"           — shared cache (default profile)
  * - "use cache: remote"   — shared cache (explicit)
- * - "use cache: private"  — per-request cache (not shared across requests)
+ * - "use cache: private"  — per-request cache (not shared across requests); in
+ *                           development also persisted, scoped by the request's
+ *                           cookies and headers
  */
 
 import { cache as reactCache } from "react";
@@ -59,7 +61,9 @@ import {
   getRequestContext,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import { isDraftModeEnabled, markDynamicUsage } from "./headers.js";
+import { getRequestHeadersAndCookies, isDraftModeEnabled, markDynamicUsage } from "./headers.js";
+import { getDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
+import { getDevHmrGeneration } from "./internal/dev-hmr-generation.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
 import {
   createPprFallbackShellSuspensePromise,
@@ -265,7 +269,7 @@ export type CacheContext = {
   nestedLifeConfigs: CacheLifeConfig[];
   /** Cache variant: "default" | "remote" | "private" */
   variant: string;
-  /** Root params observed while producing this public cache entry. */
+  /** Root params observed while producing this cache entry. */
   readRootParamNames?: Set<string>;
   /** Whether cacheLife() was called with an explicit revalidate value */
   hasExplicitRevalidate: boolean;
@@ -283,6 +287,18 @@ export type CacheContext = {
    * storing request-specific output under a shared cache key.
    */
   invalidDynamicUsageError?: unknown;
+  /**
+   * A "use cache: private" scope's request cookies, copied when its invocation
+   * began. `cookies()` reads them there, like Next.js's private-cache work
+   * unit with its fresh copy of the request's cookies.
+   */
+  requestCookies?: Map<string, string>;
+  /**
+   * Its request headers, as `headers()` reads them, taken with the cookies.
+   * `headers()` reads them there, like Next.js's private-cache work unit with
+   * `HeadersAdapter.fresh(outerWorkUnitStore.headers)`.
+   */
+  requestHeaders?: Headers;
 };
 
 // Store on globalThis via Symbol so headers.ts can detect "use cache" scope
@@ -589,6 +605,173 @@ export function clearPrivateCache(): void {
   }
 }
 
+/**
+ * A "use cache: private" result retained for the rest of the request, with the
+ * metadata collected alongside it.
+ */
+type PrivateCacheEntry<TResult> = {
+  result: TResult;
+  serialized?: SerializedCacheResult["cacheEntry"];
+  tags: readonly string[];
+  readRootParamNames?: ReadonlySet<string>;
+  life?: CacheLifeConfig;
+};
+
+/**
+ * What a "use cache: private" invocation left in the request's private cache:
+ * its entry, or, while it is still shared with concurrent callers, its error
+ * with the life it resolved before failing.
+ */
+type PrivateCacheOutcome<TResult> =
+  | { entry: PrivateCacheEntry<TResult> }
+  | { error: unknown; life: CacheLifeConfig | undefined };
+
+/**
+ * A request's private cache slot. `settled` tells a completed entry, which a
+ * forced revalidation bypasses, from a pending invocation, which every
+ * concurrent caller joins, like Next.js's separate pending and completed
+ * invocation maps.
+ */
+type PrivateCacheSlot<TResult> = {
+  outcome: Promise<PrivateCacheOutcome<TResult>>;
+  settled: boolean;
+};
+
+/**
+ * Hand a joined or retained private result's metadata to the caller's own
+ * scope, like Next.js's `serveJoinedCacheEntry`: a private parent that reuses
+ * it then records the tags, root params and life its own execution would
+ * have. At the top level its life still reaches the request, since the
+ * invocation that produced it may have run inside a parent whose explicit
+ * `cacheLife()` overrode it.
+ */
+function replayPrivateCacheMetadata(entry: PrivateCacheEntry<unknown>): void {
+  const parentCtx = cacheContextStorage.getStore();
+  if (parentCtx) {
+    for (const tag of entry.tags) {
+      if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+    }
+    propagateRootParamNamesToParent(entry.readRootParamNames);
+  }
+  if (entry.life) propagateCacheLife(parentCtx, entry.life);
+}
+
+// ---------------------------------------------------------------------------
+// Development persistence for "use cache: private"
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether this request was sent with `cache-control: no-cache` (as a hard
+ * reload is), which in dev bypasses persisted private entries, like Next.js's
+ * `shouldForceRevalidate`.
+ */
+function isDevNoCacheRequest(): boolean {
+  return getRequestHeadersAndCookies()?.headers.get("cache-control") === "no-cache";
+}
+
+/**
+ * The headers and cookies a private scope starting here reads. Like Next.js,
+ * which creates a nested private store from `outerWorkUnitStore.cookies` and
+ * `.headers`, a private scope inside a private parent takes the parent's
+ * copies, not the live request's, whose cookies a Server Action may have
+ * changed since.
+ */
+function getPrivateScopeRequest(): ReturnType<typeof getRequestHeadersAndCookies> {
+  const parent = cacheContextStorage.getStore();
+  if (parent?.variant === "private" && parent.requestCookies && parent.requestHeaders) {
+    return { headers: parent.requestHeaders, cookies: parent.requestCookies };
+  }
+  return getRequestHeadersAndCookies();
+}
+
+// Ported from Next.js (server/use-cache/use-cache-wrapper.ts). Next-internal
+// cookies that must not vary the private cache key, since they're not part of
+// the application's own cookie state.
+const COOKIES_EXCLUDED_FROM_PRIVATE_CACHE_KEY = new Set<string>([
+  "next-instant-navigation-testing",
+]);
+
+// Request and transport headers that must not vary the private cache key: they
+// differ between otherwise-equivalent requests (a reload adds `cache-control`,
+// `accept` and `sec-fetch-*` differ between an HTML and an RSC request) or are
+// connection- and proxy-level. `cookie` is keyed separately, through the cookie
+// exclusions above. Flight headers are already gone from what `headers()` reads.
+const HEADERS_EXCLUDED_FROM_PRIVATE_CACHE_KEY = new Set<string>([
+  "accept",
+  "accept-encoding",
+  "cache-control",
+  "connection",
+  "cookie",
+  "if-match",
+  "if-modified-since",
+  "if-none-match",
+  "if-range",
+  "if-unmodified-since",
+  "keep-alive",
+  "pragma",
+  "priority",
+  "purpose",
+  "range",
+  "sec-fetch-dest",
+  "sec-fetch-mode",
+  "sec-fetch-site",
+  "sec-fetch-user",
+  "sec-purpose",
+  "te",
+  "upgrade",
+  "upgrade-insecure-requests",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-port",
+  "x-forwarded-proto",
+]);
+
+function compareEntryNames(
+  [nameA]: readonly [string, string],
+  [nameB]: readonly [string, string],
+): number {
+  return nameA < nameB ? -1 : nameA > nameB ? 1 : 0;
+}
+
+/**
+ * Scope a development private cache key by the request's cookies and headers,
+ * like Next.js's `computePrivateCacheKeyRequestSuffix`, so entries for distinct
+ * requests don't collide. Like Next.js it over-keys: a cache that reads one
+ * cookie still varies by all of them.
+ */
+function computePrivateCacheKeyRequestSuffix(
+  request: ReturnType<typeof getRequestHeadersAndCookies>,
+): string {
+  if (!request) return "";
+  const relevantCookies = [...request.cookies]
+    .filter(([name]) => !COOKIES_EXCLUDED_FROM_PRIVATE_CACHE_KEY.has(name))
+    .sort(compareEntryNames);
+  const relevantHeaders = [...request.headers.entries()]
+    .filter(([name]) => !HEADERS_EXCLUDED_FROM_PRIVATE_CACHE_KEY.has(name))
+    .sort(compareEntryNames);
+  if (relevantCookies.length === 0 && relevantHeaders.length === 0) return "";
+  return JSON.stringify({ cookies: relevantCookies, headers: relevantHeaders });
+}
+
+// Next.js keeps a persisted dev entry from outliving a code edit with the HMR
+// refresh hash in every cache key. Vinext keys dev private entries by the
+// dev-server-wide HMR generation, which the RSC entry bumps on every server
+// edit (see dev-hmr-generation.ts), and by a registration number: an edit
+// makes Vite re-evaluate the edited module and its importers, which registers
+// their cache functions again. Each registration takes a new number from this
+// counter (on globalThis, so it survives the re-evaluated runtime).
+const _DEV_REGISTRATION_COUNTER_KEY = Symbol.for("vinext.cacheRuntime.devRegistrationCounter");
+
+function nextDevRegistrationId(): number {
+  const next = ((_g[_DEV_REGISTRATION_COUNTER_KEY] as number | undefined) ?? 0) + 1;
+  _g[_DEV_REGISTRATION_COUNTER_KEY] = next;
+  return next;
+}
+
+function isDevelopment(): boolean {
+  return typeof process !== "undefined" && process.env.NODE_ENV === "development";
+}
+
 // ---------------------------------------------------------------------------
 // Root-param-aware shared cache keys
 // ---------------------------------------------------------------------------
@@ -642,7 +825,7 @@ function isRootParamRedirect(entry: CacheHandlerValue | null): boolean {
 function propagateRootParamNamesToParent(names: ReadonlySet<string> | undefined): void {
   if (!names || names.size === 0) return;
   const parent = cacheContextStorage.getStore();
-  if (!parent || parent.variant === "private") return;
+  if (!parent) return;
   for (const name of names) parent.readRootParamNames?.add(name);
 }
 
@@ -684,19 +867,149 @@ function isServableCacheState(cacheState: string | undefined): boolean {
   );
 }
 
+const _BACKGROUND_REVALIDATIONS_KEY = Symbol.for("vinext.cacheRuntime.backgroundRevalidations");
+
+// Ported from Next.js's `backgroundRevalidations` (use-cache-wrapper.ts): the background
+// regeneration in flight for each resolved cache key, from before its generation starts
+// until its cache write settles, so a request that reads the same stale entry meanwhile
+// serves it without starting another.
+const backgroundRevalidations = (_g[_BACKGROUND_REVALIDATIONS_KEY] ??= new Map<
+  string,
+  Promise<void>
+>()) as Map<string, Promise<void>>;
+
 // Like Next.js, the background regeneration feeds neither its cache life nor its tags (its
 // own or its fetches') back into the request, or an enclosing cache, that served the stale
 // value.
-function regenerateInBackground(id: string, regenerate: () => Promise<unknown>): void {
-  const regeneration = runWithDetachedCacheObservations(() =>
-    runWithDetachedFetchObservations(() => cacheContextStorage.exit(regenerate)),
-  ).then(
-    () => undefined,
-    (error: unknown) => {
-      console.error(`[vinext] use cache: background regeneration failed for ${id}:`, error);
-    },
-  );
+function regenerateInBackground(
+  id: string,
+  cacheKey: string,
+  regenerate: () => Promise<unknown>,
+): void {
+  const regeneration: Promise<void> = runWithDetachedCacheObservations(() =>
+    runWithDetachedFetchObservations(() =>
+      // Deferred, like Next.js, so the task is registered before generation starts.
+      cacheContextStorage.exit(() => Promise.resolve().then(regenerate)),
+    ),
+  )
+    .then(
+      () => undefined,
+      (error: unknown) => {
+        console.error(`[vinext] use cache: background regeneration failed for ${id}:`, error);
+      },
+    )
+    .finally(() => {
+      if (backgroundRevalidations.get(cacheKey) === regeneration) {
+        backgroundRevalidations.delete(cacheKey);
+      }
+    });
+  backgroundRevalidations.set(cacheKey, regeneration);
   if (isInsideUnifiedScope()) getRequestContext().executionContext?.waitUntil(regeneration);
+}
+
+/** What a pending fill shares with the requests that join it. */
+type SharedCacheFill = {
+  serialized: NonNullable<SerializedCacheResult["cacheEntry"]>;
+  tags: readonly string[];
+  readRootParamNames?: ReadonlySet<string>;
+  cacheControl?: CacheControlMetadata;
+};
+
+/**
+ * How a failed fill rejects for its joiners: the leader's error, with the
+ * life its function resolved, which a joiner applies as the leader does.
+ */
+class SharedCacheFillRejection {
+  constructor(
+    readonly error: unknown,
+    readonly metadata: SharedCacheFillFailure,
+  ) {}
+}
+
+/** What a joiner of a failed fill needs to fail as the leader did. */
+type SharedCacheFillFailure = {
+  /** The key the failed entry resolved to, with the root params it read. */
+  cacheKey: string;
+  /** The life the leader's function resolved, when it settled. */
+  cacheControl?: CacheControlMetadata;
+  /** Whether the function itself rejected, which a short-stale render leaves out. */
+  rejected: boolean;
+  /**
+   * The tags and root params the leader handed its enclosing cache before a
+   * check after its function settled failed it.
+   */
+  parentContribution?: { tags: readonly string[]; readRootParamNames?: ReadonlySet<string> };
+};
+
+const _PENDING_CACHE_FILLS_KEY = Symbol.for("vinext.cacheRuntime.pendingCacheFills");
+
+// Ported from Next.js's `crossRequestPendingCacheInvocations`: concurrent
+// requests for the same cache key share one lookup and, on a miss, one fill.
+// Like Next.js's `skipCrossRequestDedupe`, production private caches and draft
+// mode requests never share one (both return before the shared cache path). A
+// dev private key carries the request's cookies and headers, so only requests
+// with the same ones share. An entry lives until the leader's write settles, so
+// a joiner that then misses still finds the entry.
+function getPendingCacheFills(): Map<string, Promise<SharedCacheFill | null>> {
+  return (_g[_PENDING_CACHE_FILLS_KEY] ??= new Map<
+    string,
+    Promise<SharedCacheFill | null>
+  >()) as Map<string, Promise<SharedCacheFill | null>>;
+}
+
+type CacheFillLeader = {
+  /**
+   * Settle the fill with the entry to share, or null when the result is not
+   * cacheable, so a joiner runs its own fill. Only the first `settle` or
+   * `fail` counts.
+   */
+  settle: (fill: SharedCacheFill | null | Promise<SharedCacheFill | null>) => void;
+  /**
+   * Fail the fill with the leader's error and the life its function resolved,
+   * so its joiners fail with it too.
+   */
+  fail: (error: unknown, metadata: SharedCacheFillFailure) => void;
+  /**
+   * Also register the fill under `key`: the root-param-specific key, once the
+   * fill shows which root params it read. A request that computes that key
+   * before the leader's write lands then joins instead of filling again.
+   */
+  alias: (key: string) => void;
+};
+
+/** Register this invocation as the leader of the pending fill for `key`. */
+function leadCacheFill(key: string): CacheFillLeader {
+  const fills = getPendingCacheFills();
+  let settle!: CacheFillLeader["settle"];
+  let fail!: CacheFillLeader["fail"];
+  const settled = new Promise<SharedCacheFill | null>((resolve, reject) => {
+    settle = resolve;
+    fail = (error, metadata) => reject(new SharedCacheFillRejection(error, metadata));
+  });
+  // A joiner may await this from another request, which in workerd needs the
+  // leader's request kept alive and the promise tagged with it.
+  const shared = shareIsolatePromise(settled);
+  // Without a joiner, the leader's own error surfaces in its render instead.
+  shared.catch(() => {});
+  const keys = [key];
+  let done = false;
+  const cleanup = () => {
+    done = true;
+    for (const registered of keys) {
+      if (fills.get(registered) === shared) fills.delete(registered);
+    }
+  };
+  shared.then(cleanup, cleanup);
+  fills.set(key, shared);
+  return {
+    settle,
+    fail,
+    alias(aliasKey) {
+      if (done || fills.has(aliasKey)) return;
+      keys.push(aliasKey);
+      fills.set(aliasKey, shared);
+    },
+  };
 }
 
 /**
@@ -730,9 +1043,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
   // visible after HMR. Without this, the MemoryCacheHandler returns stale
   // results because the cache key (module path + export name) doesn't
   // change when the file is edited — only the function body changes.
-  // Per-request ("use cache: private") caching still works in dev since
-  // it's scoped to a single request and doesn't persist across HMR.
-  const isDev = typeof process !== "undefined" && process.env.NODE_ENV === "development";
+  const isDev = isDevelopment();
+  // "use cache: private" is persisted in dev, like Next.js, in a store of its
+  // own that a data cache adapter can't replace. Its keys carry this
+  // registration's id and the dev HMR generation, so a server edit misses.
+  const isDevPrivate = isDev && cacheVariant === "private";
+  const devRegistrationKey = isDevPrivate ? `:dev-registration:${nextDevRegistrationId()}` : "";
 
   const invoke = (args: TArgs, replay?: CacheFlightArguments): Promise<TResult> => {
     if (cacheVariant === "private") {
@@ -780,7 +1096,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
     }
 
-    return trackPprFallbackShellCacheTask(async (): Promise<TResult> => {
+    // The fill this call leads, once it registers one: whatever fails the call
+    // before the fill settles must still settle it, or later requests for the
+    // key would wait on it forever.
+    let registeredFillLeader: CacheFillLeader | undefined;
+    const lookupAndFill = async (): Promise<TResult> => {
       const codec = await getRscModule();
       const clientReferences = codec.createClientTemporaryReferenceSet();
       const serverReferences = codec.createTemporaryReferenceSet();
@@ -910,13 +1230,38 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         return excludeUnprefetchableEntry(execution.stale, execution.result);
       }
 
-      // "use cache: private" uses per-request in-memory cache
+      // "use cache: private" uses per-request in-memory cache. In dev, a miss
+      // there reads through the persisted private store below, and what it
+      // serves is retained for the rest of the request.
+      let retainPrivateResult: ((entry: PrivateCacheEntry<TResult>) => void) | undefined;
+      // Like Next.js's `shouldForceRevalidate`, a dev request sent with
+      // `cache-control: no-cache` bypasses both the value retained earlier in
+      // the request and the dev store, but still joins a pending invocation.
+      // It still executes and stores.
+      const forceRevalidateDevPrivate = isDevPrivate && isDevNoCacheRequest();
       if (cacheVariant === "private") {
+        // Each entry is the invocation's promise, registered before it runs,
+        // so a concurrent call with the same key in this request joins the
+        // pending invocation and a later one reuses the completed entry, like
+        // Next.js's request-scoped pending and completed invocation maps
+        // (use-cache-wrapper.ts, ResolvableSharedCacheResult).
         const privateCache = _getPrivateState()._privateCache!;
-        const privateHit = privateCache.get(cacheKey) as
-          | { result: TResult; serialized?: SerializedCacheResult["cacheEntry"] }
-          | undefined;
-        if (privateHit !== undefined) {
+        const privateKey = cacheKey;
+        const privateSlot = privateCache.get(privateKey) as PrivateCacheSlot<TResult> | undefined;
+        if (privateSlot !== undefined && !(forceRevalidateDevPrivate && privateSlot.settled)) {
+          const outcome = await privateSlot.outcome;
+          if ("error" in outcome) {
+            // A failed invocation still hands its life to the enclosing scope
+            // (runCachedFunctionWithContext's `finally`), so a joiner records
+            // the life its own execution would have: in its private parent, or
+            // at the top level in the request.
+            if (outcome.life) {
+              propagateCacheLife(cacheContextStorage.getStore(), outcome.life);
+            }
+            throw outcome.error;
+          }
+          const privateHit = outcome.entry;
+          replayPrivateCacheMetadata(privateHit);
           // The private cache is heterogeneous across cached functions; the key
           // includes this function's stable id, so a hit belongs to this TResult.
           if (privateHit.serialized) {
@@ -929,16 +1274,59 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           return privateHit.result;
         }
 
-        const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
-        if (execution.cacheable) privateCache.set(cacheKey, execution);
-        return execution.result;
+        // Like Next.js, a draft mode request neither reads nor writes the dev store.
+        if (!isDevPrivate || isDraftModeEnabled()) {
+          let rejectedLife: CacheLifeConfig | undefined;
+          const pending = executeWithContext(callFn, callArgs, cacheVariant, rsc, (life) => {
+            rejectedLife = life;
+          });
+          const outcome: Promise<PrivateCacheOutcome<TResult>> = pending.then(
+            (execution) => ({
+              entry: {
+                result: execution.result,
+                serialized: execution.serialized,
+                tags: execution.ctx.tags,
+                readRootParamNames: execution.ctx.readRootParamNames,
+                life: execution.effectiveLife,
+              },
+            }),
+            (error: unknown) => ({ error, life: rejectedLife }),
+          );
+          const slot: PrivateCacheSlot<TResult> = { outcome, settled: false };
+          privateCache.set(privateKey, slot);
+          // A failed or unserializable invocation leaves nothing for a later
+          // call to reuse: drop it so the next call runs again. Callers that
+          // joined while it was pending share its outcome.
+          const dropPending = () => {
+            if (privateCache.get(privateKey) === slot) privateCache.delete(privateKey);
+          };
+          pending.then(
+            (execution) => {
+              slot.settled = true;
+              if (!execution.cacheable) dropPending();
+            },
+            () => {
+              slot.settled = true;
+              dropPending();
+            },
+          );
+          return (await pending).result;
+        }
+        retainPrivateResult = (entry) => {
+          if (entry.serialized) {
+            privateCache.set(privateKey, {
+              outcome: Promise.resolve({ entry }),
+              settled: true,
+            } satisfies PrivateCacheSlot<TResult>);
+          }
+        };
       }
 
       // Draft mode joins dev in skipping shared cache lookup/storage: the key
       // covers function id, build seed and arguments but not draft state, so a
       // preview request would otherwise seed unpublished content into an entry
       // later served to public requests. Mirrors Next.js's `isDraftMode` guard.
-      if (isDev || isDraftModeEnabled()) {
+      if (!isDevPrivate && (isDev || isDraftModeEnabled())) {
         const execution = await excludeUnprefetchableRejection((onRejected) =>
           executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
         );
@@ -947,7 +1335,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
       // Shared cache: plain "use cache" in this isolate's memory, "use cache:
       // remote" (and other named kinds) in the configured data cache adapter.
-      const handler = getUseCacheHandler(cacheVariant);
+      // A dev private entry goes to the dev-only private store, scoped by the
+      // request's cookies and headers.
+      const handler = isDevPrivate ? getDevPrivateCacheHandler() : getUseCacheHandler(cacheVariant);
       // Like Next.js's default "use cache" handler in production, plain "use
       // cache" treats an entry past its revalidate time as a miss, and doesn't
       // store an `expire: 0` entry, even in a memory handler it shares with
@@ -955,16 +1345,122 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // does "use cache: remote" without an adapter, where it lands in vinext's
       // own memory handler, as Next's `remote` falls back to that default
       // handler: the handler decides, as a lazy adapter proxy may resolve to it.
-      const missPastRevalidateCtx =
-        cacheVariant === "" || cacheVariant === "default"
+      const missPastRevalidateCtx = isDevPrivate
+        ? {}
+        : cacheVariant === "" || cacheVariant === "default"
           ? { missPastRevalidate: true }
           : { builtInMissPastRevalidate: true };
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
+      // The request's cookies, copied once (or a private parent's copy): the
+      // key is built from them, and the private function (a background
+      // regeneration too) reads them.
+      const devPrivateRequest = isDevPrivate ? getPrivateScopeRequest() : null;
+      if (isDevPrivate) {
+        cacheKey +=
+          `${devRegistrationKey}:dev-hmr:${getDevHmrGeneration()}` +
+          computePrivateCacheKeyRequestSuffix(devPrivateRequest);
+      }
       const coarseCacheKey = cacheKey;
       if (knownRootParamNames && rootParams) {
         cacheKey += computeRootParamsCacheKeySuffix(rootParams, knownRootParamNames);
       }
+
+      // A private cache is never left out of a render as a short-stale entry,
+      // including a dev private entry, which is the only private one here.
+      const excludesShortStale = !isDevPrivate;
+
+      // Like Next.js, join a concurrent request's pending lookup and fill for
+      // the same key, or lead one. Production private caches and draft mode
+      // requests (Next.js's `skipCrossRequestDedupe`) never reach this point.
+      //
+      // A Response Store replay is the regeneration of its key, like a
+      // background regeneration, which shares no fill either: it must run and
+      // rewrite the entry. Joining could also wait on the very request whose
+      // lookup is waiting on this regeneration.
+      for (;;) {
+        if (replay) break;
+        const pendingFill = getPendingCacheFills().get(cacheKey);
+        if (!pendingFill) break;
+        // Like Next.js, which shares a failed entry with its metadata, a
+        // joiner of a failed fill goes through the same root-param check as
+        // a successful one before it fails.
+        let fill: SharedCacheFill | null;
+        let rejection: SharedCacheFillRejection | undefined;
+        try {
+          fill = await pendingFill;
+          if (!fill) break;
+        } catch (error) {
+          if (!(error instanceof SharedCacheFillRejection)) throw error;
+          fill = null;
+          rejection = error;
+        }
+        // Like Next.js, a joiner checks the root params the fill read against
+        // its own and, when they differ, retries with the key they select.
+        const fillRootParamNames = knownRootParamsByFunctionId.get(id);
+        if (fillRootParamNames && fillRootParamNames.size > 0) {
+          if (!rootParams) break;
+          const rootParamsCacheKey =
+            coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, fillRootParamNames);
+          // A failed entry is shared under the key it resolved to: a joiner
+          // with the same root params fails with it, as in Next.js, and one
+          // with other root params retries under its own key.
+          if (rootParamsCacheKey !== (rejection ? rejection.metadata.cacheKey : cacheKey)) {
+            cacheKey = rootParamsCacheKey;
+            continue;
+          }
+        }
+        if (rejection) {
+          // The joiner applies the failed entry's life as the leader does
+          // (`runCachedFunctionWithContext`, `excludeUnprefetchableRejection`),
+          // with the claim a hit makes, nested-dynamic marker included. Only a
+          // rejection of the function itself is left out of a short-stale render.
+          const { cacheControl, rejected, parentContribution } = rejection.metadata;
+          const parentCtx = cacheContextStorage.getStore();
+          if (parentContribution && parentCtx) {
+            for (const tag of parentContribution.tags) {
+              if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+            }
+            propagateRootParamNamesToParent(parentContribution.readRootParamNames);
+          }
+          if (cacheControl) {
+            if (!(excludesShortStale && isOmittedFromRender(cacheControl.stale))) {
+              recordRequestScopedCacheControl(cacheControl);
+            }
+            if (rejected && excludesShortStale && isUnprefetchableInRender(cacheControl.stale)) {
+              markDynamicUsage();
+              const suspended =
+                createPprFallbackShellSuspensePromise<TResult>('dynamic "use cache"');
+              if (suspended) return suspended;
+            }
+          }
+          throw rejection.error;
+        }
+        if (!fill) break;
+        propagateRootParamNamesToParent(fill.readRootParamNames);
+        // As on a hit, an entry the render leaves out contributes neither tags
+        // nor life.
+        const omitted = excludesShortStale && isOmittedFromRender(fill.cacheControl?.stale);
+        if (!omitted) propagateCacheTagsToRequest(fill.tags);
+        const result = await rsc.createFromReadableStream<TResult>(
+          uint8ToStream(base64ToUint8(fill.serialized.body)),
+          {},
+          { preserveServerReferences: true },
+        );
+        if (!omitted) recordRequestScopedCacheControl(fill.cacheControl);
+        retainPrivateResult?.({
+          result,
+          serialized: fill.serialized,
+          tags: fill.tags,
+          readRootParamNames: fill.readRootParamNames,
+          life: fill.cacheControl && cacheControlToLife(fill.cacheControl),
+        });
+        return excludesShortStale
+          ? excludeUnprefetchableEntry(fill.cacheControl?.stale, result)
+          : result;
+      }
+      const fillLeader = replay ? undefined : leadCacheFill(cacheKey);
+      registeredFillLeader = fillLeader;
 
       // Check cache — deserialize via RSC stream when available, JSON otherwise.
       // Pass soft tags so that revalidatePath() / revalidateTag() invalidation
@@ -985,8 +1481,17 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
-      if (!_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
+      // Like Next.js, a background regeneration in flight when the lookup starts is
+      // recorded first: it may finish, and leave the map, before a slow read returns the
+      // entry it was refreshing, which must not start another.
+      let observedRevalidation: Promise<void> | undefined;
+      if (
+        !_hasPendingRevalidatedTag(softTags) &&
+        !_isOnDemandRevalidate() &&
+        !forceRevalidateDevPrivate
+      ) {
         try {
+          observedRevalidation = backgroundRevalidations.get(cacheKey);
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
             softTags,
@@ -1012,6 +1517,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         cacheKey = coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, combinedNames);
         if (existing?.cacheState) staleRedirect = existing;
         try {
+          observedRevalidation = backgroundRevalidations.get(cacheKey);
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
             softTags,
@@ -1032,16 +1538,68 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
-        const run = (onRejected?: (life: CacheLifeConfig) => void) =>
-          runCachedFunctionWithContext(
+        const run = (onRejected?: (life: CacheLifeConfig) => void) => {
+          let rejected = false;
+          let settledCacheControl: CacheControlMetadata | undefined;
+          let settledRootParamNames: ReadonlySet<string> | undefined;
+          let settledContext: CacheContext | undefined;
+          const running = runCachedFunctionWithContext(
             callFn,
             callArgs,
             cacheVariant,
             (value) => serializeCacheResult(value, rsc),
-            onRejected,
+            (life) => {
+              rejected = true;
+              onRejected?.(life);
+            },
+            devPrivateRequest ?? undefined,
+            (life, settledCtx) => {
+              settledContext = settledCtx;
+              // Like Next.js, whose failed entry keeps the root params it read,
+              // a joiner selects its key from them before it fails.
+              settledRootParamNames =
+                settledCtx.readRootParamNames && settledCtx.readRootParamNames.size > 0
+                  ? addKnownRootParamNames(id, settledCtx.readRootParamNames)
+                  : knownRootParamsByFunctionId.get(id);
+              settledCacheControl = {
+                revalidate: life.revalidate ?? cacheLifeProfiles.default.revalidate ?? 900,
+                expire: life.expire,
+                stale: life.stale,
+              };
+            },
           );
+          // Like Next.js, the joiners of a failed fill fail with the leader's
+          // error and its metadata, even when the leader's own render suspends
+          // on it instead, and when a check after the function settled failed.
+          if (propagate && fillLeader) {
+            running.catch((error: unknown) =>
+              fillLeader.fail(error, {
+                cacheKey:
+                  settledRootParamNames && settledRootParamNames.size > 0 && rootParams
+                    ? coarseCacheKey +
+                      computeRootParamsCacheKeySuffix(rootParams, settledRootParamNames)
+                    : cacheKey,
+                cacheControl: settledCacheControl,
+                rejected,
+                // `runCachedFunctionWithContext` hands a resolved function's tags
+                // and root params to the enclosing cache after the invalid
+                // dynamic usage check, before the nested-dynamic check.
+                ...(!rejected && settledContext && error !== settledContext.invalidDynamicUsageError
+                  ? {
+                      parentContribution: {
+                        tags: [...settledContext.tags],
+                        readRootParamNames: settledContext.readRootParamNames,
+                      },
+                    }
+                  : {}),
+              }),
+            );
+          }
+          return running;
+        };
         // A background regeneration doesn't feed the request that served the stale value.
-        const { result, ctx, effectiveLife, collectedResult } = await (propagate
+        const { result, ctx, effectiveLife, collectedResult } = await (propagate &&
+        excludesShortStale
           ? excludeUnprefetchableRejection(run)
           : run());
 
@@ -1049,8 +1607,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           ctx.readRootParamNames && ctx.readRootParamNames.size > 0
             ? addKnownRootParamNames(id, ctx.readRootParamNames)
             : knownRootParamsByFunctionId.get(id);
+        // Now that the root params are known, a same-root request computes the
+        // specific key: it must find this fill there until the write lands.
+        if (propagate && rootParamNames && rootParams) {
+          fillLeader?.alias(
+            coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, rootParamNames),
+          );
+        }
 
-        if (propagate && !isOmittedFromRender(effectiveLife.stale)) {
+        if (propagate && !(excludesShortStale && isOmittedFromRender(effectiveLife.stale))) {
           // Bubble the cache scope's tags up to the surrounding request so the
           // enclosing page / route-handler ISR entry is tagged for on-demand
           // revalidation (issue #1453). `ctx.tags` already includes any nested
@@ -1060,12 +1625,16 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const revalidateSeconds =
           effectiveLife.revalidate ?? cacheLifeProfiles.default.revalidate ?? 900;
 
+        // Settles once the write below does: a joiner of a fill that then
+        // misses in the store must find the entry (Next.js's
+        // `saveToCacheHandler` ordering).
+        let written: Promise<unknown> | undefined;
         // Serialization ran while the cache ALS was active so lazy Server
         // Component work is reflected in `ctx` before selecting the final key.
         if (collectedResult?.cacheEntry) {
           try {
             let cacheFunctionInvocation: VinextCacheFunctionInvocation | undefined;
-            if (options.serverReferenceId && options.encodeInvocation) {
+            if (!isDevPrivate && options.serverReferenceId && options.encodeInvocation) {
               try {
                 cacheFunctionInvocation = {
                   // Like the cache key, a public page cache replays without the
@@ -1150,16 +1719,26 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                 // The specific entry is still worth storing.
               }
               cacheValue.data.url = specificCacheKey;
-              write = handler.set(specificCacheKey, cacheValue, {
-                ...cacheContext,
-                // The stale entry this write refreshes, so a handler can tell a refresh
-                // from a write.
-                ...(staleEntry && specificCacheKey === cacheKey ? { staleEntry } : {}),
+              // Like Next.js's `saveToCacheHandler`, a `set()` that throws
+              // synchronously is a rejected write.
+              write = new Promise((resolve) => {
+                resolve(
+                  handler.set(specificCacheKey, cacheValue, {
+                    ...cacheContext,
+                    // The stale entry this write refreshes, so a handler can tell a refresh
+                    // from a write.
+                    ...(staleEntry && specificCacheKey === cacheKey ? { staleEntry } : {}),
+                  }),
+                );
               });
             } else {
-              write = handler.set(cacheKey, cacheValue, {
-                ...cacheContext,
-                ...(staleEntry ? { staleEntry } : {}),
+              write = new Promise((resolve) => {
+                resolve(
+                  handler.set(cacheKey, cacheValue, {
+                    ...cacheContext,
+                    ...(staleEntry ? { staleEntry } : {}),
+                  }),
+                );
               });
             }
             const stored = write.then(
@@ -1168,6 +1747,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                 // A handler failure skips caching but must not fail the render.
               },
             );
+            written = stored;
             // Like Next.js, which queues the write on the work store, a call in a
             // render, Server Action or route handler returns once the (specific
             // entry's) write has started, and the request keeps it alive. A
@@ -1182,9 +1762,36 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           }
         }
 
-        const value = collectedResult ? collectedResult.result : result;
+        const finalResult = collectedResult ? collectedResult.result : result;
+        if (propagate) {
+          const serialized = collectedResult?.cacheEntry;
+          // Like Next.js, joiners share the entry whether or not its write
+          // succeeds; they only wait for a write that started to settle.
+          const fill: SharedCacheFill | null = serialized
+            ? {
+                serialized,
+                tags: ctx.tags,
+                readRootParamNames: rootParamNames,
+                cacheControl: {
+                  revalidate: revalidateSeconds,
+                  expire: effectiveLife.expire,
+                  stale: effectiveLife.stale,
+                },
+              }
+            : null;
+          fillLeader?.settle(written ? written.then(() => fill) : fill);
+          retainPrivateResult?.({
+            result: finalResult,
+            serialized: collectedResult?.cacheEntry ?? null,
+            tags: ctx.tags,
+            readRootParamNames: rootParamNames,
+            life: effectiveLife,
+          });
+        }
         // A background regeneration doesn't feed the request that served the stale value.
-        return propagate ? excludeUnprefetchableEntry(effectiveLife.stale, value) : value;
+        return propagate && excludesShortStale
+          ? excludeUnprefetchableEntry(effectiveLife.stale, finalResult)
+          : finalResult;
       };
 
       if (
@@ -1200,7 +1807,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           // with only part of it; the value carries the same lifetime claim.
           const cacheControl = hitCacheControl(existing.cacheControl, existing.value);
           // An entry the render leaves out contributes neither tags nor life.
-          const omitted = isOmittedFromRender(cacheControl.stale);
+          const omitted = excludesShortStale && isOmittedFromRender(cacheControl.stale);
           // Surface the cached entry's tags to the surrounding request so the
           // enclosing page / route-handler ISR entry carries them even on a data
           // cache HIT — otherwise `revalidateTag()` could not evict the rendered
@@ -1212,17 +1819,52 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             { preserveServerReferences: true },
           );
           if (!omitted) recordRequestScopedCacheControl(cacheControl);
-          if (existing.cacheState === "stale") {
+          const hit = {
+            serialized: {
+              body: existing.value.data.body,
+              headers: existing.value.data.headers,
+            },
+            tags: existing.value.tags ?? [],
+            readRootParamNames: knownRootParamsByFunctionId.get(id),
+            cacheControl,
+          } satisfies SharedCacheFill;
+          fillLeader?.settle(hit);
+          retainPrivateResult?.({
+            ...hit,
+            result,
+            life: hit.cacheControl && cacheControlToLife(hit.cacheControl),
+          });
+          if (
+            existing.cacheState === "stale" &&
+            // The regeneration observed before the lookup may have finished since.
+            observedRevalidation === undefined &&
+            // Another may have started since the lookup began.
+            !backgroundRevalidations.has(cacheKey)
+          ) {
             const staleEntry = existing;
-            regenerateInBackground(id, () => generate(false, staleEntry));
+            regenerateInBackground(id, cacheKey, () => generate(false, staleEntry));
           }
-          return excludeUnprefetchableEntry(cacheControl.stale, result);
+          return excludesShortStale
+            ? excludeUnprefetchableEntry(cacheControl.stale, result)
+            : result;
         } catch {
           // Corrupted entry, fall through to re-execute
         }
       }
 
-      return generate(true, existing?.cacheState ? existing : undefined);
+      const generation = generate(true, existing?.cacheState ? existing : undefined);
+      // Like Next.js, the joiners of a failed fill fail with the leader's error.
+      if (fillLeader) {
+        generation.catch((error: unknown) => fillLeader.fail(error, { cacheKey, rejected: false }));
+      }
+      return generation;
+    };
+    return trackPprFallbackShellCacheTask(() => {
+      const lookup = lookupAndFill();
+      // A failed function has already failed the fill (only the first
+      // settlement counts); any other failure lets joiners run their own lookup.
+      lookup.catch(() => registeredFillLeader?.settle(null));
+      return lookup;
     }, cacheVariant);
   };
 
@@ -1326,20 +1968,24 @@ function hitCacheControl(
   };
 }
 
-function recordRequestScopedCacheControl(cacheControl: CacheControlMetadata): void {
-  // A hit must contribute the same claim its producing execution did — to the
-  // enclosing cache scope when nested, else to the request (like the MISS
-  // path's `propagateCacheLife`); otherwise the inner claim vanishes once the
-  // outer entry goes warm.
-  const life: CacheLifeConfig = {
+function cacheControlToLife(cacheControl: CacheControlMetadata): CacheLifeConfig {
+  return {
     // `false` is an indefinite lifetime and does not constrain the enclosing
     // scope's finite revalidation window.
     revalidate: cacheControl.revalidate === false ? undefined : cacheControl.revalidate,
     expire: cacheControl.expire,
     stale: cacheControl.stale,
   };
+}
+
+function recordRequestScopedCacheControl(cacheControl: CacheControlMetadata | undefined): void {
+  if (cacheControl === undefined) return;
+  // A hit must contribute the same claim its producing execution did — to the
+  // enclosing cache scope when nested, else to the request (like the MISS
+  // path's `propagateCacheLife`); otherwise the inner claim vanishes once the
+  // outer entry goes warm.
   const parentCtx = cacheContextStorage.getStore();
-  propagateCacheLife(parentCtx, life);
+  propagateCacheLife(parentCtx, cacheControlToLife(cacheControl));
 
   // A warm nested HIT must preserve the same dynamic-cache validation as the
   // MISS that produced it. The persisted cache-control fields already contain
@@ -1406,9 +2052,11 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   result: Awaited<ReturnType<T>>;
   cacheable: boolean;
   serialized?: SerializedCacheResult["cacheEntry"];
+  ctx: CacheContext;
+  effectiveLife: CacheLifeConfig;
   stale: number | undefined;
 }> {
-  const { result, effectiveLife, collectedResult } = await runCachedFunctionWithContext<
+  const { result, collectedResult, ctx, effectiveLife } = await runCachedFunctionWithContext<
     T,
     SerializedCacheResult<Awaited<ReturnType<T>>> | null
   >(fn, args, variant, (value) => serializeCacheResult(value, rsc), onRejected);
@@ -1416,6 +2064,8 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
     result: collectedResult ? collectedResult.result : result,
     cacheable: collectedResult?.cacheEntry !== null,
     serialized: collectedResult?.cacheEntry,
+    ctx,
+    effectiveLife,
     stale: effectiveLife.stale,
   };
 }
@@ -1472,6 +2122,13 @@ async function runCachedFunctionWithContext<
   ) => Promise<TCollected>,
   /** Called with the resolved life when `fn` rejects, before the rejection propagates. */
   onRejected?: (life: CacheLifeConfig) => void,
+  // A private scope's request headers and cookies, when the caller already took them.
+  privateRequest?: ReturnType<typeof getRequestHeadersAndCookies>,
+  /**
+   * Called with the resolved life and the scope's context once `fn` settles,
+   * before any check that can still fail the call.
+   */
+  onSettled?: (life: CacheLifeConfig, ctx: CacheContext) => void,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
   const parentCtx = cacheContextStorage.getStore();
 
@@ -1512,6 +2169,11 @@ async function runCachedFunctionWithContext<
     dynamicNestedCacheError: undefined,
     invalidDynamicUsageError: undefined,
   };
+  if (variant === "private") {
+    const request = privateRequest ?? getPrivateScopeRequest();
+    ctx.requestCookies = request?.cookies;
+    ctx.requestHeaders = request?.headers;
+  }
 
   let collectedResult: TCollected | undefined;
   const workUnitType: "cache" | "private-cache" = variant === "private" ? "private-cache" : "cache";
@@ -1550,6 +2212,12 @@ async function runCachedFunctionWithContext<
     // function still propagates: a cached page that calls `cacheLife()` and
     // then `notFound()` keeps its lifetime.
     effectiveLife = resolveCacheLife(ctx);
+    // Like Next.js, a private cache in dev is forced to `revalidate: 0` and a
+    // 5-minute `expire`, so its persisted entry is always served stale while a
+    // fresh one is warmed in the background.
+    if (ctx.variant === "private" && isDevelopment()) {
+      effectiveLife = { ...effectiveLife, revalidate: 0, expire: DYNAMIC_EXPIRE };
+    }
     // An outermost entry the render leaves out doesn't reach the request
     // (`isOmittedFromRender`). A private cache is never left out.
     if (variant === "private" || !isOmittedFromRender(effectiveLife.stale)) {
@@ -1567,6 +2235,7 @@ async function runCachedFunctionWithContext<
     ) {
       parentCtx.dynamicNestedCacheError ??= eagerError;
     }
+    onSettled?.(effectiveLife, ctx);
     if (rejected) onRejected?.(effectiveLife);
   }
 
@@ -1589,10 +2258,10 @@ async function runCachedFunctionWithContext<
         parentCtx.tags.push(tag);
       }
     }
-    if (parentCtx.variant !== "private") {
-      for (const name of ctx.readRootParamNames ?? []) {
-        parentCtx.readRootParamNames?.add(name);
-      }
+    // Like Next.js, a private parent tracks root params too: in dev its
+    // persisted entry is keyed by them.
+    for (const name of ctx.readRootParamNames ?? []) {
+      parentCtx.readRootParamNames?.add(name);
     }
   }
 

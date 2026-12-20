@@ -13,7 +13,7 @@ import {
   resolveOutputFileTracing,
 } from "../packages/vinext/src/build/output-file-tracing.js";
 import { loadNextConfig, resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 // A server-external package whose non-JS files are only read with fs at
 // runtime ships without them unless the app lists them in
@@ -98,7 +98,7 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
   }, 300_000);
 
   afterAll(() => {
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    if (root) removeIsolatedFixtureSync(root);
   });
 
   it("externalizes the server-external package into the Nitro output", () => {
@@ -173,7 +173,7 @@ describe("standalone output honours outputFileTracingIncludes and outputFileTrac
   }, 300_000);
 
   afterAll(() => {
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    if (root) removeIsolatedFixtureSync(root);
   });
 
   it("doesn't include the standalone output in itself", () => {

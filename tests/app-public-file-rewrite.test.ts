@@ -12,7 +12,12 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { createBuilder, preview, type PreviewServer, type ViteDevServer } from "vite";
 import vinext from "../packages/vinext/src/index.js";
-import { buildAppFixture, createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import {
+  buildAppFixture,
+  createIsolatedFixture,
+  startFixtureServer,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-public-file-rewrite");
 
@@ -203,7 +208,7 @@ describe("rewrite to a public file (vite preview)", () => {
   }, 120_000);
   afterAll(async () => {
     await server?.close();
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true });
+    if (tmpDir) await removeIsolatedFixture(tmpDir);
   });
   definePublicFileRewriteTests(() => baseUrl);
   defineMissingPublicFileTests(() => baseUrl);

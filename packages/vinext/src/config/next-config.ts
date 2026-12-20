@@ -314,6 +314,12 @@ export type NextConfig = {
    */
   skipTrailingSlashRedirect?: boolean;
   /**
+   * Generate statically typed links (`.next/types/link.d.ts`) for `next/link`,
+   * `next/navigation` and `next/form`. Replaces `experimental.typedRoutes`.
+   * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/typedRoutes
+   */
+  typedRoutes?: boolean;
+  /**
    * Compress responses from the Node production server. Defaults to true.
    * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compress
    */
@@ -580,6 +586,11 @@ export type ResolvedNextConfig = {
   assetPrefix: string;
   trailingSlash: boolean;
   skipTrailingSlashRedirect: boolean;
+  /**
+   * `typedRoutes` (or the legacy `experimental.typedRoutes`): typegen also
+   * writes `.next/types/link.d.ts`.
+   */
+  typedRoutes: boolean;
   /** Whether the Node production server compresses responses (`compress`, default true). */
   compress: boolean;
   skipProxyUrlNormalize: boolean;
@@ -621,6 +632,15 @@ export type ResolvedNextConfig = {
     beforeFiles: NextRewrite[];
     afterFiles: NextRewrite[];
     fallback: NextRewrite[];
+  };
+  /**
+   * `redirects` and `rewrites` as next.config returned them, before i18n
+   * locale prefixing. Typed links accept these sources: Next.js's typegen
+   * calls the config callbacks itself.
+   */
+  unprocessedCustomRoutes: {
+    redirects: NextRedirect[];
+    rewrites: ResolvedNextConfig["rewrites"];
   };
   headers: NextHeader[];
   images: NextConfig["images"];
@@ -1208,6 +1228,7 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   const experimental = readOptionalRecord(config.experimental);
   for (const key of [
     "skipTrailingSlashRedirect",
+    "typedRoutes",
     "cacheComponents",
     "cacheLife",
     "outputFileTracingIncludes",
@@ -2121,6 +2142,7 @@ export async function resolveNextConfig(
       assetPrefix: "",
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
+      typedRoutes: false,
       compress: true,
       skipProxyUrlNormalize: false,
       typescript: {},
@@ -2136,6 +2158,10 @@ export async function resolveNextConfig(
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      unprocessedCustomRoutes: {
+        redirects: [],
+        rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      },
       headers: [],
       images: undefined,
       i18n: null,
@@ -2525,6 +2551,8 @@ export async function resolveNextConfig(
   const cacheMaxMemorySize: number | undefined =
     typeof config.cacheMaxMemorySize === "number" ? config.cacheMaxMemorySize : undefined;
 
+  const unprocessedCustomRoutes = { redirects, rewrites };
+
   // Apply Next.js i18n locale-prefix transformation to redirects, rewrites,
   // and headers.
   // When i18n is configured and a rule does NOT carry `locale: false`, the
@@ -2571,6 +2599,8 @@ export async function resolveNextConfig(
     // dropping nullish nested values, so only a set legacy value overrides it.
     skipTrailingSlashRedirect:
       (experimental?.skipTrailingSlashRedirect ?? config.skipTrailingSlashRedirect) === true,
+    // Same for the legacy `experimental.typedRoutes`.
+    typedRoutes: (experimental?.typedRoutes ?? config.typedRoutes) === true,
     // Next.js disables compression only for an explicit `compress: false`.
     compress: config.compress !== false,
     skipProxyUrlNormalize:
@@ -2598,6 +2628,7 @@ export async function resolveNextConfig(
     prefetchInlining,
     redirects,
     rewrites,
+    unprocessedCustomRoutes,
     headers,
     images,
     i18n,

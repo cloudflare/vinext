@@ -9,7 +9,6 @@
  * Runs inside the actual Workers runtime (wrangler's workerd, or the Cloudflare
  * Vite plugin's in dev): Node cannot construct a 101 response at all.
  */
-import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
@@ -17,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { responseStoreAdapter } from "../packages/cloudflare/src/cache/response-store-adapter.js";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
-import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
+import { createIsolatedFixture, sourceVinextWorkerDeps, removeIsolatedFixture } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -226,7 +225,7 @@ describe.each(BUILDS)("WebSocket upgrades on the Workers runtime in $name", (bui
     // `dispose()` waits for a startup that may never finish; tear down directly.
     await worker?.raw.teardown();
     await devServer?.close();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   function webSocketUrl(pathname: string): string {

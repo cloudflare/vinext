@@ -117,7 +117,9 @@ describe("CJS interop (dependency scan)", () => {
       expect(errors.filter((error) => error.includes("dependency scan"))).toEqual([]);
     } finally {
       await server.close();
-      await rm(cacheDir, { recursive: true, force: true });
+      // Closing cancels the optimizers' in-flight runs without waiting for
+      // Rolldown to stop writing into their deps_temp_* directories.
+      await rm(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }, 60000);
 
@@ -151,7 +153,9 @@ describe("CJS interop (dependency scan)", () => {
       expect(optimized.default.named).toBe("linked");
     } finally {
       await server.close();
-      await rm(cacheDir, { recursive: true, force: true });
+      // Closing cancels the optimizers' in-flight runs without waiting for
+      // Rolldown to stop writing into their deps_temp_* directories.
+      await rm(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }, 60000);
 });

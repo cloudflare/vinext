@@ -115,6 +115,7 @@ export default {
         // Imported via template string in app-rsc-entry.ts (generated code),
         // so knip cannot trace the import statically.
         "src/server/prerender-work-unit-setup.ts",
+        "src/shims/internal/dev-hmr-generation.ts",
         "src/server/app-page-element-builder.ts",
         "src/server/app-page-request.ts",
         "src/server/app-hook-warning-suppression.ts",
