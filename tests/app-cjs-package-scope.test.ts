@@ -31,6 +31,7 @@ import {
   fetchHtml,
   sourceVinextWorkerDeps,
   startFixtureServer,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-cjs-package-scope");
@@ -211,7 +212,7 @@ describe('A root package.json with "type": "commonjs"', () => {
 
     afterAll(() => {
       server?.close();
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("pins the server output to ESM with a nested package scope", () => {
@@ -282,7 +283,7 @@ describe('A root package.json with "type": "commonjs"', () => {
 
       afterAll(() => {
         server?.close();
-        if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+        if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
       });
 
       it("emits a server entry that plain Node loads as ESM", () => {
@@ -334,7 +335,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("keeps an emitted package.json, pinned to ESM", () => {
@@ -375,7 +376,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("pins the server output directory to ESM", () => {
@@ -393,7 +394,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     let fixtureDir: string | undefined;
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("fails the build instead of emitting a server Node can't load", async () => {
@@ -448,7 +449,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("pins the real output directory to ESM", () => {
@@ -476,7 +477,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 120_000);
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("builds and emits a server entry that plain Node loads", () => {
@@ -493,7 +494,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     let fixtureDir: string | undefined;
 
     afterAll(() => {
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("fails the build instead of replacing the project's package.json", async () => {
@@ -531,7 +532,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 180_000);
 
     afterAll(() => {
-      if (build) fs.rmSync(build.fixtureDir, { recursive: true, force: true });
+      if (build) removeIsolatedFixtureSync(build.fixtureDir);
     });
 
     it("prerenders from the host-owned index.mjs Worker entry", () => {
@@ -550,7 +551,7 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 180_000);
 
     afterAll(() => {
-      if (build) fs.rmSync(build.fixtureDir, { recursive: true, force: true });
+      if (build) removeIsolatedFixtureSync(build.fixtureDir);
     });
 
     it("prerenders from the host-owned index.mjs Worker and its ssr/index.js child", () => {
@@ -571,8 +572,8 @@ describe('A root package.json with "type": "commonjs"', () => {
 
     afterAll(async () => {
       await devServer?.close();
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
-      if (devFixtureDir) fs.rmSync(devFixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (devFixtureDir) removeIsolatedFixtureSync(devFixtureDir);
     });
 
     it("keeps the CDN adapter's exports out of the auxiliary Worker's entry in dev", async () => {
@@ -671,7 +672,7 @@ describe('A root package.json with "type": "commonjs"', () => {
 
     afterAll(() => {
       server?.close();
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("emits a server entry that plain Node loads as ESM", () => {

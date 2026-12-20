@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { createBuilder, type PluginOption } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 // next.config's turbopack.resolveExtensions (or webpack resolve.extensions)
 // configures how the app's code resolves. vinext must not let it break the
@@ -29,7 +29,7 @@ describe("Nitro build with next.config resolveExtensions", () => {
   let root: string | undefined;
 
   afterEach(() => {
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    if (root) removeIsolatedFixtureSync(root);
     root = undefined;
   });
 
