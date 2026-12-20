@@ -668,6 +668,35 @@ describe("app server action execution helpers", () => {
     expect(decodeAction).toHaveBeenCalledOnce();
   });
 
+  // React's decodeAction() decodes a bound descriptor before it loads the
+  // action, so an invalid descriptor never imports the module.
+  it("leaves a bound action for React to load after decoding its descriptor", async () => {
+    const body = new FormData();
+    body.set("$ACTION_REF_1", "");
+    body.set("$ACTION_1:0", '{"id":"/app/actions.ts#submit","bound":');
+    const loadServerAction = vi.fn();
+    const decodeAction = vi.fn(async () => {
+      throw new SyntaxError("Unexpected end of JSON input");
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await handleProgressiveServerActionRequest(
+        createOptions({
+          decodeAction,
+          forwardAction: async () => null,
+          loadServerAction,
+          readFormDataWithLimit: async () => body,
+        }),
+      );
+
+      expect(loadServerAction).not.toHaveBeenCalled();
+      expect(decodeAction).toHaveBeenCalledOnce();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("rejects an unavailable action field React would run before decoding", async () => {
     const body = new FormData();
     body.set("$ACTION_ID_/app/actions.ts#$$hoist_0_missing", "");

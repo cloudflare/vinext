@@ -1267,6 +1267,9 @@ export async function handleProgressiveServerActionRequest(
     const actionIds: string[] = [];
     let seenActionRefs = 0;
     let invalidActionField = false;
+    // Whether the field React runs is a bound `$ACTION_REF_`, whose descriptor
+    // React decodes before it loads the action.
+    let directActionIsBound = false;
     for (const key of body.keys()) {
       let fieldActionId: string | null = null;
       if (key.startsWith("$ACTION_ID_")) {
@@ -1291,6 +1294,7 @@ export async function handleProgressiveServerActionRequest(
       }
       actionIds.push(fieldActionId);
       directActionId = fieldActionId;
+      directActionIsBound = key.startsWith("$ACTION_REF_");
     }
     if (invalidActionField) {
       // A bound action descriptor that can't be read, too many of them, or a
@@ -1314,11 +1318,12 @@ export async function handleProgressiveServerActionRequest(
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
     }
-    if (directActionId !== null && options.loadServerAction) {
+    if (directActionId !== null && !directActionIsBound && options.loadServerAction) {
       // Without an action-owner manifest (dev), the action React's
       // decodeAction() will run (the last field) is checked the way the fetch
       // path checks its id: by loading it. Earlier fields are left unloaded,
-      // as React leaves them.
+      // as React leaves them, and so is a bound action, which React loads only
+      // once its descriptor decodes.
       const available = await isServerActionAvailable(directActionId, options.loadServerAction);
       if (!available) {
         return createActionNotFoundResponse(directActionId, {
