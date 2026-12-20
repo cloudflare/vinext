@@ -7778,6 +7778,56 @@ describe("app page dispatch", () => {
     },
   );
 
+  it("keeps the previous entry, and doesn't report again, when a stale 404 regeneration's fallback fails", async () => {
+    let scheduledRender: unknown = null;
+    let scheduledErrorContext:
+      | Parameters<DispatchOptions["scheduleBackgroundRegeneration"]>[2]
+      | undefined;
+    const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+    const fallbackError = new Error("not-found.tsx failed after its shell");
+    const { options } = createDispatchOptions({
+      isProduction: true,
+      isrGet: vi.fn(async () =>
+        buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true),
+      ),
+      isrSet,
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef && captureOptions.sideStream) {
+            captureOptions.capturedRscDataRef.value = new Response(
+              captureOptions.sideStream,
+            ).arrayBuffer();
+          }
+          const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+          throw Object.assign(new Error(digest), { digest });
+        },
+      }),
+      renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+      revalidateSeconds: 60,
+      scheduleBackgroundRegeneration(_key, renderFn, errorContext) {
+        scheduledRender = renderFn;
+        scheduledErrorContext = errorContext;
+      },
+    });
+    // The fallback's own RSC error handler reports the failure as it calls
+    // onRenderFailure, then the document's shell still resolves as a 404.
+    options.renderHttpAccessFallbackPage = vi.fn(async (statusCode: number, fallbackOptions) => {
+      fallbackOptions?.onRenderFailure?.(fallbackError);
+      return new Response("<html>not found</html>", { status: statusCode });
+    });
+
+    const response = await dispatchAppPage(options);
+    await expect(response.text()).resolves.toBe("<html>stale</html>");
+    if (typeof scheduledRender !== "function") {
+      throw new Error("expected stale HTML response to schedule regeneration");
+    }
+
+    await expect(scheduledRender()).rejects.toBe(fallbackError);
+    expect(isrSet).not.toHaveBeenCalled();
+    expect(scheduledErrorContext?.shouldReport?.(fallbackError)).toBe(false);
+    expect(scheduledErrorContext?.shouldReport?.(new Error("different failure"))).toBe(true);
+  });
+
   it("stores only the renderer's Link from a stale 404 regeneration when middleware also sets one", async () => {
     let scheduledRender: unknown = null;
     const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});

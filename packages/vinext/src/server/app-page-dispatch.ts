@@ -1131,7 +1131,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isPrerender,
     });
     const { readAppPageCacheResponse } = await import("./app-page-cache.js");
-    const reportedSsrRevalidationErrors = new Set<unknown>();
+    // Errors a regeneration's SSR or fallback document render already reported.
+    const reportedRevalidationErrors = new Set<unknown>();
     let revalidationRscErrorTracker: ReturnType<typeof createAppPageRscErrorTracker> | null = null;
     // The route, params and intercept a render for this request's cache entry
     // uses. A hit sends the same navigation params a fresh render would.
@@ -1331,7 +1332,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               isStaticGenerationRscError: rscErrorTracker.isStaticGenerationError,
               onError: rscErrorTracker.onRenderError,
               onSsrError(error) {
-                reportedSsrRevalidationErrors.add(error);
+                reportedRevalidationErrors.add(error);
                 return baseRevalidatedOnSsrError(error, undefined, undefined);
               },
               reactMaxHeadersLength: options.reactMaxHeadersLength,
@@ -1402,6 +1403,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
                   revalidationRouteHead,
                   (error) => {
                     boundaryRenderError ??= { thrownValue: error };
+                    // The fallback's own RSC error handler has reported it.
+                    reportedRevalidationErrors.add(error);
                   },
                 );
                 // As on a miss, only the special error's own document is stored.
@@ -1448,7 +1451,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           routePath: route.pattern,
           routeType: "render",
           shouldReport: (error) =>
-            !reportedSsrRevalidationErrors.has(error) &&
+            !reportedRevalidationErrors.has(error) &&
             !revalidationRscErrorTracker?.isCapturedError(error),
         });
       },
