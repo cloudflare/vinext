@@ -35,7 +35,10 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
-import { setHeadersContext } from "../packages/vinext/src/shims/headers.js";
+import {
+  runStaticParamsCheckDetached,
+  setHeadersContext,
+} from "../packages/vinext/src/shims/headers.js";
 import { runStaticParamsGeneration } from "../packages/vinext/src/server/static-params-generation.js";
 
 /** A data cache adapter (not vinext's own memory handler) that counts reads. */
@@ -426,6 +429,27 @@ describe("use cache: sequential calls in one request", () => {
     expect(fromGenerator).toBe("1:1");
     // The generator's write reached the adapter, so the request reads it there.
     expect(fromRequest).toBe("1:1");
+    expect(counter.executions).toBe(1);
+    expect(adapter.gets).toBe(2);
+    expect(context.completedCacheInvocations.size).toBe(1);
+  });
+
+  it("keeps a page's dynamicParams check entries apart from its render", async () => {
+    // Next.js runs the page's generateStaticParams in a work store of its own,
+    // so the render doesn't reuse an entry the generator read.
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    const { counter, getData } = registerCounted("test:static-params-check-scope", "remote");
+
+    const context = createRequestContext();
+    const [fromGenerator, fromRender] = await runWithRequestContext(context, async () => {
+      const a = await runStaticParamsCheckDetached(() => getData({ id: 1 }));
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(fromGenerator).toBe("1:1");
+    expect(fromRender).toBe("1:1");
     expect(counter.executions).toBe(1);
     expect(adapter.gets).toBe(2);
     expect(context.completedCacheInvocations.size).toBe(1);

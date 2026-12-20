@@ -209,6 +209,9 @@ export async function runStaticParamsCheckDetached<T>(fn: () => Promise<T>): Pro
       context.currentFetchDedupeEntries = new Map();
       context.nextFetchId = 1;
       context.isOnDemandRevalidate = false;
+      // The completed "use cache" invocations Next.js keeps on a work store
+      // stay the generator's, so the render reads its handler itself.
+      context.completedCacheInvocations = new Map();
     }, fn);
   });
 }
