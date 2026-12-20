@@ -23,7 +23,9 @@ import {
   type CacheHandler,
 } from "../packages/vinext/src/shims/cache.js";
 import {
+  NoOpCacheHandler,
   configureMemoryCacheHandler,
+  createFrameworkNoOpCacheHandler,
   getDataCacheHandler,
   registerLazyDataCacheHandler,
 } from "../packages/vinext/src/shims/cache-handler.js";
@@ -42,6 +44,7 @@ import {
   setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
 import { runStaticParamsGeneration } from "../packages/vinext/src/server/static-params-generation.js";
+import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
 
 /** A data cache adapter (not vinext's own memory handler) that counts reads. */
 class CountingAdapter implements CacheHandler {
@@ -544,6 +547,74 @@ describe("use cache: sequential calls in one request", () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it("keeps the entry of a configured adapter that hasn't loaded yet", async () => {
+    // A lazy proxy stands for a configured adapter, which Next.js records as not
+    // built in when it registers it. With one of the request's soft tags already
+    // revalidated, the call skips the read and keeps its fill before the write
+    // starts loading the adapter, so the next call must reuse that entry.
+    for (const name of [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+    ]) {
+      delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for(name)];
+    }
+    const adapter = new CountingAdapter();
+    let release!: () => void;
+    const loaded = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    registerLazyDataCacheHandler(async () => {
+      await loaded;
+      setCacheHandler(adapter);
+    });
+
+    const waitUntil: Promise<unknown>[] = [];
+    try {
+      const remote = registerCounted("test:unloaded-lazy-adapter", "remote");
+      const context = createRequestContext({
+        currentFetchSoftTags: ["dedup-soft-tag"],
+        executionContext: { waitUntil: (promise) => void waitUntil.push(promise) },
+      });
+      // As in an App Router render, a call returns once its write has started.
+      const [first, second] = await runWithRequestContext(context, () =>
+        runInWorkStoreScope(async () => {
+          void revalidateTag("dedup-soft-tag");
+          return callTwice(remote.getData);
+        }),
+      );
+
+      expect(first).toBe("1:1");
+      expect(second).toBe("1:1");
+      expect(remote.counter.executions).toBe(1);
+      expect(context.completedCacheInvocations.size).toBe(1);
+      expect(adapter.gets).toBe(0);
+    } finally {
+      release();
+      await Promise.all(waitUntil);
+    }
+  });
+
+  it("keeps the entries of a no-op adapter an app sets, not of prerendering's", async () => {
+    // Next.js counts only the handlers it creates as built in, so an app's
+    // no-op adapter keeps its completed invocations for the request, while
+    // vinext's own prerendering no-op handler keeps none.
+    setCacheHandler(new NoOpCacheHandler());
+    const configured = registerCounted("test:app-no-op-adapter", "remote");
+    const configuredContext = createRequestContext();
+    await runWithRequestContext(configuredContext, () => callTwice(configured.getData));
+    expect(configured.counter.executions).toBe(1);
+    expect(configuredContext.completedCacheInvocations.size).toBe(1);
+
+    setCacheHandler(createFrameworkNoOpCacheHandler());
+    const framework = registerCounted("test:prerender-no-op-handler", "remote");
+    const frameworkContext = createRequestContext();
+    await runWithRequestContext(frameworkContext, () => callTwice(framework.getData));
+    expect(framework.counter.executions).toBe(2);
+    expect(frameworkContext.completedCacheInvocations.size).toBe(0);
   });
 
   it("keeps a layout probe's entries apart from the render", async () => {

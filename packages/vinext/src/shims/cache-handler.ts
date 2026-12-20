@@ -150,6 +150,32 @@ export class NoOpCacheHandler implements CacheHandler {
   async revalidateTag(_tags: string | string[], _durations?: { expire?: number }): Promise<void> {}
 }
 
+/**
+ * Marks a no-op handler vinext installs itself (prerendering, or plain "use
+ * cache" sized zero), as Next.js records the handlers it creates in its
+ * built-in set. A `NoOpCacheHandler` an app sets is a configured adapter.
+ */
+const FRAMEWORK_NO_OP_HANDLER = Symbol.for("vinext.frameworkNoOpCacheHandler");
+
+/**
+ * A no-op handler that counts as one of vinext's own, for prerendering.
+ *
+ * @internal
+ */
+export function createFrameworkNoOpCacheHandler(): NoOpCacheHandler {
+  const handler = new NoOpCacheHandler();
+  Object.defineProperty(handler, FRAMEWORK_NO_OP_HANDLER, { value: true });
+  return handler;
+}
+
+function isFrameworkNoOpHandler(handler: CacheHandler): boolean {
+  return (
+    (handler as Partial<Record<typeof FRAMEWORK_NO_OP_HANDLER, unknown>>)[
+      FRAMEWORK_NO_OP_HANDLER
+    ] === true
+  );
+}
+
 type MemoryEntry = {
   value: IncrementalCacheValue | null;
   tags: string[];
@@ -749,7 +775,7 @@ function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undef
 function getDefaultKindMemoryHandler(): CacheHandler {
   const maxSize = globalSizes[DEFAULT_KIND_MAX_SIZE_KEY];
   return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??=
-    maxSize === 0 ? new NoOpCacheHandler() : new MemoryCacheHandler(maxSize));
+    maxSize === 0 ? createFrameworkNoOpCacheHandler() : new MemoryCacheHandler(maxSize));
 }
 
 /**
@@ -801,10 +827,12 @@ export function getUseCacheHandler(kind: string): CacheHandler {
  * memory data handler, plain "use cache"'s own store, or prerendering's no-op
  * handler), rather than a data cache adapter an app or the platform supplied.
  * Like Next.js's `isBuiltInCacheHandler` (server/use-cache/handlers.ts), it
- * looks at the handler instance, not the kind: `"use cache: remote"` without an
- * adapter lands in vinext's memory handler and reports as built-in. A lazy
- * adapter proxy reports what it resolved to, and as built-in until then. One
- * whose configured adapter failed to load is that adapter, which isn't built in.
+ * looks at the handler instance, not the kind or class: `"use cache: remote"`
+ * without an adapter lands in vinext's memory handler and reports as built-in,
+ * while a `NoOpCacheHandler` an app sets is an adapter. A lazy adapter proxy is
+ * registered only for a configured adapter, so it isn't built in until it
+ * resolves to vinext's fallback memory handler, and isn't when its adapter
+ * failed to load.
  */
 export function isBuiltInUseCacheHandler(handler: CacheHandler): boolean {
   const resolved =
@@ -813,10 +841,10 @@ export function isBuiltInUseCacheHandler(handler: CacheHandler): boolean {
           LAZY_RESOLVED_HANDLER
         ]
       : handler;
-  if (resolved === undefined) return true;
+  if (resolved === undefined) return false;
   return (
     isFrameworkMemoryHandler(resolved) ||
-    isNoOpHandler(resolved) ||
+    isFrameworkNoOpHandler(resolved) ||
     resolved === globalHandlers[DEFAULT_KIND_HANDLER_KEY]
   );
 }
