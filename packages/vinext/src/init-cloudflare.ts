@@ -67,6 +67,11 @@ export type CloudflarePlatformSetupResult = {
   generatedPlatformFiles: string[];
   nextSteps: string[];
   preservedExistingGenerateScopedName: boolean;
+  /**
+   * The built wrangler.json the legacy start and deploy scripts read, from the
+   * package root. Set only by legacy Wrangler init.
+   */
+  workerConfigPath?: string;
 };
 
 export function validateCloudflarePlatformSetup(
@@ -229,6 +234,9 @@ export function setupCloudflarePlatform(
   let skippedViteConfig = false;
   let preservedExistingGenerateScopedName = false;
   const viteConfigWarnings: string[] = [];
+  // App Router's rsc environment and a generated Pages Router config both build
+  // the Worker to dist/server; an existing Pages Router config reports its own.
+  const workerOutput: { dir?: string } = {};
   if (context.existingViteConfigPath) {
     const currentConfig = fs.readFileSync(context.existingViteConfigPath, "utf-8");
     let updatedConfig = updateViteConfigForCloudflare(
@@ -242,6 +250,7 @@ export function setupCloudflarePlatform(
         imagesBinding,
         versionMetadataBinding,
         warnings: viteConfigWarnings,
+        workerOutput,
       },
     );
     if (context.hasCssModules) {
@@ -353,6 +362,7 @@ export function setupCloudflarePlatform(
     generatedPlatformFiles,
     nextSteps,
     preservedExistingGenerateScopedName,
+    workerConfigPath: `${workerOutput.dir ?? LEGACY_PAGES_WORKER_OUT_DIR}/wrangler.json`,
   };
 }
 
@@ -2231,24 +2241,33 @@ function hasDynamicProperties(object: AstObject): boolean {
   );
 }
 
-/** Whether an existing cloudflare() call statically pins the ssr Worker environment. */
-function pinsSsrWorkerEnvironment(call: ESTree.CallExpression): boolean {
+/**
+ * Which Vite environment an existing cloudflare() call builds the Worker in:
+ * "ssr" when it statically names it, "unnamed" when it sets no viteEnvironment
+ * (so init can name it, as it does for the App Router), and "other" for any
+ * other name or options init can't read.
+ */
+function cloudflareCallWorkerEnvironment(call: ESTree.CallExpression): "ssr" | "unnamed" | "other" {
   const options = call.arguments[0];
-  if (!options || options.type !== "ObjectExpression") return false;
+  if (!options) return "unnamed";
+  if (options.type !== "ObjectExpression") return "other";
   const optionsObject = options as AstObject;
-  if (hasDynamicProperties(optionsObject)) return false;
+  if (hasDynamicProperties(optionsObject)) return "other";
   const viteEnvironment = optionsObject.properties.filter(
     (property): property is AstProperty =>
       property.type === "Property" && propertyName(property) === "viteEnvironment",
   );
-  if (viteEnvironment.length !== 1) return false;
+  if (viteEnvironment.length === 0) return "unnamed";
+  if (viteEnvironment.length > 1) return "other";
   const environment = unwrapObject(viteEnvironment[0].value as ESTree.Expression);
-  if (!environment || hasDynamicProperties(environment)) return false;
+  if (!environment || hasDynamicProperties(environment)) return "other";
   const name = environment.properties.filter(
     (property): property is AstProperty =>
       property.type === "Property" && propertyName(property) === "name",
   );
-  return name.length === 1 && name[0].value.type === "Literal" && name[0].value.value === "ssr";
+  return name.length === 1 && name[0].value.type === "Literal" && name[0].value.value === "ssr"
+    ? "ssr"
+    : "other";
 }
 
 /**
@@ -2272,16 +2291,16 @@ function literalPackageRoot(config: AstObject): string | undefined {
 }
 
 type LegacyPagesWorkerOutDirPlan =
-  | { kind: "present" }
+  | { kind: "present"; dir: string }
   | { kind: "insert"; object: AstObject; index: number; outDir: string }
   | { kind: "unsupported" };
 
 /**
- * Where the pinned Pages Router Worker environment builds. The legacy start and
- * deploy scripts read dist/server/wrangler.json, so the environment can only be
- * pinned when its outDir, resolved against the config's root, is or can be set
- * to dist/server: an outDir set elsewhere, or a root or environments shape that
- * isn't static, is unsupported.
+ * Where the pinned Pages Router Worker environment builds, as a path from the
+ * package directory, where the legacy start and deploy scripts run. A literal
+ * environments.ssr.build.outDir is kept ("present", with the directory the
+ * scripts must read), and a missing one is set to reach dist/server. An outDir,
+ * root or environments shape init can't read statically is unsupported.
  */
 function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDirPlan {
   const root = literalPackageRoot(config);
@@ -2302,11 +2321,15 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
     if (matches.length > 1) return { kind: "unsupported" };
     const value = matches[0].value;
     if (index === keys.length - 1) {
-      return value.type === "Literal" &&
-        typeof value.value === "string" &&
-        !path.isAbsolute(value.value) &&
-        path.join(root, value.value).replace(/\/+$/, "") === LEGACY_PAGES_WORKER_OUT_DIR
-        ? { kind: "present" }
+      if (value.type !== "Literal" || typeof value.value !== "string") {
+        return { kind: "unsupported" };
+      }
+      if (path.isAbsolute(value.value)) return { kind: "unsupported" };
+      const dir = path.join(root, value.value).replace(/\/+$/, "");
+      // The scripts name the directory unquoted, and the package root itself
+      // would put the built wrangler.json beside the app's own config.
+      return dir && dir !== "." && /^[\w@./-]+$/.test(dir)
+        ? { kind: "present", dir }
         : { kind: "unsupported" };
     }
     const next = unwrapObject(value as ESTree.Expression);
@@ -2316,20 +2339,18 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
   return { kind: "unsupported" };
 }
 
-function insertLegacyPagesWorkerOutDir(
+/**
+ * Adds a property to an object literal: inline on a one-line object, unless
+ * another insertion (such as the plugins init adds) already put a comma after
+ * its last property, and on a line of its own otherwise.
+ */
+function insertStaticProperty(
   output: MagicString,
-  { object, index, outDir }: { object: AstObject; index: number; outDir: string },
+  object: AstObject,
+  entry: string,
   code: string,
 ): void {
-  const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
-  const value = keys
-    .slice(index + 1)
-    .reduceRight((inner, key) => `{ ${key}: ${inner} }`, JSON.stringify(outDir));
-  const entry = `${keys[index]}: ${value}`;
   const last = object.properties.at(-1) as AstNode | undefined;
-  // A one-line object gets the entry inline, unless another insertion (such as
-  // the plugins init adds) already put a comma after its last property: then
-  // insertObjectProperty places it after that insertion.
   if (
     last &&
     !code.slice(object.start, object.end).includes("\n") &&
@@ -2346,6 +2367,33 @@ function insertLegacyPagesWorkerOutDir(
       .at(-1)
       ?.match(/^[ \t]*/)?.[0] ?? "";
   insertObjectProperty(output, object, `${indent}  ${entry},`, code);
+}
+
+function insertLegacyPagesWorkerOutDir(
+  output: MagicString,
+  { object, index, outDir }: { object: AstObject; index: number; outDir: string },
+  code: string,
+): void {
+  const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
+  const value = keys
+    .slice(index + 1)
+    .reduceRight((inner, key) => `{ ${key}: ${inner} }`, JSON.stringify(outDir));
+  insertStaticProperty(output, object, `${keys[index]}: ${value}`, code);
+}
+
+/** Names the ssr Worker environment on a cloudflare() call that sets none. */
+function pinCloudflareCallToSsr(
+  output: MagicString,
+  call: ESTree.CallExpression & AstNode,
+  code: string,
+): void {
+  const entry = 'viteEnvironment: { name: "ssr" }';
+  const options = call.arguments[0];
+  if (!options) {
+    output.appendLeft(call.end - 1, `{ ${entry} }`);
+    return;
+  }
+  insertStaticProperty(output, options as AstObject, entry, code);
 }
 
 /**
@@ -3001,6 +3049,12 @@ export function updateViteConfigForCloudflare(
     versionMetadataBinding?: string;
     /** Collects next steps for what init could not configure. */
     warnings?: string[];
+    /**
+     * Receives the directory, from the package root, that a legacy Pages Router
+     * Worker builds to, when init could pin it. The legacy scripts read its
+     * wrangler.json.
+     */
+    workerOutput?: { dir?: string };
   },
 ): string {
   const program = parseViteConfig(filePath, code);
@@ -3261,20 +3315,28 @@ export function updateViteConfigForCloudflare(
   const cloudflareBinding = commonJs
     ? ensureNamedRequire(program, output, "@cloudflare/vite-plugin", "cloudflare", cloudflareLocal)
     : ensureNamedImport(program, output, "@cloudflare/vite-plugin", "cloudflare", cloudflareLocal);
-  // The legacy start and deploy scripts read dist/server/wrangler.json. Init
-  // pins only a cloudflare() call it adds itself, and only when the Worker then
-  // builds to dist/server: an existing call keeps the output directory the app's
-  // own scripts may deploy from. Otherwise it says the scripts need pointing.
+  // The legacy start and deploy scripts read the Worker's built wrangler.json.
+  // Init names the ssr Worker environment on a cloudflare() call it adds, or
+  // on an existing one that names none (as it does for the App Router), and
+  // reports where that environment builds so the scripts can follow it. When
+  // the config can't be read statically, it says the scripts need pointing.
   const legacyPages = !options.isAppRouter && cacheOptions.legacyWrangler === true;
   const existingCloudflareCall = findPluginCall(config, cloudflareBinding);
   const workerOutDir = legacyPages ? planLegacyPagesWorkerOutDir(config) : undefined;
-  const pinPagesWorkerEnvironment =
-    !existingCloudflareCall && workerOutDir !== undefined && workerOutDir.kind !== "unsupported";
-  const workerBuildsToScriptsDir = existingCloudflareCall
-    ? pinsSsrWorkerEnvironment(existingCloudflareCall) && workerOutDir?.kind === "present"
-    : pinPagesWorkerEnvironment;
-  if (legacyPages && !workerBuildsToScriptsDir) {
-    options.warnings?.push(...LEGACY_PAGES_WORKER_OUT_DIR_WARNING);
+  const cloudflareCallEnvironment = existingCloudflareCall
+    ? cloudflareCallWorkerEnvironment(existingCloudflareCall)
+    : "unnamed";
+  const pinPagesWorker =
+    workerOutDir !== undefined &&
+    workerOutDir.kind !== "unsupported" &&
+    cloudflareCallEnvironment !== "other";
+  if (legacyPages) {
+    if (pinPagesWorker && options.workerOutput) {
+      options.workerOutput.dir =
+        workerOutDir.kind === "present" ? workerOutDir.dir : LEGACY_PAGES_WORKER_OUT_DIR;
+    } else if (!pinPagesWorker) {
+      options.warnings?.push(...LEGACY_PAGES_WORKER_OUT_DIR_WARNING);
+    }
   }
   ensurePlugins(
     output,
@@ -3302,14 +3364,17 @@ export function updateViteConfigForCloudflare(
         expression: cloudflarePluginExpression(
           options.isAppRouter,
           cloudflareBinding,
-          pinPagesWorkerEnvironment,
+          pinPagesWorker && !existingCloudflareCall,
         ),
         binding: cloudflareBinding,
       },
     ],
     code,
   );
-  if (pinPagesWorkerEnvironment && workerOutDir?.kind === "insert") {
+  if (pinPagesWorker && existingCloudflareCall && cloudflareCallEnvironment === "unnamed") {
+    pinCloudflareCallToSsr(output, existingCloudflareCall, code);
+  }
+  if (pinPagesWorker && workerOutDir.kind === "insert") {
     insertLegacyPagesWorkerOutDir(output, workerOutDir, code);
   }
   ensureCloudflareViteEnvironment(output, config, cloudflareBinding, options.isAppRouter, code);

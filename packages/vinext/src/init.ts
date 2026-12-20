@@ -318,6 +318,8 @@ export function addScripts(
     deployResponseStore?: boolean;
     warmCdnCache?: boolean;
     legacyWrangler?: boolean;
+    /** The built wrangler.json legacy Wrangler scripts read; dist/server's by default. */
+    workerConfigPath?: string;
     scriptNames?: "namespaced" | "standard";
     workerName?: string;
   } = {},
@@ -366,25 +368,31 @@ export function addScripts(
           : `vite dev --port ${port ?? 3001}`;
     addScript("dev", devCommand, ["vinext dev", /^vinext dev --port \d+$/]);
     addScript("build", "vite build", ["vinext build"]);
+    // Legacy scripts init wrote for dist/server follow the Worker when it builds elsewhere.
+    const defaultWorkerConfig = "dist/server/wrangler.json";
+    const workerConfig = options.workerConfigPath ?? defaultWorkerConfig;
     addScript(
       "start",
       platform === "cloudflare"
         ? !options.legacyWrangler
           ? "vite preview"
-          : "wrangler dev --config dist/server/wrangler.json"
+          : `wrangler dev --config ${workerConfig}`
         : "vinext start",
+      platform === "cloudflare" && options.legacyWrangler
+        ? [`wrangler dev --config ${defaultWorkerConfig}`]
+        : [],
     );
 
     if (platform === "cloudflare") {
+      const warmCache = options.warmCdnCache ? " --warm-cache" : "";
       addScript(
         "deploy",
         !options.legacyWrangler
-          ? options.warmCdnCache
-            ? "vinext-cloudflare deploy --warm-cache"
-            : "vinext-cloudflare deploy"
-          : options.warmCdnCache
-            ? "vinext-cloudflare deploy --config dist/server/wrangler.json --warm-cache"
-            : "vinext-cloudflare deploy --config dist/server/wrangler.json",
+          ? `vinext-cloudflare deploy${warmCache}`
+          : `vinext-cloudflare deploy --config ${workerConfig}${warmCache}`,
+        options.legacyWrangler
+          ? [`vinext-cloudflare deploy --config ${defaultWorkerConfig}${warmCache}`]
+          : [],
       );
       if (options.deployResponseStore && !pkg.scripts["deploy:response-store"]) {
         pkg.scripts["deploy:response-store"] = !options.legacyWrangler
@@ -807,6 +815,8 @@ type PlatformSetupContext = {
 };
 
 type PlatformSetupResult = {
+  /** Set by legacy Wrangler init: the built wrangler.json its scripts read. */
+  workerConfigPath?: string;
   generatedViteConfig: boolean;
   skippedViteConfig: boolean;
   generatedPlatformFiles: string[];
@@ -991,22 +1001,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
   }
   const addedTypeModule = ensureESModule(root);
 
-  // ── Step 3: Add scripts ────────────────────────────────────────────────
-
-  const deployResponseStore =
-    platform === "cloudflare" &&
-    options.cloudflare?.cdnCache === "response-store" &&
-    (options.cloudflare.responseStoreMode ?? "service-binding") === "service-binding";
-  const addedScripts = addScripts(root, options.port, platform, {
-    deployResponseStore,
-    warmCdnCache: options.cloudflare?.warmCdnCache ?? false,
-    legacyWrangler: options.cloudflare?.legacyWrangler,
-    scriptNames: options.scriptNames,
-    // An existing config keeps its own Worker names, so --name isn't applied here either.
-    workerName: configKeepingWorkerName ? undefined : options.cloudflare?.name,
-  });
-
-  // ── Step 4: Generate vite.config.ts ────────────────────────────────────
+  // ── Step 3: Generate vite.config.ts ────────────────────────────────────
 
   const setupContext: PlatformSetupContext = {
     root,
@@ -1025,6 +1020,24 @@ export async function init(options: InitOptions): Promise<InitResult> {
       ? setupCloudflarePlatform(setupContext, cloudflareOptions!)
       : setupNodePlatform(setupContext);
   const { generatedViteConfig, skippedViteConfig, generatedPlatformFiles } = platformSetup;
+
+  // ── Step 4: Add scripts ────────────────────────────────────────────────
+  // After the Vite config, because legacy Wrangler scripts read the wrangler.json
+  // from wherever that config builds the Worker.
+
+  const deployResponseStore =
+    platform === "cloudflare" &&
+    options.cloudflare?.cdnCache === "response-store" &&
+    (options.cloudflare.responseStoreMode ?? "service-binding") === "service-binding";
+  const addedScripts = addScripts(root, options.port, platform, {
+    deployResponseStore,
+    warmCdnCache: options.cloudflare?.warmCdnCache ?? false,
+    legacyWrangler: options.cloudflare?.legacyWrangler,
+    workerConfigPath: platformSetup.workerConfigPath,
+    scriptNames: options.scriptNames,
+    // An existing config keeps its own Worker names, so --name isn't applied here either.
+    workerName: configKeepingWorkerName ? undefined : options.cloudflare?.name,
+  });
 
   if (tailwindPostcssSetup === "generate") {
     fs.writeFileSync(path.join(root, "postcss.config.mjs"), TAILWIND_POSTCSS_CONFIG, "utf-8");

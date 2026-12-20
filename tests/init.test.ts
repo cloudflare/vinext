@@ -452,6 +452,46 @@ describe("addScripts", () => {
     expect(pkg.scripts["deploy:vinext"]).toBe("vinext-cloudflare deploy --warm-cache");
   });
 
+  it("points legacy Wrangler scripts at the Worker's built wrangler.json", () => {
+    setupProject(tmpDir, { router: "pages" });
+
+    addScripts(tmpDir, 3001, "cloudflare", {
+      legacyWrangler: true,
+      warmCdnCache: true,
+      workerConfigPath: "build/worker/wrangler.json",
+    });
+
+    const pkg = readPkg(tmpDir) as { scripts: Record<string, string> };
+    expect(pkg.scripts["start:vinext"]).toBe("wrangler dev --config build/worker/wrangler.json");
+    expect(pkg.scripts["deploy:vinext"]).toBe(
+      "vinext-cloudflare deploy --config build/worker/wrangler.json --warm-cache",
+    );
+  });
+
+  it("moves legacy Wrangler scripts init wrote for dist/server to the Worker's output", () => {
+    setupProject(tmpDir, {
+      router: "pages",
+      extraPkg: {
+        scripts: {
+          "start:vinext": "wrangler dev --config dist/server/wrangler.json",
+          "deploy:vinext": "vinext-cloudflare deploy --config dist/server/wrangler.json",
+        },
+      },
+    });
+
+    const added = addScripts(tmpDir, 3001, "cloudflare", {
+      legacyWrangler: true,
+      workerConfigPath: "build/worker/wrangler.json",
+    });
+
+    expect(added).toEqual(expect.arrayContaining(["start:vinext", "deploy:vinext"]));
+    const pkg = readPkg(tmpDir) as { scripts: Record<string, string> };
+    expect(pkg.scripts["start:vinext"]).toBe("wrangler dev --config build/worker/wrangler.json");
+    expect(pkg.scripts["deploy:vinext"]).toBe(
+      "vinext-cloudflare deploy --config build/worker/wrangler.json",
+    );
+  });
+
   it("uses custom port", () => {
     setupProject(tmpDir, { router: "app" });
 

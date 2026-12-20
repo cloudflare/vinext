@@ -375,20 +375,36 @@ describe("default cf init build", () => {
 });
 
 describe("legacy Wrangler init for the Pages Router", () => {
-  function listWranglerConfigs(dist: string): string[] {
-    if (!fs.existsSync(dist)) return [];
-    return fs
-      .readdirSync(dist)
-      .filter((entry) => fs.existsSync(path.join(dist, entry, "wrangler.json")))
-      .map((entry) => `dist/${entry}/wrangler.json`);
+  function listWranglerConfigs(root: string): string[] {
+    return ["dist", "build"].flatMap((outDir) => {
+      const dir = path.join(root, outDir);
+      if (!fs.existsSync(dir)) return [];
+      return fs
+        .readdirSync(dir)
+        .filter((entry) => fs.existsSync(path.join(dir, entry, "wrangler.json")))
+        .map((entry) => `${outDir}/${entry}/wrangler.json`);
+    });
   }
 
-  it.each(["none", "static-assets"] as const)(
-    "points the generated start and deploy scripts at the built Wrangler config (CDN cache: %s)",
-    async (cdnCache) => {
+  it.each([
+    ["none", undefined, "dist/server/wrangler.json"],
+    ["static-assets", undefined, "dist/server/wrangler.json"],
+    // An existing bare cloudflare() call would build to dist/my_app/.
+    ["none", "bare-cloudflare.ts", "dist/server/wrangler.json"],
+    // An existing literal ssr outDir is kept, and the scripts follow it.
+    ["none", "ssr-out-dir.ts", "build/worker/wrangler.json"],
+  ] as const)(
+    "points the generated start and deploy scripts at the built Wrangler config (CDN cache: %s, Vite config: %s)",
+    async (cdnCache, viteConfig, workerConfig) => {
       const fixture = path.resolve(import.meta.dirname, "fixtures/cf-pages-legacy-init");
-      const root = path.join(tempRoot, `cf-pages-legacy-init-${cdnCache}`);
+      const root = path.join(tempRoot, `cf-pages-legacy-init-${cdnCache}-${viteConfig ?? "new"}`);
       fs.cpSync(fixture, root, { recursive: true });
+      if (viteConfig) {
+        fs.copyFileSync(
+          path.join(root, "vite-configs", viteConfig),
+          path.join(root, "vite.config.ts"),
+        );
+      }
       // Legacy init installs plugin v1; reuse the workspace fixture's copy.
       fs.mkdirSync(path.join(root, "node_modules/@cloudflare"), { recursive: true });
       symlinkDir(
@@ -432,9 +448,9 @@ describe("legacy Wrangler init for the Pages Router", () => {
       );
       // The Worker is named my-app: an unpinned Worker environment would build
       // to dist/my_app/ while the scripts name dist/server/.
-      expect({ configPaths, emitted: listWranglerConfigs(path.join(root, "dist")) }).toEqual({
-        configPaths: ["dist/server/wrangler.json", "dist/server/wrangler.json"],
-        emitted: ["dist/server/wrangler.json"],
+      expect({ configPaths, emitted: listWranglerConfigs(root) }).toEqual({
+        configPaths: [workerConfig, workerConfig],
+        emitted: [workerConfig],
       });
     },
     150_000,
