@@ -1,4 +1,5 @@
 import { keepOnlyValidatedRscCacheBustingSearchParam } from "./app-rsc-cache-busting.js";
+import { NEVER_CACHE_CONTROL } from "./cache-control.js";
 import { VINEXT_RSC_VARY_HEADER } from "./app-rsc-vary.js";
 import {
   cacheabilityManifestPageState,
@@ -479,4 +480,19 @@ function isResponseStageCacheability(value: unknown): value is VinextResponseSta
     typeof cacheability.resolvedRoutePathname === "string" &&
     cacheability.resolvedRoutePathname.startsWith("/")
   );
+}
+
+/**
+ * A response stage's rejection of its payload. The request stage keeps a
+ * response's existing policy when it composes next.config headers, so this
+ * policy keeps a matching config rule from making the rejection cacheable.
+ */
+export function rejectAppWorkerResponseStage(
+  status: 400 | 404 | 409,
+  message = "Invalid vinext App response stage",
+): Response {
+  return new Response(message, {
+    status,
+    headers: { "Cache-Control": NEVER_CACHE_CONTROL },
+  });
 }

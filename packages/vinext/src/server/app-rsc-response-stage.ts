@@ -24,6 +24,7 @@ import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
   type AppMatchedWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
+  rejectAppWorkerResponseStage,
 } from "./app-worker-stages.js";
 import type { VinextResponseStageDispatchOptions } from "./multi-stage.js";
 import type { AppMiddlewareContext } from "./app-middleware.js";
@@ -151,10 +152,10 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
     props.protocolVersion !== APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION ||
     props.buildId !== options.buildId
   ) {
-    return new Response("Incompatible vinext App response stage", { status: 409 });
+    return rejectAppWorkerResponseStage(409, "Incompatible vinext App response stage");
   }
   if (props.kind === "app-full-request") {
-    return new Response("Invalid vinext App response stage", { status: 400 });
+    return rejectAppWorkerResponseStage(400);
   }
   // Read before cloning, like the full App RSC lifecycle: route handlers
   // follow this signal directly instead of the clone chain below.
@@ -172,15 +173,15 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
   if (props.kind === "hybrid-pages") {
     try {
       if (new URL(props.requestUrl).origin !== new URL(request.url).origin) {
-        return new Response("Invalid vinext App response stage", { status: 400 });
+        return rejectAppWorkerResponseStage(400);
       }
     } catch {
-      return new Response("Invalid vinext App response stage", { status: 400 });
+      return rejectAppWorkerResponseStage(400);
     }
   }
   const liveNormalized = normalizeRscRequest(request, options.basePath, true);
   if (liveNormalized instanceof Response) {
-    return new Response("Invalid vinext App response stage", { status: 400 });
+    return rejectAppWorkerResponseStage(400);
   }
   // Classification belongs to the pre-middleware request stage. Middleware
   // may legally override these headers for userland; keep those live headers
@@ -212,7 +213,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
     props.kind !== "app-not-found" &&
     !match
   ) {
-    return new Response("Invalid vinext App response stage", { status: 400 });
+    return rejectAppWorkerResponseStage(400);
   }
 
   const route = match?.route ?? null;
@@ -224,7 +225,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       (props.kind === "app-page" && route.routeHandler) ||
       (props.kind === "app-route-handler" && !route.routeHandler)
     ) {
-      return new Response("Invalid vinext App response stage", { status: 400 });
+      return rejectAppWorkerResponseStage(400);
     }
   }
 
@@ -280,7 +281,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         ensureFetchPatch();
         if (props.kind === "app-metadata") {
           if (!options.handleMetadataRouteRequest) {
-            return new Response("Invalid vinext App response stage", { status: 400 });
+            return rejectAppWorkerResponseStage(400);
           }
           let response =
             (await options.handleMetadataRouteRequest(props.cleanPathname, props.routePathname)) ??
@@ -313,13 +314,13 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         }
         if (props.kind === "hybrid-pages") {
           if (!options.renderPagesFallback) {
-            return new Response("Invalid vinext App response stage", { status: 400 });
+            return rejectAppWorkerResponseStage(400);
           }
           const resolvedPathname = pathnameForResolvedUrl(props.resolvedUrl);
           const resolvedResourceKind =
             resolvedPathname === "/api" || resolvedPathname.startsWith("/api/") ? "api" : "page";
           if (resolvedResourceKind !== props.resourceKind) {
-            return new Response("Invalid vinext App response stage", { status: 400 });
+            return rejectAppWorkerResponseStage(400);
           }
           const pageRequest = props.isDataRequest
             ? cloneRequestWithUrl(request, new URL(props.resolvedUrl, request.url).toString())
@@ -361,7 +362,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
             }),
           );
           if (!pagesResponse) {
-            return new Response("Invalid vinext App response stage", { status: 404 });
+            return rejectAppWorkerResponseStage(404);
           }
           if (preHandlerHeaders) {
             pagesResponse = stripInheritedResponseStageCookies(pagesResponse, preHandlerHeaders);
@@ -370,7 +371,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         }
 
         if (!route) {
-          return new Response("Invalid vinext App response stage", { status: 400 });
+          return rejectAppWorkerResponseStage(400);
         }
         const searchParams = new URL(props.resolvedUrl, request.url).searchParams;
         const renderParams = props.params;

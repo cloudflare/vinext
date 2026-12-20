@@ -17,6 +17,7 @@ import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
   isAppWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
+  rejectAppWorkerResponseStage,
 } from "./app-worker-stages.js";
 import { serializeImageOptimizationSignalForTransport } from "./image-optimization.js";
 import { serializeStaticFileSignalForTransport } from "./static-file-signal.js";
@@ -92,16 +93,16 @@ export async function handleResponseStage(
     (Reflect.get(stage, "protocolVersion") !== APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION ||
       Reflect.get(stage, "buildId") !== (process.env.__VINEXT_BUILD_ID ?? null))
   ) {
-    return new Response("Incompatible vinext App response stage", { status: 409 });
+    return rejectAppWorkerResponseStage(409, "Incompatible vinext App response stage");
   }
   if (!isAppWorkerResponseStageProps(props)) {
-    return new Response("Invalid vinext App response stage", { status: 400 });
+    return rejectAppWorkerResponseStage(400);
   }
   if (props.kind === "app-full-request" && props.headRequest) {
     request = attachRequestCfMetadata(new Request(request, { method: "HEAD" }), request);
   }
   if (props.requestOrigin !== new URL(request.url).origin) {
-    return new Response("Invalid vinext App response stage", { status: 400 });
+    return rejectAppWorkerResponseStage(400);
   }
   await __ensureInstrumentation(platformCtx);
   if (props.kind === "app-full-request" && props.prerenderDiscovery) {

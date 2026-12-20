@@ -389,6 +389,10 @@ describe("App Worker response stage", () => {
     );
 
     expect(response.status).toBe(409);
+    // A config rule composed by the request stage cannot make it cacheable.
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     expect(stages.ensureInstrumentation).not.toHaveBeenCalled();
     expect(stages.renderResponse).not.toHaveBeenCalled();
   });
@@ -417,6 +421,10 @@ describe("App Worker response stage", () => {
     );
 
     expect(response.status).toBe(400);
+    // A config rule composed by the request stage cannot make it cacheable.
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     expect(stages.registerImageOptimizer).not.toHaveBeenCalled();
     expect(stages.registerCacheAdapters).not.toHaveBeenCalled();
     expect(stages.renderResponse).not.toHaveBeenCalled();
@@ -434,6 +442,10 @@ describe("App Worker response stage", () => {
     );
 
     expect(response.status).toBe(409);
+    // A config rule composed by the request stage cannot make it cacheable.
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     expect(stages.ensureInstrumentation).not.toHaveBeenCalled();
     expect(stages.ensureHybridPagesApplication).not.toHaveBeenCalled();
     expect(stages.registerImageOptimizer).not.toHaveBeenCalled();
