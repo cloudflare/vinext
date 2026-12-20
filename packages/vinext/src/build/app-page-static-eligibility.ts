@@ -129,6 +129,42 @@ export function classifyAppPageRouteStaticEligibility(
 }
 
 /**
+ * The `runtime` Next.js builds an App page route for, read from the `runtime`
+ * exports of its layout, page and parallel-slot sources with the walk dispatch
+ * applies to the loaded modules (`collectAppPageStaticGenerationRuntimes`).
+ * A source `readSource` can't read, or an MDX source, sets none.
+ */
+export function resolveAppPageRouteRuntime(
+  route: AppRoute,
+  readSource: (filePath: string) => string | null,
+): string | undefined {
+  const read = (filePath: string | null | undefined) => {
+    if (!filePath) return null;
+    const code = filePath.toLowerCase().endsWith(".mdx") ? null : readSource(filePath);
+    const runtime = code === null ? null : extractExportConstString(code, "runtime");
+    return runtime === null ? {} : { runtime };
+  };
+  const tree = {
+    childrenSlot: route.childrenSlot ?? null,
+    layouts: route.layouts.map(read),
+    layoutTreePositions: route.layoutTreePositions,
+    page: read(route.pagePath),
+    parallelBranches: route.parallelSlots.map((slot) => ({
+      configLayouts: (slot.configLayoutPaths ?? []).map(read),
+      configLayoutTreePositions: slot.configLayoutTreePositions ?? [],
+      isDefault: !slot.pagePath,
+      layout: read(slot.layoutPath),
+      name: slot.name,
+      ownerTreePosition: slot.ownerTreePosition ?? null,
+      page: read(slot.pagePath ?? slot.defaultPath),
+      routeSegments: slot.routeSegments,
+    })),
+    routeSegments: route.routeSegments,
+  };
+  return resolveAppPageStaticGenerationRuntime(collectAppPageStaticGenerationRuntimes(tree));
+}
+
+/**
  * Whether the route's segment config rules out static generation, so Next.js
  * renders it on every request. An "unreadable" route or a source that can't be
  * read counts as not dynamic.

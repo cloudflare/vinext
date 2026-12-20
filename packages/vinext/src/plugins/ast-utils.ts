@@ -294,3 +294,27 @@ export function collectBindingNames(
       return;
   }
 }
+
+/**
+ * The offset after a module's hashbang and directive prologue, where an
+ * injected statement can go without displacing either.
+ */
+export function findDirectivePrologueEnd(ast: ESTree.Program): number {
+  // A shebang (`#!...`) lives outside ast.body but must stay the first bytes of
+  // the file, so the injection floor starts after it. Inserting at offset 0
+  // would move the shebang off line 1 and produce invalid output.
+  let end = ast.hashbang?.end ?? 0;
+
+  for (const statement of ast.body) {
+    if (
+      statement.type !== "ExpressionStatement" ||
+      statement.expression.type !== "Literal" ||
+      typeof statement.expression.value !== "string"
+    ) {
+      break;
+    }
+    end = statement.end;
+  }
+
+  return end;
+}

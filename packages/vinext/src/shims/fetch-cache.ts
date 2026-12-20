@@ -766,6 +766,51 @@ const _gFetch = globalThis as unknown as Record<PropertyKey, unknown>;
 const originalFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
   globalThis.fetch) as typeof globalThis.fetch;
 
+// Files an edge route references with `new URL("<file>", import.meta.url)`,
+// by the name in their `blob:<name>` URL (see plugins/edge-asset-urls.ts).
+// Shared across Vite's module instances; absent until the first registers.
+const _EDGE_ASSETS_KEY = Symbol.for("vinext.fetchCache.edgeAssets");
+
+/**
+ * Register a file an edge route references with `new URL(..., import.meta.url)`
+ * under its `blob:<name>` URL, and return that URL. Called when the file's
+ * generated asset module loads, which only modules of edge routes import.
+ *
+ * Installs the fetch patch, whose origin fetch serves the file: an edge API
+ * route or middleware can fetch before any render has installed it.
+ */
+export function registerEdgeAsset(name: string, base64: string): string {
+  let assets = _gFetch[_EDGE_ASSETS_KEY] as Map<string, Uint8Array> | undefined;
+  if (!assets) {
+    assets = new Map();
+    _gFetch[_EDGE_ASSETS_KEY] = assets;
+  }
+  if (!assets.has(name)) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    assets.set(name, bytes);
+  }
+  _ensurePatchInstalled();
+  return `blob:${name}`;
+}
+
+/**
+ * The fetch under the patch's caching. As Next.js's edge sandbox does
+ * (server/web/sandbox/fetch-inline-assets.ts), a `blob:<name>` URL of a
+ * registered edge asset gets the file's bytes, with status 200, no headers,
+ * and `init` ignored. Anything else goes to the runtime's fetch.
+ */
+function fetchOrigin(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const assets = _gFetch[_EDGE_ASSETS_KEY] as Map<string, Uint8Array> | undefined;
+  if (assets !== undefined && !(input instanceof Request)) {
+    const href = String(input);
+    const bytes = href.startsWith("blob:") ? assets.get(href.slice(5)) : undefined;
+    if (bytes !== undefined) return Promise.resolve(new Response(bytes.slice()));
+  }
+  return originalFetch(input, init);
+}
+
 // workerd's fetch() and Request reject every `cache` mode except "no-store"
 // and "no-cache" with `TypeError: Unsupported cache mode`, but a Next.js app
 // passes "force-cache" (and others) to steer the data cache. Next.js deletes
@@ -1369,12 +1414,12 @@ function dedupeFetch(
   // work that outlives the response, like after() callbacks, fetches without
   // memoization: an entry kept now would have nothing left to release it.
   if (!state.isFetchDedupeActive || afterContext?.fetchDedupeMaps === null) {
-    return originalFetch(input, init);
+    return fetchOrigin(input, init);
   }
 
   const candidate = createFetchDedupeCandidate(input, init);
   if (!candidate) {
-    return originalFetch(input, init);
+    return fetchOrigin(input, init);
   }
 
   const entriesByUrl = state.currentFetchDedupeEntries;
@@ -1410,7 +1455,7 @@ function dedupeFetch(
     });
   }
 
-  const promise = originalFetch(input, init);
+  const promise = fetchOrigin(input, init);
   const entry: FetchDedupeEntry = {
     key: candidate.key,
     promise,
@@ -1768,7 +1813,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
         // Background refetch — deduped so only one in-flight refetch runs
         // per cache key, preventing thundering herd on popular endpoints.
         if (!pendingRefetches.has(cacheKey)) {
-          const refetchPromise = originalFetch(input, toRuntimeFetchInit(fetchInit))
+          const refetchPromise = fetchOrigin(input, toRuntimeFetchInit(fetchInit))
             .then(async (freshResp) => {
               await writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
                 cloneForReturn: false,
@@ -1820,7 +1865,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     // Cache miss — fetch from network
     const response = await (mustBypassPendingRevalidation
-      ? originalFetch(input, toRuntimeFetchInit(fetchInit))
+      ? fetchOrigin(input, toRuntimeFetchInit(fetchInit))
       : dedupeFetch(input, fetchInit));
 
     const cacheValue = await buildFetchCacheValue(response, tags, revalidateSeconds);

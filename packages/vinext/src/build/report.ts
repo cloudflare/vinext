@@ -250,6 +250,33 @@ export function extractExportConstString(code: string, name: string): string | n
   return extractStringFromConstInitializer(initializer);
 }
 
+/**
+ * The `runtime` a Pages page, API route or middleware declares, as Next.js's
+ * `getPagesPageStaticInfo` resolves it: `export const runtime`, else the
+ * `runtime` of `export const config`. Null when neither is a static string.
+ */
+export function extractPagesRuntime(code: string): string | null {
+  const program = parseRouteModule(code);
+  if (!program) return null;
+  const runtime = extractExportConstStringFromProgram(program, "runtime");
+  if (runtime !== null) return runtime;
+  const config = findExportedConstInitializerInProgram(program, "config");
+  if (config === null) return null;
+  const object = unwrapStaticExpression(config);
+  if (object.type !== "ObjectExpression") return null;
+  for (const property of object.properties) {
+    if (
+      property.type !== "Property" ||
+      property.computed ||
+      propertyName(property.key) !== "runtime"
+    ) {
+      continue;
+    }
+    return extractStringFromConstInitializer(property.value as Expression);
+  }
+  return null;
+}
+
 function extractExportConstStringFromProgram(program: Program, name: string): string | null {
   return extractStringFromConstInitializer(findExportedConstInitializerInProgram(program, name));
 }

@@ -1,0 +1,229 @@
+/**
+ * Edge routes fetch files they reference with `new URL("<path>", import.meta.url)`.
+ *
+ * Ported from Next.js: test/e2e/edge-compiler-can-import-blob-assets/index.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/edge-compiler-can-import-blob-assets/index.test.ts
+ *
+ * Next.js's edge compiler emits each referenced file with the edge function and
+ * rewrites the URL to `blob:<name>`, which the edge sandbox's fetch serves from
+ * the file (server/web/sandbox/fetch-inline-assets.ts). Node.js routes keep the
+ * `file:` URL. Besides the ported Pages API route cases, the fixture covers the
+ * other edge entries: middleware, an App route handler, an App page that
+ * inherits the edge runtime from its layout, a dynamic metadata route and the
+ * root not-found. The remote-URL cases are left out: they need the network.
+ */
+import fs from "node:fs";
+import type { Server } from "node:http";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { createBuilder, type ViteDevServer } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import {
+  createIsolatedFixture,
+  removeIsolatedFixtureSync,
+  startFixtureServer,
+  startWorkerdWorker,
+  testCacheDir,
+  type WorkerdWorker,
+} from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/edge-blob-assets");
+const CLOUDFLARE_NODE_MODULES = path.resolve(
+  import.meta.dirname,
+  "./fixtures/cf-app-basic/node_modules",
+);
+const TEXT = "Hello, from text-file.txt!";
+const IMAGE = fs.readFileSync(path.join(FIXTURE_DIR, "src/vercel.png"));
+
+/**
+ * Copy the fixture with its own `node_modules`: the shared one's entries,
+ * linked, and the fixture's `my-pkg`, which createIsolatedFixture leaves out.
+ * The Workers config stays out of the Node.js copies.
+ */
+async function prepareFixture(prefix: string, options: { workers: boolean }): Promise<string> {
+  const root = await createIsolatedFixture(
+    FIXTURE_DIR,
+    prefix,
+    options.workers ? undefined : (src) => path.basename(src) !== "wrangler.jsonc",
+    options.workers ? CLOUDFLARE_NODE_MODULES : undefined,
+  );
+  const nodeModules = path.join(root, "node_modules");
+  const shared = fs.realpathSync(nodeModules);
+  fs.rmSync(nodeModules);
+  fs.mkdirSync(nodeModules);
+  for (const entry of fs.readdirSync(shared)) {
+    const source = path.join(shared, entry);
+    if (fs.statSync(source).isDirectory()) symlinkDir(source, path.join(nodeModules, entry));
+    else fs.symlinkSync(source, path.join(nodeModules, entry), "file");
+  }
+  fs.cpSync(path.join(FIXTURE_DIR, "node_modules/my-pkg"), path.join(nodeModules, "my-pkg"), {
+    recursive: true,
+  });
+  return root;
+}
+
+function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = {}): void {
+  it("allows to fetch text assets", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=text-file`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain(TEXT);
+  });
+
+  it("allows to fetch image assets", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=image-file`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    expect(res.status, buffer.toString("utf8").slice(0, 500)).toBe(200);
+    expect(buffer.equals(IMAGE)).toBe(true);
+  });
+
+  it("allows to fetch assets from node_modules", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=from-node-module`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(JSON.parse(body)).toEqual({ "i am": "a node dependency" });
+  });
+
+  it("serves assets to edge middleware", async () => {
+    const res = await fetch(`${getBaseUrl()}/middleware-asset`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain(TEXT);
+  });
+
+  it("serves assets to an edge App route handler", async () => {
+    const res = await fetch(`${getBaseUrl()}/app-api/edge`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    expect(res.status, buffer.toString("utf8").slice(0, 500)).toBe(200);
+    expect(buffer.equals(IMAGE)).toBe(true);
+  });
+
+  it("serves assets to an App page that inherits the edge runtime from its layout", async () => {
+    const res = await fetch(`${getBaseUrl()}/inherited`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain(`<p id="asset">${TEXT}`);
+  });
+
+  it("serves assets to an edge metadata route", async () => {
+    const res = await fetch(`${getBaseUrl()}/robots.txt`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain(`Host: ${TEXT}`);
+  });
+
+  it("serves assets to an edge root not-found", async () => {
+    const res = await fetch(`${getBaseUrl()}/missing`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(404);
+    expect(body).toContain(`<p id="not-found-asset">${TEXT}`);
+  });
+
+  it("keeps the file: URL in Node.js routes", async () => {
+    for (const pathname of ["/api/node", "/app-api/node"]) {
+      const res = await fetch(`${getBaseUrl()}${pathname}`);
+      expect(res.status, pathname).toBe(200);
+      const protocol = await res.text();
+      // On Workers, `import.meta.url` is no URL to resolve a Node.js route's
+      // relative path against, as before.
+      if (options.workers) expect(protocol, pathname).not.toBe("blob:");
+      else expect(protocol, pathname).toBe("file:");
+    }
+  });
+}
+
+describe("new URL(asset, import.meta.url) in edge routes", () => {
+  describe("dev", () => {
+    let root = "";
+    let server: ViteDevServer | undefined;
+    let baseUrl = "";
+
+    beforeAll(async () => {
+      root = await prepareFixture("vinext-edge-blob-assets-dev-", { workers: false });
+      ({ server, baseUrl } = await startFixtureServer(root, { appDir: root }));
+    }, 120_000);
+
+    afterAll(async () => {
+      await server?.close();
+      if (root) removeIsolatedFixtureSync(root);
+    });
+
+    defineCases(() => baseUrl);
+  });
+
+  describe("production on Node", () => {
+    let root = "";
+    let server: Server | undefined;
+    let baseUrl = "";
+
+    beforeAll(async () => {
+      root = await prepareFixture("vinext-edge-blob-assets-", { workers: false });
+      const builder = await createBuilder({
+        root,
+        cacheDir: testCacheDir(root),
+        configFile: false,
+        plugins: [vinext({ appDir: root })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+      // The assets must ship in the build output, not be read from the sources.
+      fs.renameSync(path.join(root, "src"), path.join(root, "src-moved"));
+      fs.rmSync(path.join(root, "node_modules/my-pkg"), { recursive: true });
+
+      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+      ({ server } = await startProdServer({
+        port: 0,
+        host: "127.0.0.1",
+        outDir: path.join(root, "dist"),
+        noCompression: true,
+      }));
+      const address = server.address();
+      if (!address || typeof address !== "object") throw new Error("The server is not listening");
+      baseUrl = `http://127.0.0.1:${address.port}`;
+    }, 180_000);
+
+    afterAll(() => {
+      server?.close();
+      if (root) removeIsolatedFixtureSync(root);
+    });
+
+    defineCases(() => baseUrl);
+  });
+
+  describe("production on Workers", () => {
+    let root = "";
+    let worker: WorkerdWorker | undefined;
+
+    beforeAll(async () => {
+      root = await prepareFixture("vinext-cf-edge-blob-assets-", { workers: true });
+      const { cloudflare } = (await import(
+        pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
+      )) as {
+        cloudflare: (options: {
+          viteEnvironment: { name: string; childEnvironments: string[] };
+        }) => import("vite").Plugin;
+      };
+      const builder = await createBuilder({
+        root,
+        cacheDir: testCacheDir(root),
+        configFile: false,
+        plugins: [
+          vinext({ appDir: root }),
+          cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+        ],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+      worker = await startWorkerdWorker(root, path.join(root, "dist/server/wrangler.json"));
+    }, 240_000);
+
+    afterAll(async () => {
+      await worker?.teardown();
+      if (root) removeIsolatedFixtureSync(root);
+    });
+
+    defineCases(() => worker!.baseUrl, { workers: true });
+  });
+});
