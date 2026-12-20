@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "pathslash";
-import type { SubresourceIntegrityAlgorithm } from "../config/next-config.js";
 
 /**
  * Integrity metadata for each client file, keyed by the URL the page loads it
@@ -14,10 +13,7 @@ export type SubresourceIntegrityManifest = Record<string, string>;
  * bytes, as Next.js's SubresourceIntegrityPlugin computes it
  * (packages/next/src/build/webpack/plugins/subresource-integrity-plugin.ts).
  */
-function computeSubresourceIntegrity(
-  content: Uint8Array,
-  algorithm: SubresourceIntegrityAlgorithm,
-): string {
+function computeSubresourceIntegrity(content: Uint8Array, algorithm: string): string {
   return `${algorithm}-${createHash(algorithm).update(content).digest("base64")}`;
 }
 
@@ -26,12 +22,24 @@ function computeSubresourceIntegrity(
  * each URL to the file's path in the client output directory. A file that
  * isn't on disk gets no entry, so its tag renders without `integrity`, as
  * Next.js renders one whose manifest entry is missing.
+ *
+ * An algorithm outside Next.js's config schema (already warned about) is used
+ * as webpack's SubresourceIntegrityPlugin uses it, passed to
+ * `crypto.createHash`. One that Node can't hash with fails the build, as it
+ * does with both of Next.js's bundlers: webpack's `createHash` throws, and
+ * Turbopack bails with "Unsupported SRI algorithm"
+ * (crates/next-api/src/sri_manifest.rs).
  */
 export function collectSubresourceIntegrityManifest(
   clientDir: string,
   files: ReadonlyMap<string, string>,
-  algorithm: SubresourceIntegrityAlgorithm,
+  algorithm: string,
 ): SubresourceIntegrityManifest | undefined {
+  try {
+    createHash(algorithm);
+  } catch (cause) {
+    throw new Error(`Unsupported SRI algorithm: ${algorithm}`, { cause });
+  }
   const manifest: SubresourceIntegrityManifest = {};
   for (const [url, file] of files) {
     const filePath = path.join(clientDir, file);

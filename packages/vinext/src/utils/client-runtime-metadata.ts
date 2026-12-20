@@ -24,7 +24,6 @@ import {
 } from "./manifest-paths.js";
 import { isAbsoluteAssetPrefix, resolveAssetsDir } from "./asset-prefix.js";
 import type { ClientReferenceChunks } from "./client-reference-chunks.js";
-import type { SubresourceIntegrityAlgorithm } from "../config/next-config.js";
 import {
   collectSubresourceIntegrityManifest,
   type SubresourceIntegrityManifest,
@@ -184,7 +183,7 @@ export function computeClientRuntimeMetadata(opts: {
   assetBase: string;
   assetPrefix: string;
   includeClientEntry?: boolean | "pages-client-entry";
-  sriAlgorithm?: SubresourceIntegrityAlgorithm;
+  sriAlgorithm?: string;
 }): ClientRuntimeMetadata {
   const buildManifestPath = path.join(opts.clientDir, ".vite", "manifest.json");
   const buildManifest = readClientBuildManifest(buildManifestPath);

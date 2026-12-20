@@ -742,9 +742,11 @@ export type ResolvedNextConfig = {
   crossOrigin: "anonymous" | "use-credentials" | undefined;
   /**
    * Hash algorithm for Subresource Integrity (from `experimental.sri.algorithm`),
-   * or undefined when SRI is off.
+   * or undefined when SRI is off. Usually one of the algorithms Next.js's
+   * config schema accepts; another one was warned about, and the build hashes
+   * with it or fails, as Next.js's webpack build does.
    */
-  subresourceIntegrityAlgorithm: SubresourceIntegrityAlgorithm | undefined;
+  subresourceIntegrityAlgorithm: string | undefined;
   /**
    * Resolved `reactStrictMode` from next.config, preserved as `boolean | null`
    * so each router can apply its own default (Next.js resolves `null` to OFF
@@ -858,23 +860,32 @@ function isSubresourceIntegrityAlgorithm(value: unknown): value is SubresourceIn
 /**
  * Resolve `experimental.sri`. Next.js's config schema accepts
  * `{ algorithm?: "sha256" | "sha384" | "sha512" }` and turns SRI on only when
- * an algorithm is set. Anything else is warned about, as Next.js warns about
- * an invalid config, and leaves SRI off.
+ * an algorithm is set. Anything else gets the schema warning, as Next.js only
+ * warns about an invalid config (packages/next/src/server/config.ts). Another
+ * algorithm is then still used, as webpack's SubresourceIntegrityPlugin hands
+ * it to `crypto.createHash`: the build hashes with it, or fails when Node
+ * can't (see build/subresource-integrity.ts). Without an object to read an
+ * algorithm from, SRI stays off, as `config.experimental.sri?.algorithm` is
+ * then unset in Next.js.
  */
-function resolveSubresourceIntegrityAlgorithm(
-  sri: unknown,
-): SubresourceIntegrityAlgorithm | undefined {
+function resolveSubresourceIntegrityAlgorithm(sri: unknown): string | undefined {
   if (sri === undefined) return undefined;
-  if (isUnknownRecord(sri)) {
-    if (sri.algorithm === undefined) return undefined;
-    if (isSubresourceIntegrityAlgorithm(sri.algorithm)) return sri.algorithm;
+  const algorithm = isUnknownRecord(sri) ? sri.algorithm : undefined;
+  if (
+    isUnknownRecord(sri) &&
+    (algorithm === undefined || isSubresourceIntegrityAlgorithm(algorithm))
+  ) {
+    return algorithm;
   }
   console.warn(
     "Invalid next.config options detected:\n" +
       '    Invalid option at "experimental.sri": expected { algorithm: "sha256" | "sha384" | "sha512" }\n' +
       "See more info here: https://nextjs.org/docs/messages/invalid-next-config",
   );
-  return undefined;
+  if (algorithm === undefined || algorithm === null) return undefined;
+  // A non-string value can't name a hash, so the build fails on it, as
+  // webpack's `crypto.createHash` throws on it.
+  return typeof algorithm === "string" ? algorithm : JSON.stringify(algorithm);
 }
 
 /**

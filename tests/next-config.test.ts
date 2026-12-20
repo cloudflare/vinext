@@ -2436,18 +2436,30 @@ describe("resolveNextConfig experimental.sri", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it("warns about an algorithm Next.js's config schema rejects and leaves SRI off", async () => {
+  it("warns about an algorithm Next.js's config schema rejects and keeps it, as webpack does", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const resolved = await resolveNextConfig({
       experimental: { sri: { algorithm: "md5" as "sha256" } },
     });
 
-    expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+    expect(resolved.subresourceIntegrityAlgorithm).toBe("md5");
     expect(warn).toHaveBeenCalledOnce();
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining("Invalid next.config options detected"),
     );
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri"'));
+  });
+
+  it("warns and leaves SRI off when no algorithm can be read", async () => {
+    for (const sri of ["sha256", { algorithm: null }]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: sri as { algorithm?: "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
   });
 });
 

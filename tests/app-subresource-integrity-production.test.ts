@@ -6,6 +6,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { collectSubresourceIntegrityManifest } from "../packages/vinext/src/build/subresource-integrity.js";
 import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(
@@ -127,5 +128,32 @@ describe("App Router production build with experimental.sri", () => {
     expect(html).toContain("pages-sri");
     expect(scriptTags(html).length).toBeGreaterThan(0);
     expect(html).not.toContain("integrity=");
+  });
+});
+
+describe("collectSubresourceIntegrityManifest", () => {
+  const file = "app/client.tsx";
+  const bytes = () => fs.readFileSync(path.join(FIXTURE_SOURCE_DIR, file));
+
+  it("hashes with an algorithm outside Next.js's schema that Node supports, as webpack does", () => {
+    expect(
+      collectSubresourceIntegrityManifest(
+        FIXTURE_SOURCE_DIR,
+        new Map([["/client.js", file]]),
+        "md5",
+      ),
+    ).toEqual({
+      "/client.js": `md5-${crypto.createHash("md5").update(bytes()).digest("base64")}`,
+    });
+  });
+
+  it("fails the build for an algorithm Node can't hash with, as both Next.js bundlers do", () => {
+    expect(() =>
+      collectSubresourceIntegrityManifest(
+        FIXTURE_SOURCE_DIR,
+        new Map([["/client.js", file]]),
+        "not-a-hash",
+      ),
+    ).toThrow("Unsupported SRI algorithm: not-a-hash");
   });
 });
