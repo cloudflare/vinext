@@ -987,6 +987,10 @@ export default {
         "an outDir the scripts can't name",
         'environments: { ssr: { build: { outDir: "build worker" } } },',
       ],
+      [
+        "an outDir the CLIs would read as an option",
+        'environments: { ssr: { build: { outDir: "./-build/worker" } } },',
+      ],
       ["spread environments", "environments: { ...shared },"],
       ["dynamic environments", "environments: shared,"],
       ["a dynamic ssr outDir", "environments: { ssr: { build: { outDir: shared.outDir } } },"],

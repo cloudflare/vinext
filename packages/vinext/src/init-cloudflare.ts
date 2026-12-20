@@ -2362,10 +2362,11 @@ function planLegacyPagesWorkerOutDir(
       const dir = path.normalize(value.value).replace(/\/+$/, "");
       // Two-stage cache warming only deploys the generated config under the
       // Vite build directory (resolveGeneratedWranglerArtifact), so a warmed
-      // deploy keeps dist/server. The scripts name the directory unquoted, and
-      // the package root would put the built wrangler.json beside the app's own.
+      // deploy keeps dist/server. The scripts name the directory unquoted (and a
+      // leading dash would read as an option), and the package root would put
+      // the built wrangler.json beside the app's own.
       if (warmCdnCache && dir !== LEGACY_PAGES_WORKER_OUT_DIR) return { kind: "unsupported" };
-      return dir && dir !== "." && /^[\w@./-]+$/.test(dir)
+      return dir && dir !== "." && /^[\w@./][\w@./-]*$/.test(dir)
         ? { kind: "present", dir }
         : { kind: "unsupported" };
     }
