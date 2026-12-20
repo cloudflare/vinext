@@ -1,0 +1,212 @@
+/**
+ * experimental.parallelRouteMetadata, in dev and in a production build.
+ *
+ * Ported from Next.js (vercel/next.js#97345):
+ * test/e2e/app-dir/metadata-streaming-parallel-routes/metadata-streaming-parallel-routes.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-streaming-parallel-routes/metadata-streaming-parallel-routes.test.ts
+ * test/e2e/app-dir/parallel-route-not-found/parallel-route-not-found.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/parallel-route-not-found/parallel-route-not-found.test.ts
+ *
+ * With the flag, Next.js resolves metadata and viewport on their own for each
+ * parallel-route branch and heads the document with one selected branch
+ * (lib/metadata/resolve-metadata-parallel.ts). Which boundary a slot's head
+ * error reaches is covered in the browser, in
+ * tests/e2e/app-router/parallel-route-metadata.browser.spec.ts.
+ */
+import fs from "node:fs";
+import type { Server } from "node:http";
+import path from "node:path";
+import { createBuilder, type ViteDevServer } from "vite";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync, startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-parallel-route-metadata");
+
+function titles(html: string): string[] {
+  return [...html.matchAll(/<title>([^<]*)<\/title>/g)].map((match) => match[1]);
+}
+
+function metaContent(html: string, name: string): string | undefined {
+  return html.match(new RegExp(`<meta name="${name}" content="([^"]*)"`))?.[1];
+}
+
+type Target = {
+  baseUrl: string;
+  close: () => Promise<void>;
+};
+
+async function startDev(): Promise<Target> {
+  const { server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appRouter: true });
+  return { baseUrl, close: () => server.close() };
+}
+
+async function startProduction(): Promise<Target> {
+  const fixtureDir = await createIsolatedFixture(FIXTURE_DIR, "vinext-parallel-route-metadata-");
+  fs.writeFileSync(path.join(fixtureDir, "package.json"), '{"private":true,"type":"module"}');
+  let server: Server | undefined;
+  try {
+    const builder = await createBuilder({
+      root: fixtureDir,
+      configFile: false,
+      plugins: [vinext({ appDir: fixtureDir })],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    ({ server } = await startProdServer({
+      port: 0,
+      outDir: path.join(fixtureDir, "dist"),
+      noCompression: true,
+    }));
+  } catch (error) {
+    removeIsolatedFixtureSync(fixtureDir);
+    throw error;
+  }
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: async () => {
+      await new Promise<void>((resolve) => server?.close(() => resolve()));
+      removeIsolatedFixtureSync(fixtureDir);
+    },
+  };
+}
+
+describe.each([
+  ["dev", startDev],
+  ["production", startProduction],
+] as const)("App Router experimental.parallelRouteMetadata (%s)", (_mode, start) => {
+  let target: Target;
+
+  async function render(pathname: string): Promise<string> {
+    const response = await fetch(`${target.baseUrl}${pathname}`);
+    expect(response.status, pathname).toBe(200);
+    return response.text();
+  }
+
+  beforeAll(async () => {
+    target = await start();
+  }, 180_000);
+
+  afterAll(async () => {
+    await target?.close();
+  }, 60_000);
+
+  it("inserts the metadata once when every slot matches", async () => {
+    const html = await render("/parallel-routes");
+    expect(titles(html)).toEqual(["parallel title"]);
+  }, 60_000);
+
+  it("keeps the layout's metadata when `children` renders its default", async () => {
+    const html = await render("/parallel-routes-default");
+    expect(new Set(titles(html))).toEqual(new Set(["parallel-routes-default layout title"]));
+  }, 60_000);
+
+  it("prefers `children` when it defines metadata", async () => {
+    const html = await render("/parallel-routes/metadata-conflict");
+    expect(html).toContain('id="foo-conflict-page"');
+    expect(html).toContain('id="bar-conflict-page"');
+    expect(new Set(titles(html))).toEqual(new Set(["children title"]));
+  }, 60_000);
+
+  it("prefers a named slot's metadata files when `children` defines none", async () => {
+    const html = await render("/parallel-routes/metadata-slot-only");
+    const icons = [...html.matchAll(/<link rel="icon" href="([^"]*)"/g)].map((match) => match[1]);
+    expect(icons).toContainEqual(
+      expect.stringContaining("/parallel-routes/metadata-slot-only/icon"),
+    );
+  }, 60_000);
+
+  it("prefers the deeper named slot's metadata", async () => {
+    const html = await render("/metadata-selection/deepest");
+    expect(new Set(titles(html))).toEqual(new Set(["foo deeper title"]));
+  }, 60_000);
+
+  it("breaks a depth tie by the lexical slot order", async () => {
+    const html = await render("/metadata-selection/lexical");
+    expect(new Set(titles(html))).toEqual(new Set(["bar lexical title"]));
+  }, 60_000);
+
+  it("prefers a real named slot over the built-in `children` default", async () => {
+    expect(new Set(titles(await render("/parallel-routes-no-children/first")))).toEqual(
+      new Set(["first page - @bar"]),
+    );
+    expect(new Set(titles(await render("/parallel-routes-no-children/second")))).toEqual(
+      new Set(["second page - @bar"]),
+    );
+  }, 60_000);
+
+  it("ignores the head errors of slots the layout doesn't render", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const html = await render("/conditional-slot");
+      expect(new Set(titles(html))).toEqual(new Set(["conditional children title"]));
+      expect(html).toContain('<div id="conditional-children">conditional children</div>');
+      // Each unrendered slot's own error is still reported, as Next.js's
+      // server logs it while it serializes that slot's outlet.
+      await vi.waitFor(() => {
+        const output = error.mock.calls.map((call) => call.map(String).join(" ")).join("\n");
+        expect(output).toContain("unrendered slot metadata error");
+        expect(output).toContain("unrendered slot image metadata error");
+        expect(output).toContain("unrendered slot viewport error");
+      });
+    } finally {
+      error.mockRestore();
+    }
+  }, 60_000);
+
+  it("starts the generators of every branch before their parent resolves", async () => {
+    const html = await render("/eager-generation");
+    expect(new Set(titles(html))).toEqual(new Set(["eager children title"]));
+    expect(metaContent(html, "description")).toBe("parallel generators started eagerly");
+    expect(metaContent(html, "color-scheme")).toBe("dark");
+    expect(html).toContain('<div id="eager-children">eager children</div>');
+    expect(html).toContain('<div id="eager-slot">eager slot</div>');
+  }, 60_000);
+
+  it("heads the route without waiting for an unselected slot's metadata", async () => {
+    // The slot's generateMetadata() never settles, and its generateViewport()
+    // fails: neither holds or fails the `children` head.
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const html = await render("/independent-outlet-errors");
+      expect(new Set(titles(html))).toEqual(new Set(["independent outlet errors"]));
+      expect(html).toContain("children page");
+    } finally {
+      error.mockRestore();
+    }
+  }, 60_000);
+
+  it("keeps the `children` head when a rendered slot's metadata calls notFound()", async () => {
+    const html = await render("/slot-not-found/not-found-metadata/slot-error");
+    expect(new Set(titles(html))).toEqual(new Set(["Create Next App"]));
+  }, 60_000);
+});
+
+describe("App Router metadata without experimental.parallelRouteMetadata", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // The inline config replaces the fixture's next.config.mjs, which sets the flag.
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      appRouter: true,
+      nextConfig: {},
+    }));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    vi.restoreAllMocks();
+  }, 60_000);
+
+  it("still merges every slot into one head, the last slot's title winning", async () => {
+    const conflict = await (await fetch(`${baseUrl}/parallel-routes/metadata-conflict`)).text();
+    expect(new Set(titles(conflict))).toEqual(new Set(["foo slot title"]));
+    const lexical = await (await fetch(`${baseUrl}/metadata-selection/lexical`)).text();
+    expect(new Set(titles(lexical))).toEqual(new Set(["foo lexical title"]));
+  }, 60_000);
+});

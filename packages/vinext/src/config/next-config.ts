@@ -489,6 +489,11 @@ export type NextConfig = {
     /** Enables hard-navigation recovery when App Router navigation rendering fails. */
     appNavFailHandling?: boolean;
     /**
+     * Resolves App Router metadata and viewport on their own for each
+     * parallel-route branch, and heads the document with one selected branch.
+     */
+    parallelRouteMetadata?: boolean;
+    /**
      * Enables the experimental App Router gesture transition API:
      * `useRouter().experimental_gesturePush()`.
      */
@@ -604,6 +609,12 @@ export type ResolvedNextConfig = {
    */
   useCache: boolean;
   appNavFailHandling: boolean;
+  /**
+   * `experimental.parallelRouteMetadata`: resolve metadata and viewport on
+   * their own for each parallel-route branch, and head the document with one
+   * of them, with each slot's head errors thrown inside that slot.
+   */
+  parallelRouteMetadata: boolean;
   /**
    * Enables the experimental App Router gesture transition API:
    * `useRouter().experimental_gesturePush()`.
@@ -2124,6 +2135,7 @@ export async function resolveNextConfig(
       cachedNavigations: false,
       useCache: false,
       appNavFailHandling: false,
+      parallelRouteMetadata: false,
       gestureTransition: false,
       prefetchInlining: false,
       redirects: [],
@@ -2585,6 +2597,7 @@ export async function resolveNextConfig(
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
     useCache,
     appNavFailHandling: experimental?.appNavFailHandling === true,
+    parallelRouteMetadata: experimental?.parallelRouteMetadata === true,
     gestureTransition: experimental?.gestureTransition === true,
     prefetchInlining,
     redirects,

@@ -63,7 +63,12 @@ import {
   resolveOwnerLevelAccessFile,
   toWholeInterceptingRouteRender,
 } from "./app-page-whole-intercepting-route.js";
-import { tagAppPagePageError, tagAppPageSlotError } from "./app-page-execution.js";
+import {
+  resolveAppPageSpecialError,
+  tagAppPagePageError,
+  tagAppPageSlotError,
+} from "./app-page-execution.js";
+import { logRequestError } from "./request-error-log.js";
 import { sanitizeErrorForClient } from "./app-rsc-errors.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
 import { resolveSlotParamOverrides } from "./app-page-navigation-params.js";
@@ -168,6 +173,52 @@ async function AppPageInterceptMetadataOutlet(props: {
   return resolveAppPageRouteHeadRef(props.head).interceptOutlet;
 }
 AppPageInterceptMetadataOutlet.displayName = "Vinext.InterceptMetadataOutlet";
+
+/** A route head as the element builder resolves it, with its outlets. */
+type AppPageResolvedRouteHead = AppPageRouteHead & {
+  interceptOutlet: Promise<null>;
+  /** With parallelRouteMetadata, each matched slot's own errors, by slot key. Rejects unsanitized. */
+  slotOutlets: Readonly<Record<string, Promise<null>>>;
+};
+
+/**
+ * Throws a slot's own head errors inside the slot. Like Next.js's server, which
+ * logs an outlet's error as Flight serializes it, it reports one in production
+ * too, where the client only gets a sanitized digest that Flight's error
+ * handler leaves unlogged.
+ */
+async function AppPageSlotMetadataOutlet(props: {
+  head: AppPageRouteHeadRef<Pick<AppPageResolvedRouteHead, "slotOutlets">>;
+  isProduction: boolean;
+  slotKey: string;
+}): Promise<null> {
+  try {
+    await resolveAppPageRouteHeadRef(props.head).slotOutlets[props.slotKey];
+    return null;
+  } catch (error) {
+    if (!props.isProduction) throw error;
+    if (!resolveAppPageSpecialError(error)) logRequestError("[vinext] Server render error:", error);
+    throw sanitizeErrorForClient(error, "production");
+  }
+}
+AppPageSlotMetadataOutlet.displayName = "Vinext.SlotMetadataOutlet";
+
+/** `overrides` with each slot's metadata outlet, rendered beside its page. */
+function withSlotMetadataOutlets<TModule extends AppPageModule>(
+  overrides: Readonly<Record<string, AppPageSlotOverride<TModule>>> | null,
+  outlets: Readonly<Record<string, React.ReactNode>>,
+): Readonly<Record<string, AppPageSlotOverride<TModule>>> | null {
+  const slotKeys = Object.keys(outlets);
+  if (slotKeys.length === 0) return overrides;
+  const merged: Record<string, AppPageSlotOverride<TModule>> = { ...overrides };
+  for (const slotKey of slotKeys) {
+    const existing = merged[slotKey];
+    // An intercept's override already carries its own outlet.
+    if (existing?.metadataOutlet) continue;
+    merged[slotKey] = { ...existing, metadataOutlet: outlets[slotKey] };
+  }
+  return merged;
+}
 
 function resolveInterceptLayoutParams(
   branchSegments: readonly string[],
@@ -720,10 +771,28 @@ export async function buildPageElements<
     params,
     route,
   });
+  // experimental.parallelRouteMetadata resolves each of the route's own slot
+  // branches on its own. An intercepted render keeps the merged head: its
+  // branches aren't only the route's slots at their forks.
+  const parallelRouteMetadata =
+    Boolean(process.env.__NEXT_PARALLEL_ROUTE_METADATA) &&
+    !isSiblingIntercept &&
+    !isSlotIntercept &&
+    !rendersWholeInterceptingRoute &&
+    opts?.rendersInterceptionSource !== true;
   const sourceHeadOptions = {
     applyFileBasedMetadata: options.applyFileBasedMetadata,
     basePath: options.basePath ?? "",
     ...headFileMetadata,
+    ...(parallelRouteMetadata
+      ? {
+          // A slot sub-route without a page or default.tsx of its own renders
+          // Next.js's built-in default in `children`.
+          childrenBuiltinFallback:
+            route.childrenSlot?.synthetic === true && route.childrenSlot.state === "unmatched",
+          parallelRouteMetadata: true,
+        }
+      : {}),
     hiddenParallelRoutes,
     layoutModules: route.layouts,
     layoutTreePositions: route.layoutTreePositions,
@@ -774,8 +843,15 @@ export async function buildPageElements<
   // tags and its error outlet share one resolution, and the cache() loaders it
   // calls share their values with the page. A separate render (a PPR warm-up,
   // a revalidation) gets its own.
-  const resolveHead = cache((): AppPageRouteHead & { interceptOutlet: Promise<null> } => {
+  const resolveHead = cache((): AppPageResolvedRouteHead => {
     const preparedHead = prepareAppPageHead(headOptions);
+    // With parallelRouteMetadata, the not-found head recovers from the branch
+    // heading the route, as Next.js resolves the convention along its key path.
+    const selectedParallelRouteIndex = preparedHead.selectedParallelRouteIndex;
+    const selectedParallelBranch =
+      selectedParallelRouteIndex === undefined
+        ? undefined
+        : (headParallelRouteInputs[selectedParallelRouteIndex] ?? null);
     // Errors from the not-found fallback are suppressed because the original
     // digest is still rethrown by the paired outlet.
     const recoveredHead = recoverAppPageRouteHead(preparedHead, {
@@ -800,6 +876,7 @@ export async function buildPageElements<
                 primaryParallelBranch: primaryParallelRouteHeadInput,
                 rootNotFoundModule,
                 route,
+                ...(selectedParallelBranch === undefined ? {} : { selectedParallelBranch }),
               },
         ),
       pathname: routePath,
@@ -818,7 +895,14 @@ export async function buildPageElements<
       throw toClientError(error);
     });
     void interceptOutlet.catch(() => null);
-    return { ...recoveredHead, interceptOutlet, outlet };
+    // Each slot's own signals reach its outlet inside the slot, which reports
+    // them where it renders (AppPageSlotMetadataOutlet).
+    const slotOutlets: Record<string, Promise<null>> = {};
+    preparedHead.slotErrors?.forEach((errors, index) => {
+      const slotKey = headParallelRouteInputs[index]?.slotKey;
+      if (slotKey !== undefined) slotOutlets[slotKey] = errors;
+    });
+    return { ...recoveredHead, interceptOutlet, outlet, slotOutlets };
   });
 
   const pageProps: Record<string, unknown> = { params: makeThenableParams(effectiveParams) };
@@ -981,7 +1065,29 @@ export async function buildPageElements<
           return streamGeneratedHead ? createElement(Suspense, { fallback: null }, outlet) : outlet;
         })()
       : null;
-  const slotOverrides = buildSlotOverrides(route, params, routePath, opts, interceptMetadataOutlet);
+  // With parallelRouteMetadata, Next.js renders a MetadataOutlet in every
+  // slot's page segment too, so a slot's own generateMetadata() or
+  // generateViewport() error reaches that slot's boundaries. A slot its
+  // layout doesn't render never throws it.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+  const slotMetadataOutlets: Record<string, React.ReactNode> = {};
+  if (parallelRouteMetadata) {
+    for (const input of headParallelRouteInputs) {
+      if (!input.slotKey || !input.head.pageModule) continue;
+      const outlet = createElement(AppPageSlotMetadataOutlet, {
+        head: createAppPageRouteHeadRef(resolveHead),
+        isProduction,
+        slotKey: input.slotKey,
+      });
+      slotMetadataOutlets[input.slotKey] = streamGeneratedHead
+        ? createElement(Suspense, { fallback: null }, outlet)
+        : outlet;
+    }
+  }
+  const slotOverrides = withSlotMetadataOutlets(
+    buildSlotOverrides(route, params, routePath, opts, interceptMetadataOutlet),
+    slotMetadataOutlets,
+  );
   // For sibling intercepts, wrap the intercepting page in any layouts that
   // live under the interception marker directory (interceptLayouts). In Next.js
   // the intercepting route's segment layouts wrap the intercepting page; the
