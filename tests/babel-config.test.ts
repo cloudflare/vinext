@@ -29,6 +29,7 @@ const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-co
 const MJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-mjs");
 const CJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-cjs");
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
+const ROOT_ESM_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-esm");
 const FALLBACK_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-fallback");
 const APP_SEGMENT_CONFIG_COMPILED_FIXTURE = path.resolve(
   import.meta.dirname,
@@ -186,7 +187,18 @@ describe("project Babel config", () => {
         { event: "delete" },
       );
     };
-    return { run, deleteConfig };
+    // An edit that keeps the file's mtime, as a coarse-resolution filesystem
+    // or a timestamp-preserving write leaves it.
+    const editConfig = (name: string, content: string) => {
+      const configPath = path.join(root, name);
+      const { atime, mtime } = fs.statSync(configPath);
+      fs.writeFileSync(configPath, content);
+      fs.utimesSync(configPath, atime, mtime);
+      (plugin.watchChange as (id: string, change: { event: string }) => void)(configPath, {
+        event: "update",
+      });
+    };
+    return { run, deleteConfig, editConfig };
   }
 
   it("stops applying a config that build --watch sees deleted", async () => {
@@ -194,6 +206,39 @@ describe("project Babel config", () => {
     expect((await run())?.code).toContain('const target = "web"');
     deleteConfig(".babelrc");
     expect(await run()).toBeNull();
+  });
+
+  it("applies an edited config that build --watch sees, whatever its mtime", async () => {
+    const { run, editConfig } = watchedBuildCopy(OPTIONS_FIXTURE);
+    expect((await run())?.code).toContain('const target = "web"');
+    editConfig(".babelrc", '{ "presets": [] }');
+    const edited = await run();
+    expect(edited?.code).toContain("export const target = __BABEL_TARGET__");
+  });
+
+  it("loads the Babel options synchronously, as Next's loader does", async () => {
+    // .babelrc is the config Next picks, and Babel's own root lookup finds
+    // babel.config.mjs beside it. Next's getFreshConfig calls the synchronous
+    // loadOptions, which can't load a config with top-level await.
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    (plugin.configResolved as (config: ResolvedConfig) => void)({
+      root: ROOT_ESM_FIXTURE,
+      command: "build",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const file = path.join(ROOT_ESM_FIXTURE, "src/target.js");
+    await expect(
+      transform.handler.call(
+        { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
+        fs.readFileSync(file, "utf-8"),
+        file,
+      ),
+    ).rejects.toThrow(/top-level await, which is only supported when running Babel asynchronously/);
   });
 
   it("applies the next config in Turbopack's order when build --watch sees one deleted", async () => {

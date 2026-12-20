@@ -128,7 +128,7 @@ type BabelTransformResult = { code?: string | null; map?: BabelSourceMap | null 
 type BabelPluginResult = { code: string; map: BabelSourceMap | null } | null;
 
 type BabelCore = {
-  loadOptionsAsync(options: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  loadOptions(options: Record<string, unknown>): Record<string, unknown> | null;
   transformAsync(code: string, options: Record<string, unknown>): Promise<BabelTransformResult>;
 };
 
@@ -268,8 +268,11 @@ export function createBabelConfigPlugin(
     if (!resolved) {
       const placeholder = `basename.${fileExt}`;
       const standalone = customConfig.options;
+      // Synchronously, as get-config.ts calls `loadOptions`: a root
+      // babel.config.* that only loads asynchronously (top-level await, or
+      // ESM without require(esm)) fails as it does under Next.
       const loading = loadBabelCore().then((babel) =>
-        babel.loadOptionsAsync({
+        babel.loadOptions({
           ...standalone,
           babelrc: false,
           cloneInputAst: false,
@@ -438,12 +441,11 @@ export function createBabelConfigPlugin(
       // `build --watch` keeps the build cache across rebuilds: drop the output
       // of the old config.
       if (buildCache) buildCache = createTransformCache();
+      // Read the config again on its next use, whatever its mtime says.
+      customConfig = null;
       // A deleted config no longer applies, but one it took precedence over
       // still does. Adding one needs a restart.
-      if (change.event === "delete") {
-        configFile = selectConfigFile();
-        customConfig = null;
-      }
+      if (change.event === "delete") configFile = selectConfigFile();
     },
 
     transform: {
