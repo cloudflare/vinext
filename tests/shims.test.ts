@@ -709,7 +709,7 @@ describe("next/navigation shim", () => {
 
     (globalThis as any).window = win;
     (globalThis as any).document = {
-      getElementById: vi.fn(() => ({ scrollIntoView })),
+      getElementById: vi.fn(() => ({ checkVisibility: () => true, scrollIntoView })),
       getElementsByName: vi.fn(() => []),
     };
 
@@ -19421,35 +19421,6 @@ describe("next/amp shim", () => {
 });
 
 describe("app router scroll intent state", () => {
-  it("captures the head elements that existed before navigation", async () => {
-    const { beginAppRouterScrollIntent, clearAppRouterScrollIntent } =
-      await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-
-    const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
-    const existingStylesheet = {} as Element;
-    const existingMetadata = {} as Element;
-    Object.defineProperty(globalThis, "document", {
-      configurable: true,
-      value: { head: { children: [existingStylesheet, existingMetadata] } },
-    });
-
-    try {
-      clearAppRouterScrollIntent();
-      const intent = beginAppRouterScrollIntent(null);
-
-      expect(intent.headElements).not.toBeNull();
-      expect(intent.headElements?.has(existingStylesheet)).toBe(true);
-      expect(intent.headElements?.has(existingMetadata)).toBe(true);
-    } finally {
-      clearAppRouterScrollIntent();
-      if (originalDocumentDescriptor) {
-        Object.defineProperty(globalThis, "document", originalDocumentDescriptor);
-      } else {
-        Reflect.deleteProperty(globalThis, "document");
-      }
-    }
-  });
-
   it("clears a staged scroll intent when a same-document navigation supersedes it", async () => {
     const {
       beginAppRouterScrollIntent,
@@ -19463,60 +19434,6 @@ describe("app router scroll intent state", () => {
 
     clearAppRouterScrollIntent();
     expect(getPendingAppRouterScrollIntent()).toBeNull();
-  });
-
-  it("marks only the claimed commit's intent as head-hoisted", async () => {
-    const {
-      beginAppRouterScrollIntent,
-      claimAppRouterScrollIntentForCommit,
-      clearAppRouterScrollIntent,
-      consumeAppRouterScrollIntent,
-      getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
-    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-
-    clearAppRouterScrollIntent();
-
-    const intent = beginAppRouterScrollIntent(null);
-    expect(intent.targetHoistedInHead).toBe(false);
-
-    // The committed scroll target only runs once a commit id is claimed, so a
-    // not-yet-claimed intent must never be marked.
-    markAppRouterScrollIntentHeadHoisted(intent, 7);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
-
-    claimAppRouterScrollIntentForCommit(intent, 7);
-
-    // A scroll target from a different (e.g. stale) commit must not mark it.
-    markAppRouterScrollIntentHeadHoisted(intent, 6);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
-
-    markAppRouterScrollIntentHeadHoisted(intent, 7);
-    const consumed = consumeAppRouterScrollIntent(intent, 7);
-    expect(consumed?.targetHoistedInHead).toBe(true);
-    expect(getPendingAppRouterScrollIntent()).toBeNull();
-  });
-
-  it("does not mark a stale intent reference as head-hoisted", async () => {
-    const {
-      beginAppRouterScrollIntent,
-      claimAppRouterScrollIntentForCommit,
-      clearAppRouterScrollIntent,
-      getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
-    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-
-    clearAppRouterScrollIntent();
-
-    const staleIntent = beginAppRouterScrollIntent(null);
-    const latestIntent = beginAppRouterScrollIntent(null);
-    claimAppRouterScrollIntentForCommit(latestIntent, 3);
-
-    // A scroll target committed for an earlier navigation must not poison the
-    // navigation that replaced it.
-    markAppRouterScrollIntentHeadHoisted(staleIntent, 3);
-    expect(getPendingAppRouterScrollIntent()?.id).toBe(latestIntent.id);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
   });
 
   it("only lets the claimed render commit consume its own scroll intent", async () => {
@@ -19618,6 +19535,78 @@ describe("app router scroll intent state", () => {
     const consumed = consumeAppRouterScrollIntent(intent);
     expect(consumed?.id).toBe(intent.id);
     expect(getPendingAppRouterScrollIntent()).toBeNull();
+  });
+
+  it("keeps the hash pending after an ancestor scrolls the route for its own commit only", async () => {
+    const {
+      beginAppRouterScrollIntent,
+      claimAppRouterScrollIntentForCommit,
+      clearAppRouterScrollIntent,
+      getPendingAppRouterScrollIntent,
+      markAppRouterScrollIntentRouteScrolled,
+    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
+
+    clearAppRouterScrollIntent();
+
+    const intent = beginAppRouterScrollIntent("#target");
+    expect(getPendingAppRouterScrollIntent()?.routeScrolled).toBe(false);
+    claimAppRouterScrollIntentForCommit(intent, 7);
+
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 6)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()?.routeScrolled).toBe(false);
+
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 7)).toBe(true);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      commitId: 7,
+      hash: "#target",
+      id: intent.id,
+      routeScrolled: true,
+    });
+
+    // A newer navigation replaces the pending hash.
+    const nextIntent = beginAppRouterScrollIntent(null);
+    expect(markAppRouterScrollIntentRouteScrolled(intent, 7)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      hash: null,
+      id: nextIntent.id,
+      routeScrolled: false,
+    });
+  });
+
+  it("holds the hash for the page without marking the route scrolled, for its own commit only", async () => {
+    const {
+      beginAppRouterScrollIntent,
+      claimAppRouterScrollIntentForCommit,
+      clearAppRouterScrollIntent,
+      getPendingAppRouterScrollIntent,
+      markAppRouterScrollIntentHeldForPage,
+    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
+
+    clearAppRouterScrollIntent();
+
+    const intent = beginAppRouterScrollIntent("#target");
+    expect(getPendingAppRouterScrollIntent()?.heldForPage).toBe(false);
+    claimAppRouterScrollIntentForCommit(intent, 7);
+
+    expect(markAppRouterScrollIntentHeldForPage(intent, 6)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()?.heldForPage).toBe(false);
+
+    expect(markAppRouterScrollIntentHeldForPage(intent, 7)).toBe(true);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      commitId: 7,
+      hash: "#target",
+      heldForPage: true,
+      id: intent.id,
+      routeScrolled: false,
+    });
+
+    // A newer navigation replaces the held hash.
+    const nextIntent = beginAppRouterScrollIntent(null);
+    expect(markAppRouterScrollIntentHeldForPage(intent, 7)).toBe(false);
+    expect(getPendingAppRouterScrollIntent()).toMatchObject({
+      heldForPage: false,
+      id: nextIntent.id,
+    });
   });
 });
 
@@ -19795,7 +19784,7 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
       withDocument(
         {
           documentElement,
-          getElementById: () => ({ scrollIntoView }),
+          getElementById: () => ({ checkVisibility: () => true, scrollIntoView }),
           getElementsByName: () => [],
           head: { children: [] },
         },
@@ -19822,9 +19811,8 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
 
 describe("app router scroll document-top fallback", () => {
   // applyAppRouterScrollFallback runs in navigateClientSide after a committed
-  // navigation declined to consume its scroll intent. It must scroll the
-  // document to the top UNLESS this navigation's committed target was a
-  // React-hoisted node in <head> (marked per-intent by AppRouterScrollTarget).
+  // navigation declined to consume its scroll intent. It scrolls the document
+  // to the top.
   function withScrollFallbackEnv(
     head: { querySelectorAll: () => unknown[] },
     run: (documentElement: { scrollTop: number }) => void,
@@ -19861,9 +19849,7 @@ describe("app router scroll document-top fallback", () => {
     }
   }
 
-  // A document head that already contains a React-hoisted precedence stylesheet
-  // — exactly the state in which the old global head scan wrongly suppressed the
-  // fallback for every navigation.
+  // A document head that already contains a React-hoisted precedence stylesheet.
   const headWithHoistedStylesheet = {
     querySelectorAll: () => [
       {
@@ -19896,7 +19882,7 @@ describe("app router scroll document-top fallback", () => {
           scrollTop: 0,
           style: { scrollBehavior: "" },
         },
-        getElementById: () => ({ scrollIntoView }),
+        getElementById: () => ({ checkVisibility: () => true, scrollIntoView }),
         getElementsByName: () => [],
         head: { querySelectorAll: () => [] },
       },
@@ -19952,102 +19938,79 @@ describe("app router scroll document-top fallback", () => {
     }
   });
 
+  // Next.js' InnerScrollHandler only scrolls to a rendered hash target, and
+  // drops the intent when none exists rather than scrolling to the top:
+  // packages/next/src/client/components/layout-router.tsx
+  it("scrolls an App Router hash only to a rendered target", async () => {
+    const { scrollToAppRouterHashTarget } =
+      await import("../packages/vinext/src/shims/hash-scroll.js");
+    const hiddenScrollIntoView = vi.fn();
+    const renderedScrollIntoView = vi.fn();
+    const hidden = { checkVisibility: () => false, scrollIntoView: hiddenScrollIntoView };
+    const rendered = { checkVisibility: () => true, scrollIntoView: renderedScrollIntoView };
+    const scrollTo = vi.fn();
+    let byId: unknown = null;
+    let allById: unknown[] = [];
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const originalCSS = Object.getOwnPropertyDescriptor(globalThis, "CSS");
+    Object.defineProperty(globalThis, "CSS", {
+      configurable: true,
+      value: { escape: (value: string) => value },
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        getElementById: () => byId,
+        getElementsByName: () => [],
+        querySelectorAll: () => allById,
+      },
+    });
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { scrollTo } });
+
+    try {
+      scrollToAppRouterHashTarget("#missing");
+      expect(scrollTo).not.toHaveBeenCalled();
+
+      byId = hidden;
+      allById = [hidden];
+      scrollToAppRouterHashTarget("#hidden");
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(hiddenScrollIntoView).not.toHaveBeenCalled();
+
+      allById = [hidden, rendered];
+      scrollToAppRouterHashTarget("#duplicate");
+      expect(hiddenScrollIntoView).not.toHaveBeenCalled();
+      expect(renderedScrollIntoView).toHaveBeenCalledWith({ behavior: "auto" });
+    } finally {
+      for (const [key, descriptor] of [
+        ["CSS", originalCSS],
+        ["document", originalDocument],
+        ["window", originalWindow],
+      ] as const) {
+        if (descriptor) {
+          Object.defineProperty(globalThis, key, descriptor);
+        } else {
+          Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    }
+  });
+
   it("scrolls to the document top even when hoisted stylesheets exist in <head>", async () => {
     const { beginAppRouterScrollIntent, clearAppRouterScrollIntent } =
       await import("../packages/vinext/src/shims/app-router-scroll-state.js");
     const { applyAppRouterScrollFallback } =
       await import("../packages/vinext/src/shims/app-router-navigation.js");
 
-    // Regression: an ordinary navigation whose intent was never marked as
-    // head-hoisted must still scroll to the document top. The presence of a
-    // hoisted stylesheet in <head> for some unrelated reason must not suppress
-    // it — the suppression decision is per-intent, not a global head scan.
+    // A hoisted stylesheet in <head> must not suppress the document-top scroll.
     clearAppRouterScrollIntent();
     const intent = beginAppRouterScrollIntent(null);
-    expect(intent.targetHoistedInHead).toBe(false);
 
     withScrollFallbackEnv(headWithHoistedStylesheet, (documentElement) => {
       applyAppRouterScrollFallback(intent);
       expect(documentElement.scrollTop).toBe(0);
     });
-  });
-
-  it("does not scroll to the document top when this navigation's target was hoisted into <head>", async () => {
-    const { applyAppRouterScrollFallback } =
-      await import("../packages/vinext/src/shims/app-router-navigation.js");
-
-    const intent = {
-      commitId: 1,
-      hash: null,
-      headElements: null,
-      id: 1,
-      targetHoistedInHead: true,
-    };
-
-    withScrollFallbackEnv({ querySelectorAll: () => [] }, (documentElement) => {
-      applyAppRouterScrollFallback(intent);
-      expect(documentElement.scrollTop).toBe(500);
-    });
-  });
-
-  it("full chain: marked head-hoisted intent survives claim→consume and suppresses the document-top fallback", async () => {
-    const {
-      beginAppRouterScrollIntent,
-      claimAppRouterScrollIntentForCommit,
-      clearAppRouterScrollIntent,
-      consumeAppRouterScrollIntent,
-      getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
-    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-    const { applyAppRouterScrollFallback } =
-      await import("../packages/vinext/src/shims/app-router-navigation.js");
-
-    // Start with a clean slate — no leftover intent from a prior test.
-    clearAppRouterScrollIntent();
-
-    // ── begin ──────────────────────────────────────────────────────────
-    // navigateClientSide stages an intent before sending the RSC navigation.
-    const originalIntent = beginAppRouterScrollIntent(null);
-    expect(originalIntent.targetHoistedInHead).toBe(false);
-
-    // ── claim ──────────────────────────────────────────────────────────
-    // The render commit claims the intent, writing its commit id.
-    claimAppRouterScrollIntentForCommit(originalIntent, 9);
-
-    // ── mark (head-hoisted) ───────────────────────────────────────────
-    // AppRouterScrollTarget finds the committed node is a React-hoisted
-    // resource in <head> and marks this navigation's intent.
-    markAppRouterScrollIntentHeadHoisted(originalIntent, 9);
-
-    // ── consume ────────────────────────────────────────────────────────
-    // navigateClientSide reads the consumable result.
-    const consumed = consumeAppRouterScrollIntent(originalIntent, 9);
-    expect(consumed).not.toBeNull();
-    expect(consumed!.targetHoistedInHead).toBe(true);
-    expect(consumed!.id).toBe(originalIntent.id);
-    expect(getPendingAppRouterScrollIntent()).toBeNull();
-
-    // ── apply fallback ─────────────────────────────────────────────────
-    // navigateClientSide calls the fallback with the consumed intent.
-    withScrollFallbackEnv({ querySelectorAll: () => [] }, (documentElement) => {
-      applyAppRouterScrollFallback(consumed!);
-      // targetHoistedInHead is true → fallback declines document-top scroll.
-      expect(documentElement.scrollTop).toBe(500);
-    });
-
-    // ══════════════════════════════════════════════════════════════════
-    // Regression guard
-    // ══════════════════════════════════════════════════════════════════
-    // markAppRouterScrollIntentHeadHoisted replaces the store.pending
-    // object with a spread copy to keep the type Readonly. The reference
-    // handed back by beginAppRouterScrollIntent still points at the old
-    // object where targetHoistedInHead is false. If a future refactor
-    // accidentally passes the original (stale) intent to the fallback
-    // instead of the consumed one, the flag check silently passes and the
-    // document scrolls to top — incorrectly masking the old-handler
-    // behaviour whose observable contract the upstream deploy-suite
-    // depends on.
-    expect(originalIntent.targetHoistedInHead).toBe(false);
   });
 });
 
