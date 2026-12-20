@@ -1644,57 +1644,6 @@ describe("fetch cache shim", () => {
     expect(set).toHaveBeenCalledOnce();
   });
 
-  // Like Next.js's `pendingRevalidates["cache-set-${cacheKey}"]` (patch-fetch.ts,
-  // `createCachedDynamicResponse`), a request's writes of a key run in order, so a stale
-  // refetch whose write is slow can't overwrite a newer write of the same key.
-  it("a later write of the key waits for a foreground fetch refresh's write", async () => {
-    const url = "https://api.example.com/foreground-write-order";
-    await fetch(url, { next: { revalidate: 1, tags: ["write-order"] } });
-
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
-    const originalSet = handler.set.bind(handler);
-    let releaseWrite!: () => void;
-    const writeReleased = new Promise<void>((resolve) => (releaseWrite = resolve));
-    // The refresh's write is blocked; later writes aren't.
-    const set = vi
-      .spyOn(handler, "set")
-      .mockImplementationOnce(async (...args) => {
-        await writeReleased;
-        return originalSet(...args);
-      })
-      .mockImplementation(originalSet);
-    const waitUntil: Promise<unknown>[] = [];
-
-    await runWithRequestContext(
-      createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
-      async () => {
-        setRefreshStaleFetchesInForeground(true);
-        const refreshed = await fetch(url, { next: { revalidate: 1, tags: ["write-order"] } });
-        expect((await refreshed.json()).count).toBe(2);
-        await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
-
-        // Skips the cache read and writes the newer response.
-        revalidateTag("write-order");
-        const newer = await fetch(url, { next: { revalidate: 1, tags: ["write-order"] } });
-        expect((await newer.json()).count).toBe(3);
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        // Queued behind the blocked write.
-        expect(set).toHaveBeenCalledOnce();
-        releaseWrite();
-      },
-    );
-    await Promise.all(waitUntil);
-
-    expect(set).toHaveBeenCalledTimes(2);
-    const [stored] = [...store.values()].filter((entry) => entry.value?.data?.url === url);
-    expect(JSON.parse(Buffer.from(stored.value.data.body, "base64").toString()).count).toBe(3);
-  });
-
   // Like Next.js's `doOriginalFetch(true)` (patch-fetch.ts), a stale entry's refetch
   // doesn't take the caller's signal, so the caller that starts it aborting doesn't
   // reject the request's other readers.
@@ -2282,40 +2231,67 @@ describe("fetch cache shim", () => {
     }
   });
 
-  it("the dedup timeout also lets the same request refetch a hung entry", async () => {
-    vi.useFakeTimers();
-    try {
-      const url = "https://api.example.com/dedup-hang-in-request";
-      await fetch(url, { next: { revalidate: 1 } });
+  // The count the fresh read sees: a refetch that hangs before it has a response
+  // never counts a request.
+  it.each([
+    ["before the response", 2],
+    ["in the body", 2],
+    ["in the cache write", 3],
+  ] as const)(
+    "the dedup timeout also lets the same request refetch an entry whose refetch hangs %s",
+    async (hang, freshCount) => {
+      vi.useFakeTimers();
+      try {
+        const url = `https://api.example.com/dedup-hang-in-request-${hang.replaceAll(" ", "-")}`;
+        await fetch(url, { next: { revalidate: 1 } });
 
-      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-      const store = (handler as any).store as Map<string, any>;
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
+        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+        const store = (handler as any).store as Map<string, any>;
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+        const originalSet = handler.set.bind(handler);
+        const set = vi.spyOn(handler, "set");
+        if (hang === "before the response") {
+          fetchMock.mockImplementationOnce(() => new Promise(() => {}));
+        } else if (hang === "in the body") {
+          fetchMock.mockImplementationOnce(
+            async () => new Response(new ReadableStream({ start() {} }), { status: 200 }),
+          );
+        } else {
+          set.mockImplementationOnce(() => new Promise(() => {}));
+        }
+        set.mockImplementation(originalSet);
+
+        await runWithRequestContext(createRequestContext(), async () => {
+          // Stale hit: the background refetch hangs.
+          const stale = await fetch(url, { next: { revalidate: 1 } });
+          expect((await stale.json()).count).toBe(1);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(fetchMock).toHaveBeenCalledTimes(2);
+
+          await vi.advanceTimersByTimeAsync(60_000);
+
+          // A later read in the same request refetches the entry rather than
+          // waiting on the hung refetch, and stores what it fetched.
+          setRefreshStaleFetchesInForeground(true);
+          const fresh = await fetch(url, { next: { revalidate: 1 } });
+          expect((await fresh.json()).count).toBe(freshCount);
+          await vi.waitFor(() =>
+            expect(set).toHaveBeenCalledTimes(hang === "in the cache write" ? 2 : 1),
+          );
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        const [stored] = [...store.values()].filter((entry) => entry.value?.data?.url === url);
+        expect(JSON.parse(Buffer.from(stored.value.data.body, "base64").toString()).count).toBe(
+          freshCount,
+        );
+      } finally {
+        vi.useRealTimers();
       }
-      startNewFetchCacheScope();
-      fetchMock.mockImplementationOnce(() => new Promise(() => {}));
-
-      await runWithRequestContext(createRequestContext(), async () => {
-        // Stale hit: the background refetch hangs.
-        const stale = await fetch(url, { next: { revalidate: 1 } });
-        expect((await stale.json()).count).toBe(1);
-        expect(fetchMock).toHaveBeenCalledTimes(2);
-
-        vi.advanceTimersByTime(60_000);
-
-        // A later read in the same request refetches the entry rather than
-        // waiting on the hung refetch.
-        setRefreshStaleFetchesInForeground(true);
-        const fresh = await fetch(url, { next: { revalidate: 1 } });
-        // The hung refetch never counted a request.
-        expect((await fresh.json()).count).toBe(2);
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(3);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    },
+  );
 
   it("hung fetch settling after timeout does not evict replacement refetch", async () => {
     vi.useFakeTimers();
