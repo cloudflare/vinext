@@ -865,8 +865,8 @@ function isSubresourceIntegrityAlgorithm(value: unknown): value is SubresourceIn
  * algorithm is then still used, as webpack's SubresourceIntegrityPlugin hands
  * it to `crypto.createHash`: the build hashes with it, or fails when Node
  * can't (see build/subresource-integrity.ts). Without an object to read an
- * algorithm from, SRI stays off, as `config.experimental.sri?.algorithm` is
- * then unset in Next.js.
+ * algorithm from, or with a falsy algorithm, SRI stays off, as
+ * `config.experimental.sri?.algorithm` is then falsy in Next.js.
  */
 function resolveSubresourceIntegrityAlgorithm(sri: unknown): string | undefined {
   if (sri === undefined) return undefined;
@@ -882,8 +882,11 @@ function resolveSubresourceIntegrityAlgorithm(sri: unknown): string | undefined 
       '    Invalid option at "experimental.sri": expected { algorithm: "sha256" | "sha384" | "sha512" }\n' +
       "See more info here: https://nextjs.org/docs/messages/invalid-next-config",
   );
-  if (algorithm === undefined || algorithm === null) return undefined;
-  // A non-string value can't name a hash, so the build fails on it, as
+  // Webpack adds its plugin only under `!!config.experimental.sri?.algorithm`
+  // (packages/next/src/build/webpack-config.ts), so a falsy value (`false`,
+  // `0`, `""`, `null`) leaves SRI off.
+  if (!algorithm) return undefined;
+  // A truthy non-string value can't name a hash, so the build fails on it, as
   // webpack's `crypto.createHash` throws on it.
   return typeof algorithm === "string" ? algorithm : JSON.stringify(algorithm);
 }

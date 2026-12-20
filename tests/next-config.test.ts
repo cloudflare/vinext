@@ -2450,8 +2450,14 @@ describe("resolveNextConfig experimental.sri", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri"'));
   });
 
-  it("warns and leaves SRI off when no algorithm can be read", async () => {
-    for (const sri of ["sha256", { algorithm: null }]) {
+  it("warns and leaves SRI off when no algorithm can be read or it is falsy, as webpack does", async () => {
+    for (const sri of [
+      "sha256",
+      { algorithm: null },
+      { algorithm: false },
+      { algorithm: 0 },
+      { algorithm: "" },
+    ]) {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const resolved = await resolveNextConfig({
         experimental: { sri: sri as { algorithm?: "sha256" } },
