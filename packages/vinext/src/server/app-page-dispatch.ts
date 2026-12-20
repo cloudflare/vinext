@@ -642,6 +642,8 @@ async function runAppPageRevalidationContext<
     params: AppPageParams;
     rootParams?: RootParams;
     routePattern: string;
+    /** The route cache-scope errors name, when it isn't `routePattern`. */
+    cacheScopeRoutePattern?: string;
     routeSegments: readonly string[];
     setNavigationContext: DispatchAppPageOptions<AppPageDispatchRoute>["setNavigationContext"];
   },
@@ -663,7 +665,7 @@ async function runAppPageRevalidationContext<
     executionContext: getRequestExecutionContext(),
     rootParams: options.rootParams ?? null,
     // The route cache-scope errors name, as Next.js restores its work store's.
-    routePattern: options.routePattern,
+    routePattern: options.cacheScopeRoutePattern ?? options.routePattern,
     unstableCacheRevalidation: "foreground",
   });
 
@@ -1271,6 +1273,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             params: revalidationTarget.navigationParams,
             rootParams: revalidationRootParams,
             routePattern: revalidationTarget.route.pattern,
+            // An interception regenerates as its own page, as it renders.
+            ...(revalidationTarget.interceptOpts && options.interceptStaticParams
+              ? { cacheScopeRoutePattern: options.interceptStaticParams.staticParamsRoutePattern }
+              : {}),
             routeSegments: revalidationTarget.route.routeSegments,
             setNavigationContext: options.setNavigationContext,
           },
@@ -1751,6 +1757,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   }
   if (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) {
     return respondWithoutPageDefaultExport();
+  }
+  // An interception of the matched route renders it with the interception's
+  // tree, which Next.js renders as the intercepting route's own page.
+  if (interceptResult.interceptOpts && options.interceptStaticParams) {
+    setRequestRoutePattern(options.interceptStaticParams.staticParamsRoutePattern);
   }
 
   // A route that renders as an interception's source renders under the

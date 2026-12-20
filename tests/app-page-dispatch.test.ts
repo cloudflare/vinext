@@ -4490,6 +4490,90 @@ describe("app page dispatch", () => {
     expect(renderCacheScopeRoute).toBe("/feed/(.)photos/[id]");
   });
 
+  it("names the intercepting route in cache-scope errors of an interception of the matched route and its regeneration", async () => {
+    // app/shots/[id] beside app/shots/@modal/(.)[id], from /shots/1 to /shots/2:
+    // Next.js renders the interception as its own page, /shots/(.)[id].
+    const route = createRoute({
+      isDynamic: true,
+      layouts: [{ default: () => null }],
+      layoutTreePositions: [1],
+      params: ["id"],
+      pattern: "/shots/[id]",
+      routeSegments: ["shots", "[id]"],
+      slots: {
+        "modal@app/shots/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 1 },
+      },
+    });
+    const renderCacheScopeRoutes: (string | undefined)[] = [];
+    let scheduledRender: unknown = null;
+    const { options } = createDispatchOptions({
+      async buildPageElement(renderedRoute) {
+        renderCacheScopeRoutes.push(getCacheScopeRoute());
+        return renderedRoute.pattern;
+      },
+      cleanPathname: "/shots/2",
+      findIntercept: () => ({
+        interceptBranchSegments: ["(.)[id]"],
+        matchedParams: { id: "2" },
+        page: { default: "modal-page", generateStaticParams: async () => [{ id: "2" }] },
+        slotKey: "modal@app/shots/@modal",
+        sourceRouteIndex: 0,
+      }),
+      getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 0 ? route : undefined),
+      interceptionContext: "/shots/1",
+      isRscRequest: true,
+      params: { id: "2" },
+      renderToReadableStream(element) {
+        return createStream([typeof element === "string" ? element : "unexpected-element"]);
+      },
+      route,
+    });
+
+    // The handler records the matched route before dispatch.
+    const live = await runWithRequestContext(
+      createRequestContext({ routePattern: "/shots/:id" }),
+      () => dispatchAppPage(options),
+    );
+    await expect(live.text()).resolves.toBe("/shots/[id]");
+    expect(renderCacheScopeRoutes).toEqual(["/shots/(.)[id]"]);
+
+    // A stale entry regenerates in a context of its own.
+    renderCacheScopeRoutes.length = 0;
+    const stale = await dispatchAppPage({
+      ...options,
+      hasGenerateStaticParams: true,
+      isProduction: true,
+      isrGet: vi.fn(async () =>
+        buildISRCacheEntry(
+          buildCachedAppPageValue("", new TextEncoder().encode("stale-flight").buffer),
+          true,
+        ),
+      ),
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef) {
+            captureOptions.capturedRscDataRef.value = Promise.resolve(
+              new TextEncoder().encode("fresh-flight").buffer,
+            );
+          }
+          void captureOptions?.sideStream?.cancel().catch(() => {});
+          return createStream(["<html>fresh</html>"]);
+        },
+      }),
+      revalidateSeconds: 60,
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+    });
+    await stale.text();
+    if (typeof scheduledRender !== "function") {
+      throw new Error("expected the stale entry to schedule regeneration");
+    }
+    expect(renderCacheScopeRoutes).toEqual([]);
+    await scheduledRender();
+    expect(renderCacheScopeRoutes).toEqual(["/shots/(.)[id]"]);
+  });
+
   it("sends the never-cache header on intercepted RSC of an interception that can't be static", async () => {
     // app/feed/@modal/(.)photos/[id]/page.tsx generates its params, so the
     // interception is static unless app/feed/layout.tsx sets
