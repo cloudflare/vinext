@@ -797,6 +797,13 @@ type FetchRefresh = {
   settled: Promise<void>;
 };
 
+// Like Next.js's `doOriginalFetch(true)`, a stale entry's refetch doesn't take the
+// caller's signal: the request's other readers share it, so one caller aborting
+// mustn't reject them. A null signal also replaces a Request input's.
+function withoutCallerSignal(init: RequestInit | undefined): RequestInit {
+  return { ...init, signal: null };
+}
+
 function startFetchRefresh(
   cacheKey: string,
   refetch: () => Promise<Response>,
@@ -1841,7 +1848,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
           if (!pendingRefetches.has(cacheKey) && !getRequestFetchRefreshes().has(cacheKey)) {
             const refetchPromise = startFetchRefresh(
               cacheKey,
-              () => originalFetch(input, toRuntimeFetchInit(fetchInit)),
+              () => originalFetch(input, toRuntimeFetchInit(withoutCallerSignal(fetchInit))),
               (freshResp) =>
                 writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
                   cloneForReturn: false,
@@ -1905,7 +1912,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
       // Like Next.js, the read that starts the refetch gets its own branch of
       // the response as soon as it arrives, so a streamed body isn't buffered
       // first. The other branch is buffered for later readers and the write.
-      const responses = dedupeFetch(input, fetchInit).then(cloneDedupeResponse);
+      const responses = dedupeFetch(input, withoutCallerSignal(fetchInit)).then(
+        cloneDedupeResponse,
+      );
       const { settled } = startFetchRefresh(
         cacheKey,
         () => responses.then(([forRefresh]) => forRefresh),

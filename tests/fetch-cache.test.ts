@@ -1644,6 +1644,91 @@ describe("fetch cache shim", () => {
     expect(set).toHaveBeenCalledOnce();
   });
 
+  // Like Next.js's `doOriginalFetch(true)` (patch-fetch.ts), a stale entry's refetch
+  // doesn't take the caller's signal, so the caller that starts it aborting doesn't
+  // reject the request's other readers.
+  describe("a stale refetch ignores the signal of the read that started it", () => {
+    const url = "https://api.example.com/stale-refetch-signal";
+    let releaseRefetch!: () => void;
+
+    async function makeStale() {
+      await fetch(url, { next: { revalidate: 1 } });
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      for (const [, entry] of store) {
+        entry.revalidateAt = Date.now() - 1000;
+      }
+      startNewFetchCacheScope();
+      const refetchReleased = new Promise<void>((resolve) => (releaseRefetch = resolve));
+      // Rejects if the signal it is sent with, as the runtime would see it, aborts.
+      fetchMock.mockImplementationOnce(async (input, init) => {
+        const { signal } = new Request(input, init);
+        await refetchReleased;
+        signal.throwIfAborted();
+        return defaultFetchMockImplementation(input, init);
+      });
+      return handler;
+    }
+
+    it.each([
+      ["a URL and a signal in init", (signal: AbortSignal) => fetch(url, { signal, next: { revalidate: 1 } })],
+      [
+        "a Request carrying the signal",
+        (signal: AbortSignal) => fetch(new Request(url, { signal }), { next: { revalidate: 1 } }),
+      ],
+    ])("in the foreground, with %s", async (_name, fetchWithSignal) => {
+      const handler = await makeStale();
+      const set = vi.spyOn(handler, "set");
+      const waitUntil: Promise<unknown>[] = [];
+      const controller = new AbortController();
+
+      await runWithRequestContext(
+        createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
+        async () => {
+          setRefreshStaleFetchesInForeground(true);
+          const leader = fetchWithSignal(controller.signal);
+          // Let the leader start the refetch before the follower reads the stale entry.
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          const follower = fetch(url, { next: { revalidate: 1 } });
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          controller.abort();
+          releaseRefetch();
+          expect((await (await follower).json()).count).toBe(2);
+          expect((await (await leader).json()).count).toBe(2);
+        },
+      );
+      await Promise.all(waitUntil);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(set).toHaveBeenCalledOnce();
+    });
+
+    it("in the background, shared with a later foreground read", async () => {
+      const handler = await makeStale();
+      const set = vi.spyOn(handler, "set");
+      const waitUntil: Promise<unknown>[] = [];
+      const controller = new AbortController();
+
+      await runWithRequestContext(
+        createRequestContext({ executionContext: { waitUntil: (p) => waitUntil.push(p) } }),
+        async () => {
+          const stale = await fetch(url, { signal: controller.signal, next: { revalidate: 1 } });
+          expect((await stale.json()).count).toBe(1);
+          controller.abort();
+          setRefreshStaleFetchesInForeground(true);
+          const fresh = fetch(url, { next: { revalidate: 1 } });
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          releaseRefetch();
+          expect((await (await fresh).json()).count).toBe(2);
+        },
+      );
+      await Promise.all(waitUntil);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(set).toHaveBeenCalledOnce();
+    });
+  });
+
   it("a miss passes the token its read was given to the write filling it", async () => {
     const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
     const get = vi.spyOn(handler, "get");
