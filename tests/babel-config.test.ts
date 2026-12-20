@@ -19,7 +19,8 @@ import { createServer, type ResolvedConfig } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import { checkConventions } from "../packages/vinext/src/check.js";
 import { createBabelConfigPlugin } from "../packages/vinext/src/plugins/babel.js";
-import { buildPagesFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import vinext from "../packages/vinext/src/index.js";
+import { buildAppFixture, buildPagesFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow");
 const OPTIONS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-options");
@@ -27,6 +28,10 @@ const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-co
 const MJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-mjs");
 const CJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-cjs");
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
+const APP_SEGMENT_CONFIG_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-babel-segment-config",
+);
 const LINKED_FLOW_ROUTE_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/pages-babel-flow-linked-route",
@@ -299,7 +304,7 @@ describe("project Babel config", () => {
       } = { consumer: "client" };
       (plugin.configEnvironment as (name: string, config: unknown) => void)("client", config);
       const plugins = config.optimizeDeps?.rolldownOptions?.plugins as { name: string }[];
-      return plugins.at(-1)!.name;
+      return plugins[0]!.name;
     };
 
     const name = optimizerPluginName(FIXTURE);
@@ -308,6 +313,49 @@ describe("project Babel config", () => {
     expect(optimizerPluginName(OPTIONS_FIXTURE)).not.toBe(name);
     expect(optimizerPluginName(FIXTURE, ["flow-typed-lib"])).not.toBe(name);
     expect(optimizerPluginName(FIXTURE, ["b", "a"])).toBe(optimizerPluginName(FIXTURE, ["a", "b"]));
+  });
+
+  it("runs the optimizer pass ahead of the configured optimizer plugins", () => {
+    // As `enforce: "pre"` does in Vite's pipeline, so no other optimizer
+    // transform sees the Babel-only syntax.
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    (plugin.config as (config: { root: string }) => void)({ root: FIXTURE });
+    const configured = { name: "test:configured-optimizer-plugin" };
+    const config = {
+      consumer: "client",
+      optimizeDeps: { rolldownOptions: { plugins: [configured] as unknown } },
+    };
+    (plugin.configEnvironment as (name: string, config: unknown) => void)("client", config);
+    const plugins = config.optimizeDeps.rolldownOptions.plugins as {
+      name: string;
+      transform?: { order?: string };
+    }[];
+    expect(plugins).toHaveLength(2);
+    expect(plugins[0]!.name).toMatch(/^vinext:babel-optimize-deps:/);
+    expect(plugins[0]!.transform?.order).toBe("pre");
+    expect(plugins[1]).toBe(configured);
+  });
+
+  it("checks route segment configs on the source, before Babel", async () => {
+    // Next reads `prefetch` from the file on disk (getAppPageStaticInfo), so a
+    // Babel plugin that makes its value valid doesn't hide the invalid one.
+    await expect(buildAppFixture(APP_SEGMENT_CONFIG_FIXTURE)).rejects.toThrow(
+      /Invalid prefetch value "not-a-prefetch-value" on "\/"/,
+    );
+  }, 120_000);
+
+  it("validates middleware exports on the source, before Babel", () => {
+    // Next checks them in getPageStaticInfo, on the file on disk.
+    const names = (vinext() as unknown[])
+      .flat(Infinity)
+      .map((plugin) => (plugin as { name?: string } | null)?.name);
+    const babel = names.indexOf("vinext:babel");
+    expect(babel).toBeGreaterThan(-1);
+    expect(names.indexOf("vinext:validate-middleware-exports")).toBeLessThan(babel);
+    expect(names.indexOf("vinext:validate-app-segment-config")).toBeLessThan(babel);
+    expect(names.lastIndexOf("vinext:validate-app-segment-config")).toBeGreaterThan(babel);
   });
 
   it("drops build output of the old config when build --watch sees the config change", async () => {

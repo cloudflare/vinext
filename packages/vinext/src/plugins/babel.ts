@@ -348,16 +348,15 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       config.optimizeDeps.rolldownOptions ??= {};
       const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
       config.optimizeDeps.rolldownOptions.plugins = [
-        ...(Array.isArray(configuredPlugins)
-          ? configuredPlugins
-          : configuredPlugins
-            ? [configuredPlugins]
-            : []),
+        // Babel is the first syntax transform here too, as `enforce: "pre"`
+        // makes it in Vite's pipeline: ahead of the configured optimizer
+        // plugins, and of any added later, by its place and `order: "pre"`.
         {
           // The hash in the name makes Vite prebundle again when the config
           // or `transpilePackages` change.
           name: `vinext:babel-optimize-deps:${passHash}`,
           transform: {
+            order: "pre",
             filter: { id: { include: BABEL_SOURCE_RE, exclude: /^\0/ } },
             handler(code: string, id: string) {
               if (!configFile) return null;
@@ -369,6 +368,11 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
             },
           },
         },
+        ...(Array.isArray(configuredPlugins)
+          ? configuredPlugins
+          : configuredPlugins
+            ? [configuredPlugins]
+            : []),
       ];
     },
 

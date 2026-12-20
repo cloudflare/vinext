@@ -3586,9 +3586,33 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
     },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
-    // A project Babel config runs first, as Turbopack's Babel loader does
-    // ahead of SWC, so syntax only it understands (Flow, a plugin's output)
-    // reaches every later transform as plain JS/TS.
+    // Next.js reads route segment configs and middleware exports from each
+    // file's source on disk (getPageStaticInfo), not from what a loader
+    // compiled: check them before the project's Babel config transforms it.
+    createAppSegmentConfigPlugin("pre"),
+    {
+      name: "vinext:validate-middleware-exports",
+      enforce: "pre",
+      transform: {
+        filter: { id: { exclude: VIRTUAL_MODULE_ID_RE } },
+        handler(code, id) {
+          if (!middlewarePath) return null;
+          const modulePath = stripViteModuleQuery(id);
+          if (canonicalizePageTransformPath(modulePath) !== canonicalMiddlewarePath) return null;
+          validateMiddlewareModuleExports(
+            code,
+            modulePath,
+            middlewarePath,
+            isProxyFile(middlewarePath),
+            this.environment?.config?.command === "build",
+          );
+          return null;
+        },
+      },
+    },
+    // A project Babel config runs before every compilation transform, as
+    // Turbopack's Babel loader does ahead of SWC, so syntax only it
+    // understands (Flow, a plugin's output) reaches them as plain JS/TS.
     createBabelConfigPlugin({
       getNextConfig: () => nextConfig,
       vinextRuntimeDir: __dirname,
@@ -9381,27 +9405,6 @@ export const loadServerActionClient = ${
       // Vite runs closeBundle for each dev environment on server.close().
       async closeBundle() {
         await stopDevRouteTypeGeneration.get(this.environment)?.();
-      },
-    },
-    createAppSegmentConfigPlugin("pre"),
-    {
-      name: "vinext:validate-middleware-exports",
-      enforce: "pre",
-      transform: {
-        filter: { id: { exclude: VIRTUAL_MODULE_ID_RE } },
-        handler(code, id) {
-          if (!middlewarePath) return null;
-          const modulePath = stripViteModuleQuery(id);
-          if (canonicalizePageTransformPath(modulePath) !== canonicalMiddlewarePath) return null;
-          validateMiddlewareModuleExports(
-            code,
-            modulePath,
-            middlewarePath,
-            isProxyFile(middlewarePath),
-            this.environment?.config?.command === "build",
-          );
-          return null;
-        },
       },
     },
     // Next.js's RSC transform checks the route segment configs of every App

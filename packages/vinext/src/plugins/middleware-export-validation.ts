@@ -13,7 +13,14 @@ export function hasValidMiddlewareModuleExport(
   // verifies that the expected export name exists, not that its value is
   // callable. The shared runtime validation remains authoritative for values
   // such as `export const proxy = 1` and re-exports from another module.
-  const ast = parseProgram(source, { lang: scriptParserLanguage(id) ?? "jsx" });
+  // As there, a module that doesn't parse (syntax only a Babel config
+  // understands, or a syntax error its own transform reports) isn't checked.
+  let ast: ReturnType<typeof parseProgram>;
+  try {
+    ast = parseProgram(source, { lang: scriptParserLanguage(id) ?? "jsx" });
+  } catch {
+    return true;
+  }
   const expectedExport = isProxy ? "proxy" : "middleware";
 
   for (const statement of ast.body) {
