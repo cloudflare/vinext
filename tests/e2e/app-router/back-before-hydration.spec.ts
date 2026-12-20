@@ -389,7 +389,6 @@ for (const { label, prefix } of [
           expect(currentUrl(page).search).toBe("?tp=1");
           expect(await page.locator("h1").textContent()).toBe("Post");
         }).toPass();
-
         await page.click("#to-home");
         await waitForPage(page, "#home");
       });
@@ -519,6 +518,85 @@ for (const { label, prefix } of [
         expect(currentUrl(page).pathname).toBe(homePath);
         expect(currentUrl(page).search).toBe("?tp=1");
         expect(await page.locator("h1").textContent()).toBe("Post");
+      });
+
+      // Not ported from Next.js. Once the replay is declined, the entry the
+      // browser is on keeps its traversal index, so a later traversal back
+      // onto it before hydration is still detected.
+      test("keeps the traversal index when a third-party replace lands before the replay", async ({
+        page,
+      }) => {
+        const releaseScripts = await clickThenReloadStalled(page, homePath, "to-post", "#post");
+
+        await page.goBack({ waitUntil: "commit" });
+        expect(currentUrl(page).pathname).toBe(homePath);
+
+        await page.evaluate(() => {
+          (window as Window & { __injectThirdPartyReplace?: boolean }).__injectThirdPartyReplace =
+            true;
+        });
+        releaseScripts();
+        await waitForHydrationToSettle(page);
+        // The replay is declined: the reloaded page stays.
+        expect(currentUrl(page).search).toBe("?tr=1");
+        expect(await page.locator("h1").textContent()).toBe("Post");
+
+        await page.evaluate((href) => {
+          void (
+            window as Window & { next: { router: { replace(href: string): void } } }
+          ).next.router.replace(href);
+        }, `${homePath}?tr=2`);
+        await waitForPage(page, "#home");
+        expect(currentUrl(page).search).toBe("?tr=2");
+
+        await page.click("#to-post");
+        await waitForPage(page, "#post");
+
+        const releaseAgain = await stallScripts(page);
+        await page.reload({ waitUntil: "commit" });
+        await page.waitForSelector("#post");
+        await markStayed(page);
+
+        await page.goBack({ waitUntil: "commit" });
+        expect(currentUrl(page).search).toBe("?tr=2");
+        releaseAgain();
+
+        await waitForPage(page, "#home");
+        expect(currentUrl(page).search).toBe("?tr=2");
+        expect(await readStayed(page)).toBe(true);
+      });
+
+      // Not ported from Next.js. A replace onto a raw entry with a captured App
+      // Router state makes it an App Router entry again (Next.js's `__NA`
+      // passthrough), so a missed traversal onto it is replayed.
+      test("replays onto an entry an App Router state replaced after a raw write, before bootstrap", async ({
+        page,
+      }) => {
+        await page.goto(`${BASE}${homePath}`);
+        await waitForAppRouterHydration(page);
+        await page.click("#to-post");
+        await waitForPage(page, "#post");
+
+        const releaseOverlay = await stallDevErrorOverlay(page);
+        await page.reload({ waitUntil: "commit" });
+        await page.waitForSelector("#post");
+        await page.waitForFunction(
+          () => window.history.replaceState.name === "patchedReplaceState",
+        );
+        await markStayed(page);
+
+        await page.goBack({ waitUntil: "commit" });
+        expect(currentUrl(page).pathname).toBe(homePath);
+        await page.evaluate(() => {
+          const appRouterState = window.history.state;
+          window.history.replaceState(null, "", window.location.href);
+          window.history.replaceState(appRouterState, "", window.location.href);
+        });
+        releaseOverlay();
+
+        await waitForPage(page, "#home");
+        expect(currentUrl(page).pathname).toBe(homePath);
+        expect(await readStayed(page)).toBe(true);
       });
 
       test("handles a traversal onto a third-party entry", async ({ page }) => {

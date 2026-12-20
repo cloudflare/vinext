@@ -2901,13 +2901,19 @@ function readCurrentNavigationEntry(): NavigationEntryIdentity | null {
   return navigation?.currentEntry ?? null;
 }
 
-// Runs a raw History API write and remembers the Navigation API entry it
-// landed on, for the App Router's missed-traversal check
-// (readMissedTraversalActivationHref). The original method may be a wrapper
-// installed before boot that drops the write, or makes it and then throws, so
-// the write counts as landed when the current entry changed: a push makes a
-// new entry, a replace a new id under the same key.
-function writeRawHistoryEntry(state: ClientNavigationState, write: () => void): void {
+// Runs a History API write that isn't the router's own and keeps the marks
+// the App Router's missed-traversal check (readMissedTraversalActivationHref)
+// reads: a raw write marks the Navigation API entry it landed on, and a
+// replace with an App Router state clears its entry's mark, as Next.js's
+// `__NA` passthrough makes that entry the router's again. The original method
+// may be a wrapper installed before boot that drops the write, or makes it and
+// then throws, so the write counts as landed when the current entry's id
+// changed: a push makes a new entry, a replace a new id under the same key.
+function writeTrackedHistoryEntry(
+  state: ClientNavigationState,
+  kind: "raw" | "app-owned",
+  write: () => void,
+): void {
   if (state.rawHistoryEntryKeys === null) {
     write();
     return;
@@ -2918,7 +2924,8 @@ function writeRawHistoryEntry(state: ClientNavigationState, write: () => void): 
   } finally {
     const entry = readCurrentNavigationEntry();
     if (entry !== null && entry.id !== entryIdBeforeWrite) {
-      state.rawHistoryEntryKeys?.add(entry.key);
+      if (kind === "raw") state.rawHistoryEntryKeys?.add(entry.key);
+      else state.rawHistoryEntryKeys?.delete(entry.key);
     }
   }
 }
@@ -2983,7 +2990,7 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      writeRawHistoryEntry(state, () =>
+      writeTrackedHistoryEntry(state, "raw", () =>
         state.originalPushState.call(
           window.history,
           createExternalHistoryStatePreservingMetadata(data, window.history.state),
@@ -3019,7 +3026,9 @@ if (!isServer) {
       }
       if (isAppOwnedHistoryState(data)) {
         const previousHistoryState = window.history.state;
-        state.originalReplaceState.call(window.history, data, unused, url);
+        writeTrackedHistoryEntry(state, "app-owned", () =>
+          state.originalReplaceState.call(window.history, data, unused, url),
+        );
         getNavigationRuntime()?.functions.commitAppOwnedHistoryStateWrite?.(
           "replace",
           previousHistoryState,
@@ -3027,7 +3036,7 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      writeRawHistoryEntry(state, () =>
+      writeTrackedHistoryEntry(state, "raw", () =>
         state.originalReplaceState.call(
           window.history,
           createExternalHistoryStatePreservingMetadata(data, window.history.state),

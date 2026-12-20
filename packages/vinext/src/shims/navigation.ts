@@ -192,7 +192,7 @@ export type ClientNavigationState = {
   // landed on in this document, until the App Router's missed-traversal check
   // is done (then null). The patch copies the router's metadata onto them,
   // where Next.js, which patches History only once its router is up, would
-  // have none.
+  // have none. A later replace with an App Router state clears the mark.
   rawHistoryEntryKeys: Set<string> | null;
   routerHistoryWriteDepth: number;
   routerHistoryWrite: RouterHistoryWrite | null;

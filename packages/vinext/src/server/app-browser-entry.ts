@@ -1644,11 +1644,16 @@ function BrowserRoot({
       checkedMissedTraversalBeforeReplay = true;
       if (hasMissedTraversal()) {
         replayMissedTraversal?.();
+      } else if (skipInitialHistoryWrite) {
+        // A history write during hydration turned the replay off, so the
+        // router stays on the entry the browser is on: adopt its traversal
+        // index, which bootstrap left unset, so later router writes keep it.
+        historyController.commitTraversalIndexFromHistoryState(window.history.state);
       }
     }
     // The last missed-traversal check has run.
     stopTrackingRawHistoryEntries();
-  }, []);
+  }, [skipInitialHistoryWrite]);
 
   // Next.js publishes its deploy-test hydration marker from a passive effect in
   // app-index's Root wrapper. Keep the same timing: route client effects have
