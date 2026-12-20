@@ -5,6 +5,7 @@ import {
   restoreDraftModeTransition,
   setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import { ensureFetchPatch, setCurrentFetchSoftTags } from "vinext/shims/fetch-cache";
 import {
   getRequestExecutionContext,
@@ -256,7 +257,8 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       params: {},
     });
     setRootParams({});
-    setRequestRoutePattern(null);
+    // Next.js renders it as its `/_not-found` page.
+    setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
     return (
       (await traceAppPageRender("/404", "render", () =>
         options.renderNotFound({

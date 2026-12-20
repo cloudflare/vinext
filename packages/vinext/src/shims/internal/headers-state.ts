@@ -234,6 +234,8 @@ export function isStaticGenerationAccessError(error: unknown): error is Error {
 const _USE_CACHE_ALS_KEY = Symbol.for("vinext.cacheRuntime.contextAls");
 /** Symbol used by cache.ts to store the unstable_cache ALS on globalThis */
 const _UNSTABLE_CACHE_ALS_KEY = Symbol.for("vinext.unstableCache.als");
+/** Symbol used by cache.ts for the "use cache" scope an unstable_cache callback started in */
+const _UNSTABLE_CACHE_CALLBACK_ALS_KEY = Symbol.for("vinext.unstableCache.callbackAls");
 
 type UseCacheGuardContext = {
   variant?: unknown;
@@ -281,6 +283,19 @@ function _isInsideUnstableCache(): boolean {
   return _getGlobalCacheScopeStore(_UNSTABLE_CACHE_ALS_KEY) === true;
 }
 
+/**
+ * Whether an unstable_cache() callback is the innermost cache scope: no
+ * "use cache" function was entered from it. Next.js's request APIs switch on
+ * the innermost work unit, so this callback inside a "use cache" function
+ * gets the unstable_cache() error.
+ */
+function _isInnermostUnstableCache(cacheCtx: UseCacheGuardContext | null): boolean {
+  if (!_isInsideUnstableCache()) return false;
+  const callback = _getGlobalCacheScopeStore(_UNSTABLE_CACHE_CALLBACK_ALS_KEY);
+  if (!callback || typeof callback !== "object") return cacheCtx === null;
+  return (Reflect.get(callback, "useCacheContext") ?? null) === cacheCtx;
+}
+
 /** Whether work is executing inside a cache boundary that owns its reuse. */
 export function isInsideAnyCacheScope(): boolean {
   return _getUseCacheGuardContext() !== null || _isInsideUnstableCache();
@@ -289,6 +304,11 @@ export function isInsideAnyCacheScope(): boolean {
 /** Name the App Router route the request renders in cache-scope errors. */
 export function setRequestRoutePattern(pattern: string | null): void {
   getHeadersShimState().routePattern = pattern;
+}
+
+/** The App Router route recorded for cache-scope errors, or null. */
+export function getRequestRoutePattern(): string | null {
+  return getHeadersShimState().routePattern;
 }
 
 /**
@@ -339,20 +359,20 @@ function throwUnstableCacheError(error: Error): never {
  * Throw if the current execution is inside a cache scope that rejects `api`:
  * a public "use cache" or unstable_cache() rejects every request API, and
  * "use cache: private" rejects `connection()` and draft mode toggles. Keeps
- * request-specific data from being frozen into cached results.
+ * request-specific data from being frozen into cached results. The innermost
+ * scope decides the error, as Next.js switches on its innermost work unit.
  */
 export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
   const cacheCtx = _getUseCacheGuardContext();
-  if (cacheCtx !== null && cacheCtx.variant !== "private") {
-    throwUseCacheError(cacheCtx, createRequestApiInUseCacheError(api, getCacheScopeRoute()));
-  }
-  if (_isInsideUnstableCache()) {
+  if (_isInnermostUnstableCache(cacheCtx)) {
     throwUnstableCacheError(createRequestApiInUnstableCacheError(api, getCacheScopeRoute()));
   }
-  if (cacheCtx !== null) {
-    const error = createRequestApiInPrivateUseCacheError(api, getCacheScopeRoute());
-    if (error) throwUseCacheError(cacheCtx, error);
-  }
+  if (cacheCtx === null) return;
+  const error =
+    cacheCtx.variant !== "private"
+      ? createRequestApiInUseCacheError(api, getCacheScopeRoute())
+      : createRequestApiInPrivateUseCacheError(api, getCacheScopeRoute());
+  if (error) throwUseCacheError(cacheCtx, error);
 }
 
 /**
@@ -363,15 +383,15 @@ export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
  */
 export function throwIfRouteHandlerRequestInsideCacheScope(expression: string): void {
   const cacheCtx = _getUseCacheGuardContext();
+  if (_isInnermostUnstableCache(cacheCtx)) {
+    throwUnstableCacheError(
+      createRouteHandlerRequestInUnstableCacheError(getCacheScopeRoute(), expression),
+    );
+  }
   if (cacheCtx !== null && cacheCtx.variant !== "private") {
     throwUseCacheError(
       cacheCtx,
       createRouteHandlerRequestInUseCacheError(getCacheScopeRoute(), expression),
-    );
-  }
-  if (_isInsideUnstableCache()) {
-    throwUnstableCacheError(
-      createRouteHandlerRequestInUnstableCacheError(getCacheScopeRoute(), expression),
     );
   }
 }

@@ -24,6 +24,7 @@ import {
   setHeadersContext,
   setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   closeAfterResponse,
@@ -1502,8 +1503,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         });
       }
       setRootParams(null);
-      // Cache-scope errors in the root not-found don't name the rejected page.
-      setRequestRoutePattern(null);
+      // Cache-scope errors in the root not-found name Next.js's `/_not-found`
+      // page, not the rejected one.
+      setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
       setHeadersContext(requestHeadersContext);
       setCurrentFetchSoftTags([]);
       setCurrentFetchCacheMode(null);
@@ -1644,6 +1646,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         interceptOpts,
       );
       if (interceptRootParams) setRootParams(interceptRootParams);
+      // Next.js renders the interception as its own page, so cache-scope
+      // errors in it name the intercepting route, not the target.
+      if (options.interceptStaticParams) {
+        setRequestRoutePattern(options.interceptStaticParams.staticParamsRoutePattern);
+      }
       return options.buildPageElement(
         interceptRoute,
         interceptParams,

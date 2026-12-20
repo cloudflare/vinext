@@ -270,6 +270,10 @@ export const cacheContextStorage = getOrCreateAls<CacheContext>("vinext.cacheRun
 // registry directly here so checking the parent does not pull the full
 // `next/cache` implementation into the use-cache runtime chunk.
 const unstableCacheContextStorage = getOrCreateAls<boolean>("vinext.unstableCache.als");
+// The "use cache" scope an unstable_cache() callback started in, set by cache.ts.
+const unstableCacheCallbackStorage = getOrCreateAls<{ useCacheContext: unknown }>(
+  "vinext.unstableCache.callbackAls",
+);
 
 // Register the context accessor so cacheLife()/cacheTag() in cache.ts can
 // access the context without a circular import.
@@ -930,12 +934,19 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
   const invoke = (args: TArgs, replay?: CacheFlightArguments): Promise<TResult> => {
     if (cacheVariant === "private") {
+      // The innermost cache scope decides, as Next.js switches on its
+      // innermost work unit: an unstable_cache() callback that entered no
+      // "use cache" function since it started.
       const parentCtx = cacheContextStorage.getStore();
+      const unstableCallback = unstableCacheCallbackStorage.getStore();
+      if (
+        unstableCacheContextStorage.getStore() === true &&
+        (unstableCallback?.useCacheContext ?? null) === (parentCtx ?? null)
+      ) {
+        throwPrivateUseCacheInsideUnstableCacheError();
+      }
       if (parentCtx && parentCtx.variant !== "private") {
         throwPrivateUseCacheInsidePublicUseCacheError();
-      }
-      if (unstableCacheContextStorage.getStore() === true) {
-        throwPrivateUseCacheInsideUnstableCacheError();
       }
       if (workUnitAsyncStorage.getStore()?.type === "generate-static-params") {
         throwPrivateUseCacheOutsideRequestError();

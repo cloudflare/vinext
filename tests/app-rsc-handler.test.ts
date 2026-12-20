@@ -468,7 +468,8 @@ describe("createAppRscHandler", () => {
             const { getCurrentRootParams } =
               await import("../packages/vinext/src/shims/root-params.js");
             renderContext = {
-              // Cache-scope errors in the 404 tree don't name the rejected handler.
+              // Cache-scope errors in the 404 tree name Next.js's `/_not-found`
+              // page, not the rejected handler.
               cacheScopeRoute: getCacheScopeRoute(),
               navigationParams: setNavigationContext.mock.lastCall?.[0].params,
               rootParams: getCurrentRootParams(),
@@ -499,14 +500,14 @@ describe("createAppRscHandler", () => {
         expect(await response.text()).toBe("rendered not found");
         expect(handlerCacheScopeRoute).toBe("/[slug]");
         expect(renderContext).toEqual({
-          cacheScopeRoute: undefined,
+          cacheScopeRoute: "/_not-found",
           navigationParams: {},
           rootParams: {},
         });
       },
     );
 
-    it("names no route in the 404 after an afterFiles rewrite discards a dynamic match", async () => {
+    it("names the not-found route in the 404 after an afterFiles rewrite discards a dynamic match", async () => {
       const route = createPageRoute({
         isDynamic: true,
         params: ["slug"],
@@ -539,7 +540,41 @@ describe("createAppRscHandler", () => {
 
       expect(response.status).toBe(404);
       expect(await response.text()).toBe("rendered not found");
-      expect(notFoundCacheScopeRoute).toBeUndefined();
+      // Next.js renders an unmatched URL as its `/_not-found` page.
+      expect(notFoundCacheScopeRoute).toBe("/_not-found");
+    });
+
+    it("names no route in a Pages route a dynamic App match yields to, and the App route once Pages declines", async () => {
+      const route = createPageRoute({
+        isDynamic: true,
+        params: ["slug"],
+        pattern: "/posts/:slug",
+        routeSegments: ["posts", "[slug]"],
+      });
+      const { getCacheScopeRoute } =
+        await import("../packages/vinext/src/shims/internal/headers-state.js");
+      const pagesCacheScopeRoutes: (string | undefined)[] = [];
+      let pageCacheScopeRoute: string | undefined;
+      const handler = createHandler({
+        configHeaders: [],
+        async dispatchMatchedPage() {
+          pageCacheScopeRoute = getCacheScopeRoute();
+          return new Response("app page");
+        },
+        matchRoute: (pathname) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        async renderPagesFallback() {
+          // Pages Router has no Next.js work store, so no route.
+          pagesCacheScopeRoutes.push(getCacheScopeRoute());
+          return null;
+        },
+      });
+
+      const response = await handler(new Request("https://example.test/docs/posts/hello"), null);
+
+      expect(await response.text()).toBe("app page");
+      expect(pagesCacheScopeRoutes).toEqual([undefined, undefined]);
+      expect(pageCacheScopeRoute).toBe("/posts/[slug]");
     });
 
     it.each([

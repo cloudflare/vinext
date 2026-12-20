@@ -46,6 +46,7 @@ import {
 export {
   createRenderDynamicLatch,
   getHeadersAccessPhase,
+  getRequestRoutePattern,
   isInsideAnyCacheScope,
   isRenderDynamicLatched,
   markDynamicUsage,

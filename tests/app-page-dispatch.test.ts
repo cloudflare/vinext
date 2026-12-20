@@ -3645,7 +3645,8 @@ describe("app page dispatch", () => {
     let renderState: unknown = null;
     const renderHttpAccessFallbackPage = vi.fn(async () => {
       renderState = {
-        // Cache-scope errors in the root not-found don't name the rejected page.
+        // Cache-scope errors in the root not-found name Next.js's `/_not-found`
+        // page, not the rejected one.
         cacheScopeRoute: getCacheScopeRoute(),
         navigationParams: navigationContext.params,
         lang: await getRootParam("lang"),
@@ -3696,7 +3697,7 @@ describe("app page dispatch", () => {
       options.middlewareContext,
     );
     expect(renderState).toEqual({
-      cacheScopeRoute: undefined,
+      cacheScopeRoute: "/_not-found",
       navigationParams: {},
       lang: undefined,
     });
@@ -4444,6 +4445,49 @@ describe("app page dispatch", () => {
       pathname: "/photos/123",
       searchParams: new URLSearchParams("from=feed"),
     });
+  });
+
+  it("names the intercepting route in cache-scope errors of an intercepted render", async () => {
+    // Next.js renders app/feed/@modal/(.)photos/[id]/page.tsx as its own page,
+    // and its work store names it as normalizeAppPath does.
+    let renderCacheScopeRoute: string | undefined;
+    const { options } = createDispatchOptions({
+      async buildPageElement(route) {
+        renderCacheScopeRoute = getCacheScopeRoute();
+        return route.pattern;
+      },
+      cleanPathname: "/photos/123",
+      findIntercept: () => ({
+        interceptBranchSegments: ["(.)photos", "[id]"],
+        matchedParams: { id: "123" },
+        page: { default: "modal-page" },
+        slotKey: "modal@app/feed/@modal",
+        sourceRouteIndex: 1,
+      }),
+      getSourceRoute: (sourceRouteIndex) =>
+        sourceRouteIndex === 1
+          ? createRoute({ params: [], pattern: "/feed", routeSegments: ["feed"] })
+          : undefined,
+      isRscRequest: true,
+      renderToReadableStream(element) {
+        return createStream([typeof element === "string" ? element : "unexpected-element"]);
+      },
+      route: createRoute({
+        isDynamic: true,
+        params: ["id"],
+        pattern: "/photos/[id]",
+        routeSegments: ["photos", "[id]"],
+      }),
+    });
+
+    // The handler records the matched target before dispatch.
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/photos/:id" }),
+      () => dispatchAppPage(options),
+    );
+
+    await expect(response.text()).resolves.toBe("/feed");
+    expect(renderCacheScopeRoute).toBe("/feed/(.)photos/[id]");
   });
 
   it("sends the never-cache header on intercepted RSC of an interception that can't be static", async () => {

@@ -9140,6 +9140,34 @@ describe('"use cache" runtime', () => {
     });
   });
 
+  it('rejects "use cache: private" from unstable_cache() inside "use cache" with the unstable_cache() error', async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { unstable_cache } = await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+
+    // Next.js switches on the innermost work unit, here `unstable-cache`.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/use-cache-wrapper.ts
+    await runWithRequestContext(createRequestContext(), async () => {
+      const inner = registerCachedFunction(
+        async () => "private",
+        "test:private-in-unstable-in-public-inner",
+        "private",
+      );
+      const middle = unstable_cache(async () => inner(), ["private-in-unstable-in-public"]);
+      const outer = registerCachedFunction(
+        async () => middle(),
+        "test:private-in-unstable-in-public-outer",
+        "",
+      );
+
+      await expect(outer()).rejects.toThrow(
+        '`"use cache: private"` can\'t be used inside `unstable_cache()`',
+      );
+    });
+  });
+
   it("cacheLife minimum-wins rule applies", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
@@ -33634,8 +33662,8 @@ describe("cache scope guards for dynamic APIs", () => {
     setCacheHandler(new MemoryCacheHandler());
     setHeadersContext({ headers: new Headers(), cookies: new Map() });
 
-    // Nest unstable_cache inside a "use cache" scope: the outermost
-    // scope ("use cache") should be detected first.
+    // Nest unstable_cache inside a "use cache" scope: as in Next.js, which
+    // switches on the innermost work unit, the unstable_cache() error wins.
     await cacheContextStorage.run(
       {
         tags: [],
@@ -33652,8 +33680,30 @@ describe("cache scope guards for dynamic APIs", () => {
           return h.get("x-test");
         }, ["test-nested-scopes"]);
 
-        // Either scope's guard triggers (the "use cache" check runs first)
-        await expect(cached()).rejects.toThrow('`headers()` can\'t be read inside `"use cache"`');
+        await expect(cached()).rejects.toThrow(
+          "`headers()` can't be read inside `unstable_cache()`",
+        );
+
+        // A "use cache" function the callback calls is the innermost scope again.
+        const cachedThenUseCache = unstable_cache(
+          () =>
+            cacheContextStorage.run(
+              {
+                tags: [],
+                lifeConfigs: [],
+                nestedLifeConfigs: [],
+                variant: "default",
+                hasExplicitRevalidate: false,
+                hasExplicitExpire: false,
+                dynamicNestedCacheError: undefined,
+              },
+              async () => (await headers()).get("x-test"),
+            ),
+          ["test-nested-scopes-use-cache"],
+        );
+        await expect(cachedThenUseCache()).rejects.toThrow(
+          '`headers()` can\'t be read inside `"use cache"`',
+        );
       },
     );
 

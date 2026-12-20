@@ -18,6 +18,7 @@ import {
   getEffectiveRequestCookieHeader,
   getDraftModeCookieHeader,
   getHeadersContext,
+  getRequestRoutePattern,
   hasEffectiveRequestCookieChanges,
   headersContextFromRequest,
   isDraftModeEnabled,
@@ -26,6 +27,7 @@ import {
   runWithHeadersContext,
   setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import {
   ACTION_REVALIDATED_HEADER,
   FLIGHT_HEADERS,
@@ -2889,29 +2891,37 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           return response;
         }
       : undefined;
-    const response =
-      !isFinalRouteMatch && (match === null || match.route.isDynamic)
-        ? ((await runOutsideWorkStoreScope(() =>
-            options.renderPagesFallback?.({
-              appRouteMatch: match ?? null,
-              allowRscDocumentFallback:
-                didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
-              dispatchPagesResponseStage,
-              isDataRequest,
-              isRscRequest,
-              matchKind,
-              middlewareContext,
-              noFallbackRoutes: pagesNoFallbackRoutes,
-              pathname: pagesRouteUrl,
-              pagesDataRequest,
-              request,
-              requestBasePath: hadBasePath ? options.basePath : "",
-              url,
-            }),
-          )) ?? null)
-        : null;
+    const canRenderPages = !isFinalRouteMatch && (match === null || match.route.isDynamic);
+    // A Pages route has no Next.js work store, so cache-scope errors in it name
+    // no route, not the App route it outranks. A declined request gets the App
+    // route back.
+    const appRoutePattern = getRequestRoutePattern();
+    if (canRenderPages) setRequestRoutePattern(null);
+    const response = canRenderPages
+      ? ((await runOutsideWorkStoreScope(() =>
+          options.renderPagesFallback?.({
+            appRouteMatch: match ?? null,
+            allowRscDocumentFallback:
+              didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
+            dispatchPagesResponseStage,
+            isDataRequest,
+            isRscRequest,
+            matchKind,
+            middlewareContext,
+            noFallbackRoutes: pagesNoFallbackRoutes,
+            pathname: pagesRouteUrl,
+            pagesDataRequest,
+            request,
+            requestBasePath: hadBasePath ? options.basePath : "",
+            url,
+          }),
+        )) ?? null)
+      : null;
     if (response) preserveRouteCacheabilityResponsePolicy();
-    if (!response) return null;
+    if (!response) {
+      setRequestRoutePattern(appRoutePattern);
+      return null;
+    }
     if (sharedOuterPolicyNeedsReconciliation) {
       reconcileCdnResponseHeadersAfterOuterPolicy(
         response.headers,
@@ -3265,10 +3275,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
     const renderUnmatchedRoute = async (): Promise<Response> => {
       setFrameworkRequestRoute("/404", isRscRequest);
-      // Routing may have discarded a match whose route was already recorded
-      // (an afterFiles rewrite, a rejected match): cache-scope errors in the
-      // 404 name no route.
-      setRequestRoutePattern(null);
+      // Next.js renders an unmatched URL as its `/_not-found` page, so
+      // cache-scope errors in the 404 name that route, not a match routing
+      // discarded (an afterFiles rewrite, a rejected match).
+      setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
       const notFoundResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
       if (notFoundResponseStage) {
         const response = await notFoundResponseStage(responseStageRequest(), {
