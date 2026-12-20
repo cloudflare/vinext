@@ -481,7 +481,7 @@ import commonjs from "vite-plugin-commonjs";
 import { createIgnoreDynamicRequestsPlugin } from "./plugins/ignore-dynamic-requests.js";
 import { createTransformCache } from "./plugins/transform-cache.js";
 import { omitUnusedBuildSourcemap } from "./plugins/transform-result.js";
-import { isServerEnvironment } from "./plugins/environment.js";
+import { isCloudflareWorkerEnvironment, isServerEnvironment } from "./plugins/environment.js";
 import {
   BUILD_VALUES_MODULE,
   buildValuesModuleSource,
@@ -2369,14 +2369,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const isMultiStageServerEnvironment = (environment: {
     config: { build: { ssr?: unknown }; consumer?: string };
     name: string;
-  }): boolean =>
+    getTopLevelConfig(): ResolvedConfig;
+  }): boolean => {
     // A `client` environment can inherit a top-level `build.ssr` inside
     // createBuilder().buildApp(), but it still bundles for the browser beside
     // the real `ssr` environment. Legacy `vite build --ssr` names its sole
     // environment `ssr`, so only server consumers ever own stage entries.
+    if (!isServerEnvironment(environment)) return false;
     // In App Router builds only `rsc` owns the app's request/response stages;
     // auxiliary Workers are also server environments but must keep their own entries.
-    isServerEnvironment(environment) && (!hasAppDir || environment.name === "rsc");
+    if (hasAppDir) return environment.name === "rsc";
+    // The Pages Router's Cloudflare entry Worker is `ssr` when the Cloudflare
+    // plugin builds a Worker under that name (`viteEnvironment: { name: "ssr" }`).
+    // Otherwise the entry Worker can't be told from auxiliary ones, so every
+    // server environment keeps the stages.
+    if (!hasCloudflarePlugin || environment.name === "ssr") return true;
+    return !isCloudflareWorkerEnvironment(environment.getTopLevelConfig().environments.ssr);
+  };
   // The environment whose output directory gets vinext-server.json. App Router
   // metadata belongs to its RSC build. Pages Router may use Vite's `ssr`
   // environment or a platform-owned server environment such as the one
@@ -5700,6 +5709,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             ] = true;
             if (!config.server.middlewareMode) applyDevServerDefaults(config.server, {});
           }
+        }
+        if (
+          !hasAppDir &&
+          hasCloudflarePlugin &&
+          matchedMultiStageOutput &&
+          !isCloudflareWorkerEnvironment(config.environments.ssr) &&
+          Object.values(config.environments).filter((environment) =>
+            isCloudflareWorkerEnvironment(environment),
+          ).length > 1
+        ) {
+          config.logger.warnOnce(
+            '[vinext] Several Cloudflare Workers are configured, and vinext cannot tell which one serves the Pages Router, so every Worker gets the CDN adapter\'s entry exports. Name the Pages Router Worker\'s environment "ssr" with cloudflare({ viteEnvironment: { name: "ssr" } }) so auxiliary Workers keep their own entries.',
+          );
         }
         if (isServeCommand) {
           // Wait for all config/configEnvironment hooks before adding optional

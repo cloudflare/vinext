@@ -1720,7 +1720,7 @@ ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    $
     assetsBinding,
     assetsDirectory,
   ).replace(/\n/g, "\n    ")},
-    cloudflare(${legacyStaticAssets ? '{ viteEnvironment: { name: "ssr" } }' : serviceBinding ? "{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] }" : ""}),
+    cloudflare(${legacyStaticAssets ? '{ viteEnvironment: { name: "ssr" } }' : serviceBinding ? '{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], viteEnvironment: { name: "ssr" } }' : ""}),
   ],${hasCssModules ? cssModulesConfigSource() : ""}
 });
 `;

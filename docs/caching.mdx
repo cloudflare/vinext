@@ -179,6 +179,8 @@ cloudflare({
 });
 ```
 
+In a Pages Router app, also name the application Worker's environment `ssr` with `viteEnvironment: { name: "ssr" }`, as `vinext init` does. vinext adds the adapter's exports only to the Worker environment named `rsc` (App Router) or `ssr` (Pages Router). Without that name, it can't tell the Pages Router Worker from the Response Store Worker, adds the exports to both, and prints a warning.
+
 Build both Workers and deploy the Response Store explicitly. `cf deploy` creates the named R2 bucket if it does not already exist:
 
 ```sh

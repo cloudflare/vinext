@@ -1762,6 +1762,24 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
     expect(readFile(tmpDir, "cloudflare.config.ts")).toBe(typedConfig);
   });
 
+  it("names the Pages Router Worker environment ssr beside the Response Store auxiliary Worker", async () => {
+    // vinext gives the CDN adapter's entry exports to the Pages Router Worker
+    // named `ssr` alone, so the auxiliary Worker keeps its own entry.
+    setupProject(tmpDir, { router: "pages" });
+    await runInit(tmpDir, {
+      install: false,
+      cloudflare: {
+        dataCache: "none",
+        cdnCache: "response-store",
+        responseStoreMode: "service-binding",
+        imageOptimization: "none",
+      },
+    });
+    expect(readFile(tmpDir, "vite.config.ts")).toContain(
+      'cloudflare({ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], viteEnvironment: { name: "ssr" } })',
+    );
+  });
+
   it("rejects an existing Wrangler config before mutating a cf project", async () => {
     setupProject(tmpDir);
     writeFile(tmpDir, "wrangler.jsonc", "{}\n");

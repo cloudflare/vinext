@@ -661,6 +661,84 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 180_000);
   });
 
+  // The Pages Router's entry Worker, named `ssr`, must own the CDN adapter's
+  // host-entry exports alone, as the App Router's `rsc` environment does.
+  describe("Cloudflare Pages Router with an auxiliary Worker", () => {
+    let devFixtureDir: string | undefined;
+    let devServer: ViteDevServer | undefined;
+
+    afterAll(async () => {
+      await devServer?.close();
+      if (devFixtureDir) fs.rmSync(devFixtureDir, { recursive: true, force: true });
+    });
+
+    it("keeps the CDN adapter's exports out of the auxiliary Worker's entry in dev", async () => {
+      devFixtureDir = await createIsolatedFixture(
+        CF_PAGES_FIXTURE_SOURCE_DIR,
+        "vinext-cf-pages-aux-worker-dev-",
+        undefined,
+        path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+      );
+      // The Cloudflare plugin keeps each Worker's export types in module state
+      // shared by every dev server of the process, keyed by Worker name. Load
+      // a fresh instance so the App Router dev server above doesn't leave its
+      // Workers' types in place of this fixture's.
+      const { cloudflare } = (await import(
+        `${
+          pathToFileURL(
+            path.join(devFixtureDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"),
+          ).href
+        }?pages-router-aux-worker`
+      )) as {
+        cloudflare: (options?: {
+          inspectorPort?: false;
+          viteEnvironment?: { name: string };
+          auxiliaryWorkers?: { config: { name: string; main: string } }[];
+        }) => Plugin;
+      };
+      const workerEntry = "virtual:cloudflare/worker-entry";
+      // The Cloudflare plugin loads every Worker's entry while the dev server
+      // starts, so record each environment's transformed entry: an auxiliary
+      // Worker given the adapter's exports fails to load and the start throws.
+      const hostEntries = new Map<string, string>();
+      let startError: unknown;
+      devServer = await createServer({
+        root: devFixtureDir,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: devFixtureDir, cache: { cdn: workersCacheCdnAdapter() } }),
+          cloudflare({
+            inspectorPort: false,
+            viteEnvironment: { name: "ssr" },
+            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+          }),
+          sourceVinextWorkerDeps(),
+          {
+            name: "test:record-host-entries",
+            enforce: "post",
+            transform(code, id) {
+              if (id.replace(/^\0/, "") === workerEntry) {
+                hostEntries.set(this.environment.name, code);
+              }
+            },
+          } as Plugin,
+        ],
+        server: { host: "127.0.0.1", port: 0 },
+        logLevel: "silent",
+      }).catch((error: unknown) => {
+        startError = error;
+        return undefined;
+      });
+
+      expect(hostEntries.get("ssr")).toMatch(/VinextCachedResponse/);
+      expect(hostEntries.get("aux_worker")).toBeDefined();
+      expect(hostEntries.get("aux_worker")).not.toMatch(
+        /VinextCachedResponse|VinextUncachedResponse/,
+      );
+      expect(startError).toBeUndefined();
+    }, 180_000);
+  });
+
   describe("Pages Router production", () => {
     let fixtureDir: string;
     let server: Server | undefined;
