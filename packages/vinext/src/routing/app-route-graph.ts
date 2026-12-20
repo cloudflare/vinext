@@ -1137,7 +1137,7 @@ export async function buildAppRouteGraph(
   // In Next.js, pages nested inside @slot directories create additional URL routes.
   // For example, @audience/demographics/page.tsx at app/parallel-routes/ creates
   // a route at /parallel-routes/demographics.
-  const slotSubRoutes = discoverSlotSubRoutes(routes, scanMatcher, ghostParentRoutes);
+  const slotSubRoutes = discoverSlotSubRoutes(routes, appDir, scanMatcher, ghostParentRoutes);
   routes.push(...slotSubRoutes);
 
   // Discover sibling-style interception markers (markers not inside an @slot directory).
@@ -1477,6 +1477,7 @@ function formatAppFilePath(filePath: string, appDir: string): string {
  */
 function discoverSlotSubRoutes(
   routes: AppRouteGraphRoute[],
+  appDir: string,
   matcher: ValidFileMatcher,
   ghostParents: readonly AppRouteGraphRoute[] = [],
 ): AppRouteGraphRoute[] {
@@ -1706,35 +1707,70 @@ function discoverSlotSubRoutes(
         ...rawSegments.filter((segment) => segment !== "@children"),
       ];
 
+      // A slot with no page at exactly this sub-path still matches it through
+      // a page at the same URL elsewhere in the slot, or a catch-all whose
+      // base path the URL is below. Next.js adds only those catch-alls to
+      // other matchers (normalize-catchall-routes.ts), never a dynamic or
+      // optional catch-all page, whether the slot is an ancestor's
+      // (@sidebar/[...slug] for content/@left/[...slug], from
+      // test/e2e/app-dir/explicit-parallel-route-children-detection) or a
+      // sibling of the slot that made this route (@catchall/[...slug] for
+      // @specific/foo, from test/e2e/app-dir/parallel-routes-pruned-matchers).
+      // It tries catch-alls deepest app path first, and skips one whose named
+      // slots match a page already in the matcher (`hasMatchedSlots`): an
+      // outer @team/[...slug] stays out when an inner settings/@team/member
+      // page made this route.
+      const matchedAppPaths = [...slotPages.values()].map(({ pagePath }) =>
+        toSlash(path.relative(appDir, pagePath)),
+      );
+      const mirrors = new Map<string, { ownerSegments: string[]; mirror: MirroredSlotPage }>();
+      const catchAllMirrors: Array<{ key: string; appPath: string }> = [];
+      for (const slot of parentRoute.parallelSlots) {
+        if (slotPages.has(slot.key)) continue;
+        const ownerToParent = path
+          .relative(path.dirname(slot.ownerDir), parentPageDir)
+          .split(path.sep)
+          .filter(Boolean);
+        const ownerSegments = parentRoute.routeSegments.slice(
+          0,
+          parentRoute.routeSegments.length - ownerToParent.length,
+        );
+        const segmentsBelow = [...ownerToParent, ...rawSegments];
+        const mirror = findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher, "catch-all");
+        if (!mirror) continue;
+        const appPath = toSlash(path.relative(appDir, mirror.pagePath));
+        const routeParts = convertSegmentsToRouteParts(segmentsBelow)?.urlSegments ?? [];
+        const isExact =
+          mirror.slotUrlSegments.length === routeParts.length &&
+          mirror.slotUrlSegments.every((part, index) => part === routeParts[index]);
+        if (isExact) matchedAppPaths.push(appPath);
+        else catchAllMirrors.push({ key: slot.key, appPath });
+        mirrors.set(slot.key, { ownerSegments, mirror });
+      }
+      // Array#sort is stable, keeping slot order for paths of equal depth.
+      catchAllMirrors.sort(
+        (left, right) => right.appPath.split("/").length - left.appPath.split("/").length,
+      );
+      for (const { key, appPath } of catchAllMirrors) {
+        if (matchedAppPaths.some((matched) => hasMatchedSlots(matched, appPath))) {
+          mirrors.delete(key);
+        } else {
+          matchedAppPaths.push(appPath);
+        }
+      }
+
       // Build parallel slots for this sub-route: matching slots get the sub-page,
-      // the others a page that covers it or null pagePath (rendering falls back
+      // the others the page chosen above or null pagePath (rendering falls back
       // to defaultPath)
       const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
         const slotPage = slotPages.get(slot.key);
         if (!slotPage) {
-          // A slot with no page at exactly this sub-path still matches it
-          // through a page at the same URL elsewhere in the slot, or a
-          // catch-all whose base path the URL is below. Next.js adds only
-          // those catch-alls to other matchers (normalize-catchall-routes.ts),
-          // never a dynamic or optional catch-all page, whether the slot is an
-          // ancestor's (@sidebar/[...slug] for content/@left/[...slug], from
-          // test/e2e/app-dir/explicit-parallel-route-children-detection) or a
-          // sibling of the slot that made this route (@catchall/[...slug] for
-          // @specific/foo, from test/e2e/app-dir/parallel-routes-pruned-matchers).
-          const ownerToParent = path
-            .relative(path.dirname(slot.ownerDir), parentPageDir)
-            .split(path.sep)
-            .filter(Boolean);
-          const ownerSegments = parentRoute.routeSegments.slice(
-            0,
-            parentRoute.routeSegments.length - ownerToParent.length,
-          );
-          return inheritSlotFromMirror(
+          const inherited = mirrors.get(slot.key);
+          return slotWithMirror(
             slot,
-            ownerSegments,
-            [...ownerToParent, ...rawSegments],
+            inherited?.ownerSegments ?? [],
+            inherited?.mirror ?? null,
             matcher,
-            "catch-all",
           );
         }
         const subPage = slotPage.pagePath;
@@ -2715,7 +2751,21 @@ function inheritSlotFromMirror(
   matcher: ValidFileMatcher,
   mode: SlotMirrorMode = "compatible",
 ): AppRouteGraphParallelSlot {
-  const mirror = findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher, mode);
+  return slotWithMirror(
+    slot,
+    ownerSegments,
+    findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher, mode),
+    matcher,
+  );
+}
+
+/** A slot filled with a mirrored page, or unmatched (falling back to its default) without one. */
+function slotWithMirror(
+  slot: AppRouteGraphParallelSlot,
+  ownerSegments: readonly string[],
+  mirror: MirroredSlotPage | null,
+  matcher: ValidFileMatcher,
+): AppRouteGraphParallelSlot {
   let slotPatternParts: string[] | undefined;
   let slotParamNames: string[] | undefined;
   if (mirror) {
@@ -2775,17 +2825,19 @@ function inheritSlotFromMirror(
  */
 type SlotMirrorMode = "compatible" | "catch-all";
 
+type MirroredSlotPage = {
+  pagePath: string;
+  segments: string[];
+  slotUrlSegments: string[];
+  slotParamNames: string[];
+};
+
 function findMirroredSlotPage(
   slotDir: string,
   segmentsBelow: readonly string[],
   matcher: ValidFileMatcher,
   mode: SlotMirrorMode = "compatible",
-): {
-  pagePath: string;
-  segments: string[];
-  slotUrlSegments: string[];
-  slotParamNames: string[];
-} | null {
+): MirroredSlotPage | null {
   if (segmentsBelow.length === 0) return null;
 
   // Convert once: both tiers need the URL form of the route's segments below
@@ -2917,6 +2969,21 @@ function scoreCatchAllPropagation(
   const base = slotParts.slice(0, -1);
   if (routeParts.length <= base.length) return null;
   return base.every((part, index) => part === routeParts[index]) ? rawDepth : null;
+}
+
+/** Whether two app paths pass through the same named slots, in order (Next.js `hasMatchedSlots`). */
+function hasMatchedSlots(left: string, right: string): boolean {
+  const leftSlots = left.split("/").filter(isMatchableSlot);
+  const rightSlots = right.split("/").filter(isMatchableSlot);
+  return (
+    leftSlots.length === rightSlots.length &&
+    leftSlots.every((slot, index) => slot === rightSlots[index])
+  );
+}
+
+/** A named slot folder. `@children` is the children slot itself. */
+function isMatchableSlot(segment: string): boolean {
+  return segment.startsWith("@") && segment !== "@children";
 }
 
 /** Whether a pattern part is a catch-all (`+`) or optional catch-all (`*`) param, not a literal like `specific+`. */
