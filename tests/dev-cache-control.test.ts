@@ -304,7 +304,8 @@ describe("dev Cache-Control (App Router)", () => {
       const cases: Array<[string, Promise<Response>, number]> = [
         ["fetch action", fetchAction(actionId("setTheme")), 200],
         ["failed fetch action", fetchAction(actionId("failAction")), 500],
-        ["unknown action", fetchAction("0000#missing"), 404],
+        // A well-formed id the dev server doesn't know: 409.
+        ["unknown action", fetchAction("/app/actions/does-not-exist.ts#missingAction"), 409],
         ["form action", submitForm(actionId("setTheme")), 200],
         ["form action redirect", submitForm(actionId("redirectToConfigPolicy")), 303],
       ];
