@@ -3531,7 +3531,7 @@ describe("ISR storage of a page's special error", () => {
 
     expect(common.renderPageSpecialError).toHaveBeenCalledWith(
       expect.objectContaining({ statusCode: 404 }),
-      { isCacheCandidate: true },
+      { isCacheCandidate: true, onRenderFailure: expect.any(Function) },
     );
   });
 
