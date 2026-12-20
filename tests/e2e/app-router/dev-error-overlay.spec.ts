@@ -562,6 +562,52 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
 
+  test("logs and shows an Error whose stack is not a string", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(message.text());
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-error-non-string-stack").click();
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged with a non-string stack",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+    // The browser console still got the call, and nothing threw.
+    expect(consoleErrors.some((text) => text.includes("logged with a non-string stack"))).toBe(
+      true,
+    );
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("keeps a caught Error logged in componentDidCatch behind a queued log as one entry", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-did-catch-logger").click();
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText(/of 2$/);
+
+    // The dialog covers the page, so click the boundary's button directly.
+    await page.getByTestId("did-catch-retry").dispatchEvent("click");
+    // The thrower rendered again and the boundary caught it again.
+    await expect(page.getByTestId("did-catch-retry")).toBeVisible();
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    // Still the logged Error's Console Error and the caught Error's entry.
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText(/of 2$/);
+  });
+
   test("shows the same logged Error again once the overlay is dismissed", async ({ page }) => {
     await page.goto(`${BASE}/dev-overlay-test`);
     await expect(page.getByTestId("dev-overlay-content")).toBeVisible();

@@ -229,7 +229,9 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   let errorString: string;
   if (maybeError instanceof Error) {
     error = maybeError;
-    ownStack = maybeError.stack;
+    // An Error's stack is writable: one that isn't a string counts as none,
+    // so the log still reaches the console.
+    ownStack = typeof maybeError.stack === "string" ? maybeError.stack : undefined;
     errorString = errorToString(maybeError);
   } else if (isError(maybeError)) {
     error = new Error(String(maybeError.message));
@@ -243,7 +245,7 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
     errorString = String(new Error(message));
   }
   const stack = createConsoleErrorStack(
-    { name: error.name, message: error.message, stack: ownStack },
+    { name: String(error.name), message: String(error.message), stack: ownStack },
     ownerStack,
   );
   const dedupeKey = createConsoleErrorDedupeKey(errorString, ownStack, ownerStack);
@@ -256,8 +258,12 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
     pendingConsoleReports--;
     if (loggedError) {
       pendingConsoleErrors.delete(loggedError);
-      // An earlier queued log of the same error may have shown it since.
-      if (shownEntry(loggedError)) return;
+      // An earlier queued log, or a runtime report queued before this one,
+      // may have shown it since: the log ties it to that entry, as above.
+      if (shownEntry(loggedError)) {
+        consoleReportedErrors.add(loggedError);
+        return;
+      }
     }
     reportDevError(error, {
       source: "console-error",

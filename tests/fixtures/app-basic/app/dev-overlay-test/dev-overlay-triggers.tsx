@@ -66,6 +66,18 @@ export function DevOverlayTriggers() {
         Trigger console error then throw
       </button>
       <button
+        data-testid="trigger-console-error-non-string-stack"
+        onClick={() => {
+          // An Error's stack is writable; logging one whose stack isn't a
+          // string still reaches the console and the overlay.
+          const error = new Error("logged with a non-string stack");
+          (error as { stack: unknown }).stack = 42;
+          console.error(error);
+        }}
+      >
+        Trigger a console error whose stack is not a string
+      </button>
+      <button
         data-testid="trigger-console-error-then-throw-twin-sync"
         onClick={() => {
           // Two equal Errors from one call site: the first logged, then the
