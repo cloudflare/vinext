@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { memoizeImport } from "../packages/vinext/src/utils/memoize-import.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { createWorkerRevalidationContext } from "../packages/vinext/src/server/worker-revalidation-context.js";
 
 function counter() {
   const load = vi.fn(async () => ({ value: load.mock.calls.length }));
@@ -87,6 +88,40 @@ describe("memoizeImport", () => {
 
       expect(scoped).toHaveBeenCalledOnce();
       expect(request.waitUntil).toHaveBeenCalledOnce();
+    });
+
+    // A stage host may pass no context, or one without waitUntil(). The stage
+    // still installs a derived context in scope, whose fallback waitUntil()
+    // keeps nothing alive, so it must not count as holding the import.
+    it("does not memoize under a derived context whose host gave no waitUntil", async () => {
+      onWorkerd();
+      const handler = () => Promise.resolve(new Response());
+      const load = counter();
+      const loader = memoizeImport(load);
+
+      for (const base of [undefined, {}]) {
+        const derived = createWorkerRevalidationContext(base, handler);
+        await runWithExecutionContext(derived, () => loader());
+        await runWithExecutionContext(derived, () => loader(derived));
+      }
+
+      expect(load).toHaveBeenCalledTimes(4);
+    });
+
+    it("memoizes under a derived context backed by the platform's waitUntil", async () => {
+      onWorkerd();
+      const platform = { waitUntil: vi.fn() };
+      const derived = createWorkerRevalidationContext(platform, () =>
+        Promise.resolve(new Response()),
+      );
+      const load = counter();
+      const loader = memoizeImport(load);
+
+      await runWithExecutionContext(derived, () => loader());
+      await loader();
+
+      expect(load).toHaveBeenCalledOnce();
+      expect(platform.waitUntil).toHaveBeenCalledOnce();
     });
   });
 });

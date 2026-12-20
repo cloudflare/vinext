@@ -1,7 +1,15 @@
 import type { ExecutionContextLike } from "vinext/shims/request-context";
 import type { VinextRequestStageContext } from "./multi-stage.js";
+import { markUnbackedWaitUntil } from "./isolate-shared-promise.js";
 
 type PlatformExecutionContext = Partial<ExecutionContextLike> & VinextRequestStageContext;
+
+// A host that passed no waitUntil() gets this one: it keeps a rejection from
+// going unhandled, but keeps no request alive, and is marked so that the
+// per-isolate memos don't count on it.
+const fallbackWaitUntil = markUnbackedWaitUntil((promise: Promise<unknown>) => {
+  void Promise.resolve(promise).catch(() => {});
+});
 
 function deriveExecutionContext(
   base: PlatformExecutionContext | undefined,
@@ -10,13 +18,12 @@ function deriveExecutionContext(
   defaultHostRuntime: "node" | "worker",
 ): ExecutionContextLike {
   return {
-    waitUntil(promise) {
-      if (typeof base?.waitUntil === "function") {
-        base.waitUntil(promise);
-      } else {
-        void Promise.resolve(promise).catch(() => {});
-      }
-    },
+    waitUntil:
+      typeof base?.waitUntil === "function"
+        ? (promise) => {
+            base.waitUntil?.(promise);
+          }
+        : fallbackWaitUntil,
     ...(typeof base?.passThroughOnException === "function"
       ? {
           passThroughOnException() {

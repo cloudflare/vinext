@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { shareIsolatePromise } from "../packages/vinext/src/server/isolate-shared-promise.js";
+import {
+  markUnbackedWaitUntil,
+  shareIsolatePromise,
+} from "../packages/vinext/src/server/isolate-shared-promise.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 
 describe("shareIsolatePromise", () => {
@@ -29,6 +32,17 @@ describe("shareIsolatePromise", () => {
     void runWithExecutionContext(request, () => shareIsolatePromise(Promise.resolve(), null));
 
     expect(request.waitUntil).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips a context whose waitUntil keeps nothing alive", () => {
+    const request = { waitUntil: vi.fn() };
+    const unbacked = { waitUntil: markUnbackedWaitUntil(vi.fn()) };
+
+    void runWithExecutionContext(request, () => shareIsolatePromise(Promise.resolve(), unbacked));
+    void runWithExecutionContext(unbacked, () => shareIsolatePromise(Promise.resolve()));
+
+    expect(request.waitUntil).toHaveBeenCalledOnce();
+    expect(unbacked.waitUntil).not.toHaveBeenCalled();
   });
 
   it("registers nothing outside a request", async () => {

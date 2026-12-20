@@ -54,14 +54,40 @@ export function tagPromiseWithRequest<T>(promise: Promise<T>): Promise<T> {
   return tagged.promise;
 }
 
+// Marks a `waitUntil()` that keeps nothing alive: the fallback a derived
+// context gets when its host passed none (worker-revalidation-context.ts).
+// A global symbol, so every copy of this module bundled into a build agrees.
+const UNBACKED_WAIT_UNTIL = Symbol.for("vinext.unbackedWaitUntil");
+
 /**
- * The context `shareIsolatePromise()` registers with: `ctx` when it has a
- * `waitUntil()`, otherwise the one in scope.
+ * Mark `waitUntil` as one that keeps no request alive, so
+ * `sharingContext()` does not count a context carrying it.
+ */
+export function markUnbackedWaitUntil<F extends (promise: Promise<unknown>) => void>(
+  waitUntil: F,
+): F {
+  Object.defineProperty(waitUntil, UNBACKED_WAIT_UNTIL, { value: true });
+  return waitUntil;
+}
+
+function holdsRequest(
+  ctx: Partial<Pick<ExecutionContextLike, "waitUntil">> | null | undefined,
+): ctx is Pick<ExecutionContextLike, "waitUntil"> {
+  const waitUntil = ctx?.waitUntil as { [UNBACKED_WAIT_UNTIL]?: true } | undefined;
+  return typeof waitUntil === "function" && !waitUntil[UNBACKED_WAIT_UNTIL];
+}
+
+/**
+ * The context `shareIsolatePromise()` registers with: `ctx` when its
+ * `waitUntil()` keeps the request alive, otherwise the one in scope when its
+ * does, otherwise none.
  */
 export function sharingContext(
   ctx?: Partial<Pick<ExecutionContextLike, "waitUntil">> | null,
-): Partial<Pick<ExecutionContextLike, "waitUntil">> | null {
-  return typeof ctx?.waitUntil === "function" ? ctx : getRequestExecutionContext();
+): Pick<ExecutionContextLike, "waitUntil"> | null {
+  if (holdsRequest(ctx)) return ctx;
+  const scoped = getRequestExecutionContext();
+  return holdsRequest(scoped) ? scoped : null;
 }
 
 /**
@@ -76,7 +102,7 @@ export function shareIsolatePromise<T>(
   promise: Promise<T>,
   ctx?: Partial<Pick<ExecutionContextLike, "waitUntil">> | null,
 ): Promise<T> {
-  sharingContext(ctx)?.waitUntil?.(promise.then(ignore, ignore));
+  sharingContext(ctx)?.waitUntil(promise.then(ignore, ignore));
   return tagPromiseWithRequest(promise);
 }
 

@@ -18,8 +18,9 @@ type WaitUntilContext = Partial<Pick<ExecutionContextLike, "waitUntil">> | null 
  * import is pending would otherwise leave the promise unsettled for every
  * later request. Callers that hold the request's execution context without
  * having installed it with `runWithExecutionContext()` pass it as `ctx`. On
- * workerd, a call with no context at all (none given, none in scope) imports
- * afresh and caches nothing, since no `waitUntil()` would hold the import.
+ * workerd, a call with no context whose `waitUntil()` keeps the request alive
+ * (none given, none in scope, or only a host-less fallback) imports afresh and
+ * caches nothing, since nothing would hold the import.
  * Other runtimes don't drop a canceled request's continuations, so they
  * memoize either way.
  *
@@ -32,7 +33,7 @@ export function memoizeImport<T>(load: () => Promise<T>): (ctx?: WaitUntilContex
   return (ctx) => {
     if (!promise) {
       const context = sharingContext(ctx);
-      if (!context?.waitUntil && isWorkerdRuntime()) return load();
+      if (!context && isWorkerdRuntime()) return load();
       const pending = shareIsolatePromise(load(), context);
       promise = pending;
       pending.catch(() => {
