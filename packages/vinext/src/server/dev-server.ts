@@ -219,6 +219,15 @@ function devPagesNotFoundCacheControl(preview: PagesPreviewState): string {
     ? DEV_PAGES_CACHE_CONTROL
     : PAGES_PREVIEW_CACHE_CONTROL;
 }
+
+/**
+ * A notFound document keeps its existing policy while the error page's hooks
+ * run, but a preview-cookie cleanup stays private even when a hook ends the
+ * response, as in production's finalizePagesPreviewResponse.
+ */
+function keepDevPagesPreviewCleanupPrivate(res: ServerResponse, preview: PagesPreviewState): void {
+  if (preview.shouldClear) res.setHeader("Cache-Control", PAGES_PREVIEW_CACHE_CONTROL);
+}
 const PAGES_CACHE_ONE_YEAR_SECONDS = 31_536_000;
 
 function applyDevPagesCacheHeaders(
@@ -1452,6 +1461,7 @@ export function createSSRHandler(
             if (!res.getHeader("Cache-Control")) {
               res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
             }
+            keepDevPagesPreviewCleanupPrivate(res, requestPreview);
             await renderErrorPage(
               server,
               runner,
@@ -1632,6 +1642,7 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
+            keepDevPagesPreviewCleanupPrivate(res, requestPreview);
             await renderErrorPage(
               server,
               runner,
@@ -2243,7 +2254,13 @@ async function renderErrorPage(
           errorProps = mergePagesDataProps(errorProps, staticProps);
         }
         if (staticResult) resolvePagesRevalidateSeconds(staticResult, errorPage);
-        applyDevPagesCacheHeaders(res, isOnDemandRevalidate ? "REVALIDATED" : "HIT");
+        // Next.js pages-handler.ts only fills a missing /404 policy (revalidate
+        // 0), so a response `_app.getInitialProps` ends keeps the one already
+        // set. A completed render sends `cacheControl` below.
+        res.setHeader(NEXTJS_CACHE_HEADER, isOnDemandRevalidate ? "REVALIDATED" : "HIT");
+        if (!res.getHeader("Cache-Control")) {
+          res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+        }
       }
       let renderProps: Record<string, unknown>;
       // The render's styled-jsx registry; the `AppTree` registers in it too.

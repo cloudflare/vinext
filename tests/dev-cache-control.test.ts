@@ -26,6 +26,11 @@ const ERROR_PAGE_FAILURES_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-error-page-failures",
 );
+const CUSTOM_404_STATIC_PROPS_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-custom-404-static-props",
+);
+const PRIVATE_NEVER_CACHE = "private, no-cache, no-store, max-age=0, must-revalidate";
 
 describe("dev Cache-Control (Pages Router)", () => {
   let server: ViteDevServer;
@@ -140,6 +145,64 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
         expect(await res.text()).toBe("ended in getInitialProps");
         expect(res.status).toBe(404);
         expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
+      },
+      TIMEOUT,
+    );
+
+    // The preview-cookie cleanup stays private even when a hook ends the
+    // response, as production's finalizePagesPreviewResponse keeps it.
+    it(
+      `keeps a preview-cookie cleanup private when an error hook ends a ${method} notFound`,
+      async () => {
+        const res = await fetch(`${baseUrl}${path}?end-in-hook`, {
+          headers: { cookie: "__prerender_bypass=tampered" },
+        });
+        expect(await res.text()).toBe("ended in getInitialProps");
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
+        expect(res.headers.getSetCookie()).toEqual([
+          expect.stringMatching(/^__prerender_bypass=; Expires=/),
+          expect.stringMatching(/^__next_preview_data=; Expires=/),
+        ]);
+      },
+      TIMEOUT,
+    );
+  }
+});
+
+// pages/404.tsx has getStaticProps.
+describe("dev Cache-Control (Pages Router, custom 404 with getStaticProps)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(CUSTOM_404_STATIC_PROPS_FIXTURE_DIR));
+  }, TIMEOUT);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  for (const page of ["gsp-not-found", "gssp-not-found"]) {
+    // Next.js's pages-handler.ts only fills a missing /404 policy, so a
+    // response `_app.getInitialProps` ends keeps the page's.
+    it(
+      `keeps the page's policy when _app.getInitialProps ends the /${page} 404`,
+      async () => {
+        const res = await fetch(`${baseUrl}/${page}?end-in-hook`);
+        expect(await res.text()).toBe("ended in getInitialProps");
+        expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
+      },
+      TIMEOUT,
+    );
+
+    it(
+      `sends no-store for the completed /${page} 404`,
+      async () => {
+        const res = await fetch(`${baseUrl}/${page}`);
+        expect(await res.text()).toContain("custom 404");
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe("no-store");
       },
       TIMEOUT,
     );
