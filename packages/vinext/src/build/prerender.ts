@@ -1773,6 +1773,24 @@ export async function prerenderApp({
       // into static generation as a file, and each of its generated params.
       // Ported from Next.js: packages/next/src/export/routes/app-route.ts
       // (isStaticGenEnabled) and packages/next/src/export/index.ts.
+      // Next.js fails a static export for a force-dynamic handler, even one
+      // with a static signal, or one with GET that doesn't opt into static
+      // generation. An Edge handler is left out, as before.
+      // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+      const routeHandlerConfigError =
+        mode === "export" &&
+        !renderEntryPath &&
+        route.routePath !== null &&
+        !isEdgeRouteHandler(route.routePath)
+          ? getStaticExportRouteHandlerConfigError(
+              route.routePath,
+              patternToNextFormat(route.pattern),
+            )
+          : null;
+      if (routeHandlerConfigError) {
+        results.push({ route: route.pattern, status: "error", error: routeHandlerConfigError });
+        continue;
+      }
       const exportsRouteHandler =
         mode === "export" &&
         !renderEntryPath &&
@@ -1781,21 +1799,6 @@ export async function prerenderApp({
       const kind = exportsRouteHandler ? ("route" as const) : undefined;
 
       if (!renderEntryPath && route.routePath && !exportsRouteHandler) {
-        // Next.js fails a static export for a force-dynamic handler, or one
-        // with GET that doesn't opt into static generation. An Edge handler
-        // is left out, as before.
-        // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
-        const configError =
-          mode === "export" && !isEdgeRouteHandler(route.routePath)
-            ? getStaticExportRouteHandlerConfigError(
-                route.routePath,
-                patternToNextFormat(route.pattern),
-              )
-            : null;
-        if (configError) {
-          results.push({ route: route.pattern, status: "error", error: configError });
-          continue;
-        }
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
       }
