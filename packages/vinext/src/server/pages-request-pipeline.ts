@@ -1223,10 +1223,24 @@ export async function runPagesRequest(
           ? { isDataReq: true }
           : undefined;
 
+    // Next.js sets a data request's matched path in the route module's
+    // `prepare`, before the page renders, when the status so far is 200, so
+    // getServerSideProps sees it on `res`, and a status it sets, a notFound or
+    // a failed render keeps it.
+    const matchedPathForRender = (match: PageRouteMatch | null): string | null =>
+      (isDataReq || isDataRequest) && match && (middlewareStatus ?? 200) === 200
+        ? matchedPathnameForRoute(match.route.pattern)
+        : null;
     // Convert staged middleware headers to a Web Headers object for renderPage.
     // Adapters that need to inject per-request values (e.g. CSP nonces) into the
     // rendered HTML can access them via this argument.
-    let stagedHeaders = headersFromRecord(middlewareHeaders);
+    const stageRenderHeaders = (match: PageRouteMatch | null): Headers => {
+      const headers = headersFromRecord(middlewareHeaders);
+      const matchedPath = matchedPathForRender(match);
+      if (matchedPath !== null) headers.set("x-nextjs-matched-path", matchedPath);
+      return headers;
+    };
+    let stagedHeaders = stageRenderHeaders(renderPageMatch);
 
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
@@ -1312,7 +1326,7 @@ export async function runPagesRequest(
         renderPageMatch = resumed.match;
         resumedPastNoFallback = true;
       }
-      stagedHeaders = headersFromRecord(middlewareHeaders);
+      stagedHeaders = stageRenderHeaders(renderPageMatch);
       response = await deps.renderPage(
         request,
         resolvedUrl,
@@ -1383,14 +1397,11 @@ export async function runPagesRequest(
         defaultContentType: "application/json",
       };
     }
-    // Next.js sets this in the route module's `prepare`, before the page
-    // renders, when the status so far is 200: a status getServerSideProps sets,
-    // a notFound or a failed render keeps it.
-    if ((isDataReq || isDataRequest) && renderPageMatch && (middlewareStatus ?? 200) === 200) {
-      matchedPathHeaders["x-nextjs-matched-path"] = matchedPathnameForRoute(
-        renderPageMatch?.route.pattern,
-      );
-    }
+    // Staged before the render too; this covers the responses that don't
+    // start from the staged headers (a notFound, a failed render, a page
+    // without getServerSideProps). One getServerSideProps replaced wins.
+    const matchedPath = matchedPathForRender(renderPageMatch);
+    if (matchedPath !== null) matchedPathHeaders["x-nextjs-matched-path"] = matchedPath;
     if (typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1") {
       // A build request can satisfy a request-conditional rewrite that real
       // visitors may not. Only an unrewritten page render may become a snapshot;

@@ -2,17 +2,27 @@
 // (401, or the one in `?status=`) and two cookies on `res`. Next.js keeps both
 // on the HTML response and on the
 // `/_next/data/<buildId>/gssp-status-cookies.json` response. `?bigint=1` adds
-// a prop JSON can't serialize.
+// a prop JSON can't serialize. `matchedPath` is the `x-nextjs-matched-path`
+// header Next.js sets on a data request's `res` before the page renders.
 export function getServerSideProps({
   query,
   res,
 }: {
   query: { status?: string; bigint?: string };
-  res: { statusCode: number; setHeader(name: string, value: string[]): void };
+  res: {
+    statusCode: number;
+    getHeader(name: string): unknown;
+    setHeader(name: string, value: string[]): void;
+  };
 }) {
+  const matchedPath = res.getHeader("x-nextjs-matched-path") ?? null;
   res.statusCode = query.status ? Number(query.status) : 401;
   res.setHeader("Set-Cookie", ["a=1; Path=/", "b=2; Path=/"]);
-  return { props: query.bigint ? { gated: true, big: BigInt(1) } : { gated: true } };
+  return {
+    props: query.bigint
+      ? { gated: true, matchedPath, big: BigInt(1) }
+      : { gated: true, matchedPath },
+  };
 }
 
 export default function GsspStatusCookiesPage({ gated }: { gated: boolean }) {

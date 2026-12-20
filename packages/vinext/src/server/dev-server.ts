@@ -1649,8 +1649,13 @@ export function createSSRHandler(
               dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
             }
           }
-          res.writeHead(statusCode ?? 200, dataHeaders);
-          res.end(JSON.stringify(renderProps));
+          // Serialize first, so props JSON can't serialize still fail the
+          // request. Node drops the body for 204 and 304 but not for 205;
+          // drop it there too, as the production fetch response does.
+          const dataJson = JSON.stringify(renderProps);
+          const dataStatus = statusCode ?? 200;
+          res.writeHead(dataStatus, dataHeaders);
+          res.end(dataStatus === 205 ? undefined : dataJson);
           _renderEnd = now();
           return;
         }

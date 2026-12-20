@@ -3874,7 +3874,11 @@ export const config = { matcher: "${matcher}" };
       // status getServerSideProps sets keeps it.
       expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
       expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
-      await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
 
       // A status that carries no body (204, 205, 304) can't be paired with the
       // JSON payload in a fetch Response. Node drops the body for it, so the
@@ -3886,6 +3890,25 @@ export const config = { matcher: "${matcher}" };
       expect(noContent.headers.get("content-type")).toContain("application/json");
       expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       expect(await noContent.text()).toBe("");
+
+      // Node sends a body with 205, and fetch hides it, so read it raw. The
+      // dev data response drops it, as the production fetch response does.
+      const resetContent = await new Promise<{ status: number; body: string }>(
+        (resolve, reject) => {
+          httpGet(
+            `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=205`,
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () =>
+                resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }),
+              );
+              res.on("error", reject);
+            },
+          ).on("error", reject);
+        },
+      );
+      expect(resetContent).toEqual({ status: 205, body: "" });
     });
 
     it("returns { pageProps } JSON for a getStaticProps page", async () => {
@@ -9539,7 +9562,11 @@ describe("Production server middleware (Pages Router)", () => {
       // status getServerSideProps sets keeps it.
       expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
       expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
-      await expect(data.json()).resolves.toMatchObject({ pageProps: { gated: true } });
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
 
       // A status that carries no body (204, 205, 304) can't be paired with the
       // JSON payload in a fetch Response. Node drops the body for it, so the

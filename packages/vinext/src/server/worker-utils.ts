@@ -109,8 +109,11 @@ export function mergeHeaders(
 
   if (shouldDropBody) {
     // A response that already has no body keeps its own Content-Type, as
-    // Next.js keeps the one it set on a 204 or 304 page data response.
-    if (response.body !== null) merged.delete("content-type");
+    // Next.js keeps the one it set on a 204 or 304 page data response. A
+    // staged one the response doesn't carry is still removed.
+    if (response.body !== null || !response.headers.has("content-type")) {
+      merged.delete("content-type");
+    }
     cancelResponseBody(response);
     merged.delete("content-encoding");
     merged.delete("content-length");
