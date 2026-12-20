@@ -34,6 +34,10 @@ const APP_SEGMENT_CONFIG_COMPILED_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/app-babel-segment-config-compiled",
 );
+const APP_SEGMENT_CONFIG_COMPILED_LINKED_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-babel-segment-config-compiled-linked",
+);
 const APP_FLOW_PRIVATE_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/app-babel-flow-private",
@@ -418,6 +422,14 @@ describe("project Babel config", () => {
     // its loaders ran: a Babel plugin that makes a valid value invalid fails it.
     await expect(
       buildAppFixture(APP_SEGMENT_CONFIG_COMPILED_FIXTURE, { cacheComponents: true }),
+    ).rejects.toThrow(/Invalid prefetch value "not-a-prefetch-value" on "\/"/);
+  }, 120_000);
+
+  it("checks the compiled segment config of a route file linked from outside app/", async () => {
+    // app/page.tsx is a symlink to real/page.tsx: route discovery finds it, so
+    // its compiled module is checked like any other route's.
+    await expect(
+      buildAppFixture(APP_SEGMENT_CONFIG_COMPILED_LINKED_FIXTURE, { cacheComponents: true }),
     ).rejects.toThrow(/Invalid prefetch value "not-a-prefetch-value" on "\/"/);
   }, 120_000);
 

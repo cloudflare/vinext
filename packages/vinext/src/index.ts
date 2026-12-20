@@ -2671,10 +2671,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     };
     const addEntry = (filePath: string | null | undefined, metadata = false): string | null => {
       if (!filePath) return null;
+      // A route file linked in from outside app/ has a canonical path outside
+      // it, so its page comes from the path route discovery found it at.
+      const canonicalPath = canonicalizePageTransformPath(filePath);
+      const relativePath = canonicalPath.startsWith(`${canonicalAppDir}/`)
+        ? canonicalPath.slice(canonicalAppDir.length)
+        : toSlash(filePath).slice(toSlash(appDir).length);
       // Next's createPagesMapping decodes `%5F` to `_` in the page key.
-      const page = fileMatcher
-        .stripExtension(canonicalizePageTransformPath(filePath).slice(canonicalAppDir.length))
-        .replace(/%5F/g, "_");
+      const page = fileMatcher.stripExtension(relativePath).replace(/%5F/g, "_");
       add(filePath, page, { metadata });
       return page;
     };
@@ -2793,7 +2797,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           stage === "post" && scriptSource && babelConfigPlugin.api!.isActive();
         if (scriptSource !== (stage === "pre") && !compiledScript) return null;
         const canonicalId = canonicalizePageTransformPath(modulePath);
-        if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
+        // The compiled check goes by route discovery alone, which also keys a
+        // route file linked in from outside app/ by its real path.
+        if (!compiledScript && !canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
         // Only the segment files route discovery found: an ordinary module
         // named like one (`app/_components/page.tsx`) is never analysed.
         const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
