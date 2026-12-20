@@ -64,7 +64,8 @@ export type UnifiedRequestContext = {
    * the request reuses one instead of reading the adapter again. Shared with
    * child scopes, so every scope of the request sees the same entries, except a
    * route handler's generateStaticParams and a page's dynamicParams check, which
-   * run in a work store of their own.
+   * run in a work store of their own, and a layout probe, which Next.js doesn't
+   * have.
    */
   completedCacheInvocations: Map<string, CacheHandlerValue>;
 

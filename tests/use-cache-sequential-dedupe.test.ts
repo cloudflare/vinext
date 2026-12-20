@@ -25,6 +25,7 @@ import {
 import {
   configureMemoryCacheHandler,
   getDataCacheHandler,
+  registerLazyDataCacheHandler,
 } from "../packages/vinext/src/shims/cache-handler.js";
 import {
   clearPrivateCache,
@@ -37,6 +38,7 @@ import {
 import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import {
   runStaticParamsCheckDetached,
+  runWithDetachedDynamicUsage,
   setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
 import { runStaticParamsGeneration } from "../packages/vinext/src/server/static-params-generation.js";
@@ -449,6 +451,56 @@ describe("use cache: sequential calls in one request", () => {
     });
 
     expect(fromGenerator).toBe("1:1");
+    expect(fromRender).toBe("1:1");
+    expect(counter.executions).toBe(1);
+    expect(adapter.gets).toBe(2);
+    expect(context.completedCacheInvocations.size).toBe(1);
+  });
+
+  it("keeps the entry of a configured adapter that failed to load for the request", async () => {
+    // Like Next.js, a configured handler's invocation stays completed for the
+    // request even when its write fails, so the body runs once.
+    for (const name of [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+    ]) {
+      delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for(name)];
+    }
+    registerLazyDataCacheHandler(async () => {
+      throw new Error("adapter failed to load");
+    });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const remote = registerCounted("test:rejected-lazy-adapter", "remote");
+      const context = createRequestContext();
+      const [first, second] = await runWithRequestContext(context, () => callTwice(remote.getData));
+
+      expect(first).toBe("1:1");
+      expect(second).toBe("1:1");
+      expect(remote.counter.executions).toBe(1);
+      expect(context.completedCacheInvocations.size).toBe(1);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("keeps a layout probe's entries apart from the render", async () => {
+    // Next.js has no layout probe, so the render reads its handler itself.
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    const { counter, getData } = registerCounted("test:layout-probe-scope", "remote");
+
+    const context = createRequestContext();
+    const [fromProbe, fromRender] = await runWithRequestContext(context, async () => {
+      const a = await runWithDetachedDynamicUsage(() => getData({ id: 1 }));
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(fromProbe).toBe("1:1");
     expect(fromRender).toBe("1:1");
     expect(counter.executions).toBe(1);
     expect(adapter.gets).toBe(2);

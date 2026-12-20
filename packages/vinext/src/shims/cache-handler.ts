@@ -652,33 +652,42 @@ function isNoOpHandler(handler: CacheHandler): boolean {
 }
 
 /**
- * Reads the handler a lazy adapter proxy resolved to. A `Symbol.for` key, so a
- * proxy one duplicated stage module made is recognised by another.
+ * Reads the handler a lazy adapter proxy's requests go to: what it resolved to,
+ * the proxy itself once the configured adapter failed to load, and undefined
+ * while it loads. A `Symbol.for` key, so a proxy one duplicated stage module
+ * made is recognised by another.
  */
 const LAZY_RESOLVED_HANDLER = Symbol.for("vinext.lazyCacheHandlerResolved");
 
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
   private loadedHandler: CacheHandler | undefined;
+  private loadFailed = false;
 
   constructor(private readonly load: () => Promise<void>) {}
 
   private resolve(): Promise<CacheHandler> {
     return (this.resolved ??= shareIsolatePromise(
-      this.load().then(() => {
-        const registered = globalHandlers[HANDLER_KEY];
-        if (registered && registered !== this) {
-          this.loadedHandler = registered;
-          return registered;
-        }
+      this.load().then(
+        () => {
+          const registered = globalHandlers[HANDLER_KEY];
+          if (registered && registered !== this) {
+            this.loadedHandler = registered;
+            return registered;
+          }
 
-        const fallback = createFallbackMemoryHandler();
-        globalHandlers[HANDLER_KEY] = fallback;
-        globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
-        delete globalHandlers[LAZY_HANDLER_KEY];
-        this.loadedHandler = fallback;
-        return fallback;
-      }),
+          const fallback = createFallbackMemoryHandler();
+          globalHandlers[HANDLER_KEY] = fallback;
+          globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
+          delete globalHandlers[LAZY_HANDLER_KEY];
+          this.loadedHandler = fallback;
+          return fallback;
+        },
+        (error: unknown) => {
+          this.loadFailed = true;
+          throw error;
+        },
+      ),
     ));
   }
 
@@ -702,9 +711,9 @@ class LazyDataCacheHandler implements CacheHandler {
     this.loadedHandler?.resetRequestCache?.();
   }
 
-  /** The handler this proxy resolved to, once it has. */
+  /** See LAZY_RESOLVED_HANDLER. */
   get [LAZY_RESOLVED_HANDLER](): CacheHandler | undefined {
-    return this.loadedHandler;
+    return this.loadedHandler ?? (this.loadFailed ? this : undefined);
   }
 }
 
@@ -794,7 +803,8 @@ export function getUseCacheHandler(kind: string): CacheHandler {
  * Like Next.js's `isBuiltInCacheHandler` (server/use-cache/handlers.ts), it
  * looks at the handler instance, not the kind: `"use cache: remote"` without an
  * adapter lands in vinext's memory handler and reports as built-in. A lazy
- * adapter proxy reports what it resolved to, and as built-in until then.
+ * adapter proxy reports what it resolved to, and as built-in until then. One
+ * whose configured adapter failed to load is that adapter, which isn't built in.
  */
 export function isBuiltInUseCacheHandler(handler: CacheHandler): boolean {
   const resolved =
