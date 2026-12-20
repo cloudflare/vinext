@@ -209,6 +209,12 @@ const nextConfig: NextConfig = {
     return {
       beforeFiles: [
         externalHeadersRewrite("before-files"),
+        // Used by Vitest: app-router-next-config-dev.test.ts — a
+        // rewritten Route Handler keeps its own Cache-Control.
+        {
+          source: "/rewrite-cache-control/before",
+          destination: "/api/rewrite-cache-control",
+        },
         // Used by E2E: app-router-prod/image-middleware.spec.ts — a config
         // rewrite to the image endpoint serves the destination's query.
         {
@@ -353,6 +359,11 @@ const nextConfig: NextConfig = {
       ],
       afterFiles: [
         externalHeadersRewrite("after-files"),
+        // Used by Vitest: app-router-next-config-dev.test.ts (see beforeFiles).
+        {
+          source: "/rewrite-cache-control/after",
+          destination: "/api/rewrite-cache-control",
+        },
         // Used by E2E: app-router-encoded-basepath-i18n (see beforeFiles).
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N

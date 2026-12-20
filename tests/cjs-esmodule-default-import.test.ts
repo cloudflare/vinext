@@ -34,7 +34,12 @@ import vm from "node:vm";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  fetchHtml,
+  startFixtureServer,
+  removeIsolatedFixtureSync,
+} from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-cjs-esmodule-default");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
@@ -78,7 +83,7 @@ describe('default import of an __esModule CommonJS package in a "type": "module"
 
     afterAll(async () => {
       await server?.close();
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("gives module.exports for a package flagged __esModule without an own default", async () => {
@@ -133,7 +138,7 @@ describe('default import of an __esModule CommonJS package in a "type": "module"
 
     afterAll(async () => {
       await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
     });
 
     it("resolves to the package's default export in RSC and SSR", async () => {

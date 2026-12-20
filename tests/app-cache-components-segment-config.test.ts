@@ -12,13 +12,12 @@
  * https://github.com/vercel/next.js/tree/canary/test/e2e/app-dir/cache-components-segment-configs
  * Next.js source: crates/next-custom-transforms/src/transforms/react_server_components.rs
  */
-import fs from "node:fs";
 import path from "node:path";
 import mdx from "@mdx-js/rollup";
 import { createBuilder, type PluginOption } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(
   import.meta.dirname,
@@ -116,7 +115,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
         expect(text).toContain(`app/${dir}/${file}`);
         for (const name of exportNames) expect(text).toContain(incompatibleMessage(name));
       } finally {
-        fs.rmSync(root, { recursive: true, force: true });
+        removeIsolatedFixtureSync(root);
       }
     }, 120_000);
   }
@@ -131,7 +130,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       expect(text).toContain("app/mdx-page/page.mdx");
       expect(text).toContain(incompatibleMessage("revalidate"));
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -165,7 +164,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       expect(text).toContain("app/md-recma/page.md");
       expect(text).toContain(incompatibleMessage("runtime"));
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -177,7 +176,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
     try {
       expect(await build(root)).toBeUndefined();
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -186,7 +185,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
     try {
       expect(await build(root, { nextConfig: { cacheComponents: false } })).toBeUndefined();
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -205,7 +204,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       expect(body).toContain("app/revalidate/page.tsx");
     } finally {
       await server.close();
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 });
@@ -226,7 +225,7 @@ describe("experimental.useCache rejects the runtime route segment config", () =>
       expect(text).not.toContain('"dynamic"');
       expect(text).not.toContain('"fetchCache"');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -239,7 +238,7 @@ describe("experimental.useCache rejects the runtime route segment config", () =>
       expect(text).toContain("app/metadata-icon/icon.tsx");
       expect(text).toContain(USE_CACHE_RUNTIME_MESSAGE);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -249,7 +248,7 @@ describe("experimental.useCache rejects the runtime route segment config", () =>
     try {
       expect(await build(root, { nextConfig: useCacheOnly })).toBeUndefined();
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -264,7 +263,7 @@ describe("experimental.useCache rejects the runtime route segment config", () =>
       expect(text).toContain(incompatibleMessage("runtime"));
       expect(text).not.toContain("nextConfig.experimental.useCache");
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 });
@@ -279,7 +278,7 @@ describe("the instant route segment config requires cacheComponents", () => {
       expect(text).toContain("app/instant/page.tsx");
       expect(text).toContain(INSTANT_REQUIRES_CACHE_COMPONENTS_MESSAGE);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -290,7 +289,7 @@ describe("the instant route segment config requires cacheComponents", () => {
       expect(error, "the build should fail").toBeDefined();
       expect(errorText(error)).toContain(INSTANT_REQUIRES_CACHE_COMPONENTS_MESSAGE);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 
@@ -299,7 +298,7 @@ describe("the instant route segment config requires cacheComponents", () => {
     try {
       expect(await build(root)).toBeUndefined();
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeIsolatedFixtureSync(root);
     }
   }, 120_000);
 });

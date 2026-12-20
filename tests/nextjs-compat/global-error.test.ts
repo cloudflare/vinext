@@ -28,7 +28,6 @@
  * - fixtures/app-basic/app/nextjs-compat/metadata-error-{with,without}-boundary/ (new)
  */
 
-import fs from "node:fs";
 import path from "node:path";
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import { createBuilder, preview, type ViteDevServer } from "vite-plus";
@@ -39,6 +38,7 @@ import {
   startFixtureServer,
   fetchHtml,
   testCacheDir,
+  removeIsolatedFixtureSync,
 } from "../helpers.js";
 
 /**
@@ -313,7 +313,7 @@ describe("Next.js compat: global-error (production preview)", () => {
 
   afterAll(() => {
     previewServer?.httpServer.close();
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("server component throw without local error.tsx answers with the error document", async () => {

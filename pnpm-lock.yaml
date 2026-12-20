@@ -1556,6 +1556,8 @@ importers:
 
   tests/fixtures/app-layout-error: {}
 
+  tests/fixtures/app-metadata-image-prerender: {}
+
   tests/fixtures/app-multiple-root-layouts:
     dependencies:
       '@vitejs/plugin-rsc':
@@ -1582,6 +1584,8 @@ importers:
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
 
   tests/fixtures/app-ppr-fallback-shell: {}
+
+  tests/fixtures/app-proxy-headers-live-view: {}
 
   tests/fixtures/app-public-basepath: {}
 
@@ -1631,6 +1635,8 @@ importers:
       vinext:
         specifier: workspace:*
         version: link:../../../packages/vinext
+
+  tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:
     dependencies:
@@ -2398,6 +2404,8 @@ importers:
   tests/fixtures/pages-prerender-node-serve: {}
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
+
+  tests/fixtures/pages-proxy-headers-live-view: {}
 
   tests/fixtures/pages-route-url-query: {}
 

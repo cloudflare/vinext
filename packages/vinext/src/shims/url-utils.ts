@@ -292,3 +292,23 @@ export function isHashOnlyBrowserUrlChange(
     return false;
   }
 }
+
+/**
+ * A pathname as the start of a path-absolute reference. One that begins with
+ * "//" would serialize as a protocol-relative URL naming another host, so it
+ * keeps a "/." prefix, as the WHATWG URL serializer does. URL resolution drops
+ * the dot segment, so the reference still targets the same pathname on the
+ * origin it is resolved against.
+ */
+export function toPathAbsolutePathname(pathname: string): string {
+  return pathname.startsWith("//") ? `/.${pathname}` : pathname;
+}
+
+/**
+ * Serialize the path-absolute reference callers fetch against the app origin.
+ * A "//" pathname keeps its "/." prefix so the request still targets the same
+ * pathname on the app origin, as Next.js's full-URL fetch does.
+ */
+export function formatRscRequestPath(url: URL): string {
+  return `${toPathAbsolutePathname(url.pathname)}${url.search}`;
+}

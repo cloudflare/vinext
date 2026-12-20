@@ -1,17 +1,15 @@
 export type AppRouterScrollIntent = Readonly<{
   commitId: number | null;
   hash: string | null;
-  headElements: ReadonlySet<Element> | null;
   id: number;
-  // Set by the committed `AppRouterScrollTarget` when this navigation's first
-  // route DOM node was a React-hoisted resource in `<head>` (e.g. a
-  // precedence-ordered stylesheet rendered as the page's first child). Next's
-  // old App Router scroll handler gives up without scrolling in that case, so
-  // the post-commit fallback in next/navigation must skip its document-top
-  // scroll for THIS navigation only. The decision is per-intent on purpose: a
-  // hoisted stylesheet merely *present* in `<head>` for unrelated navigations
-  // must never suppress the fallback.
-  targetHoistedInHead: boolean;
+  // The route has been scrolled into view while the hash target is still
+  // pending: Next.js' `scrollRef.current === false` with `hashFragment` set.
+  routeScrolled: boolean;
+  // A scroll target found nothing to measure (an empty loading fallback) while
+  // the page that may hold the hash target is still suspended. Like Next.js on
+  // `NoClientRects`, the hash stays pending for the page instead of going to
+  // the post-navigation fallback.
+  heldForPage: boolean;
 }>;
 
 // A scroll intent is staged by `navigateClientSide` (app-router-navigation.ts) before an
@@ -20,7 +18,7 @@ export type AppRouterScrollIntent = Readonly<{
 // separate Vite module instances (see the Symbol.for navigation state in
 // navigation.ts and AGENTS.md "RSC and SSR Are Separate Vite Environments"). If
 // the writer and consumer held different module-level copies, the staged intent
-// would be invisible to the consumer and scroll/focus would silently no-op.
+// would be invisible to the consumer and scrolling would silently no-op.
 // Store the single pending intent and the id counter on a Symbol.for global so
 // every instance shares one slot, matching the rest of the navigation state.
 const _SCROLL_INTENT_KEY = Symbol.for("vinext.appRouterScrollIntent");
@@ -46,9 +44,9 @@ export function beginAppRouterScrollIntent(hash: string | null): AppRouterScroll
   const intent = {
     commitId: null,
     hash,
-    headElements: typeof document === "undefined" ? null : new Set(document.head?.children ?? []),
     id: store.nextId,
-    targetHoistedInHead: false,
+    routeScrolled: false,
+    heldForPage: false,
   };
   store.pending = intent;
   return intent;
@@ -93,27 +91,6 @@ export function claimAppRouterScrollIntentForCommit(
   };
 }
 
-// Record that the committed scroll target for this navigation resolved to a
-// React-hoisted node in `<head>`. Called by `AppRouterScrollTarget` instead of
-// consuming the intent, so the next/navigation fallback can later read the flag
-// and decline its document-top scroll for this navigation alone. Guarded by id
-// and commitId so a stale or not-yet-claimed intent is never marked.
-export function markAppRouterScrollIntentHeadHoisted(
-  expected: AppRouterScrollIntent | null | undefined,
-  commitId: number,
-): void {
-  const store = getScrollIntentStore();
-  const intent = store.pending;
-  if (expected === null || expected === undefined || intent === null) return;
-  if (intent.id !== expected.id) return;
-  if (intent.commitId !== commitId) return;
-
-  store.pending = {
-    ...intent,
-    targetHoistedInHead: true,
-  };
-}
-
 export function consumeAppRouterScrollIntent(
   expected: AppRouterScrollIntent | null | undefined,
   commitId?: number,
@@ -127,4 +104,41 @@ export function consumeAppRouterScrollIntent(
 
   store.pending = null;
   return intent;
+}
+
+function updatePendingAppRouterScrollIntent(
+  expected: AppRouterScrollIntent | null | undefined,
+  commitId: number,
+  update: Partial<Pick<AppRouterScrollIntent, "heldForPage" | "routeScrolled">>,
+): boolean {
+  if (expected === null || expected === undefined) return false;
+  const store = getScrollIntentStore();
+  const intent = store.pending;
+  if (intent === null) return false;
+  if (intent.id !== expected.id || intent.commitId !== commitId) return false;
+
+  store.pending = {
+    ...intent,
+    ...update,
+  };
+  return true;
+}
+
+// An ancestor of a still-suspended page scrolled the route into view. Keep the
+// hash pending on the same intent until the page mounts, as Next.js keeps it
+// on its shared ScrollRef.
+export function markAppRouterScrollIntentRouteScrolled(
+  expected: AppRouterScrollIntent | null | undefined,
+  commitId: number,
+): boolean {
+  return updatePendingAppRouterScrollIntent(expected, commitId, { routeScrolled: true });
+}
+
+// An ancestor of a still-suspended page had no client rects to scroll. Keep
+// the hash pending for the page, without marking the route as scrolled.
+export function markAppRouterScrollIntentHeldForPage(
+  expected: AppRouterScrollIntent | null | undefined,
+  commitId: number,
+): boolean {
+  return updatePendingAppRouterScrollIntent(expected, commitId, { heldForPage: true });
 }

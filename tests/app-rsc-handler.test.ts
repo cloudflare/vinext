@@ -23,6 +23,7 @@ import {
   VINEXT_MW_CTX_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -49,6 +50,7 @@ import type { AppRscHandlerRoute } from "../packages/vinext/src/server/app-rsc-h
 import { applyAppMiddleware } from "../packages/vinext/src/server/app-middleware.js";
 import { markLocaleRedirect } from "../packages/vinext/src/server/pages-i18n.js";
 import { mergeMiddlewareResponseHeaders } from "../packages/vinext/src/server/middleware-response-headers.js";
+import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { sealForwardedMiddlewareContext } from "../packages/vinext/src/server/forwarded-middleware-context.js";
 import { NextResponse, type NextRequest } from "../packages/vinext/src/shims/server.js";
 import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
@@ -4402,7 +4404,14 @@ describe("createAppRscHandler", () => {
       routeSegments: ["[...slug]"],
     });
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
-      Promise.resolve(new Response("encoded route")),
+      Promise.resolve(
+        new Response("encoded route", {
+          headers: {
+            "Cache-Control": "public, s-maxage=3600",
+            [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+          },
+        }),
+      ),
     );
     const handler = createHandler({
       configHeaders: [],
@@ -4426,7 +4435,92 @@ describe("createAppRscHandler", () => {
       routePattern: "/:slug+",
     });
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
-    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    // Dispatch marked the handler's own Cache-Control, which is sent as is,
+    // as Next.js does. The marker stays internal.
+    expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=3600");
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+  });
+
+  it("reasserts the never-cache policy on an unmarked bypassed route-handler stage response", async () => {
+    // A stage rejection under next.config rules that publish it, including
+    // the Cloudflare edge header that outranks Cache-Control.
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const route = createPageRoute({
+      __loadPage: undefined,
+      __loadRouteHandler() {},
+      isDynamic: true,
+      page: null,
+      params: ["slug"],
+      pattern: "/:slug+",
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["[...slug]"],
+    });
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+      Promise.resolve(new Response("Incompatible vinext App response stage", { status: 409 })),
+    );
+    const handler = createHandler({
+      configHeaders: [
+        {
+          source: "/:path*",
+          headers: [
+            { key: "Cache-Control", value: "public, s-maxage=3600" },
+            { key: "Cloudflare-CDN-Cache-Control", value: "public, max-age=3600" },
+          ],
+        },
+      ],
+      matchRequestRoute: (pathname) =>
+        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route } : null,
+      matchRoute: (pathname) =>
+        pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/ab%21out"),
+      null,
+      false,
+      dispatchResponseStage,
+    );
+
+    expect(response.status).toBe(409);
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.get("Cloudflare-CDN-Cache-Control")).toBeNull();
+  });
+
+  it("reasserts a bypassed route handler's draft never-cache policy after a config policy", async () => {
+    const route = createPageRoute({
+      __loadPage: undefined,
+      __loadRouteHandler() {},
+      isDynamic: true,
+      page: null,
+      params: ["slug"],
+      pattern: "/:slug+",
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["[...slug]"],
+    });
+    const handler = createHandler({
+      configHeaders: [
+        { source: "/:path*", headers: [{ key: "Cache-Control", value: "public, s-maxage=3600" }] },
+      ],
+      // Dispatch leaves a draft response unmarked: draft mode replaced the
+      // handler's own policy.
+      dispatchMatchedRouteHandler: async () =>
+        new Response("draft route", {
+          headers: { "Cache-Control": "private, no-cache, no-store, max-age=0, must-revalidate" },
+        }),
+      matchRequestRoute: (pathname) =>
+        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route } : null,
+      matchRoute: (pathname) =>
+        pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
+    });
+
+    const response = await handler(new Request("https://example.test/docs/ab%21out"), null);
+
+    expect(await response.text()).toBe("draft route");
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   });
 
   it("keeps equivalent encoded App Page params on the shared cache path", async () => {
@@ -12834,7 +12928,8 @@ describe("createAppRscHandler", () => {
 
       const response = await handler(actionPost("/about-alias"), null);
 
-      expect(response.status).toBe(404);
+      // `action-id` isn't shaped like a Server Action id.
+      expect(response.status).toBe(400);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
     });
 
@@ -16383,15 +16478,44 @@ describe("createAppRscHandler", () => {
     const response = await handler(
       new Request("https://example.test/docs/about", {
         method: "POST",
-        headers: { "next-action": "stale-action" },
+        headers: { "next-action": "0123456789ab#staleAction" },
       }),
       null,
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
     expect(clearRequestContext).toHaveBeenCalledTimes(1);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // ("should error when triggering an MPA action on an app with no server actions")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  it("answers an MPA POST to a page in a build without server actions with 409", async () => {
+    const clearRequestContext = vi.fn();
+    const handler = createHandler({
+      clearRequestContext,
+      handleProgressiveActionRequest: undefined,
+      handleServerActionRequest: undefined,
+    });
+    const body = new FormData();
+    body.append("test", "value");
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = await handler(
+        new Request("https://example.test/docs/about", { method: "POST", body }),
+        null,
+      );
+
+      expect(response.status).toBe(409);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(await response.text()).toBe("Server Action unavailable.");
+      expect(clearRequestContext).toHaveBeenCalledTimes(1);
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("skips action dispatchers for ordinary page requests", async () => {
