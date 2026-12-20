@@ -743,7 +743,14 @@ async function executeAppRouteHandlerImpl(
     // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     const markPrerenderDynamic =
       isBuildPrerender() &&
-      Boolean(requestCacheabilityVeto || _peekRequestScopedCacheLife()?.revalidate === 0);
+      Boolean(
+        requestCacheabilityVeto ||
+        // A route-level `revalidate = 0` seeds the same collected revalidate,
+        // even beside `dynamic = "force-static"` or generateStaticParams.
+        // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+        options.revalidateSeconds === 0 ||
+        _peekRequestScopedCacheLife()?.revalidate === 0,
+      );
     if (applyNeverCache || isBuildPrerender()) {
       const headers = new Headers(finalized.headers);
       if (applyNeverCache) applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
@@ -820,7 +827,9 @@ async function executeAppRouteHandlerImpl(
           VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
           encodePrerenderRouteHandlerMarker(options.routePattern),
         );
-        if (prerenderReadingBody) applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+        if (prerenderReadingBody || options.revalidateSeconds === 0) {
+          applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+        }
         return new Response(specialResponse.body, {
           headers,
           status: specialResponse.status,
