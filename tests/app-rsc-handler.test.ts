@@ -440,22 +440,54 @@ describe("createAppRscHandler", () => {
 
     // Next.js renders the 404 through base-server.ts `pipe()`, whose
     // development branch sends `no-store`, also over a config Cache-Control.
-    // A 404 answered without a render keeps the never-cache policy.
+    // router-server.ts renders the default 404 page when the app has no
+    // not-found route, and a request outside the basePath like any other miss.
+    // A plain-text subresource 404, answered before any render, keeps the
+    // never-cache policy.
     it.each([
       {
         name: "rendered not-found page",
         renderNotFound: async () => new Response("rendered not found", { status: 404 }),
+        url: "https://example.test/docs/missing",
         cacheControl: "no-store",
       },
-      { name: "plain fallback", renderNotFound: async () => null, cacheControl: NEVER_CACHE },
+      {
+        name: "plain fallback",
+        renderNotFound: async () => null,
+        url: "https://example.test/docs/missing",
+        cacheControl: "no-store",
+      },
+      {
+        name: "unrewritten request outside the basePath",
+        renderNotFound: async () => null,
+        url: "https://example.test/elsewhere",
+        cacheControl: "no-store",
+      },
+      {
+        name: "subresource 404",
+        renderNotFound: async () => new Response("rendered not found", { status: 404 }),
+        url: "https://example.test/docs/missing.png",
+        headers: { "sec-fetch-dest": "image" },
+        cacheControl: NEVER_CACHE,
+      },
     ])("sends the $name with $cacheControl in development", async (testCase) => {
       const handler = createHandler({
         isDev: true,
         configHeaders: cacheableConfigHeaders,
+        configRewrites: {
+          beforeFiles: [
+            { source: "/outside", destination: "https://upstream.example/about", basePath: false },
+          ],
+          afterFiles: [],
+          fallback: [],
+        },
         renderNotFound: testCase.renderNotFound,
       });
 
-      const response = await handler(new Request("https://example.test/docs/missing"), null);
+      const response = await handler(
+        new Request(testCase.url, { headers: testCase.headers ?? {} }),
+        null,
+      );
 
       expect(response.status).toBe(404);
       expect(response.headers.get("cache-control")).toBe(testCase.cacheControl);

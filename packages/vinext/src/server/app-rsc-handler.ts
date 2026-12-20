@@ -1185,8 +1185,9 @@ function withUnmatchedRouteCacheControl(response: Response): Response {
 
 // Next.js renders an unmatched route's 404 document or RSC payload through
 // base-server.ts `pipe()`, whose development branch sends `no-store` over
-// router-server.ts's never-cache policy. A plain-text 404 router-server.ts
-// answers before any render keeps that policy.
+// router-server.ts's never-cache policy, also when it falls back to the
+// default 404 page or the request is outside the basePath. A plain-text 404
+// router-server.ts answers before any render keeps that policy.
 const renderedUnmatchedRouteResponses = new WeakSet<Response>();
 
 /** Send an unmatched route's rendered 404, as {@link withUnmatchedRouteCacheControl}. */
@@ -3270,7 +3271,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       options.clearRequestContext();
       const headers = new Headers();
       mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
-      return withUnmatchedRouteCacheControl(notFoundResponse({ headers }));
+      // Next.js's router-server.ts renders this 404 like any other miss.
+      return withRenderedUnmatchedRouteCacheControl(notFoundResponse({ headers }));
     }
 
     if (pagesDataRequest) {
@@ -3380,7 +3382,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       options.clearRequestContext();
       const headers = new Headers();
       mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
-      return withUnmatchedRouteCacheControl(notFoundResponse({ headers }));
+      // This stands in for the default 404 page Next.js's router-server.ts
+      // renders when the app has no not-found route of its own.
+      return withRenderedUnmatchedRouteCacheControl(notFoundResponse({ headers }));
     };
 
     if (!match) {
