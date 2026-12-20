@@ -14,7 +14,7 @@
  * instead of reading the handler again. In vinext, "use cache: remote" with a
  * configured data cache adapter is that platform-supplied handler.
  */
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   MemoryCacheHandler,
   cacheTag,
@@ -261,5 +261,33 @@ describe("use cache: sequential calls in one request", () => {
     } finally {
       memory.get = get;
     }
+  });
+
+  it("keeps no entries when another module copy's lazy adapter falls back to memory", async () => {
+    // Duplicated stage modules each have their own LazyDataCacheHandler class but
+    // share the handler slot on globalThis. A proxy registered by another copy
+    // that finds no adapter resolves to vinext's memory handler, which is
+    // built-in, so nothing is kept for the request.
+    for (const name of [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+    ]) {
+      delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for(name)];
+    }
+    vi.resetModules();
+    const foreign = await import("../packages/vinext/src/shims/cache-handler.js");
+    foreign.registerLazyDataCacheHandler(async () => {});
+    const proxy = getDataCacheHandler();
+    expect(proxy).toBe(foreign.getDataCacheHandler());
+
+    const remote = registerCounted("test:foreign-lazy-fallback-no-retain", "remote");
+    const context = createRequestContext();
+    await runWithRequestContext(context, () => callTwice(remote.getData));
+
+    expect(remote.counter.executions).toBe(1);
+    expect(context.completedCacheInvocations.size).toBe(0);
   });
 });

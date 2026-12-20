@@ -651,6 +651,12 @@ function isNoOpHandler(handler: CacheHandler): boolean {
   return (handler as Partial<Record<typeof NO_OP_HANDLER, unknown>>)[NO_OP_HANDLER] === true;
 }
 
+/**
+ * Reads the handler a lazy adapter proxy resolved to. A `Symbol.for` key, so a
+ * proxy one duplicated stage module made is recognised by another.
+ */
+const LAZY_RESOLVED_HANDLER = Symbol.for("vinext.lazyCacheHandlerResolved");
+
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
   private loadedHandler: CacheHandler | undefined;
@@ -697,7 +703,7 @@ class LazyDataCacheHandler implements CacheHandler {
   }
 
   /** The handler this proxy resolved to, once it has. */
-  get resolvedHandler(): CacheHandler | undefined {
+  get [LAZY_RESOLVED_HANDLER](): CacheHandler | undefined {
     return this.loadedHandler;
   }
 }
@@ -791,7 +797,12 @@ export function getUseCacheHandler(kind: string): CacheHandler {
  * adapter proxy reports what it resolved to, and as built-in until then.
  */
 export function isBuiltInUseCacheHandler(handler: CacheHandler): boolean {
-  const resolved = handler instanceof LazyDataCacheHandler ? handler.resolvedHandler : handler;
+  const resolved =
+    LAZY_RESOLVED_HANDLER in handler
+      ? (handler as Partial<Record<typeof LAZY_RESOLVED_HANDLER, CacheHandler>>)[
+          LAZY_RESOLVED_HANDLER
+        ]
+      : handler;
   if (resolved === undefined) return true;
   return (
     isFrameworkMemoryHandler(resolved) ||
