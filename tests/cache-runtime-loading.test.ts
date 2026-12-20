@@ -55,7 +55,9 @@ describe("cache runtime loading", () => {
     const second = runWithExecutionContext(joiner, () => cached());
 
     await expect(Promise.all([first, second])).resolves.toEqual(["value", "value"]);
-    expect(creator.waitUntil).toHaveBeenCalledOnce();
+    // The codec import, and the fill this request leads, which the other
+    // request joins.
+    expect(creator.waitUntil).toHaveBeenCalledTimes(2);
     expect(joiner.waitUntil).not.toHaveBeenCalled();
   });
 });
