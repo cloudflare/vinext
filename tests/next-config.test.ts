@@ -2450,6 +2450,18 @@ describe("resolveNextConfig experimental.sri", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri"'));
   });
 
+  it("keeps a truthy non-string algorithm so the build fails on it, as webpack's createHash does", async () => {
+    for (const algorithm of [1, () => "sha256", Symbol("sha256"), 1n, { name: "sha256" }]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: { algorithm: algorithm as unknown as "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBe(`[${typeof algorithm}]`);
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
+  });
+
   it("warns and leaves SRI off when no algorithm can be read or it is falsy, as webpack does", async () => {
     for (const sri of [
       "sha256",

@@ -216,6 +216,37 @@ function buildBootstrapModuleScript(
   );
 }
 
+/**
+ * With SRI on, the error document's `<link rel="modulepreload">` for each
+ * bootstrap chunk the browser entry imports. Integrity on the entry's script
+ * doesn't cover its imports: a modulepreload with integrity does, as the
+ * entry's imports reuse it. Next.js's error document preinits its required
+ * scripts with their integrity
+ * (packages/next/src/server/app-render/app-render.tsx, `errorPreinitScripts`).
+ * Without SRI there's no hash, so the document stays as it was.
+ */
+function buildErrorShellIntegrityPreloads(nonce?: string, crossOrigin?: string): string {
+  if (!pagesClientAssets.subresourceIntegrity) return "";
+  const crossOriginAttribute =
+    crossOrigin === undefined
+      ? ""
+      : ` crossorigin="${crossOrigin === "use-credentials" ? "use-credentials" : ""}"`;
+  let links = "";
+  for (const moduleUrl of [
+    ...(pagesClientAssets.appBootstrapPreinitModules ?? []),
+    ...(pagesClientAssets.appBootstrapPreloadModules ?? []),
+    ...(pagesClientAssets.appRouteManifestModule ? [pagesClientAssets.appRouteManifestModule] : []),
+  ]) {
+    const integrityAttribute = createIntegrityAttribute(moduleUrl);
+    if (!integrityAttribute) continue;
+    links +=
+      `<link rel="modulepreload"${createNonceAttribute(nonce)} href="` +
+      escapeHtmlAttr(moduleUrl) +
+      `"${integrityAttribute}${crossOriginAttribute} fetchPriority="low"/>`;
+  }
+  return links;
+}
+
 function renderSsrErrorDocumentShell(
   bootstrapModuleUrl?: string,
   nonce?: string,
@@ -229,10 +260,13 @@ function renderSsrErrorDocumentShell(
     // Like Next.js's NonIndex, which the error document's 500 status turns on.
     .replace("<head>", '<head><meta name="robots" content="noindex"/>')
     .replace("<style>", '<style data-vinext-error-shell-style="">');
-  const bootstrapScript = buildBootstrapModuleScript(bootstrapModuleUrl, nonce, crossOrigin);
-  if (!bootstrapScript) {
+  const bootstrapModuleScript = buildBootstrapModuleScript(bootstrapModuleUrl, nonce, crossOrigin);
+  if (!bootstrapModuleScript) {
     return createUtf8Stream(`<!DOCTYPE html>${html}`);
   }
+  // Ahead of the entry's script, so its imports reuse these fetches.
+  const bootstrapScript =
+    buildErrorShellIntegrityPreloads(nonce, crossOrigin) + bootstrapModuleScript;
 
   const documentClose = "</body></html>";
   if (!html.endsWith(documentClose)) {

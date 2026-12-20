@@ -120,6 +120,41 @@ describe("App Router production build with experimental.sri", () => {
     expect(scriptsWithIntegrity).toBeGreaterThanOrEqual(2);
   });
 
+  it("covers the bootstrap chunks with integrity in the error document a failed shell sends", async () => {
+    // As Next.js's error document preinits its required scripts with their
+    // integrity (app-render.tsx, errorPreinitScripts).
+    const response = await fetch(`${baseUrl}/shell-error`);
+    expect(response.status).toBe(500);
+    const html = await response.text();
+    const tags = scriptTags(html);
+
+    const bootstrap = tags.find(
+      (tag) => tag.tag.startsWith("<script") && /\sid="_R_"/.test(tag.tag),
+    );
+    expect(bootstrap, html).toBeDefined();
+    expect(bootstrap!.integrity).toBe(await sha384Of(bootstrap!.url));
+
+    const sidecar = fs.readFileSync(
+      path.join(fixtureDir, "dist", "server", "vinext-client-assets.js"),
+      "utf8",
+    );
+    const assets = JSON.parse(sidecar.replace(/^export default /, "").replace(/;\n$/, ""));
+    const bootstrapChunks: string[] = [
+      ...(assets.appBootstrapPreinitModules ?? []),
+      ...(assets.appBootstrapPreloadModules ?? []),
+      ...(assets.appRouteManifestModule ? [assets.appRouteManifestModule] : []),
+    ];
+    expect(bootstrapChunks.length).toBeGreaterThan(0);
+    for (const url of bootstrapChunks) {
+      const tag = tags.find((candidate) => candidate.url === url);
+      expect(tag, `${url} in ${html}`).toBeDefined();
+      expect(tag!.tag).toContain('rel="modulepreload"');
+      expect(tag!.integrity, tag!.tag).toBe(await sha384Of(url));
+      // Ahead of the entry's script, whose imports reuse it.
+      expect(html.indexOf(tag!.tag)).toBeLessThan(html.indexOf(bootstrap!.tag));
+    }
+  });
+
   it("adds no integrity attribute to Pages Router documents", async () => {
     // As in Next.js: "pages router doesn't do integrity attribute yet".
     const response = await fetch(`${baseUrl}/pages`);

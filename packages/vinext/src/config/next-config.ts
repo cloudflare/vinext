@@ -886,9 +886,11 @@ function resolveSubresourceIntegrityAlgorithm(sri: unknown): string | undefined 
   // (packages/next/src/build/webpack-config.ts), so a falsy value (`false`,
   // `0`, `""`, `null`) leaves SRI off.
   if (!algorithm) return undefined;
-  // A truthy non-string value can't name a hash, so the build fails on it, as
-  // webpack's `crypto.createHash` throws on it.
-  return typeof algorithm === "string" ? algorithm : JSON.stringify(algorithm);
+  // A truthy non-string value (a number, an object, a function, a symbol)
+  // can't name a hash, so the build fails on it, as webpack's
+  // `crypto.createHash` throws on it. Its type stands in for it, as some
+  // values (a function, a symbol, a bigint) have no JSON form.
+  return typeof algorithm === "string" ? algorithm : `[${typeof algorithm}]`;
 }
 
 /**
