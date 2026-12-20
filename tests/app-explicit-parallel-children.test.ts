@@ -43,6 +43,10 @@ describe("explicit parallel-route children detection", () => {
     expect(html).toContain('id="nested-sidebar"');
     expect(html).toContain('id="nested-left"');
     expect(html).toContain('id="nested-right"');
+    // As in Next.js, a slot param named like a route param takes the route's
+    // value (interpolateParallelRouteParams only fills params the route
+    // doesn't have, in packages/next/src/shared/lib/router/utils/get-dynamic-param.ts).
+    expect(html).toMatch(/<span id="nested-sidebar-slug">anything<\/span>/);
   });
 
   // Ported from Next.js:

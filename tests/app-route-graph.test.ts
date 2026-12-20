@@ -859,6 +859,22 @@ describe("App Router route graph builder", () => {
         slotParamNames: ["slug"],
       });
     });
+
+    it("doesn't fill a sibling slot with a dynamic or optional catch-all page", async () => {
+      // Next.js's normalizeCatchAllRoutes adds only required catch-alls to a
+      // matcher made from another slot's page, so @right stays unmatched at
+      // /foo, and @left/foo stays out of the [id] matcher.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const slot = (pattern: string, name: string) =>
+        findRoute(graph.routes, pattern).parallelSlots.find((candidate) => candidate.name === name);
+
+      expect(slot("/dynamic-sibling/foo", "left")?.pagePath).toBe(
+        canonical(appDir, "dynamic-sibling/@left/foo/page.tsx"),
+      );
+      expect(slot("/dynamic-sibling/foo", "right")?.pagePath).toBeNull();
+      expect(slot("/dynamic-sibling/:id", "left")?.pagePath).toBeNull();
+      expect(slot("/optional-sibling/a/foo", "right")?.pagePath).toBeNull();
+    });
   });
 
   // Regression for https://github.com/cloudflare/vinext/issues/1535
