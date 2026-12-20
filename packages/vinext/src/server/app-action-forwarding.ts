@@ -10,6 +10,7 @@ import {
   markStreamedActionRedirectResponse,
 } from "./app-rsc-response-finalizer.js";
 import { getSetCookieName } from "./cookie-utils.js";
+import { bindWaitUntil } from "./isolate-shared-promise.js";
 import {
   ACTION_FORWARDED_HEADER,
   ACTION_REDIRECT_HEADER,
@@ -192,7 +193,7 @@ export function createForwardedActionContext(
     cache: executionContext.cache,
     middlewareOrigin: executionContext.middlewareOrigin,
     passThroughOnException: executionContext.passThroughOnException?.bind(executionContext),
-    waitUntil: executionContext.waitUntil.bind(executionContext),
+    waitUntil: bindWaitUntil(executionContext),
   };
 }
 

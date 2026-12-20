@@ -70,6 +70,19 @@ export function markUnbackedWaitUntil<F extends (promise: Promise<unknown>) => v
   return waitUntil;
 }
 
+/**
+ * `context.waitUntil` bound to `context`, for a context copied into a new
+ * object. A marked fallback is returned as is, so the copy keeps the mark.
+ */
+export function bindWaitUntil(
+  context: Pick<ExecutionContextLike, "waitUntil">,
+): (promise: Promise<unknown>) => void {
+  const waitUntil = context.waitUntil as ExecutionContextLike["waitUntil"] & {
+    [UNBACKED_WAIT_UNTIL]?: true;
+  };
+  return waitUntil[UNBACKED_WAIT_UNTIL] ? waitUntil : waitUntil.bind(context);
+}
+
 function holdsRequest(
   ctx: Partial<Pick<ExecutionContextLike, "waitUntil">> | null | undefined,
 ): ctx is Pick<ExecutionContextLike, "waitUntil"> {

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { memoizeImport } from "../packages/vinext/src/utils/memoize-import.js";
-import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  runWithExecutionContext,
+  type ExecutionContextLike,
+} from "../packages/vinext/src/shims/request-context.js";
 import { createWorkerRevalidationContext } from "../packages/vinext/src/server/worker-revalidation-context.js";
+import { createForwardedActionContext } from "../packages/vinext/src/server/app-action-forwarding.js";
 
 function counter() {
   const load = vi.fn(async () => ({ value: load.mock.calls.length }));
@@ -106,6 +110,32 @@ describe("memoizeImport", () => {
       }
 
       expect(load).toHaveBeenCalledTimes(4);
+    });
+
+    // A forwarded server action re-enters the handler with a copy of the
+    // context, whose waitUntil() is bound: the copy must keep the fallback's
+    // mark, and a platform waitUntil() must stay usable.
+    it("keeps the fallback's mark on a forwarded action's context", async () => {
+      onWorkerd();
+      const handler = () => Promise.resolve(new Response());
+      const load = counter();
+      const loader = memoizeImport(load);
+
+      const hostless = createForwardedActionContext(
+        createWorkerRevalidationContext(undefined, handler),
+      ) as ExecutionContextLike;
+      await runWithExecutionContext(hostless, () => loader());
+      await runWithExecutionContext(hostless, () => loader());
+      expect(load).toHaveBeenCalledTimes(2);
+
+      const platform = { waitUntil: vi.fn() };
+      const backed = createForwardedActionContext(
+        createWorkerRevalidationContext(platform, handler),
+      ) as ExecutionContextLike;
+      await runWithExecutionContext(backed, () => loader());
+      await loader();
+      expect(load).toHaveBeenCalledTimes(3);
+      expect(platform.waitUntil).toHaveBeenCalledOnce();
     });
 
     it("memoizes under a derived context backed by the platform's waitUntil", async () => {
