@@ -368,10 +368,13 @@ export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
     throwUnstableCacheError(createRequestApiInUnstableCacheError(api, getCacheScopeRoute()));
   }
   if (cacheCtx === null) return;
-  const error =
-    cacheCtx.variant !== "private"
-      ? createRequestApiInUseCacheError(api, getCacheScopeRoute())
-      : createRequestApiInPrivateUseCacheError(api, getCacheScopeRoute());
+  if (cacheCtx.variant !== "private") {
+    throwUseCacheError(cacheCtx, createRequestApiInUseCacheError(api, getCacheScopeRoute()));
+  }
+  // Next.js checks `dynamic = "error"` before the private-cache work unit
+  // (request/connection.ts, request/draft-mode.ts), so its bailout wins.
+  if (getHeadersShimState().headersContext?.accessError) return;
+  const error = createRequestApiInPrivateUseCacheError(api, getCacheScopeRoute());
   if (error) throwUseCacheError(cacheCtx, error);
 }
 

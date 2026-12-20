@@ -310,6 +310,37 @@ describe("handleMetadataRouteRequest", () => {
     );
   });
 
+  it("names the generated metadata route in a discovery generator's cache-scope errors", async () => {
+    // Next.js runs generateSitemaps through the generateStaticParams its
+    // metadata loader gives /sitemap/[__metadata_id__], so its work store, and
+    // revalidate.ts's error, name that route.
+    const { revalidateTag } = await import("../packages/vinext/src/shims/cache.js");
+    const route = {
+      type: "sitemap",
+      isDynamic: true,
+      filePath: "/tmp/app/sitemap.ts",
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/sitemap.xml",
+      contentType: "application/xml",
+      module: {
+        default: markUseCache(async () => []),
+        generateSitemaps: async () => {
+          revalidateTag("sitemaps");
+          return [{ id: 0 }];
+        },
+      },
+    } satisfies MetadataFileRoute;
+
+    await expect(
+      runWithRequestContext(createRequestContext(), () =>
+        getWarmableMetadataRoutes([route], { enumerateDynamicPaths: true }),
+      ),
+    ).rejects.toThrow(
+      'Route "/sitemap/[__metadata_id__]": `revalidateTag("sitemaps")` can\'t be called inside `generateStaticParams`.',
+    );
+  });
+
   it("fails discovery when a generator reads a root param", async () => {
     // Next.js runs these generators through the generateStaticParams its
     // metadata loader adds, in a generate-static-params work unit with no

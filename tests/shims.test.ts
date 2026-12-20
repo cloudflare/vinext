@@ -9168,6 +9168,55 @@ describe('"use cache" runtime', () => {
     });
   });
 
+  // Next.js checks `workStore.dynamicShouldError` before switching on the
+  // private-cache work unit: request/connection.ts and request/draft-mode.ts.
+  it('keeps the dynamic = "error" bailout ahead of the private-cache error for connection() and draft mode toggles', async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { consumeDynamicUsage, draftMode, setHeadersContext } =
+      await import("../packages/vinext/src/shims/headers.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+
+    const accessError = new Error("dynamic = error bailout");
+    await runWithRequestContext(createRequestContext(), async () => {
+      setHeadersContext({ headers: new Headers(), cookies: new Map(), accessError });
+      try {
+        // connection() leaves the bailout to the render, as outside a cache.
+        const connects = registerCachedFunction(
+          async () => {
+            await connection();
+            return "connected";
+          },
+          "test:private-connection-dynamic-error",
+          "private",
+        );
+        await expect(connects()).resolves.toBe("connected");
+        expect(consumeDynamicUsage()).toBe(true);
+
+        const enables = registerCachedFunction(
+          async () => {
+            (await draftMode()).enable();
+          },
+          "test:private-draft-enable-dynamic-error",
+          "private",
+        );
+        await expect(enables()).rejects.toBe(accessError);
+        const disables = registerCachedFunction(
+          async () => {
+            (await draftMode()).disable();
+          },
+          "test:private-draft-disable-dynamic-error",
+          "private",
+        );
+        await expect(disables()).rejects.toBe(accessError);
+      } finally {
+        setHeadersContext(null);
+      }
+    });
+  });
+
   it("cacheLife minimum-wins rule applies", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
