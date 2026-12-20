@@ -1416,7 +1416,11 @@ export async function runPagesRequest(
       matchedPathHeaders[VINEXT_PRERENDER_REWRITTEN_HEADER] =
         resolvedUrl === originalResolvedUrl && !resumedResultForRuntime ? "0" : "1";
     }
-    const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus);
+    // A matched page's data response with a bodyless status (getServerSideProps
+    // set it) keeps its JSON Content-Type, as in Next.js.
+    const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus, {
+      keepOwnBodylessContentType: (isDataReq || isDataRequest) && !!renderPageMatch,
+    });
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
     // mergeHeaders may create a new Response object (losing non-standard properties),
     // so we copy the marker from the original render response to the merged one.

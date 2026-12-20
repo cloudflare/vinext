@@ -849,6 +849,38 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/ssr-page-2");
   });
 
+  // Next.js's `sendRenderResult` returns on an ETag 304 before it sets the
+  // page's content type, but a getServerSideProps 204 data response keeps the
+  // JSON one it was given.
+  it("keeps a bodyless response's own content type only on page data responses", async () => {
+    const run = (status: number, contentType: string, isDataReq: boolean) =>
+      runPagesRequest(
+        makeRequest("/ssr-page"),
+        baseDeps({
+          isDataReq,
+          isDataRequest: isDataReq,
+          matchPageRoute: vi
+            .fn()
+            .mockReturnValue({ route: { isDynamic: false, pattern: "/ssr-page" } }),
+          renderPage: vi.fn(
+            async () => new Response(null, { status, headers: { "content-type": contentType } }),
+          ),
+        }),
+      );
+
+    const notModified = await run(304, "text/html; charset=utf-8", false);
+    expect(notModified.type).toBe("response");
+    if (notModified.type !== "response") return;
+    expect(notModified.response.status).toBe(304);
+    expect(notModified.response.headers.get("content-type")).toBeNull();
+
+    const noContent = await run(204, "application/json", true);
+    expect(noContent.type).toBe("response");
+    if (noContent.type !== "response") return;
+    expect(noContent.response.status).toBe(204);
+    expect(noContent.response.headers.get("content-type")).toBe("application/json");
+  });
+
   it("does not add matched-path metadata when middleware overrides the response status", async () => {
     const result = await runPagesRequest(
       makeRequest("/ssr-page"),

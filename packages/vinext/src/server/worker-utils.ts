@@ -69,6 +69,14 @@ export function mergeHeaders(
   response: Response,
   extraHeaders: Record<string, string | string[]>,
   statusOverride?: number,
+  options?: {
+    /**
+     * Keep the Content-Type of a response that already has no body. Next.js
+     * keeps the one it set on a 204 or 304 Pages data response, while its
+     * HTML ETag 304 and bodyless API responses carry none.
+     */
+    keepOwnBodylessContentType?: boolean;
+  },
 ): Response {
   // A Workers WebSocket upgrade cannot be rebuilt with merged headers.
   if (isWebSocketUpgradeResponse(response)) return response;
@@ -108,10 +116,12 @@ export function mergeHeaders(
   }
 
   if (shouldDropBody) {
-    // A response that already has no body keeps its own Content-Type, as
-    // Next.js keeps the one it set on a 204 or 304 page data response. A
-    // staged one the response doesn't carry is still removed.
-    if (response.body !== null || !response.headers.has("content-type")) {
+    // A staged Content-Type the response doesn't carry is always removed.
+    if (
+      !options?.keepOwnBodylessContentType ||
+      response.body !== null ||
+      !response.headers.has("content-type")
+    ) {
       merged.delete("content-type");
     }
     cancelResponseBody(response);
