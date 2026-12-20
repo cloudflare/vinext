@@ -737,25 +737,32 @@ export async function buildCloudflareAppFixture(
     undefined,
     path.join(fixtureDir, "node_modules"),
   );
-  const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
-  const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
-    cloudflare: (opts?: {
-      viteEnvironment?: { name: string; childEnvironments?: string[] };
-    }) => import("vite").Plugin;
-  };
+  // The caller owns `tmpDir` only once it is returned, so remove it here when
+  // the build fails.
+  try {
+    const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
+    const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
+      cloudflare: (opts?: {
+        viteEnvironment?: { name: string; childEnvironments?: string[] };
+      }) => import("vite").Plugin;
+    };
 
-  const { createBuilder } = await import("vite");
-  const builder = await createBuilder({
-    root: tmpDir,
-    cacheDir: testCacheDir(tmpDir),
-    configFile: false,
-    plugins: [
-      vinext({ appDir: tmpDir, ...(cache ? { cache } : {}) }),
-      cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
-    ],
-    logLevel: "silent",
-  });
-  await builder.buildApp();
+    const { createBuilder } = await import("vite");
+    const builder = await createBuilder({
+      root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
+      configFile: false,
+      plugins: [
+        vinext({ appDir: tmpDir, ...(cache ? { cache } : {}) }),
+        cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+      ],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+  } catch (error) {
+    await removeIsolatedFixture(tmpDir);
+    throw error;
+  }
 
   return {
     root: tmpDir,

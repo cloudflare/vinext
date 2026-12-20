@@ -209,13 +209,24 @@ async function buildIsolatedAppFixture(): Promise<{ root: string; entryPath: str
     (src) => src !== distDir && !src.startsWith(distDir + path.sep),
     path.join(APP_FIXTURE_DIR, "node_modules"),
   );
-  return { root, entryPath: await buildAppFixture(root) };
+  try {
+    return { root, entryPath: await buildAppFixture(root) };
+  } catch (error) {
+    await removeIsolatedFixture(root);
+    throw error;
+  }
 }
 
 /** Serve the isolated app-basic build, removing its copy once the server has closed. */
 async function startIsolatedAppProdServer() {
   const { root, entryPath } = await buildIsolatedAppFixture();
-  const target = await startBuiltProdServer(entryPath);
+  let target: Awaited<ReturnType<typeof startBuiltProdServer>>;
+  try {
+    target = await startBuiltProdServer(entryPath);
+  } catch (error) {
+    await removeIsolatedFixture(root);
+    throw error;
+  }
   return {
     ...target,
     close: async () => {
