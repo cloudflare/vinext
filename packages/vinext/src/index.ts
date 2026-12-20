@@ -2525,7 +2525,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let fontOwnerGlobalNotFoundFiles: string[] = [];
   const fontOwnerKeys = new Set<string>();
   // The CSS modules of the App Router's server font calls — see src/plugins/font-css.ts
-  const fontCss = { store: createFontCssStore(), runtimeOwners: new Set<string>() };
+  const fontCss = { store: createFontCssStore() };
   const serverEntryKindsByEnvironment = new Map<string, Set<string>>();
   const serverRuntimeOutputDirs = new Set<string>();
 
@@ -9648,7 +9648,6 @@ export const loadServerActionClient = ${
       onOwner(key) {
         fontOwnerKeys.add(key);
       },
-      fontCss,
     }),
     // The Pages Router's per-page font owners — see src/plugins/font-owner-manifest.ts
     createPagesFontOwnerManifestPlugin({

@@ -4,11 +4,8 @@ import vinext from "../packages/vinext/src/index.js";
 import { toSlash } from "pathslash";
 import localFont, { getSSRFontStyles } from "../packages/vinext/src/shims/font-local.js";
 import type { Plugin } from "vite-plus";
-import {
-  createFontOwnerPlugin,
-  createLocalFontsPlugin,
-} from "../packages/vinext/src/plugins/fonts.js";
-import { createFontCssStore, fontCssRuntimeKey } from "../packages/vinext/src/plugins/font-css.js";
+import { createLocalFontsPlugin } from "../packages/vinext/src/plugins/fonts.js";
+import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -1182,122 +1179,6 @@ describe("vinext:font-owner plugin", () => {
     expect(result.code).toContain(`return google.Roboto({ value: 2 });`);
     expect(result.code).toContain(`localFont({ value: 3 })`);
     expect(result.code).toContain(`Inter({_vinextOwner: "app/layout.tsx",  subsets: ["latin"] })`);
-  });
-
-  // A linked stylesheet and the runtime's inline rules don't keep the order
-  // of the calls between them, so a module with a call the font transforms
-  // leave to the runtime keeps its other calls there too. The calls the
-  // transforms don't rewrite count as such: a wrapped Google callee, or a
-  // loader imported through the `.js` alias.
-  it("keeps a module's calls with the runtime when a font transform leaves one of them", () => {
-    const runtimeOwner = (lines: string[]) => {
-      const fontCss = { store: createFontCssStore(), runtimeOwners: new Set<string>() };
-      const plugin = createFontOwnerPlugin({ shimsDir: "/shims/", onOwner() {}, fontCss });
-      (plugin.configResolved as Function).call(plugin, { root: "/project" });
-      const id = "/project/app/layout.tsx";
-      unwrapHook(plugin.transform).call({ environment: { name: "rsc" } }, lines.join("\n"), id);
-      return fontCss.runtimeOwners.has(fontCssRuntimeKey("rsc", id));
-    };
-    const statics = [
-      `import { Inter } from "next/font/google";`,
-      `import localFont from "next/font/local";`,
-      `const inter = Inter({ subsets: ["latin"] });`,
-      `const brand = localFont({ src: "./brand.woff2" });`,
-    ];
-    expect(runtimeOwner(statics)).toBe(false);
-    expect(runtimeOwner([...statics, `const mono = Inter!({ subsets: ["latin"] });`])).toBe(true);
-    expect(runtimeOwner([...statics, `const mono = Inter({ subsets: [subset] });`])).toBe(true);
-    expect(runtimeOwner([...statics, `export default localFont({ src: "./b.woff2" });`])).toBe(
-      true,
-    );
-    expect(
-      runtimeOwner([
-        ...statics,
-        `import { Roboto } from "next/font/google.js";`,
-        `const roboto = Roboto({ subsets: ["latin"] });`,
-      ]),
-    ).toBe(true);
-    expect(
-      runtimeOwner([
-        ...statics,
-        `import other from "next/font/local.js";`,
-        `const other2 = other({ src: "./c.woff2" });`,
-      ]),
-    ).toBe(true);
-    // `vinext:google-fonts` rewrites `fonts.Inter(...)` but not a computed
-    // member of the proxy, which the runtime loads.
-    const proxy = [`import * as fonts from "next/font/google";`];
-    expect(runtimeOwner([...statics, ...proxy, `const a = fonts.Inter({});`])).toBe(false);
-    expect(runtimeOwner([...statics, ...proxy, `const a = fonts["Roboto"]({});`])).toBe(true);
-    expect(runtimeOwner([...statics, ...proxy, "const a = fonts[`Roboto`]();"])).toBe(true);
-    expect(runtimeOwner([...statics, ...proxy, `const a = fonts[name]({});`])).toBe(true);
-    expect(runtimeOwner([...statics, ...proxy, `const s = fonts["getSSRFontStyles"]();`])).toBe(
-      false,
-    );
-    // `vinext:google-fonts` keeps parentheses, and leaves a parenthesized
-    // callee or options to the runtime; `vinext:local-fonts` reads through them.
-    expect(runtimeOwner([...statics, `const a = (Inter)({ variable: "--a" });`])).toBe(true);
-    expect(runtimeOwner([...statics, `const a = Inter(({ variable: "--a" }));`])).toBe(true);
-    expect(runtimeOwner([...statics, `const a = (fonts.Inter)({});`, ...proxy])).toBe(true);
-    expect(runtimeOwner([...statics, `const a = (fonts).Inter({});`, ...proxy])).toBe(true);
-    expect(runtimeOwner([...statics, `const a = (fonts)["Inter"]();`, ...proxy])).toBe(true);
-    expect(runtimeOwner([...statics, `const a = (localFont)(({ src: "./a.woff2" }));`])).toBe(
-      false,
-    );
-  });
-
-  it("passes the key to parenthesized loader calls", () => {
-    const transform = getFontOwnerTransform("/project");
-    const code = [
-      `import { Inter } from "next/font/google";`,
-      `import localFont from "next/font/local";`,
-      `const a = (Inter)({ variable: "--a" });`,
-      `const b = Inter(({ variable: "--b" }));`,
-      `const c = (localFont)(({ src: "./c.woff2" }));`,
-      `import * as fonts from "next/font/google";`,
-      `import * as local from "next/font/local";`,
-      `const d = (fonts).Roboto({ variable: "--d" });`,
-      `const e = (fonts)["Roboto_Mono"]();`,
-      `const f = (local).default({ src: "./f.woff2" });`,
-    ].join("\n");
-    const result = transform(code, "/project/app/layout.tsx");
-    const owner = `_vinextOwner: "app/layout.tsx", `;
-    expect(result.code).toContain(`const a = (Inter)({${owner} variable: "--a" });`);
-    expect(result.code).toContain(`const b = Inter(({${owner} variable: "--b" }));`);
-    expect(result.code).toContain(`const c = (localFont)(({${owner} src: "./c.woff2" }));`);
-    expect(result.code).toContain(`const d = (fonts).Roboto({${owner} variable: "--d" });`);
-    expect(result.code).toContain(
-      `const e = (fonts)["Roboto_Mono"](({ _vinextOwner: "app/layout.tsx" }));`,
-    );
-    expect(result.code).toContain(`const f = (local).default({${owner} src: "./f.woff2" });`);
-  });
-
-  // The runtime loads a computed member of the proxy like `fonts.Roboto`, so
-  // its call carries the owner too, or its CSS reaches every route.
-  it("passes the key to computed calls on a Google proxy", () => {
-    const transform = getFontOwnerTransform("/project");
-    const code = [
-      `import * as fonts from "next/font/google";`,
-      `import googleFonts from "next/font/google";`,
-      `import * as local from "next/font/local";`,
-      `const a = fonts["Roboto"]({ subsets: ["latin"] });`,
-      "const b = googleFonts[`Roboto_Mono`]();",
-      `const c = fonts[name]({ weight: "400" });`,
-      `const d = fonts[name]();`,
-      `const e = local["default"]({ src: "./e.woff2" });`,
-      `const f = fonts["getSSRFontStyles"]();`,
-    ].join("\n");
-    const result = transform(code, "/project/app/layout.tsx");
-    const owner = `_vinextOwner: "app/layout.tsx", `;
-    expect(result.code).toContain(`const a = fonts["Roboto"]({${owner} subsets: ["latin"] });`);
-    expect(result.code).toContain(
-      'const b = googleFonts[`Roboto_Mono`](({ _vinextOwner: "app/layout.tsx" }));',
-    );
-    expect(result.code).toContain(`const c = fonts[name]({${owner} weight: "400" });`);
-    // A dynamic key may name a utility, whose parameter is not options.
-    expect(result.code).toContain(`const d = fonts[name]();`);
-    expect(result.code).toContain(`const e = local["default"]({${owner} src: "./e.woff2" });`);
-    expect(result.code).toContain(`const f = fonts["getSSRFontStyles"]();`);
   });
 
   it("passes the key to loader calls in every script module extension", () => {

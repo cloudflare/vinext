@@ -93,14 +93,6 @@ export function canUseFontCssModule(
   );
 }
 
-/**
- * The key of an owner in `FontCssOptions.runtimeOwners`: its file in one
- * environment, which transforms it on its own.
- */
-export function fontCssRuntimeKey(environmentName: string | undefined, ownerFile: string): string {
-  return `${environmentName ?? ""}\0${ownerFile}`;
-}
-
 /** The owner file a module id stands for. */
 export function fontCssOwnerFile(id: string): string {
   return toSlash(stripViteModuleQuery(id));
