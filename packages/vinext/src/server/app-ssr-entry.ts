@@ -109,9 +109,27 @@ import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigati
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
-import { setPagesClientAssets, type PagesClientAssets } from "./pages-client-assets.js";
+import {
+  getSubresourceIntegrity,
+  setPagesClientAssets,
+  type PagesClientAssets,
+} from "./pages-client-assets.js";
 
 setPagesClientAssets(pagesClientAssets as PagesClientAssets);
+
+/**
+ * The `integrity` of a framework script this render names, from the build's
+ * `experimental.sri` hashes. Next.js adds it to the scripts it names itself
+ * (required-scripts.tsx), never to chunks the Flight client loads.
+ */
+function scriptIntegrity(url: string): string | undefined {
+  return getSubresourceIntegrity(pagesClientAssets as PagesClientAssets, url);
+}
+
+function createIntegrityAttribute(url: string): string {
+  const integrity = scriptIntegrity(url);
+  return integrity === undefined ? "" : ` integrity="${escapeHtmlAttr(integrity)}"`;
+}
 
 /**
  * `@types/react-dom` does not yet type `maxHeadersLength` (it pairs with the
@@ -194,7 +212,7 @@ function buildBootstrapModuleScript(
   return (
     `<script type="module"${createNonceAttribute(nonce)} src="` +
     escapeHtmlAttr(bootstrapModuleUrl) +
-    `"${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
+    `"${createIntegrityAttribute(bootstrapModuleUrl)}${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
   );
 }
 
@@ -345,7 +363,7 @@ function extractBootstrapModuleUrl(bootstrapScriptContent?: string): string | un
 
 function buildModulePreloadHtml(bootstrapModuleUrl?: string, nonce?: string): string {
   if (!bootstrapModuleUrl) return "";
-  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}" crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
+  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}"${createIntegrityAttribute(bootstrapModuleUrl)} crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
 }
 
 function buildHeadInjectionHtml(
@@ -626,6 +644,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(moduleUrl),
               nonce: options?.scriptNonce,
             } as PreinitModuleOptions);
           }
@@ -637,6 +656,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(moduleUrl),
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -650,6 +670,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(pagesClientAssets.appRouteManifestModule),
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -804,7 +825,13 @@ export async function handleSsr(
           //    `<script type="module" src=…>` tag, so nonce-based CSP
           //    (`script-src 'nonce-…' 'strict-dynamic'`) keeps working.
           bootstrapModules: bootstrapModuleUrl
-            ? [{ src: bootstrapModuleUrl, crossOrigin: assetCrossOrigin }]
+            ? [
+                {
+                  src: bootstrapModuleUrl,
+                  crossOrigin: assetCrossOrigin,
+                  integrity: scriptIntegrity(bootstrapModuleUrl),
+                },
+              ]
             : undefined,
           formState: options?.formState ?? null,
           nonce: options?.scriptNonce,

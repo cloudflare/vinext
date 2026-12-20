@@ -10314,6 +10314,7 @@ export const loadServerActionClient = ${
               assetBase: envConfig.base ?? "/",
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
+              sriAlgorithm: hasAppDir ? nextConfig.subresourceIntegrityAlgorithm : undefined,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;
@@ -10339,6 +10340,7 @@ export const loadServerActionClient = ${
               dynamicPreloads: runtimeMetadata.dynamicPreloads ?? undefined,
               crossOrigin: nextConfig.crossOrigin ?? "",
               clientBuildFiles: clientBuildFiles.length > 0 ? clientBuildFiles : undefined,
+              subresourceIntegrity: runtimeMetadata.subresourceIntegrity,
             });
           }
 

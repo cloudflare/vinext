@@ -565,6 +565,20 @@ describe("analyzeConfig", () => {
     expect(items.find((i) => i.name === "experimental.serverActions")?.status).toBe("supported");
   });
 
+  it("detects experimental.sri as supported", () => {
+    writeFile(
+      "next.config.mjs",
+      `export default {
+        experimental: {
+          sri: { algorithm: "sha384" },
+        },
+      };`,
+    );
+
+    const items = analyzeConfig(tmpDir);
+    expect(items.find((i) => i.name === "experimental.sri")?.status).toBe("supported");
+  });
+
   it("detects experimental.prefetchInlining as partial", () => {
     writeFile(
       "next.config.mjs",
