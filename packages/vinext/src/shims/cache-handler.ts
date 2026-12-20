@@ -365,9 +365,10 @@ export function cacheHandlerRevalidationCount(handler: CacheHandler): number | u
 
 /**
  * Whether a built-in `handler` still holds `value` under `key` as a fresh
- * entry, counting only the tag revalidations it applied after the fill that
- * stored it began (after `since`, from `cacheHandlerRevalidationCount`). Those
- * before are ordered before the fill, even when the clock gave them its date.
+ * entry, counting the tag revalidations it applied after the fill that stored
+ * it began (after `since`, from `cacheHandlerRevalidationCount`). Those before
+ * are ordered before the fill, even when the clock gave them its date; only a
+ * future `expire` one of them set still applies, once it passes.
  * `false` for a built-in handler that keeps nothing (the no-op handler, its
  * memory handler sized zero), or a memory handler that dropped, evicted,
  * expired or invalidated it. `undefined` for a handler an app supplied (a
@@ -445,8 +446,8 @@ export class MemoryCacheHandler implements CacheHandler {
 
   /**
    * See `holdsCacheEntry`. Like `readEntry`, but a tag revalidated before
-   * `since` doesn't count, and an entry `readEntry` would serve stale or not at
-   * all isn't held, so the read goes through `get()`. Doesn't count as a read
+   * `since` counts only through a future `expire` that has since passed, and an
+   * entry `readEntry` would serve stale or not at all isn't held, so the read goes through `get()`. Doesn't count as a read
    * for eviction.
    */
   [HOLDS_ENTRY](
@@ -464,9 +465,17 @@ export class MemoryCacheHandler implements CacheHandler {
     ) {
       return false;
     }
+    // A revalidation ordered before the fill is exempt only where the clock gave
+    // it the fill's date: an immediate expiry dated `lastModified` (the inclusive
+    // tie). A profiled one's future `expire` still takes effect once it passes,
+    // with Next.js's strict `expiredAt > timestamp` (`areTagsExpired` in
+    // tags-manifest.external.ts).
     const isInvalidatedSince = (tag: string) =>
-      (this.tagRevalidationOrder.get(tag) ?? 0) > since &&
-      (this.isTagExpired(tag, entry.lastModified, now) || this.isTagStale(tag, entry.lastModified));
+      (this.tagRevalidationOrder.get(tag) ?? 0) > since
+        ? this.isTagExpired(tag, entry.lastModified, now) ||
+          this.isTagStale(tag, entry.lastModified)
+        : this.isTagExpired(tag, entry.lastModified, now) &&
+          this.tagsManifest.get(tag)?.expired !== entry.lastModified;
     return !entry.tags.some(isInvalidatedSince) && !softTags.some(isInvalidatedSince);
   }
 

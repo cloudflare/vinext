@@ -34,6 +34,7 @@ import {
   cacheLife,
   cacheTag,
   revalidatePath,
+  revalidateTag,
   updateTag,
 } from "../packages/vinext/src/shims/cache.js";
 import { setCurrentFetchSoftTags } from "../packages/vinext/src/shims/fetch-cache.js";
@@ -255,6 +256,33 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     });
 
     expect(reads).toEqual(["expiring-1", "expiring-2"]);
+    expect(runs).toBe(2);
+  });
+
+  // Next.js's `areTagsExpired` (tags-manifest.external.ts) expires an entry once
+  // a profiled revalidation's `expire` passes, entries filled after it included.
+  it("keeps no fill past the expire time of a profiled revalidation before it", async () => {
+    useBuiltInMemoryHandler();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheTag("profiled-memory-tag");
+        return `profiled-${++runs}`;
+      },
+      "test:pending-revalidated-tags:profiled-memory",
+      "remote",
+    );
+
+    const reads = await inServerAction(async () => {
+      revalidateTag("profiled-memory-tag", { expire: 1 });
+      // On a frozen clock, the fill is dated with the revalidation.
+      const first = await cached();
+      const second = await cached();
+      tick(1_500);
+      return [first, second, await cached()];
+    });
+
+    expect(reads).toEqual(["profiled-1", "profiled-1", "profiled-2"]);
     expect(runs).toBe(2);
   });
 
