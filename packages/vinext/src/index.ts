@@ -2730,32 +2730,34 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
   };
+  let babelPageRouteFilesCache: {
+    routes: Awaited<ReturnType<typeof pagesRouter>>;
+    files: ReadonlySet<string>;
+  } | null = null;
   const babelConfigPlugin = createBabelConfigPlugin({
     getNextConfig: () => nextConfig,
     vinextRuntimeDir: __dirname,
-    // Module ids are real paths: compare them with the canonical
-    // directories, as the route transforms do, so a symlinked pages/ or
-    // app/ is recognised.
+    // Only the route files route discovery found, which are what vinext reads
+    // exports and segment configs from: not pages/api, _app or _document, nor
+    // a page-named module in a private app/ folder. Module ids are real paths,
+    // so compare canonical paths, which also matches a symlinked file whose
+    // target is outside pages/ or app/.
     isRouteFile: async (file) => {
       const canonicalFile = canonicalizePageTransformPath(file);
-      if (
-        (hasPagesDir &&
-          isPathInside(canonicalPagesDir, canonicalFile) &&
-          fileMatcher.isPageFile(canonicalFile)) ||
-        (canonicalMiddlewarePath !== null && canonicalMiddlewarePath === canonicalFile)
-      ) {
+      if (canonicalMiddlewarePath !== null && canonicalMiddlewarePath === canonicalFile) {
         return true;
       }
-      // Only the segment files route discovery found: a module named like
-      // one in a private folder (`app/_components/page.js`) isn't a route.
-      return (
-        hasAppDir &&
-        isPathInside(canonicalAppDir, canonicalFile) &&
-        (fileMatcher.isAppRouterPage(canonicalFile) ||
-          fileMatcher.isAppLayoutFile(canonicalFile) ||
-          fileMatcher.isAppDefaultFile(canonicalFile)) &&
-        (await getAppSegmentConfigFiles()).has(canonicalFile)
-      );
+      if (hasPagesDir) {
+        const routes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
+        if (babelPageRouteFilesCache?.routes !== routes) {
+          babelPageRouteFilesCache = {
+            routes,
+            files: new Set(routes.map((route) => canonicalizePageTransformPath(route.filePath))),
+          };
+        }
+        if (babelPageRouteFilesCache.files.has(canonicalFile)) return true;
+      }
+      return hasAppDir && (await getAppSegmentConfigFiles()).has(canonicalFile);
     },
   });
   // Next.js statically checks the `prefetch` route segment config of App

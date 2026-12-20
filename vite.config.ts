@@ -45,9 +45,11 @@ export default defineConfig({
       // Flow syntax, which only the fixture's Babel config can parse.
       "tests/fixtures/app-babel-flow-private/app/_components/page.js",
       "tests/fixtures/pages-babel-flow/lib/mycomponent.js",
+      "tests/fixtures/pages-babel-flow/pages/api/flow.js",
       "tests/fixtures/pages-babel-flow/linked/flow-linked-lib/index.js",
       "tests/fixtures/pages-babel-flow-route/pages/index.js",
       "tests/fixtures/pages-babel-flow-linked-route/real-pages/index.js",
+      "tests/fixtures/pages-babel-flow-linked-file/real/index.js",
       // Keep escaped identifiers that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
       "tests/fixtures/app-prefetch-segment-config-invalid/app/escaped-identifier/**",

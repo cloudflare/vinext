@@ -42,6 +42,10 @@ const APP_SEGMENT_CONFIG_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/app-babel-segment-config",
 );
+const LINKED_FLOW_FILE_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-babel-flow-linked-file",
+);
 const LINKED_FLOW_ROUTE_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/pages-babel-flow-linked-route",
@@ -74,6 +78,11 @@ describe("project Babel config", () => {
       expect(client?.code).not.toMatch(/\btype Props\b/);
 
       // A Flow-typed dependency in transpilePackages renders through SSR...
+      // An API route isn't read for its exports, so Babel compiles its Flow.
+      const api = await fetch(`${baseUrl}/api/flow`);
+      expect(api.status).toBe(200);
+      expect(await api.json()).toEqual({ ok: true });
+
       const transpiled = await fetchHtml(baseUrl, "/transpiled");
       expect(transpiled.res.status).toBe(200);
       expect(transpiled.html).toContain('<div id="text">Transpiled Babel</div>');
@@ -122,6 +131,13 @@ describe("project Babel config", () => {
     // pages/ links to real-pages/, and Rolldown transforms the real path.
     await expect(buildPagesFixture(LINKED_FLOW_ROUTE_FIXTURE)).rejects.toThrow(
       /Can't read the exports of real-pages\/index\.js: it uses syntax that only your Babel config can parse/,
+    );
+  }, 120_000);
+
+  it("stops the build for such a page linked in from outside pages/", async () => {
+    // pages/index.js links to real/index.js, and Rolldown transforms the real path.
+    await expect(buildPagesFixture(LINKED_FLOW_FILE_FIXTURE)).rejects.toThrow(
+      /Can't read the exports of real\/index\.js: it uses syntax that only your Babel config can parse/,
     );
   }, 120_000);
 
@@ -474,7 +490,7 @@ describe("project Babel config", () => {
     });
     const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
     expect(() => configResolved({ root: FIXTURE } as ResolvedConfig)).toThrow(
-      /Found a Babel config at \.babelrc, but @babel\/core is not installed\.[\s\S]*add -D @babel\/core[\s\S]*experimental\.turbopackUseBuiltinBabel: false/,
+      /Found a Babel config at \.babelrc, but @babel\/core is not installed\.[\s\S]*add -D "@babel\/core@\^7\.11\.0"[\s\S]*experimental\.turbopackUseBuiltinBabel: false/,
     );
   });
 

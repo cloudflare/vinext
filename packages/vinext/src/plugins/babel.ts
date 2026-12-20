@@ -353,7 +353,7 @@ export function createBabelConfigPlugin(
       throw new Error(
         `[vinext] Found a Babel config at ${path.basename(found)}, but @babel/core is not installed.\n` +
           `Next.js runs this config over your app's files. To do the same, run: ` +
-          `${detectPackageManager(root)} @babel/core\n` +
+          `${detectPackageManager(root)} "@babel/core@^7.11.0"\n` +
           "To build without it, set `experimental.turbopackUseBuiltinBabel: false` in your next.config.",
       );
     }
