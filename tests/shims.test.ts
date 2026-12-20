@@ -10712,6 +10712,57 @@ describe('"use cache" runtime', () => {
     });
   });
 
+  // The middle cache hands its tags to its parent before the nested-dynamic
+  // check fails it; an outer cache that joins that failure gets them too.
+  it("gives an outer cache that joins a fill failing the nested-dynamic check its tags (prerender)", async () => {
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife, cacheTag } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { getCollectedFetchTags } = await import("../packages/vinext/src/shims/fetch-cache.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const innerCached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 0 });
+        return "inner";
+      }, "test:nested-shared-validation-tags-inner");
+      const middleCached = registerCachedFunction(async () => {
+        cacheTag("shared-middle-tag");
+        await gate;
+        return innerCached();
+      }, "test:nested-shared-validation-tags-middle");
+      // Explicit life: the outer cache keeps its fallback instead of failing.
+      const outerCached = registerCachedFunction(async (caller: string) => {
+        cacheLife({ revalidate: 60, expire: 3600 });
+        try {
+          return await middleCached();
+        } catch {
+          return `fallback-${caller}`;
+        }
+      }, "test:nested-shared-validation-tags-outer");
+      const request = (caller: string) =>
+        runWithRequestContext(createRequestContext(), async () => ({
+          value: await outerCached(caller),
+          tags: getCollectedFetchTags(),
+        }));
+
+      const leader = request("leader");
+      const joiner = request("joiner");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+
+      await expect(Promise.all([leader, joiner])).resolves.toEqual([
+        { value: "fallback-leader", tags: ["shared-middle-tag"] },
+        { value: "fallback-joiner", tags: ["shared-middle-tag"] },
+      ]);
+    });
+  });
+
   it("does not throw outside prerender/dev even with a nested dynamic inner cache", async () => {
     // Verifies the prerender gate: in production runtime SSR (no
     // VINEXT_PRERENDER, NODE_ENV !== "development"), nesting a dynamic

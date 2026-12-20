@@ -912,6 +912,11 @@ type SharedCacheFillFailure = {
   cacheControl?: CacheControlMetadata;
   /** Whether the function itself rejected, which a short-stale render leaves out. */
   rejected: boolean;
+  /**
+   * The tags and root params the leader handed its enclosing cache before a
+   * check after its function settled failed it.
+   */
+  parentContribution?: { tags: readonly string[]; readRootParamNames?: ReadonlySet<string> };
 };
 
 const _PENDING_CACHE_FILLS_KEY = Symbol.for("vinext.cacheRuntime.pendingCacheFills");
@@ -1339,7 +1344,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           // (`runCachedFunctionWithContext`, `excludeUnprefetchableRejection`),
           // with the claim a hit makes, nested-dynamic marker included. Only a
           // rejection of the function itself is left out of a short-stale render.
-          const { cacheControl, rejected } = rejection.metadata;
+          const { cacheControl, rejected, parentContribution } = rejection.metadata;
+          const parentCtx = cacheContextStorage.getStore();
+          if (parentContribution && parentCtx) {
+            for (const tag of parentContribution.tags) {
+              if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+            }
+            propagateRootParamNamesToParent(parentContribution.readRootParamNames);
+          }
           if (cacheControl) {
             if (!(excludesShortStale && isOmittedFromRender(cacheControl.stale))) {
               recordRequestScopedCacheControl(cacheControl);
@@ -1458,6 +1470,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           let rejected = false;
           let settledCacheControl: CacheControlMetadata | undefined;
           let settledRootParamNames: ReadonlySet<string> | undefined;
+          let settledContext: CacheContext | undefined;
           const running = runCachedFunctionWithContext(
             callFn,
             callArgs,
@@ -1469,6 +1482,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             },
             devPrivateRequest ?? undefined,
             (life, settledCtx) => {
+              settledContext = settledCtx;
               // Like Next.js, whose failed entry keeps the root params it read,
               // a joiner selects its key from them before it fails.
               settledRootParamNames =
@@ -1495,6 +1509,17 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                     : cacheKey,
                 cacheControl: settledCacheControl,
                 rejected,
+                // `runCachedFunctionWithContext` hands a resolved function's tags
+                // and root params to the enclosing cache after the invalid
+                // dynamic usage check, before the nested-dynamic check.
+                ...(!rejected && settledContext && error !== settledContext.invalidDynamicUsageError
+                  ? {
+                      parentContribution: {
+                        tags: [...settledContext.tags],
+                        readRootParamNames: settledContext.readRootParamNames,
+                      },
+                    }
+                  : {}),
               }),
             );
           }
