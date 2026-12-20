@@ -1486,7 +1486,8 @@ describe("middleware on a loopback host", () => {
 
   // Next.js's adapter does all of its redirect Location normalization inside
   // `if (!skipProxyUrlNormalize)`, so `trailingSlash` does not re-slash a kept
-  // Location. A data request's soft redirect is still formatted by NextURL.
+  // Location. A data request's soft redirect is formatted by NextURL, which
+  // keeps the destination's own slash.
   it("leaves a kept Location's trailing slash alone under skipProxyUrlNormalize", async () => {
     const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
     const redirectTo = (target: string, isDataRequest = false) =>
@@ -1506,7 +1507,7 @@ describe("middleware on a loopback host", () => {
     expect(kept.response?.headers.get("Location")).toBe("http://127.0.0.1:39063/target");
 
     const data = await redirectTo("/target", true);
-    expect(data.response?.headers.get("x-nextjs-redirect")).toBe("/target/");
+    expect(data.response?.headers.get("x-nextjs-redirect")).toBe("/target");
   });
 
   // The host the request was made to still picks the i18n domain, as the

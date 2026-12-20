@@ -28,7 +28,7 @@ import {
 } from "./unified-request-context.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
-import { parseLocalhostURL } from "../utils/localhost-url.js";
+import { isLocalhostHostname, parseLocalhostURL } from "../utils/localhost-url.js";
 import { trustProxy } from "../server/proxy-trust.js";
 
 /** @deprecated Import ImageResponse from `next/og` instead. */
@@ -261,10 +261,16 @@ export class NextRequest extends Request {
           })),
         }
       : undefined;
+    // NextURL reports a loopback hostname as `localhost`. Next.js hands it the
+    // request's headers, so a Host header still names the host the request
+    // was made to; elsewhere the URL host decides, as before.
+    const hostHeader =
+      requestHost ??
+      (isLocalhostHostname(url.hostname) ? (this.headers.get("host") ?? undefined) : undefined);
     const urlConfig: NextURLConfig | undefined = _nextConfig
       ? {
           basePath: _nextConfig.basePath,
-          headers: requestHost === undefined ? undefined : { host: requestHost },
+          headers: hostHeader === undefined ? undefined : { host: hostHeader },
           nextConfig: {
             i18n,
             trailingSlash: _nextConfig.trailingSlash,
