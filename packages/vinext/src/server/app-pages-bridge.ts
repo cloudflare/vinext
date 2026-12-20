@@ -139,6 +139,7 @@ type RenderPagesFallbackOptions = {
 function applyPagesMiddlewareContext(
   response: Response,
   middlewareContext: AppMiddlewareContext,
+  isDataRequest: boolean,
 ): Response {
   if (!middlewareContext.headers && middlewareContext.status === null) {
     return response;
@@ -160,7 +161,11 @@ function applyPagesMiddlewareContext(
     }
   }
 
-  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined);
+  // A page data response with a bodyless status (getServerSideProps set it)
+  // keeps its JSON Content-Type, as in the Pages request pipeline and Next.js.
+  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined, {
+    keepOwnBodylessContentType: isDataRequest,
+  });
 }
 
 /**
@@ -411,7 +416,7 @@ export async function renderPagesFallback(
       if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
     }
     const response = applyDraftModeCookie(
-      applyPagesMiddlewareContext(pagesRes, middlewareContext),
+      applyPagesMiddlewareContext(pagesRes, middlewareContext, isDataRequest),
       getDraftModeCookieHeader(),
     );
     return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;
