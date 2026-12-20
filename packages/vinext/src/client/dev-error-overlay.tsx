@@ -136,8 +136,11 @@ export function installDevErrorOverlay(): void {
     // `error === null`.
     if (!err) return;
     if (isNavigationSignalError(err)) return;
+    // Any logged error-like value (isError) is tied to its Console Error,
+    // not only a same-realm Error.
+    if (isShownAsConsoleError(err)) return;
     if (err instanceof Error) {
-      if (alreadyReported(err) || isShownAsConsoleError(err)) return;
+      if (alreadyReported(err)) return;
       reportDevError(err, { source: "window-error" });
     } else {
       reportDevError(event.message ? new Error(event.message) : err, { source: "window-error" });
@@ -147,8 +150,9 @@ export function installDevErrorOverlay(): void {
   window.addEventListener("unhandledrejection", (event: PromiseRejectionEvent) => {
     const reason = event.reason;
     if (isNavigationSignalError(reason)) return;
+    if (isShownAsConsoleError(reason)) return;
     if (reason instanceof Error) {
-      if (alreadyReported(reason) || isShownAsConsoleError(reason)) return;
+      if (alreadyReported(reason)) return;
       reportDevError(reason, { source: "unhandledrejection" });
     } else {
       reportDevError(new Error(String(reason)), { source: "unhandledrejection" });

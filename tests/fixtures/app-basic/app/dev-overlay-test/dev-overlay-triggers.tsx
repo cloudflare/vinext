@@ -80,6 +80,20 @@ export function DevOverlayTriggers() {
         Trigger two console errors from one call site, then throw the second
       </button>
       <button
+        data-testid="trigger-console-error-like-then-reject"
+        onClick={() => {
+          // An error-like value that isn't an Error instance (as from another
+          // realm): logged, then rejected, it stays one Console Error.
+          const errorLike = { name: "Error", message: "error-like logged then rejected" };
+          console.error(errorLike);
+          setTimeout(() => {
+            void Promise.reject(errorLike);
+          }, 0);
+        }}
+      >
+        Trigger console error with an error-like value, then reject it
+      </button>
+      <button
         data-testid="trigger-console-error-same-object"
         onClick={() => {
           console.error(loggedAgainError);

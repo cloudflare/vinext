@@ -435,6 +435,23 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
 
+  test("keeps a logged error-like value that is then rejected as one Console Error", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-like-then-reject");
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "error-like logged then rejected",
+    );
+    // Let the rejection from the timer land before counting entries.
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+  });
+
   test("keeps an Error logged and then thrown in the same render as one Console Error", async ({
     page,
   }) => {
