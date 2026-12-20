@@ -496,6 +496,13 @@ export type NextConfig = {
     /** Enables hard-navigation recovery when App Router navigation rendering fails. */
     appNavFailHandling?: boolean;
     /**
+     * Give a layout a `children` slot only when an ordinary branch below it
+     * reaches a page or default (default `true`). `false` restores the legacy
+     * synthetic `children` slot on every layout with parallel slots, which
+     * renders not-found where nothing fills it, and loose route matching.
+     */
+    explicitParallelRouteChildren?: boolean;
+    /**
      * Enables the experimental App Router gesture transition API:
      * `useRouter().experimental_gesturePush()`.
      */
@@ -597,6 +604,13 @@ export type ResolvedNextConfig = {
    * `deprecated.looseRouteMatching` is `true`, as in Next.js.
    */
   strictRouteMatching: boolean;
+  /**
+   * Next.js `experimental.explicitParallelRouteChildren` (default `true`).
+   * When `false`, every layout with parallel slots has a `children` slot,
+   * filled with a built-in default that calls notFound() where no page or
+   * default matches, and strict route matching is off.
+   */
+  explicitParallelRouteChildren: boolean;
   resolveExtensions: string[] | null;
   serverResolveExtensions: string[] | null;
   instrumentationClientInject: string[];
@@ -2132,6 +2146,7 @@ export async function resolveNextConfig(
       output: "",
       pageExtensions: normalizePageExtensions(),
       strictRouteMatching: true,
+      explicitParallelRouteChildren: true,
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
@@ -2378,6 +2393,7 @@ export async function resolveNextConfig(
   const inlineCss = experimental?.inlineCss === true;
   const nextScriptWorkers = Boolean(experimental?.nextScriptWorkers);
   const globalNotFound = experimental?.globalNotFound === true;
+  const explicitParallelRouteChildren = experimental?.explicitParallelRouteChildren !== false;
   const prefetchInlining = normalizePrefetchInliningConfig(experimental?.prefetchInlining);
 
   // Validate experimental.appShells co-flags. Next.js requires all of the
@@ -2587,8 +2603,12 @@ export async function resolveNextConfig(
     output: output === "export" || output === "standalone" ? output : "",
     pageExtensions,
     // Next.js sets experimental.strictRouteMatching to
-    // !deprecated.looseRouteMatching (packages/next/src/server/config.ts).
-    strictRouteMatching: readOptionalRecord(config.deprecated)?.looseRouteMatching !== true,
+    // !deprecated.looseRouteMatching, and turns it off when the legacy
+    // implicit children slot is restored (packages/next/src/server/config.ts).
+    strictRouteMatching:
+      explicitParallelRouteChildren &&
+      readOptionalRecord(config.deprecated)?.looseRouteMatching !== true,
+    explicitParallelRouteChildren,
     resolveExtensions: resolveExtensions ?? webpackProbe.resolveExtensions,
     serverResolveExtensions: resolveExtensions ?? webpackProbe.serverResolveExtensions,
     instrumentationClientInject: Array.isArray(config.instrumentationClientInject)

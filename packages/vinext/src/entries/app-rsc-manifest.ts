@@ -10,6 +10,7 @@ import {
   findSlotPageDirectorySegments,
   findSlotPageTreePosition,
 } from "../routing/app-route-graph.js";
+import { resolveRuntimeEntryModule } from "./runtime-entry-module.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
@@ -487,7 +488,12 @@ ${interceptEntries.join(",\n")}
     const errorLoaders = lazyLoaderArray(errorPaths, imports);
     // Page and route handler are always lazy-loaded; hydrated onto route.page /
     // route.routeHandler by ensureAppRouteModulesLoaded before any read.
-    const loadPageField = route.pagePath ? imports.getLazyLoaderVar(route.pagePath) : "null";
+    const pageModulePath =
+      route.pagePath ??
+      (route.usesBuiltinChildrenDefault
+        ? resolveRuntimeEntryModule("parallel-route-default")
+        : null);
+    const loadPageField = pageModulePath ? imports.getLazyLoaderVar(pageModulePath) : "null";
     const loadRouteHandlerField = route.routePath
       ? imports.getLazyLoaderVar(route.routePath)
       : "null";

@@ -40,6 +40,7 @@ let cachedGraph: AppRouteGraph | null = null;
 let cachedAppDir: string | null = null;
 let cachedPageExtensionsKey: string | null = null;
 let cachedStrictRouteMatching: boolean | null = null;
+let cachedExplicitParallelRouteChildren: boolean | null = null;
 let cacheGeneration = 0;
 
 export function invalidateAppRouteCache(): void {
@@ -48,6 +49,7 @@ export function invalidateAppRouteCache(): void {
   cachedAppDir = null;
   cachedPageExtensionsKey = null;
   cachedStrictRouteMatching = null;
+  cachedExplicitParallelRouteChildren = null;
 }
 
 /**
@@ -66,18 +68,23 @@ export async function appRouteGraph(
   matcher ??= createValidFileMatcher(pageExtensions);
   const pageExtensionsKey = JSON.stringify(matcher.extensions);
   const strictRouteMatching = options.strictRouteMatching ?? true;
+  const explicitParallelRouteChildren = options.explicitParallelRouteChildren ?? true;
   while (true) {
     if (
       cachedGraph &&
       cachedAppDir === appDir &&
       cachedPageExtensionsKey === pageExtensionsKey &&
-      cachedStrictRouteMatching === strictRouteMatching
+      cachedStrictRouteMatching === strictRouteMatching &&
+      cachedExplicitParallelRouteChildren === explicitParallelRouteChildren
     ) {
       return cachedGraph;
     }
 
     const scanGeneration = cacheGeneration;
-    const graph = await buildAppRouteGraph(appDir, matcher, { strictRouteMatching });
+    const graph = await buildAppRouteGraph(appDir, matcher, {
+      strictRouteMatching,
+      explicitParallelRouteChildren,
+    });
     // A watcher may invalidate while the async filesystem scan is still in
     // flight. Retry instead of returning or caching that obsolete snapshot.
     // Watcher invalidations arrive in finite bursts, so intentionally wait for
@@ -88,6 +95,7 @@ export async function appRouteGraph(
     cachedAppDir = appDir;
     cachedPageExtensionsKey = pageExtensionsKey;
     cachedStrictRouteMatching = strictRouteMatching;
+    cachedExplicitParallelRouteChildren = explicitParallelRouteChildren;
     return graph;
   }
 }

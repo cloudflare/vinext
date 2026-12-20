@@ -185,6 +185,12 @@ export type AppRoute = {
   pagePath: string | null;
   /** Absolute file path to the route handler (route.ts) */
   routePath: string | null;
+  /**
+   * The route has no page of its own, and with the legacy
+   * `experimental.explicitParallelRouteChildren: false` its children slot
+   * renders Next.js's built-in parallel route default, which calls notFound().
+   */
+  usesBuiltinChildrenDefault?: true;
   /** Ordered list of layout files from root to leaf */
   layouts: string[];
   /** Ordered list of all discovered template files from root to leaf (not necessarily aligned 1:1 with layouts) */
@@ -1008,6 +1014,12 @@ export type AppRouteGraphOptions = {
    * `deprecated.looseRouteMatching` (see `ResolvedNextConfig`).
    */
   strictRouteMatching?: boolean;
+  /**
+   * Next.js `experimental.explicitParallelRouteChildren` (default `true`).
+   * `false` restores the legacy synthetic children slot on every layout with
+   * parallel slots, and turns strict route matching off.
+   */
+  explicitParallelRouteChildren?: boolean;
 };
 
 /**
@@ -1157,7 +1169,19 @@ export async function buildAppRouteGraph(
   ];
   validateRoutePatterns(interceptTargetPatterns);
 
-  if (options.strictRouteMatching ?? true) {
+  const explicitParallelRouteChildren = options.explicitParallelRouteChildren ?? true;
+  if (!explicitParallelRouteChildren) {
+    // A route without a page exists only through its named slots. The legacy
+    // children slot of its layout is still there, and nothing fills it, so it
+    // renders the built-in default (next-app-loader resolveParallelSegments).
+    for (const route of routes) {
+      if (!route.pagePath && !route.routePath && route.parallelSlots.length > 0) {
+        route.usesBuiltinChildrenDefault = true;
+      }
+    }
+  }
+
+  if (explicitParallelRouteChildren && (options.strictRouteMatching ?? true)) {
     await addSlotAppPaths(allAppPaths, [...routes, ...ghostParentRoutes], appDir, scanMatcher);
     const topology = collectParallelRouteTopology(allAppPaths, appDir, scanMatcher);
     for (let i = routes.length - 1; i >= 0; i--) {
