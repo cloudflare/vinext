@@ -1310,20 +1310,27 @@ export function createBuilder(config) {
     ]);
   });
 
-  it("rejects a static export whose Wrangler config still deploys a Worker", async () => {
-    writeStaticExportProject("wrangler");
-    writeFile(
-      "wrangler.jsonc",
-      '{"name":"static-export-app","main":"vinext/server/fetch-handler","assets":{"directory":"dist/client"}}\n',
-    );
-    const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+  it.each([
+    ["a deploy", false],
+    // A dry run validates the config the real deploy would reject.
+    ["a dry run", true],
+  ])(
+    "rejects a static export whose Wrangler config still deploys a Worker in %s",
+    async (_, dryRun) => {
+      writeStaticExportProject("wrangler");
+      writeFile(
+        "wrangler.jsonc",
+        '{"name":"static-export-app","main":"vinext/server/fetch-handler","assets":{"directory":"dist/client"}}\n',
+      );
+      const { deploy } = await import("../packages/cloudflare/src/deploy.js");
 
-    await expect(deploy({ root: tmpDir, skipBuild: true })).rejects.toThrow(
-      'wrangler.jsonc sets "main", but a static export deploys as static assets only',
-    );
-    expect(runPrerenderMock).not.toHaveBeenCalled();
-    expect(spawn).not.toHaveBeenCalled();
-  });
+      await expect(deploy({ root: tmpDir, skipBuild: true, dryRun })).rejects.toThrow(
+        'wrangler.jsonc sets "main", but a static export deploys as static assets only',
+      );
+      expect(runPrerenderMock).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    },
+  );
 
   it("rejects cache warming for a static export, which has no Worker", async () => {
     writeStaticExportProject("wrangler");

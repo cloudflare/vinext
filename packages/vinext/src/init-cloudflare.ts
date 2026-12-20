@@ -18,6 +18,8 @@ export type CloudflareProjectInfo = {
   hasMDX: boolean;
   /** The effective Next.js config sets `output: "export"`. */
   isStaticExport?: boolean;
+  /** Where a static export is written, relative to `root`. Defaults to `dist/client`. */
+  staticExportAssetsDirectory?: string;
 };
 
 const DEFAULT_CLOUDFLARE_INIT_OPTIONS: CloudflareInitOptions = {
@@ -57,6 +59,8 @@ export type CloudflarePlatformSetupContext = {
   existingViteConfigPath?: string;
   hasCssModules?: boolean;
   isStaticExport?: boolean;
+  /** Where a static export is written, relative to `root`. Defaults to `dist/client`. */
+  staticExportAssetsDirectory?: string;
   packageManager?: string;
   today?: string;
 };
@@ -217,12 +221,16 @@ function validateStaticExportViteConfig(context: CloudflarePlatformSetupContext)
  * writes the Vite config, which needs only the vinext plugin.
  */
 export function setupCloudflareStaticExportFiles(
-  context: Pick<CloudflarePlatformSetupContext, "root" | "existingViteConfigPath" | "today">,
+  context: Pick<
+    CloudflarePlatformSetupContext,
+    "root" | "existingViteConfigPath" | "staticExportAssetsDirectory" | "today"
+  >,
   cloudflare: CloudflareInitOptions,
 ): Pick<CloudflarePlatformSetupResult, "generatedPlatformFiles" | "nextSteps"> {
   const projectInfo = {
     ...detectCloudflareProject(context.root, cloudflare),
     isStaticExport: true,
+    staticExportAssetsDirectory: context.staticExportAssetsDirectory,
   };
   const generatedPlatformFiles: string[] = [];
   const nextSteps: string[] = [];
@@ -242,6 +250,7 @@ export function setupCloudflareStaticExportFiles(
       const updated = updateWranglerConfigForCloudflare(code, cloudflare, {
         root: context.root,
         isStaticExport: true,
+        staticExportAssetsDirectory: context.staticExportAssetsDirectory,
       });
       if (updated !== code) {
         fs.writeFileSync(wranglerPath, updated, "utf-8");
@@ -661,16 +670,19 @@ function workerEntryWarning(root: string): string[] {
  * Next.js gives a static export no server, so it deploys as static assets
  * only: no Worker entry and no bindings. A URL with no exported file gets the
  * exported 404 page, and the default html_handling serves `/about/` from
- * `about/index.html` for an export with `trailingSlash`.
+ * `about/index.html` for an export with `trailingSlash`. The directory is
+ * where the export is written, so `wrangler dev` serves it as deployed.
  */
-const STATIC_EXPORT_ASSETS = { directory: "dist/client", not_found_handling: "404-page" };
+function staticExportAssets(directory = "dist/client") {
+  return { directory, not_found_handling: "404-page" };
+}
 
 function generateStaticExportWranglerConfig(info: CloudflareProjectInfo, today: string): string {
   const config = {
     $schema: "node_modules/wrangler/config-schema.json",
     name: info.projectName,
     compatibility_date: today,
-    assets: STATIC_EXPORT_ASSETS,
+    assets: staticExportAssets(info.staticExportAssetsDirectory),
   };
   return `${JSON.stringify(config, null, 2)}\n`;
 }
@@ -1360,7 +1372,7 @@ export function generateResponseStoreWranglerConfig(appWranglerCode: string, roo
 export function updateWranglerConfigForCloudflare(
   code: string,
   options: CloudflareInitOptions,
-  context: { root?: string; isStaticExport?: boolean } = {},
+  context: { root?: string; isStaticExport?: boolean; staticExportAssetsDirectory?: string } = {},
 ): string {
   let parsed: unknown;
   try {
@@ -1377,7 +1389,9 @@ export function updateWranglerConfigForCloudflare(
       'The existing Wrangler config uses "pages_build_output_dir", which cannot be combined with the Worker "main" required by vinext. Remove "pages_build_output_dir" and rerun vinext init.',
     );
   }
-  if (context.isStaticExport) return updateWranglerConfigForStaticExport(code);
+  if (context.isStaticExport) {
+    return updateWranglerConfigForStaticExport(code, context.staticExportAssetsDirectory);
+  }
   let output = code;
   // Without `main` and `assets` the Cloudflare plugin builds the project as
   // assets-only: the build emits no `dist/server/wrangler.json`, and the deploy
@@ -1566,9 +1580,12 @@ export function updateWranglerConfigForCloudflare(
  * existing `main` or `assets` is the app's own, so it is kept; setup warns
  * about a `main`, which would deploy a Worker.
  */
-function updateWranglerConfigForStaticExport(code: string): string {
+function updateWranglerConfigForStaticExport(code: string, assetsDirectory?: string): string {
   if (findTopLevelJsonProperty(code, "assets")) return code;
-  const assets = JSON.stringify(STATIC_EXPORT_ASSETS, null, 2).replaceAll("\n", "\n  ");
+  const assets = JSON.stringify(staticExportAssets(assetsDirectory), null, 2).replaceAll(
+    "\n",
+    "\n  ",
+  );
   return appendTopLevelJsonProperty(code, `  "assets": ${assets}`);
 }
 

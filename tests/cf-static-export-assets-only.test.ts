@@ -29,6 +29,10 @@ const MIDDLEWARE_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/static-export-middleware",
 );
+const PAGES_API_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/static-export-pages-api",
+);
 // Provides wrangler, which runs the assets in workerd.
 const CLOUDFLARE_NODE_MODULES = path.resolve(
   import.meta.dirname,
@@ -199,6 +203,51 @@ describe("static export with middleware", () => {
             `A static export (output: "export") disables API routes and middleware: ${fileName} does not run.`,
           ),
         );
+      } finally {
+        warn.mockRestore();
+        await removeIsolatedFixture(root);
+      }
+    },
+    240_000,
+  );
+});
+
+// Next.js warns when its pages manifest has an API route (export/index.ts
+// `hasApiRoutes`), so only a discovered Pages API route counts, not the
+// `pages/api` directory itself.
+describe("static export with Pages API routes", () => {
+  const apiRouteWarning = 'A static export (output: "export") disables API routes and middleware.';
+
+  it.each([
+    ["an API route", [], true],
+    ["only a file outside pageExtensions", ["hello.ts"], false],
+    ["nothing", ["hello.ts", "notes.md"], false],
+  ] as const)(
+    "with %s in pages/api, builds and warns only for an API route",
+    async (_, removed, warns) => {
+      const root = await createIsolatedFixture(
+        PAGES_API_FIXTURE_DIR,
+        "vinext-static-export-pages-api-",
+        undefined,
+        CLOUDFLARE_NODE_MODULES,
+      );
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        for (const file of removed) await fs.rm(path.join(root, "pages/api", file));
+        const builder = await createBuilder({
+          root,
+          configFile: false,
+          plugins: [vinext({ appDir: root })],
+          logLevel: "silent",
+        });
+        await builder.buildApp();
+        await runPrerender({ root });
+
+        expect(await pathExists(path.join(root, "dist/client/index.html"))).toBe(true);
+        const warned = warn.mock.calls.some(
+          ([message]) => typeof message === "string" && message.includes(apiRouteWarning),
+        );
+        expect(warned).toBe(warns);
       } finally {
         warn.mockRestore();
         await removeIsolatedFixture(root);

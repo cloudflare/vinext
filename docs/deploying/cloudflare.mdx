@@ -180,7 +180,7 @@ export default defineConfig({
 });
 ```
 
-With `--legacy-wrangler-cloudflare-init`, `wrangler.jsonc` sets `"assets": { "directory": "dist/client", "not_found_handling": "404-page" }` and no `main`. The default `htmlHandling` serves `/about/` from `about/index.html` for an export with `trailingSlash: true`. Init installs `cf` (or Wrangler) but not the Cloudflare Vite plugin, and the cache and image choices do not apply.
+With `--legacy-wrangler-cloudflare-init`, `wrangler.jsonc` sets `"assets": { "directory": "dist/client", "not_found_handling": "404-page" }` and no `main`. The directory is the client output directory the export is written to, read from your Vite config (`<build.outDir>/client`, or vinext's `clientOutDir`), so `wrangler dev` serves the export. The default `htmlHandling` serves `/about/` from `about/index.html` for an export with `trailingSlash: true`. Init installs `cf` (or Wrangler) but not the Cloudflare Vite plugin, and the cache and image choices do not apply.
 
 `vinext-cloudflare deploy` builds the app, exports it into the client output directory (`dist/client` by default), and uploads that directory: `cf deploy dist/client` for a `cloudflare.config.ts` project, or `wrangler deploy --config wrangler.jsonc --assets dist/client` for a Wrangler project. `--assets` takes the place of the config's `assets.directory`, so a custom `build.outDir` deploys what was just exported. Worker Previews work the same way. Cache warming has no Worker to warm, so `--warm-cache` and `--traffic-aware-warm-cache` are rejected.
 

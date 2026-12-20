@@ -1595,6 +1595,55 @@ export default defineConfig({
     },
   );
 
+  // `wrangler dev` serves the root config's assets directory, so it is where
+  // the build writes the export, as deploy reads it from the Vite config.
+  it.each([
+    {
+      name: "a custom build.outDir",
+      viteConfig: 'export default { build: { outDir: "build" } };\n',
+      directory: "build/client",
+    },
+    {
+      name: "a Vite root and build.outDir",
+      viteConfig: 'export default { root: "site", build: { outDir: "out" } };\n',
+      directory: "site/out/client",
+    },
+    {
+      name: "vinext's clientOutDir",
+      viteConfig:
+        'export default { plugins: [{ name: "vinext", __vinextRouteRootConfig: { clientOutDir: "public-out" } }] };\n',
+      directory: "public-out",
+    },
+  ])(
+    "points a static export's Wrangler assets at the output of $name",
+    async ({ viteConfig, directory }) => {
+      for (const existingWrangler of [false, true]) {
+        const root = path.join(tmpDir, String(existingWrangler));
+        fs.mkdirSync(root);
+        setupProject(root, { router: "app", typeModule: true });
+        writeFile(root, "next.config.mjs", 'export default { output: "export" };\n');
+        if (viteConfig.includes('root: "site"')) {
+          writeFile(root, "site/next.config.mjs", 'export default { output: "export" };\n');
+        }
+        writeFile(root, "vite.config.ts", viteConfig);
+        if (existingWrangler) writeFile(root, "wrangler.jsonc", '{ "name": "existing" }\n');
+        await runInit(root, {
+          install: false,
+          cloudflare: {
+            dataCache: "none",
+            cdnCache: "none",
+            imageOptimization: "none",
+            legacyWrangler: true,
+          },
+        });
+        expect(JSON.parse(readFile(root, "wrangler.jsonc")).assets).toEqual({
+          directory,
+          not_found_handling: "404-page",
+        });
+      }
+    },
+  );
+
   it("leaves Worker options out of a static export and says so", async () => {
     setupProject(tmpDir, { router: "app" });
     writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');

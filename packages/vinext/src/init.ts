@@ -738,20 +738,28 @@ export function updateGitignore(
  * not seen. A config that cannot load here keeps the Worker-first default.
  * The loader is imported lazily because it needs Vite, which create-vinext-app
  * runs without.
+ *
+ * For an export, also returns the client output directory the export is
+ * written to, relative to `root`, read from the same Vite config the way
+ * `vinext-cloudflare deploy` reads it: vinext's `clientOutDir`, otherwise
+ * `<build.outDir>/client` under the config's root, otherwise `dist/client`.
+ * Returns null for an app that isn't an export.
  */
-async function resolvesToStaticExport(
+async function resolveStaticExport(
   root: string,
   viteConfigPath: string | undefined,
-): Promise<boolean> {
+): Promise<{ clientOutDir: string } | null> {
   let configModule: typeof import("./config/next-config.js");
   let dotenvModule: typeof import("./config/dotenv.js");
+  let prerenderConfigModule: typeof import("./config/prerender.js");
   try {
-    [configModule, dotenvModule] = await Promise.all([
+    [configModule, dotenvModule, prerenderConfigModule] = await Promise.all([
       import("./config/next-config.js"),
       import("./config/dotenv.js"),
+      import("./config/prerender.js"),
     ]);
   } catch {
-    return false;
+    return null;
   }
   const {
     findVinextNextConfigInPlugins,
@@ -775,6 +783,7 @@ async function resolvesToStaticExport(
     // the default envDir live, while an explicit envDir resolves from the CLI root.
     let configRoot = root;
     let envDir: string | false | undefined;
+    let clientOutDir = path.join(root, "dist", "client");
     if (viteConfigPath) {
       try {
         const { loadConfigFromFile } = await import("vite");
@@ -793,6 +802,19 @@ async function resolvesToStaticExport(
         else if (typeof configuredEnvDir === "string")
           envDir = path.resolve(root, configuredEnvDir);
         inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
+        // As deploy resolves the directory it uploads (loadDeployViteConfigMetadata).
+        const routeRootConfig = await prerenderConfigModule.findVinextRouteRootConfigInPlugins(
+          loaded?.config.plugins,
+        );
+        const outDir = path.resolve(
+          root,
+          loaded?.config.root ?? ".",
+          loaded?.config.build?.outDir ?? "dist",
+        );
+        clientOutDir = path.resolve(
+          root,
+          routeRootConfig?.clientOutDir ?? path.join(outDir, "client"),
+        );
       } catch {
         // A Vite config whose plugins are not installed yet cannot load here;
         // next.config still decides.
@@ -805,9 +827,10 @@ async function resolvesToStaticExport(
     const nextConfig = inline
       ? await resolveNextConfigInput(inline, PHASE_PRODUCTION_BUILD)
       : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD);
-    return nextConfig?.output === "export";
+    if (nextConfig?.output !== "export") return null;
+    return { clientOutDir: toSlash(path.relative(root, clientOutDir)) || "." };
   } catch {
-    return false;
+    return null;
   } finally {
     for (const key of Object.keys(process.env)) {
       if (!Object.hasOwn(savedEnv, key)) delete process.env[key];
@@ -826,6 +849,8 @@ type PlatformSetupContext = {
   prerender?: boolean;
   hasCssModules: boolean;
   isStaticExport?: boolean;
+  /** A static export's client output directory, relative to `root`. */
+  staticExportAssetsDirectory?: string;
   today?: string;
 };
 
@@ -999,8 +1024,9 @@ export async function init(options: InitOptions): Promise<InitResult> {
   const pmName = detectPackageManagerName(root);
   const shouldInstall = options.install ?? true;
 
-  const isStaticExport =
-    platform === "cloudflare" && (await resolvesToStaticExport(root, existingViteConfigPath));
+  const staticExport =
+    platform === "cloudflare" ? await resolveStaticExport(root, existingViteConfigPath) : null;
+  const isStaticExport = staticExport !== null;
 
   if (platform === "cloudflare") {
     validateCloudflarePlatformSetup(
@@ -1081,6 +1107,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
     prerender: options.prerender,
     hasCssModules,
     isStaticExport,
+    staticExportAssetsDirectory: staticExport?.clientOutDir,
     today: options._today,
   };
   const platformSetup =

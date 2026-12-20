@@ -2420,6 +2420,8 @@ async function deployStaticExport(context: {
   options: DeployOptions;
   deploymentTool: DeploymentTool;
   deployEnv: string | undefined;
+  /** The resolved root Wrangler config, with no `main`; undefined with cf. */
+  wranglerConfig: string | undefined;
   viteMode: string;
   viteConfigFile: string | undefined;
   cloudflareEnv: string | undefined;
@@ -2429,12 +2431,9 @@ async function deployStaticExport(context: {
   viteConfigMetadata: DeployViteConfigMetadata;
   nextConfig: Awaited<ReturnType<typeof resolveNextConfig>>;
 }): Promise<void> {
-  const { root, info, options, deploymentTool, viteConfigMetadata, nextConfig } = context;
+  const { root, info, options, deploymentTool, wranglerConfig, viteConfigMetadata, nextConfig } =
+    context;
   console.log("  Output:  static export (static assets only)");
-  const wranglerConfig =
-    deploymentTool === "wrangler"
-      ? await resolveStaticExportWranglerConfig(root, options.config, context.deployEnv)
-      : undefined;
 
   let routeRootConfig = viteConfigMetadata.routeRootConfig;
   if (!options.skipBuild) {
@@ -2707,6 +2706,12 @@ export async function deploy(options: DeployOptions): Promise<void> {
     console.log(formatImageOptimizationHint(deploymentTool === "cf", viteConfigFile));
   }
 
+  // A dry run validates the assets-only Wrangler config the deploy would use.
+  const staticExportWranglerConfig =
+    isAssetsOnlyExport && deploymentTool === "wrangler"
+      ? await resolveStaticExportWranglerConfig(root, options.config, deployEnv)
+      : undefined;
+
   if (options.dryRun) {
     console.log("\n  Dry run complete. No build or deploy performed.\n");
     return;
@@ -2735,6 +2740,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
       options,
       deploymentTool,
       deployEnv,
+      wranglerConfig: staticExportWranglerConfig,
       viteMode,
       viteConfigFile,
       cloudflareEnv,
