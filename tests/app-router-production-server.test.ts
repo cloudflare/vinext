@@ -426,16 +426,19 @@ const PROD_SERVER_GLOBAL_KEYS = [
   "__VINEXT_onRequestErrorHandler__",
 ];
 
+// How long a finished test waits for its fixture server to finish starting,
+// then to close, before the shared server's globals go back.
+const FIXTURE_SERVER_STOP_TIMEOUT_MS = 60_000;
+
 /**
- * Starts a production server for a fixture's own build, in the test whose
- * `signal` is given, and returns its base URL. startProdServer installs that
- * build's globals process-wide, over the shared server's. When the test
- * finishes, timed out or not, this closes the server and puts the globals
- * that were there before back; a test that timed out while the server was
- * starting does both as soon as it has started.
+ * Starts a production server for a fixture's own build, in the current test,
+ * and returns its base URL. startProdServer installs that build's globals
+ * process-wide, over the shared server's. When the test finishes, timed out
+ * or not, a hook registered before the server starts waits for it to finish
+ * starting, closes it, and puts the globals that were there before back, so
+ * the next test runs only after that.
  */
 async function startFixtureProdServer(
-  signal: AbortSignal,
   outDir: string,
   options: { noCompression: boolean },
 ): Promise<string> {
@@ -456,30 +459,31 @@ async function startFixtureProdServer(
     }
   };
 
-  let server: http.Server;
-  try {
+  const started = (async () => {
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-    ({ server } = await startProdServer({ port: 0, outDir, noCompression: options.noCompression }));
-  } catch (error) {
-    restoreGlobals();
-    throw error;
-  }
-  const stop = async () => {
+    const { server } = await startProdServer({
+      port: 0,
+      outDir,
+      noCompression: options.noCompression,
+    });
+    return server;
+  })();
+  onTestFinished(async () => {
     try {
-      server.closeAllConnections();
+      const server = await started.catch(() => undefined);
+      if (!server) return;
       await new Promise<void>((resolve, reject) => {
+        // close() before closeAllConnections(), as Node's docs say, so no
+        // connection opens between the two.
         server.close((error) => (error ? reject(error) : resolve()));
+        server.closeAllConnections();
       });
     } finally {
       restoreGlobals();
     }
-  };
-  if (signal.aborted) {
-    await stop();
-    throw signal.reason;
-  }
-  onTestFinished(stop);
+  }, FIXTURE_SERVER_STOP_TIMEOUT_MS);
 
+  const server = await started;
   const address = server.address();
   if (!address || typeof address === "string") {
     throw new Error(`The production server for ${outDir} did not bind to a TCP port`);
@@ -1533,10 +1537,8 @@ describe("App Router Production server (startProdServer)", () => {
       (root) => addAppBasicNextConfigOptions(root, '\n  assetPrefix: "/cdn",'),
     );
 
-    it("preloads rendered next/dynamic chunks with assetPrefix and the CSP nonce", async ({
-      signal,
-    }) => {
-      const tmpBaseUrl = await startFixtureProdServer(signal, path.join(fixtureRoot(), "dist"), {
+    it("preloads rendered next/dynamic chunks with assetPrefix and the CSP nonce", async () => {
+      const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
         noCompression: true,
       });
 
@@ -1584,12 +1586,10 @@ describe("App Router Production server (startProdServer)", () => {
           ),
       );
 
-      it(`applies ${label} to vinext-managed App Router assets with absolute assetPrefix`, async ({
-        signal,
-      }) => {
+      it(`applies ${label} to vinext-managed App Router assets with absolute assetPrefix`, async () => {
         // Ported from Next.js: test/e2e/app-dir/app-config-crossorigin/index.test.ts
         // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-config-crossorigin/index.test.ts
-        const tmpBaseUrl = await startFixtureProdServer(signal, path.join(fixtureRoot(), "dist"), {
+        const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
           noCompression: true,
         });
 
@@ -2408,14 +2408,10 @@ describe("App Router Production server (startProdServer)", () => {
         ),
     );
 
-    it("does not compress responses when next.config sets compress: false", async ({ signal }) => {
-      const compressBaseUrl = await startFixtureProdServer(
-        signal,
-        path.join(fixtureRoot(), "dist"),
-        {
-          noCompression: false,
-        },
-      );
+    it("does not compress responses when next.config sets compress: false", async () => {
+      const compressBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
+        noCompression: false,
+      });
 
       for (const [pathname, headers] of [
         ["/", {}],
@@ -2445,14 +2441,10 @@ describe("App Router Production server (startProdServer)", () => {
       ),
     );
 
-    it("handles route-miss root layout redirects in production", async ({ signal }) => {
-      const redirectBaseUrl = await startFixtureProdServer(
-        signal,
-        path.join(fixtureRoot(), "dist"),
-        {
-          noCompression: true,
-        },
-      );
+    it("handles route-miss root layout redirects in production", async () => {
+      const redirectBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
+        noCompression: true,
+      });
 
       const notFoundRes = await fetch(`${redirectBaseUrl}/random-content`);
       expect(notFoundRes.status).toBe(404);
@@ -2533,9 +2525,7 @@ describe("App Router Production server (startProdServer)", () => {
       copyIsolatedFixture(APP_LAYOUT_ERROR_FIXTURE_DIR, "vinext-app-layout-error-"),
     );
 
-    it("answers a server component error in the shell with the error document and reports it once", async ({
-      signal,
-    }) => {
+    it("answers a server component error in the shell with the error document and reports it once", async () => {
       const previousQuiet = process.env.VINEXT_QUIET;
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       type RequestErrorReport = { message: string; digest: string | undefined; path: string };
@@ -2551,7 +2541,7 @@ describe("App Router Production server (startProdServer)", () => {
       };
 
       try {
-        const baseUrl = await startFixtureProdServer(signal, path.join(fixtureRoot(), "dist"), {
+        const baseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
           noCompression: true,
         });
 
@@ -2918,12 +2908,10 @@ describe("App Router Production server (startProdServer)", () => {
       copyIsolatedFixture(APP_PUBLIC_BASEPATH_FIXTURE_DIR, "vinext-app-public-basepath-"),
     );
 
-    it("serves public files under basePath, 404s without it, and gates its image endpoint", async ({
-      signal,
-    }) => {
+    it("serves public files under basePath, 404s without it, and gates its image endpoint", async () => {
       // Ported from Next.js: test/e2e/basepath/basepath.test.ts
       // https://github.com/vercel/next.js/blob/canary/test/e2e/basepath/basepath.test.ts
-      const tmpBaseUrl = await startFixtureProdServer(signal, path.join(fixtureRoot(), "dist"), {
+      const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
         noCompression: true,
       });
 
@@ -3352,10 +3340,8 @@ describe("App Router Production server (startProdServer)", () => {
         delete process.env.__NEXT_CACHE_COMPONENTS;
       });
 
-      it("static page should revalidate a rewritten page with cacheComponents enabled", async ({
-        signal,
-      }) => {
-        const tmpBaseUrl = await startFixtureProdServer(signal, path.join(fixtureRoot(), "dist"), {
+      it("static page should revalidate a rewritten page with cacheComponents enabled", async () => {
+        const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
           noCompression: true,
         });
 
@@ -4132,9 +4118,7 @@ describe("App Router production server entry module identity", () => {
   // shared-chunk extraction, so this fixture build does not naturally emit
   // the back-import. Recreate the default-Vite layout by prepending a bare
   // entry import to the lazy route chunk before starting the server.
-  it("evaluates the server bundle once even when a chunk imports the entry back by bare path", async ({
-    signal,
-  }) => {
+  it("evaluates the server bundle once even when a chunk imports the entry back by bare path", async () => {
     const outDir = path.join(fixtureRoot(), "dist");
     const EVAL_COUNT_KEY = "__vinext_test_entry_evaluations__";
 
@@ -4170,7 +4154,7 @@ describe("App Router production server entry module identity", () => {
         `import "../../index.js";\n` + fs.readFileSync(routeChunkPath, "utf-8"),
       );
 
-      const baseUrl = await startFixtureProdServer(signal, outDir, { noCompression: true });
+      const baseUrl = await startFixtureProdServer(outDir, { noCompression: true });
 
       expect(Reflect.get(globalThis, EVAL_COUNT_KEY)).toHaveLength(1);
 
