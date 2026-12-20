@@ -86,8 +86,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       // CSS is only inlined when clientOutDir is honoured.
       expect(code).toContain("inline-css-build-marker");
     } finally {
-      await removeTempDir(fixtureRoot);
-      await removeTempDir(outRoot);
+      await Promise.all([removeTempDir(fixtureRoot), removeTempDir(outRoot)]);
     }
   }, 120_000);
 });

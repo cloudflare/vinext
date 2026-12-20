@@ -138,8 +138,7 @@ describe("CSS data URL imports", () => {
       expect(allJs).toMatch(/_home[_-]/);
       expect(allJs).toMatch(/_client[_-]/);
     } finally {
-      await removeTempDir(tmpDir);
-      await removeTempDir(outDir);
+      await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
     }
   }, 60_000);
 
@@ -187,8 +186,7 @@ describe("CSS data URL imports", () => {
         .join("\n");
       expect(allCss).toMatch(/font-style\s*:\s*italic/);
     } finally {
-      await removeTempDir(tmpDir);
-      await removeTempDir(outDir);
+      await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
     }
   }, 60_000);
 });

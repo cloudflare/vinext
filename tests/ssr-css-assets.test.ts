@@ -184,8 +184,7 @@ describe("SSR build emits CSS assets referenced by SSR chunks", () => {
         `SSR chunks import CSS files that were not emitted:\n${JSON.stringify(missing, null, 2)}`,
       ).toEqual([]);
     } finally {
-      await removeTempDir(tmpDir);
-      await removeTempDir(outDir);
+      await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
     }
   }, 180_000);
 });

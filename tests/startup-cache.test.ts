@@ -251,8 +251,7 @@ module.exports.postcss = true;`,
       expect(result1).toBeDefined();
       expect(result2).toBeUndefined();
     } finally {
-      await removeTempDir(dir1);
-      await removeTempDir(dir2);
+      await Promise.all([removeTempDir(dir1), removeTempDir(dir2)]);
     }
   });
 });

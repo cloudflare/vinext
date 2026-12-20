@@ -77,8 +77,7 @@ describe("CSS media-query syntax preservation in production build", () => {
       // still gate them (sanity check: the build did emit the rule).
       expect(css).toMatch(/@media[^{]*max-width[^{]*768px/);
     } finally {
-      await removeTempDir(tmpDir);
-      await removeTempDir(outDir);
+      await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
     }
   }, 60_000);
 
@@ -260,8 +259,7 @@ describe("CSS media-query syntax preservation in production build", () => {
 
       expect(await findBuiltCss(path.join(outDir, "client"))).toMatch(/width\s*<=\s*768px/);
     } finally {
-      await removeTempDir(tmpDir);
-      await removeTempDir(outDir);
+      await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
     }
   }, 60_000);
 
@@ -284,8 +282,7 @@ describe("CSS media-query syntax preservation in production build", () => {
 
       expect(await findBuiltCss(path.join(outDir, "client"))).toMatch(/@media[^{]*768px/);
     } finally {
-      await removeTempDir(tmpDir);
-      await removeTempDir(outDir);
+      await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
     }
   }, 60_000);
 });

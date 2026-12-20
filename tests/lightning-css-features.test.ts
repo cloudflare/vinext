@@ -105,8 +105,7 @@ async function buildFixtureCss(lightningCssFeatures: {
 
     return await findBuiltCss(path.join(outDir, "client"));
   } finally {
-    await removeTempDir(tmpDir);
-    await removeTempDir(outDir);
+    await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
   }
 }
 
