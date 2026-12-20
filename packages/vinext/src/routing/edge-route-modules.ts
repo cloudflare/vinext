@@ -59,7 +59,10 @@ export type EdgeRouteModuleIndex = ReadonlyMap<string, readonly EdgeRouteEntry[]
 
 const NODE_ONLY_PAGES = new Set(["/404", "/500"]);
 
-/** The files of an App page route's tree: its layouts, page, boundaries and slots. */
+/**
+ * The files of an App page route's tree: its layouts, page, boundaries (also
+ * those of segments without a layout) and slots.
+ */
 function appPageRouteFiles(route: AppRoute): (string | null | undefined)[] {
   return [
     route.pagePath,
@@ -76,6 +79,9 @@ function appPageRouteFiles(route: AppRoute): (string | null | undefined)[] {
     ...route.forbiddenPaths,
     route.unauthorizedPath,
     ...route.unauthorizedPaths,
+    ...(route.segmentNotFoundPaths ?? []),
+    ...(route.segmentForbiddenPaths ?? []),
+    ...(route.segmentUnauthorizedPaths ?? []),
     ...route.parallelSlots.flatMap((slot) => [
       slot.pagePath,
       slot.defaultPath,
@@ -122,7 +128,8 @@ export function createEdgeRouteModuleIndex(
   }
   for (const route of sources.appRoutes) {
     if (route.routePath) add(route.routePath, { kind: "app-own", filePath: route.routePath });
-    if (!route.pagePath) continue;
+    // A page route, also one only parallel-slot pages render (no `pagePath`).
+    if (!route.pagePath && route.routePath) continue;
     const entry: EdgeRouteEntry = { kind: "app-page", route };
     for (const filePath of appPageRouteFiles(route)) add(filePath, entry);
   }

@@ -108,6 +108,20 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expect(body).toContain(`<p id="asset">${TEXT}`);
   });
 
+  it("serves assets to an edge route rendered only through a parallel-slot page", async () => {
+    const res = await fetch(`${getBaseUrl()}/slotted/sub`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain(`<p id="slot-asset">${TEXT}`);
+  });
+
+  it("serves assets to an edge boundary in a segment without a layout", async () => {
+    const res = await fetch(`${getBaseUrl()}/inherited/boundary/inner`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(404);
+    expect(body).toContain(`<p id="segment-not-found-asset">${TEXT}`);
+  });
+
   it("serves assets to an edge metadata route", async () => {
     const res = await fetch(`${getBaseUrl()}/robots.txt`);
     const body = await res.text();
@@ -189,6 +203,9 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
       // The assets must ship in the build output, not be read from the sources.
       fs.renameSync(path.join(root, "src"), path.join(root, "src-moved"));
       fs.rmSync(path.join(root, "node_modules/my-pkg"), { recursive: true });
+      // The dev server ran in this process and registered the same assets on
+      // globalThis: drop them, so only the build's own registrations count.
+      delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.fetchCache.edgeAssets")];
 
       const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
       ({ server } = await startProdServer({
