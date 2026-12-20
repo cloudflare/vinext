@@ -4485,7 +4485,7 @@ describe("createAppRscHandler", () => {
         pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
     });
 
-    const response = await handler(new Request("https://example.test/docs/ab%21out"));
+    const response = await handler(new Request("https://example.test/docs/ab%21out"), null);
 
     expect(await response.text()).toBe("draft route");
     expect(response.headers.get("Cache-Control")).toBe(
