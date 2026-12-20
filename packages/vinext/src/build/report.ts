@@ -430,7 +430,8 @@ export function extractExportConstBoolean(code: string, name: string): boolean |
  * would: `export const <name> = true`, or a top-level binding exported as
  * `<name>` (`export { local as <name> }`). Returns null when nothing is
  * exported as `<name>`, and "unknown" for a form this can't read reliably:
- * a re-export from another module, or a value that isn't a boolean literal.
+ * a re-export from another module, a value that isn't a boolean literal, or
+ * a declaration that isn't a variable (`export function <name>() {}`).
  */
 export function readExportedBoolean(code: string, name: string): boolean | null | "unknown" {
   const program = parseRouteModule(code);
@@ -461,6 +462,10 @@ export function readExportedBoolean(code: string, name: string): boolean | null 
         // isn't a literal the build can read.
         if (patternBindsName(declarator.id, name)) return "unknown";
       }
+    } else if (declarationBindsRuntimeName(node.declaration, name)) {
+      // `export function dynamicParams() {}`, a class or an enum: exported,
+      // but not a boolean the build can read.
+      return "unknown";
     }
     for (const specifier of node.specifiers) {
       if (specifier.exportKind === "type") continue;
@@ -471,6 +476,34 @@ export function readExportedBoolean(code: string, name: string): boolean | null 
     }
   }
   return null;
+}
+
+/**
+ * Whether a non-variable export declaration (a function, class, enum,
+ * namespace or `import =` alias) binds `name` as a runtime value. Type
+ * aliases, interfaces and `declare` forms bind no value.
+ */
+function declarationBindsRuntimeName(
+  declaration: ESTree.Declaration | null | undefined,
+  name: string,
+): boolean {
+  if (
+    !declaration ||
+    declaration.type === "VariableDeclaration" ||
+    declaration.type === "TSTypeAliasDeclaration" ||
+    declaration.type === "TSInterfaceDeclaration"
+  ) {
+    return false;
+  }
+  if (declaration.type === "TSImportEqualsDeclaration") {
+    return declaration.importKind !== "type" && declaration.id.name === name;
+  }
+  if (declaration.type === "TSModuleDeclaration") {
+    return (
+      !declaration.declare && declaration.id.type === "Identifier" && declaration.id.name === name
+    );
+  }
+  return !declaration.declare && declaration.id?.name === name;
 }
 
 /**
