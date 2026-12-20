@@ -15,6 +15,14 @@ export function middleware(request: NextRequest) {
     response.cookies.set("forwarded-cookie", "present");
     return response;
   }
+  if (
+    request.method === "POST" &&
+    request.nextUrl.pathname === "/ownership/forward-loop/with-action"
+  ) {
+    const url = request.nextUrl.clone();
+    url.pathname = "/ownership/forward-loop/without-action";
+    return NextResponse.rewrite(url);
+  }
   if (request.nextUrl.pathname === "/ownership/report/loop") {
     return NextResponse.rewrite(new URL("/ownership/report/public", request.url));
   }
@@ -40,6 +48,7 @@ export const config = {
     "/ownership/report/dynamic/:path*",
     "/ownership/report/cookie-source",
     "/ownership/report/loop",
+    "/ownership/forward-loop/with-action",
     "/ownership/report/cache-owner",
     "/ownership/same-name/action-owner",
   ],
