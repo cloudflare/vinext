@@ -154,6 +154,15 @@ describe("static export: Route Handlers", () => {
     ).toMatchObject({ status: "skipped", reason: "api" });
   });
 
+  // Next.js's `userland["GET"]` check sees no GET in `export const GET = undefined`.
+  it("leaves out a handler whose GET is undefined without failing the export", async () => {
+    await expect(fs.access(path.join(root, "dist/client/api/undefined-get"))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === "/api/undefined-get")).toMatchObject({
+      status: "skipped",
+      reason: "api",
+    });
+  });
+
   // `export { mode as dynamic }` may be "force-static", so the export doesn't
   // fail for it as for a handler with no static config.
   it("leaves out a handler whose dynamic the build can't read", async () => {
