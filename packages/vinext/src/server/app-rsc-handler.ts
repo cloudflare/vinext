@@ -240,6 +240,7 @@ import {
   traceFrameworkRequest,
 } from "./request-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { takeAppRouteHandlerOwnCachePolicyMarker } from "./route-handler-cache-policy-marker.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type RequestContext = ReturnType<typeof requestContextFromRequest>;
@@ -3348,6 +3349,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       isInterceptionMatch ||
       route.routeHandler != null ||
       typeof route.__loadRouteHandler === "function";
+    // A bypassed Route Handler response keeps its handler's own Cache-Control
+    // only when dispatch marks it; every other one is never cached.
+    let routeHandlerBypassesSharedCache = false;
     if (
       (!isInterceptionMatch || requestPathnameDiffersFromCachePath) &&
       options.matchRequestRoute
@@ -3365,10 +3369,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         // differs so every local and split response stage skips shared reads and
         // writes without changing the worker protocol.
         bypassInterceptionContextCache = true;
-        // A Route Handler's own finalization sends the never-cache policy for
-        // a bypassed response, unless the handler set a Cache-Control of its
-        // own, which Next.js sends as is (build/templates/app-route.ts).
-        if (!isAppRouteHandlerRoute(route)) setInterceptionResponseUncacheable(true);
+        // Next.js sends a Route Handler's own Cache-Control as is
+        // (build/templates/app-route.ts), so its response decides once
+        // dispatched.
+        if (isAppRouteHandlerRoute(route)) routeHandlerBypassesSharedCache = true;
+        else setInterceptionResponseUncacheable(true);
       }
     }
     // Next.js keys App ISR by the resolved pathname:
@@ -3470,6 +3475,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     const isNonHtmlSubresourceMiss = () =>
       isNonHtmlSubresourceRequest(request.method, routeMissRequestHeaders.get("sec-fetch-dest"));
 
+    const settleRouteHandlerCachePolicy = (response: Response): Response => {
+      const marker = takeAppRouteHandlerOwnCachePolicyMarker(response);
+      if (routeHandlerBypassesSharedCache && !marker.keptOwnCachePolicy) {
+        setInterceptionResponseUncacheable(true);
+      }
+      return marker.response;
+    };
+
     if (route.routeHandler) {
       // Next.js edge route handlers run through web/adapter.ts, which strips
       // internal search params from the request URL. Node route handlers only
@@ -3516,9 +3529,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           routePathname: responseStageRoutePathname,
           scriptNonce: scriptNonce ?? null,
         });
+        const settledResponse = settleRouteHandlerCachePolicy(response);
         return withRouteMissCacheControl(
           await composeResponseStageResponse(
-            response,
+            settledResponse,
             // The miss renders the not-found page, which takes page config headers.
             response.headers.has(VINEXT_ROUTE_MISS_HEADER) ? undefined : routeHandlerRuntime,
           ),
@@ -3530,31 +3544,33 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       setCurrentFetchSoftTags(
         buildPageCacheTags(cleanPathname, [], [...route.routeSegments], "route"),
       );
-      const routeHandlerResponse = await options.dispatchMatchedRouteHandler({
-        bypassInterceptionContextCache,
-        cachePathname,
-        cleanPathname,
-        middlewareContext,
-        // Non-dynamic routes report params as `null` to match Next.js. Internal
-        // bookkeeping above (navigation context, root params) keeps the matched
-        // object (always `{}` for non-dynamic) so `useParams()` etc. still see
-        // an object shape; only the user-facing handler context surfaces null.
-        params: route.isDynamic ? renderParams : null,
-        renderNotFound() {
-          // Render the 404 with the context of an unmatched route.
-          options.setNavigationContext({
-            pathname: canonicalPathname,
-            searchParams: resolvedSearchParams,
-            params: {},
-          });
-          setRootParams({});
-          return renderUnmatchedRoute();
-        },
-        request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
-        route,
-        resumeRoutingAfterMiss,
-        searchParams: resolvedSearchParams,
-      });
+      const routeHandlerResponse = settleRouteHandlerCachePolicy(
+        await options.dispatchMatchedRouteHandler({
+          bypassInterceptionContextCache,
+          cachePathname,
+          cleanPathname,
+          middlewareContext,
+          // Non-dynamic routes report params as `null` to match Next.js. Internal
+          // bookkeeping above (navigation context, root params) keeps the matched
+          // object (always `{}` for non-dynamic) so `useParams()` etc. still see
+          // an object shape; only the user-facing handler context surfaces null.
+          params: route.isDynamic ? renderParams : null,
+          renderNotFound() {
+            // Render the 404 with the context of an unmatched route.
+            options.setNavigationContext({
+              pathname: canonicalPathname,
+              searchParams: resolvedSearchParams,
+              params: {},
+            });
+            setRootParams({});
+            return renderUnmatchedRoute();
+          },
+          request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
+          route,
+          resumeRoutingAfterMiss,
+          searchParams: resolvedSearchParams,
+        }),
+      );
       if (routeHandlerResponse.headers.has(VINEXT_ROUTE_MISS_HEADER)) {
         // The not-found render is application code, so a redirect it throws
         // still gets config headers, as for an unmatched URL.

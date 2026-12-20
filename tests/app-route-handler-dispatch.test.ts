@@ -44,7 +44,10 @@ import {
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 import { notFound, redirect } from "../packages/vinext/src/shims/navigation-errors.js";
 import { withResponseStageCacheability } from "../packages/vinext/src/server/response-stage-cacheability.js";
-import { VINEXT_ROUTE_MISS_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { after, connection } from "../packages/vinext/src/shims/server.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
@@ -672,6 +675,7 @@ describe("app route handler dispatch", () => {
     expect(handlerSpy).toHaveBeenCalledOnce();
     // Like Next.js's app-route template, the handler's own policy is sent as is.
     expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=3600");
+    expect(response.headers.get(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe("1");
     await expect(response.text()).resolves.toBe("encoded catch-all");
   });
 
@@ -707,6 +711,7 @@ describe("app route handler dispatch", () => {
     expect(response.headers.get("Cache-Control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
     );
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
     await expect(response.text()).resolves.toBe("encoded catch-all");
   });
 
@@ -751,11 +756,50 @@ describe("app route handler dispatch", () => {
 
       expect(response.headers.get("X-Vinext-Build-Id")).toBe("build-a");
       expect(response.headers.get("Cache-Control")).toBe("private, max-age=60");
+      expect(response.headers.get(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe("1");
       await expect(response.text()).resolves.toBe("proxied");
     } finally {
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());
       await new Promise((resolve) => upstream.close(resolve));
     }
+  });
+
+  it("leaves a bypassed handler's draft response unmarked", async () => {
+    const response = await dispatchAppRouteHandler({
+      bypassSharedCache: true,
+      cleanPathname: "/api/about",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      isrGet: vi.fn(async () => null),
+      isrRouteKey: (pathname) => `route:${pathname}`,
+      isrSet: vi.fn(),
+      middlewareContext: { headers: null, status: null },
+      middlewareRequestHeaders: null,
+      params: null,
+      request: new Request("https://example.com/api/%61bout", {
+        headers: { cookie: "__prerender_bypass=test-draft-secret" },
+      }),
+      route: {
+        pattern: "/api/about",
+        routeHandler: {
+          GET: () =>
+            new Response("draft", { headers: { "Cache-Control": "public, max-age=3600" } }),
+        },
+        routeSegments: ["api", "about"],
+      },
+      scheduleBackgroundRegeneration() {},
+      searchParams: new URLSearchParams(),
+    });
+
+    // Draft mode replaced the handler's own policy, so the request stage
+    // reasserts it after next.config headers, as Next.js's app-route does.
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
   });
 
   it.each([
@@ -785,7 +829,7 @@ describe("app route handler dispatch", () => {
       500,
     ],
   ])(
-    "sends the never-cache policy for %s of a bypassed handler",
+    "leaves %s of a bypassed handler unmarked for the request stage",
     async (_label, method, GET, status) => {
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
@@ -814,9 +858,8 @@ describe("app route handler dispatch", () => {
         });
 
         expect(response.status).toBe(status);
-        expect(response.headers.get("Cache-Control")).toBe(
-          "private, no-cache, no-store, max-age=0, must-revalidate",
-        );
+        // The request stage reasserts the never-cache policy after config headers.
+        expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
       } finally {
         consoleError.mockRestore();
       }

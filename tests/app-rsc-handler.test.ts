@@ -23,6 +23,7 @@ import {
   VINEXT_MW_CTX_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -49,6 +50,7 @@ import type { AppRscHandlerRoute } from "../packages/vinext/src/server/app-rsc-h
 import { applyAppMiddleware } from "../packages/vinext/src/server/app-middleware.js";
 import { markLocaleRedirect } from "../packages/vinext/src/server/pages-i18n.js";
 import { mergeMiddlewareResponseHeaders } from "../packages/vinext/src/server/middleware-response-headers.js";
+import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { sealForwardedMiddlewareContext } from "../packages/vinext/src/server/forwarded-middleware-context.js";
 import { NextResponse, type NextRequest } from "../packages/vinext/src/shims/server.js";
 import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
@@ -4374,7 +4376,10 @@ describe("createAppRscHandler", () => {
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
       Promise.resolve(
         new Response("encoded route", {
-          headers: { "Cache-Control": "public, s-maxage=3600" },
+          headers: {
+            "Cache-Control": "public, s-maxage=3600",
+            [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+          },
         }),
       ),
     );
@@ -4400,9 +4405,92 @@ describe("createAppRscHandler", () => {
       routePattern: "/:slug+",
     });
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
-    // The Route Handler's own finalization owns its Cache-Control: it sends
-    // the never-cache policy unless the handler set one, as Next.js does.
+    // Dispatch marked the handler's own Cache-Control, which is sent as is,
+    // as Next.js does. The marker stays internal.
     expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=3600");
+    expect(response.headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+  });
+
+  it("reasserts the never-cache policy on an unmarked bypassed route-handler stage response", async () => {
+    // A stage rejection under next.config rules that publish it, including
+    // the Cloudflare edge header that outranks Cache-Control.
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const route = createPageRoute({
+      __loadPage: undefined,
+      __loadRouteHandler() {},
+      isDynamic: true,
+      page: null,
+      params: ["slug"],
+      pattern: "/:slug+",
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["[...slug]"],
+    });
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+      Promise.resolve(new Response("Incompatible vinext App response stage", { status: 409 })),
+    );
+    const handler = createHandler({
+      configHeaders: [
+        {
+          source: "/:path*",
+          headers: [
+            { key: "Cache-Control", value: "public, s-maxage=3600" },
+            { key: "Cloudflare-CDN-Cache-Control", value: "public, max-age=3600" },
+          ],
+        },
+      ],
+      matchRequestRoute: (pathname) =>
+        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route } : null,
+      matchRoute: (pathname) =>
+        pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/ab%21out"),
+      null,
+      false,
+      dispatchResponseStage,
+    );
+
+    expect(response.status).toBe(409);
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.get("Cloudflare-CDN-Cache-Control")).toBeNull();
+  });
+
+  it("reasserts a bypassed route handler's draft never-cache policy after a config policy", async () => {
+    const route = createPageRoute({
+      __loadPage: undefined,
+      __loadRouteHandler() {},
+      isDynamic: true,
+      page: null,
+      params: ["slug"],
+      pattern: "/:slug+",
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["[...slug]"],
+    });
+    const handler = createHandler({
+      configHeaders: [
+        { source: "/:path*", headers: [{ key: "Cache-Control", value: "public, s-maxage=3600" }] },
+      ],
+      // Dispatch leaves a draft response unmarked: draft mode replaced the
+      // handler's own policy.
+      dispatchMatchedRouteHandler: async () =>
+        new Response("draft route", {
+          headers: { "Cache-Control": "private, no-cache, no-store, max-age=0, must-revalidate" },
+        }),
+      matchRequestRoute: (pathname) =>
+        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route } : null,
+      matchRoute: (pathname) =>
+        pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
+    });
+
+    const response = await handler(new Request("https://example.test/docs/ab%21out"));
+
+    expect(await response.text()).toBe("draft route");
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   });
 
   it("keeps equivalent encoded App Page params on the shared cache path", async () => {

@@ -32,6 +32,7 @@ import {
   type AppRouteHandlerModule,
 } from "./app-route-handler-policy.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
+import { takeAppRouteHandlerOwnCachePolicyMarker } from "./route-handler-cache-policy-marker.js";
 import {
   applyRouteHandlerMiddlewareContext,
   applyRouteHandlerRevalidateHeader,
@@ -234,9 +235,8 @@ type ExecuteAppRouteHandlerOptions = {
   buildPageCacheTags: (pathname: string, extraTags: string[]) => string[];
   bypassSharedCache?: boolean;
   /**
-   * Called when the response keeps the Cache-Control its handler set. Dispatch
-   * sends every other response of a handler that bypasses the shared cache
-   * with the never-cache policy.
+   * Called when the response keeps the Cache-Control its handler set, so
+   * dispatch can mark a bypassed handler's response for the request stage.
    */
   onHandlerCachePolicy?: () => void;
   clearRequestContext: () => void;
@@ -469,6 +469,8 @@ async function executeAppRouteHandlerImpl(
     // Stream producers may add, replace, or remove headers while completing.
     // Snapshot user policy only after EOF and before framework ISR headers.
     response = stripAppRouteHandlerRouteMissMarker(response);
+    // Only dispatch marks a kept policy, never the handler.
+    response = takeAppRouteHandlerOwnCachePolicyMarker(response).response;
     const browserCacheControl = response.headers.get("Cache-Control") ?? undefined;
     const handlerSetCachePolicy = hasCdnResponsePolicy(response.headers);
     if (handlerSetCachePolicy) markRouteCacheabilityExplicitResponsePolicy();
@@ -637,7 +639,8 @@ async function executeAppRouteHandlerImpl(
       });
       copyLinkHeaderProvenance(response.headers, finalized.headers);
     }
-    if (preserveHandlerPolicy) options.onHandlerCachePolicy?.();
+    // Draft mode's never-cache policy replaced the handler's own.
+    if (preserveHandlerPolicy && !shouldApplyDraftPolicy) options.onHandlerCachePolicy?.();
 
     if (!cleanupDeferredToBody) {
       options.clearRequestContext();
