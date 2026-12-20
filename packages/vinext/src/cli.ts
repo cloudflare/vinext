@@ -26,13 +26,9 @@ import { runCheck, formatReport } from "./check.js";
 import { init as runInit } from "./init.js";
 import { resolveInitOptions } from "./init-platform.js";
 import { loadDotenv } from "./config/dotenv.js";
-import {
-  loadProjectConfig,
-  resolveNextConfig,
-  PHASE_PRODUCTION_BUILD,
-} from "./config/next-config.js";
+import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
-import { generateRouteTypes, resolveProjectRouteDirs } from "./typegen.js";
+import { generateRouteTypes } from "./typegen.js";
 import { isUnknownRecord } from "./utils/record.js";
 import {
   findViteRoot,
@@ -284,30 +280,16 @@ async function typegen() {
   if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");
 
   const root = path.resolve(parsed.positionals?.[0] ?? process.cwd());
-  // As in the plugin's early pass, the Vite config sees the CLI root's dotenv.
   loadDotenv({
     root,
     mode: "production",
   });
-  // Like the plugin, the Vite config's root holds the project, its envDir
-  // holds the dotenv files next.config sees, an inline vinext({ nextConfig })
-  // replaces next.config.*, and vinext({ appDir, disableAppRouter }) decide
-  // the route directories.
-  // Like `vite build <root>`, a directory given here wins over the Vite
-  // config's root.
-  const projectConfig = await loadProjectConfig(
+  const resolvedNextConfig = await resolveNextConfig(
+    await loadNextConfig(root, PHASE_PRODUCTION_BUILD),
     root,
-    PHASE_PRODUCTION_BUILD,
-    "production",
-    parsed.positionals?.[0] !== undefined,
   );
-  const projectRoot = projectConfig.root;
-  const resolvedNextConfig = await resolveNextConfig(projectConfig.nextConfig, projectRoot);
-  const routeDirs = resolveProjectRouteDirs(projectRoot, projectConfig.routeRoot ?? {});
   const result = await generateRouteTypes({
-    root: projectRoot,
-    appDir: routeDirs.appDir,
-    pagesDir: routeDirs.pagesDir,
+    root,
     pageExtensions: resolvedNextConfig.pageExtensions,
     typedRoutes: resolvedNextConfig.typedRoutes,
     redirects: resolvedNextConfig.unprocessedCustomRoutes.redirects,

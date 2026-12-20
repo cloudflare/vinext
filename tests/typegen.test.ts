@@ -18,13 +18,11 @@ import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import {
   loadNextConfig,
-  loadProjectConfig,
   PHASE_PRODUCTION_BUILD,
   resolveNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/lifecycle.js";
-import { unloadDotenv } from "../packages/vinext/src/config/dotenv.js";
-import { generateRouteTypes, resolveProjectRouteDirs } from "../packages/vinext/src/typegen.js";
+import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
 import { toSlash } from "pathslash";
 import { createIsolatedFixture, PAGES_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
 
@@ -226,13 +224,6 @@ void [Boundary, LegacyBoundary, InferredBoundary, ErrorPage, errorProps, info];
   }
   return result.status === 0 ? "" : `${result.stdout ?? ""}${result.stderr ?? ""}`;
 }
-
-const TYPED_ROUTES_INLINE_CONFIG_FIXTURE = fileURLToPath(
-  new URL("./fixtures/app-typed-routes-inline-config", import.meta.url),
-);
-const VITE_CONFIG_THROWS_FIXTURE = fileURLToPath(
-  new URL("./fixtures/vite-config-throws", import.meta.url),
-);
 
 const TYPED_ROUTES_FIXTURE = fileURLToPath(new URL("./fixtures/app-typed-routes", import.meta.url));
 
@@ -944,92 +935,6 @@ describe("generateRouteTypes with typedRoutes", () => {
       const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
       expect(dts).toContain("| `/dashboard` // app/dashboard/@analytics/page.tsx");
       expect(dts).not.toContain("pages/");
-    });
-  });
-
-  // What `vinext typegen` does: read the plugin's inline nextConfig and its
-  // appDir from the Vite config, as the plugin itself would.
-  it("reads the project root, typedRoutes and the route directories from the Vite config like the plugin", async () => {
-    await withTempProject(async (root) => {
-      await cp(TYPED_ROUTES_INLINE_CONFIG_FIXTURE, root, { recursive: true });
-      await linkPackage(root, "vinext");
-
-      // The fixture's Vite config sets root: "site" and appDir: "frontend",
-      // and its inline nextConfig turns typedRoutes on only when it sees
-      // site/.env.staging, which the plugin loads from that root in the
-      // config's mode: "staging", and the NODE_ENV from before the Vite
-      // config changed it.
-      expect(process.env.VINEXT_TEST_TYPED_ROUTES).toBeUndefined();
-      const nodeEnv = process.env.NODE_ENV;
-      let projectConfig: Awaited<ReturnType<typeof loadProjectConfig>>;
-      try {
-        projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD, "production");
-        expect(process.env.NODE_ENV).toBe(nodeEnv);
-      } finally {
-        unloadDotenv();
-        Reflect.set(process.env, "NODE_ENV", nodeEnv);
-      }
-      const projectRoot = path.join(root, "site");
-      expect(projectConfig.root).toBe(projectRoot);
-      const config = await resolveNextConfig(projectConfig.nextConfig, projectConfig.root);
-      expect(config.typedRoutes).toBe(true);
-      expect(projectConfig.routeRoot?.appDir).toBe("frontend");
-
-      const routeDirs = resolveProjectRouteDirs(projectConfig.root, projectConfig.routeRoot ?? {});
-      expect(routeDirs).toEqual({
-        appDir: path.join(projectRoot, "frontend", "app"),
-        pagesDir: path.join(projectRoot, "frontend", "pages"),
-      });
-      const result = await generateRouteTypes({
-        root: projectConfig.root,
-        ...routeDirs,
-        typedRoutes: config.typedRoutes,
-      });
-      expect(result.linkTypesPath).toBe(path.join(projectRoot, ".next", "types", "link.d.ts"));
-      const dts = await readFile(result.linkTypesPath!, "utf-8");
-      expect(dts).toContain("| `/` // frontend/app/page.tsx");
-      expect(dts).toContain("| `/about` // frontend/pages/about.tsx");
-    });
-  }, 30_000);
-
-  // `vinext typegen <dir>`, like `vite build <dir>`, keeps the given root.
-  it("keeps an explicitly given root over the Vite config's root", async () => {
-    await withTempProject(async (root) => {
-      await cp(TYPED_ROUTES_INLINE_CONFIG_FIXTURE, root, { recursive: true });
-      await linkPackage(root, "vinext");
-      const nodeEnv = process.env.NODE_ENV;
-      try {
-        const projectConfig = await loadProjectConfig(
-          root,
-          PHASE_PRODUCTION_BUILD,
-          "production",
-          true,
-        );
-        expect(projectConfig.root).toBe(root);
-        expect(projectConfig.routeRoot?.appDir).toBe("frontend");
-      } finally {
-        unloadDotenv();
-        Reflect.set(process.env, "NODE_ENV", nodeEnv);
-      }
-    });
-  }, 30_000);
-
-  it("fails on a Vite config that fails to load, as dev and build do", async () => {
-    await expect(
-      loadProjectConfig(VITE_CONFIG_THROWS_FIXTURE, PHASE_PRODUCTION_BUILD, "production"),
-    ).rejects.toThrow("broken vite config");
-  });
-
-  it("leaves the App Router out under disableAppRouter, like the plugin", async () => {
-    await withTypedRoutesProject(async (root) => {
-      expect(resolveProjectRouteDirs(root, {})).toEqual({
-        appDir: path.join(root, "app"),
-        pagesDir: path.join(root, "pages"),
-      });
-      expect(resolveProjectRouteDirs(root, { disableAppRouter: true })).toEqual({
-        appDir: null,
-        pagesDir: path.join(root, "pages"),
-      });
     });
   });
 
