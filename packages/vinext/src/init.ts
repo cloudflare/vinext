@@ -83,14 +83,21 @@ function hasAutomaticallyIgnoredBuilds(output: string): boolean {
     );
 }
 
+// The install's output goes through a pipe, so the package manager can't see
+// that it ends up in a terminal and would print no colors. When vinext's own
+// stdout is a color terminal, pass its color depth on as FORCE_COLOR, which
+// pnpm (through supports-color) honors. Node's getColorDepth() accounts for
+// NO_COLOR and TERM=dumb, and a FORCE_COLOR the user set is left alone.
+function packageManagerEnv(): NodeJS.ProcessEnv {
+  if (!process.stdout.isTTY || process.env.FORCE_COLOR !== undefined) return process.env;
+  const level = { 4: "1", 8: "2", 24: "3" }[process.stdout.getColorDepth()];
+  return level ? { ...process.env, FORCE_COLOR: level } : process.env;
+}
+
 function inspectPnpmIgnoredBuilds(root: string): string {
-  const result = spawnSync("pnpm ignored-builds", {
+  const result = spawnSync("pnpm", ["ignored-builds"], {
     cwd: root,
     encoding: "utf-8",
-    // On Windows pnpm is a `.cmd` shim, which Node only spawns through a
-    // shell. The command is a constant string.
-    // oxlint-disable-next-line vinext/no-shell-true
-    shell: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
   return `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
@@ -641,32 +648,12 @@ async function installDeps(
   const installCmd = dev ? baseCmd : baseCmd.replace(/ -D$/, "");
   const depsStr = deps.map((dep) => JSON.stringify(dep)).join(" ");
 
-  const manifestPath = path.join(root, "package.json");
-  const manifestBefore = readFileOrNull(manifestPath);
-  try {
-    return (
-      (await exec(`${installCmd} ${depsStr}`, {
-        cwd: root,
-        stdio: "inherit",
-      })) ?? ""
-    );
-  } catch (error) {
-    // pnpm writes the added dependencies to package.json before it fails on
-    // ignored build scripts; a network, auth or resolution failure stops
-    // before that. Keep this as evidence of how far the install got.
-    if (error instanceof Error) {
-      Object.assign(error, { manifestChanged: readFileOrNull(manifestPath) !== manifestBefore });
-    }
-    throw error;
-  }
-}
-
-function readFileOrNull(file: string): string | null {
-  try {
-    return fs.readFileSync(file, "utf-8");
-  } catch {
-    return null;
-  }
+  return (
+    (await exec(`${installCmd} ${depsStr}`, {
+      cwd: root,
+      stdio: "inherit",
+    })) ?? ""
+  );
 }
 
 // ─── .gitignore Update ───────────────────────────────────────────────────────
@@ -893,7 +880,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
   const exec =
     options._exec ??
     ((cmd: string, opts: { cwd: string; stdio: string }) =>
-      new Promise<void>((resolve, reject) => {
+      new Promise<string>((resolve, reject) => {
         const child = spawn(cmd, {
           cwd: opts.cwd,
           // `exec` takes the install command as one string (the detected
@@ -902,19 +889,30 @@ export async function init(options: InitOptions): Promise<InitResult> {
           // a shell.
           // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
-          // The package manager writes straight to the user's terminal, so it
-          // still sees a TTY and keeps its colors and progress output. Its
-          // output is not captured: pnpm build-script approval is detected
-          // with `pnpm ignored-builds` instead.
-          stdio: "inherit",
+          // Output is piped so a pnpm build-approval failure can be read from
+          // it, and forwarded to the terminal as it arrives.
+          stdio: ["inherit", "pipe", "pipe"],
+          env: packageManagerEnv(),
         });
-        child.on("error", reject);
+        let output = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          const text = chunk.toString();
+          output += text;
+          process.stdout.write(text);
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          const text = chunk.toString();
+          output += text;
+          process.stderr.write(text);
+        });
+        child.on("error", (error) => reject(Object.assign(error, { output })));
         child.on("close", (status) => {
-          if (status === 0) resolve();
+          if (status === 0) resolve(output);
           else {
             reject(
               Object.assign(new Error(`Command failed with exit code ${status}: ${cmd}`), {
                 status,
+                output,
               }),
             );
           }
@@ -953,25 +951,6 @@ export async function init(options: InitOptions): Promise<InitResult> {
   );
   const pmName = detectPackageManagerName(root);
   const shouldInstall = options.install ?? true;
-  // The real runner doesn't capture output, so ask pnpm which builds it
-  // ignored. A test `_exec` only gets an inspection when it gives one.
-  const inspectIgnoredBuilds =
-    options._inspectPnpmIgnoredBuilds ?? (options._exec ? undefined : inspectPnpmIgnoredBuilds);
-  const pnpmHasIgnoredBuilds = () =>
-    pmName === "pnpm" &&
-    inspectIgnoredBuilds !== undefined &&
-    hasAutomaticallyIgnoredBuilds(inspectIgnoredBuilds(root));
-  // pnpm (strictDepBuilds, the default since pnpm 11) fails the install when
-  // it ignores build scripts. It still records them, so `pnpm ignored-builds`
-  // lists them after the failed install. That list can predate this install,
-  // so it only counts when the install got as far as writing package.json.
-  const isPnpmApproveBuildsFailure = (error: unknown) =>
-    pmName === "pnpm" &&
-    (isApproveBuildsError(error) ||
-      (error instanceof Error &&
-        "manifestChanged" in error &&
-        error.manifestChanged === true &&
-        pnpmHasIgnoredBuilds()));
 
   const isStaticExport =
     platform === "cloudflare" && (await resolvesToStaticExport(root, existingViteConfigPath));
@@ -1127,7 +1106,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
           dependencyEntriesAdded.push(...added);
         }
       } catch (error) {
-        if (!isPnpmApproveBuildsFailure(error)) throw error;
+        if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
         dependencyInstallNeedsApproval = true;
       }
     }
@@ -1154,7 +1133,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
         devDependencyEntriesAdded.push(...added);
       }
     } catch (error) {
-      if (!isPnpmApproveBuildsFailure(error)) throw error;
+      if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
       dependencyInstallNeedsApproval = true;
     }
   }
@@ -1172,7 +1151,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
         dependencyEntriesAdded.push(...added);
       }
     } catch (error) {
-      if (!isPnpmApproveBuildsFailure(error)) throw error;
+      if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
       dependencyInstallNeedsApproval = true;
     }
     console.log();
@@ -1191,13 +1170,27 @@ export async function init(options: InitOptions): Promise<InitResult> {
         devDependencyEntriesAdded.push(...added);
       }
     } catch (error) {
-      if (!isPnpmApproveBuildsFailure(error)) throw error;
+      if (pmName !== "pnpm" || !isApproveBuildsError(error)) throw error;
       dependencyInstallNeedsApproval = true;
     }
     console.log();
   }
 
-  if (shouldInstall && !dependencyInstallNeedsApproval && pnpmHasIgnoredBuilds()) {
+  if (
+    pmName === "pnpm" &&
+    shouldInstall &&
+    !dependencyInstallNeedsApproval &&
+    !options._exec &&
+    hasAutomaticallyIgnoredBuilds(inspectPnpmIgnoredBuilds(root))
+  ) {
+    dependencyInstallNeedsApproval = true;
+  } else if (
+    pmName === "pnpm" &&
+    shouldInstall &&
+    !dependencyInstallNeedsApproval &&
+    options._inspectPnpmIgnoredBuilds &&
+    hasAutomaticallyIgnoredBuilds(options._inspectPnpmIgnoredBuilds(root))
+  ) {
     dependencyInstallNeedsApproval = true;
   }
 

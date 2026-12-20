@@ -1,45 +1,35 @@
 #!/usr/bin/env node
-// Stand-in for pnpm used by tests/init-install-stdio.test.ts. It records what
-// its stdout is, the way pnpm (through supports-color) decides whether to
-// print colors, and installs nothing.
+// Stand-in for pnpm used by tests/init-install-stdio.test.ts. It records the
+// FORCE_COLOR it was given, which is how pnpm (through supports-color) decides
+// to print colors when its output is not a terminal, and installs nothing.
 //
 // With VINEXT_FAKE_PNPM_BLOCK_BUILDS set, it acts like pnpm with
-// strictDepBuilds (the default since pnpm 11): `add` writes the dependencies
-// to package.json, then fails because it ignored a build script, and
-// `ignored-builds` lists it afterwards.
+// strictDepBuilds (the default since pnpm 11): `add` prints
+// ERR_PNPM_IGNORED_BUILDS and fails.
 //
-// With VINEXT_FAKE_PNPM_FAIL set, `add` fails before writing package.json (a
-// network or resolution failure), in a project where `ignored-builds`
-// already lists a build ignored by an earlier install.
+// With VINEXT_FAKE_PNPM_FAIL set, `add` fails for another reason, in a project
+// where `ignored-builds` already lists a build ignored by an earlier install.
 const fs = require("node:fs");
 const args = process.argv.slice(2);
-const stat = fs.fstatSync(1);
 fs.appendFileSync(
   process.env.VINEXT_FAKE_PNPM_LOG,
-  JSON.stringify({
-    args,
-    isTTY: Boolean(process.stdout.isTTY),
-    dev: stat.dev,
-    ino: stat.ino,
-    isFIFO: stat.isFIFO(),
-  }) + "\n",
+  JSON.stringify({ args, forceColor: process.env.FORCE_COLOR ?? null }) + "\n",
 );
 
 const blockBuilds = Boolean(process.env.VINEXT_FAKE_PNPM_BLOCK_BUILDS);
 const fail = Boolean(process.env.VINEXT_FAKE_PNPM_FAIL);
 
-if (args[0] === "ignored-builds" && (blockBuilds || fail)) {
+if (args[0] === "ignored-builds" && fail) {
   process.stdout.write("Automatically ignored builds during installation:\n  esbuild\n");
 } else if (args[0] === "add" && blockBuilds) {
-  const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8"));
-  const field = args.includes("-D") ? "devDependencies" : "dependencies";
-  pkg[field] ??= {};
-  for (const spec of args.slice(1).filter((arg) => !arg.startsWith("-"))) {
-    const at = spec.lastIndexOf("@");
-    pkg[field][at > 0 ? spec.slice(0, at) : spec] = "1.0.0";
-  }
-  fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+  process.stdout.write(
+    "[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: esbuild@0.28.2\n\n" +
+      'Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.\n',
+  );
   process.exitCode = 1;
 } else if (args[0] === "add" && fail) {
+  process.stderr.write("[ERR_PNPM_FETCH_404] GET https://registry.npmjs.org/vinext: Not Found\n");
   process.exitCode = 1;
+} else if (args[0] === "add") {
+  process.stdout.write("fake pnpm add done\n");
 }
