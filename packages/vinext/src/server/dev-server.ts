@@ -2037,8 +2037,11 @@ async function renderErrorPage(
   const cacheControl = context.cacheControl ?? DEV_PAGES_CACHE_CONTROL;
   // renderError() sets its never-cache policy before the error page's hooks
   // run, over any policy already set, so a response they end keeps it. A
-  // completed render replaces it.
-  if (!res.headersSent) res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+  // completed render replaces it. A notFound render goes through
+  // pages-handler.ts `render404(..., false)`, which keeps the policy as it is.
+  if (!res.headersSent && context.notFoundSrcPage === undefined) {
+    res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+  }
   const matcher = fileMatcher ?? createValidFileMatcher();
   // Try specific status page first, then _error, then fallback
   const candidates = statusCode === 404 ? ["404", "_error"] : ["_error"];

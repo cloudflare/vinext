@@ -8,9 +8,6 @@ export default function ErrorPage(): never {
 }
 
 ErrorPage.getInitialProps = ({ req, res }: { req?: IncomingMessage; res?: ServerResponse }) => {
-  if (req?.url?.includes("end-in-hook") && res) {
-    res.statusCode = 500;
-    res.end("ended in getInitialProps");
-  }
+  if (req?.url?.includes("end-in-hook") && res) res.end("ended in getInitialProps");
   return {};
 };
