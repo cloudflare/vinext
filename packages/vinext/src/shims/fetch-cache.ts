@@ -768,8 +768,8 @@ type BufferedFetchResponse = {
 
 // The request's refetches of stale entries, by cache key, background and
 // foreground alike, like Next.js's `workStore.pendingRevalidates`. Each
-// resolves to the buffered fresh response as soon as it is buffered, without
-// waiting for the cache write; the entry stays until the write settles.
+// resolves to the buffered fresh response without waiting for the cache write,
+// and, as in Next.js, leaves the map once the response is buffered.
 const getRequestFetchRefreshes = cacheForRequest(
   () => new Map<string, Promise<BufferedFetchResponse>>(),
 );
@@ -822,18 +822,17 @@ function startFetchRefresh(
   const release = () => {
     if (refreshes.get(cacheKey) === buffered) refreshes.delete(cacheKey);
   };
-  // Like Next.js, which tracks the write apart from the buffered response
-  // (`cache-set-${cacheKey}`), readers don't wait for the write.
-  const settled = buffered
-    .then(async (fresh) => {
-      // A failed write keeps the fresh response rather than fetching again.
-      await write(responseFromBuffer(fresh)).catch((err: unknown) => {
-        console.error("[vinext] fetch cache write error:", err);
-      });
-    })
-    .finally(release);
+  // Like Next.js, the entry goes once the response is buffered or the refetch
+  // fails, and the write is tracked apart from it (`cache-set-${cacheKey}`), so
+  // readers don't wait for the write.
+  buffered.then(release, release);
+  const settled = buffered.then(async (fresh) => {
+    // A failed write keeps the fresh response rather than fetching again.
+    await write(responseFromBuffer(fresh)).catch((err: unknown) => {
+      console.error("[vinext] fetch cache write error:", err);
+    });
+  });
   // Its readers handle a failure.
-  buffered.catch(() => {});
   settled.catch(() => {});
   refreshes.set(cacheKey, buffered);
   return { buffered, settled, release };

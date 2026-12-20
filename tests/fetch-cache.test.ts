@@ -1597,10 +1597,11 @@ describe("fetch cache shim", () => {
     expect(set).toHaveBeenCalledOnce();
   });
 
-  // Like Next.js, which keeps the buffered response in `pendingRevalidates[cacheKey]` and
-  // the cache write under `cache-set-${cacheKey}`, a later read sharing the refetch gets
-  // the buffered response without waiting for the write, and doesn't fetch again.
-  it("a read sharing a foreground fetch refresh doesn't wait for its cache write", async () => {
+  // Like Next.js (patch-fetch.ts), which drops `pendingRevalidates[cacheKey]` once the
+  // response is buffered and tracks the cache write apart under `cache-set-${cacheKey}`,
+  // a later read whose entry is still stale, because the write is blocked, refetches on
+  // its own, and neither read waits for a write.
+  it("a later read doesn't wait for a foreground fetch refresh's cache write", async () => {
     await fetch("https://api.example.com/foreground-blocked-write", {
       next: { revalidate: 1 },
     });
@@ -1634,14 +1635,14 @@ describe("fetch cache shim", () => {
         const follower = await fetch("https://api.example.com/foreground-blocked-write", {
           next: { revalidate: 1 },
         });
-        expect((await follower.json()).count).toBe(2);
+        expect((await follower.json()).count).toBe(3);
       },
     );
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     releaseWrite();
     await Promise.all(waitUntil);
-    expect(set).toHaveBeenCalledOnce();
+    expect(set).toHaveBeenCalledTimes(2);
   });
 
   // Like Next.js's `doOriginalFetch(true)` (patch-fetch.ts), a stale entry's refetch
