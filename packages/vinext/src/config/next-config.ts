@@ -572,8 +572,9 @@ export async function findVinextNextConfigInPlugins(
  * the Vite config replaces; and the plugin's `appDir` and `disableAppRouter`.
  *
  * Like the plugin's config hook, it reloads dotenv from the Vite config's
- * `envDir` (the project root by default) in `mode` before it loads
- * next.config. Errors loading the Vite config propagate, as they do in dev
+ * `envDir` (the project root by default) in the Vite config's `mode` (`mode`
+ * when it sets none), and restores the NODE_ENV the Vite config may have
+ * changed, before it loads next.config. Errors loading the Vite config propagate, as they do in dev
  * and build.
  */
 export async function loadProjectConfig(
@@ -590,6 +591,10 @@ export async function loadProjectConfig(
   let envDir: string | false | undefined;
   let inline: NextConfigInput | null = null;
   let routeRoot: VinextRouteRootConfig | null = null;
+  let configMode = mode;
+  // What the Vite config and its imports may change: like the plugin's config
+  // hook, next.config loads under the NODE_ENV the command set.
+  const nodeEnv = process.env.NODE_ENV;
   if (viteConfigPath) {
     const { loadConfigFromFile } = await import("vite");
     const loaded = await loadConfigFromFile(
@@ -607,6 +612,10 @@ export async function loadProjectConfig(
     if (typeof loaded?.config.root === "string") {
       projectRoot = path.resolve(root, loaded.config.root);
     }
+    // Like Vite without a --mode flag, the config's own `mode` wins.
+    if (typeof loaded?.config.mode === "string" && loaded.config.mode) {
+      configMode = loaded.config.mode;
+    }
     envDir = loaded?.config.envDir;
     inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
     routeRoot = await findVinextRouteRootConfigInPlugins(loaded?.config.plugins);
@@ -616,7 +625,14 @@ export async function loadProjectConfig(
   // resolves from the project root, and `false` loads no dotenv files.
   unloadDotenv();
   if (envDir !== false) {
-    loadDotenv({ root: envDir ? path.resolve(projectRoot, envDir) : projectRoot, mode });
+    loadDotenv({
+      root: envDir ? path.resolve(projectRoot, envDir) : projectRoot,
+      mode: configMode,
+    });
+  }
+  if (process.env.NODE_ENV !== nodeEnv) {
+    if (nodeEnv === undefined) Reflect.deleteProperty(process.env, "NODE_ENV");
+    else Reflect.set(process.env, "NODE_ENV", nodeEnv);
   }
   const nextConfig = inline
     ? await resolveNextConfigInput(inline, phase)

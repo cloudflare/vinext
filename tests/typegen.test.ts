@@ -809,15 +809,19 @@ describe("generateRouteTypes with typedRoutes", () => {
       // (not a page.ts(x) or .md(x) file) and pages/api/index.ts (the
       // reserved /api page) are left out. As in Next.js, the (..) marker
       // below the @modal slot climbs from feed/foo, so it intercepts /feed/bar.
+      // Route handlers below a slot or an interception marker count too, as
+      // in Next.js: app/dashboard/@team/members and app/feed/(.)hooks.
       expect(staticRoutes).toBe(`type StaticRoutes = 
     | \`/\` // app/page.tsx
     | \`/about\` // pages/about.tsx
     | \`/api-test\` // app/api-test/route.ts
     | \`/dashboard\` // app/dashboard/page.tsx
+    | \`/dashboard/members\` // app/dashboard/@team/members/route.ts
     | \`/dashboard/settings\` // app/dashboard/settings/page.tsx
     | \`/feed\` // app/feed/page.tsx
     | \`/feed/%5Bslug%5D\` // app/feed/(.)%5Bslug%5D/page.tsx
     | \`/feed/bar\` // app/feed/@modal/foo/(..)bar/page.tsx
+    | \`/feed/hooks\` // app/feed/(.)hooks/route.ts
     | \`/x/%5Bslug%5D\` // app/x/%5Bslug%5D/page.tsx
     | \`pages/api/hello.ts\` // pages/api/hello.ts
   `);
@@ -947,13 +951,18 @@ describe("generateRouteTypes with typedRoutes", () => {
 
       // The fixture's Vite config sets root: "site" and appDir: "frontend",
       // and its inline nextConfig turns typedRoutes on only when it sees
-      // site/.env.production, which the plugin loads from that root.
+      // site/.env.staging, which the plugin loads from that root in the
+      // config's mode: "staging", and the NODE_ENV from before the Vite
+      // config changed it.
       expect(process.env.VINEXT_TEST_TYPED_ROUTES).toBeUndefined();
+      const nodeEnv = process.env.NODE_ENV;
       let projectConfig: Awaited<ReturnType<typeof loadProjectConfig>>;
       try {
         projectConfig = await loadProjectConfig(root, PHASE_PRODUCTION_BUILD, "production");
+        expect(process.env.NODE_ENV).toBe(nodeEnv);
       } finally {
         unloadDotenv();
+        Reflect.set(process.env, "NODE_ENV", nodeEnv);
       }
       const projectRoot = path.join(root, "site");
       expect(projectConfig.root).toBe(projectRoot);

@@ -8,7 +8,7 @@ import { appRouteGraph } from "./routing/app-router.js";
 import { apiRouter, pagesRouter } from "./routing/pages-router.js";
 import { patternToNextFormat } from "./routing/route-validation.js";
 import { decodeRouteSegment } from "./routing/utils.js";
-import { normalizePageExtensions } from "./routing/file-matcher.js";
+import { normalizePageExtensions, scanWithExtensions } from "./routing/file-matcher.js";
 import { compareStrings } from "./utils/compare.js";
 import {
   normalizePathTokens,
@@ -249,9 +249,9 @@ async function collectRouteTypeModel(
   const addLinkPage = (route: string, file: string) => {
     if (NEXT_TYPED_PAGE_FILE_RE.test(file)) model.linkPages.push([route, file]);
   };
+  model.linkRouteHandlers = await collectLinkRouteHandlers(appDir, pageExtensions);
   for (const route of graph.routes) {
     const linkRoute = nextAppRoute(route.routeSegments);
-    if (route.routePath) model.linkRouteHandlers.push([linkRoute, route.routePath]);
     // A synthetic slot sub-route's page is a fallback from another route;
     // its own pages are the slot pages below.
     if (route.pagePath && !route.childrenSlot?.synthetic) addLinkPage(linkRoute, route.pagePath);
@@ -647,6 +647,78 @@ function nextAppRoute(routeSegments: readonly string[]): string {
       segment !== "" && !(segment.startsWith("(") && segment.endsWith(")")) && segment[0] !== "@",
   );
   return `/${segments.join("/")}`.replace(/%5F/g, "_");
+}
+
+/**
+ * App route handlers as typed links take them, from every `route.*` file
+ * outside private `_` folders, including those below `@slot`s and
+ * interception markers, which the route graph doesn't route. Like other app
+ * routes, groups and slots are dropped, and an intercepting handler resolves
+ * to the route it intercepts.
+ *
+ * Ported from Next.js: collectAppFiles and processAppRoutes in
+ * packages/next/src/build/route-discovery.ts, and resolveInterceptingRoute in
+ * packages/next/src/server/lib/router-utils/route-types-utils.ts
+ */
+async function collectLinkRouteHandlers(
+  appDir: string,
+  pageExtensions?: readonly string[],
+): Promise<LinkRoute[]> {
+  const files: string[] = [];
+  for await (const file of scanWithExtensions(
+    "**/route",
+    appDir,
+    normalizePageExtensions(pageExtensions),
+    (name) => name.startsWith("_"),
+  )) {
+    files.push(file);
+  }
+  return files.sort(compareStrings).map((file) => {
+    const route = nextAppRoute(
+      path
+        .dirname(file)
+        .split("/")
+        .filter((s) => s !== "."),
+    );
+    return [resolveInterceptingRoute(route), path.join(appDir, file)];
+  });
+}
+
+// Ported from Next.js: packages/next/src/shared/lib/router/utils/interception-routes.ts
+const INTERCEPTION_ROUTE_MARKERS = ["(..)(..)", "(.)", "(..)", "(...)"] as const;
+
+/**
+ * The route an intercepting app route intercepts, or the route itself. Like
+ * Next.js, a route it can't resolve stays as it is.
+ *
+ * Ported from Next.js: resolveInterceptingRoute and
+ * extractInterceptionRouteInformation
+ */
+function resolveInterceptingRoute(route: string): string {
+  for (const segment of route.split("/")) {
+    const marker = INTERCEPTION_ROUTE_MARKERS.find((m) => segment.startsWith(m));
+    if (!marker) continue;
+    const [interceptingPath, interceptedPath] = route.split(marker, 2);
+    if (!interceptingPath || !interceptedPath) return route;
+    const interceptingRoute = nextAppRoute(interceptingPath.split("/"));
+    switch (marker) {
+      case "(.)":
+        return interceptingRoute === "/"
+          ? `/${interceptedPath}`
+          : `${interceptingRoute}/${interceptedPath}`;
+      case "(..)":
+        if (interceptingRoute === "/") return route;
+        return interceptingRoute.split("/").slice(0, -1).concat(interceptedPath).join("/");
+      case "(...)":
+        return `/${interceptedPath}`;
+      case "(..)(..)": {
+        const parts = interceptingRoute.split("/");
+        if (parts.length <= 2) return route;
+        return parts.slice(0, -2).concat(interceptedPath).join("/");
+      }
+    }
+  }
+  return route;
 }
 
 /**
