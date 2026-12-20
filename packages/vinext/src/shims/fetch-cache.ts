@@ -1437,12 +1437,25 @@ export function refreshStaleFetchInForeground(
   // canceled on Workers along with the request that set it.
   const now = Date.now();
   const replaced = pendingRefreshes.get(cacheKey);
-  if (replaced && now < replaced.deadline) return replaced.promise.then(responseFromBuffer);
-  // The replaced refresh starts no write after this, so its late finish can't
-  // overwrite this one's newer value.
-  if (replaced) replaced.superseded = true;
+  if (replaced && !replaced.settled && now < replaced.deadline) {
+    return replaced.promise.then(responseFromBuffer);
+  }
+  // The replaced refresh starts no write after this and drops the rewrite it
+  // still has pending, so it can't overwrite this one's newer value. A write it,
+  // or a refresh it replaced, already started can still land after this one's
+  // (CacheHandler.set is asynchronous), so this one stores its value again
+  // once those settle.
+  const previousWrites = replaced ? (replaced.writes ?? replaced.previousWrites) : undefined;
+  if (replaced) {
+    replaced.superseded = true;
+    replaced.rewrite = undefined;
+  }
 
   const ctx = getRequestExecutionContext();
+  const release = () => {
+    if (pendingRefreshes.get(cacheKey) === entry) pendingRefreshes.delete(cacheKey);
+  };
+  let rewriting = false;
   const fresh = fetchFresh()
     .catch((err: unknown) => {
       console.error("[vinext] fetch cache foreground refresh failed, retrying:", err);
@@ -1469,22 +1482,33 @@ export function refreshStaleFetchInForeground(
           console.error("[vinext] fetch cache write error:", err);
         });
       const written = store();
-      // A write the replaced refresh started before this one replaced it can
-      // still land after this one (CacheHandler.set is asynchronous), so this
-      // value is stored again once that write settles, unless a newer refresh
-      // replaced this one too and does it instead.
-      const replacedWrites = replaced?.writes;
-      entry.writes = replacedWrites
-        ? shareIsolatePromise(
-            written.then(() => replacedWrites).then(() => (entry.superseded ? undefined : store())),
-            ctx,
-          )
-        : tagPromiseWithRequest(written);
+      if (previousWrites) {
+        // The rewrite, unless a newer refresh replaces this one first and
+        // does it instead.
+        rewriting = true;
+        entry.rewrite = store;
+        entry.writes = shareIsolatePromise(
+          written
+            .then(() => previousWrites)
+            .then(() => entry.rewrite?.())
+            .finally(() => {
+              rewriting = false;
+              entry.rewrite = undefined;
+              if (entry.settled) release();
+            }),
+          ctx,
+        );
+      } else {
+        entry.writes = tagPromiseWithRequest(written);
+      }
       await written;
       return buffered;
     })
     .finally(() => {
-      if (pendingRefreshes.get(cacheKey) === entry) pendingRefreshes.delete(cacheKey);
+      // Later reads stop joining it. With a rewrite pending it stays in the
+      // map until that settles, so a later refresh still finds and replaces it.
+      entry.settled = true;
+      if (!rewriting) release();
     });
   // With no request scope the map is the isolate's, and other requests await
   // the refresh, so it carries this request's tag (see isolate-shared-promise.ts).
@@ -1497,6 +1521,8 @@ export function refreshStaleFetchInForeground(
     promise: shared,
     deadline: now + DEDUP_TIMEOUT_MS,
     superseded: false,
+    settled: false,
+    previousWrites,
   };
   pendingRefreshes.set(cacheKey, entry);
   return fresh.then(({ response }) => response);

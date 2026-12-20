@@ -1912,6 +1912,60 @@ describe("fetch cache shim", () => {
     }
   });
 
+  it("keeps the newest refresh's value when a refresh still waiting to store its value again is replaced", async () => {
+    const url = "https://api.example.com/foreground-no-scope-late-write-third";
+    await fetch(url, { next: { revalidate: 1 } });
+    expireAllFetchEntries();
+    cleanup?.();
+    cleanup = null;
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const originalSet = handler.set.bind(handler);
+    let releaseFirstWrite!: () => void;
+    const firstWriteGate = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
+    const set = vi.spyOn(handler, "set").mockImplementationOnce(async (...args) => {
+      await firstWriteGate;
+      return originalSet(...args);
+    });
+    const readCount = async () =>
+      ((await (await fetch(url, { next: { revalidate: 1 } })).json()) as { count: number }).count;
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      // A: its write is held.
+      expect(await readCount()).toBe(2);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+
+      // B replaces A past its deadline and stores its value, then still has to
+      // store it again after A's write.
+      vi.advanceTimersByTime(60_000);
+      expect(await readCount()).toBe(3);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(2));
+      await set.mock.results[1]?.value;
+      await flush();
+
+      // B's entry goes stale, and C refreshes it before A's write lands.
+      vi.advanceTimersByTime(2_000);
+      expect(await readCount()).toBe(4);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(3));
+      await set.mock.results[2]?.value;
+
+      // A lands; C, not B, stores its value again after it.
+      releaseFirstWrite();
+      await set.mock.results[0]?.value;
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(4));
+      await set.mock.results[3]?.value;
+      await flush();
+      expect(set).toHaveBeenCalledTimes(4);
+      expect(await readCount()).toBe(4);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns a foreground refresh's response to its reader before the body ends", async () => {
     await fetch("https://api.example.com/foreground-streaming-error", {
       next: { revalidate: 1 },
