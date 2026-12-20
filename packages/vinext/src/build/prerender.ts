@@ -623,7 +623,8 @@ function isExportableRouteHandler(routePath: string): boolean {
  * A Route Handler's `dynamicParams`: Next.js fails a static export when a
  * dynamic route sets it to true. For a Route Handler, only the route file's
  * own exports count. "unknown" when it is exported in a form the build can't
- * read (a re-export, or a value that isn't a boolean literal).
+ * read (a re-export, a value that isn't a boolean literal, or a function or
+ * class declaration).
  * Ported from Next.js: packages/next/src/build/static-paths/app.ts
  * (buildAppStaticPaths) and build/segment-config/app/app-segments.ts
  * (collectAppRouteSegments).
