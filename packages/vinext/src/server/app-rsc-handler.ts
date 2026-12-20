@@ -1266,13 +1266,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // Next.js's router-server.ts renders the 404 for a request outside the
     // basePath like any other miss, and base-server.ts sends it with the
     // development `no-store`, set last so it also wins over an uncacheable
-    // interception's policy. A subresource gets its plain-text 404 first.
-    if (
-      options.isDev &&
-      normalized.status === 404 &&
-      !isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-    ) {
-      return withRenderedUnmatchedRouteCacheControl(normalized);
+    // interception's policy. A subresource gets its 404 first, with the
+    // never-cache policy router-server.ts sets before that check.
+    if (options.isDev && normalized.status === 404) {
+      return isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ? withUnmatchedRouteCacheControl(normalized)
+        : withRenderedUnmatchedRouteCacheControl(normalized);
     }
     return normalized;
   }

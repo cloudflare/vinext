@@ -230,7 +230,7 @@ function devPagesNotFoundCacheControl(preview: PagesPreviewState): string {
  * (route-module.ts), and pages-handler.ts sends the private draft-mode policy
  * over the development `no-store` when the request carries valid preview data.
  */
-function devPagesErrorCacheControl(req: IncomingMessage): string {
+export function devPagesErrorCacheControl(req: IncomingMessage): string {
   const preview = getPagesPreviewState(req.headers.cookie, {
     isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
   });
@@ -984,9 +984,10 @@ export function createSSRHandler(
             `${locale ? `/${locale}` : ""}${localeStrippedUrl}`;
         } else {
           // Next.js's router-server.ts renders /404 for this miss, and
-          // pages-handler.ts sends it with the development `no-store`. Its
-          // middleware soft miss answers before that, with no Cache-Control.
-          notFoundHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
+          // pages-handler.ts sends it with the development `no-store`, or the
+          // private draft-mode policy under a valid preview. Its middleware
+          // soft miss answers before that, with no Cache-Control.
+          notFoundHeaders["Cache-Control"] = devPagesErrorCacheControl(req);
         }
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
         res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);

@@ -816,12 +816,18 @@ export async function runPagesRequest(
     // plain-text 404. That case sets status 404 after middleware's, so both
     // responses keep middleware's headers but not its status.
     deps.dataNotFoundResponse.body?.cancel().catch(() => {});
-    return {
-      type: "response",
-      response: isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
-        : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
-    };
+    if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method),
+      };
+    }
+    // The development server's deferred miss carries the policy Next.js sends
+    // with its rendered /404 there, set after middleware's.
+    const dataNotFound = buildNextDataNotFoundResponse();
+    const deferredCacheControl = deps.dataNotFoundResponse.headers.get("cache-control");
+    if (deferredCacheControl) dataNotFound.headers.set("Cache-Control", deferredCacheControl);
+    return { type: "response", response: mergeHeaders(dataNotFound, middlewareHeaders) };
   }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
     // The page handler reads the marker from this request, against the

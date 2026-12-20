@@ -30,6 +30,10 @@ const CUSTOM_404_STATIC_PROPS_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-custom-404-static-props",
 );
+const SKIP_PROXY_URL_NORMALIZE_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-skip-proxy-url-normalize",
+);
 const PRIVATE_NEVER_CACHE = "private, no-cache, no-store, max-age=0, must-revalidate";
 
 describe("dev Cache-Control (Pages Router)", () => {
@@ -238,6 +242,37 @@ describe("dev Cache-Control (Pages Router, custom 404 with getStaticProps)", () 
     TIMEOUT,
   );
 
+  // Next.js derives draft mode for the /404 it renders for these misses, and
+  // pages-handler.ts sends the private draft-mode policy over `no-store`.
+  for (const [name, dataPath] of [
+    ["no page matches", "BUILD_ID/does-not-exist.json"],
+    ["has a stale build ID", "stale-build-id/gsp-not-found.json"],
+  ]) {
+    it(
+      `sends the private preview policy for a _next/data request that ${name} under a valid preview`,
+      async () => {
+        const page = await (await fetch(`${baseUrl}/gsp-not-found`)).text();
+        const buildId = /"buildId":"([^"]+)"/.exec(page)?.[1];
+        expect(buildId).toBeTruthy();
+        const previewRes = await fetch(`${baseUrl}/api/preview`);
+        await previewRes.text();
+        const cookie = previewRes.headers
+          .getSetCookie()
+          .map((value) => value.split(";", 1)[0])
+          .join("; ");
+        expect(cookie).toContain("__prerender_bypass=");
+
+        const res = await fetch(`${baseUrl}/_next/data/${dataPath.replace("BUILD_ID", buildId!)}`, {
+          headers: { cookie, "x-nextjs-data": "1" },
+        });
+        await res.text();
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
+      },
+      TIMEOUT,
+    );
+  }
+
   for (const page of ["gsp-not-found", "gssp-not-found"]) {
     // Next.js's pages-handler.ts only fills a missing /404 policy, so a
     // response `_app.getInitialProps` ends keeps the page's.
@@ -263,6 +298,34 @@ describe("dev Cache-Control (Pages Router, custom 404 with getStaticProps)", () 
       TIMEOUT,
     );
   }
+});
+
+// With skipProxyUrlNormalize, a stale build ID's data miss is answered after
+// the middleware step, where the request pipeline rebuilds it.
+describe("dev Cache-Control (Pages Router, skipProxyUrlNormalize)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(SKIP_PROXY_URL_NORMALIZE_FIXTURE_DIR));
+  }, TIMEOUT);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it(
+    "sends no-store for a _next/data request with a stale build ID",
+    async () => {
+      const res = await fetch(`${baseUrl}/_next/data/stale-build-id/index.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      await res.text();
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
 });
 
 describe("dev Cache-Control (App Router)", () => {

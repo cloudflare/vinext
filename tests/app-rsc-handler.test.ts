@@ -520,6 +520,23 @@ describe("createAppRscHandler", () => {
       },
     );
 
+    // router-server.ts sets its never-cache policy before it answers a
+    // subresource without rendering.
+    it("sends a subresource outside the basePath with the never-cache policy in development without basePath: false rules", async () => {
+      const handler = createHandler({ isDev: true, renderNotFound: async () => null });
+
+      const response = await handler(
+        new Request("https://example.test/elsewhere.png", {
+          headers: { "sec-fetch-dest": "image" },
+        }),
+        null,
+      );
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("cache-control")).toBe(NEVER_CACHE);
+      await response.text();
+    });
+
     it.each([
       { name: "dispatched directly", staged: false },
       { name: "dispatched through the response stage", staged: true },
