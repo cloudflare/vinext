@@ -9587,6 +9587,16 @@ describe("Production server middleware (Pages Router)", () => {
       expect(unserializable.status).toBe(500);
     });
 
+    // A direct `/500` request already has status 500 when the page is
+    // prepared, as in dev, so its data URL (answered with the HTML document)
+    // gets no matched path.
+    it("adds no matched path to the /500 data response", async () => {
+      const page = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/500.json`);
+      expect(page.status).toBe(500);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("x-nextjs-matched-path")).toBeNull();
+    });
+
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {
       // /isr-test uses getStaticProps with revalidate. The data endpoint
       // must bypass the cached HTML body and surface pageProps as JSON —

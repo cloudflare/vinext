@@ -851,17 +851,15 @@ describe("middleware", () => {
 
   // Next.js's `sendRenderResult` returns on an ETag 304 before it sets the
   // page's content type, but a getServerSideProps 204 data response keeps the
-  // JSON one it was given.
+  // JSON one it was given. `/500` answers a data URL with its HTML document.
   it("keeps a bodyless response's own content type only on page data responses", async () => {
-    const run = (status: number, contentType: string, isDataReq: boolean) =>
+    const run = (status: number, contentType: string, isDataReq: boolean, pattern = "/ssr-page") =>
       runPagesRequest(
-        makeRequest("/ssr-page"),
+        makeRequest(pattern),
         baseDeps({
           isDataReq,
           isDataRequest: isDataReq,
-          matchPageRoute: vi
-            .fn()
-            .mockReturnValue({ route: { isDynamic: false, pattern: "/ssr-page" } }),
+          matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern } }),
           renderPage: vi.fn(
             async () => new Response(null, { status, headers: { "content-type": contentType } }),
           ),
@@ -879,6 +877,38 @@ describe("middleware", () => {
     if (noContent.type !== "response") return;
     expect(noContent.response.status).toBe(204);
     expect(noContent.response.headers.get("content-type")).toBe("application/json");
+
+    const errorPageNotModified = await run(304, "text/html; charset=utf-8", true, "/500");
+    expect(errorPageNotModified.type).toBe("response");
+    if (errorPageNotModified.type !== "response") return;
+    expect(errorPageNotModified.response.status).toBe(304);
+    expect(errorPageNotModified.response.headers.get("content-type")).toBeNull();
+  });
+
+  // The page handler gives a direct `/404` or `/500` request that status
+  // before the page renders, so, as in Next.js's route module `prepare`, its
+  // data request gets no matched path, staged or added after render.
+  it.each(["/404", "/500"])("adds no matched path to a %s data request", async (pattern) => {
+    const renderPage = vi.fn(
+      async (_request: Request, _url: string, _options: unknown, staged?: Headers) =>
+        new Response(staged?.get("x-nextjs-matched-path") ?? "", {
+          status: pattern === "/404" ? 404 : 500,
+        }),
+    );
+    const result = await runPagesRequest(
+      makeRequest(pattern),
+      baseDeps({
+        isDataReq: true,
+        isDataRequest: true,
+        matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern } }),
+        renderPage,
+      }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(await result.response.text()).toBe("");
+    expect(result.response.headers.get("x-nextjs-matched-path")).toBeNull();
   });
 
   it("does not add matched-path metadata when middleware overrides the response status", async () => {

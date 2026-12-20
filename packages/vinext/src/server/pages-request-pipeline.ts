@@ -1227,8 +1227,14 @@ export async function runPagesRequest(
     // `prepare`, before the page renders, when the status so far is 200, so
     // getServerSideProps sees it on `res`, and a status it sets, a notFound or
     // a failed render keeps it.
+    // A direct request for `/404` or `/500` already has that status when the
+    // page handler prepares it (its `renderStatusCode`), so it gets none.
     const matchedPathForRender = (match: PageRouteMatch | null): string | null =>
-      (isDataReq || isDataRequest) && match && (middlewareStatus ?? 200) === 200
+      (isDataReq || isDataRequest) &&
+      match &&
+      match.route.pattern !== "/404" &&
+      match.route.pattern !== "/500" &&
+      (middlewareStatus ?? 200) === 200
         ? matchedPathnameForRoute(match.route.pattern)
         : null;
     // Convert staged middleware headers to a Web Headers object for renderPage.
@@ -1417,9 +1423,13 @@ export async function runPagesRequest(
         resolvedUrl === originalResolvedUrl && !resumedResultForRuntime ? "0" : "1";
     }
     // A matched page's data response with a bodyless status (getServerSideProps
-    // set it) keeps its JSON Content-Type, as in Next.js.
+    // set it) keeps its JSON Content-Type, as in Next.js. `/500` answers a data
+    // URL with its HTML document, whose ETag 304 carries none.
     const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus, {
-      keepOwnBodylessContentType: (isDataReq || isDataRequest) && !!renderPageMatch,
+      keepOwnBodylessContentType:
+        (isDataReq || isDataRequest) &&
+        !!renderPageMatch &&
+        renderPageMatch.route.pattern !== "/500",
     });
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
     // mergeHeaders may create a new Response object (losing non-standard properties),

@@ -668,10 +668,16 @@ describe("renderPagesFallback", () => {
   );
 
   // Next.js keeps the JSON content type on a getServerSideProps 204 data
-  // response under pass-through middleware, but its HTML ETag 304 has none.
+  // response under pass-through middleware, but its HTML ETag 304 has none,
+  // and `/500` answers a data URL with its HTML document.
   it("keeps a bodyless response's own content type only on Pages data renders", async () => {
-    const render = async (status: number, contentType: string, isDataRequest: boolean) => {
-      const request = new Request("http://localhost/pages-dir/search");
+    const render = async (
+      status: number,
+      contentType: string,
+      isDataRequest: boolean,
+      pattern = "/pages-dir/search",
+    ) => {
+      const request = new Request(`http://localhost${pattern}`);
       return renderPagesFallback(
         {
           isDataRequest,
@@ -687,6 +693,7 @@ describe("renderPagesFallback", () => {
         {
           ...defaultDeps,
           loadPagesEntry: () => ({
+            matchPageRoute: vi.fn(() => ({ route: { isDynamic: false, pattern } })),
             renderPage: vi.fn(
               () => new Response(null, { status, headers: { "content-type": contentType } }),
             ),
@@ -704,6 +711,10 @@ describe("renderPagesFallback", () => {
     expect(notModified?.status).toBe(304);
     expect(notModified?.headers.get("x-middleware-response")).toBe("present");
     expect(notModified?.headers.get("content-type")).toBeNull();
+
+    const errorPageNotModified = await render(304, "text/html; charset=utf-8", true, "/500");
+    expect(errorPageNotModified?.status).toBe(304);
+    expect(errorPageNotModified?.headers.get("content-type")).toBeNull();
   });
 
   it("matches rewritten Pages data requests against the rewritten destination", async () => {
