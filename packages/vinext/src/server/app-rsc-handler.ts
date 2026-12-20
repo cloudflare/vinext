@@ -778,8 +778,6 @@ type RenderPagesFallbackOptions = {
     runsInitialProps?: boolean,
     noFallback?: { routes: readonly string[] },
   ) => Promise<Response>;
-  /** Whether the app's middleware ran for this request. */
-  hasMiddleware?: boolean;
   isDataRequest?: boolean;
   isRscRequest: boolean;
   initialResponseHeaders?: Headers;
@@ -2927,7 +2925,6 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               allowRscDocumentFallback:
                 didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
               dispatchPagesResponseStage,
-              hasMiddleware: Boolean(runMiddleware),
               isDataRequest,
               isRscRequest,
               matchKind,

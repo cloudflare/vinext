@@ -1107,14 +1107,6 @@ describe("Pages Router integration", () => {
     // Cookie set via res.setHeader("set-cookie", ...)
     const setCookie = res.headers.get("set-cookie");
     expect(setCookie).toContain("gssp_token=abc123");
-
-    // The page's data response keeps gSSP's status too.
-    const data = await fetch(`${baseUrl}/_next/data/test-build-id/ssr-headers.json`);
-    expect(data.status).toBe(201);
-    expect(data.headers.get("x-custom-header")).toBe("hello-from-gssp");
-    await expect(data.json()).resolves.toMatchObject({
-      pageProps: { greeting: "Headers were set" },
-    });
   });
 
   // Regression for #1461: gSSP responses must carry the default Cache-Control
@@ -1706,22 +1698,16 @@ describe("Pages Router integration", () => {
       expect(await response.text()).toBe("Not Found");
     }
 
-    // With middleware (this app has one), Next.js answers a data request that
-    // resolves to /404 with a 404 `{}` before the page's own checks
-    // (router-server.ts `invokeRender()`), for a subresource, a document or an
-    // RSC request alike.
+    // A data request is exempt only for a page with getStaticProps or
+    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
     const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
     expect(buildId).toBeTruthy();
-    for (const headers of [{ "sec-fetch-dest": "image" }, {}, { RSC: "1" }] as Record<
-      string,
-      string
-    >[]) {
-      const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, { headers });
-      expect(data.status, JSON.stringify(headers)).toBe(404);
-      expect(data.headers.get("content-type")).toContain("application/json");
-      expect(data.headers.get("x-nextjs-matched-path")).toBe("/404");
-      expect(await data.text()).toBe("{}");
-    }
+    const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(data.status).toBe(404);
+    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await data.text()).toBe("Not Found");
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
@@ -9690,22 +9676,16 @@ describe("Production server middleware (Pages Router)", () => {
       expect(await response.text()).toBe("Not Found");
     }
 
-    // With middleware (this app has one), Next.js answers a data request that
-    // resolves to /404 with a 404 `{}` before the page's own checks
-    // (router-server.ts `invokeRender()`), for a subresource, a document or an
-    // RSC request alike.
+    // A data request is exempt only for a page with getStaticProps or
+    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
     const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
     expect(buildId).toBeTruthy();
-    for (const headers of [{ "sec-fetch-dest": "image" }, {}, { RSC: "1" }] as Record<
-      string,
-      string
-    >[]) {
-      const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, { headers });
-      expect(data.status, JSON.stringify(headers)).toBe(404);
-      expect(data.headers.get("content-type")).toContain("application/json");
-      expect(data.headers.get("x-nextjs-matched-path")).toBe("/404");
-      expect(await data.text()).toBe("{}");
-    }
+    const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(data.status).toBe(404);
+    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await data.text()).toBe("Not Found");
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.

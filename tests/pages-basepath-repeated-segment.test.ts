@@ -132,8 +132,8 @@ describe.each(["development", "production"] as const)(
     });
 
     // Next.js base-server.ts: a /404 render answers a non-HTML
-    // `Sec-Fetch-Dest` with the plain-text 404. Its data request never gets
-    // there in this app, which has middleware.
+    // `Sec-Fetch-Dest` with the plain-text 404, except for a data request to
+    // a page with getStaticProps (`isNextDataRequest`), as this one has.
     it("returns a plain-text 404 for subresource requests to the getStaticProps /404 page", async () => {
       const res = await fetch(`${baseUrl}/docs/404/`, {
         headers: { "sec-fetch-dest": "image" },
@@ -150,11 +150,8 @@ describe.each(["development", "production"] as const)(
         headers: { "sec-fetch-dest": "image" },
         redirect: "manual",
       });
-      // With middleware, Next.js answers a data request that resolves to /404
-      // with a 404 `{}` before any page check (router-server.ts `invokeRender()`).
-      expect(data.status).toBe(404);
       expect(data.headers.get("content-type")).toContain("application/json");
-      expect(await data.text()).toBe("{}");
+      expect(await data.json()).toMatchObject({ pageProps: {} });
     });
 
     it("runs middleware for the page's data request", async () => {
