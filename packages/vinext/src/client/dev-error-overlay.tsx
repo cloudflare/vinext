@@ -40,6 +40,7 @@ import {
   dismissOverlay,
   expandOverlay,
   getOverlaySnapshot,
+  isConsoleErrorSource,
   minimizeOverlay,
   reportToOverlay,
   setOverlayIndex,
@@ -227,21 +228,33 @@ export function interceptPagesDevConsoleErrors(): void {
 }
 
 function reportPagesConsoleError(error: Error): void {
-  // An Error the overlay shows already, or whose report is queued, stays one
-  // entry.
-  if (shownEntry(error) || pendingConsoleErrors.has(error)) return;
+  if (pendingConsoleErrors.has(error)) return;
+  // React's owner is only set while console.error runs: read it now, for the
+  // key that ties repeated reports of one issue together.
+  captureErrorOwnerStack(error);
+  // An Error the overlay shows already stays that one entry.
+  if (shownEntry(error)) {
+    consoleReportedErrors.add(error);
+    return;
+  }
   // Report from a microtask: the log may come from a render, and the overlay
   // must not update its store synchronously then. Until then, a throw of the
-  // same Error is dropped, and once it is shown, so is a later throw or a
-  // React catch of it.
+  // same Error is dropped, and while its entry is shown, so is a later throw
+  // or a React catch of it. Each queued report inserts in its own microtask,
+  // so reports keep the order they were logged in, and the runtime reports
+  // queued behind them wait (afterQueuedConsoleReports).
   pendingConsoleErrors.add(error);
   pendingConsoleReports++;
   queueMicrotask(() => {
     pendingConsoleReports--;
     pendingConsoleErrors.delete(error);
-    consoleReportedErrors.add(error);
-    if (shownEntry(error)) return;
-    reportDevError(error, { source: "caught" });
+    if (shownEntry(error)) {
+      consoleReportedErrors.add(error);
+      return;
+    }
+    // A console report: it joins console deduplication, and isn't remembered
+    // past its entry, so after Fast Refresh clears it a throw shows again.
+    reportDevError(error, { source: "pages-console-error" });
   });
 }
 
@@ -534,7 +547,7 @@ function reportDevError(
 
   // A console error stays reportable by the other channels once its entry
   // is gone; they check the entry instead (isShownAsConsoleError).
-  if (options.source !== "console-error") rememberReported(error);
+  if (!isConsoleErrorSource(options.source)) rememberReported(error);
 
   const message =
     error instanceof Error
@@ -558,7 +571,7 @@ function reportDevError(
         )
       : undefined);
 
-  if (options.source === "console-error" || options.source === "vite") {
+  if (isConsoleErrorSource(options.source) || options.source === "vite") {
     insertDevError(error, options, message, stack, dedupeKey);
   } else {
     // A runtime report keeps its place behind queued console reports.
@@ -594,7 +607,7 @@ function insertDevError(
   const identity = options.identity === undefined ? error : options.identity;
   if (identity && typeof identity === "object") {
     entryIdByError.set(identity, id);
-    if (options.source === "console-error") consoleReportedErrors.add(identity);
+    if (isConsoleErrorSource(options.source)) consoleReportedErrors.add(identity);
   }
   if (!inserted) return;
 
@@ -746,6 +759,7 @@ const SOURCE_LABEL: Record<Source, string> = {
   "window-error": "Unhandled Script Error",
   unhandledrejection: "Unhandled Promise Rejection",
   "console-error": "Console Error",
+  "pages-console-error": "Runtime Error",
 };
 
 function DevErrorOverlayApp(): React.ReactNode {

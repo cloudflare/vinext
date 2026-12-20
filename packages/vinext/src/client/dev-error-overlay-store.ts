@@ -9,7 +9,15 @@ export type Source =
   | "caught"
   | "window-error"
   | "unhandledrejection"
-  | "console-error";
+  | "console-error"
+  // A Pages Router console.error of an Error, which Next.js shows as a
+  // Runtime Error.
+  | "pages-console-error";
+
+// Whether a report came from console.error, in either router.
+export function isConsoleErrorSource(source: Source): boolean {
+  return source === "console-error" || source === "pages-console-error";
+}
 
 export type ReportedError = {
   id: number;
@@ -82,14 +90,14 @@ export function reportToOverlay(
   const expand = options.expand ?? true;
   // As in Next.js's mergeErrorEvent, a duplicate leaves the overlay as it is.
   // Returns the entry it matched (inserted: false), else the new entry's id.
-  // A key matches when either side is a Console Error; runtime reports stay
-  // one entry each, as before (selectUnreportedInitialDevServerErrors counts
-  // them per React report).
+  // A key matches when either side came from console.error; runtime reports
+  // stay one entry each, as before (selectUnreportedInitialDevServerErrors
+  // counts them per React report).
   if (error.dedupeKey !== undefined) {
     const existing = snapshot.errors.find(
       (entry) =>
         entry.dedupeKey === error.dedupeKey &&
-        (entry.source === "console-error" || error.source === "console-error"),
+        (isConsoleErrorSource(entry.source) || isConsoleErrorSource(error.source)),
     );
     if (existing) return { id: existing.id, inserted: false };
   }

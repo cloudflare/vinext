@@ -63,4 +63,50 @@ test.describe("Pages Router dev error overlay: console.error", () => {
     await page.waitForTimeout(500);
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
+
+  test("shows Errors logged back to back in the order they were logged", async ({ page }) => {
+    await page.getByTestId("log-two").click();
+
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeVisible({ timeout: 10_000 });
+    // The newest entry is shown first.
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText("2 of 2");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "pages-console-error: second",
+    );
+    await page.getByTestId("vinext-dev-error-prev").click();
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText("1 of 2");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "pages-console-error: first",
+    );
+  });
+
+  test("shows equal Errors logged from one call site as one entry", async ({ page }) => {
+    await page.getByTestId("log-same-site").click();
+
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Runtime Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "pages-console-error: same call site",
+    );
+    await page.waitForTimeout(500);
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("shows a logged Error thrown after its entry was dismissed", async ({ page }) => {
+    await page.getByTestId("log-kept").click();
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Runtime Error");
+
+    // Dismissing clears the entries, as Fast Refresh does.
+    await page.getByTestId("vinext-dev-error-close").click();
+    await expect(dialog).toBeHidden();
+
+    await page.getByTestId("throw-kept").click();
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Unhandled Script Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "pages-console-error: logged, dismissed, then thrown",
+    );
+  });
 });
