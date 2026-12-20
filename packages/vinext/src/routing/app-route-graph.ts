@@ -1378,8 +1378,12 @@ function collectParallelRouteTopology(
       });
     }
   }
-  // Next.js sorts by `split("/").length`, a stable sort keeping scan order.
-  catchAllPages.sort((left, right) => right.depth - left.depth);
+  // Next.js sorts the app paths it scans (recursiveReadDir's
+  // `pathnames.sort()`), then by `split("/").length` with a stable sort, so
+  // equally deep catch-alls go in app path order.
+  catchAllPages.sort(
+    (left, right) => right.depth - left.depth || compareStrings(left.appPath, right.appPath),
+  );
   if (levelsByParent.size > 0) {
     // A level's own default.tsx is its children default. The page scan
     // doesn't list defaults outside slot folders, so probe for it.
@@ -1756,9 +1760,13 @@ function discoverSlotSubRoutes(
         else catchAllMirrors.push({ key: slot.key, appPath });
         mirrors.set(slot.key, { ownerSegments, mirror });
       }
-      // Array#sort is stable, keeping slot order for paths of equal depth.
+      // Next.js sorts the app paths it scans (recursiveReadDir's
+      // `pathnames.sort()`) before its stable depth sort, so equally deep
+      // catch-alls go in app path order.
       catchAllMirrors.sort(
-        (left, right) => right.appPath.split("/").length - left.appPath.split("/").length,
+        (left, right) =>
+          right.appPath.split("/").length - left.appPath.split("/").length ||
+          compareStrings(left.appPath, right.appPath),
       );
       for (const { key, appPath } of catchAllMirrors) {
         if (matchedAppPaths.some((matched) => hasMatchedSlots(matched, appPath))) {
