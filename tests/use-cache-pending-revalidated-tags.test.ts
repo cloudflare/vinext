@@ -28,6 +28,7 @@ import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runti
 import { cacheTag, revalidatePath, updateTag } from "../packages/vinext/src/shims/cache.js";
 import { setCurrentFetchSoftTags } from "../packages/vinext/src/shims/fetch-cache.js";
 import { setHeadersAccessPhase } from "../packages/vinext/src/shims/headers.js";
+import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -264,6 +265,70 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     // dated with the revalidation, as expired, and only the request that
     // stored it knows it came after.
     expect(await inServerAction(() => cached())).toBe("own-request-2");
+  });
+
+  it("reuses the regenerated entry while a remote handler's write is still pending", async () => {
+    // Its writes land only when released, like a KV `put` still in flight.
+    class HeldWriteAdapter extends LaggingAdapter {
+      private readonly held: Array<() => void> = [];
+      override set(...args: Parameters<LaggingAdapter["set"]>): Promise<void> {
+        if (!this.holding) return super.set(...args);
+        return new Promise((resolve) => {
+          this.held.push(() => resolve(super.set(...args)));
+        });
+      }
+      holding = false;
+      release() {
+        for (const land of this.held.splice(0)) land();
+      }
+    }
+    const adapter = new HeldWriteAdapter();
+    setDataCacheHandler(adapter);
+    const { cached, runs } = taggedCounter("held-write");
+    await inServerAction(() => cached());
+    tick();
+
+    adapter.holding = true;
+    // In a work store, a call returns once its write has started.
+    const reads = await runInWorkStoreScope(() =>
+      inServerAction(async () => {
+        updateTag("pending-tag");
+        tick();
+        const first = await cached();
+        tick();
+        return [first, await cached()];
+      }),
+    );
+    adapter.release();
+
+    expect(reads).toEqual(["held-write-2", "held-write-2"]);
+    expect(runs()).toBe(2);
+  });
+
+  it("reuses the regenerated entry when the handler's write fails", async () => {
+    class FailingWriteAdapter extends LaggingAdapter {
+      failing = false;
+      override set(...args: Parameters<LaggingAdapter["set"]>): Promise<void> {
+        return this.failing ? Promise.reject(new Error("write failed")) : super.set(...args);
+      }
+    }
+    const adapter = new FailingWriteAdapter();
+    setDataCacheHandler(adapter);
+    const { cached, runs } = taggedCounter("failed-write");
+    await inServerAction(() => cached());
+    tick();
+
+    adapter.failing = true;
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      tick();
+      const first = await cached();
+      tick();
+      return [first, await cached()];
+    });
+
+    expect(reads).toEqual(["failed-write-2", "failed-write-2"]);
+    expect(runs()).toBe(2);
   });
 
   it("compares a revalidated path's implicit tag with the entry's date too", async () => {

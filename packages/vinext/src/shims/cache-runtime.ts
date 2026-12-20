@@ -1604,21 +1604,27 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                 ...(staleEntry ? { staleEntry } : {}),
               });
             }
+            // Kept from when the write starts, not when it settles: a call in a
+            // request returns before a remote write lands, and a later call
+            // must reuse the entry rather than read the handler while it is
+            // still missing or stale there. A failed write keeps it too. Like
+            // Next.js, which retains the invocation while its write is pending
+            // and keeps its metadata when the write fails (`pendingCompletion`
+            // in use-cache-wrapper.ts). Only what a handler keeps: it stores no
+            // `revalidate: 0` entry, and plain "use cache" no `expire: 0` one.
+            if (revalidateSeconds !== 0 && effectiveLife.expire !== 0) {
+              recordRequestFill?.(
+                cacheValue.data.url,
+                {
+                  lastModified: timestamp,
+                  value: cacheValue,
+                  cacheControl: cacheContext.cacheControl,
+                },
+                ctx.tags,
+              );
+            }
             const stored = write.then(
-              () => {
-                // Only what a handler keeps: it stores no `revalidate: 0` entry,
-                // and plain "use cache" no `expire: 0` one.
-                if (revalidateSeconds === 0 || effectiveLife.expire === 0) return;
-                recordRequestFill?.(
-                  cacheValue.data.url,
-                  {
-                    lastModified: timestamp,
-                    value: cacheValue,
-                    cacheControl: cacheContext.cacheControl,
-                  },
-                  ctx.tags,
-                );
-              },
+              () => undefined,
               () => {
                 // A handler failure skips caching but must not fail the render.
               },
