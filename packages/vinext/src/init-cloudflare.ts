@@ -101,6 +101,17 @@ export function validateCloudflarePlatformSetup(
       return;
     }
     const typedConfigPath = path.join(context.root, "cloudflare.config.ts");
+    // Init keeps an existing cloudflare.config.ts, so the assets-only one it
+    // wrote for a static export would leave this Worker with no entrypoint or
+    // bindings. Stop before changing anything.
+    if (
+      fs.existsSync(typedConfigPath) &&
+      fs.readFileSync(typedConfigPath, "utf-8").includes(STATIC_EXPORT_TYPED_CONFIG_MARKER)
+    ) {
+      throw new Error(
+        'cloudflare.config.ts is the assets-only config vinext init writes for a static export, but this app no longer sets output: "export". Delete cloudflare.config.ts and rerun vinext init to generate the Worker config.',
+      );
+    }
     if (cloudflare.cdnCache === "static-assets" && fs.existsSync(typedConfigPath)) {
       throw new Error(
         "Static Assets cache setup for an existing cloudflare.config.ts must be configured manually. " +
@@ -677,6 +688,33 @@ function staticExportAssets(directory = "dist/client") {
   return { directory, not_found_handling: "404-page" };
 }
 
+/**
+ * The directory of a Wrangler `assets` value that is exactly the block init
+ * writes for a static export, or null for any other value.
+ */
+function staticExportAssetsDirectoryOf(assetsSource: string): string | null {
+  let assets: unknown;
+  try {
+    assets = JSON.parse(stripJsonComments(assetsSource));
+  } catch {
+    return null;
+  }
+  if (!isUnknownRecord(assets)) return null;
+  const keys = Object.keys(assets).sort();
+  return keys.length === 2 &&
+    keys[0] === "directory" &&
+    keys[1] === "not_found_handling" &&
+    assets.not_found_handling === "404-page" &&
+    typeof assets.directory === "string" &&
+    assets.directory.length > 0
+    ? assets.directory
+    : null;
+}
+
+/** The line that marks the `cloudflare.config.ts` init writes for a static export. */
+const STATIC_EXPORT_TYPED_CONFIG_MARKER =
+  "// A static export deploys as static assets only, with no Worker code.";
+
 function generateStaticExportWranglerConfig(info: CloudflareProjectInfo, today: string): string {
   const config = {
     $schema: "node_modules/wrangler/config-schema.json",
@@ -690,7 +728,7 @@ function generateStaticExportWranglerConfig(info: CloudflareProjectInfo, today: 
 function generateStaticExportTypedConfig(info: CloudflareProjectInfo, today: string): string {
   return `import { defineConfig, defineWorker } from "cf/config";
 
-// A static export deploys as static assets only, with no Worker code.
+${STATIC_EXPORT_TYPED_CONFIG_MARKER}
 export default defineConfig({
   worker: defineWorker({
     name: ${JSON.stringify(info.projectName)},
@@ -1393,6 +1431,36 @@ export function updateWranglerConfigForCloudflare(
     return updateWranglerConfigForStaticExport(code, context.staticExportAssetsDirectory);
   }
   let output = code;
+  const workerAssets = (directory: string) =>
+    JSON.stringify(
+      {
+        directory,
+        html_handling: HTML_HANDLING,
+        not_found_handling: "none",
+        binding: "ASSETS",
+        run_worker_first: DEFAULT_RUN_WORKER_FIRST,
+      },
+      null,
+      2,
+    ).replaceAll("\n", "\n  ");
+  // The assets block init writes for a static export serves the 404 page for
+  // any URL with no file, so a Worker behind it would never see page routes.
+  // Once the app is no longer an export, give it the Worker's assets instead,
+  // in the same directory.
+  const staticExportAssets = findTopLevelJsonProperty(output, "main")
+    ? null
+    : findTopLevelJsonProperty(output, "assets");
+  const staticExportDirectory = staticExportAssets
+    ? staticExportAssetsDirectoryOf(
+        output.slice(staticExportAssets.valueStart, staticExportAssets.valueEnd),
+      )
+    : null;
+  if (staticExportAssets && staticExportDirectory !== null) {
+    output =
+      output.slice(0, staticExportAssets.valueStart) +
+      workerAssets(staticExportDirectory) +
+      output.slice(staticExportAssets.valueEnd);
+  }
   // Without `main` and `assets` the Cloudflare plugin builds the project as
   // assets-only: the build emits no `dist/server/wrangler.json`, and the deploy
   // reports success while every route 404s. Keep these in sync with
@@ -1402,18 +1470,7 @@ export function updateWranglerConfigForCloudflare(
     output = appendTopLevelJsonProperty(output, `  "main": ${JSON.stringify(workerEntry)}`);
   }
   if (!findTopLevelJsonProperty(output, "assets")) {
-    const assets = JSON.stringify(
-      {
-        directory: "dist/client",
-        html_handling: HTML_HANDLING,
-        not_found_handling: "none",
-        binding: "ASSETS",
-        run_worker_first: DEFAULT_RUN_WORKER_FIRST,
-      },
-      null,
-      2,
-    ).replaceAll("\n", "\n  ");
-    output = appendTopLevelJsonProperty(output, `  "assets": ${assets}`);
+    output = appendTopLevelJsonProperty(output, `  "assets": ${workerAssets("dist/client")}`);
   }
   if (options.cdnCache === "static-assets") {
     const assetsProperty = findTopLevelJsonProperty(output, "assets")!;

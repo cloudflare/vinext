@@ -186,6 +186,8 @@ With `--legacy-wrangler-cloudflare-init`, `wrangler.jsonc` sets `"assets": { "di
 
 An export set up by an earlier `vinext init` still deploys a Worker, and deploy prints a warning. To deploy static assets only, remove `cloudflare()` from the Vite config, and the Worker entry (`entrypoint` or `main`) and bindings from the Cloudflare config, then set the not-found handling above (`notFoundHandling: "404-page"`, or `"not_found_handling": "404-page"` in `wrangler.jsonc`). Configs from an earlier init set it to `"none"`, which leaves unmatched URLs without the exported `404.html`.
 
+When an app drops `output: "export"`, rerun `vinext init`. With `--legacy-wrangler-cloudflare-init`, it adds `main` and replaces the static export's `assets` block with the Worker's, and it restores the Worker scripts. A `cloudflare.config.ts` written for a static export stops init: delete it and rerun `vinext init` to generate the Worker config.
+
 ## Use Workers bindings
 
 Import `env` from `cloudflare:workers` in Server Components, Route Handlers, and Server Actions. Configure each binding in the Worker's `env` object in `cloudflare.config.ts`.

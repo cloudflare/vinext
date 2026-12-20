@@ -379,8 +379,9 @@ export function addScripts(
             ? "wrangler dev"
             : "wrangler dev --config dist/server/wrangler.json"
         : "vinext start",
-      // Earlier inits served a static export's Worker build.
-      options.staticExport ? ["wrangler dev --config dist/server/wrangler.json"] : [],
+      // Earlier inits served a static export's Worker build, and a static
+      // export's assets once an app is no longer an export.
+      options.staticExport ? ["wrangler dev --config dist/server/wrangler.json"] : ["wrangler dev"],
     );
 
     if (platform === "cloudflare") {
@@ -395,14 +396,17 @@ export function addScripts(
             : options.warmCdnCache
               ? "vinext-cloudflare deploy --config dist/server/wrangler.json --warm-cache"
               : "vinext-cloudflare deploy --config dist/server/wrangler.json",
-        // Earlier inits deployed a static export's Worker build.
+        // Earlier inits deployed a static export's Worker build, or, for an
+        // app that is no longer an export, its assets.
         options.staticExport
           ? [
               "vinext-cloudflare deploy --warm-cache",
               "vinext-cloudflare deploy --config dist/server/wrangler.json",
               "vinext-cloudflare deploy --config dist/server/wrangler.json --warm-cache",
             ]
-          : [],
+          : options.legacyWrangler
+            ? ["vinext-cloudflare deploy"]
+            : [],
       );
       if (options.deployResponseStore && !pkg.scripts["deploy:response-store"]) {
         pkg.scripts["deploy:response-store"] = !options.legacyWrangler
