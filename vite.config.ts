@@ -42,8 +42,9 @@ export default defineConfig({
       "tests/e2e/cloudflare-next-intl-example/**",
       "examples/**",
       "packages/types/next/upstream/**",
-      // Keeps an escaped identifier that formatting would rewrite.
+      // Keep escaped identifiers that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
+      "tests/fixtures/app-prefetch-segment-config-invalid/app/escaped-identifier/**",
     ],
   },
   lint: {
@@ -238,6 +239,7 @@ export default defineConfig({
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-prefetch-segment-config.test.ts",
             "tests/app-public-file-rewrite.test.ts",
             "tests/app-proxy-headers-live-view.test.ts",
             "tests/app-route-client-preloads-production.test.ts",
@@ -379,6 +381,7 @@ export default defineConfig({
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-prefetch-segment-config.test.ts",
             "tests/app-public-file-rewrite.test.ts",
             "tests/app-proxy-headers-live-view.test.ts",
             "tests/app-route-client-preloads-production.test.ts",
