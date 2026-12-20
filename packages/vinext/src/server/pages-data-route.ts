@@ -197,6 +197,19 @@ export function buildNextDataPropsJsonResponse(
 }
 
 /**
+ * Whether a render for a `_next/data` request answered with the JSON data
+ * representation, judged from the response itself. A page that answers a
+ * data URL with its HTML document (`/500`) carries an HTML content type.
+ */
+export function isNextDataJsonResponse(response: Response): boolean {
+  const contentType = response.headers.get("content-type");
+  if (!contentType) return false;
+  const semicolon = contentType.indexOf(";");
+  const mediaType = semicolon === -1 ? contentType : contentType.slice(0, semicolon);
+  return mediaType.trim().toLowerCase() === "application/json";
+}
+
+/**
  * Build the 404 response Next.js returns for an unknown `_next/data` page.
  * Next.js renders this as a normal 404 page, but the body shape that clients
  * see for a missing page-data endpoint is the literal string `"{ }"` for the

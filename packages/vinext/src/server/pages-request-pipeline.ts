@@ -32,6 +32,7 @@ import {
 import {
   buildMiddlewarePrefetchSkipResponse,
   buildNextDataNotFoundResponse,
+  isNextDataJsonResponse,
 } from "./pages-data-route.js";
 import {
   cloneRequestWithHeaders,
@@ -1418,14 +1419,12 @@ export async function runPagesRequest(
       matchedPathHeaders[VINEXT_PRERENDER_REWRITTEN_HEADER] =
         resolvedUrl === originalResolvedUrl && !resumedResultForRuntime ? "0" : "1";
     }
-    // A matched page's data response with a bodyless status (getServerSideProps
-    // set it) keeps its JSON Content-Type, as in Next.js. `/500` answers a data
-    // URL with its HTML document, whose ETag 304 carries none.
+    // A page data response with a bodyless status (getServerSideProps set it)
+    // keeps its JSON Content-Type, as in Next.js. Judge it from the response,
+    // not the route match, which is optional: `/500` answers a data URL with
+    // its HTML document, whose ETag 304 carries none.
     const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus, {
-      keepOwnBodylessContentType:
-        (isDataReq || isDataRequest) &&
-        !!renderPageMatch &&
-        renderPageMatch.route.pattern !== "/500",
+      keepOwnBodylessContentType: (isDataReq || isDataRequest) && isNextDataJsonResponse(response),
     });
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
     // mergeHeaders may create a new Response object (losing non-standard properties),

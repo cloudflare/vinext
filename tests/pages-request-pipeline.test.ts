@@ -853,13 +853,21 @@ describe("middleware", () => {
   // page's content type, but a getServerSideProps 204 data response keeps the
   // JSON one it was given. `/500` answers a data URL with its HTML document.
   it("keeps a bodyless response's own content type only on page data responses", async () => {
-    const run = (status: number, contentType: string, isDataReq: boolean, pattern = "/ssr-page") =>
+    const run = (
+      status: number,
+      contentType: string,
+      isDataReq: boolean,
+      pattern = "/ssr-page",
+      withMatcher = true,
+    ) =>
       runPagesRequest(
         makeRequest(pattern),
         baseDeps({
           isDataReq,
           isDataRequest: isDataReq,
-          matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern } }),
+          matchPageRoute: withMatcher
+            ? vi.fn().mockReturnValue({ route: { isDynamic: false, pattern } })
+            : undefined,
           renderPage: vi.fn(
             async () => new Response(null, { status, headers: { "content-type": contentType } }),
           ),
@@ -877,6 +885,13 @@ describe("middleware", () => {
     if (noContent.type !== "response") return;
     expect(noContent.response.status).toBe(204);
     expect(noContent.response.headers.get("content-type")).toBe("application/json");
+
+    // The route matcher is optional; the data render is judged from its response.
+    const unmatchedNoContent = await run(204, "application/json", true, "/ssr-page", false);
+    expect(unmatchedNoContent.type).toBe("response");
+    if (unmatchedNoContent.type !== "response") return;
+    expect(unmatchedNoContent.response.status).toBe(204);
+    expect(unmatchedNoContent.response.headers.get("content-type")).toBe("application/json");
 
     const errorPageNotModified = await run(304, "text/html; charset=utf-8", true, "/500");
     expect(errorPageNotModified.type).toBe("response");

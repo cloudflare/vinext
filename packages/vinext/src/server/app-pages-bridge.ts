@@ -13,6 +13,7 @@ import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
+import { isNextDataJsonResponse } from "./pages-data-route.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -416,11 +417,12 @@ export async function renderPagesFallback(
       if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
     }
     const response = applyDraftModeCookie(
-      // `/500` answers a data URL with its HTML document.
+      // Judged from the response, since an entry may have no matcher: `/500`
+      // answers a data URL with its HTML document.
       applyPagesMiddlewareContext(
         pagesRes,
         middlewareContext,
-        isDataRequest && pageMatch !== null && pageMatch.route.pattern !== "/500",
+        isDataRequest && isNextDataJsonResponse(pagesRes),
       ),
       getDraftModeCookieHeader(),
     );

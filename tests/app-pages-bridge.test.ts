@@ -676,6 +676,7 @@ describe("renderPagesFallback", () => {
       contentType: string,
       isDataRequest: boolean,
       pattern = "/pages-dir/search",
+      withMatcher = true,
     ) => {
       const request = new Request(`http://localhost${pattern}`);
       return renderPagesFallback(
@@ -693,7 +694,9 @@ describe("renderPagesFallback", () => {
         {
           ...defaultDeps,
           loadPagesEntry: () => ({
-            matchPageRoute: vi.fn(() => ({ route: { isDynamic: false, pattern } })),
+            ...(withMatcher
+              ? { matchPageRoute: vi.fn(() => ({ route: { isDynamic: false, pattern } })) }
+              : {}),
             renderPage: vi.fn(
               () => new Response(null, { status, headers: { "content-type": contentType } }),
             ),
@@ -706,6 +709,13 @@ describe("renderPagesFallback", () => {
     expect(noContent?.status).toBe(204);
     expect(noContent?.headers.get("x-middleware-response")).toBe("present");
     expect(noContent?.headers.get("content-type")).toBe("application/json");
+
+    // An entry without a matcher renders as "indeterminate"; the data render
+    // is judged from its response.
+    const unmatchedNoContent = await render(204, "application/json", true, undefined, false);
+    expect(unmatchedNoContent?.status).toBe(204);
+    expect(unmatchedNoContent?.headers.get("x-middleware-response")).toBe("present");
+    expect(unmatchedNoContent?.headers.get("content-type")).toBe("application/json");
 
     const notModified = await render(304, "text/html; charset=utf-8", false);
     expect(notModified?.status).toBe(304);
