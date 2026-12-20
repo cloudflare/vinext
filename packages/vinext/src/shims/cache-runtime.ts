@@ -30,6 +30,7 @@
 import { cache as reactCache } from "react";
 import {
   getUseCacheHandler,
+  holdsCacheEntry,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -1401,6 +1402,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       let requestFill: CacheHandlerValue | undefined;
       if (!_isOnDemandRevalidate() && !forceRevalidateDevPrivate) {
         requestFill = isDevPrivate ? undefined : _getRequestCacheFill(cacheKey, softTags);
+        // The fill only orders the entry after the request's revalidations: a
+        // built-in handler must still hold it, so the request reuses no more
+        // than the handler keeps (nothing at `cacheMaxMemorySize: 0`).
+        if (requestFill?.value && holdsCacheEntry(handler, cacheKey, requestFill.value) === false) {
+          requestFill = undefined;
+        }
         if (requestFill) {
           existing = requestFill;
         } else {
@@ -1611,8 +1618,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             // Next.js, which retains the invocation while its write is pending
             // and keeps its metadata when the write fails (`pendingCompletion`
             // in use-cache-wrapper.ts). Only what a handler keeps: it stores no
-            // `revalidate: 0` entry, and plain "use cache" no `expire: 0` one.
-            if (revalidateSeconds !== 0 && effectiveLife.expire !== 0) {
+            // `revalidate: 0` entry, and plain "use cache" no `expire: 0` one,
+            // and a built-in handler may keep nothing or drop an oversized
+            // entry (its `set()` has stored it, or not, by now).
+            if (
+              revalidateSeconds !== 0 &&
+              effectiveLife.expire !== 0 &&
+              holdsCacheEntry(handler, cacheValue.data.url, cacheValue) !== false
+            ) {
               recordRequestFill?.(
                 cacheValue.data.url,
                 {

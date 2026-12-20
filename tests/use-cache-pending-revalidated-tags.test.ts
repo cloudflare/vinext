@@ -19,6 +19,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   MemoryCacheHandler,
+  NoOpCacheHandler,
   setDataCacheHandler,
   type CacheHandler,
   type CacheHandlerValue,
@@ -329,6 +330,47 @@ describe('"use cache" after a tag revalidated in the same request', () => {
 
     expect(reads).toEqual(["failed-write-2", "failed-write-2"]);
     expect(runs()).toBe(2);
+  });
+
+  it.each([
+    ["the no-op handler", () => new NoOpCacheHandler()],
+    ["a memory handler sized zero", () => new MemoryCacheHandler({ cacheMaxMemorySize: 0 })],
+    ["a memory handler too small for the entry", () => new MemoryCacheHandler(1)],
+  ])("keeps no fill that %s doesn't store", async (_name, createHandler) => {
+    setDataCacheHandler(createHandler());
+    const { cached, runs } = taggedCounter(`not-stored-${_name}`);
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      tick();
+      const first = await cached();
+      tick();
+      return [first, await cached()];
+    });
+
+    expect(reads).toEqual([`not-stored-${_name}-1`, `not-stored-${_name}-2`]);
+    expect(runs()).toBe(2);
+  });
+
+  it("keeps no fill the memory handler has since evicted", async () => {
+    // Room for one entry: the second fill evicts the first.
+    const handler = new MemoryCacheHandler(1);
+    setDataCacheHandler(handler);
+    vi.spyOn(
+      handler as unknown as { estimateEntrySize: () => number },
+      "estimateEntrySize",
+    ).mockReturnValue(1);
+    const a = taggedCounter("evicted-a");
+    const b = taggedCounter("evicted-b");
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      tick();
+      const first = await a.cached();
+      await b.cached();
+      tick();
+      return [first, await a.cached()];
+    });
+
+    expect(reads).toEqual(["evicted-a-1", "evicted-a-2"]);
   });
 
   it("compares a revalidated path's implicit tag with the entry's date too", async () => {

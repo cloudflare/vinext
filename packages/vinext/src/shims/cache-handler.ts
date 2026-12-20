@@ -296,6 +296,27 @@ export function hasPrerenderedPagesReader(): boolean {
   return getPrerenderedPagesReader() !== undefined;
 }
 
+/** A built-in handler's check that it still holds a value it was given. */
+const HOLDS_ENTRY = Symbol.for("vinext.cacheHandlerHoldsEntry");
+
+/**
+ * Whether `handler` still holds `value` under `key`, whatever its tags say:
+ * `false` for a handler that keeps nothing (the no-op handler, a memory handler
+ * sized zero) or a memory handler that dropped or evicted it, and `undefined`
+ * for a handler that can't tell, such as a remote adapter.
+ *
+ * @internal
+ */
+export function holdsCacheEntry(
+  handler: CacheHandler,
+  key: string,
+  value: IncrementalCacheValue,
+): boolean | undefined {
+  if (isolateLocalStorage(handler) === "none") return false;
+  const holds = (handler as Partial<Record<typeof HOLDS_ENTRY, unknown>>)[HOLDS_ENTRY];
+  return typeof holds === "function" ? Boolean(holds.call(handler, key, value)) : undefined;
+}
+
 /** Whether `handler` is the built-in memory handler, from any module instance. */
 export function isBuiltInMemoryCacheHandler(handler: CacheHandler): boolean {
   return (handler as unknown as Record<PropertyKey, unknown>)[MEMORY_CACHE_HANDLER_BRAND] === true;
@@ -336,6 +357,11 @@ export class MemoryCacheHandler implements CacheHandler {
     // At size zero nothing is stored, so it is a no-op store, as Next.js's
     // `createDefaultCacheHandler(0)` is.
     this[ISOLATE_LOCAL_HANDLER] = this.maxMemoryCacheSize === 0 ? "none" : "memory";
+  }
+
+  /** See `holdsCacheEntry`. Doesn't count as a read for eviction. */
+  [HOLDS_ENTRY](key: string, value: IncrementalCacheValue): boolean {
+    return this.store.get(key)?.value === value;
   }
 
   // Like Next.js's memory caches, the key counts too: "use cache" keys carry the
