@@ -1139,7 +1139,7 @@ export default {
       ["dist/ with an ssr outDir of dist/server", '"./dist/"', `"dist/server"`, true],
       ["dist/ with no ssr outDir", '"dist"', undefined, true],
     ])(
-      "with cache warming and a top-level build outDir of %s, pins the Worker: %s",
+      "with cache warming and a top-level build outDir of %s, pins the Worker only under dist",
       (_name, buildOutDir, ssrOutDir, pinned) => {
         // Two-stage warming rejects a generated config outside the top-level build.outDir.
         const environments = ssrOutDir
