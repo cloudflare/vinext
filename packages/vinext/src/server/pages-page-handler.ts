@@ -1312,8 +1312,13 @@ export function createPagesPageHandler(
           routeUrl: renderRouteUrl,
           isrCachePathname,
           runInFreshUnifiedContext(callback) {
+            // Only the request's waitUntil carries over, so writes the
+            // regeneration leaves in flight (a refreshed fetch entry) outlive it.
+            const outerContext = getRequestExecutionContext();
             const revalCtx = createRequestContext({
-              executionContext: null,
+              executionContext: outerContext
+                ? { waitUntil: (promise) => outerContext.waitUntil(promise) }
+                : null,
             });
             return runWithRequestContext(revalCtx, async () => {
               ensureFetchPatch();

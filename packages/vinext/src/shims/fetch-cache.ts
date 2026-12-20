@@ -1880,8 +1880,16 @@ function createPatchedFetch(): typeof globalThis.fetch {
             })
             .finally(() => {
               if (pendingRefreshes.get(cacheKey) === ownRefresh) pendingRefreshes.delete(cacheKey);
+              clearTimeout(evictionTimeout);
             });
           pendingRefreshes.set(cacheKey, ownRefresh);
+          // Buffering waits for the whole body, so a streaming or hung origin
+          // response would hold the slot forever. Like `pendingRefetches`,
+          // later reads start their own refresh after DEDUP_TIMEOUT_MS; the
+          // reader holding the origin response keeps it.
+          const evictionTimeout = setTimeout(() => {
+            if (pendingRefreshes.get(cacheKey) === ownRefresh) pendingRefreshes.delete(cacheKey);
+          }, DEDUP_TIMEOUT_MS);
           // Its readers handle a rejection; this keeps the write alive.
           const settled = ownRefresh.then(_noop, _noop);
           getRequestExecutionContext()?.waitUntil(settled);

@@ -1849,6 +1849,98 @@ describe("createPagesPageHandler — stale ISR regeneration", () => {
     await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
   });
 
+  it("keeps the request alive for a fetch entry the regeneration is still storing", async () => {
+    const pageWrites = serveStaleEntry();
+    const upstream = http.createServer((_req, res) => res.end("fresh-data"));
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const { port } = upstream.address() as AddressInfo;
+    const upstreamUrl = `http://127.0.0.1:${port}/data`;
+    let releaseFetchWrite!: () => void;
+    const fetchWrite = new Promise<void>((resolve) => {
+      releaseFetchWrite = resolve;
+    });
+    let fetchWriteStarted = false;
+    const previousHandler = getDataCacheHandler();
+    setDataCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: {
+              headers: {},
+              body: Buffer.from("stale-data").toString("base64"),
+              url: upstreamUrl,
+            },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {
+        fetchWriteStarted = true;
+        await fetchWrite;
+      },
+      async revalidateTag() {},
+    });
+    const background: Array<{ settled: boolean }> = [];
+    const context = {
+      waitUntil(promise: Promise<unknown>) {
+        const entry = { settled: false };
+        background.push(entry);
+        void promise.finally(() => {
+          entry.settled = true;
+        });
+      },
+    };
+
+    try {
+      const page = (props: Record<string, unknown>) =>
+        React.createElement("p", null, String((props.pageProps as { value: string }).value));
+      const handler = createPagesPageHandler(
+        makeOpts({
+          pageRoutes: [
+            makeRoute(
+              "/",
+              makePageModule({
+                getStaticProps: async () => {
+                  const res = await fetch(upstreamUrl, { next: { revalidate: 60 } });
+                  return { props: { value: await res.text() }, revalidate: 1 };
+                },
+              }),
+            ),
+          ],
+          renderToReadableStream,
+          createPageElement: (_Page, _App, props) => page(props),
+          enhancePageElement: (_Page, _App, props) => page(props),
+        }),
+      );
+
+      const response = await runWithExecutionContext(context, () =>
+        handler(makeRequest(), "/", null, null, null),
+      );
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      await response.text();
+
+      await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+      const [, entry] = pageWrites()[0] ?? [];
+      if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
+      expect(entry.html).toContain("<p>fresh-data</p>");
+      await vi.waitFor(() => expect(fetchWriteStarted).toBe(true));
+      // The regeneration is done, but its fetch entry's write still holds the request.
+      await vi.waitFor(() => expect(background.filter((item) => !item.settled)).toHaveLength(1));
+
+      releaseFetchWrite();
+      await vi.waitFor(() => expect(background.every((item) => item.settled)).toBe(true));
+    } finally {
+      releaseFetchWrite();
+      setDataCacheHandler(previousHandler);
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+
   it("renders the document shell with every Suspense boundary resolved too", async () => {
     const pageWrites = serveStaleEntry();
     const releases: Array<() => void> = [];

@@ -1807,6 +1807,59 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("lets later reads with no request scope refresh again once a refresh whose body never ends times out", async () => {
+    const url = "https://api.example.com/foreground-no-scope-hung-body";
+    await fetch(url, { next: { revalidate: 1 } });
+    expireAllFetchEntries();
+    cleanup?.();
+    cleanup = null;
+    let closeBody!: () => void;
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("partial"));
+              closeBody = () => controller.close();
+            },
+          }),
+        ),
+    );
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // The reader that starts the refresh gets the open origin response.
+      const first = await fetch(url, { next: { revalidate: 1 } });
+      expect(first.status).toBe(200);
+
+      // A read before the timeout shares the refresh, still waiting on the body.
+      const get = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "get");
+      let joinedSettled = false;
+      const joined = fetch(url, { next: { revalidate: 1 } }).finally(() => {
+        joinedSettled = true;
+      });
+      await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
+      await get.mock.results[0]?.value;
+      await flush();
+      expect(joinedSettled).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      vi.advanceTimersByTime(60_000);
+      fetchMock.mockImplementation(defaultFetchMockImplementation);
+      const later = await fetch(url, { next: { revalidate: 1 } });
+      expect(((await later.json()) as { count: number }).count).toBe(2);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // Evicting the slot doesn't cut off the readers already holding it.
+      closeBody();
+      expect(await first.text()).toBe("partial");
+      expect(await (await joined).text()).toBe("partial");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns a foreground refresh's response to its reader before the body ends", async () => {
     await fetch("https://api.example.com/foreground-streaming-error", {
       next: { revalidate: 1 },
