@@ -63,9 +63,11 @@ const BABEL_SOURCE_RE = /\.(?:[cm]?[jt]s|[jt]sx)(?:[?#]|$)/;
 // them to Vite, as vite:json does.
 const SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|raw|url)\b/;
 
-// get-config.ts: the config files Next's loader can read, and how.
+// get-config.ts: the config files Next's loader can read, and how. `.cjs` is
+// read too, since `vinext init` renames a CommonJS `.js` config to it when it
+// adds `"type": "module"`, which Next never does.
 const JSON_CONFIG_RE = /\.(json|babelrc)$/;
-const JS_CONFIG_RE = /\.js$/;
+const JS_CONFIG_RE = /\.c?js$/;
 
 /**
  * The loader target Turbopack gives Babel (webpack_rules/mod.rs): `node` for
@@ -182,7 +184,7 @@ function optimizerPassHash(root: string, transpilePackages: readonly string[]): 
 /**
  * Reads the config file as Next's loader does (get-config.ts
  * `getCustomBabelConfig`): JSON5 for `.babelrc` and `.json`, `require` for
- * `.js`. JSON5 is the parser `@babel/core` itself reads `.babelrc` with.
+ * `.js` (and `.cjs`). JSON5 is the parser `@babel/core` itself reads `.babelrc` with.
  */
 function readCustomBabelConfig(configFile: string, babelCorePath: string): CustomBabelConfig {
   if (JSON_CONFIG_RE.test(configFile)) {
@@ -384,10 +386,10 @@ export function createBabelConfigPlugin(options: BabelConfigPluginOptions): Plug
       const found = findBabelConfigFile(root);
       if (!found) return;
       if (!JSON_CONFIG_RE.test(found) && !JS_CONFIG_RE.test(found)) {
-        // Next's loader fails every module with this config (get-config.ts).
+        // Next's loader fails every module with an .mjs config (get-config.ts).
         throw new Error(
           `[vinext] Found a Babel config at ${path.basename(found)}, but the Next.js Babel loader ` +
-            "does not support .mjs or .cjs config files.",
+            "does not support .mjs config files.",
         );
       }
 

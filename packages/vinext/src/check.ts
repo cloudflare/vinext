@@ -935,11 +935,6 @@ type ConfigKeys = {
    * set by an unresolved spread) or differs between phase branches.
    */
   pageExtensionsUnresolved?: boolean;
-  /**
-   * Whether `experimental.turbopackUseBuiltinBabel` is certainly the literal
-   * `false`, read through plain objects only.
-   */
-  builtinBabelDisabled?: boolean;
 };
 
 /** The property key name of an object property, or null for spreads/computed keys. */
@@ -1098,10 +1093,8 @@ function collectConfigKeys(source: string): ConfigKeys {
   // Find the exported config object(s): `export default <expr>` or
   // `module.exports = <expr>`.
   let configObjs: ESTree.ObjectExpression[] = [];
-  let exported: ESTree.Node | null = null;
   for (const node of program.body) {
     if (node.type === "ExportDefaultDeclaration") {
-      exported = node.declaration;
       configObjs = resolveObjects(node.declaration as ESTree.Expression | ESTree.Function);
     } else if (
       node.type === "ExpressionStatement" &&
@@ -1115,10 +1108,7 @@ function collectConfigKeys(source: string): ConfigKeys {
         left.object.name === "module" &&
         left.property.type === "Identifier" &&
         left.property.name === "exports";
-      if (isModuleExports) {
-        exported = right;
-        configObjs = resolveObjects(right);
-      }
+      if (isModuleExports) configObjs = resolveObjects(right);
     }
     if (configObjs.length) break;
   }
@@ -1183,52 +1173,7 @@ function collectConfigKeys(source: string): ConfigKeys {
     else pageExtensionsUnresolved = true;
   }
 
-  // `experimental.turbopackUseBuiltinBabel` counts as off only when it is
-  // certainly the literal `false`. Only plain objects are read, through
-  // variables, `as`/`satisfies`, parentheses and spreads of such objects: a
-  // wrapper call, a conditional, a function config, an unresolved spread or a
-  // binding written to after its declaration leaves it unknown.
-  const mutated = collectMutatedBindings(program);
-  function exactObject(
-    node: ESTree.Node | null | undefined,
-    depth = 0,
-  ): ESTree.ObjectExpression | null {
-    const value = unwrapExpression(node);
-    if (!value || depth > 10) return null;
-    if (value.type === "ObjectExpression") return value;
-    if (value.type === "Identifier") {
-      return mutated.has(value.name) ? null : exactObject(vars.get(value.name), depth + 1);
-    }
-    return null;
-  }
-  // The value `key` ends with: undefined when it isn't set, null when unknown.
-  function finalValue(
-    obj: ESTree.ObjectExpression,
-    key: string,
-    depth = 0,
-  ): ESTree.Node | null | undefined {
-    let value: ESTree.Node | null | undefined;
-    for (const prop of obj.properties) {
-      if (prop.type === "SpreadElement") {
-        const spread = depth < 10 ? exactObject(prop.argument) : null;
-        const spreadValue = spread ? finalValue(spread, key, depth + 1) : null;
-        if (spreadValue !== undefined) value = spreadValue;
-      } else if (prop.computed) {
-        value = null;
-      } else if (propertyKeyName(prop) === key) {
-        value = prop.value;
-      }
-    }
-    return value;
-  }
-  const configObj = exactObject(exported);
-  const experimental = configObj ? exactObject(finalValue(configObj, "experimental")) : null;
-  const babelSwitch = experimental
-    ? unwrapExpression(finalValue(experimental, "turbopackUseBuiltinBabel"))
-    : null;
-  const builtinBabelDisabled = babelSwitch?.type === "Literal" && babelSwitch.value === false;
-
-  return { top, nested, pageExtensions, pageExtensionsUnresolved, builtinBabelDisabled };
+  return { top, nested, pageExtensions, pageExtensionsUnresolved };
 }
 
 function findNextConfigPath(root: string): string | null {
@@ -1276,35 +1221,6 @@ function isNextConfigWithCjsGlobals(rel: string, content: string): boolean {
  * directly or via a variable — the shape vinext's string-plugin resolver keeps
  * intact (it replaces the config with `{ plugins }`).
  */
-/**
- * Top-level bindings modified after their declaration (`config.parser = …`,
- * `config.experimental.x = …`, `Object.assign(config, …)`), whose initializer
- * isn't the value they end with.
- */
-function collectMutatedBindings(program: ESTree.Program): Set<string> {
-  const mutated = new Set<string>();
-  for (const node of program.body) {
-    if (node.type !== "ExpressionStatement") continue;
-    const expr = node.expression;
-    if (expr.type === "AssignmentExpression" && expr.left.type === "MemberExpression") {
-      let target: ESTree.Node = expr.left;
-      while (target.type === "MemberExpression") target = target.object;
-      if (target.type === "Identifier") mutated.add(target.name);
-    } else if (
-      expr.type === "CallExpression" &&
-      expr.callee.type === "MemberExpression" &&
-      expr.callee.object.type === "Identifier" &&
-      expr.callee.object.name === "Object" &&
-      expr.callee.property.type === "Identifier" &&
-      ["assign", "defineProperty", "defineProperties"].includes(expr.callee.property.name) &&
-      expr.arguments[0]?.type === "Identifier"
-    ) {
-      mutated.add(expr.arguments[0].name);
-    }
-  }
-  return mutated;
-}
-
 function exportsPostcssPluginsOnlyObject(content: string): boolean {
   let program: ESTree.Program;
   try {
@@ -1313,9 +1229,31 @@ function exportsPostcssPluginsOnlyObject(content: string): boolean {
     return false;
   }
   const vars = new Map<string, ESTree.Expression>();
-  const mutated = collectMutatedBindings(program);
+  // Bindings modified after their declaration (`config.parser = …`,
+  // `Object.assign(config, …)`), whose initializer isn't the exported shape.
+  const mutated = new Set<string>();
   let exported: ESTree.Expression | undefined;
   for (const node of program.body) {
+    if (node.type === "ExpressionStatement") {
+      const expr = node.expression;
+      if (
+        expr.type === "AssignmentExpression" &&
+        expr.left.type === "MemberExpression" &&
+        expr.left.object.type === "Identifier"
+      ) {
+        mutated.add(expr.left.object.name);
+      } else if (
+        expr.type === "CallExpression" &&
+        expr.callee.type === "MemberExpression" &&
+        expr.callee.object.type === "Identifier" &&
+        expr.callee.object.name === "Object" &&
+        expr.callee.property.type === "Identifier" &&
+        ["assign", "defineProperty", "defineProperties"].includes(expr.callee.property.name) &&
+        expr.arguments[0]?.type === "Identifier"
+      ) {
+        mutated.add(expr.arguments[0].name);
+      }
+    }
     if (node.type === "VariableDeclaration") {
       for (const decl of node.declarations) {
         if (decl.id.type === "Identifier" && decl.init) vars.set(decl.id.name, decl.init);
@@ -1701,26 +1639,14 @@ export function checkConventions(root: string): CheckItem[] {
     }
   }
 
+  // Reported by file name alone: the off switch in next.config isn't read here.
   const babelConfigFile = findBabelConfigFile(root);
-  const nextConfigPath = babelConfigFile ? findNextConfigPath(root) : null;
-  // An inline `vinext({ nextConfig })` replaces next.config.* on disk, and
-  // isn't evaluated here.
-  const builtinBabelDisabled =
-    !setsInlineNextConfig &&
-    nextConfigPath !== null &&
-    collectConfigKeys(fs.readFileSync(nextConfigPath, "utf-8")).builtinBabelDisabled === true;
-  if (babelConfigFile && builtinBabelDisabled) {
-    items.push({
-      name: `Babel config (${path.basename(babelConfigFile)})`,
-      status: "supported",
-      detail: "ignored, as experimental.turbopackUseBuiltinBabel is false",
-    });
-  } else if (babelConfigFile && /\.[cm]js$/.test(babelConfigFile)) {
+  if (babelConfigFile && babelConfigFile.endsWith(".mjs")) {
     items.push({
       name: `Babel config (${path.basename(babelConfigFile)})`,
       status: "unsupported",
       detail:
-        "the Next.js Babel loader does not support .mjs or .cjs config files; rename it to .babelrc.js, babel.config.js or a JSON config",
+        "the Next.js Babel loader does not support .mjs config files; rename it to .babelrc.js, babel.config.js or a JSON config, or set experimental.turbopackUseBuiltinBabel: false to ignore it",
     });
   } else if (babelConfigFile) {
     items.push({

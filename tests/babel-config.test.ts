@@ -24,14 +24,8 @@ import { buildPagesFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow");
 const OPTIONS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-options");
 const ROOT_IGNORE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-root-ignore");
-const DISABLED_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-disabled");
-const MAYBE_DISABLED_FIXTURES = [
-  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-conditional"),
-  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-spread"),
-  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-unresolved"),
-  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-mutated"),
-  path.resolve(import.meta.dirname, "fixtures/babel-config-disabled-inline"),
-];
+const MJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-mjs");
+const CJS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/babel-config-cjs");
 const FLOW_ROUTE_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-babel-flow-route");
 const LINKED_FLOW_ROUTE_FIXTURE = path.resolve(
   import.meta.dirname,
@@ -368,31 +362,50 @@ describe("project Babel config", () => {
     );
   });
 
-  it("is reported as ignored by vinext check when experimental.turbopackUseBuiltinBabel is false", () => {
-    // An .mjs config only stops the build while the Babel config is in use.
-    const items = checkConventions(DISABLED_FIXTURE).filter((item) =>
-      item.name.startsWith("Babel config"),
-    );
-    expect(items).toEqual([
+  it("reports an .mjs config as unsupported in vinext check, naming the off switch", () => {
+    expect(checkConventions(MJS_FIXTURE)).toContainEqual(
       expect.objectContaining({
         name: "Babel config (babel.config.mjs)",
-        status: "supported",
-        detail: expect.stringContaining("ignored"),
+        status: "unsupported",
+        detail: expect.stringContaining("experimental.turbopackUseBuiltinBabel: false"),
       }),
-    ]);
+    );
   });
 
-  it.each(MAYBE_DISABLED_FIXTURES)(
-    "isn't reported as ignored by vinext check when the off switch may not apply (%s)",
-    (root) => {
-      // A ternary arm, an arm vinext can't read, a later spread, a later
-      // write or an inline vinext({ nextConfig }) may leave the Babel config
-      // in use.
-      expect(checkConventions(root)).toContainEqual(
-        expect.objectContaining({ name: "Babel config (babel.config.mjs)", status: "unsupported" }),
-      );
-    },
-  );
+  it("stops dev and build with Next's loader error for an .mjs config", () => {
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    expect(() => configResolved({ root: MJS_FIXTURE } as ResolvedConfig)).toThrow(
+      /Found a Babel config at babel\.config\.mjs, but the Next\.js Babel loader does not support \.mjs config files/,
+    );
+  });
+
+  it("runs a CommonJS .cjs config, as vinext init leaves it", async () => {
+    expect(checkConventions(CJS_FIXTURE)).toContainEqual(
+      expect.objectContaining({ name: "Babel config (babel.config.cjs)", status: "supported" }),
+    );
+    const plugin = createBabelConfigPlugin({
+      getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+    });
+    const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
+    configResolved({
+      root: CJS_FIXTURE,
+      command: "serve",
+      logger: { info() {} },
+    } as unknown as ResolvedConfig);
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<{ code: string } | null>;
+    };
+    const file = path.join(CJS_FIXTURE, "src/target.js");
+    const result = await transform.handler.call(
+      { addWatchFile() {}, environment: { name: "client", config: { consumer: "client" } } },
+      fs.readFileSync(file, "utf-8"),
+      file,
+    );
+    expect(result?.code).toContain('const target = "web"');
+  });
 
   it("doesn't need @babel/core when the Babel config is turned off", () => {
     const plugin = createBabelConfigPlugin({
