@@ -374,49 +374,59 @@ export function createBabelConfigPlugin(
     // `vite preview` serves a finished build and transforms nothing.
     apply: (_config, env) => env.isPreview !== true,
 
-    config(config) {
-      configRoot = path.resolve(config.root ?? process.cwd());
+    // After every other plugin's config hook, so a root a later plugin sets
+    // is the one the optimizer pass looks for a Babel config in.
+    config: {
+      order: "post",
+      handler(config) {
+        configRoot = path.resolve(config.root ?? process.cwd());
+      },
     },
 
-    configEnvironment(name, config) {
-      if (!willUseBabel(configRoot)) return;
-      // Dev prebundles dependencies in its own Rolldown pipeline, outside
-      // Vite's plugins: give `transpilePackages` the same Babel pass there.
-      const target = environmentTarget({ name, config: { consumer: config.consumer } });
-      const passHash = optimizerPassHash(
-        configRoot,
-        options.getNextConfig()?.turbopackTranspilePackages ?? [],
-      );
-      config.optimizeDeps ??= {};
-      config.optimizeDeps.rolldownOptions ??= {};
-      const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
-      config.optimizeDeps.rolldownOptions.plugins = [
-        // Babel is the first syntax transform here too, as `enforce: "pre"`
-        // makes it in Vite's pipeline: ahead of the configured optimizer
-        // plugins, and of any added later, by its place and `order: "pre"`.
-        {
-          // The hash in the name makes Vite prebundle again when the config
-          // or `transpilePackages` change.
-          name: `vinext:babel-optimize-deps:${passHash}`,
-          transform: {
-            order: "pre",
-            filter: { id: { include: BABEL_SOURCE_RE, exclude: /^\0/ } },
-            handler(code: string, id: string) {
-              if (!configFile) return null;
-              const filename = toSlash(stripViteModuleQuery(id));
-              // `transpilePackages` and linked packages, whose real path is
-              // outside node_modules: the same files as Vite's own pipeline.
-              if (!isEligible(filename)) return null;
-              return transformWithBabel(code, filename, target);
+    // After every other plugin's configEnvironment hook, so the optimizer
+    // pass gets the caller target of the environment's final consumer.
+    configEnvironment: {
+      order: "post",
+      handler(name, config) {
+        if (!willUseBabel(configRoot)) return;
+        // Dev prebundles dependencies in its own Rolldown pipeline, outside
+        // Vite's plugins: give `transpilePackages` the same Babel pass there.
+        const target = environmentTarget({ name, config: { consumer: config.consumer } });
+        const passHash = optimizerPassHash(
+          configRoot,
+          options.getNextConfig()?.turbopackTranspilePackages ?? [],
+        );
+        config.optimizeDeps ??= {};
+        config.optimizeDeps.rolldownOptions ??= {};
+        const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
+        config.optimizeDeps.rolldownOptions.plugins = [
+          // Babel is the first syntax transform here too, as `enforce: "pre"`
+          // makes it in Vite's pipeline: ahead of the configured optimizer
+          // plugins, by its place and `order: "pre"`.
+          {
+            // The hash in the name makes Vite prebundle again when the config
+            // or `transpilePackages` change.
+            name: `vinext:babel-optimize-deps:${passHash}`,
+            transform: {
+              order: "pre",
+              filter: { id: { include: BABEL_SOURCE_RE, exclude: /^\0/ } },
+              handler(code: string, id: string) {
+                if (!configFile) return null;
+                const filename = toSlash(stripViteModuleQuery(id));
+                // `transpilePackages` and linked packages, whose real path is
+                // outside node_modules: the same files as Vite's own pipeline.
+                if (!isEligible(filename)) return null;
+                return transformWithBabel(code, filename, target);
+              },
             },
           },
-        },
-        ...(Array.isArray(configuredPlugins)
-          ? configuredPlugins
-          : configuredPlugins
-            ? [configuredPlugins]
-            : []),
-      ];
+          ...(Array.isArray(configuredPlugins)
+            ? configuredPlugins
+            : configuredPlugins
+              ? [configuredPlugins]
+              : []),
+        ];
+      },
     },
 
     configResolved(config) {

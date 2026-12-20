@@ -16,7 +16,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { createServer, type ResolvedConfig } from "vite";
+import { createServer, resolveConfig, type ResolvedConfig } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import { checkConventions } from "../packages/vinext/src/check.js";
 import { createBabelConfigPlugin } from "../packages/vinext/src/plugins/babel.js";
@@ -398,6 +398,42 @@ describe("project Babel config", () => {
     expect(result?.code).toContain('const target = "web"');
   });
 
+  it("sets up the optimizer pass from the final root and environment consumer", async () => {
+    // A later plugin moves the root to the app with the Babel config, and
+    // turns a custom environment into a client one.
+    const config = await resolveConfig(
+      {
+        root: os.tmpdir(),
+        configFile: false,
+        logLevel: "silent",
+        environments: { custom: {} },
+        plugins: [
+          createBabelConfigPlugin({
+            getNextConfig: () => ({
+              turbopackUseBuiltinBabel: true,
+              turbopackTranspilePackages: [],
+            }),
+          }),
+          {
+            name: "test:later-config",
+            config: () => ({ root: OPTIONS_FIXTURE }),
+            configEnvironment: (name) => (name === "custom" ? { consumer: "client" } : undefined),
+          },
+        ],
+      },
+      "serve",
+    );
+    const plugins = config.environments.custom!.optimizeDeps.rolldownOptions?.plugins as {
+      name: string;
+      transform: { handler: (code: string, id: string) => Promise<{ code: string } | null> };
+    }[];
+    const pass = plugins.find((plugin) => plugin.name.startsWith("vinext:babel-optimize-deps:"));
+    expect(pass).toBeDefined();
+    const file = path.join(OPTIONS_FIXTURE, "src/target.js");
+    const result = await pass!.transform.handler(fs.readFileSync(file, "utf-8"), file);
+    expect(result?.code).toContain('const target = "web"');
+  });
+
   it("names the optimizer pass after the Babel config's content and transpilePackages", () => {
     // Vite hashes only optimizer plugin names into its prebundle cache key.
     const optimizerPluginName = (root: string, transpilePackages: string[] = []) => {
@@ -407,12 +443,15 @@ describe("project Babel config", () => {
           turbopackTranspilePackages: transpilePackages,
         }),
       });
-      (plugin.config as (config: { root: string }) => void)({ root });
+      (plugin.config as { handler: (config: { root: string }) => void }).handler({ root });
       const config: {
         consumer: string;
         optimizeDeps?: { rolldownOptions?: { plugins?: unknown } };
       } = { consumer: "client" };
-      (plugin.configEnvironment as (name: string, config: unknown) => void)("client", config);
+      (plugin.configEnvironment as { handler: (name: string, config: unknown) => void }).handler(
+        "client",
+        config,
+      );
       const plugins = config.optimizeDeps?.rolldownOptions?.plugins as { name: string }[];
       return plugins[0]!.name;
     };
@@ -441,13 +480,16 @@ describe("project Babel config", () => {
     const plugin = createBabelConfigPlugin({
       getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
     });
-    (plugin.config as (config: { root: string }) => void)({ root: FIXTURE });
+    (plugin.config as { handler: (config: { root: string }) => void }).handler({ root: FIXTURE });
     const configured = { name: "test:configured-optimizer-plugin" };
     const config = {
       consumer: "client",
       optimizeDeps: { rolldownOptions: { plugins: [configured] as unknown } },
     };
-    (plugin.configEnvironment as (name: string, config: unknown) => void)("client", config);
+    (plugin.configEnvironment as { handler: (name: string, config: unknown) => void }).handler(
+      "client",
+      config,
+    );
     const plugins = config.optimizeDeps.rolldownOptions.plugins as {
       name: string;
       transform?: { order?: string };
