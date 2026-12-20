@@ -100,9 +100,15 @@ function shownEntry(error: unknown): ReportedError | undefined {
   return id === undefined ? undefined : getOverlaySnapshot().errors.find((e) => e.id === id);
 }
 
+// Logged errors whose console report is still queued. Next.js queues every
+// report in order, so a logged error thrown in the same task (a render that
+// logs an error, then throws it) still shows as its Console Error.
+const pendingConsoleErrors = new WeakSet<object>();
+
 // A logged Error that is later thrown, rejected or caught by React stays the
 // one Console Error entry, as Next.js's overlay drops the later report.
 function isShownAsConsoleError(error: unknown): boolean {
+  if (error && typeof error === "object" && pendingConsoleErrors.has(error)) return true;
   return shownEntry(error)?.source === "console-error";
 }
 
@@ -216,7 +222,14 @@ function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void
   );
   // Like Next.js's handleConsoleError, report from a microtask: React may be
   // rendering, and the overlay must not update its store synchronously then.
+  // Until then, a report of the logged error from another channel is dropped.
+  if (loggedError) pendingConsoleErrors.add(loggedError);
   queueMicrotask(() => {
+    if (loggedError) {
+      pendingConsoleErrors.delete(loggedError);
+      // An earlier queued log of the same error may have shown it since.
+      if (shownEntry(loggedError)) return;
+    }
     reportDevError(error, {
       source: "console-error",
       stack,
@@ -449,7 +462,7 @@ function reportDevError(
   const stack = options.stack ?? (error instanceof Error ? error.stack : undefined);
 
   ensureMounted();
-  const id = reportToOverlay(
+  const { id, inserted } = reportToOverlay(
     {
       source: options.source,
       name: error instanceof Error ? error.name : undefined,
@@ -464,9 +477,11 @@ function reportDevError(
     },
     { expand: options.expand },
   );
-  if (id === null) return;
+  // A duplicate's object is tied to the entry it matched, so a later throw of
+  // it stays that one entry too.
   const identity = options.identity === undefined ? error : options.identity;
   if (identity && typeof identity === "object") entryIdByError.set(identity, id);
+  if (!inserted) return;
 
   void resolveBrowserStackTrace(stack).then((mappedStackTrace) => {
     if (

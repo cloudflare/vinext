@@ -66,6 +66,20 @@ export function DevOverlayTriggers() {
         Trigger console error then throw
       </button>
       <button
+        data-testid="trigger-console-error-twins-then-throw"
+        onClick={() => {
+          // Two Errors from one call site share a dedupe key, so they are one
+          // Console Error; throwing the second one adds no second entry.
+          const errors = [1, 2].map(() => new Error("one call site"));
+          for (const error of errors) console.error(error);
+          setTimeout(() => {
+            throw errors[1];
+          }, 0);
+        }}
+      >
+        Trigger two console errors from one call site, then throw the second
+      </button>
+      <button
         data-testid="trigger-console-error-same-object"
         onClick={() => {
           console.error(loggedAgainError);

@@ -420,6 +420,44 @@ test.describe("Dev error overlay", () => {
     await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
   });
 
+  test("keeps a thrown Error deduplicated with a logged one as one Console Error", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-twins-then-throw");
+    await expect.poll(() => pageErrors).toContain("one call site");
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText("one call site");
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("keeps an Error logged and then thrown in the same render as one Console Error", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-error-then-throw-in-render").click();
+    await expect(page.getByTestId("console-value-error-boundary")).toBeVisible();
+    // React reports the throw before the console report's microtask runs; as
+    // in Next.js, where every report is queued in order, the Console Error is
+    // the one entry. React's retry of the render logs a second, equal Error,
+    // which is the same entry too.
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged then thrown in render",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
   test("shows the same logged Error again once the overlay is dismissed", async ({ page }) => {
     await page.goto(`${BASE}/dev-overlay-test`);
     await expect(page.getByTestId("dev-overlay-content")).toBeVisible();

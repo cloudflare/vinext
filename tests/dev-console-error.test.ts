@@ -248,8 +248,12 @@ describe("reportToOverlay expand option", () => {
 
   it("drops a report whose dedupe key an entry already has", () => {
     const first = reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false });
-    expect(first).not.toBeNull();
-    expect(reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false })).toBeNull();
+    expect(first.inserted).toBe(true);
+    // The duplicate names the entry it matched.
+    expect(reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false })).toEqual({
+      id: first.id,
+      inserted: false,
+    });
     expect(getOverlaySnapshot().errors).toHaveLength(1);
 
     reportToOverlay({ ...error, dedupeKey: "other" }, { expand: false });
@@ -257,6 +261,6 @@ describe("reportToOverlay expand option", () => {
 
     // Once dismissed, the same issue shows again.
     dismissOverlay();
-    expect(reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false })).not.toBeNull();
+    expect(reportToOverlay({ ...error, dedupeKey: "same" }, { expand: false }).inserted).toBe(true);
   });
 });

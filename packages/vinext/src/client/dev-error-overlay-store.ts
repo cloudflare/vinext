@@ -74,19 +74,17 @@ export function getOverlaySnapshot(): OverlayState {
 export function reportToOverlay(
   error: Omit<ReportedError, "id">,
   options: { expand?: boolean } = {},
-): number | null {
+): { id: number; inserted: boolean } {
   // A new error pops the dialog open, whatever the current state. The
   // developer can minimize once they've taken stock; subsequent failures will
   // re-expand. An error reported with `expand: false` (a console error, which
   // Next.js shows collapsed) leaves a minimized or closed overlay minimized.
   const expand = options.expand ?? true;
   // As in Next.js's mergeErrorEvent, a duplicate leaves the overlay as it is.
-  // Returns null for it, else the new entry's id.
-  if (
-    error.dedupeKey !== undefined &&
-    snapshot.errors.some((existing) => existing.dedupeKey === error.dedupeKey)
-  ) {
-    return null;
+  // Returns the entry it matched (inserted: false), else the new entry's id.
+  if (error.dedupeKey !== undefined) {
+    const existing = snapshot.errors.find((entry) => entry.dedupeKey === error.dedupeKey);
+    if (existing) return { id: existing.id, inserted: false };
   }
   const id = nextErrorId++;
   const next = [...snapshot.errors, { ...error, id }];
@@ -98,7 +96,7 @@ export function reportToOverlay(
     minimized: expand ? false : snapshot.errors.length === 0 || snapshot.minimized,
   };
   emit();
-  return id;
+  return { id, inserted: true };
 }
 
 export function updateOverlayErrorStack(
