@@ -36,6 +36,7 @@ import {
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import { setHeadersContext } from "../packages/vinext/src/shims/headers.js";
+import { runStaticParamsGeneration } from "../packages/vinext/src/server/static-params-generation.js";
 
 /** A data cache adapter (not vinext's own memory handler) that counts reads. */
 class CountingAdapter implements CacheHandler {
@@ -127,6 +128,44 @@ describe("use cache: sequential calls in one request", () => {
     expect(first).toBe("1:1");
     expect(second).toBe("1:2");
     expect(counter.executions).toBe(2);
+  });
+
+  it('"use cache: private" runs its body again when its tag is revalidated during its generation', async () => {
+    // Next.js dates an entry from when its generation started, so a
+    // revalidation while the body is still running discards it.
+    clearPrivateCache();
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => (release = resolve));
+    let executions = 0;
+    let generating!: () => void;
+    const started = new Promise<void>((resolve) => (generating = resolve));
+    const getData = registerCachedFunction(
+      async (params: { id: number }) => {
+        cacheTag("private-dedup-during-tag");
+        executions++;
+        if (executions === 1) {
+          generating();
+          await paused;
+        }
+        return `${params.id}:${executions}`;
+      },
+      "test:private-dedup-revalidated-during",
+      "private",
+    );
+
+    const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+      const pending = getData({ id: 1 });
+      await started;
+      revalidateTag("private-dedup-during-tag");
+      release();
+      const a = await pending;
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(first).toBe("1:1");
+    expect(second).toBe("1:2");
+    expect(executions).toBe(2);
   });
 
   it('"use cache: private" keeps a result produced after its tag was revalidated', async () => {
@@ -366,5 +405,29 @@ describe("use cache: sequential calls in one request", () => {
 
     expect(remote.counter.executions).toBe(1);
     expect(context.completedCacheInvocations.size).toBe(0);
+  });
+
+  it("keeps a route handler's generateStaticParams entries apart from its request", async () => {
+    // Next.js runs a route's generateStaticParams in a work store of its own, so
+    // the request doesn't reuse an entry the generator read.
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    const { counter, getData } = registerCounted("test:static-params-scope", "remote");
+
+    const context = createRequestContext();
+    const [fromGenerator, fromRequest] = await runWithRequestContext(context, async () => {
+      const a = await runStaticParamsGeneration({}, "/api/[id]", ["api", "[id]"], () =>
+        getData({ id: 1 }),
+      );
+      const b = await getData({ id: 1 });
+      return [a, b];
+    });
+
+    expect(fromGenerator).toBe("1:1");
+    // The generator's write reached the adapter, so the request reads it there.
+    expect(fromRequest).toBe("1:1");
+    expect(counter.executions).toBe(1);
+    expect(adapter.gets).toBe(2);
+    expect(context.completedCacheInvocations.size).toBe(1);
   });
 });

@@ -40,6 +40,7 @@ import {
   cacheLifeProfiles,
   _hasPendingRevalidatedTag,
   _isOnDemandRevalidate,
+  _snapshotPendingRevalidatedTags,
   _setRequestScopedCacheLife,
   _registerCacheContextAccessor,
   runWithDetachedCacheObservations,
@@ -620,8 +621,8 @@ type PrivateCacheEntry<TResult> = {
 };
 
 type RetainedPrivateEntry<TResult> = PrivateCacheEntry<TResult> & {
-  /** Its tags and soft tags already revalidated in the request when it was kept. */
-  revalidatedBeforeRetain: ReadonlySet<string>;
+  /** The tags already revalidated in the request when its generation started. */
+  revalidatedBeforeGeneration: ReadonlySet<string>;
 };
 
 /**
@@ -810,11 +811,12 @@ function readRetainedPrivateEntry<TResult>(
   ) {
     return undefined;
   }
-  // Vinext records which tags a request revalidated, not when, so a tag counts
-  // as revalidated after the entry (Next's `isRevalidatedAfter`) when it wasn't
-  // revalidated yet as the entry was kept.
+  // Vinext records which tags a request revalidated, not when. Like Next.js,
+  // which dates an entry from when its generation started, a tag counts as
+  // revalidated after the entry (`isRevalidatedAfter`) when it wasn't
+  // revalidated yet as the entry's generation started.
   const revalidatedSince = [...entry.tags, ...getCurrentFetchSoftTags()].some(
-    (tag) => !entry.revalidatedBeforeRetain.has(tag) && _hasPendingRevalidatedTag([tag]),
+    (tag) => !entry.revalidatedBeforeGeneration.has(tag) && _hasPendingRevalidatedTag([tag]),
   );
   if (revalidatedSince) {
     privateCache.delete(key);
@@ -823,18 +825,20 @@ function readRetainedPrivateEntry<TResult>(
   return entry;
 }
 
-/** Keep a private result for the rest of the request; see readRetainedPrivateEntry. */
+/**
+ * Keep a private result for the rest of the request; see readRetainedPrivateEntry.
+ * `revalidatedBeforeGeneration` is `_snapshotPendingRevalidatedTags()` taken
+ * before the result was generated or looked up.
+ */
 function retainPrivateEntry<TResult>(
   privateCache: Map<string, unknown>,
   key: string,
   entry: PrivateCacheEntry<TResult>,
+  revalidatedBeforeGeneration: ReadonlySet<string>,
 ): void {
-  const revalidatedBeforeRetain = new Set(
-    [...entry.tags, ...getCurrentFetchSoftTags()].filter((tag) => _hasPendingRevalidatedTag([tag])),
-  );
   privateCache.set(key, {
     ...entry,
-    revalidatedBeforeRetain,
+    revalidatedBeforeGeneration,
   } satisfies RetainedPrivateEntry<TResult>);
 }
 
@@ -1318,22 +1322,31 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           return privateHit.result;
         }
 
+        // Like Next.js, the result is dated from before its generation starts.
+        const revalidatedBeforeGeneration = _snapshotPendingRevalidatedTags();
         // Like Next.js, a draft mode request neither reads nor writes the dev store.
         if (!isDevPrivate || isDraftModeEnabled()) {
           const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
           if (execution.cacheable) {
-            retainPrivateEntry(privateCache, privateKey, {
-              result: execution.result,
-              serialized: execution.serialized,
-              tags: execution.ctx.tags,
-              readRootParamNames: execution.ctx.readRootParamNames,
-              life: execution.effectiveLife,
-            } satisfies PrivateCacheEntry<TResult>);
+            retainPrivateEntry(
+              privateCache,
+              privateKey,
+              {
+                result: execution.result,
+                serialized: execution.serialized,
+                tags: execution.ctx.tags,
+                readRootParamNames: execution.ctx.readRootParamNames,
+                life: execution.effectiveLife,
+              } satisfies PrivateCacheEntry<TResult>,
+              revalidatedBeforeGeneration,
+            );
           }
           return execution.result;
         }
         retainPrivateResult = (entry) => {
-          if (entry.serialized) retainPrivateEntry(privateCache, privateKey, entry);
+          if (entry.serialized) {
+            retainPrivateEntry(privateCache, privateKey, entry, revalidatedBeforeGeneration);
+          }
         };
       }
 

@@ -154,6 +154,18 @@ export function _hasPendingRevalidatedTag(tags: readonly string[]): boolean {
 }
 
 /**
+ * The tags revalidated so far in the request, copied, so an entry generated
+ * from now on can tell them from a revalidation made after its generation
+ * started.
+ *
+ * @internal
+ */
+export function _snapshotPendingRevalidatedTags(): ReadonlySet<string> {
+  if (!hasRequestScopedCacheState()) return new Set();
+  return new Set(getCacheState().pendingRevalidatedTags);
+}
+
+/**
  * Record a cache invalidation that must finish before the current action or
  * route-handler request is finalized. The public revalidation APIs remain
  * synchronous, matching Next.js, while the request boundary owns the await.

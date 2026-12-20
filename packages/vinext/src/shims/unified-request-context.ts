@@ -62,7 +62,8 @@ export type UnifiedRequestContext = {
    * Shared "use cache" entries this request already read or produced, by
    * coarse cache key, for kinds backed by a data cache adapter. A later call in
    * the request reuses one instead of reading the adapter again. Shared with
-   * child scopes, so every scope of the request sees the same entries.
+   * child scopes, so every scope of the request sees the same entries, except a
+   * route handler's generateStaticParams, which runs in a work store of its own.
    */
   completedCacheInvocations: Map<string, CacheHandlerValue>;
 
