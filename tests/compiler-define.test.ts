@@ -173,7 +173,6 @@ describe("compiler.define forwarding to Vite", () => {
         "process.env.MY_MAGIC_SERVER_EXPR": '"serverbarbaz"',
         "process.env.NEXT_PHASE": "globalThis.__VINEXT_NEXT_PHASE",
         "process.env.NEXT_RUNTIME": '"nodejs"',
-        "process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE": "false",
         "process.env.__VINEXT_BUILD_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
         "process.env.__VINEXT_RSC_BUILD_IDENTITY": expect.stringMatching(/^"[0-9a-f]{32}"$/),
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
@@ -187,7 +186,6 @@ describe("compiler.define forwarding to Vite", () => {
         "process.env.MY_MAGIC_SERVER_EXPR": '"serverbarbaz"',
         "process.env.NEXT_PHASE": "globalThis.__VINEXT_NEXT_PHASE",
         "process.env.NEXT_RUNTIME": '"nodejs"',
-        "process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE": "false",
         "process.env.__VINEXT_BUILD_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
         "process.env.__VINEXT_RSC_BUILD_IDENTITY": expect.stringMatching(/^"[0-9a-f]{32}"$/),
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
@@ -259,8 +257,9 @@ describe("compiler.define forwarding to Vite", () => {
   }, 15000);
 
   // Mirrors Next.js: packages/next/src/build/define-env.ts
-  // (`process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`: config.skipProxyUrlNormalize)
-  it("defines `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE` from `skipProxyUrlNormalize` for server envs", async () => {
+  // (`process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`: config.skipProxyUrlNormalize,
+  // in the define map every compiler gets, checked for `compiler.define` collisions)
+  it("defines `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE` from `skipProxyUrlNormalize` for every env", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
     const root = path.resolve(import.meta.dirname, "fixtures/css-media-query-pages");
     for (const skipProxyUrlNormalize of [false, true]) {
@@ -268,19 +267,36 @@ describe("compiler.define forwarding to Vite", () => {
       const mainPlugin = plugins.find(
         (p) => p.name === "vinext:config" && typeof p.config === "function",
       );
-      await mainPlugin!.config!(
+      const configResult = (await mainPlugin!.config!(
         { root, build: {}, plugins: [], optimizeDeps: {} },
         { command: "build" },
+      )) as { define?: Record<string, string> };
+      expect(configResult.define?.["process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE"]).toBe(
+        String(skipProxyUrlNormalize),
       );
+      // Server environments inherit the top-level value rather than override it.
       const serverDefinePlugin = serverDefinesWithBuildValues(plugins);
       for (const env of ["rsc", "ssr"]) {
         const result = serverDefinePlugin.configEnvironment!(env, {}, { command: "build" });
-        expect(result?.define?.["process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE"]).toBe(
-          String(skipProxyUrlNormalize),
-        );
+        expect(result?.define).not.toHaveProperty("process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE");
       }
-      expect(serverDefinePlugin.configEnvironment!("client", {}, { command: "build" })).toBeNull();
     }
+  }, 15000);
+
+  it("throws when `compiler.define` sets `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = path.resolve(import.meta.dirname, "fixtures/css-media-query-pages");
+    const plugins = vinext({
+      nextConfig: {
+        compiler: { define: { "process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE": "true" } },
+      },
+    }) as VinextPlugin[];
+    const mainPlugin = plugins.find(
+      (p) => p.name === "vinext:config" && typeof p.config === "function",
+    );
+    await expect(
+      mainPlugin!.config!({ root, build: {}, plugins: [], optimizeDeps: {} }, { command: "build" }),
+    ).rejects.toThrow(/compiler\.define.*__NEXT_NO_MIDDLEWARE_URL_NORMALIZE/);
   }, 15000);
 
   // Mirrors Next.js: packages/next/src/build/define-env.ts (collision check)
@@ -425,7 +441,6 @@ describe("compiler.define forwarding to Vite", () => {
       expect(rscResult?.define?.["process.env.NEXT_RUNTIME"]).toBe('"nodejs"');
       expect(Object.keys(rscResult!.define!)).toEqual([
         "process.env.NEXT_RUNTIME",
-        "process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE",
         "process.env.NEXT_PHASE",
         "process.env.__VINEXT_BUILD_ID",
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID",
