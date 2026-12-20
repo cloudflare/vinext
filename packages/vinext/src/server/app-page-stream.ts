@@ -595,6 +595,8 @@ function isRenderFailure(error: unknown): boolean {
 
 export function createAppPageRscErrorTracker(
   baseOnError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown,
+  /** Told of the render's first failure (see `getCapturedRenderError`). */
+  onRenderFailure?: (error: unknown) => void,
 ): AppPageRscErrorTracker {
   let capturedError: unknown = null;
   let capturedSpecialError: unknown = null;
@@ -652,6 +654,7 @@ export function createAppPageRscErrorTracker(
       }
       if (capturedRenderError === null && isRenderFailure(error)) {
         capturedRenderError = { thrownValue: error };
+        onRenderFailure?.(error);
       }
       const result = baseOnError(error, requestInfo, errorContext);
       const digest = typeof result === "string" ? result : getNextErrorDigest(error);

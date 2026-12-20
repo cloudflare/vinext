@@ -132,6 +132,8 @@ type AppPageSpecialErrorRenderOptions = {
    * error, to send in place of a fallback page.
    */
   caughtDocument?: Response;
+  /** Told when a fallback document's own RSC render fails. */
+  onRenderFailure?: (error: unknown) => void;
 };
 
 type PreparedAppPageElement =
@@ -756,7 +758,11 @@ async function renderAppPageLifecycleImpl(
   });
   // A render that reported an error is never stored, as in Next.js, where
   // the static generation that populates the cache answers it with a 500.
-  const hasCapturedRenderError = (): boolean => rscErrorTracker.getCapturedRenderError() !== null;
+  // A special error's fallback document renders on its own tracker, and is
+  // stored in place of the page's, so its failure counts too.
+  let boundaryRenderFailed = false;
+  const hasCapturedRenderError = (): boolean =>
+    boundaryRenderFailed || rscErrorTracker.getCapturedRenderError() !== null;
   // Defensive wrap for standalone callers. In the normal dispatch path this is
   // a no-op since dispatchAppPage already activated dedupe. Note that
   // renderToReadableStream returns synchronously — the actual fetch calls
@@ -1621,6 +1627,9 @@ async function renderAppPageLifecycleImpl(
       }
       return options.renderPageSpecialError(specialError, {
         isCacheCandidate: isCacheCandidateHtmlRender,
+        onRenderFailure() {
+          boundaryRenderFailed = true;
+        },
         ...(caughtDocument
           ? {
               caughtDocument: buildAppPageHtmlDocumentResponse(caughtDocument.htmlStream, {

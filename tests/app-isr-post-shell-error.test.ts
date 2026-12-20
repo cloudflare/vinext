@@ -35,6 +35,7 @@ function storedKeys(pathname: string): string[] {
 }
 
 const FAILING_SLUG = Symbol.for("vinext.test.app-isr-post-shell-error.failingSlug");
+const FAILING_BOUNDARY = Symbol.for("vinext.test.app-isr-post-shell-error.failingBoundary");
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -126,6 +127,59 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
       Reflect.deleteProperty(globalThis, FAILING_SLUG);
     }
   });
+
+  // A page's notFound() in its shell answers with its segment's not-found.tsx,
+  // rendered on its own. A failure behind that document's Suspense shell fails
+  // the render as one in the page's own render does.
+  describe("a 404 document whose not-found.tsx fails after its shell", () => {
+    it("stores the 404 document when it renders whole", async () => {
+      const miss = await fetch(`${baseUrl}/boundary/stored`);
+      expect(miss.status).toBe(404);
+      expect(await miss.text()).toContain('data-testid="boundary-details"');
+      await wait(CACHE_WRITE_WINDOW_MS);
+      expect(storedKeys("/boundary/stored").length).toBeGreaterThan(0);
+      // No second request: revalidate = 1, so it would regenerate the entry
+      // in the background while a later test sets the failure flag.
+    });
+
+    it("does not store the 404 document when it failed", async () => {
+      Reflect.set(globalThis, FAILING_BOUNDARY, "after-first-render");
+      try {
+        const miss = await fetch(`${baseUrl}/boundary/failing`);
+        expect(miss.status).toBe(404);
+        await miss.text();
+        await wait(CACHE_WRITE_WINDOW_MS);
+        expect(storedKeys("/boundary/failing")).toEqual([]);
+        const later = await fetch(`${baseUrl}/boundary/failing`);
+        await later.text();
+        expect(later.headers.get("x-vinext-cache")).not.toBe("HIT");
+      } finally {
+        Reflect.deleteProperty(globalThis, FAILING_BOUNDARY);
+      }
+    });
+
+    it("keeps the previous 404 document when its regeneration fails", async () => {
+      const miss = await fetch(`${baseUrl}/boundary/regen`);
+      expect(await miss.text()).toContain('data-testid="boundary-details"');
+      await wait(CACHE_WRITE_WINDOW_MS);
+      expect(storedKeys("/boundary/regen").length).toBeGreaterThan(0);
+
+      // Past the route's one-second revalidate: served stale, regenerated in
+      // the background, where the not-found document fails.
+      Reflect.set(globalThis, FAILING_BOUNDARY, "after-first-render");
+      try {
+        await wait(1_100);
+        const stale = await fetch(`${baseUrl}/boundary/regen`);
+        expect(stale.headers.get("x-vinext-cache")).toBe("STALE");
+        await stale.text();
+        await wait(CACHE_WRITE_WINDOW_MS);
+      } finally {
+        Reflect.deleteProperty(globalThis, FAILING_BOUNDARY);
+      }
+      const later = await fetch(`${baseUrl}/boundary/regen`);
+      expect(await later.text()).toContain('data-testid="boundary-details"');
+    }, 15_000);
+  });
 });
 
 // Next.js fails the build on a prerender whose render reported an error
@@ -147,14 +201,20 @@ describe("App Router prerender: Server Component error after the shell flushed",
     const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
     const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
     const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-    ({ routes } = await prerenderApp({
-      mode: "default",
-      rscBundlePath,
-      routes: await appRouter(path.join(FIXTURE_DIR, "app")),
-      outDir: prerenderDir,
-      manifestDir: serverDir,
-      config: await resolveNextConfig({}),
-    }));
+    // The boundary route's listed path prerenders a 404 document that fails.
+    Reflect.set(globalThis, FAILING_BOUNDARY, "after-first-render");
+    try {
+      ({ routes } = await prerenderApp({
+        mode: "default",
+        rscBundlePath,
+        routes: await appRouter(path.join(FIXTURE_DIR, "app")),
+        outDir: prerenderDir,
+        manifestDir: serverDir,
+        config: await resolveNextConfig({}),
+      }));
+    } finally {
+      Reflect.deleteProperty(globalThis, FAILING_BOUNDARY);
+    }
   }, 180_000);
 
   afterAll(() => {
@@ -193,5 +253,15 @@ describe("App Router prerender: Server Component error after the shell flushed",
     const written = fs.readdirSync(path.join(prerenderDir, "prerendered-missing"));
     expect(written.filter((file) => file.startsWith("missing."))).not.toEqual([]);
     expect(written.filter((file) => file.startsWith("missing-broken"))).toEqual([]);
+  });
+
+  it("writes no 404 artifact when the separately rendered not-found document failed", () => {
+    const pathResults = routes.filter((route) => route.route === "/boundary/:slug");
+    expect(pathResults.map((route) => route.status)).toEqual(["error"]);
+    expect(
+      fs.existsSync(path.join(prerenderDir, "boundary"))
+        ? fs.readdirSync(path.join(prerenderDir, "boundary"))
+        : [],
+    ).toEqual([]);
   });
 });

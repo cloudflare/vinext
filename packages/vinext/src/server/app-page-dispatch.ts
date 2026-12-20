@@ -535,6 +535,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
       isEdgeRuntime?: boolean;
       layouts?: readonly AppPageModule[];
       matchedParams: AppPageParams;
+      /** Told when the document's own RSC render fails. */
+      onRenderFailure?: (error: unknown) => void;
       /** The route's render threw the signal, so the document keeps the route's head. */
       routeHead?: AppPageFallbackRouteHead;
       /** The route as the render showed it, which a whole intercepting route trims. */
@@ -1304,6 +1306,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               { renderSource: "server-rendering", revalidateReason: "stale" },
             );
             const rscErrorTracker = createAppPageRscErrorTracker(baseRevalidatedOnError);
+            // The stored special error's document renders on its own tracker.
+            let boundaryRenderError: { thrownValue: unknown } | null = null;
             revalidationRscErrorTracker = rscErrorTracker;
             // No inner runWithFetchDedupe here: this renderFn is already
             // wrapped in runWithFetchDedupe by runAppPageRevalidationContext.
@@ -1396,6 +1400,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
                   true,
                   undefined,
                   revalidationRouteHead,
+                  (error) => {
+                    boundaryRenderError ??= { thrownValue: error };
+                  },
                 );
                 // As on a miss, only the special error's own document is stored.
                 if (document.status !== specialError.statusCode) return null;
@@ -1417,7 +1424,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             options.clearRequestContext();
             // As in Next.js's static generation, a render that reported an
             // error fails the regeneration, which keeps the previous entry.
-            const renderError = rscErrorTracker.getCapturedRenderError();
+            const renderError = rscErrorTracker.getCapturedRenderError() ?? boundaryRenderError;
             if (renderError !== null) throw renderError.thrownValue;
             return {
               headers: rendered.headers,
@@ -1971,6 +1978,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         renderOptions?.isCacheCandidate === true,
         renderOptions?.caughtDocument,
         renderedRouteHead,
+        renderOptions?.onRenderFailure,
       );
     },
     renderToReadableStream: options.renderToReadableStream,
@@ -2260,7 +2268,18 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
   isCacheCandidate = false,
   caughtDocument?: Response,
   renderedRouteHead: RouteHeadRef | null = null,
+  onRenderFailure?: (error: unknown) => void,
 ): Promise<Response> {
+  // Every fallback document rendered here tells the caller of its own render
+  // failure, which the page's render tracker can't see.
+  if (onRenderFailure) {
+    const renderHttpAccessFallbackPage = options.renderHttpAccessFallbackPage;
+    options = {
+      ...options,
+      renderHttpAccessFallbackPage: (statusCode, opts, middlewareContext) =>
+        renderHttpAccessFallbackPage(statusCode, { ...opts, onRenderFailure }, middlewareContext),
+    };
+  }
   const routeHead = resolveFallbackRouteHead(options, renderedRouteHead);
   return buildAppPageSpecialErrorResponse({
     basePath: options.basePath,
