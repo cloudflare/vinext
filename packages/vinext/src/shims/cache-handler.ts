@@ -447,8 +447,9 @@ export class MemoryCacheHandler implements CacheHandler {
   /**
    * See `holdsCacheEntry`. Like `readEntry`, but a tag revalidated before
    * `since` counts only through a future `expire` that has since passed, and an
-   * entry `readEntry` would serve stale or not at all isn't held, so the read goes through `get()`. Doesn't count as a read
-   * for eviction.
+   * entry `readEntry` would serve stale or not at all isn't held, so the read
+   * goes through `get()`. A held entry counts as read for eviction, as a `get()`
+   * hit does: the request reuses it in place of one.
    */
   [HOLDS_ENTRY](
     key: string,
@@ -476,7 +477,9 @@ export class MemoryCacheHandler implements CacheHandler {
           this.isTagStale(tag, entry.lastModified)
         : this.isTagExpired(tag, entry.lastModified, now) &&
           this.tagsManifest.get(tag)?.expired !== entry.lastModified;
-    return !entry.tags.some(isInvalidatedSince) && !softTags.some(isInvalidatedSince);
+    if (entry.tags.some(isInvalidatedSince) || softTags.some(isInvalidatedSince)) return false;
+    this.touchEntry(key, entry);
+    return true;
   }
 
   // Like Next.js's memory caches, the key counts too: "use cache" keys carry the

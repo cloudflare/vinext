@@ -507,6 +507,39 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     expect(runs()).toBe(2);
   });
 
+  // A handler.get() hit refreshes the entry's recency, as Next.js reads the
+  // built-in handler; reusing the request's fill must too.
+  it("refreshes a reused fill's recency in the memory handler", async () => {
+    // Room for two entries.
+    const handler = useBuiltInMemoryHandler(2);
+    vi.spyOn(
+      handler as unknown as { estimateEntrySize: () => number },
+      "estimateEntrySize",
+    ).mockReturnValue(1);
+    const a = taggedCounter("recency-a");
+    const b = taggedCounter("recency-b");
+    const c = taggedCounter("recency-c");
+    const reads = await inServerAction(async () => {
+      updateTag("pending-tag");
+      tick();
+      const reads = [await a.cached(), await b.cached(), await a.cached()];
+      // Evicts the least recently used entry: B, since A was just read.
+      reads.push(await c.cached());
+      tick();
+      reads.push(await a.cached());
+      return reads;
+    });
+
+    expect(reads).toEqual([
+      "recency-a-1",
+      "recency-b-1",
+      "recency-a-1",
+      "recency-c-1",
+      "recency-a-1",
+    ]);
+    expect(a.runs()).toBe(1);
+  });
+
   it("keeps no fill the memory handler has since evicted", async () => {
     // Room for one entry: the second fill evicts the first.
     const handler = useBuiltInMemoryHandler(1);
