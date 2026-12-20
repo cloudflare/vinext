@@ -2032,6 +2032,85 @@ describe("fetch cache shim", () => {
     }
   });
 
+  it("keeps a newer refresh's value when the refresh before it failed while an older rewrite was pending", async () => {
+    const url = "https://api.example.com/foreground-no-scope-late-write-rejected";
+    await fetch(url, { next: { revalidate: 1 } });
+    expireAllFetchEntries();
+    cleanup?.();
+    cleanup = null;
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    const originalSet = handler.set.bind(handler);
+    let releaseFirstWrite!: () => void;
+    const firstWriteGate = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
+    const set = vi.spyOn(handler, "set").mockImplementationOnce(async (...args) => {
+      await firstWriteGate;
+      return originalSet(...args);
+    });
+    const readCount = async () =>
+      ((await (await fetch(url, { next: { revalidate: 1 } })).json()) as { count: number }).count;
+    const cachedCount = () => {
+      const [entry] = [...store.values()];
+      return (
+        JSON.parse(Buffer.from(entry.value.data.body, "base64").toString()) as {
+          count: number;
+        }
+      ).count;
+    };
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      // A: its write is held.
+      expect(await readCount()).toBe(2);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+
+      // B replaces A past its deadline and stores its value, then still has to
+      // store it again after A's write.
+      vi.advanceTimersByTime(60_000);
+      expect(await readCount()).toBe(3);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(2));
+      await set.mock.results[1]?.value;
+      await flush();
+
+      // B's entry goes stale, and C replaces it, but both of C's origin
+      // attempts fail.
+      vi.advanceTimersByTime(2_000);
+      const upstreamError = new Error("upstream down");
+      fetchMock
+        .mockImplementationOnce(async () => {
+          throw upstreamError;
+        })
+        .mockImplementationOnce(async () => {
+          throw upstreamError;
+        });
+      await expect(fetch(url, { next: { revalidate: 1 } })).rejects.toBe(upstreamError);
+      await flush();
+      expect(set).toHaveBeenCalledTimes(2);
+
+      // D refreshes the still-stale entry and stores the newest value.
+      expect(await readCount()).toBe(4);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(3));
+      await set.mock.results[2]?.value;
+
+      // A lands with the oldest value; D, not B, stores its value again after it.
+      releaseFirstWrite();
+      await set.mock.results[0]?.value;
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(4));
+      await set.mock.results[3]?.value;
+      await flush();
+      expect(set).toHaveBeenCalledTimes(4);
+      expect(cachedCount()).toBe(4);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+    } finally {
+      vi.useRealTimers();
+      consoleError.mockRestore();
+    }
+  });
+
   it("gives readers that joined a foreground refresh its response while its cache write is still running", async () => {
     const url = "https://api.example.com/foreground-concurrent-held-write";
     await fetch(url, { next: { revalidate: 1 } });

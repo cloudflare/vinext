@@ -1516,8 +1516,20 @@ export function refreshStaleFetchInForeground(
       }
       await written;
     })
-    // Its readers handle a failed refresh.
-    .catch(_noop)
+    // Its readers handle a failed refresh. With writes of the refreshes it
+    // replaced still pending, it stays in the map until they settle, so a later
+    // refresh still stores its value after them and drops their rewrites.
+    .catch(() => {
+      if (!previousWrites || entry.superseded) return;
+      rewriting = true;
+      entry.writes = shareIsolatePromise(
+        previousWrites.finally(() => {
+          rewriting = false;
+          if (entry.settled) release();
+        }),
+        ctx,
+      );
+    })
     .finally(() => {
       // Later reads stop joining it. With a rewrite pending it stays in the
       // map until that settles, so a later refresh still finds and replaces it.
