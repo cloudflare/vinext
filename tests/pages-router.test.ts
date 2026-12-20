@@ -3891,6 +3891,17 @@ export const config = { matcher: "${matcher}" };
       expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       expect(await noContent.text()).toBe("");
 
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
       // Node sends a body with 205, and fetch hides it, so read it raw. The
       // dev data response drops it, as the production fetch response does.
       const resetContent = await new Promise<{ status: number; body: string }>(
@@ -9578,6 +9589,17 @@ describe("Production server middleware (Pages Router)", () => {
       expect(noContent.headers.get("content-type")).toContain("application/json");
       expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
       expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
 
       // Next.js serializes the props before it drops the payload, so props
       // JSON can't serialize still fail the request with no body to send.

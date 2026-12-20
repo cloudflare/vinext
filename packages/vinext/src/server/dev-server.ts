@@ -230,6 +230,8 @@ function writeGsspRedirect(
     basePath: string;
     method: "getStaticProps" | "getServerSideProps";
     routeUrl: string;
+    /** Status of a `_next/data` redirect response; defaults to 200. */
+    dataStatus?: number;
   },
 ): void {
   const resolved = resolvePagesRedirect(redirect, {
@@ -281,12 +283,12 @@ function writeGsspRedirect(
     if (deploymentId) {
       dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
     }
-    res.writeHead(200, dataHeaders);
-    res.end(
-      JSON.stringify({
-        ...redirectProps,
-      }),
-    );
+    // Serialize first, as for a data response: Node drops the body for 204
+    // and 304 but not for 205, which production sends with no body.
+    const dataJson = JSON.stringify({ ...redirectProps });
+    const dataStatus = options.dataStatus ?? 200;
+    res.writeHead(dataStatus, dataHeaders);
+    res.end(dataStatus === 205 ? undefined : dataJson);
     return;
   }
 
@@ -933,9 +935,15 @@ export function createSSRHandler(
     // matched path before the page renders: a status getServerSideProps sets,
     // a notFound or a failed render keeps it.
     if (isDataReq && (statusCode ?? res.statusCode) === 200) {
+      // Like Next.js's removeTrailingSlash, a locale root is `/fr`, not `/fr/`.
+      const routePathname = patternToNextFormat(route.pattern);
       res.setHeader(
         "x-nextjs-matched-path",
-        `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`,
+        locale
+          ? routePathname === "/"
+            ? `/${locale}`
+            : `/${locale}${routePathname}`
+          : routePathname,
       );
     }
     // Implements the Next.js `req.url` contract: data-fetching methods observe
@@ -1346,6 +1354,10 @@ export function createSSRHandler(
               basePath,
               method: "getServerSideProps",
               routeUrl: url,
+              // Next.js ends a data redirect on the same res getServerSideProps
+              // wrote, so a status it set there is kept. A middleware rewrite
+              // status wins, as in production.
+              dataStatus: statusCode ?? res.statusCode,
             });
             return;
           }
