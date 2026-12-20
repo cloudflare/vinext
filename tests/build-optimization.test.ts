@@ -48,7 +48,7 @@ import {
   SSR_MANIFEST_SHARED_CHUNKS_KEY,
 } from "../packages/vinext/src/utils/manifest-paths.js";
 import { asyncHooksStubPlugin as _asyncHooksStubPlugin } from "../packages/vinext/src/plugins/async-hooks-stub.js";
-import { aliasEntriesToRecord } from "./helpers.js";
+import { aliasEntriesToRecord, removeTempDir } from "./helpers.js";
 import { injectPregeneratedConcretePaths } from "../packages/vinext/src/build/inject-pregenerated-paths.js";
 
 // `stripServerExports` returns `{ code, map }`; these tests assert on the
@@ -654,7 +654,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       // library's next/image import must still reach the shim.
       expect(aliasEntriesToRecord(result.resolve.alias)["next/image"]).toMatch(/shims[\\/]image$/);
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -727,7 +727,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(clientInclude).toContain("react");
       expect(clientInclude).toContain("react-dom");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -779,7 +779,7 @@ describe("optimizeDeps.exclude for vinext", () => {
         expect(result.environments.client.optimizeDeps?.exclude).toContain(shimExclude);
       }
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -812,7 +812,7 @@ describe("optimizeDeps.exclude for vinext", () => {
         "vinext/server/app-rsc-handler",
       );
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1047,7 +1047,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(buildResult.ssr.external).not.toContain("ipaddr.js");
       expect(buildResult.environments.ssr.resolve.external).not.toContain("ipaddr.js");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1099,7 +1099,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       );
       expect(buildResult.environments.ssr.resolve.external).not.toContain("ipaddr.js");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1173,7 +1173,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(workerEnvConfig.optimizeDeps.exclude).toContain("vinext/server/fetch-handler");
       expect(workerEnvConfig.optimizeDeps.exclude).toContain("vinext/server/pages-router-entry");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1272,7 +1272,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       ]);
       expect(disabledClient.optimizeDeps).toEqual({ noDiscovery: true });
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1313,7 +1313,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(client.optimizeDeps.include).toEqual(["next/link", "some-lib"]);
       expect(ssr.optimizeDeps.include).toEqual(["some-lib"]);
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1369,7 +1369,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       );
       expect(browser.optimizeDeps.rolldownOptions).toBeUndefined();
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1425,7 +1425,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect((await resolveIn("server", "react-dom/server", "rsc")).result).toBeUndefined();
       expect((await resolveIn("client", "react-dom/server")).result).toBeUndefined();
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   });
 
@@ -1543,7 +1543,7 @@ describe("optimizeDeps.exclude for vinext", () => {
           "vinext > @vitejs/plugin-rsc/react/rsc",
         );
       } finally {
-        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        await removeTempDir(tmpDir);
       }
     },
     15000,
@@ -1626,7 +1626,7 @@ describe("optimizeDeps.exclude for vinext", () => {
 
         expect(warned).toEqual([...(explicit ? optionalWarnings : []), ...actionableWarnings]);
       } finally {
-        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        await removeTempDir(tmpDir);
       }
     },
     15000,
@@ -1750,7 +1750,7 @@ describe("optimizeDeps.exclude for vinext", () => {
 
         expect(warned).toEqual([...expectedWarnings, ...actionableWarnings]);
       } finally {
-        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        await removeTempDir(tmpDir);
       }
     },
     15000,
@@ -1858,7 +1858,7 @@ describe("process.env.NODE_ENV define", () => {
   }
 
   it("is injected as production for build", async () => {
-    const { mainPlugin, tmpDir, fsp } = await setupTmpProject();
+    const { mainPlugin, tmpDir } = await setupTmpProject();
     try {
       const mockConfig = { root: tmpDir, build: {}, plugins: [] };
       const result = await mainPlugin.config(mockConfig, {
@@ -1868,12 +1868,12 @@ describe("process.env.NODE_ENV define", () => {
 
       expect(result.define?.["process.env.NODE_ENV"]).toBe(JSON.stringify("production"));
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
   it("keeps NODE_ENV production for builds using test mode", async () => {
-    const { mainPlugin, tmpDir, fsp } = await setupTmpProject();
+    const { mainPlugin, tmpDir } = await setupTmpProject();
     try {
       const mockConfig = { root: tmpDir, build: {}, plugins: [] };
       const result = await mainPlugin.config(mockConfig, {
@@ -1884,7 +1884,7 @@ describe("process.env.NODE_ENV define", () => {
       expect(result.define?.["process.env.NODE_ENV"]).toBe(JSON.stringify("production"));
       expect(process.env.NODE_ENV).toBe("production");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -1892,19 +1892,19 @@ describe("process.env.NODE_ENV define", () => {
     // Other tests in this file pass { command: "build" } with no mode.
     // The mode defaults to "development" via env?.mode ?? "development",
     // but command is "build" so resolvedNodeEnv should still be "production".
-    const { mainPlugin, tmpDir, fsp } = await setupTmpProject();
+    const { mainPlugin, tmpDir } = await setupTmpProject();
     try {
       const mockConfig = { root: tmpDir, build: {}, plugins: [] };
       const result = await mainPlugin.config(mockConfig, { command: "build" });
 
       expect(result.define?.["process.env.NODE_ENV"]).toBe(JSON.stringify("production"));
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
   it("is injected as development for serve", async () => {
-    const { mainPlugin, tmpDir, fsp } = await setupTmpProject();
+    const { mainPlugin, tmpDir } = await setupTmpProject();
     try {
       const mockConfig = { root: tmpDir, build: {}, plugins: [] };
       const result = await mainPlugin.config(mockConfig, {
@@ -1914,12 +1914,12 @@ describe("process.env.NODE_ENV define", () => {
 
       expect(result.define?.["process.env.NODE_ENV"]).toBe(JSON.stringify("development"));
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
   it("is injected as production for preview", async () => {
-    const { mainPlugin, tmpDir, fsp } = await setupTmpProject();
+    const { mainPlugin, tmpDir } = await setupTmpProject();
     try {
       const mockConfig = { root: tmpDir, build: {}, plugins: [] };
       const result = await mainPlugin.config(mockConfig, {
@@ -1930,12 +1930,12 @@ describe("process.env.NODE_ENV define", () => {
 
       expect(result.define?.["process.env.NODE_ENV"]).toBe(JSON.stringify("production"));
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
   it("respects user-defined process.env.NODE_ENV in config.define", async () => {
-    const { mainPlugin, tmpDir, fsp } = await setupTmpProject();
+    const { mainPlugin, tmpDir } = await setupTmpProject();
     try {
       const mockConfig = {
         root: tmpDir,
@@ -1959,7 +1959,7 @@ describe("process.env.NODE_ENV define", () => {
         ],
       ).toBe(JSON.stringify("staging"));
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 });
@@ -2036,7 +2036,7 @@ describe("process.browser define", () => {
         ).toBe("jsx");
       }
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 30_000);
 
@@ -2175,7 +2175,7 @@ export default function Page() {
       expect(ssr).not.toContain("__DEP_BROWSER__");
       expect(ssr).not.toContain("__BROWSER_ONLY_MODULE__");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 60_000);
 });
@@ -2224,7 +2224,7 @@ describe("treeshake config integration", () => {
         moduleSideEffects: "no-external",
       });
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -2266,7 +2266,7 @@ describe("treeshake config integration", () => {
       expect(getBuildBundlerOptions(result).treeshake).toBeUndefined();
       expect(result.ssr.external).toContain("typescript");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -2384,7 +2384,7 @@ describe("treeshake config integration", () => {
         // Kept even though it equals the inherited top-level name.
         expect(layeredAssetFileNames("ssr")).toBe("_next/static/media/top-[hash][extname]");
       } finally {
-        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        await removeTempDir(tmpDir);
       }
     },
     30_000,
@@ -2504,7 +2504,7 @@ describe("treeshake config integration", () => {
       ).toEqual({ assetFileNames: expect.any(Function) });
     } finally {
       warn.mockRestore();
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -2622,7 +2622,7 @@ describe("treeshake config integration", () => {
         ),
       ).toBeNull();
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -2675,7 +2675,7 @@ describe("treeshake config integration", () => {
         userAssetsInlineLimit,
       );
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 30_000);
 
@@ -2726,7 +2726,7 @@ describe("treeshake config integration", () => {
         expect(output.experimentalMinChunkSize).toBe(10_000);
       }
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -2795,7 +2795,7 @@ describe("treeshake config integration", () => {
 
       expect(resultNoCf.environments.client.build.manifest).toBe(true);
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -2849,7 +2849,7 @@ describe("treeshake config integration", () => {
         "vinext-client-entry": "virtual:vinext-client-entry",
       });
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 });

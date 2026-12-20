@@ -7,6 +7,7 @@ import {
   buildViteResolveExtensions,
   normalizeViteResolveExtensions,
 } from "../packages/vinext/src/routing/file-matcher.js";
+import { removeTempDir } from "./helpers.js";
 
 // Ported in spirit from Next.js: test/e2e/app-dir/resolve-extensions/
 // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/resolve-extensions/
@@ -95,7 +96,7 @@ describe("vinext plugin configures Vite resolve.extensions", () => {
       expect(extensions).toContain(".tsx");
       expect(extensions).toContain(".cjs");
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -167,7 +168,7 @@ describe("vinext plugin configures Vite resolve.extensions", () => {
       expect(serverOutput).toContain("hello web platform");
       expect(serverOutput).not.toContain("hello default platform");
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 30000);
 
@@ -217,7 +218,7 @@ describe("vinext plugin configures Vite resolve.extensions", () => {
       expect(extensions).not.toContain(".earlier");
       expect(extensions.filter((extension) => extension === ".tsx")).toHaveLength(1);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -257,7 +258,7 @@ describe("vinext plugin configures Vite resolve.extensions", () => {
         ".ts",
       ]);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -292,7 +293,7 @@ describe("vinext plugin configures Vite resolve.extensions", () => {
       (mainPlugin as any).configEnvironment("client", environmentConfig);
       expect(environmentConfig.resolve.extensions).toEqual([".prod.ts", ".ts"]);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 });

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { init } from "../packages/vinext/src/init.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 // A create-next-app scaffold that pins React below the 19.3.1 floor of
 // react-server-dom-webpack, so init has to upgrade it.
@@ -11,7 +11,7 @@ const fixture = path.resolve(import.meta.dirname, "fixtures/init-react-upgrade")
 const roots: string[] = [];
 
 afterEach(() => {
-  for (const root of roots.splice(0)) removeIsolatedFixtureSync(root);
+  for (const root of roots.splice(0)) removeTempDirSync(root);
 });
 
 function readDependencies(root: string): Record<string, string> {

@@ -34,6 +34,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vinext from "../packages/vinext/src/index.js";
+import { removeTempDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -107,7 +108,7 @@ async function buildAndCollect(tmpDir: string): Promise<{ css: string; js: strin
     }
     return { css, js };
   } finally {
-    await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    await removeTempDir(outDir);
   }
 }
 
@@ -169,7 +170,7 @@ describe("SCSS CSS-module composes (production build)", () => {
       expect(css).toContain("color:red");
       expect(js).toMatch(/_red-text_[\w-]+/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 60_000);
 
@@ -194,7 +195,7 @@ describe("SCSS CSS-module composes (production build)", () => {
       // Class composition: `styles.subClass` resolves to both scoped names.
       expect(js).toMatch(/_subClass_[\w-]+ _className_[\w-]+/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 60_000);
 
@@ -215,7 +216,7 @@ describe("SCSS CSS-module composes (production build)", () => {
       expect(css).toContain("background:red");
       expect(js).toMatch(/_subClass_[\w-]+ _className_[\w-]+/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 60_000);
 
@@ -244,7 +245,7 @@ describe("SCSS CSS-module composes (production build)", () => {
 
       expect(js).toMatch(/_subClass_[\w-]+ _other2_[\w-]+/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 60_000);
 
@@ -262,7 +263,7 @@ describe("SCSS CSS-module composes (production build)", () => {
     try {
       await expect(buildAndCollect(tmpDir)).rejects.toThrow(/broken\.module\.scss|Undefined/i);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 60_000);
 });
@@ -336,7 +337,7 @@ describe("plain CSS-module composes parity (production build)", () => {
       expect(js).toMatch(/_fromPlain_[\w-]+ _plainClass_[\w-]+/);
       expect(js).toMatch(/_fromExtless_[\w-]+ _extlessClass_[\w-]+/);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 60_000);
 });

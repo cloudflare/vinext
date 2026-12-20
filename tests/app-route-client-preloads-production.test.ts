@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(
   import.meta.dirname,
@@ -90,7 +90,7 @@ describe("App Router production SSR route client reference preloads", () => {
 
   afterAll(() => {
     server?.close();
-    removeIsolatedFixtureSync(fixtureDir);
+    removeTempDirSync(fixtureDir);
   });
 
   // Client CSS file names are hash-only (`css/[hash].css`), so find files by

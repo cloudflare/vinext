@@ -11,7 +11,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/hybrid-fallback-false-next-route");
 
@@ -38,7 +38,7 @@ const targets: Array<[string, () => Promise<Target>]> = [
         baseUrl,
         async close() {
           await server.close();
-          await removeIsolatedFixture(root);
+          await removeTempDir(root);
         },
       };
     },
@@ -67,7 +67,7 @@ const targets: Array<[string, () => Promise<Target>]> = [
         baseUrl: `http://127.0.0.1:${address.port}`,
         async close() {
           await new Promise<void>((resolve) => server.close(() => resolve()));
-          await removeIsolatedFixture(root);
+          await removeTempDir(root);
         },
       };
     },
@@ -168,7 +168,7 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
   }, 180_000);
 
   afterAll(async () => {
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it("assigns a warm path to the route of either router that answers it", async () => {

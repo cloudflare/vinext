@@ -29,6 +29,7 @@ import {
   createSassTildeImporter,
 } from "../packages/vinext/src/plugins/sass.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { removeTempDir } from "./helpers.js";
 
 // The vinext config hook mutates process.env.NODE_ENV as a side effect.
 // Save/restore so tests that call config() don't leak between files.
@@ -271,7 +272,7 @@ describe("createSassTildeImporter", () => {
   });
 
   afterEach(async () => {
-    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    if (tmpRoot) await removeTempDir(tmpRoot);
   });
 
   it("returns null for URLs without a leading tilde", () => {
@@ -468,7 +469,7 @@ describe("vinext config hook threads sassOptions into css.preprocessorOptions", 
       // oxlint-disable-next-line typescript/no-explicit-any
       return (result as any)?.css;
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }
 

@@ -19,7 +19,7 @@ import {
   VINEXT_PRERENDER_SECRET_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(
   import.meta.dirname,
@@ -106,7 +106,7 @@ describe("prerenderPages with middleware that redirects the concrete paths (Node
 
   afterAll(async () => {
     await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-    if (root) removeIsolatedFixtureSync(root);
+    if (root) removeTempDirSync(root);
   });
 
   it("prerenders every getStaticPaths path without running middleware", () => {
@@ -153,7 +153,7 @@ describe("prerenderPages with middleware that redirects the concrete paths (Clou
   }, 180_000);
 
   afterAll(() => {
-    if (root) removeIsolatedFixtureSync(root);
+    if (root) removeTempDirSync(root);
   });
 
   it("prerenders every getStaticPaths path without running middleware", () => {

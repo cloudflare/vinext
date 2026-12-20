@@ -18,7 +18,7 @@ import {
   createIsolatedFixture,
   sourceVinextWorkerDeps,
   testCacheDir,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
@@ -100,7 +100,7 @@ describe("segment fetchCache modes on the Workers runtime in dev", () => {
   afterAll(async () => {
     await server?.close();
     await new Promise<void>((resolve) => (upstream ? upstream.close(() => resolve()) : resolve()));
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it.each([

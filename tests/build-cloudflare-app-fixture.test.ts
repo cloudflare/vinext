@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
-import { buildCloudflareAppFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { buildCloudflareAppFixture, removeTempDirSync } from "./helpers.js";
 
 // A fixture without `@cloudflare/vite-plugin` in its node_modules, so loading
 // the plugin from the isolated copy fails.
@@ -36,7 +36,7 @@ describe("buildCloudflareAppFixture", () => {
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
     }
-    removeIsolatedFixtureSync(tmpDir);
+    removeTempDirSync(tmpDir);
   });
 
   it("removes its isolated fixture copy when the build fails", async () => {

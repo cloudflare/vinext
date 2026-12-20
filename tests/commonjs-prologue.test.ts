@@ -18,7 +18,7 @@ import {
   createIsolatedFixture,
   fetchHtml,
   startFixtureServer,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/commonjs-prologue");
@@ -81,7 +81,7 @@ describe("CommonJS conversion keeps the module prologue first (production)", () 
 
   afterAll(() => {
     server?.close();
-    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+    if (fixtureDir) removeTempDirSync(fixtureDir);
   });
 
   it("renders hashbang modules and a Client Component that uses require()", async () => {

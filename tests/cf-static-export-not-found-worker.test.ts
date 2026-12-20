@@ -19,7 +19,7 @@ import {
   createIsolatedFixture,
   startWorkerdWorker,
   type WorkerdWorker,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-static-export");
@@ -75,7 +75,7 @@ describe("static export on Workers: unmatched URLs", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it("serves the exported pages", async () => {
@@ -139,7 +139,7 @@ describe("static export on Workers: trailingSlash", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it("serves an exported dynamic page at its trailing-slash URL", async () => {

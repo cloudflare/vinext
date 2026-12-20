@@ -8,7 +8,7 @@ import {
   buildCloudflareAppFixture,
   createIsolatedFixture,
   testCacheDir,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "./helpers.js";
 
 const CF_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
@@ -58,7 +58,7 @@ describe("client assets module with ssr nested in the rsc output (#4761)", () =>
     }, 180_000);
 
     afterAll(() => {
-      if (root) removeIsolatedFixtureSync(root);
+      if (root) removeTempDirSync(root);
     });
 
     it("ships the module once in the Worker output", () => {
@@ -82,7 +82,7 @@ describe("client assets module with ssr nested in the rsc output (#4761)", () =>
     }, 180_000);
 
     afterAll(() => {
-      if (root) removeIsolatedFixtureSync(root);
+      if (root) removeTempDirSync(root);
     });
 
     it("ships the module once in the server output", () => {
@@ -120,7 +120,7 @@ describe("client assets module with ssr nested in the rsc output (#4761)", () =>
     }, 180_000);
 
     afterAll(() => {
-      if (root) removeIsolatedFixtureSync(root);
+      if (root) removeTempDirSync(root);
       if (outRoot) fs.rmSync(outRoot, { recursive: true, force: true });
     });
 

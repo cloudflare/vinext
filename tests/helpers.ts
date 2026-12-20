@@ -344,12 +344,12 @@ export async function createIsolatedFixture(
 }
 
 /**
- * Removal options for an isolated fixture's temp directory. `force` ignores a
+ * Removal options for a test's temp directory. `force` ignores a
  * directory that is already gone; `maxRetries` retries a removal that fails
  * with ENOTEMPTY, EBUSY or EPERM, as when a file lands in the directory while
  * it is being removed.
  */
-const ISOLATED_FIXTURE_RM_OPTIONS = {
+const TEMP_DIR_RM_OPTIONS = {
   recursive: true,
   force: true,
   maxRetries: 3,
@@ -357,22 +357,25 @@ const ISOLATED_FIXTURE_RM_OPTIONS = {
 } as const;
 
 /**
- * Remove a temp directory made by {@link createIsolatedFixture}, retrying a
- * removal that races a late write, so cleanup can't fail a test whose
- * assertions passed.
+ * Remove a temp directory a test made, whether by {@link createIsolatedFixture}
+ * or a plain `mkdtemp`, retrying a removal that races a late write, so cleanup
+ * can't fail a test whose assertions passed.
+ *
+ * Don't wrap it in `.catch(() => {})`: a directory that still can't be removed
+ * after the retries should fail the test, not leak unseen.
  *
  * A server's `close()` is expected to wait for its own writers (as dev route
  * type generation does), so cleanup isn't the place to catch one that
  * doesn't: give that writer a targeted test with a strict `rm`, like the
  * route type generation test in tests/typegen.test.ts.
  */
-export async function removeIsolatedFixture(dir: string): Promise<void> {
-  await fs.rm(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+export async function removeTempDir(dir: string): Promise<void> {
+  await fs.rm(dir, TEMP_DIR_RM_OPTIONS);
 }
 
-/** Synchronous {@link removeIsolatedFixture}, for cleanups that run synchronously. */
-export function removeIsolatedFixtureSync(dir: string): void {
-  fsSync.rmSync(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+/** Synchronous {@link removeTempDir}, for cleanups that run synchronously. */
+export function removeTempDirSync(dir: string): void {
+  fsSync.rmSync(dir, TEMP_DIR_RM_OPTIONS);
 }
 
 /**
@@ -760,7 +763,7 @@ export async function buildCloudflareAppFixture(
     });
     await builder.buildApp();
   } catch (error) {
-    await removeIsolatedFixture(tmpDir);
+    await removeTempDir(tmpDir);
     throw error;
   }
 

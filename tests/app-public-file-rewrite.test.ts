@@ -16,7 +16,7 @@ import {
   buildAppFixture,
   createIsolatedFixture,
   startFixtureServer,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-public-file-rewrite");
@@ -208,7 +208,7 @@ describe("rewrite to a public file (vite preview)", () => {
   }, 120_000);
   afterAll(async () => {
     await server?.close();
-    if (tmpDir) await removeIsolatedFixture(tmpDir);
+    if (tmpDir) await removeTempDir(tmpDir);
   });
   definePublicFileRewriteTests(() => baseUrl);
   defineMissingPublicFileTests(() => baseUrl);

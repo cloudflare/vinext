@@ -8,7 +8,7 @@ import {
   PAGES_I18N_DOMAINS_FIXTURE_DIR,
   createIsolatedFixture,
   requestNodeServerWithHost,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const TEST_REVALIDATE_SECRET = "22".repeat(32);
@@ -170,7 +170,7 @@ describe("Pages i18n domain routing (production)", () => {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));
     }
     if (tmpDir) {
-      await removeIsolatedFixture(tmpDir);
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -379,7 +379,7 @@ describe("Pages i18n domain routing with basePath (production)", () => {
       await new Promise<void>((resolve) => prodServer.close(() => resolve()));
     }
     if (tmpDir) {
-      await removeIsolatedFixture(tmpDir);
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 

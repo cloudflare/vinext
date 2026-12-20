@@ -38,7 +38,7 @@ import {
   createIsolatedFixture,
   fetchHtml,
   startFixtureServer,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-cjs-esmodule-default");
@@ -83,7 +83,7 @@ describe('default import of an __esModule CommonJS package in a "type": "module"
 
     afterAll(async () => {
       await server?.close();
-      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (fixtureDir) removeTempDirSync(fixtureDir);
     });
 
     it("gives module.exports for a package flagged __esModule without an own default", async () => {
@@ -138,7 +138,7 @@ describe('default import of an __esModule CommonJS package in a "type": "module"
 
     afterAll(async () => {
       await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (fixtureDir) removeTempDirSync(fixtureDir);
     });
 
     it("resolves to the package's default export in RSC and SSR", async () => {

@@ -19,6 +19,7 @@ import { describe, it, expect } from "vite-plus/test";
 import os from "node:os";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { removeTempDir } from "./helpers.js";
 
 type VinextPlugin = {
   name: string;
@@ -63,7 +64,7 @@ describe("process.env.NEXT_DEPLOYMENT_ID is inlined via Vite define", () => {
       // literal string `"deploy-123"`.
       expect(define["process.env.NEXT_DEPLOYMENT_ID"]).toBe('"deploy-123"');
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -77,7 +78,7 @@ describe("process.env.NEXT_DEPLOYMENT_ID is inlined via Vite define", () => {
     } finally {
       if (previous === undefined) delete process.env.NEXT_DEPLOYMENT_ID;
       else process.env.NEXT_DEPLOYMENT_ID = previous;
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -90,7 +91,7 @@ describe("process.env.NEXT_DEPLOYMENT_ID is inlined via Vite define", () => {
       expect(define["process.env.NEXT_DEPLOYMENT_ID"]).toBe("false");
     } finally {
       if (previous !== undefined) process.env.NEXT_DEPLOYMENT_ID = previous;
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 });
@@ -102,7 +103,7 @@ describe("image optimization define", () => {
       const define = await runConfig(tmpDir);
       expect(define["process.env.__VINEXT_IMAGE_UNOPTIMIZED"]).toBe('"true"');
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 });

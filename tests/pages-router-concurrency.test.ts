@@ -7,7 +7,7 @@ import {
   createIsolatedFixture,
   PAGES_FIXTURE_DIR,
   startFixtureServer,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const CONCURRENCY = 15;
@@ -156,7 +156,7 @@ describe("Pages Router prod concurrency isolation", () => {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
     }
     if (tmpDir) {
-      await removeIsolatedFixture(tmpDir);
+      await removeTempDir(tmpDir);
     }
   });
 

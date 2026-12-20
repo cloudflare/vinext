@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vite-plus/test";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
@@ -69,7 +69,7 @@ it.each([
       expect(newsHtml).toContain('<p id="story-loading">loading</p>');
       expect(newsHtml).not.toContain('<p id="story">');
     } finally {
-      removeIsolatedFixtureSync(root);
+      removeTempDirSync(root);
     }
   },
   120_000,

@@ -30,7 +30,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vinext from "../packages/vinext/src/index.js";
-import { fetchHtml } from "./helpers.js";
+import { fetchHtml, removeTempDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -120,7 +120,7 @@ describe("SCSS preprocessing (Pages Router)", () => {
 
   afterAll(async () => {
     await server?.close();
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await removeTempDir(tmpDir);
   });
 
   it("preprocesses a Pages Router _app.tsx SCSS import in dev", async () => {
@@ -209,7 +209,7 @@ describe("SCSS preprocessing (Pages Router)", () => {
         await new Promise<void>((resolve) => prodServer.close(() => resolve()));
       }
     } finally {
-      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(outDir);
     }
   }, 60_000);
 });

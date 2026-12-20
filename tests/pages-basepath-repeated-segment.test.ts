@@ -2,7 +2,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 // basePath "/docs" with pages/docs/[slug].jsx, guarded by the matcher
 // "/docs/:path*". Its URL /docs/docs/internal/ still starts with the basePath
@@ -65,7 +65,7 @@ describe.each(["development", "production"] as const)(
 
     afterAll(async () => {
       await close?.();
-      await removeIsolatedFixture(fixtureRoot);
+      await removeTempDir(fixtureRoot);
     });
 
     it("runs middleware for the page with the basePath stripped once", async () => {

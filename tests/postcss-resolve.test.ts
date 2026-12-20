@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import path from "node:path";
 import os from "node:os";
-import { testCacheDir } from "./helpers.js";
+import { testCacheDir, removeTempDir } from "./helpers.js";
 
 describe("resolvePostcssStringPlugins", () => {
   let resolvePostcssStringPlugins: (typeof import("../packages/vinext/src/plugins/postcss.js"))["resolvePostcssStringPlugins"];
@@ -50,11 +50,6 @@ module.exports.postcss = true;
     return dir;
   }
 
-  async function cleanupDir(dir: string) {
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-
   // --- No config file ---
 
   it("returns undefined when no PostCSS config exists", async () => {
@@ -64,7 +59,7 @@ module.exports.postcss = true;
       const result = await resolvePostcssStringPlugins(dir);
       expect(result).toBeUndefined();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -84,7 +79,7 @@ module.exports.postcss = true;
       expect(plugin).toBeDefined();
       expect(typeof plugin === "object" || typeof plugin === "function").toBe(true);
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -98,7 +93,7 @@ module.exports.postcss = true;
       expect(result).toBeDefined();
       expect(result!.plugins).toHaveLength(1);
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -117,7 +112,7 @@ module.exports = { plugins };
       expect(result?.plugins).toHaveLength(1);
       expect(result?.plugins[0]).toHaveProperty("postcssPlugin", "mock-postcss-plugin");
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -132,7 +127,7 @@ module.exports = { plugins };
       const result = await resolvePostcssStringPlugins(dir);
       expect(result).toBeUndefined();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -148,7 +143,7 @@ module.exports = { plugins: [plugin()] };`,
       const result = await resolvePostcssStringPlugins(dir);
       expect(result).toBeUndefined();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -164,7 +159,7 @@ module.exports = { plugins: [plugin()] };`,
       expect(result).toBeDefined();
       expect(result!.plugins).toHaveLength(1);
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -181,7 +176,7 @@ module.exports = { plugins: ["mock-postcss-plugin", plugin()] };`,
       expect(result).toBeDefined();
       expect(result!.plugins).toHaveLength(2);
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -210,7 +205,7 @@ module.exports.postcss = true;
       // Should be the result of calling the function (a plugin object)
       expect(result!.plugins[0]).toHaveProperty("postcssPlugin", "mock-plugin");
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -250,7 +245,7 @@ module.exports = plugin;`,
       ).toBe(false);
     } finally {
       await fsp.chmod(packageDir, 0o755).catch(() => {});
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -274,7 +269,7 @@ module.exports = plugin;`,
       const result = await resolvePostcssStringPlugins(dir);
       expect(result).toBeUndefined();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -287,7 +282,7 @@ module.exports = plugin;`,
       const result = await resolvePostcssStringPlugins(dir);
       expect(result).toBeUndefined();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -304,7 +299,7 @@ module.exports = plugin;`,
       const result = await resolvePostcssStringPlugins(dir);
       expect(result).toBeUndefined();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -327,7 +322,7 @@ module.exports = plugin;`,
       expect(result).toBeDefined();
       expect(result!.plugins).toHaveLength(1);
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 });
@@ -340,10 +335,7 @@ describe("PostCSS string plugin resolution in Vite config", () => {
   let tmpDir: string;
 
   afterAll(async () => {
-    if (tmpDir) {
-      const fsp = await import("node:fs/promises");
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    }
+    if (tmpDir) await removeTempDir(tmpDir);
   });
 
   it("injects resolved PostCSS plugins into Vite css.postcss config", async () => {
@@ -465,7 +457,7 @@ console.log(styles.main, other.other);`,
       expect(css).toMatch(/_other[_-]/);
       expect(css).not.toContain("color:red");
     } finally {
-      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(dir);
     }
   }, 30000);
 });

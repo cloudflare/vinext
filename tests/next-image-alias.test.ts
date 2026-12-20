@@ -17,7 +17,7 @@ import {
   createIsolatedFixture,
   fetchHtml,
   startFixtureServer,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-next-image-alias");
@@ -217,7 +217,7 @@ describe.each(PRODUCTION_ALIAS_FORMS)(
 
     afterAll(() => {
       server?.close();
-      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (fixtureDir) removeTempDirSync(fixtureDir);
     });
 
     it("renders the stock image through the wrapper", async () => {

@@ -10,7 +10,7 @@ import path from "node:path";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDirSync } from "./helpers.js";
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/encoded-unreserved-app");
 const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/encoded-unreserved-pages");
@@ -176,7 +176,7 @@ for (const [router, fixtureSourceDir] of [
 
     afterAll(() => {
       server?.close();
-      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (fixtureDir) removeTempDirSync(fixtureDir);
     });
 
     defineCanonicalPathnameTests({ baseUrl: () => baseUrl, mode: "production", router });

@@ -3,7 +3,7 @@ import path from "node:path";
 import { build, type ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 // __NEXT_DATA__.__vinext.routeUrl must hold only the render path. The request
 // query string must not be echoed into the HTML through this vinext-only field
@@ -61,7 +61,7 @@ describe("Pages __NEXT_DATA__.__vinext.routeUrl in production", () => {
 
   afterAll(async () => {
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it("does not echo the query of a page without data fetching into the HTML", async () => {
@@ -99,7 +99,7 @@ describe("Pages __NEXT_DATA__.__vinext.routeUrl in dev", () => {
 
   afterAll(async () => {
     if (server) await server.close();
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it("does not echo the query of a page without data fetching into the HTML", async () => {

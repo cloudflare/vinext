@@ -2,7 +2,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/interception-source-authz");
 const GUARDED_MARKER = "SECRET-FEED-CONTENT";
@@ -219,7 +219,7 @@ describe.each([
 
   afterAll(async () => {
     await server?.close();
-    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+    if (fixtureRoot) await removeTempDir(fixtureRoot);
   });
 
   // Interception routes paired with middleware mirror the Next.js topology in:

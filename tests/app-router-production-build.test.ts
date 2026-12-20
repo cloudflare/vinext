@@ -21,7 +21,7 @@ import {
   createIsolatedFixture,
   fetchRsc,
   testCacheDir,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "./helpers.js";
 
 type BuiltAppHandler = (request: Request) => Promise<Response | string | null | undefined>;
@@ -116,7 +116,7 @@ describe("App Router Production build", () => {
   });
 
   afterAll(() => {
-    removeIsolatedFixtureSync(fixtureDir);
+    removeTempDirSync(fixtureDir);
   });
 
   it("produces RSC/SSR/client bundles via vite build", async () => {

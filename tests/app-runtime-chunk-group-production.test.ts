@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder, type Plugin } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-runtime-chunk-group");
 
@@ -83,7 +83,7 @@ describe("App Router production build with a chunk group that captures the brows
 
   afterAll(() => {
     server?.close();
-    removeIsolatedFixtureSync(fixtureDir);
+    removeTempDirSync(fixtureDir);
   });
 
   it("only evaluates the browser runtime from the bootstrap script at the end of the shell", async () => {

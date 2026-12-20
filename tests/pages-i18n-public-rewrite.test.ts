@@ -5,7 +5,7 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-i18n-public-rewrite");
 
@@ -205,7 +205,7 @@ describe("Pages i18n locale:false public rewrites", () => {
         await new Promise<void>((resolve) => prodServer.close(() => resolve()));
       }
       if (tmpDir) {
-        await removeIsolatedFixture(tmpDir);
+        await removeTempDir(tmpDir);
       }
     });
 

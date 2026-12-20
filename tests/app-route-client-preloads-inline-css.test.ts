@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(
   import.meta.dirname,
@@ -48,7 +48,7 @@ describe("App Router production SSR streamed client references with inline CSS",
 
   afterAll(() => {
     server?.close();
-    removeIsolatedFixtureSync(fixtureDir);
+    removeTempDirSync(fixtureDir);
   });
 
   it("inlines a streamed reference's stylesheet the shell links last", async () => {

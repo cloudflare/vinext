@@ -8,6 +8,7 @@ import { afterEach, describe, it, expect, beforeAll, beforeEach, vi } from "vite
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { removeTempDir } from "./helpers.js";
 
 // ---------------------------------------------------------------------------
 // Task 1a: hasMdxFiles caching
@@ -175,11 +176,6 @@ module.exports.postcss = true;`,
     return dir;
   }
 
-  async function cleanupDir(dir: string) {
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-
   it("does not re-scan filesystem on second call with same projectRoot", async () => {
     const dir = await createTmpProject(
       "postcss.config.cjs",
@@ -201,7 +197,7 @@ module.exports.postcss = true;`,
       expect(result2!.plugins).toHaveLength(1);
       expect(existsSpy).not.toHaveBeenCalled();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -221,7 +217,7 @@ module.exports.postcss = true;`,
       expect(result2).toBeUndefined();
       expect(existsSpy).not.toHaveBeenCalled();
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -237,7 +233,7 @@ module.exports.postcss = true;`,
       // Same reference — not re-computed
       expect(result1).toBe(result2);
     } finally {
-      await cleanupDir(dir);
+      await removeTempDir(dir);
     }
   });
 
@@ -255,8 +251,8 @@ module.exports.postcss = true;`,
       expect(result1).toBeDefined();
       expect(result2).toBeUndefined();
     } finally {
-      await cleanupDir(dir1);
-      await cleanupDir(dir2);
+      await removeTempDir(dir1);
+      await removeTempDir(dir2);
     }
   });
 });

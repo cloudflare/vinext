@@ -2,7 +2,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/hybrid-i18n-api-handoff");
 
@@ -80,7 +80,7 @@ describe("hybrid i18n API handoff", () => {
         }
       } finally {
         await closeServer?.();
-        await removeIsolatedFixture(fixtureRoot);
+        await removeTempDir(fixtureRoot);
       }
     },
     120000,

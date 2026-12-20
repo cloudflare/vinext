@@ -18,7 +18,7 @@ import {
   buildAppFixture,
   buildCloudflareAppFixture,
   createIsolatedFixture,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "./helpers.js";
 import {
   extractRscPayloadFromPrerenderedHtml,
@@ -3229,7 +3229,7 @@ describe("runPrerender — output: 'export' wiring", () => {
   }, 120_000);
 
   afterAll(() => {
-    removeIsolatedFixtureSync(fixtureDir);
+    removeTempDirSync(fixtureDir);
   });
 
   it("throws when next.config output: 'export' and SSR routes exist", async () => {
@@ -3362,7 +3362,7 @@ describe("Cloudflare Workers hybrid build (cf-app-basic)", () => {
   }, 180_000);
 
   afterAll(() => {
-    if (root) removeIsolatedFixtureSync(root);
+    if (root) removeTempDirSync(root);
   });
 
   // ── App Router ──────────────────────────────────────────────────────────────

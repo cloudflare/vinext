@@ -38,7 +38,7 @@ import {
   startFixtureServer,
   fetchHtml,
   testCacheDir,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "../helpers.js";
 
 /**
@@ -310,7 +310,7 @@ describe("Next.js compat: global-error (production preview)", () => {
 
   afterAll(() => {
     previewServer?.httpServer.close();
-    removeIsolatedFixtureSync(fixtureDir);
+    removeTempDirSync(fixtureDir);
   });
 
   it("server component throw without local error.tsx answers with the error document", async () => {

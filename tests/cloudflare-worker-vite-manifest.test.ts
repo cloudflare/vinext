@@ -18,7 +18,7 @@ import { afterAll, describe, expect, it } from "vite-plus/test";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
 import { writeCacheabilityManifestArtifact } from "../packages/cloudflare/src/cacheability-artifact.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CF_PAGES_FIXTURE_DIR = path.resolve(
@@ -90,7 +90,7 @@ async function buildCloudflareFixture(
 describe("Cloudflare Worker Vite manifest", () => {
   const roots: string[] = [];
   afterAll(() => {
-    for (const root of roots) removeIsolatedFixtureSync(root);
+    for (const root of roots) removeTempDirSync(root);
   });
 
   it("is emitted for the App Router Worker when the Cloudflare plugin does not enable it", async () => {

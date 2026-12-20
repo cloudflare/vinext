@@ -14,7 +14,7 @@ import {
   buildAppFixture,
   buildPagesFixture,
   createIsolatedFixture,
-  removeIsolatedFixture,
+  removeTempDir,
   startFixtureServer,
 } from "./helpers.js";
 
@@ -212,7 +212,7 @@ async function buildIsolatedAppFixture(): Promise<{ root: string; entryPath: str
   try {
     return { root, entryPath: await buildAppFixture(root) };
   } catch (error) {
-    await removeIsolatedFixture(root);
+    await removeTempDir(root);
     throw error;
   }
 }
@@ -224,14 +224,14 @@ async function startIsolatedAppProdServer() {
   try {
     target = await startBuiltProdServer(entryPath);
   } catch (error) {
-    await removeIsolatedFixture(root);
+    await removeTempDir(root);
     throw error;
   }
   return {
     ...target,
     close: async () => {
       await target.close();
-      await removeIsolatedFixture(root);
+      await removeTempDir(root);
     },
   };
 }

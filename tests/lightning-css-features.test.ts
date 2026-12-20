@@ -17,6 +17,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vinext from "../packages/vinext/src/index.js";
+import { removeTempDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -104,8 +105,8 @@ async function buildFixtureCss(lightningCssFeatures: {
 
     return await findBuiltCss(path.join(outDir, "client"));
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    await removeTempDir(tmpDir);
+    await removeTempDir(outDir);
   }
 }
 

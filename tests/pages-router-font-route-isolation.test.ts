@@ -9,7 +9,7 @@ import {
   createIsolatedFixture,
   sourceVinextWorkerDeps,
   startFixtureServer,
-  removeIsolatedFixtureSync,
+  removeTempDirSync,
 } from "./helpers.js";
 
 // Issue #4810, Pages Router: each page's document carries the next/font rules
@@ -220,7 +220,7 @@ describe("Pages Router next/font of a lazily loaded component (Cloudflare dev)",
 
   afterAll(async () => {
     await server?.close();
-    if (root) removeIsolatedFixtureSync(root);
+    if (root) removeTempDirSync(root);
   });
 
   it("carries the component's font once it has loaded", async () => {
