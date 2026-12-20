@@ -1,5 +1,9 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { notFoundResponse } from "./http-error-responses.js";
+
 const STATIC_FILE_SIGNAL = Symbol.for("vinext.static-file-signal");
 const STATIC_FILE_REQUEST_HEADERS = Symbol.for("vinext.static-file-request-headers");
+const NODE_STATIC_FILE_HOST = Symbol.for("vinext.node-static-file-host");
 const STATIC_FILE_SIGNAL_TRANSPORT_HEADER = "x-vinext-stage-static-file";
 const STATIC_FILE_REQUEST_HEADERS_TRANSPORT_HEADER = "x-vinext-stage-static-file-request-headers";
 const STATIC_FILE_REPRESENTATION_HEADERS = [
@@ -105,6 +109,80 @@ export function readStaticFileSignal(response: Response): string | null {
 export function readStaticFileSignalRequestHeaders(response: Response): Headers | null {
   const headers = Reflect.get(response, STATIC_FILE_REQUEST_HEADERS);
   return headers instanceof Headers ? headers : null;
+}
+
+/** The public file a static-file signal names, as a Node host serves it. */
+type NodeStaticFile = {
+  /** The file's URL pathname, which the host decodes once to the file's name. */
+  urlPathname: string;
+  /** Config and middleware response headers, without representation headers. */
+  headers: Headers;
+  /** The status middleware set for the rewrite; 200 when it set none. */
+  status: number;
+  /** The request headers after middleware's overrides, when it set any. */
+  requestHeaders: Headers | null;
+};
+
+/**
+ * Serves a static-file signal's file on the Node response. Resolves true once
+ * the response is written, or false, leaving it untouched, when no file
+ * answered.
+ */
+export type NodeStaticFileHost = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  file: NodeStaticFile,
+) => Promise<boolean>;
+
+/**
+ * srvx, which serves @vitejs/plugin-rsc's dev and preview handlers, exposes
+ * the Node request and response it wraps.
+ */
+type SrvxNodeRequest = Request & {
+  runtime?: { node?: { req?: IncomingMessage; res?: ServerResponse } };
+};
+
+/**
+ * Let the entry's response to this Node request serve a public file. Vite's
+ * dev and preview servers attach one, since @vitejs/plugin-rsc writes the
+ * entry's response as is, where the production server and the Workers entry
+ * resolve static-file signals themselves.
+ */
+export function attachNodeStaticFileHost(req: IncomingMessage, host: NodeStaticFileHost): void {
+  Object.defineProperty(req, NODE_STATIC_FILE_HOST, { configurable: true, value: host });
+}
+
+/**
+ * Serve a static-file signal through the host attached to the srvx request it
+ * answers, as the production server does with its own static file server.
+ * Any other response, or a request with no host, is returned unchanged.
+ */
+export async function serveStaticFileSignalOnNodeHost(
+  request: Request,
+  response: Response,
+): Promise<Response> {
+  const urlPathname = readStaticFileSignal(response);
+  if (urlPathname === null) return response;
+  const node = (request as SrvxNodeRequest).runtime?.node;
+  const host: unknown = node?.req ? Reflect.get(node.req, NODE_STATIC_FILE_HOST) : undefined;
+  if (typeof host !== "function" || !node?.req || !node.res) return response;
+
+  const headers = new Headers(response.headers);
+  for (const name of STATIC_FILE_REPRESENTATION_HEADERS) headers.delete(name);
+  const served = await (host as NodeStaticFileHost)(node.req, node.res, {
+    urlPathname,
+    headers,
+    status: response.status,
+    requestHeaders: readStaticFileSignalRequestHeaders(response),
+  });
+  if (!served) {
+    // Like the production server, a file gone since the public-file scan is
+    // a 404 that keeps config and middleware headers.
+    return notFoundResponse({ headers });
+  }
+  // srvx skips the head of a response whose head the host already sent, and
+  // ending an ended response is a no-op.
+  return new Response(null, { status: node.res.statusCode });
 }
 
 function isHeaderEntries(value: unknown): value is [string, string][] {

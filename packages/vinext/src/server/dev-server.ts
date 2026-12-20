@@ -33,9 +33,11 @@ import {
   type DocumentAssetProps,
 } from "./pages-document-asset-props.js";
 import {
+  insertBeforeRootContainer,
   spliceDocumentHeadClose,
   spliceDocumentHeadOpen,
   spliceDocumentScripts,
+  spliceRootContainerMarker,
   splitDocumentAtMain,
 } from "./pages-document-splice.js";
 import {
@@ -46,8 +48,16 @@ import { getClientTraceMetadataHTML } from "./client-trace-metadata.js";
 import { getScriptNonceFromNodeHeaderSources } from "./csp.js";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { stripViteModuleQuery } from "../utils/path.js";
-import React from "react";
-import { renderToReadableStream } from "react-dom/server";
+import type React from "react";
+// Rendering uses the app's React from `loadPagesDevReact()`. This import only
+// keeps loading `react-dom/server` natively when the plugin loads, as `react`
+// is by the modules imported here. Node picks both packages' CommonJS builds
+// from NODE_ENV at that moment. `vite build` sets NODE_ENV=production after
+// the plugin has loaded, so a renderer first loaded later (by a prerender or
+// the production server in the same process) would be the production build
+// next to a development `react`, and React fails ("dispatcher.getOwner is
+// not a function").
+import "react-dom/server";
 import { logRequest, now } from "./request-log.js";
 import {
   createValidFileMatcher,
@@ -87,6 +97,7 @@ import {
 } from "./pages-dev-hydration.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
+import DefaultPagesApp from "vinext/shims/app";
 import {
   loadUserDocumentInitialProps,
   type RenderPageEnhancers,
@@ -114,6 +125,38 @@ import {
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
+import {
+  createPagesStyleRegistry,
+  isEdgeRuntimePage,
+  readPagesDocumentStylesHTML,
+  type PagesStyleRegistry,
+  type StyledJsxCollectorContext,
+} from "./pages-styled-jsx.js";
+
+type PagesDevReact = typeof import("./pages-dev-react.js");
+type RenderToReadableStream = PagesDevReact["renderToReadableStream"];
+
+/**
+ * Load React and `react-dom/server` through the dev module runner, the way
+ * pages, `_app`, `_document` and the shims get them. A native import here
+ * would resolve vinext's own copy, which differs from the app's when the
+ * install holds several, and leave the app's hooks without a dispatcher.
+ * `runner.import()` caches the module, so later calls are a lookup.
+ */
+function loadPagesDevReact(runner: ModuleImporter): Promise<PagesDevReact> {
+  return runner.import("vinext/pages-dev-react") as Promise<PagesDevReact>;
+}
+
+/**
+ * The styled-jsx collector context, from the module runner: the instance the
+ * compiled `<style jsx>` modules it loads read.
+ */
+async function loadPagesDevStyledJsx(runner: ModuleImporter): Promise<StyledJsxCollectorContext> {
+  const registry = (await runner.import(
+    "vinext/shims/styled-jsx-registry",
+  )) as typeof import("vinext/shims/styled-jsx-registry");
+  return registry.StyledJsxCollectorContext;
+}
 
 /**
  * Render a React element to a string using renderToReadableStream.
@@ -122,7 +165,10 @@ import type { FontOwners } from "vinext/shims/font-utils";
  * boundaries to resolve via stream.allReady before collecting output.
  * Used for _document rendering and error pages (small, non-streaming).
  */
-async function renderToStringAsync(element: React.ReactElement): Promise<string> {
+async function renderToStringAsync(
+  renderToReadableStream: RenderToReadableStream,
+  element: React.ReactElement,
+): Promise<string> {
   const stream = await renderToReadableStream(element);
   await stream.allReady;
   return new Response(stream).text();
@@ -353,6 +399,13 @@ async function streamPageToResponseImpl(
     /** Keep a response Content-Type set before rendering a notFound page. */
     preserveExistingContentType?: boolean;
     onDocumentBody?: (stream: ReadableStream<Uint8Array>) => void;
+    /**
+     * The render's styled-jsx registry (`createPagesStyleRegistry`), which the
+     * `AppTree` of `_app.getInitialProps` registered in too.
+     */
+    styleRegistry?: PagesStyleRegistry | null;
+    /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+    isEdgeRuntime?: boolean;
   },
 ): Promise<void> {
   const {
@@ -375,7 +428,10 @@ async function streamPageToResponseImpl(
     bufferBodyBeforeHeaders = false,
     preserveExistingContentType = false,
     onDocumentBody,
+    styleRegistry = null,
+    isEdgeRuntime = false,
   } = options;
+  const { React, renderToReadableStream } = await loadPagesDevReact(runner);
 
   // Custom `_document.getInitialProps()` may opt in to wrapping the page tree
   // via `ctx.renderPage({ enhanceApp, enhanceComponent })` (e.g. styled-
@@ -388,8 +444,9 @@ async function streamPageToResponseImpl(
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent,
       enhancePageElement,
+      styleRegistry,
       renderToReadableStream,
-      renderStylesToString: renderToStringAsync,
+      renderStylesToString: (styles) => renderToStringAsync(renderToReadableStream, styles),
       scriptNonce,
       context: documentContext,
     });
@@ -407,8 +464,21 @@ async function streamPageToResponseImpl(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
-      bodyStream = await renderToReadableStream(element);
+      bodyStream = await renderToReadableStream(styleRegistry?.wrap(element) ?? element);
     }
+
+    // Without a `getInitialProps` of its own, the document's `styles` are the
+    // styled-jsx rules the whole body registered, as in production.
+    const bodyStylesHTML =
+      documentRenderPage.status === "skipped" && styleRegistry
+        ? await readPagesDocumentStylesHTML(
+            styleRegistry,
+            bodyStream,
+            DocumentComponent,
+            scriptNonce,
+            isEdgeRuntime,
+          )
+        : "";
 
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(DocumentComponent, setDocumentInitialHead);
@@ -420,6 +490,7 @@ async function streamPageToResponseImpl(
       bodyStream,
       documentRenderPage,
       responseSent: false,
+      bodyStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   };
@@ -440,11 +511,23 @@ async function streamPageToResponseImpl(
   const ssrHeadEndMarker = `<!--VINEXT_SSR_HEAD_END:${ssrHeadMarkerId}-->`;
   // Body placeholder used to split the transformed shell for streaming.
   const streamBodyMarker = `<!--VINEXT_STREAM_BODY:${ssrHeadMarkerId}-->`;
+  // styled-jsx rules a `_document` render left unreturned go ahead of the
+  // root container, as in Next.js. The marker keeps that place while Vite's
+  // HTML transforms run, since they may rewrite the container's tag.
+  const styledJsxInsertedHTML =
+    documentRenderPage.status === "rendered" ? documentRenderPage.styledJsxInsertedHTML : "";
+  const rootContainerMarker = styledJsxInsertedHTML
+    ? `<!--VINEXT_ROOT_CONTAINER:${ssrHeadMarkerId}-->`
+    : "";
   const documentToken = createDocumentPlaceholderToken();
   let tailHeadHTML = getTailHeadHTML?.() ?? "";
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : documentResult.bodyStylesHTML;
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
 
   // Build the document shell with a placeholder for the body
@@ -481,7 +564,10 @@ async function streamPageToResponseImpl(
       "vinext/document-placeholders",
     )) as typeof import("vinext/shims/document-placeholders");
     const renderedDocument = extractDocumentAssetProps(
-      await renderToStringAsync(withDocumentPlaceholders(docElement, documentToken)),
+      await renderToStringAsync(
+        renderToReadableStream,
+        withDocumentPlaceholders(docElement, documentToken),
+      ),
       documentToken,
     );
     documentAssetProps = renderedDocument.props;
@@ -507,7 +593,8 @@ async function streamPageToResponseImpl(
     );
     docHtml = spliceDocumentScripts(docHtml, documentToken, generatedScripts);
     const main = splitDocumentAtMain(docHtml, documentToken);
-    shellTemplate = main.prefix + streamBodyMarker + main.suffix;
+    shellTemplate =
+      insertBeforeRootContainer(main.prefix, rootContainerMarker) + streamBodyMarker + main.suffix;
   } else {
     // charset + viewport are emitted via getSSRHeadHTML() (next/head's
     // defaultHead seeds them with data-next-head=""), matching Next.js's
@@ -523,7 +610,7 @@ async function streamPageToResponseImpl(
   ${protectAssetTags(tailHeadHTML)}
 </head>
 <body>
-  <div id="__next">${streamBodyMarker}</div>
+  ${rootContainerMarker}<div id="__next">${streamBodyMarker}</div>
   ${generatedScripts}
 </body>
 </html>`;
@@ -564,7 +651,11 @@ async function streamPageToResponseImpl(
   }
   transformedShell = spliceDocumentHeadOpen(transformedShell, documentToken, transformedHeadHTML);
   const markerIdx = transformedShell.indexOf(streamBodyMarker);
-  const prefix = transformedShell.slice(0, markerIdx);
+  const prefix = spliceRootContainerMarker(
+    transformedShell.slice(0, markerIdx),
+    rootContainerMarker,
+    styledJsxInsertedHTML,
+  );
   const suffix = transformedShell.slice(markerIdx + streamBodyMarker.length);
   const bufferedBody = bufferBodyBeforeHeaders ? await new Response(bodyStream).text() : null;
 
@@ -934,6 +1025,9 @@ export function createSSRHandler(
       isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
     });
     let isStaticPropsRender = false;
+    // The page's runtime, which an error page rendered for it keeps, as in
+    // Next.js's edge entry (`build/templates/edge-ssr.ts`).
+    let isEdgeRuntimeRender = false;
     const closeRequest = () => void closeAfterResponse(requestContext);
     res.on("finish", closeRequest);
     res.on("close", closeRequest);
@@ -1008,6 +1102,7 @@ export function createSSRHandler(
           sendSubresourceNotFound(res);
           return;
         }
+        isEdgeRuntimeRender = isEdgeRuntimePage(pageModule);
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";
@@ -1231,6 +1326,11 @@ export function createSSRHandler(
         const gsspExtraHeaders: Record<string, string | string[]> = {};
 
         const hasAppGetInitialProps = hasPagesGetInitialProps(AppComponent);
+        // The render's styled-jsx registry, as Next.js's `jsxStyleRegistry`:
+        // the `AppTree` that `_app.getInitialProps` renders registers in it too.
+        let styleRegistry: PagesStyleRegistry | null | undefined;
+        const getStyleRegistry = async () =>
+          (styleRegistry ??= createPagesStyleRegistry(await loadPagesDevStyledJsx(runner)));
 
         // Thin glue over loadDevAppInitialProps: build the React AppTree closure,
         // delegate the decision to the tested helper, and apply the result.
@@ -1239,6 +1339,8 @@ export function createSSRHandler(
           if (!hasAppGetInitialProps) {
             return false;
           }
+          const { React } = await loadPagesDevReact(runner);
+          const appStyleRegistry = await getStyleRegistry();
           const appResult = await loadDevAppInitialProps({
             appComponent: AppComponent,
             appTree: (appTreeProps: Record<string, unknown>) => {
@@ -1247,9 +1349,11 @@ export function createSSRHandler(
                 Component: PageComponent,
                 router: routerShim.default,
               });
-              return typeof routerShim.wrapWithRouterContext === "function"
-                ? routerShim.wrapWithRouterContext(appTree)
-                : appTree;
+              const tree =
+                typeof routerShim.wrapWithRouterContext === "function"
+                  ? routerShim.wrapWithRouterContext(appTree)
+                  : appTree;
+              return appStyleRegistry?.wrap(tree) ?? tree;
             },
             component: PageComponent,
             req,
@@ -1664,9 +1768,7 @@ export function createSSRHandler(
           return;
         }
 
-        // React and ReactDOMServer are imported at the top level as native Node
-        // modules. They must NOT go through Vite's SSR module runner because
-        // React is CJS and the ESModulesEvaluator doesn't define `module`.
+        const { React } = await loadPagesDevReact(runner);
         const createElement = React.createElement;
         let element: React.ReactElement;
 
@@ -1859,6 +1961,8 @@ export function createSSRHandler(
           url,
           server,
           runner,
+          styleRegistry: await getStyleRegistry(),
+          isEdgeRuntime: isEdgeRuntimeRender,
           fontHeadHTML,
           assetHeadHTML,
           scripts: allScripts,
@@ -1888,8 +1992,10 @@ export function createSSRHandler(
             let FinalApp: any = AppComponent;
             // oxlint-disable-next-line @typescript-eslint/no-explicit-any
             let FinalComp: any = PageComponent;
-            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function" && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function") {
+              // Next.js always hands enhanceApp an App: the built-in
+              // `next/app` default when the app has no custom `pages/_app`.
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts && typeof renderPageOpts.enhanceComponent === "function") {
               FinalComp = renderPageOpts.enhanceComponent(FinalComp);
@@ -1977,7 +2083,7 @@ export function createSSRHandler(
             matcher,
             e instanceof Error ? e : new Error(String(e)),
             reactStrictMode,
-            errorPageContext,
+            { ...errorPageContext, isEdgeRuntime: isEdgeRuntimeRender },
           );
         } catch (fallbackErr) {
           // If error page itself fails, fall back to plain text.
@@ -2038,6 +2144,11 @@ async function renderErrorPage(
      * getServerSideProps `notFound`.
      */
     subresourceNotFound?: boolean;
+    /**
+     * Whether the page that threw runs on the edge runtime. Next.js renders
+     * its error page from the page's edge entry, so it keeps that runtime.
+     */
+    isEdgeRuntime?: boolean;
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
@@ -2071,6 +2182,7 @@ async function renderErrorPage(
             DocumentComponent: (docModule?.default ?? null) as any,
           };
         });
+      const errorIsEdgeRuntime = context.isEdgeRuntime ?? isEdgeRuntimePage(errorModule);
       candidateLoaded = true;
       // Next.js counts /_error rendered with a 404 as the 404 page too.
       if (context.subresourceNotFound && statusCode === 404) {
@@ -2080,6 +2192,7 @@ async function renderErrorPage(
       const ErrorComponent = errorModule.default;
       if (!ErrorComponent) continue;
 
+      const { React, renderToReadableStream } = await loadPagesDevReact(runner);
       const createElement = React.createElement;
       res.statusCode = statusCode;
       const renderUrl =
@@ -2159,6 +2272,8 @@ async function renderErrorPage(
         applyDevPagesCacheHeaders(res, isOnDemandRevalidate ? "REVALIDATED" : "HIT");
       }
       let renderProps: Record<string, unknown>;
+      // The render's styled-jsx registry; the `AppTree` registers in it too.
+      const styleRegistry = createPagesStyleRegistry(await loadPagesDevStyledJsx(runner));
       if (AppComponent && hasPagesGetInitialProps(AppComponent)) {
         const appInitialProps = await loadPagesGetInitialProps(AppComponent, {
           AppTree: (appTreeProps: Record<string, unknown>) => {
@@ -2167,7 +2282,8 @@ async function renderErrorPage(
               Component: ErrorComponent,
               router: serverRouter,
             });
-            return wrapFn ? wrapFn(appTree) : appTree;
+            const tree = wrapFn ? wrapFn(appTree) : appTree;
+            return styleRegistry?.wrap(tree) ?? tree;
           },
           Component: ErrorComponent,
           router: serverRouter,
@@ -2272,6 +2388,9 @@ async function renderErrorPage(
           url,
           server,
           runner,
+          styleRegistry,
+          isEdgeRuntime: errorIsEdgeRuntime,
+          scriptNonce,
           fontHeadHTML: "",
           assetHeadHTML,
           scripts: errorScripts,
@@ -2288,8 +2407,8 @@ async function renderErrorPage(
           enhancePageElement: (renderPageOpts) => {
             let FinalApp = AppComponent;
             let FinalComponent = ErrorComponent;
-            if (renderPageOpts.enhanceApp && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts.enhanceApp) {
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts.enhanceComponent) {
               FinalComponent = renderPageOpts.enhanceComponent(FinalComponent);
@@ -2310,8 +2429,15 @@ async function renderErrorPage(
             : undefined,
         });
       } else {
-        const bodyHtml = await tracePagesDocument(errorPage, () => renderToStringAsync(element));
+        const bodyHtml = await tracePagesDocument(errorPage, () =>
+          renderToStringAsync(renderToReadableStream, styleRegistry?.wrap(element) ?? element),
+        );
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
+        // The page was rendered whole (`allReady`), so every rule is in. The
+        // default document returns them with the nonce, except on the edge
+        // runtime, where Next.js doesn't call its `getInitialProps`.
+        const stylesHTML =
+          styleRegistry?.flushStylesHTML(errorIsEdgeRuntime ? undefined : scriptNonce) ?? "";
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
           markDocumentAssetPropsProtectedTags(assetHtml, protectedAssetMarker);
@@ -2331,6 +2457,7 @@ async function renderErrorPage(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   ${assetHeadHTML}
   ${traceMetaHTML}
+  ${stylesHTML}
 </head>
 <body>
   <div id="__next">${protectAssetTags(bodyHtml)}</div>

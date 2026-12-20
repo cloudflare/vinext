@@ -72,6 +72,11 @@ export function insertRouteFonts(fonts: AppRouteFonts): void {
 export function RouteFontsInsertion(fonts: AppRouteFonts) {
   // A payload re-renders the route with equal fonts in a new object.
   const key = JSON.stringify(fonts);
-  useLayoutEffect(() => insertRouteFonts(JSON.parse(key) as AppRouteFonts), [key]);
+  useLayoutEffect(
+    // `key` is the JSON of `fonts` above, so parsing it gives back an AppRouteFonts.
+    // oxlint-disable-next-line vinext/no-json-parse-assertion
+    () => insertRouteFonts(JSON.parse(key) as AppRouteFonts),
+    [key],
+  );
   return null;
 }

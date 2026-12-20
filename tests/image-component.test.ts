@@ -293,7 +293,8 @@ describe("Image SSR rendering", () => {
     );
 
     expect(html).toContain(`src="${src.replaceAll("&", "&amp;")}"`);
-    expect(html).toContain(`srcSet="${src.replaceAll("&", "&amp;")}`);
+    // Next.js renders no srcSet for an unoptimized image (generateImgAttrs).
+    expect(html).not.toContain("srcSet=");
     expect(html).not.toContain("/_next/image?");
   });
 

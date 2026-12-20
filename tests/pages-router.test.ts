@@ -32,6 +32,7 @@ import {
   serverDefinesWithBuildValues,
   sourceVinextWorkerDeps,
   startFixtureServer,
+  testCacheDir,
 } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
@@ -591,6 +592,24 @@ async function buildPagesFixtureToOutDir(rootDir: string, outDir: string): Promi
       rolldownOptions: { input: "virtual:vinext-client-entry" },
     },
   });
+}
+
+/**
+ * Build a Pages fixture from its current source into a fresh temporary
+ * directory, so a suite never serves a bundle an earlier run left behind.
+ * The caller removes the returned directory when it is done.
+ */
+async function buildPagesFixtureToFreshOutDir(rootDir: string, prefix: string): Promise<string> {
+  const outDir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+  // The server bundle keeps its dependencies external: resolve them from the
+  // repository's node_modules, as they would from <fixture>/dist.
+  await fsp.symlink(
+    path.resolve(import.meta.dirname, "../node_modules"),
+    path.join(outDir, "node_modules"),
+    "junction",
+  );
+  await buildPagesFixtureToOutDir(rootDir, outDir);
+  return outDir;
 }
 
 function unwrapStartedProdServer(
@@ -4836,6 +4855,7 @@ describe("Virtual server entry generation", () => {
     // Create a minimal server just to access the plugin's virtual module
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4861,6 +4881,7 @@ describe("Virtual server entry generation", () => {
     // A mismatch prevents client-side hydration for dynamic route pages.
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4934,6 +4955,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         vinext({ appDir: tmpDir }),
@@ -5027,6 +5049,7 @@ describe("Virtual server entry generation", () => {
     const realTmpDir = fs.realpathSync.native(tmpDir);
     const testServer = await createServer({
       root: realTmpDir,
+      cacheDir: testCacheDir(realTmpDir),
       configFile: false,
       plugins: [
         {
@@ -5087,6 +5110,7 @@ describe("Virtual server entry generation", () => {
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5133,6 +5157,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5174,6 +5199,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5217,6 +5243,7 @@ describe("Virtual server entry generation", () => {
     const appPath = fixture.appPath;
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5268,6 +5295,7 @@ describe("Virtual server entry generation", () => {
     const transitivePath = path.join(tmpDir, "lib", "transitive.ts");
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5326,6 +5354,7 @@ describe("Virtual server entry generation", () => {
     const resolveImporters: string[] = [];
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         {
@@ -5391,6 +5420,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: linkDir,
+      cacheDir: testCacheDir(linkDir),
       configFile: false,
       plugins: [vinext({ appDir: linkDir })],
       server: { port: 0, cors: false },
@@ -5445,6 +5475,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5500,6 +5531,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5541,6 +5573,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       environments: { ssr: { optimizeDeps: { noDiscovery: false } } },
@@ -5660,6 +5693,7 @@ describe("Virtual server entry generation", () => {
   it("client entry statically imports next/router so window.next.router is set before hydration", async () => {
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -5713,6 +5747,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5776,6 +5811,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -6442,31 +6478,27 @@ export const marker = "mdx-evaluated";
 });
 
 describe("Production build", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let sharedOutDir: Promise<string> | undefined;
 
-  afterAll(() => {
-    // Clean up build output
-    fs.rmSync(outDir, { recursive: true, force: true });
+  // Build the server and client bundles of the fixture from the current source,
+  // into a fresh directory, the first time a test asks for them. Only the tests
+  // that read the shared bundles call this, so each can run on its own (`-t`)
+  // and none picks up a bundle from an earlier run, while the tests that build
+  // their own app don't pay for (or fail on) this build.
+  function getSharedOutDir(): Promise<string> {
+    sharedOutDir ??= buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-build-");
+    return sharedOutDir;
+  }
+
+  afterAll(async () => {
+    const outDir = await sharedOutDir?.catch(() => undefined);
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
   });
 
   it("produces SSR server entry via vite build --ssr", async () => {
-    // Build the SSR bundle using the virtual server entry
-    await build({
-      root: FIXTURE_DIR,
-      configFile: false,
-      plugins: [vinext()],
-      logLevel: "silent",
-      build: {
-        outDir: path.join(outDir, "server"),
-        ssr: "virtual:vinext-server-entry",
-        rolldownOptions: {
-          output: {
-            entryFileNames: "entry.js",
-          },
-        },
-      },
-    });
-
+    const outDir = await getSharedOutDir();
     // Verify the server entry was produced
     const entryPath = path.join(outDir, "server", "entry.js");
     expect(fs.existsSync(entryPath)).toBe(true);
@@ -6709,22 +6741,7 @@ export const config = { matcher: ["/protected"] };
   });
 
   it("produces client bundle with page chunks and SSR manifest", async () => {
-    // Build the client bundle
-    await build({
-      root: FIXTURE_DIR,
-      configFile: false,
-      plugins: [vinext()],
-      logLevel: "silent",
-      build: {
-        outDir: path.join(outDir, "client"),
-        manifest: true,
-        ssrManifest: true,
-        rolldownOptions: {
-          input: "virtual:vinext-client-entry",
-        },
-      },
-    });
-
+    const outDir = await getSharedOutDir();
     // Verify client JS output exists under Next.js's canonical
     // `_next/static/chunks/` directory.
     const assetsDir = path.join(outDir, "client", "_next", "static", "chunks");
@@ -7894,36 +7911,9 @@ export default function CounterPage() {
   });
 
   it("serves pages from production build end-to-end", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Both should exist from prior tests
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      // Build if needed (tests may run in isolation)
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
 
     // Import the server entry
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
@@ -8200,12 +8190,14 @@ export default function CounterPage() {
   });
 
   it("server entry exports runMiddleware function", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     expect(typeof serverEntry.runMiddleware).toBe("function");
   });
 
   it("runMiddleware skips non-matching paths", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     // The middleware matcher is /((?!api|_next|favicon\.ico).*) so /api should not match
@@ -8216,6 +8208,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware handles redirect (/old-page -> /about)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/old-page");
@@ -8226,6 +8219,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware preserves responseHeaders on redirect (/redirect-with-cookies)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/redirect-with-cookies");
@@ -8245,6 +8239,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware handles rewrite (/rewritten -> /ssr)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/rewritten");
@@ -8254,6 +8249,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware preserves internal middleware cookie headers on rewrites", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/rewrite-with-cookie");
@@ -8269,24 +8265,8 @@ export default function CounterPage() {
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-rewrites/test/index.test.ts
   it("runMiddleware preserves external middleware rewrite destinations", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
-    if (!fs.existsSync(serverEntryPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: {
-            output: {
-              entryFileNames: "entry.js",
-            },
-          },
-        },
-      });
-    }
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/external-middleware-rewrite");
     const result = await serverEntry.runMiddleware(request);
@@ -8296,6 +8276,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware handles block (/blocked -> 403)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/blocked");
@@ -8306,6 +8287,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware strips internal cookie headers from custom responses", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/blocked-with-cookie");
@@ -8318,6 +8300,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware sets x-custom-middleware header on matched paths", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     // /about matches the middleware but doesn't redirect/rewrite/block
@@ -8329,6 +8312,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware preserves x-middleware-request-* headers from NextResponse.next({ request: { headers } })", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     // /header-override triggers NextResponse.next({ request: { headers } }) which sets
@@ -8347,6 +8331,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware returns 500 when middleware throws", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/middleware-throw");
@@ -8462,40 +8447,12 @@ export default function Page({ runtimePath }) {
 });
 
 describe("Production server middleware (Pages Router)", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let outDir: string;
   let prodServer: import("node:http").Server | undefined;
   let prodUrl: string;
 
   beforeAll(async () => {
-    const serverEntryPath = path.join(outDir, "server", "entry.js");
-    const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Build if needed (tests may run in isolation)
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
+    outDir = await buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-middleware-");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     prodServer = unwrapStartedProdServer(
@@ -8512,6 +8469,9 @@ describe("Production server middleware (Pages Router)", () => {
   afterAll(async () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+    }
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 
@@ -10747,40 +10707,12 @@ describe("Production Pages Router SSR streaming", () => {
 });
 
 describe("Production server next.config.js features (Pages Router)", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let outDir: string;
   let prodServer: import("node:http").Server | undefined;
   let prodUrl: string;
 
   beforeAll(async () => {
-    const serverEntryPath = path.join(outDir, "server", "entry.js");
-    const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Build if needed (tests may run in isolation)
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
+    outDir = await buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-next-config-");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     prodServer = unwrapStartedProdServer(
@@ -10797,6 +10729,9 @@ describe("Production server next.config.js features (Pages Router)", () => {
   afterAll(async () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+    }
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 

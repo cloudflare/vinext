@@ -40,6 +40,7 @@ import {
   resolveImageSource,
   sanitizeBlurDataURL,
   validateRemoteUrl,
+  withDeploymentId,
 } from "./image-props.js";
 import { useMergedRef } from "./use-merged-ref.js";
 
@@ -142,7 +143,33 @@ function preloadImageResource(input: {
   });
 }
 
-const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
+/**
+ * The src, srcSet and sizes of an optimized image, computed by the caller.
+ * Only next/legacy/image passes them: it picks its widths with the legacy
+ * rules (`getWidths` in packages/next/src/client/legacy/image.tsx), which
+ * differ from the ones `generateImageAttributes` ports.
+ */
+export type LegacyImageAttributes = {
+  src: string;
+  srcSet: string | undefined;
+  sizes: string | undefined;
+};
+
+/**
+ * Props the next/legacy/image shim passes to this component on top of the
+ * public ones. Never part of the public `next/image` API.
+ */
+export type InternalImageProps = ImageProps & {
+  /**
+   * Serve an SVG as-is, like next/legacy/image's default loader, instead of
+   * treating it as unoptimized. Unoptimized sources get the deployment ID.
+   */
+  legacySvg?: boolean;
+  /** next/legacy/image's precomputed src, srcSet and sizes. */
+  legacyAttributes?: LegacyImageAttributes;
+};
+
+const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Image(
   {
     src: srcProp,
     alt,
@@ -167,6 +194,8 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
+    legacySvg,
+    legacyAttributes,
     ...rest
   },
   ref,
@@ -335,7 +364,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     // Unoptimized images are fetched directly by the browser, so intentionally
     // skip remote URL validation: there is no server-side optimizer fetch and
     // therefore no SSRF surface. This matches Next.js behavior.
-    const renderedSrc = overrideSrc || src;
+    const renderedSrc = overrideSrc || withDeploymentId(src);
     const sanitizedBlur = imgBlurDataURL ? sanitizeBlurDataURL(imgBlurDataURL) : undefined;
     const blurStyle =
       !blurComplete && placeholder === "blur" && sanitizedBlur
@@ -371,8 +400,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     );
   }
 
-  // If a custom loader is provided, use basic img with loader URL
-  if (loader) {
+  // If a custom loader is provided, use basic img with loader URL. A legacy
+  // image's attributes already come from its loader.
+  if (loader && !legacyAttributes) {
     const resolvedQuality = parseImageQuality(quality) ?? 75;
     const resolvedSrc = loader({ src, width: imgWidth ?? 0, quality: resolvedQuality });
     preloadImageResource({
@@ -404,7 +434,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   // For remote URLs, validate against remotePatterns. Non-fill images use
   // @unpic/react for CDN URL transforms; fill uses a plain img so the DOM
   // element keeps Next.js's absolute-positioned fill contract.
-  if (isRemoteUrl(src)) {
+  if (isRemoteUrl(src) && !legacyAttributes) {
     const validation = validateRemoteUrl(src);
     if (!validation.allowed) {
       if (__isDev) {
@@ -507,16 +537,23 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   const imgQuality = parseImageQuality(quality) ?? 75;
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
+  // An SVG served as-is is unoptimized in Next.js (generateImgAttrs in
+  // get-img-props.ts), so it gets the deployment ID and no srcSet or sizes,
+  // and `overrideSrc` wins over it as written.
+  // next/legacy/image's default loader returns it before that step.
+  const unoptimizedSvg = skipOptimization && !legacySvg;
+  const unoptimizedSrc = unoptimizedSvg ? overrideSrc || withDeploymentId(src) : src;
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
-  const optimizedAttributes =
-    (fill || imgWidth) && !skipOptimization
+  const optimizedAttributes = legacyAttributes
+    ? legacyAttributes
+    : (fill || imgWidth) && !skipOptimization
       ? generateImageAttributes(src, fill ? undefined : imgWidth, imgQuality, sizes)
       : undefined;
   const srcSet = optimizedAttributes
     ? optimizedAttributes.srcSet
-    : imgWidth && !fill
+    : imgWidth && !fill && !unoptimizedSvg
       ? RESPONSIVE_WIDTHS.filter((w) => w <= imgWidth * 2)
           .map((w) => `${src} ${w}w`)
           .join(", ") || `${src} ${imgWidth}w`
@@ -524,11 +561,13 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
 
   // The main `src` also goes through the optimization endpoint. Use the
   // declared width (or the first responsive width as fallback).
-  const optimizedSrc = skipOptimization
-    ? src
-    : optimizedAttributes
-      ? optimizedAttributes.src
-      : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
+  const optimizedSrc = legacyAttributes
+    ? legacyAttributes.src
+    : skipOptimization
+      ? unoptimizedSrc
+      : optimizedAttributes
+        ? optimizedAttributes.src
+        : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
 
   // Blur placeholder: show a low-quality background while the image loads.
   // Sanitize blurDataURL to prevent CSS injection via crafted data URLs.
@@ -543,7 +582,11 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
         }
       : undefined;
 
-  const imageSizes = sizes ?? (fill ? "100vw" : undefined);
+  const imageSizes = legacyAttributes
+    ? legacyAttributes.sizes
+    : unoptimizedSvg
+      ? undefined
+      : (sizes ?? (fill ? "100vw" : undefined));
   preloadImageResource({
     shouldPreload,
     src: optimizedSrc,
@@ -557,20 +600,24 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   return (
     <img
       ref={mergedRef}
-      src={optimizedSrc}
       alt={alt}
       width={fill ? undefined : imgWidth}
       height={fill ? undefined : imgHeight}
       loading={imageLoading}
       fetchPriority={priorityFetchPriority}
       decoding="async"
-      srcSet={srcSet}
-      sizes={imageSizes}
       className={className}
       onLoad={handleLoad}
       onError={handleError}
       style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
+      // Keep the remaining props (`crossOrigin`, `referrerPolicy`, ...),
+      // `sizes` and `srcSet` before `src`, as Next.js does: React sets
+      // attributes in order, and Safari would otherwise start fetching `src`
+      // before the request and responsive attributes are set.
       {...rest}
+      sizes={imageSizes}
+      srcSet={srcSet}
+      src={optimizedSrc}
       data-nimg={fill ? "fill" : "1"}
     />
   );
@@ -580,5 +627,10 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
 // @deprecated tags (https://github.com/vercel/next.js/pull/98597).
 const Image: React.ForwardRefExoticComponent<ImageProps & React.RefAttributes<HTMLImageElement>> =
   ImageImpl;
+
+// `next/image` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/shared/lib/image-external.js), so a CommonJS dependency's
+// `__importDefault(require("next/image")).default` is the component.
+export const __esModule = true;
 
 export default Image;

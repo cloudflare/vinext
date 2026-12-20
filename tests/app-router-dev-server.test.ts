@@ -417,11 +417,13 @@ describe("App Router integration", () => {
     expect(html).toContain("Increment");
   });
 
-  // Verifies that "use client" modules from packages with internal submodules
-  // (re-exported through the package entry) share the same module instance in
-  // the browser. Without the client-reference-dedup plugin, the RSC proxy
-  // imports from the raw file path while client code uses pre-bundled deps,
-  // causing React context providers to be duplicated (createContext runs twice).
+  // Verifies that a context provider and consumer from a package whose
+  // "use client" code lives in an internal submodule (re-exported through the
+  // package entry) see each other during SSR. This only checks the server-
+  // rendered HTML: it says nothing about duplicate module instances in the
+  // browser. In dev, packages that keep client components in unexported files
+  // need `optimizeDeps.exclude` for that; the opt-in clientReferenceDedup
+  // plugin leaves such internals on their original path.
   it("renders context provider/consumer from package with internal 'use client' submodule", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/context-dedup-test");
     expect(res.status).toBe(200);
@@ -2217,6 +2219,16 @@ describe("App Router integration", () => {
     const cacheControl = res.headers.get("cache-control");
     // Normal pages should not have no-store
     expect(cacheControl).toBeNull();
+  });
+
+  it("classes a document dynamic when a Client Component calls noStore() during SSR", async () => {
+    // noStore() runs while SSR renders the Client Component, so only the SSR
+    // scope records the usage; the done script must still report it.
+    const res = await fetch(`${baseUrl}/client-no-store-test`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Client noStore value");
+    expect(html).toContain('"initialCacheKind":"dynamic"');
   });
 
   it("export const dynamic = 'force-static' sets long-lived Cache-Control", async () => {

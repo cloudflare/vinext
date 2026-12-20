@@ -12,8 +12,12 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/
 !tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/**
 !tests/fixtures/optimize-imports-node-cjs/node_modules/
+!tests/fixtures/app-route-react-dom-server/deps/node_modules/
+!tests/fixtures/pages-cjs-dependency/node_modules/
+!tests/fixtures/pages-cjs-dependency-linked/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/
+!tests/fixtures/prod-server-rebuild/commonjs/*/node_modules/
 dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**
@@ -72,3 +76,7 @@ next-env.d.ts
 # (normally cleaned up in afterEach; ignore so a crashed run can't commit them).
 __lint_rule_fixtures__-*
 .vitest/
+!tests/fixtures/client-reference-dedup-internals/node_modules/
+tests/fixtures/client-reference-dedup-internals/node_modules/*
+!tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/
+!tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/**

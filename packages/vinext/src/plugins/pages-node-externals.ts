@@ -11,6 +11,7 @@ import {
 } from "./ast-utils.js";
 import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { isServerEnvironment } from "./environment.js";
 
 type PagesNodeExternalsOptions = {
@@ -59,9 +60,8 @@ function canNodeImport(file: string): boolean {
   const packageJson = findPackageJson(file);
   if (!packageJson) return false;
   try {
-    return (
-      (JSON.parse(fs.readFileSync(packageJson, "utf8")) as { type?: unknown }).type === "module"
-    );
+    const parsed: unknown = JSON.parse(fs.readFileSync(packageJson, "utf8"));
+    return isUnknownRecord(parsed) && parsed.type === "module";
   } catch {
     return false;
   }

@@ -34,3 +34,36 @@ declare module "next/navigation" {
     bfcacheId: string;
   };
 }
+
+// With typedRoutes, `.next/types/link.d.ts` (Next.js's template, written by
+// vinext typegen) imports these internal modules by their compiled paths.
+// Without Next.js installed, they resolve to the vendored declarations, so its
+// `next/link`, `next/navigation` and `next/form` overloads keep their full
+// types (e.g. useRouter().back()).
+declare module "next/dist/client/link.js" {
+  export * from "@vinext/types/next/upstream/dist/client/link";
+  export { default } from "@vinext/types/next/upstream/dist/client/link";
+}
+
+declare module "next/dist/client/form.js" {
+  export * from "@vinext/types/next/upstream/dist/client/form";
+  export { default } from "@vinext/types/next/upstream/dist/client/form";
+}
+
+declare module "next/dist/client/components/navigation.js" {
+  export * from "@vinext/types/next/upstream/dist/client/components/navigation";
+}
+
+declare module "next/dist/client/components/redirect-error.js" {
+  export * from "@vinext/types/next/upstream/dist/client/components/redirect-error";
+}
+
+declare module "next/dist/shared/lib/app-router-context.shared-runtime.js" {
+  export * from "@vinext/types/next/upstream/dist/shared/lib/app-router-context.shared-runtime";
+  import type { AppRouterInstance as UpstreamAppRouterInstance } from "@vinext/types/next/upstream/dist/shared/lib/app-router-context.shared-runtime";
+  // With its own `bfcacheId`, as next/navigation's useRouter() declares above.
+  // oxlint-disable-next-line typescript/consistent-type-definitions -- extends the vendored interface
+  export interface AppRouterInstance extends UpstreamAppRouterInstance {
+    readonly bfcacheId: string;
+  }
+}

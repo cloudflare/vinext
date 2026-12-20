@@ -420,6 +420,7 @@ export function validatePageExports(code: string): void {
   try {
     ast = parseProgram(code);
   } catch {
+    // Code that doesn't parse can't be checked here; the bundler reports its syntax error.
     return;
   }
   if (

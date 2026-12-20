@@ -96,6 +96,11 @@ function pinModuleType(source: string | Uint8Array): string | null {
 export function createServerModuleScopePlugin(options: {
   /** Whether vinext owns the entry and chunk names of this environment. */
   ownsFileNames: (environmentName: string) => boolean;
+  /**
+   * Whether this server environment's output is vinext's server. Other server
+   * environments (a Cloudflare auxiliary Worker) keep only their own output.
+   */
+  ownsOutput: (environment: { config: { consumer?: string }; name: string }) => boolean;
   /** Directories, possibly outside a server output directory, with modules it imports. */
   getModuleOutputDirs: () => Iterable<string>;
 }): Plugin {
@@ -139,7 +144,7 @@ export function createServerModuleScopePlugin(options: {
       order: "post",
       handler(output, bundle) {
         const environment = this.environment;
-        if (!isServerEnvironment(environment)) return;
+        if (!isServerEnvironment(environment) || !options.ownsOutput(environment)) return;
         // Nitro writes its own server output and package manifest.
         if (environment.name === "nitro") return;
         if (output.format !== "es") return;
@@ -181,7 +186,7 @@ export function createServerModuleScopePlugin(options: {
     // so pin the manifest that actually landed on disk.
     writeBundle(output, bundle) {
       const environment = this.environment;
-      if (!isServerEnvironment(environment)) return;
+      if (!isServerEnvironment(environment) || !options.ownsOutput(environment)) return;
       const emitted = bundle["package.json"];
       if (environment.name !== "nitro" && output.format === "es" && emitted?.type === "asset") {
         const source = pinModuleType(emitted.source);

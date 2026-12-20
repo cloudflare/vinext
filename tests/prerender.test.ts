@@ -18,6 +18,7 @@ import {
   buildAppFixture,
   buildCloudflareAppFixture,
   createIsolatedFixture,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 import {
   extractRscPayloadFromPrerenderedHtml,
@@ -3228,7 +3229,7 @@ describe("runPrerender — output: 'export' wiring", () => {
   }, 120_000);
 
   afterAll(() => {
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("throws when next.config output: 'export' and SSR routes exist", async () => {
@@ -3347,9 +3348,11 @@ describe("assertNoFatalPrerenderRoutes (#1982)", () => {
 describe("Cloudflare Workers hybrid build (cf-app-basic)", () => {
   let outDir: string;
   let allResults: PrerenderRouteResult[];
+  let root: string | undefined;
 
   beforeAll(async () => {
-    const { root, rscBundlePath } = await buildCloudflareAppFixture(CF_FIXTURE);
+    let rscBundlePath: string;
+    ({ root, rscBundlePath } = await buildCloudflareAppFixture(CF_FIXTURE));
     outDir = path.join(root, "dist", "server", "prerendered-routes");
 
     const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
@@ -3357,6 +3360,10 @@ describe("Cloudflare Workers hybrid build (cf-app-basic)", () => {
     const result = await runPrerender({ root, rscBundlePath });
     allResults = result?.routes ?? [];
   }, 180_000);
+
+  afterAll(() => {
+    if (root) removeIsolatedFixtureSync(root);
+  });
 
   // ── App Router ──────────────────────────────────────────────────────────────
 

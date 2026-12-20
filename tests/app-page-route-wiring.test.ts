@@ -4174,6 +4174,19 @@ describe("app page route wiring helpers", () => {
             getElementTypeName(firstElements[panelSlotId].type),
         ).toBe("SlotLayout");
         expect(findElementByTypeName(firstElements[panelSlotId], "GroupLayout")).not.toBeNull();
+        // The group layout and the page, below the slot's layout, each render
+        // beside a marker for their stylesheets.
+        const segmentStylesheets: string[] = [];
+        findElement(firstElements[panelSlotId], (element) => {
+          if (getElementTypeName(element.type) === "SegmentStylesheets") {
+            segmentStylesheets.push(element.props.id as string);
+          }
+          return false;
+        });
+        expect(segmentStylesheets.sort()).toEqual([
+          `slot-segment:1:${panelSlotId}`,
+          `slot-segment:page:${panelSlotId}`,
+        ]);
 
         const firstSegmentBoundary = findElement(
           firstElements[panelSlotId],

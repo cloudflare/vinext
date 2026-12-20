@@ -1213,7 +1213,10 @@ function configureResponseStoreWrangler(
 }
 
 export function generateResponseStoreWranglerConfig(appWranglerCode: string, root: string): string {
-  const appConfig = JSON.parse(stripJsonComments(appWranglerCode)) as Record<string, unknown>;
+  const parsedAppConfig: unknown = JSON.parse(stripJsonComments(appWranglerCode));
+  const appConfig: Record<string, unknown> = isUnknownRecord(parsedAppConfig)
+    ? parsedAppConfig
+    : {};
   const serviceName = readResponseStoreServiceName(root, appConfig);
   const compatibilityDate =
     typeof appConfig.compatibility_date === "string"
@@ -1262,12 +1265,16 @@ export function updateWranglerConfigForCloudflare(
   options: CloudflareInitOptions,
   context: { root?: string; isStaticExport?: boolean } = {},
 ): string {
-  let config: Record<string, unknown>;
+  let parsed: unknown;
   try {
-    config = JSON.parse(stripJsonComments(code)) as Record<string, unknown>;
+    parsed = JSON.parse(stripJsonComments(code));
   } catch (cause) {
     throw new Error("Could not parse the existing Wrangler JSON/JSONC config.", { cause });
   }
+  if (!isUnknownRecord(parsed)) {
+    throw new Error("The existing Wrangler JSON/JSONC config must be an object.");
+  }
+  const config = parsed;
   if (Object.hasOwn(config, "pages_build_output_dir")) {
     throw new Error(
       'The existing Wrangler config uses "pages_build_output_dir", which cannot be combined with the Worker "main" required by vinext. Remove "pages_build_output_dir" and rerun vinext init.',
@@ -1300,10 +1307,10 @@ export function updateWranglerConfigForCloudflare(
   }
   if (options.cdnCache === "static-assets") {
     const assetsProperty = findTopLevelJsonProperty(output, "assets")!;
-    const assets = JSON.parse(
+    const assets: unknown = JSON.parse(
       stripJsonComments(output.slice(assetsProperty.valueStart, assetsProperty.valueEnd)),
-    ) as Record<string, unknown> | null;
-    if (!assets || typeof assets !== "object" || Array.isArray(assets)) {
+    );
+    if (!isUnknownRecord(assets)) {
       throw new Error("The existing Wrangler config has an invalid assets value.");
     }
     const workerFirst = assets.run_worker_first;
@@ -1368,13 +1375,13 @@ export function updateWranglerConfigForCloudflare(
         `  "version_metadata": { "binding": "${DEFAULT_VERSION_METADATA_BINDING}" }`,
       );
     } else {
-      const versionMetadata = JSON.parse(
+      const versionMetadata: unknown = JSON.parse(
         stripJsonComments(
           output.slice(versionMetadataProperty.valueStart, versionMetadataProperty.valueEnd),
         ),
-      ) as { binding?: unknown } | null;
+      );
       if (
-        !versionMetadata ||
+        !isUnknownRecord(versionMetadata) ||
         typeof versionMetadata.binding !== "string" ||
         versionMetadata.binding.length === 0
       ) {
@@ -1414,10 +1421,14 @@ export function updateWranglerConfigForCloudflare(
     if (!imagesProperty) {
       output = appendTopLevelJsonProperty(output, '  "images": { "binding": "IMAGES" }');
     } else {
-      const images = JSON.parse(
+      const images: unknown = JSON.parse(
         stripJsonComments(output.slice(imagesProperty.valueStart, imagesProperty.valueEnd)),
-      ) as { binding?: unknown } | null;
-      if (!images || typeof images.binding !== "string" || images.binding.length === 0) {
+      );
+      if (
+        !isUnknownRecord(images) ||
+        typeof images.binding !== "string" ||
+        images.binding.length === 0
+      ) {
         output = `${output.slice(0, imagesProperty.valueStart)}{ "binding": "IMAGES" }${output.slice(imagesProperty.valueEnd)}`;
       }
     }
@@ -1431,7 +1442,10 @@ export function updateWranglerConfigForCloudflare(
       );
     } else {
       const rawValue = output.slice(kvProperty.valueStart, kvProperty.valueEnd);
-      const namespaces = JSON.parse(stripJsonComments(rawValue)) as Array<{ binding?: string }>;
+      const namespaces: unknown = JSON.parse(stripJsonComments(rawValue));
+      if (!Array.isArray(namespaces) || !namespaces.every(isUnknownRecord)) {
+        throw new Error("The existing Wrangler config has an invalid kv_namespaces value.");
+      }
       if (!namespaces.some((namespace) => namespace.binding === "VINEXT_KV_CACHE")) {
         const closing = kvProperty.valueEnd - 1;
         const content = output.slice(kvProperty.valueStart + 1, closing);
@@ -1454,10 +1468,10 @@ export function updateWranglerConfigForCloudflare(
 export function getWranglerImagesBinding(code: string): string {
   const property = findTopLevelJsonProperty(code, "images");
   if (!property) return "IMAGES";
-  const images = JSON.parse(
+  const images: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { binding?: unknown } | null;
-  return images && typeof images.binding === "string" && images.binding.length > 0
+  );
+  return isUnknownRecord(images) && typeof images.binding === "string" && images.binding.length > 0
     ? images.binding
     : "IMAGES";
 }
@@ -1465,10 +1479,10 @@ export function getWranglerImagesBinding(code: string): string {
 function getWranglerAssetsBinding(code: string): string {
   const property = findTopLevelJsonProperty(code, "assets");
   if (!property) return "ASSETS";
-  const assets = JSON.parse(
+  const assets: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { binding?: unknown } | null;
-  return assets && typeof assets.binding === "string" && assets.binding.length > 0
+  );
+  return isUnknownRecord(assets) && typeof assets.binding === "string" && assets.binding.length > 0
     ? assets.binding
     : "ASSETS";
 }
@@ -1476,10 +1490,12 @@ function getWranglerAssetsBinding(code: string): string {
 function getWranglerAssetsDirectory(code: string): string {
   const property = findTopLevelJsonProperty(code, "assets");
   if (!property) return "dist/client";
-  const assets = JSON.parse(
+  const assets: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { directory?: unknown } | null;
-  return assets && typeof assets.directory === "string" && assets.directory.length > 0
+  );
+  return isUnknownRecord(assets) &&
+    typeof assets.directory === "string" &&
+    assets.directory.length > 0
     ? assets.directory
     : "dist/client";
 }
@@ -1487,10 +1503,10 @@ function getWranglerAssetsDirectory(code: string): string {
 export function getWranglerVersionMetadataBinding(code: string): string {
   const property = findTopLevelJsonProperty(code, "version_metadata");
   if (!property) return DEFAULT_VERSION_METADATA_BINDING;
-  const versionMetadata = JSON.parse(
+  const versionMetadata: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { binding?: unknown } | null;
-  return versionMetadata &&
+  );
+  return isUnknownRecord(versionMetadata) &&
     typeof versionMetadata.binding === "string" &&
     versionMetadata.binding.length > 0
     ? versionMetadata.binding

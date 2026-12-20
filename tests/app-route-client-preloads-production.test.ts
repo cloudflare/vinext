@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(
   import.meta.dirname,
@@ -90,7 +90,7 @@ describe("App Router production SSR route client reference preloads", () => {
 
   afterAll(() => {
     server?.close();
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   // Client CSS file names are hash-only (`css/[hash].css`), so find files by
@@ -246,6 +246,74 @@ describe("App Router production SSR route client reference preloads", () => {
       expect(hrefs.indexOf(firstHref), label).toBeGreaterThanOrEqual(0);
       expect(hrefs.indexOf(secondHref), label).toBeGreaterThan(hrefs.indexOf(firstHref));
       expect(winningRule(first, ".loading-css-cascade"), label).toBe("second");
+    }
+  });
+
+  // Issue #4735. Next.js 16.2.7 (webpack and Turbopack) links the CSS of a
+  // segment as React reaches it: in the shell for the async layout's, but
+  // only in the loading.js boundary's reveal for the page's below it, so the
+  // fallback paints without waiting for it.
+  it("links a page's client component stylesheet below an async layout in the boundary's reveal", async () => {
+    const panelHref = cssHref("--loading-css-async-layout-panel");
+    const noteHref = cssHref("--loading-css-async-layout-note");
+    expect(panelHref).not.toBe(noteHref);
+    for (const label of ["cold", "warm"]) {
+      const { first, html } = await readStream(`${baseUrl}/loading-css/async-layout/inner`);
+      // The shell flushes with the fallback before the async layout resolves.
+      expect(first, label).toContain('data-testid="loading-css-async-layout-fallback"');
+      expect(first, label).not.toContain('data-testid="loading-css-async-layout-panel"');
+      expect(html, label).toContain('data-testid="loading-css-async-layout-panel"');
+      // The async layout's own CSS still blocks the shell.
+      expect(stylesheetHrefs(first), label).toContain(noteHref);
+      expect(stylesheetHrefs(html), label).not.toContain(panelHref);
+      // React holds the boundary's reveal until the page's CSS loads, linked
+      // with the CSP nonce, as Next.js links a segment's CSS.
+      const reveal = html.match(/\$RR\("[^"]*","[^"]*",(\[\[.*?\]\])\)/)?.[1];
+      expect(reveal, label).toBeDefined();
+      expect(JSON.parse(reveal!), label).toEqual([
+        [panelHref, "vite-rsc/client-reference", "crossorigin", "", "nonce", "vinext-test-nonce"],
+      ]);
+    }
+  });
+
+  // A parallel slot's layout is its own segment in Next.js, so the slot
+  // page's CSS below an async @slot/layout.tsx also waits for the reveal.
+  it("links a slot page's client component stylesheet below an async slot layout in the boundary's reveal", async () => {
+    const panelHref = cssHref("--loading-css-async-slot-panel");
+    for (const label of ["cold", "warm"]) {
+      const { first, html } = await readStream(`${baseUrl}/loading-css/async-slot`);
+      expect(first, label).toContain('data-testid="loading-css-async-slot-fallback"');
+      expect(first, label).not.toContain('data-testid="loading-css-async-slot-panel"');
+      expect(html, label).toContain('data-testid="loading-css-async-slot-main"');
+      expect(html, label).toContain('data-testid="loading-css-async-slot-panel"');
+      expect(stylesheetHrefs(html), label).not.toContain(panelHref);
+      const reveals = Array.from(
+        html.matchAll(/\$RR\("[^"]*","[^"]*",(\[\[.*?\]\])\)/g),
+        (match) => JSON.parse(match[1]!) as string[][],
+      );
+      expect(
+        reveals.flat().map((stylesheet) => stylesheet[0]),
+        label,
+      ).toEqual([panelHref]);
+    }
+  });
+
+  // A loading.js fallback can render a streamed component the page below
+  // the async layout imports too. Its stylesheet then links with the shell
+  // the fallback paints in, as before, not with the boundary's reveal.
+  it("links a streamed component's stylesheet in the shell when the loading.js fallback renders it", async () => {
+    const href = cssHref("--loading-css-shared-spinner");
+    const url = `${baseUrl}/loading-css/async-layout-shared/inner`;
+    // A cold render waits for the fallback's component before its shell.
+    const cold = await readStream(url);
+    expect(cold.html).toContain('data-testid="loading-css-shared-page"');
+    expect(stylesheetHrefs(cold.first)).toContain(href);
+    for (const label of ["warm", "warm again"]) {
+      const { first, html } = await readStream(url);
+      expect(first, label).toContain('data-testid="loading-css-shared-spinner"');
+      expect(first, label).not.toContain('data-testid="loading-css-shared-page"');
+      expect(html, label).toContain('data-testid="loading-css-shared-page"');
+      expect(stylesheetHrefs(first), label).toContain(href);
     }
   });
 
@@ -439,6 +507,36 @@ describe("App Router production SSR route client reference preloads", () => {
     const hrefs = stylesheetHrefs(warm.first);
     expect(hrefs.indexOf(fastHref)).toBeGreaterThanOrEqual(0);
     expect(hrefs.indexOf(slowHref)).toBeGreaterThan(hrefs.indexOf(fastHref));
+  });
+
+  // The Flight client may read a client reference just after React writes
+  // the shell's head, before the stream transform splices the streamed
+  // links in. React can then only preload what that read links, so the
+  // splice must still link it. Whether a read lands there depends on timing,
+  // so this renders the page many times.
+  it("links streamed and later components' stylesheets in the head when a reference is read just after the shell", async () => {
+    const panelHref = cssHref(".race-panel");
+    const lateHref = cssHref(".race-late");
+    expect(panelHref).not.toBe(lateHref);
+    const failures: string[] = [];
+    for (let delay = 0; delay <= 4; delay++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const html = await (await fetch(`${baseUrl}/streamed-race?delay=${delay}`)).text();
+        expect(html).toContain('data-testid="race-panel"');
+        expect(html).toContain('data-testid="race-late"');
+        const headHrefs = stylesheetHrefs(html.slice(0, html.indexOf("</head>")));
+        expect(new Set(headHrefs).size).toBe(headHrefs.length);
+        const missing = [
+          ["panel", panelHref],
+          ["late", lateHref],
+        ].filter(([, href]) => !headHrefs.includes(href!));
+        if (missing.length > 0) {
+          const names = missing.map(([name]) => name).join(", ");
+          failures.push(`delay=${delay} attempt=${attempt}: ${names}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
   });
 
   it.each([

@@ -29,6 +29,7 @@ import { loadDotenv } from "./config/dotenv.js";
 import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
 import { generateRouteTypes } from "./typegen.js";
+import { isUnknownRecord } from "./utils/record.js";
 import {
   findViteRoot,
   getViteCliInvocation,
@@ -107,10 +108,14 @@ function resolveProjectViteCli(root: string): string {
     }
 
     const packageRoot = path.dirname(packagePath);
-    const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf-8")) as {
-      bin?: string | Record<string, string>;
-    };
-    const bin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.vite;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packagePath, "utf-8"));
+    const binField = isUnknownRecord(packageJson) ? packageJson.bin : undefined;
+    const bin =
+      typeof binField === "string"
+        ? binField
+        : isUnknownRecord(binField) && typeof binField.vite === "string"
+          ? binField.vite
+          : undefined;
     const cliPath = bin
       ? path.resolve(packageRoot, bin)
       : path.join(path.dirname(require.resolve("vite")), "cli.js");
@@ -286,13 +291,19 @@ async function typegen() {
   const result = await generateRouteTypes({
     root,
     pageExtensions: resolvedNextConfig.pageExtensions,
+    typedRoutes: resolvedNextConfig.typedRoutes,
+    redirects: resolvedNextConfig.unprocessedCustomRoutes.redirects,
+    rewrites: resolvedNextConfig.unprocessedCustomRoutes.rewrites,
   });
   const nextEnvMessage =
     result.nextEnvStatus === "unchanged"
       ? `${path.relative(root, result.nextEnvPath)} is up to date`
       : `${result.nextEnvStatus === "created" ? "Created" : "Updated"} ${path.relative(root, result.nextEnvPath)}`;
+  const linkTypesMessage = result.linkTypesPath
+    ? `\n  Generated typed links at ${path.relative(root, result.linkTypesPath)}`
+    : "";
   console.log(
-    `\n  Generated route types at ${path.relative(root, result.routeTypesPath)}\n  ${nextEnvMessage}\n`,
+    `\n  Generated route types at ${path.relative(root, result.routeTypesPath)}${linkTypesMessage}\n  ${nextEnvMessage}\n`,
   );
 }
 
@@ -432,7 +443,9 @@ function printHelp(cmd?: string) {
 
   Generates Next-compatible global route helpers for App Router projects:
   PageProps, LayoutProps, and RouteContext. Output is written to
-  .next/types/routes.d.ts under the target directory.
+  .next/types/routes.d.ts under the target directory. With typedRoutes
+  in next.config, typed links for next/link, next/navigation and
+  next/form are also written to .next/types/link.d.ts.
 
   Options:
     -h, --help    Show this help

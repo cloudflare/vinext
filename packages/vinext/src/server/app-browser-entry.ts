@@ -138,6 +138,7 @@ import {
   resolveFetchedHydrationLocation,
 } from "./app-browser-hydration.js";
 import { stripBasePath } from "../utils/base-path.js";
+import { isUnknownRecord } from "../utils/record.js";
 import {
   AppElementsWire,
   bindAppElementsSlotRefreshPathname,
@@ -232,6 +233,7 @@ import {
   createOptimisticRouteTemplate,
   createOptimisticRouteTemplateStore,
   getOptimisticPrefetchSourceKey,
+  isOptimisticRoutePredictionMismatch,
   getOptimisticRouteTemplateKey,
   keepOptimisticStreamingMetadata,
   resolveOptimisticNavigationParamsForHref,
@@ -450,17 +452,28 @@ function syncServerActionHttpFallbackHead(status: number | null): void {
 }
 const BfcacheIdMapContext = getBfcacheIdMapContext();
 
-// Parses a URI-encoded JSON value carried in a response header (e.g.
-// `X-Vinext-Params`). Returns `null` on missing or malformed input so callers
+function isRouteParams(value: unknown): value is Record<string, string | string[]> {
+  if (!isUnknownRecord(value)) return false;
+  return Object.values(value).every(
+    (entry) =>
+      typeof entry === "string" ||
+      (Array.isArray(entry) && entry.every((part) => typeof part === "string")),
+  );
+}
+
+// Parses the URI-encoded JSON route params carried in the `X-Vinext-Params`
+// response header. Returns `null` on missing or malformed input so callers
 // can fall back to their own defaults. Silent by design — these headers are
 // best-effort hydration data and a parse failure should not break navigation.
-function parseEncodedJsonHeader<T>(value: string | null): T | null {
+function parseEncodedParamsHeader(value: string | null): Record<string, string | string[]> | null {
   if (!value) return null;
+  let params: unknown;
   try {
-    return JSON.parse(decodeURIComponent(value)) as T;
+    params = JSON.parse(decodeURIComponent(value));
   } catch {
     return null;
   }
+  return isRouteParams(params) ? params : null;
 }
 
 function isRouterStatePromise(
@@ -1865,12 +1878,16 @@ function readReloadFlag(): string | null {
 function writeReloadFlag(path: string): void {
   try {
     sessionStorage.setItem(RSC_RELOAD_KEY, path);
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip the flag.
+  }
 }
 function clearReloadFlag(): void {
   try {
     sessionStorage.removeItem(RSC_RELOAD_KEY);
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip the flag.
+  }
 }
 
 // A non-ok or wrong-content-type RSC response during initial hydration means
@@ -1977,9 +1994,7 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
 
   // Ignore malformed param headers and continue with hydration. The original
   // try/catch also swallowed errors from applyClientParams; preserve that.
-  const parsedParams = parseEncodedJsonHeader<Record<string, string | string[]>>(
-    rscResponse.headers.get(VINEXT_PARAMS_HEADER),
-  );
+  const parsedParams = parseEncodedParamsHeader(rscResponse.headers.get(VINEXT_PARAMS_HEADER));
   const params: Record<string, string | string[]> = parsedParams ?? {};
   if (parsedParams) {
     try {
@@ -2421,6 +2436,23 @@ function bootstrapHydration(
           activeTraversalIntent?.historyState ?? window.history.state,
         ));
     const releaseNavigationInFlight = trackAppRouterNavigationInFlight();
+    // The route a learned template predicted for the URL being fetched, if
+    // any, with the navigation params it read from the URL, and the store's
+    // retirement epoch when it did.
+    let prediction: {
+      epoch: number;
+      params: Readonly<Record<string, string | string[]>>;
+      routeId: string;
+      routeParamNames: readonly string[];
+    } | null = null;
+    // Like Next.js's HardRetry (an MPA fallback for a redirected, non-RSC,
+    // other-build or failed response), which marks the predicted pattern too,
+    // in case this document is restored from BFCache.
+    const retireContradictedPrediction = (): void => {
+      if (prediction !== null) {
+        optimisticRouteTemplates.retire(prediction.routeId, prediction.epoch);
+      }
+    };
     try {
       const shouldUsePendingRouterState = programmaticTransition;
       if (hasBrowserRouterState()) {
@@ -2473,6 +2505,7 @@ function bootstrapHydration(
           : null;
 
       while (true) {
+        prediction = null;
         const url = new URL(currentHref, window.location.origin);
         const requestState = getRequestState(
           navigationKind,
@@ -2846,6 +2879,16 @@ function bootstrapHydration(
               routeManifest,
               templates: optimisticRouteTemplates.templates,
             });
+            prediction =
+              optimisticPayload === null
+                ? null
+                : {
+                    epoch: optimisticRouteTemplates.getRetirementEpoch(),
+                    // Merged with active slots' params, like X-Vinext-Params.
+                    params: optimisticPayload.params,
+                    routeId: optimisticPayload.template.routeId,
+                    routeParamNames: optimisticPayload.routeParamNames,
+                  };
 
             if (
               optimisticPayload !== null &&
@@ -2956,6 +2999,10 @@ function bootstrapHydration(
           streamedRedirectType,
         });
         if (liveFetchDecision.kind === "hardNavigate") {
+          // A page's redirect() came after the route matched.
+          if (liveFetchDecision.redirectSignal !== "streamed-header") {
+            retireContradictedPrediction();
+          }
           if (liveFetchDecision.discardBody) {
             void navResponse.body?.cancel().catch(() => {});
           }
@@ -2980,6 +3027,13 @@ function bootstrapHydration(
           if (liveFetchDecision.discardBody) {
             void navResponse.body?.cancel().catch(() => {});
           }
+          // A request the server redirected (middleware, a config redirect)
+          // contradicts the template that predicted this URL, as in Next.js,
+          // which marks the pattern with hasDynamicRewrite on a RedirectRetry.
+          // A redirect() the page throws comes after the route matched.
+          if (liveFetchDecision.redirectSignal === "response-url") {
+            retireContradictedPrediction();
+          }
           if (navigationKind === "traverse") {
             restoredBfcacheIds = null;
           }
@@ -3002,7 +3056,7 @@ function bootstrapHydration(
         }
 
         // navParams falls back to {} on a missing or malformed header.
-        const responseParams = parseEncodedJsonHeader<Record<string, string | string[]>>(
+        const responseParams = parseEncodedParamsHeader(
           navResponse.headers.get(VINEXT_PARAMS_HEADER),
         );
         const navParams: Record<string, string | string[]> =
@@ -3054,6 +3108,40 @@ function bootstrapHydration(
           : decodeAppElementsPromise(
               createFromFetch<AppWireElements>(Promise.resolve(reactResponse)),
             );
+
+        // The server's answer is authoritative even if a newer navigation
+        // supersedes this one or a skipped-layout retry follows. Once it shows
+        // that a rewrite sends this URL to another route, or to the same route
+        // with other params, stop predicting the template's route.
+        if (prediction !== null) {
+          const {
+            epoch,
+            params: predictedParams,
+            routeId: predicted,
+            routeParamNames: predictedRouteParamNames,
+          } = prediction;
+          // The server leaves the header out when the route rendered with no
+          // params; a static export sends no headers at all.
+          const renderedParams = IS_STATIC_EXPORT ? null : (responseParams ?? {});
+          // The navigation itself reports a failed or malformed payload.
+          void Promise.resolve(rscPayload)
+            .then((elements) => {
+              if (
+                isOptimisticRoutePredictionMismatch({
+                  elements,
+                  predictedRouteId: predicted,
+                  predictedParams,
+                  predictedRouteParamNames,
+                  renderedParams,
+                })
+              ) {
+                // Ignored if an HMR refresh reset the retired routes since.
+                optimisticRouteTemplates.retire(predicted, epoch);
+              }
+            })
+            .catch(() => {});
+        }
+
         if (hasSupplementalRefresh) {
           // A refresh or traversal renders the source page an intercepted
           // state names beside the target. It goes beneath the target's payload
@@ -3172,6 +3260,7 @@ function bootstrapHydration(
           const staticExportElements = await rscPayload;
           if (!browserNavigationController.isCurrentNavigation(navId)) return;
           if (!isStaticExportPayloadDeploymentCompatible(staticExportElements)) {
+            retireContradictedPrediction();
             performHardNavigationForScrollIntent(currentHref);
             return;
           }
@@ -3361,6 +3450,7 @@ function bootstrapHydration(
       const errorDecision = navigationPlanner.classifyRscNavigationError({
         currentHref,
       });
+      retireContradictedPrediction();
       performHardNavigationForScrollIntent(errorDecision.url);
     } finally {
       navigationAbortHandle.release();
@@ -3553,6 +3643,9 @@ function bootstrapHydration(
         return;
       }
       clearClientNavigationCaches();
+      // Routes may have changed, so predict again routes a rewrite answered
+      // with another one, as Next.js's hmrRefresh resets its known routes.
+      optimisticRouteTemplates.forgetRetiredRoutes();
       // Clear stale errors from the dev overlay before dispatching the
       // fresh tree. If the new tree renders cleanly, the overlay stays
       // empty; if it throws again, devOnCaughtError/devOnUncaughtError

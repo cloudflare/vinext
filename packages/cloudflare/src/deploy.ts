@@ -113,10 +113,14 @@ import {
 } from "./version-deploy.js";
 import { buildVersionAnnotationArgs, resolveVersionAnnotations } from "./version-annotations.js";
 import { parseWorkerDeploymentUrl } from "./worker-deployment-url.js";
+import { isUnknownRecord } from "./utils/cache-control-metadata.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
 import { cacheabilityRoutePathname } from "vinext/internal/server/cacheability-manifest";
-import { writeCacheabilityManifestArtifact } from "./cacheability-artifact.js";
+import {
+  assertCacheabilityManifestArtifact,
+  writeCacheabilityManifestArtifact,
+} from "./cacheability-artifact.js";
 import {
   DEFAULT_CACHEABILITY_PROBE_PHASE_TIMEOUT_MS,
   DEFAULT_CACHEABILITY_PROBE_RETRIES,
@@ -789,16 +793,22 @@ function resolveWranglerPackageJson(root: string): string | null {
   }
 }
 
+function readPackageJsonBin(packageJson: unknown, name: string): string | undefined {
+  if (!isUnknownRecord(packageJson)) return undefined;
+  const { bin } = packageJson;
+  if (typeof bin === "string") return bin;
+  const entry = isUnknownRecord(bin) ? bin[name] : undefined;
+  return typeof entry === "string" ? entry : undefined;
+}
+
 export function resolveWranglerBin(
   root: string,
   resolvePackageJson: (root: string) => string | null = resolveWranglerPackageJson,
 ): string {
   const packageJsonPath = resolvePackageJson(root);
   if (packageJsonPath) {
-    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8")) as {
-      bin?: string | Record<string, string>;
-    };
-    const bin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.wrangler;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+    const bin = readPackageJsonBin(packageJson, "wrangler");
     if (bin) return path.resolve(path.dirname(packageJsonPath), bin);
   }
 
@@ -827,7 +837,10 @@ function readWranglerVersion(root: string): string | undefined {
   const packageJsonPath = resolveWranglerPackageJson(root);
   if (!packageJsonPath) return undefined;
   try {
-    return (JSON.parse(fs.readFileSync(packageJsonPath, "utf-8")) as { version?: string }).version;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+    return isUnknownRecord(packageJson) && typeof packageJson.version === "string"
+      ? packageJson.version
+      : undefined;
   } catch {
     return undefined;
   }
@@ -860,10 +873,8 @@ export function resolveCfBin(
 ): string {
   const packageJsonPath = resolvePackageJson(root);
   if (packageJsonPath) {
-    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8")) as {
-      bin?: string | Record<string, string>;
-    };
-    const bin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.cf;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+    const bin = readPackageJsonBin(packageJson, "cf");
     if (bin) return path.resolve(path.dirname(packageJsonPath), bin);
   }
   return path.join(root, "node_modules", "cf", "bin", "cf");
@@ -1925,6 +1936,9 @@ async function deployWithCacheabilityProbe(
 
   const serverDir = path.resolve(root, options.outDir ?? "dist", "server");
   const prerenderSecret = readPrerenderSecret(root, serverDir);
+  // Fail on an artifact that cannot take the cacheability manifest before
+  // the probe version is uploaded, not after it has been probed.
+  assertCacheabilityManifestArtifact(root, options.config, options.deploymentTool, options.outDir);
 
   const probeUpload = runVersionUpload(root, options);
   const wranglerOptions = resolveDeploymentControlPlaneOptions(options, probeUpload);
@@ -2639,11 +2653,11 @@ export async function deploy(options: DeployOptions): Promise<void> {
   if (shouldWarmCdnCache && cdnAdapterConfig) {
     if (deploymentTool === "cf") {
       const configPath = resolveBuildOutputDefaultWorkerConfigPath(root);
-      const config = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
-        env?: Record<string, { type?: string }>;
-      };
+      const config: unknown = JSON.parse(fs.readFileSync(configPath, "utf8"));
       const binding = cdnAdapterConfig.versionMetadataBinding;
-      if (config.env?.[binding]?.type !== "version-metadata") {
+      const env = isUnknownRecord(config) ? config.env : undefined;
+      const bindingConfig = isUnknownRecord(env) ? env[binding] : undefined;
+      if (!isUnknownRecord(bindingConfig) || bindingConfig.type !== "version-metadata") {
         throw new Error(
           `[vinext] Cloudflare CDN warmup requires version metadata binding ${JSON.stringify(binding)} in the generated Build Output Worker config ${configPath}.`,
         );

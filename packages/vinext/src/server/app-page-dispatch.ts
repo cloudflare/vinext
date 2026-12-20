@@ -34,6 +34,8 @@ import {
   type FetchCacheMode,
   getCollectedFetchTags,
   peekDynamicFetchObservations,
+  discardUncachedFetchObservation,
+  peekUncachedFetchObservation,
   runWithFetchDedupe,
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
@@ -937,9 +939,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // paths, on the first on-demand render of an unknown path. Dev has no ISR.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/index.ts
   // Any segment's generator still sets this default, which the fetch shim and
-  // cacheComponents fallback shells read.
-  const hasStaticRevalidateDefault =
-    options.isProduction && options.pprRuntime === undefined && isNextStaticEligible;
+  // cacheComponents fallback shells read. With cacheComponents, a prerender
+  // that collects no cacheLife keeps INFINITE_CACHE, which Next.js also stores
+  // as `revalidate = false`, so the default holds there too.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+  const hasStaticRevalidateDefault = options.isProduction && isNextStaticEligible;
   const currentRevalidateSeconds =
     options.revalidateSeconds ??
     (hasStaticRevalidateDefault || options.hasAnyGenerateStaticParams ? Infinity : null);
@@ -1233,7 +1237,6 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               (revalidationDynamicConfig === "force-static" ||
               revalidationDynamicConfig === "error" ||
               (options.isProduction &&
-                options.pprRuntime === undefined &&
                 (revalidationInterceptConfig?.isStaticEligible ??
                   options.resolveRouteStaticEligible(revalidationTarget.route)))
                 ? Infinity
@@ -1837,6 +1840,25 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // it answers, so `await res.revalidate()` resolves once the entry is stored.
   const onDemandCacheWrites: Promise<void>[] | null = isOnDemandRevalidate ? [] : null;
 
+  // With cacheComponents, Next.js leaves a fetch with no cache config hanging
+  // in a prerender, so a page that makes one outside "use cache" is dynamic
+  // and never stored whole. The fetch shim records such fetches, so count
+  // them as the render's dynamic usage. A fallback shell's render is exempt,
+  // as from the render dynamic latch: its aborted dynamic branches don't make
+  // the shell dynamic.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
+  const countsUncachedFetches =
+    options.pprRuntime !== undefined && activeFallbackShellState === null;
+  // Next.js reads the page prerender's own fetches: middleware's, made earlier
+  // in this request, don't classify the page.
+  discardUncachedFetchObservation();
+  const consumeRenderDynamicUsage = countsUncachedFetches
+    ? () => consumeDynamicUsage() || peekUncachedFetchObservation()
+    : consumeDynamicUsage;
+  const peekRenderDynamicUsage = countsUncachedFetches
+    ? () => peekDynamicUsage() || peekUncachedFetchObservation()
+    : peekDynamicUsage;
+
   const lifecycleOptions: Parameters<typeof renderAppPageLifecycle>[0] = {
     basePath: options.basePath,
     bypassInterceptionContextCache: options.bypassInterceptionContextCache,
@@ -1845,8 +1867,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     reactMaxHeadersLength: options.reactMaxHeadersLength,
     cleanPathname: options.cleanPathname,
     clearRequestContext: options.clearRequestContext,
-    consumeDynamicUsage,
-    peekDynamicUsage,
+    consumeDynamicUsage: consumeRenderDynamicUsage,
+    peekDynamicUsage: peekRenderDynamicUsage,
     consumeInvalidDynamicUsageError,
     consumeRenderObservationState: consumeAppPageRenderObservationState,
     createRscOnErrorHandler(pathname, routePath, overrides) {

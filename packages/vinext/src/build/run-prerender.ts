@@ -384,6 +384,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     writePrerenderIndex(allRoutes, manifestDir, {
       buildId: config.buildId,
       trailingSlash: config.trailingSlash,
+      i18nDomains: config.i18n?.domains?.map(({ domain }) => domain),
     });
   } finally {
     progress.finish(rendered, skipped, errors);
