@@ -194,6 +194,34 @@ describe("use cache: sequential calls in one request", () => {
     expect(counter.executions).toBe(1);
   });
 
+  it('"use cache: private" runs its body again when its tag is revalidated a second time', async () => {
+    // Only the latest revalidation of a tag counts (`isRevalidatedAfter`), so a
+    // tag revalidated before the result was produced, then again after, drops
+    // it. The order doesn't come from the clock, which Workers keeps fixed.
+    clearPrivateCache();
+    const { counter, getData } = registerCounted(
+      "test:private-dedup-revalidated-twice",
+      "private",
+      "private-dedup-twice-tag",
+    );
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+        revalidateTag("private-dedup-twice-tag");
+        const a = await getData({ id: 1 });
+        revalidateTag("private-dedup-twice-tag");
+        const b = await getData({ id: 1 });
+        return [a, b];
+      });
+
+      expect(first).toBe("1:1");
+      expect(second).toBe("1:2");
+      expect(counter.executions).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('"use cache: private" runs its body on every call on an on-demand revalidation', async () => {
     clearPrivateCache();
     const { counter, getData } = registerCounted("test:private-dedup-on-demand", "private");
@@ -300,6 +328,37 @@ describe("use cache: sequential calls in one request", () => {
     expect(counter.executions).toBe(2);
     // As in Next.js, a discarded entry sends the call back to the handler.
     expect(adapter.gets).toBe(2);
+  });
+
+  it('"use cache: remote" keeps an entry produced after its tag was revalidated', async () => {
+    // Next.js discards only entries from before the revalidation
+    // (`isRevalidatedAfter`): the entry the next call produces is reused for the
+    // rest of the request. The order doesn't come from the clock, which Workers
+    // keeps fixed.
+    const adapter = new CountingAdapter();
+    setCacheHandler(adapter);
+    const { counter, getData } = registerCounted(
+      "test:remote-dedup-after-revalidation",
+      "remote",
+      "dedup-after-tag",
+    );
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const results = await runWithRequestContext(createRequestContext(), async () => {
+        const a = await getData({ id: 1 });
+        revalidateTag("dedup-after-tag");
+        const b = await getData({ id: 1 });
+        const c = await getData({ id: 1 });
+        return [a, b, c];
+      });
+
+      expect(results).toEqual(["1:1", "1:2", "1:2"]);
+      expect(counter.executions).toBe(2);
+      expect(adapter.gets).toBe(2);
+      expect(adapter.sets).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('"use cache: remote" bypasses the reused entry on an on-demand revalidation', async () => {
