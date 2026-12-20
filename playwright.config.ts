@@ -149,6 +149,7 @@ const projectServers = {
       "app-router-prod/interception-repeated-navigation-cache.spec.ts",
       "app-router-prod/image-local-patterns.spec.ts",
       "app-router-prod/image-source-cache-control.spec.ts",
+      "app-router-prod/web-vitals.spec.ts",
       "app-router/font-navigation.spec.ts",
       "app-router/preload-rejection.spec.ts",
       "app-router/external-rewrite-host-capture.spec.ts",
