@@ -71,6 +71,12 @@ describe("static export: Route Handlers", () => {
     expect(JSON.parse(await read("api/json"))).toEqual({ answer: 42 });
   });
 
+  // The trailing-slash redirect sends `/api/data.json/` back to the
+  // unslashed path, so the export must request the handler there.
+  it("writes a handler at a file-looking path", async () => {
+    expect(JSON.parse(await read("api/data.json"))).toEqual({ file: true });
+  });
+
   it("writes a revalidate = false handler", async () => {
     expect(await read("api/txt")).toBe("this is plain text");
   });
@@ -184,6 +190,7 @@ describe("static export: Route Handlers", () => {
         "/api/broken-layout",
         "/api/broken-parent-layout/nested",
         "/api/collapsed/%25252F",
+        "/api/data.json",
         "/api/items/a%2Fb",
         "/api/items/first",
         "/api/items/second",

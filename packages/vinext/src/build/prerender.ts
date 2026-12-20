@@ -105,6 +105,7 @@ import {
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
+import { normalizeTrailingSlashPathname } from "../server/request-pipeline.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -2247,8 +2248,17 @@ export async function prerenderApp({
         // an ordinary static host can serve the output tree verbatim.
         // Ported from Next.js: packages/next/src/export/worker.ts
         // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+        //
+        // A Route Handler at a file-looking path, such as `/api/data.json`,
+        // keeps its path: the router redirects its slashed form back to it,
+        // which Next.js's export never sees because it calls the handler
+        // directly.
         const routeRequestPath =
-          config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
+          config.trailingSlash &&
+          !urlPath.endsWith("/") &&
+          !(kind === "route" && normalizeTrailingSlashPathname(`${urlPath}/`, true) !== null)
+            ? `${urlPath}/`
+            : urlPath;
         const requestPath =
           config.basePath && routeRequestPath === "/" && !config.trailingSlash
             ? config.basePath
