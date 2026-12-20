@@ -845,18 +845,43 @@ function isServableCacheState(cacheState: string | undefined): boolean {
   );
 }
 
+const _BACKGROUND_REVALIDATIONS_KEY = Symbol.for("vinext.cacheRuntime.backgroundRevalidations");
+
+// Ported from Next.js's `backgroundRevalidations` (use-cache-wrapper.ts): the background
+// regeneration in flight for each resolved cache key, from before its generation starts
+// until its cache write settles, so a request that reads the same stale entry meanwhile
+// serves it without starting another.
+const backgroundRevalidations = (_g[_BACKGROUND_REVALIDATIONS_KEY] ??= new Map<
+  string,
+  Promise<void>
+>()) as Map<string, Promise<void>>;
+
 // Like Next.js, the background regeneration feeds neither its cache life nor its tags (its
 // own or its fetches') back into the request, or an enclosing cache, that served the stale
 // value.
-function regenerateInBackground(id: string, regenerate: () => Promise<unknown>): void {
-  const regeneration = runWithDetachedCacheObservations(() =>
-    runWithDetachedFetchObservations(() => cacheContextStorage.exit(regenerate)),
-  ).then(
-    () => undefined,
-    (error: unknown) => {
-      console.error(`[vinext] use cache: background regeneration failed for ${id}:`, error);
-    },
-  );
+function regenerateInBackground(
+  id: string,
+  cacheKey: string,
+  regenerate: () => Promise<unknown>,
+): void {
+  const regeneration: Promise<void> = runWithDetachedCacheObservations(() =>
+    runWithDetachedFetchObservations(() =>
+      // Deferred, like Next.js, so the task is registered before generation starts.
+      cacheContextStorage.exit(() => Promise.resolve().then(regenerate)),
+    ),
+  )
+    .then(
+      () => undefined,
+      (error: unknown) => {
+        console.error(`[vinext] use cache: background regeneration failed for ${id}:`, error);
+      },
+    )
+    .finally(() => {
+      if (backgroundRevalidations.get(cacheKey) === regeneration) {
+        backgroundRevalidations.delete(cacheKey);
+      }
+    });
+  backgroundRevalidations.set(cacheKey, regeneration);
   if (isInsideUnifiedScope()) getRequestContext().executionContext?.waitUntil(regeneration);
 }
 
@@ -1358,12 +1383,17 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
+      // Like Next.js, a background regeneration in flight when the lookup starts is
+      // recorded first: it may finish, and leave the map, before a slow read returns the
+      // entry it was refreshing, which must not start another.
+      let observedRevalidation: Promise<void> | undefined;
       if (
         !_hasPendingRevalidatedTag(softTags) &&
         !_isOnDemandRevalidate() &&
         !forceRevalidateDevPrivate
       ) {
         try {
+          observedRevalidation = backgroundRevalidations.get(cacheKey);
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
             softTags,
@@ -1389,6 +1419,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         cacheKey = coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, combinedNames);
         if (existing?.cacheState) staleRedirect = existing;
         try {
+          observedRevalidation = backgroundRevalidations.get(cacheKey);
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
             softTags,
@@ -1676,9 +1707,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             result,
             life: hit.cacheControl && cacheControlToLife(hit.cacheControl),
           });
-          if (existing.cacheState === "stale") {
+          if (
+            existing.cacheState === "stale" &&
+            // The regeneration observed before the lookup may have finished since.
+            observedRevalidation === undefined &&
+            // Another may have started since the lookup began.
+            !backgroundRevalidations.has(cacheKey)
+          ) {
             const staleEntry = existing;
-            regenerateInBackground(id, () => generate(false, staleEntry));
+            regenerateInBackground(id, cacheKey, () => generate(false, staleEntry));
           }
           return excludesShortStale
             ? excludeUnprefetchableEntry(cacheControl.stale, result)

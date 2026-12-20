@@ -1583,6 +1583,8 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-proxy-headers-live-view: {}
+
   tests/fixtures/app-public-basepath: {}
 
   tests/fixtures/app-public-file-rewrite: {}
@@ -2398,6 +2400,8 @@ importers:
   tests/fixtures/pages-prerender-node-serve: {}
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
+
+  tests/fixtures/pages-proxy-headers-live-view: {}
 
   tests/fixtures/pages-route-url-query: {}
 
