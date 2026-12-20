@@ -4123,6 +4123,27 @@ describe("App Router Production server (startProdServer)", () => {
     expect(await res.text()).toBe("Server Action unavailable.");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // Next.js answers a URL-encoded fetch action with the not-found page before
+  // it classifies the action id, ahead of action forwarding.
+  it.each(["/non-existent-route", "/about"])(
+    "answers a URL-encoded fetch action to %s with the not-found page",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          "next-action": "0123456789ab#missingAction",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "foo=bar",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+      await res.text();
+    },
+  );
+
   it("rejects an MPA form POST that carries no Server Action with 400", async () => {
     const form = new FormData();
     form.append("test", "value");

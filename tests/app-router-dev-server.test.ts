@@ -2647,6 +2647,28 @@ describe("App Router integration", () => {
     expect(await res.text()).toBe("Invalid Server Action request.");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // ("should error when POSTing a urlencoded action to a nonexistent page").
+  // Next.js doesn't support URL-encoded fetch actions and answers them with the
+  // not-found page before it classifies the action id.
+  it.each(["/non-existent-route", "/actions"])(
+    "answers a URL-encoded fetch action to %s with the not-found page",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          "next-action": "123",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "foo=bar",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+      await res.text();
+    },
+  );
+
   it("allows server action POST without Origin header (non-fetch navigation)", async () => {
     // Requests without an Origin header should be allowed through.
     const res = await fetchRsc(baseUrl, "/actions", {
