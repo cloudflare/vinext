@@ -188,12 +188,16 @@ describe("project Babel config", () => {
       );
     };
     // An edit that keeps the file's mtime, as a coarse-resolution filesystem
-    // or a timestamp-preserving write leaves it.
+    // or a timestamp-preserving write leaves it. The mtime is pinned to a
+    // whole second first, so restoring it is exact.
+    const pinnedTime = new Date("2024-01-01T00:00:00Z");
+    for (const name of fs.readdirSync(root)) {
+      fs.utimesSync(path.join(root, name), pinnedTime, pinnedTime);
+    }
     const editConfig = (name: string, content: string) => {
       const configPath = path.join(root, name);
-      const { atime, mtime } = fs.statSync(configPath);
       fs.writeFileSync(configPath, content);
-      fs.utimesSync(configPath, atime, mtime);
+      fs.utimesSync(configPath, pinnedTime, pinnedTime);
       (plugin.watchChange as (id: string, change: { event: string }) => void)(configPath, {
         event: "update",
       });
