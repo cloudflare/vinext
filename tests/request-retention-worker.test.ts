@@ -30,7 +30,7 @@ import {
   createIsolatedFixture,
   startWorkerdWorker,
   type WorkerdWorker,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
@@ -174,7 +174,7 @@ describe("request contexts on the Cloudflare Workers runtime (#4940)", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   function retained(): Promise<Retained> {

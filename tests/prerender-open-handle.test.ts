@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vite-plus/test";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
@@ -33,6 +33,6 @@ it("exits after prerendering an app whose module keeps a timer open", async () =
     expect(stdout).toContain("Prerendered 2 routes");
     expect(stdout).toContain("Build complete.");
   } finally {
-    removeIsolatedFixtureSync(root);
+    removeTempDirSync(root);
   }
 }, 90_000);

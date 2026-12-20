@@ -28,7 +28,7 @@ import {
   createIsolatedFixture,
   PAGES_FIXTURE_DIR,
   startFixtureServer,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const EMPTY_PAGE = "export default function Page() { return null; }\n";
@@ -1165,7 +1165,7 @@ describe("dev route type generation on server close", () => {
       writeFileSpy.mockRestore();
       // Only the cleanup retries: a released generation may still be writing
       // when an assertion above has failed.
-      await removeIsolatedFixture(tmpDir);
+      await removeTempDir(tmpDir);
     }
   }, 30_000);
 });

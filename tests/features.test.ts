@@ -24,7 +24,8 @@ import {
   requestNodeServerWithHost,
   startFixtureServer,
   testCacheDir,
-  removeIsolatedFixture,
+  removeTempDir,
+  removeTempDirSync,
 } from "./helpers.js";
 import { withEnvVar } from "./env-test-helpers.js";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
@@ -271,8 +272,7 @@ export default function Help({ path }) {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await removeTempDir(tmpDir);
   }, 15000);
 
   it("parameterized redirect: /old-blog/:slug -> /blog/:slug", async () => {
@@ -396,8 +396,7 @@ describe("external URL rewrites", () => {
       /* ignore */
     }
     upstreamServer?.close();
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(extTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (extTmpDir) await removeTempDir(extTmpDir);
   }, 15000);
 
   it("proxies exact path external rewrite to upstream", async () => {
@@ -511,8 +510,7 @@ export default function CSSModulesTest() {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(cssTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (cssTmpDir) await removeTempDir(cssTmpDir);
   }, 15000);
 
   it("renders page with CSS module class names in SSR", async () => {
@@ -1251,8 +1249,7 @@ export default function About({ locale, locales, defaultLocale }) {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(i18nTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (i18nTmpDir) await removeTempDir(i18nTmpDir);
   }, 15000);
 
   // --- Basic routing ---
@@ -1465,7 +1462,7 @@ describe("i18n domain routing (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    await removeIsolatedFixture(domainTmpDir);
+    await removeTempDir(domainTmpDir);
   }, 15000);
 
   it("redirects the root path to the preferred locale domain", async () => {
@@ -1675,7 +1672,7 @@ describe("i18n domain routing with basePath (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    await removeIsolatedFixture(domainTmpDir);
+    await removeTempDir(domainTmpDir);
   }, 15000);
 
   it("preserves basePath and trailingSlash in root locale redirects", async () => {
@@ -1798,8 +1795,7 @@ export default function Home() {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(linkLocaleTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (linkLocaleTmpDir) await removeTempDir(linkLocaleTmpDir);
   }, 15000);
 
   it("Link with locale='fr' renders href with /fr prefix", async () => {
@@ -1912,8 +1908,7 @@ describe("i18n localeDetection: false", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(noDetectTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (noDetectTmpDir) await removeTempDir(noDetectTmpDir);
   }, 15000);
 
   it("does NOT redirect based on Accept-Language when localeDetection is false", async () => {
@@ -2128,8 +2123,7 @@ export default function Home() {
     } catch {
       /* ignore close errors */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await removeTempDir(tmpDir);
   }, 15000);
 
   it("Vite base is set to basePath + /", () => {
@@ -2282,8 +2276,7 @@ describe("basePath with nested path (/docs/v2)", () => {
     } catch {
       /* ignore close errors */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await removeTempDir(tmpDir);
   }, 15000);
 
   it("Vite base is set to /docs/v2/", () => {
@@ -2386,8 +2379,7 @@ describe("basePath + trailingSlash interaction", () => {
     } catch {
       /* ignore close errors */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await removeTempDir(tmpDir);
   }, 15000);
 
   it("GET /app/about redirects to /app/about/ with trailingSlash:true", async () => {
@@ -4536,16 +4528,17 @@ describe("instrumentation.ts support", () => {
     // always passes a forward-slash root (the config hook normalizes it), so
     // mirror that — findInstrumentationFile returns forward-slash paths.
     const tmpDir = toSlash(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-inst-")));
-    fs.writeFileSync(
-      path.join(tmpDir, "instrumentation.ts"),
-      'export function register() { console.log("registered"); }',
-    );
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, "instrumentation.ts"),
+        'export function register() { console.log("registered"); }',
+      );
 
-    const result = findInstrumentationFile(tmpDir, createValidFileMatcher());
-    expect(result).toBe(path.posix.join(tmpDir, "instrumentation.ts"));
-
-    // Cleanup
-    fs.rmSync(tmpDir, { recursive: true });
+      const result = findInstrumentationFile(tmpDir, createValidFileMatcher());
+      expect(result).toBe(path.posix.join(tmpDir, "instrumentation.ts"));
+    } finally {
+      removeTempDirSync(tmpDir);
+    }
   });
 
   it("findInstrumentationFile detects src/instrumentation.ts", async () => {
@@ -4556,16 +4549,18 @@ describe("instrumentation.ts support", () => {
     const path = await import("node:path");
 
     const tmpDir = toSlash(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-inst-")));
-    fs.mkdirSync(path.join(tmpDir, "src"));
-    fs.writeFileSync(
-      path.join(tmpDir, "src", "instrumentation.ts"),
-      "export function register() {}",
-    );
+    try {
+      fs.mkdirSync(path.join(tmpDir, "src"));
+      fs.writeFileSync(
+        path.join(tmpDir, "src", "instrumentation.ts"),
+        "export function register() {}",
+      );
 
-    const result = findInstrumentationFile(tmpDir, createValidFileMatcher());
-    expect(result).toBe(path.posix.join(tmpDir, "src", "instrumentation.ts"));
-
-    fs.rmSync(tmpDir, { recursive: true });
+      const result = findInstrumentationFile(tmpDir, createValidFileMatcher());
+      expect(result).toBe(path.posix.join(tmpDir, "src", "instrumentation.ts"));
+    } finally {
+      removeTempDirSync(tmpDir);
+    }
   });
 
   it("runInstrumentation calls register() and stores onRequestError", async () => {
@@ -4699,7 +4694,7 @@ describe("instrumentation.ts support", () => {
       }
     } finally {
       await server?.close();
-      await removeIsolatedFixture(tmpDir);
+      await removeTempDir(tmpDir);
     }
   }, 30_000);
 
@@ -4742,7 +4737,7 @@ describe("instrumentation.ts support", () => {
         await fetch(`${baseUrl}/api/instrumentation-test`, { method: "PATCH" }).catch(() => {});
       }
       await server?.close();
-      await removeIsolatedFixture(tmpDir);
+      await removeTempDir(tmpDir);
     }
   }, 30_000);
 });
@@ -5982,8 +5977,7 @@ describe("multi-byte character SSR", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(mbTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (mbTmpDir) await removeTempDir(mbTmpDir);
   }, 15000);
 
   it("renders Japanese characters correctly (28 repetitions)", async () => {
@@ -6111,8 +6105,7 @@ export default function Page({ locale }) {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(localeRedirectTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (localeRedirectTmpDir) await removeTempDir(localeRedirectTmpDir);
   }, 15000);
 
   it("getServerSideProps can redirect to a different locale", async () => {
@@ -6333,8 +6326,7 @@ describe("NEXT_LOCALE cookie redirect behavior", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(cookieTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (cookieTmpDir) await removeTempDir(cookieTmpDir);
   }, 15000);
 
   it("NEXT_LOCALE cookie redirects to non-default locale", async () => {
@@ -6522,8 +6514,7 @@ export function middleware(request) {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(chainTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (chainTmpDir) await removeTempDir(chainTmpDir);
   }, 15000);
 
   it("chains middleware rewrites into afterFiles rewrites when no page file wins", async () => {
@@ -6643,8 +6634,7 @@ export function middleware(request) {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(statusTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (statusTmpDir) await removeTempDir(statusTmpDir);
   }, 15000);
 
   it("middleware rewrite with custom status returns that status code", async () => {
@@ -6819,8 +6809,7 @@ export default function NestedProps({ user }) {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(edgeTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (edgeTmpDir) await removeTempDir(edgeTmpDir);
   }, 15000);
 
   // --- GSSP redirect variants ---

@@ -9,7 +9,7 @@ import path from "node:path";
 import { build } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-document-style-sheet");
 
@@ -63,7 +63,7 @@ const targets: Array<[string, () => Promise<Target>]> = [
         baseUrl: `http://127.0.0.1:${address.port}`,
         async close() {
           await new Promise<void>((resolve) => server.close(() => resolve()));
-          await removeIsolatedFixture(root);
+          await removeTempDir(root);
         },
       };
     },

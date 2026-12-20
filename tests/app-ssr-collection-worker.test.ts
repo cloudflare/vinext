@@ -7,7 +7,7 @@ import {
   createIsolatedFixture,
   sourceVinextWorkerDeps,
   testCacheDir,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
@@ -101,7 +101,7 @@ describe("App Router SSR of a collection built from its children on the Workers 
 
   afterAll(async () => {
     await worker?.dispose();
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it("server-renders every item of the collection", async () => {
@@ -178,7 +178,7 @@ describe("App Router dev SSR of a collection built from its children on the Work
 
   afterAll(async () => {
     await server?.close();
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   // Several requests: the first one compiles the page and is slow enough to

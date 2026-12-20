@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { toSlash } from "pathslash";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 
 // vinext inlines some dependencies (for example ua-parser-js behind the
@@ -347,7 +347,7 @@ try {
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0)) removeIsolatedFixtureSync(root);
+  for (const root of roots.splice(0)) removeTempDirSync(root);
 });
 
 describe("client dependency scan", () => {

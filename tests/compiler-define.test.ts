@@ -14,7 +14,7 @@ import os from "node:os";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { runWithPreviewBuildCredentials } from "../packages/vinext/src/build/preview-credentials.js";
-import { serverDefinesWithBuildValues } from "./helpers.js";
+import { serverDefinesWithBuildValues, removeTempDir } from "./helpers.js";
 
 // Standard `@types/...` for these Node built-ins live in the workspace, so
 // the imports above are fully typed without explicit casts.
@@ -94,7 +94,7 @@ describe("compiler.define forwarding to Vite", () => {
       expect(result.define!.MY_NUMBER_VARIABLE).toBe("42");
       expect(result.define!.MY_BOOLEAN_VARIABLE).toBe("true");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -124,7 +124,7 @@ describe("compiler.define forwarding to Vite", () => {
       // they're layered in per-environment instead.
       expect(result.define?.MY_SERVER_VARIABLE).toBeUndefined();
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -205,7 +205,7 @@ describe("compiler.define forwarding to Vite", () => {
         ),
       ).toBeNull();
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -252,7 +252,7 @@ describe("compiler.define forwarding to Vite", () => {
     } finally {
       if (prev === undefined) delete process.env.__VINEXT_SHARED_REVALIDATE_SECRET;
       else process.env.__VINEXT_SHARED_REVALIDATE_SECRET = prev;
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -281,7 +281,7 @@ describe("compiler.define forwarding to Vite", () => {
         ),
       ).rejects.toThrow(/compiler\.define.*process\.env\.NODE_ENV/);
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -305,7 +305,7 @@ describe("compiler.define forwarding to Vite", () => {
           ),
         ).rejects.toThrow(new RegExp(`compiler\\.${option}.*process\\.browser`));
       } finally {
-        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        await removeTempDir(tmpDir);
       }
     }
   }, 15000);
@@ -365,7 +365,7 @@ describe("compiler.define forwarding to Vite", () => {
         ),
       ).rejects.toThrow(/compiler\.defineServer.*SHARED/);
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -410,7 +410,7 @@ describe("compiler.define forwarding to Vite", () => {
     } finally {
       if (prev === undefined) delete process.env.__VINEXT_SHARED_REVALIDATE_SECRET;
       else process.env.__VINEXT_SHARED_REVALIDATE_SECRET = prev;
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 });
@@ -451,7 +451,7 @@ describe("build-time revalidate secret define (security: server-only)", () => {
         { command: "build" },
       );
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
     return serverDefinePlugin!;
   }
@@ -492,7 +492,7 @@ describe("build-time preview credentials (security: separated and server-only)",
         { command: "build" },
       );
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
     return serverDefinePlugin!;
   }
@@ -546,7 +546,7 @@ describe("build-time preview credentials (security: separated and server-only)",
       expect(independentFirst).not.toEqual(sharedFirst);
       expect(independentSecond).not.toEqual(independentFirst);
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 });

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { createBuilder, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
 import { createScanBuildCssPlugin } from "../packages/vinext/src/plugins/scan-build-css.js";
+import { removeTempDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -174,7 +175,7 @@ describe("vinext:scan-build-css", () => {
       );
       expect(serverJs).toContain(path.basename(linkedAsset!));
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 180_000);
 });

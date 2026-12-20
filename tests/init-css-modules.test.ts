@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createBuilder, createServer } from "vite";
 import { generateViteConfig } from "../packages/vinext/src/init.js";
-import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeTempDir } from "./helpers.js";
 
 const fixture = path.resolve(import.meta.dirname, "fixtures/init-css-modules");
 let root: string;
@@ -27,7 +27,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (root) await removeIsolatedFixture(root);
+  if (root) await removeTempDir(root);
 });
 
 // Adapted from Next.js: test/e2e/app-dir/scss/loader-order/loader-order.test.ts

@@ -14,7 +14,7 @@ import vinext from "../packages/vinext/src/index.js";
 import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
-import { APP_FIXTURE_DIR, startFixtureServer, fetchHtml } from "./helpers.js";
+import { APP_FIXTURE_DIR, startFixtureServer, fetchHtml, removeTempDir } from "./helpers.js";
 
 // ── App Router: node_modules CSS import ─────────────────────
 
@@ -149,7 +149,7 @@ export default function Page() {
 
   afterAll(async () => {
     await server?.close();
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await removeTempDir(tmpDir);
   });
 
   it("renders page that imports CSS and CSS modules from node_modules without crashing", async () => {

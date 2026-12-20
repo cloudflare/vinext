@@ -2,7 +2,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 // Extends Next.js: test/e2e/app-dir/interception-dynamic-segment-middleware/
 // https://github.com/vercel/next.js/tree/canary/test/e2e/app-dir/interception-dynamic-segment-middleware
@@ -102,7 +102,7 @@ describe.each([
 
   afterAll(async () => {
     await server?.close();
-    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+    if (fixtureRoot) await removeTempDir(fixtureRoot);
   });
 
   // The client sends the public pathname when it matches the interception

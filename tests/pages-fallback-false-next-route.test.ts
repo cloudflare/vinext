@@ -15,7 +15,7 @@ import {
   buildPagesFixture,
   createIsolatedFixture,
   startFixtureServer,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-fallback-false-next-route");
@@ -91,7 +91,7 @@ const targetsFor = (fixtureDir: string): Array<[string, () => Promise<Target>]> 
         baseUrl: `http://127.0.0.1:${address.port}`,
         async close() {
           await new Promise<void>((resolve) => server.close(() => resolve()));
-          await removeIsolatedFixture(root);
+          await removeTempDir(root);
         },
       };
     },

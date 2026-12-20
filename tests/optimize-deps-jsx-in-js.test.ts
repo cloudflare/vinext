@@ -35,7 +35,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vinext from "../packages/vinext/src/index.js";
-import { testCacheDir } from "./helpers.js";
+import { testCacheDir, removeTempDir } from "./helpers.js";
 
 type VinextPlugin = {
   name: string;
@@ -193,7 +193,7 @@ describe("optimizeDeps: JSX in plain .js files", () => {
         expectJsxDotJs(envOptimizeDeps!);
       }
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 20_000);
 
@@ -244,7 +244,7 @@ describe("optimizeDeps: JSX in plain .js files", () => {
         expectJsxDotJs(clientOptimizeDeps!);
       }
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 20_000);
 
@@ -254,7 +254,7 @@ describe("optimizeDeps: JSX in plain .js files", () => {
       try {
         await expectDevScanAllowsJsxInJs(tmpDir, ["plain-js-dep-ok", "pages jsx in js"]);
       } finally {
-        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        await removeTempDir(tmpDir);
       }
     }, 60_000);
   });

@@ -9,7 +9,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-cache-components-static");
 
@@ -39,7 +39,7 @@ describe("cacheComponents static page without cacheLife", () => {
 
   afterAll(() => {
     server?.close();
-    if (root) removeIsolatedFixtureSync(root);
+    if (root) removeTempDirSync(root);
   });
 
   async function twice(pathname: string, init?: RequestInit) {

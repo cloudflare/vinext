@@ -24,6 +24,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
+import { removeTempDir } from "./helpers.js";
 
 type VinextPlugin = {
   name: string;
@@ -85,7 +86,7 @@ describe("client `global` define (config)", () => {
       expect(globalDefinePlugin!.configEnvironment!("rsc", {}, { command: "build" })).toBeNull();
       expect(globalDefinePlugin!.configEnvironment!("ssr", {}, { command: "build" })).toBeNull();
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -106,7 +107,7 @@ describe("client `global` define (config)", () => {
       );
       expect(globalDefinePlugin!.configEnvironment!("client", {}, { command: "build" })).toBeNull();
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -320,7 +321,7 @@ describe("client `global` define (config)", () => {
       } else {
         process.env.NEXT_PUBLIC_WITH_FALLBACK = previousFallback;
       }
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 15000);
 
@@ -379,7 +380,7 @@ describe("client `global` define (config)", () => {
       expect((await fsp.readFile(viteConfigNodeEnvLog, "utf-8")).split("\n")[0]).toBe("test");
       expect((await fsp.readFile(nextConfigNodeEnvLog, "utf-8")).split("\n")[0]).toBe("test");
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 30000);
 });

@@ -18,7 +18,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import path from "node:path";
 import type { Server } from "node:http";
-import { buildCloudflareAppFixture, removeIsolatedFixture } from "../helpers.js";
+import { buildCloudflareAppFixture, removeTempDir } from "../helpers.js";
 import { startProdServer } from "../../packages/vinext/src/server/prod-server.js";
 
 const CF_FIXTURE = path.resolve(import.meta.dirname, "../fixtures/cf-app-basic");
@@ -38,7 +38,7 @@ describe("Next.js compat: hybrid app/ + pages/api/*", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-    if (root) await removeIsolatedFixture(root);
+    if (root) await removeTempDir(root);
   });
 
   it("executes pages/api/* route and returns JSON in a hybrid app", async () => {

@@ -5,7 +5,7 @@ import {
   createRscRequestHeaders,
   createRscRequestUrl,
 } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeTempDir } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-route-file-collision");
 
@@ -21,7 +21,7 @@ describe("App Router route and project file collisions", () => {
 
   afterAll(async () => {
     await server?.close();
-    if (fixtureDir) await removeIsolatedFixture(fixtureDir);
+    if (fixtureDir) await removeTempDir(fixtureDir);
   });
 
   it("does not let a custom page extension shadow an HTML route request", async () => {

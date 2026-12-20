@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeTempDir } from "./helpers.js";
 
 // `app/[slug]/ppr/[id]` sits under the `[slug]` root layout, so with
 // cacheComponents an unknown `id` probes the `/en/ppr/[id]` fallback shell.
@@ -42,7 +42,7 @@ describe("PPR fallback shell cache key", () => {
 
   afterAll(async () => {
     await new Promise((resolve) => (server ? server.close(resolve) : resolve(undefined)));
-    if (fixtureDir) await removeIsolatedFixture(fixtureDir);
+    if (fixtureDir) await removeTempDir(fixtureDir);
   });
 
   it("does not serve a literal placeholder path's page as other params' fallback shell", async () => {

@@ -20,7 +20,7 @@ import {
   createIsolatedFixture,
   startWorkerdWorker,
   type WorkerdWorker,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
@@ -158,7 +158,7 @@ function describeCanceledSharedWork(
     });
 
     afterAll(async () => {
-      if (root) await removeIsolatedFixture(root);
+      if (root) await removeTempDir(root);
     });
 
     it("serves the next request after the one that started the shared work is canceled", async () => {

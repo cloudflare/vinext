@@ -18,7 +18,7 @@ import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers
 import { writeCacheabilityManifestArtifact } from "../packages/cloudflare/src/cacheability-artifact.js";
 import { resolveBuiltRscEntryPath } from "../packages/vinext/src/build/server-entry.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+import { createIsolatedFixture, removeTempDirSync } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -56,7 +56,7 @@ function withoutPluginWorkerManifest(plugins: Plugin | Plugin[]): Plugin[] {
 describe("Cloudflare Worker Vite manifest at a custom build.manifest path", () => {
   const roots: string[] = [];
   afterAll(() => {
-    for (const root of roots) removeIsolatedFixtureSync(root);
+    for (const root of roots) removeTempDirSync(root);
   });
 
   /** Build an isolated copy of the fixture with the Worker's `build.manifest`. */

@@ -4,6 +4,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { removeTempDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -85,8 +86,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       // CSS is only inlined when clientOutDir is honoured.
       expect(code).toContain("inline-css-build-marker");
     } finally {
-      await fsp.rm(fixtureRoot, { recursive: true, force: true }).catch(() => {});
-      await fsp.rm(outRoot, { recursive: true, force: true }).catch(() => {});
+      await Promise.all([removeTempDir(fixtureRoot), removeTempDir(outRoot)]);
     }
   }, 120_000);
 });

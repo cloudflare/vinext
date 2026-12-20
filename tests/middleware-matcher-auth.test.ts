@@ -10,7 +10,7 @@ import {
   startFixtureServer,
   startWorkerdWorker,
   type WorkerdWorker,
-  removeIsolatedFixture,
+  removeTempDir,
 } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/middleware-matcher-auth");
@@ -453,7 +453,7 @@ describe("valid middleware matcher auth guards", () => {
 
     afterAll(async () => {
       await server?.close();
-      if (root) await removeIsolatedFixture(root);
+      if (root) await removeTempDir(root);
     });
 
     it("blocks every path selected by group and constrained-repeat matchers", async () => {
@@ -529,7 +529,7 @@ describe("valid middleware matcher auth guards", () => {
 
     afterAll(async () => {
       await closeHttpServer(server);
-      if (root) await removeIsolatedFixture(root);
+      if (root) await removeTempDir(root);
     });
 
     it("blocks every path selected by group and constrained-repeat matchers", async () => {
@@ -607,7 +607,7 @@ describe("valid middleware matcher auth guards", () => {
 
     afterAll(async () => {
       await worker?.teardown();
-      if (root) await removeIsolatedFixture(root);
+      if (root) await removeTempDir(root);
     });
 
     it("blocks every path selected by group and constrained-repeat matchers", async () => {
@@ -679,7 +679,7 @@ export const config = {
         }),
       ).rejects.toThrow(/matcher object contains unsupported field "typo"/);
     } finally {
-      await removeIsolatedFixture(root);
+      await removeTempDir(root);
     }
   });
 });

@@ -32,6 +32,7 @@ import path from "node:path";
 import os from "node:os";
 import { resolveConfig, createBuilder, type ResolvedConfig } from "vite";
 import vinext from "../packages/vinext/src/index.js";
+import { removeTempDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -92,7 +93,7 @@ describe("SSR build emits CSS assets referenced by SSR chunks", () => {
         "SSR environment must enable emitAssets so CSS imports in SSR chunks resolve at runtime",
       ).toBe(true);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 30_000);
 
@@ -123,7 +124,7 @@ describe("SSR build emits CSS assets referenced by SSR chunks", () => {
         true,
       );
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      await removeTempDir(tmpDir);
     }
   }, 30_000);
 
@@ -183,8 +184,7 @@ describe("SSR build emits CSS assets referenced by SSR chunks", () => {
         `SSR chunks import CSS files that were not emitted:\n${JSON.stringify(missing, null, 2)}`,
       ).toEqual([]);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+      await Promise.all([removeTempDir(tmpDir), removeTempDir(outDir)]);
     }
   }, 180_000);
 });

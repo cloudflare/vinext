@@ -3,6 +3,7 @@ import os from "node:os";
 import fs from "node:fs/promises";
 import { createBuilder } from "vite";
 import { describe, expect, it } from "vite-plus/test";
+import { removeTempDir } from "./helpers.js";
 
 async function buildAppWithExtensionlessTailwindConfig(
   configFileName: string,
@@ -57,7 +58,7 @@ export default function Page() { return <p>{tailwindConfig.theme.tokenMarker}</p
     ).join("\n");
     expect(serverOutput).toContain(expectedToken);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeTempDir(tmpDir);
   }
 }
 
