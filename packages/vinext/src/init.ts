@@ -390,8 +390,12 @@ export function addScripts(
         !options.legacyWrangler
           ? `vinext-cloudflare deploy${warmCache}`
           : `vinext-cloudflare deploy --config ${workerConfig}${warmCache}`,
+        // Either cache-warming variant an earlier init wrote for dist/server.
         options.legacyWrangler
-          ? [`vinext-cloudflare deploy --config ${defaultWorkerConfig}${warmCache}`]
+          ? [
+              `vinext-cloudflare deploy --config ${defaultWorkerConfig}`,
+              `vinext-cloudflare deploy --config ${defaultWorkerConfig} --warm-cache`,
+            ]
           : [],
       );
       if (options.deployResponseStore && !pkg.scripts["deploy:response-store"]) {

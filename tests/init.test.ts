@@ -492,6 +492,32 @@ describe("addScripts", () => {
     );
   });
 
+  it.each([
+    ["without", "vinext-cloudflare deploy --config dist/server/wrangler.json"],
+    ["with", "vinext-cloudflare deploy --config dist/server/wrangler.json --warm-cache"],
+  ])(
+    "moves an earlier legacy deploy script %s cache warming to the Worker's output",
+    (_name, earlier) => {
+      setupProject(tmpDir, {
+        router: "pages",
+        extraPkg: { scripts: { "deploy:vinext": earlier } },
+      });
+
+      addScripts(tmpDir, 3001, "cloudflare", {
+        legacyWrangler: true,
+        warmCdnCache: !earlier.endsWith("--warm-cache"),
+        workerConfigPath: "build/worker/wrangler.json",
+      });
+
+      const pkg = readPkg(tmpDir) as { scripts: Record<string, string> };
+      expect(pkg.scripts["deploy:vinext"]).toBe(
+        earlier.endsWith("--warm-cache")
+          ? "vinext-cloudflare deploy --config build/worker/wrangler.json"
+          : "vinext-cloudflare deploy --config build/worker/wrangler.json --warm-cache",
+      );
+    },
+  );
+
   it("uses custom port", () => {
     setupProject(tmpDir, { router: "app" });
 

@@ -998,6 +998,8 @@ export default {
       ["a root outside the package", 'root: "../app",'],
       ["a dynamic root", "root: shared.root,"],
       ["an absolute root", 'root: "/srv/app",'],
+      // The plugin would look for src/wrangler.jsonc, and outDir would move under src/.
+      ["a nested root", 'root: "./src/",'],
     ])(
       "keeps the bare cloudflare() call and warns for %s, which init can't follow",
       (_name, environments) => {
@@ -1024,8 +1026,8 @@ export default {
         expect(workerOutput.dir).toBeUndefined();
         const warning = warnings.join("\n");
         expect(warning).toContain("does not build the Cloudflare Worker to dist/server");
-        expect(warning).toContain("resolves it against the config's root");
-        expect(warning).toContain('"../dist/server"');
+        expect(warning).toContain("A Vite root other than this");
+        expect(warning).toContain("looks for wrangler.jsonc");
 
         // A rerun finds the bare call init added and keeps saying so.
         const rerunWarnings: string[] = [];
@@ -1040,14 +1042,13 @@ export default {
     );
 
     it.each([
-      ["an ssr outDir elsewhere", "", "build/worker", "build/worker"],
-      ["a root moving a dist/server outDir", 'root: "src",', "dist/server", "src/dist/server"],
+      ["an ssr outDir elsewhere", "build/worker", "build/worker"],
+      ["a normalized ssr outDir", "./build/worker/", "build/worker"],
     ])(
       "pins the Worker and reports where it builds for %s, for the scripts to follow",
-      (_name, root, outDir, dir) => {
+      (_name, outDir, dir) => {
         const input = `import vinext from "vinext";
 export default {
-  ${root}
   environments: { ssr: { build: { outDir: "${outDir}" } } },
   plugins: [vinext()],
 };
@@ -1070,40 +1071,36 @@ export default {
       },
     );
 
-    it("pins the Worker when a root-relative outDir reaches dist/server", () => {
+    it.each([
+      ["no cloudflare() call", "vinext()"],
+      ["a pinned cloudflare() call", 'vinext(), cloudflare({ viteEnvironment: { name: "ssr" } })'],
+    ])("leaves a config with a nested root and %s as it is, and warns", (_name, plugins) => {
+      // Even an outDir that reaches dist/server leaves the plugin looking for
+      // src/wrangler.jsonc, while init writes wrangler.jsonc beside package.json.
       const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
 export default {
   root: "src",
   environments: { ssr: { build: { outDir: "../dist/server" } } },
-  plugins: [vinext()],
+  plugins: [${plugins}],
 };
 `;
       const warnings: string[] = [];
+      const workerOutput: { dir?: string } = {};
       const output = updateViteConfigForCloudflare("vite.config.ts", input, {
         ...options,
         warnings,
+        workerOutput,
       });
 
       expectValidConfig(output);
-      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      // Init adds no viteEnvironment and no outDir of its own.
       expect(output.match(/\boutDir\s*:/g)).toHaveLength(1);
-      expect(warnings).toEqual([]);
-    });
-
-    it("adds a root-relative Worker outDir that reaches dist/server", () => {
-      const input = `import vinext from "vinext";
-export default { root: "./src/", plugins: [vinext()] };
-`;
-      const warnings: string[] = [];
-      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
-        ...options,
-        warnings,
-      });
-
-      expectValidConfig(output);
-      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
-      expect(output).toContain('environments: { ssr: { build: { outDir: "../dist/server" } } }');
-      expect(warnings).toEqual([]);
+      expect(output.match(/viteEnvironment/g)?.length ?? 0).toBe(
+        input.match(/viteEnvironment/g)?.length ?? 0,
+      );
+      expect(workerOutput.dir).toBeUndefined();
+      expect(warnings.join("\n")).toContain("does not build the Cloudflare Worker to dist/server");
     });
 
     it("adds environments next to the plugins init adds to a one-line config", () => {
@@ -1131,28 +1128,6 @@ export default { root: "./", plugins: [vinext()] };
       expectValidConfig(output);
       expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
       expect(output).toContain('environments: { ssr: { build: { outDir: "dist/server" } } }');
-      expect(warnings).toEqual([]);
-    });
-
-    it("accepts an existing pinned cloudflare() call and reports its root-relative outDir", () => {
-      const input = `import vinext from "vinext";
-import { cloudflare } from "@cloudflare/vite-plugin";
-export default {
-  root: "src",
-  environments: { ssr: { build: { outDir: "dist/server" } } },
-  plugins: [vinext(), cloudflare({ viteEnvironment: { name: "ssr" } })],
-};
-`;
-      const warnings: string[] = [];
-      const workerOutput: { dir?: string } = {};
-      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
-        ...options,
-        warnings,
-        workerOutput,
-      });
-
-      expect(output).toBe(input);
-      expect(workerOutput.dir).toBe("src/dist/server");
       expect(warnings).toEqual([]);
     });
 

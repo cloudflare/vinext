@@ -2230,8 +2230,9 @@ const LEGACY_PAGES_WORKER_OUT_DIR_WARNING = [
   "Your Vite config does not build the Cloudflare Worker to dist/server, where the",
   "   generated start and deploy scripts read its wrangler.json. Point their --config at",
   '   the wrangler.json the build writes, or use cloudflare({ viteEnvironment: { name: "ssr" } })',
-  "   with an environments.ssr.build.outDir that reaches this package's dist/server",
-  '   (Vite resolves it against the config\'s root, so with root: "src" that is "../dist/server").',
+  '   with environments.ssr.build.outDir set to "dist/server". A Vite root other than this',
+  "   package's directory moves that outDir with it, and moves where the Cloudflare plugin",
+  "   looks for wrangler.jsonc (set the plugin's configPath to reach it).",
 ];
 
 /** Computed or spread keys hide which properties an object literal really sets. */
@@ -2271,40 +2272,41 @@ function cloudflareCallWorkerEnvironment(call: ESTree.CallExpression): "ssr" | "
 }
 
 /**
- * Vite resolves `build.outDir` against the config's `root`, while the legacy
- * scripts run from the package directory. Returns the root as a normalized
- * path inside the package ("." when absent), or undefined when it isn't a
- * literal init can follow: dynamic, absolute or outside the package.
+ * Whether the config leaves Vite's `root` at the package directory: absent, or
+ * a literal naming it. Any other root moves where the build writes, and where
+ * the Cloudflare plugin looks for the wrangler config init writes beside the
+ * package's own files, so init can't pin the Worker for the legacy scripts.
  */
-function literalPackageRoot(config: AstObject): string | undefined {
+function hasPackageRoot(config: AstObject): boolean {
   const root = config.properties.filter(
     (property): property is AstProperty =>
       property.type === "Property" && propertyName(property) === "root",
   );
-  if (root.length === 0) return ".";
-  if (root.length > 1) return undefined;
+  if (root.length === 0) return true;
+  if (root.length > 1) return false;
   const value = root[0].value;
-  if (value.type !== "Literal" || typeof value.value !== "string") return undefined;
-  if (path.isAbsolute(value.value)) return undefined;
-  const normalized = path.normalize(value.value || ".").replace(/\/+$/, "") || ".";
-  return normalized === ".." || normalized.startsWith("../") ? undefined : normalized;
+  return (
+    value.type === "Literal" &&
+    typeof value.value === "string" &&
+    path.normalize(value.value || ".").replace(/\/+$/, "") === "."
+  );
 }
 
 type LegacyPagesWorkerOutDirPlan =
   | { kind: "present"; dir: string }
-  | { kind: "insert"; object: AstObject; index: number; outDir: string }
+  | { kind: "insert"; object: AstObject; index: number }
   | { kind: "unsupported" };
 
 /**
  * Where the pinned Pages Router Worker environment builds, as a path from the
  * package directory, where the legacy start and deploy scripts run. A literal
  * environments.ssr.build.outDir is kept ("present", with the directory the
- * scripts must read), and a missing one is set to reach dist/server. An outDir,
- * root or environments shape init can't read statically is unsupported.
+ * scripts must read), and a missing one is set to dist/server. A root other
+ * than the package directory, or an outDir or environments shape init can't
+ * read statically, is unsupported.
  */
 function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDirPlan {
-  const root = literalPackageRoot(config);
-  if (root === undefined) return { kind: "unsupported" };
+  if (!hasPackageRoot(config)) return { kind: "unsupported" };
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   let object = config;
   for (let index = 0; index < keys.length; index++) {
@@ -2313,11 +2315,7 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === keys[index],
     );
-    if (matches.length === 0) {
-      // The root holds no "..", so each of its segments is one directory down.
-      const up = root === "." ? "" : "../".repeat(root.split("/").length);
-      return { kind: "insert", object, index, outDir: `${up}${LEGACY_PAGES_WORKER_OUT_DIR}` };
-    }
+    if (matches.length === 0) return { kind: "insert", object, index };
     if (matches.length > 1) return { kind: "unsupported" };
     const value = matches[0].value;
     if (index === keys.length - 1) {
@@ -2325,7 +2323,7 @@ function planLegacyPagesWorkerOutDir(config: AstObject): LegacyPagesWorkerOutDir
         return { kind: "unsupported" };
       }
       if (path.isAbsolute(value.value)) return { kind: "unsupported" };
-      const dir = path.join(root, value.value).replace(/\/+$/, "");
+      const dir = path.normalize(value.value).replace(/\/+$/, "");
       // The scripts name the directory unquoted, and the package root itself
       // would put the built wrangler.json beside the app's own config.
       return dir && dir !== "." && /^[\w@./-]+$/.test(dir)
@@ -2371,13 +2369,16 @@ function insertStaticProperty(
 
 function insertLegacyPagesWorkerOutDir(
   output: MagicString,
-  { object, index, outDir }: { object: AstObject; index: number; outDir: string },
+  { object, index }: { object: AstObject; index: number },
   code: string,
 ): void {
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   const value = keys
     .slice(index + 1)
-    .reduceRight((inner, key) => `{ ${key}: ${inner} }`, JSON.stringify(outDir));
+    .reduceRight(
+      (inner, key) => `{ ${key}: ${inner} }`,
+      JSON.stringify(LEGACY_PAGES_WORKER_OUT_DIR),
+    );
   insertStaticProperty(output, object, `${keys[index]}: ${value}`, code);
 }
 
