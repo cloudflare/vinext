@@ -4149,6 +4149,23 @@ describe("App Router Production server (startProdServer)", () => {
     },
   );
 
+  // Next.js answers an RSC request before it calls the action handler, so a
+  // URL-encoded fetch action with `RSC: 1` gets its page's Flight response.
+  it("answers a URL-encoded RSC fetch action with the page's Flight response", async () => {
+    const res = await fetchRsc(baseUrl, "/about", {
+      method: "POST",
+      headers: {
+        "next-action": "0123456789ab#missingAction",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: "foo=bar",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+    expect(res.headers.get("content-type")).toMatch(/^text\/x-component/);
+    await res.text();
+  });
+
   it("rejects an MPA form POST that carries no Server Action with 400", async () => {
     const form = new FormData();
     form.append("test", "value");
