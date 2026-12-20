@@ -309,6 +309,20 @@ export function internalResponseErrorStatus(sourceStatus: number): number {
 }
 
 /**
+ * A bodiless response that carries a source's status outside 200-299 to the
+ * image handler, which reports it. A status a Response can't be built with
+ * (0 from `Response.error()`, a 101 upgrade) becomes the 500 it maps to.
+ */
+export function internalResponseStatusOnly(sourceStatus: number): Response {
+  return new Response(null, {
+    status:
+      sourceStatus >= 200 && sourceStatus <= 599
+        ? sourceStatus
+        : internalResponseErrorStatus(sourceStatus),
+  });
+}
+
+/**
  * Next.js rejects a local source whose internal response status is outside
  * 200-299 before reading it as an image (fetchInternalImage in
  * packages/next/src/server/image-optimizer.ts).

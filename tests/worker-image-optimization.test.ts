@@ -34,6 +34,14 @@ function sourceOptions(overrides: Partial<WorkerImageSourceOptions> = {}) {
   return { options, assets, fetchPublicFile };
 }
 
+// Node and Workers can't build a Response with a 1xx status (a Worker's 101
+// upgrade carries its webSocket), so the test sets it on a built one.
+function withUnconstructibleStatus(status: number): Response {
+  const response = new Response(null, { status: 500 });
+  Object.defineProperty(response, "status", { value: status });
+  return response;
+}
+
 describe("fetchWorkerImageSource", () => {
   it("fetches build output from the asset binding without the caller's headers", async () => {
     const { options, assets, fetchPublicFile } = sourceOptions();
@@ -166,6 +174,9 @@ describe("fetchWorkerImageSource", () => {
       [denied, 403],
       [new Response("missing", { status: 404 }), 404],
       [new Response(null, { status: 307, headers: { Location: "/b.png" } }), 307],
+      // A status a Response can't be built with becomes the 500 it maps to.
+      [Response.error(), 500],
+      [withUnconstructibleStatus(101), 500],
     ] as const) {
       const { options } = sourceOptions({ fetchPublicFile: async () => result });
 
@@ -282,6 +293,8 @@ describe("fetchSignalledPublicFile", () => {
       [createStaticFileSignal("/a.png", { headers: null, status: 404 }), 404],
       [new Response("blocked by middleware", { status: 403 }), 403],
       [Response.redirect("https://example.com/b.png", 307), 307],
+      [Response.error(), 500],
+      [withUnconstructibleStatus(101), 500],
     ] as const) {
       const result = await fetchSignalledPublicFile(response, sourceRequest, assets);
       expect(result?.status).toBe(status);

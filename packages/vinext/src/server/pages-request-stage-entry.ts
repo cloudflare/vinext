@@ -16,6 +16,7 @@ import {
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
   handleConfiguredImageOptimization,
+  internalResponseStatusOnly,
   isImageOptimizationPath,
   isImageSourceBodyStatus,
 } from "./image-optimization.js";
@@ -931,7 +932,7 @@ async function handleRequestImpl(
       if (sourceStatus !== null && (sourceStatus < 200 || sourceStatus > 299)) {
         await sourceAsset?.body?.cancel().catch(() => {});
         // The image handler reports a status outside 200-299 as the source's.
-        return new Response(null, { status: sourceStatus });
+        return internalResponseStatusOnly(sourceStatus);
       }
       if (
         sourceResult.type === "response" &&

@@ -8,6 +8,13 @@ export function middleware(request: NextRequest) {
       status: 404,
     });
   }
+  // The same rewrite for an image source. The image endpoint doesn't render
+  // the page, so middleware's 404 is not the source's status.
+  if (request.nextUrl.pathname === "/status-redirect-page.png") {
+    return NextResponse.rewrite(new URL("/app-stage/status-redirect", request.url), {
+      status: 404,
+    });
+  }
   if (request.nextUrl.pathname === "/status-redirect-route") {
     return NextResponse.rewrite(new URL("/api/status-redirect", request.url), { status: 404 });
   }

@@ -337,6 +337,18 @@ describe("generic HTTP multi-stage transport", () => {
     ]);
   });
 
+  it("does not answer an image source with middleware's status when a route can override it", async () => {
+    // The request stage doesn't render the page, so its own 307 is unknown
+    // there. Middleware's 404 is not final and must not be sent; the source
+    // keeps the generic invalid-image 400.
+    const res = await fetch(
+      `${requestServer.origin}/_next/image?url=${encodeURIComponent("/status-redirect-page.png")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   // The fixture enables cacheComponents, which rejects `runtime = "edge"`, so
   // only the Node.js runtime's collision rules are covered here. The edge
   // runtime's are in multi-stage-http-edge.test.ts.

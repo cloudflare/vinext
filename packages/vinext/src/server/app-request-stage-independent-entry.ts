@@ -62,10 +62,29 @@ const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 
 // An image source is served only as a public file, so it never renders a page.
 // A miss keeps the 404 its not-found page answers, which the image endpoint
-// reports; any route it reaches answers as a 2xx that is not a public file,
-// which the image endpoint rejects as an invalid image.
-const rejectResponseStage: DispatchAppWorkerResponseStage = (_request, props) =>
-  Promise.resolve(new Response(null, { status: props.kind === "app-not-found" ? 404 : 200 }));
+// reports. A route it reaches answers as a 2xx that is not a public file,
+// which the image endpoint rejects as an invalid image: the status composed
+// over that placeholder is not read, since a real render can override
+// middleware's status.
+async function fetchImageSourceWithoutRender(
+  sourceRequest: Request,
+  ctx: ExecutionContextLike,
+  assets: VinextAssetFetcher,
+): Promise<Response | null> {
+  let routeMatched = false;
+  const rejectResponseStage: DispatchAppWorkerResponseStage = (_request, props) => {
+    if (props.kind === "app-not-found") return Promise.resolve(new Response(null, { status: 404 }));
+    routeMatched = true;
+    return Promise.resolve(new Response(null));
+  };
+  const response = await runWithExecutionContext(ctx, () =>
+    requestRscHandler(sourceRequest, ctx, rejectResponseStage, null, false, null),
+  );
+  // The placeholder has no body to cancel.
+  if (routeMatched) return null;
+  const { fetchSignalledPublicFile } = await import("./worker-image-optimization.js");
+  return fetchSignalledPublicFile(response, sourceRequest, assets);
+}
 
 export function handleRequestStage(
   request: Request,
@@ -234,8 +253,7 @@ async function handleRequest(
   // Pages Router Worker and the Node server do.
   const imageSignal = assets ? readImageOptimizationSignal(response) : null;
   if (imageSignal && assets) {
-    const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
-      await import("./worker-image-optimization.js");
+    const { serveWorkerImageOptimization } = await import("./worker-image-optimization.js");
     response = await serveWorkerImageOptimization(
       request,
       imageSignal,
@@ -247,14 +265,8 @@ async function handleRequest(
         assetPathPrefix,
         clientBuildFiles,
         // The source runs outside this request's cacheability probe.
-        fetchPublicFile: async (sourceRequest) =>
-          fetchSignalledPublicFile(
-            await runWithExecutionContext(requestCtx, () =>
-              requestRscHandler(sourceRequest, requestCtx, rejectResponseStage, null, false, null),
-            ),
-            sourceRequest,
-            assets,
-          ),
+        fetchPublicFile: (sourceRequest) =>
+          fetchImageSourceWithoutRender(sourceRequest, requestCtx, assets),
       },
     );
   } else if (assets) {

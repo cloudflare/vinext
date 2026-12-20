@@ -8,6 +8,7 @@ import { isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   handleConfiguredImageOptimization,
+  internalResponseStatusOnly,
   invalidImageSourceResponse,
   isImageSourceBodyStatus,
   markImageBuildAsset,
@@ -116,9 +117,8 @@ export async function fetchWorkerImageSource(
   if (sourceResponse) cancelResponseBody(sourceResponse);
   // A status outside 200-299 is the pipeline's own answer, which the image
   // handler reports with that status.
-  if (sourceResponse && !sourceResponse.ok) {
-    return new Response(null, { status: sourceResponse.status });
-  }
+  if (sourceResponse && !sourceResponse.ok)
+    return internalResponseStatusOnly(sourceResponse.status);
   return invalidImageSourceResponse();
 }
 
@@ -154,7 +154,7 @@ export function fetchSignalledPublicFile(
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);
-  if (!response.ok) return new Response(null, { status: response.status });
+  if (!response.ok) return internalResponseStatusOnly(response.status);
   if (signal === null) return null;
   return Promise.resolve(
     assets.fetch(createStaticAssetRequest(signal, sourceRequest, requestHeaders)),
