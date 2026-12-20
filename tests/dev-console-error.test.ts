@@ -166,6 +166,24 @@ describe("createConsoleErrorStack", () => {
     ).toBe("Error: boom\n    at Owner (http://localhost/app/owner.tsx:1:1)");
   });
 
+  it("doesn't take a stale header that only starts with the current one for the header", () => {
+    // Captured as "Error: boom old" with Error.stackTraceLimit = 0, and the
+    // message later changed to "boom": no frame, so no stack.
+    expect(
+      createConsoleErrorStack({ name: "Error", message: "boom", stack: "Error: boom old" }, null),
+    ).toBe(undefined);
+    expect(
+      createConsoleErrorStack(
+        {
+          name: "Error",
+          message: "boom",
+          stack: "Error: boom old\n    at onClick (http://localhost/app/page.tsx:7:17)",
+        },
+        null,
+      ),
+    ).toBe("Error: boom\n    at onClick (http://localhost/app/page.tsx:7:17)");
+  });
+
   it("keeps only the frames of a stack captured before the message changed", () => {
     expect(
       createConsoleErrorStack(
@@ -243,6 +261,16 @@ describe("createConsoleErrorDedupeKey", () => {
       createConsoleErrorDedupeKey(errorToString(second), stack, null),
     );
     expect(errorToString(new Error("boom"))).toBe("Error: boom");
+  });
+
+  it("coerces with the default hint, as '' + error does", () => {
+    // `'' + error` calls Symbol.toPrimitive with "default"; String() with "string".
+    const make = (value: string) =>
+      Object.assign(new Error("boom"), {
+        [Symbol.toPrimitive]: (hint: string) => (hint === "default" ? value : "same"),
+      });
+    expect(errorToString(make("first"))).toBe("first");
+    expect(errorToString(make("first"))).not.toBe(errorToString(make("second")));
   });
 
   it("falls back to the default header for a value whose toString() throws", () => {

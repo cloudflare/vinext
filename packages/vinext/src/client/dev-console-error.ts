@@ -209,12 +209,14 @@ function errorHeader(error: { name: string; message: string }): string {
   return `${error.name}: ${error.message}`;
 }
 
-// `String(error)`, as Next.js's mergeErrorEvent compares `'' + error`, so an error's own
-// toString() counts. A value whose toString() throws (an object without a
-// prototype) falls back to the default Error header.
+// `'' + error`, as Next.js's mergeErrorEvent compares, so an error's own
+// toString() (or Symbol.toPrimitive, with its "default" hint) counts. A value
+// whose toString() throws (an object without a prototype) falls back to the
+// default Error header.
 export function errorToString(error: ErrorLike): string {
   try {
-    return String(error as unknown);
+    // Concatenation, not String(): Symbol.toPrimitive gets the "default" hint.
+    return "" + (error as unknown as string);
   } catch {
     return errorHeader({ name: String(error.name), message: String(error.message) });
   }
@@ -235,7 +237,9 @@ export function createConsoleErrorStack(
   const firstLine = header.split("\n", 1)[0]!;
   let frames = "";
   if (error.stack) {
-    if (error.stack.startsWith(header)) {
+    // Only the whole header counts: a stale one that merely starts with it
+    // (the message was shortened since) is read for its frames below.
+    if (error.stack === header || error.stack.startsWith(`${header}\n`)) {
       frames = error.stack.slice(header.length);
     } else {
       // A stack without the current header: a Firefox or Safari stack, which
