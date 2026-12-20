@@ -106,6 +106,8 @@ export type ImageConfig = {
    * answering 413. Default: 50000000.
    */
   maximumResponseBody?: number;
+  /** Most redirects of a local source followed before answering 508. Default: 3. */
+  maximumRedirects?: number;
 };
 
 /**
@@ -310,17 +312,100 @@ export function internalResponseErrorStatus(sourceStatus: number): number {
 
 /**
  * A bodiless response that carries a source's status outside 200-299 to the
- * image handler, which reports it. A status a Response can't be built with
- * (0 from `Response.error()`, a 101 upgrade) becomes the 500 it maps to.
+ * image handler, which reports it, with the Location of a redirect, which the
+ * handler follows. A status a Response can't be built with (0 from
+ * `Response.error()`, a 101 upgrade) becomes the 500 it maps to.
  */
-export function internalResponseStatusOnly(sourceStatus: number): Response {
+export function internalResponseStatusOnly(
+  sourceStatus: number,
+  location: string | null = null,
+): Response {
   return new Response(null, {
     status:
       sourceStatus >= 200 && sourceStatus <= 599
         ? sourceStatus
         : internalResponseErrorStatus(sourceStatus),
+    headers: location !== null && isImageRedirectStatus(sourceStatus) ? { Location: location } : {},
   });
 }
+
+/** Default of `images.maximumRedirects`, as in Next.js' image config. */
+export const DEFAULT_MAXIMUM_REDIRECTS = 3;
+
+/** Base a local source's Location resolves against (fetchInternalImage). */
+const INTERNAL_IMAGE_BASE_URL = "http://n";
+
+function isImageRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+/**
+ * What the image endpoint does with a local source that answered a redirect,
+ * ported from fetchInternalImage and validateUrlParam (with `isRedirect`) in
+ * packages/next/src/server/image-optimizer.ts:
+ *
+ * - `null`: not a redirect it follows (no or unparseable Location), so the
+ *   status is reported like any other outside 200-299.
+ * - `{ url }`: a local path to fetch next. Like Next.js, it skips
+ *   `images.localPatterns`.
+ * - `{ status, message }`: the error to answer with: 508 once
+ *   `remainingRedirects` is spent, 400 for a Location Next.js rejects.
+ *
+ * An absolute http(s) Location, which Next.js fetches as a remote image, is
+ * also `null`: vinext's endpoint fetches only local sources.
+ */
+export function resolveImageSourceRedirect(
+  status: number,
+  location: string | null,
+  remainingRedirects: number,
+): { url: string } | { status: number; message: string } | null {
+  if (!isImageRedirectStatus(status) || !location) return null;
+  if (!URL.canParse(location, INTERNAL_IMAGE_BASE_URL)) return null;
+  if (remainingRedirects <= 0) {
+    return { status: 508, message: INTERNAL_RESPONSE_INVALID_MESSAGE };
+  }
+  if (location.length > 3072) {
+    return { status: 400, message: '"url" parameter is too long' };
+  }
+  if (location.startsWith("//")) {
+    return { status: 400, message: PROTOCOL_RELATIVE_URL_MESSAGE };
+  }
+  if (location.startsWith("/")) {
+    // As for the `url` parameter (parseImageParams), a backslash or dot
+    // segment must not turn the path into another origin.
+    const normalized = location.replaceAll("\\", "/");
+    const resolved = new URL(normalized, INTERNAL_IMAGE_BASE_URL);
+    if (
+      normalized.startsWith("//") ||
+      resolved.origin !== INTERNAL_IMAGE_BASE_URL ||
+      resolved.pathname.startsWith("//")
+    ) {
+      return { status: 400, message: PROTOCOL_RELATIVE_URL_MESSAGE };
+    }
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(resolved.pathname);
+    } catch {
+      return { status: 500, message: '"url" parameter is valid but upstream response is invalid' };
+    }
+    if (RECURSIVE_IMAGE_URL_RE.test(pathname)) {
+      return { status: 400, message: '"url" parameter cannot be recursive' };
+    }
+    return { url: normalized };
+  }
+  let protocol: string;
+  try {
+    protocol = new URL(location).protocol;
+  } catch {
+    return { status: 400, message: '"url" parameter is invalid' };
+  }
+  if (protocol !== "http:" && protocol !== "https:") {
+    return { status: 400, message: '"url" parameter is invalid' };
+  }
+  return null;
+}
+
+const PROTOCOL_RELATIVE_URL_MESSAGE = '"url" parameter cannot be a protocol-relative URL (//)';
 
 /**
  * Next.js rejects a local source whose internal response status is outside
@@ -754,6 +839,35 @@ export type ImageHandlers = {
 };
 
 /**
+ * Fetch a local source, following the redirects it answers with up to
+ * `images.maximumRedirects` (fetchInternalImage in
+ * packages/next/src/server/image-optimizer.ts). Returns the source with the
+ * path it was fetched from, or the error response a redirect ends in.
+ */
+async function fetchImageSource(
+  handlers: ImageHandlers,
+  imageUrl: string,
+  request: Request,
+  imageConfig: ImageConfig | undefined,
+): Promise<{ url: string; response: Response } | Response> {
+  let url = imageUrl;
+  let remainingRedirects = imageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
+  for (;;) {
+    const response = await handlers.fetchAsset(url, request);
+    const redirect = resolveImageSourceRedirect(
+      response.status,
+      response.headers.get("Location"),
+      remainingRedirects,
+    );
+    if (redirect === null) return { url, response };
+    response.body?.cancel().catch(() => {});
+    if (!("url" in redirect)) return new Response(redirect.message, { status: redirect.status });
+    url = redirect.url;
+    remainingRedirects--;
+  }
+}
+
+/**
  * Handle image optimization requests.
  *
  * Parses and validates the request, fetches the source image via the provided
@@ -777,8 +891,11 @@ export async function handleImageOptimization(
 
   const { imageUrl, width, quality } = params;
 
-  // Fetch source image
-  const fetchedSource = await handlers.fetchAsset(imageUrl, request);
+  // Fetch source image, following its redirects as Next.js does.
+  const fetched = await fetchImageSource(handlers, imageUrl, request, imageConfig);
+  if (fetched instanceof Response) return fetched;
+  const sourceUrl = fetched.url;
+  const fetchedSource = fetched.response;
   const isBuildAsset = isImageBuildAsset(fetchedSource);
   const source = await withSniffedImageContentType(fetchedSource);
   if (!source.ok || !source.body) return rejectedImageSourceResponse(source);
@@ -837,7 +954,7 @@ export async function handleImageOptimization(
         let sourceBody = reader.body();
         if (!sourceBody) {
           reader.cancel();
-          const refetched = await handlers.fetchAsset(imageUrl, request);
+          const refetched = await handlers.fetchAsset(sourceUrl, request);
           if (!refetched.ok || !refetched.body) return rejectedImageSourceResponse(refetched);
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;
@@ -897,7 +1014,7 @@ export async function handleImageOptimization(
     console.error("[vinext] Image fallback error, refetching source image:", e);
     reader?.cancel();
     const refetchedSource = await withSniffedImageContentType(
-      await handlers.fetchAsset(imageUrl, request),
+      await handlers.fetchAsset(sourceUrl, request),
     );
     if (!refetchedSource.ok || !refetchedSource.body) {
       return rejectedImageSourceResponse(refetchedSource);

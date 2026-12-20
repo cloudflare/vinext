@@ -399,6 +399,11 @@ export type NextConfig = {
      * Defaults to 50000000.
      */
     maximumResponseBody?: number;
+    /**
+     * Most redirects of a local source the image endpoint follows before
+     * answering 508. Defaults to 3.
+     */
+    maximumRedirects?: number;
   };
   /**
    * Enable React Strict Mode. When `true`, the client root is wrapped in

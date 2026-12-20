@@ -51,7 +51,8 @@ describe("image handler internal response status", () => {
     [404, 404],
     [401, 401],
     [403, 403],
-    // A redirect; ImageError maps a status below 400 to 500.
+    // A redirect without a Location to follow; ImageError maps a status
+    // below 400 to 500.
     [307, 500],
   ])("answers a %i source with %i", async (sourceStatus, expected) => {
     const res = await handleImageOptimization(request("/a.png"), {
@@ -60,11 +61,110 @@ describe("image handler internal response status", () => {
           status: sourceStatus,
           headers: {
             "Content-Type": "text/html",
-            ...(sourceStatus === 307 ? { Location: "/b.png" } : {}),
           },
         }),
     });
     expect(await read(res)).toEqual({ status: expected, body: INTERNAL_RESPONSE_INVALID });
     expect(res.headers.get("location")).toBeNull();
+  });
+});
+
+// Ported from Next.js: fetchInternalImage follows a local source's redirect up
+// to images.maximumRedirects (packages/next/src/server/image-optimizer.ts),
+// test/unit/image-optimizer/fetch-internal-image.test.ts ("should throw error
+// when the internal response exceeds the redirect limit", "should reject
+// protocol-relative redirects", "should skip local pattern validation for
+// internal redirects") and test/e2e/image-optimizer/util.ts ("should return
+// 508 after redirecting too many times").
+describe("image handler internal redirects", () => {
+  // A PNG signature is enough for the handler to serve the source as an image.
+  const png = () =>
+    new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+      headers: { "Content-Type": "image/png" },
+    });
+  const redirect = (location: string, status = 307) =>
+    new Response(null, { status, headers: { Location: location } });
+
+  it.each([301, 302, 303, 307, 308])("follows a %i to a local image", async (status) => {
+    const fetched: string[] = [];
+    const res = await handleImageOptimization(request("/a.png"), {
+      fetchAsset: async (path) => {
+        fetched.push(path);
+        return path === "/a.png" ? redirect("/b.png", status) : png();
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(fetched).toEqual(["/a.png", "/b.png"]);
+    await res.arrayBuffer();
+  });
+
+  it("skips images.localPatterns for a redirect's target", async () => {
+    const res = await handleImageOptimization(
+      request("/allowed.png"),
+      { fetchAsset: async (path) => (path === "/allowed.png" ? redirect("/blocked.png") : png()) },
+      undefined,
+      { localPatterns: [{ pathname: "/allowed.png", search: "" }] },
+    );
+    expect(res.status).toBe(200);
+    await res.arrayBuffer();
+  });
+
+  it("answers 508 once images.maximumRedirects redirects were followed", async () => {
+    const fetched: string[] = [];
+    const loop = { fetchAsset: async (path: string) => (fetched.push(path), redirect(path)) };
+    expect(await read(await handleImageOptimization(request("/a.png"), loop))).toEqual({
+      status: 508,
+      body: INTERNAL_RESPONSE_INVALID,
+    });
+    // The default limit is 3: the source and three redirects are fetched.
+    expect(fetched).toHaveLength(4);
+
+    fetched.length = 0;
+    const res = await handleImageOptimization(request("/a.png"), loop, undefined, {
+      maximumRedirects: 0,
+    });
+    expect(await read(res)).toEqual({ status: 508, body: INTERNAL_RESPONSE_INVALID });
+    expect(fetched).toEqual(["/a.png"]);
+  });
+
+  it.each([
+    ["//example.com/b.png", '"url" parameter cannot be a protocol-relative URL (//)'],
+    // vinext reads a backslash as a slash, as it does for the url parameter.
+    ["/\\example.com/b.png", '"url" parameter cannot be a protocol-relative URL (//)'],
+    ["/_next/image?url=%2Fb.png&w=640&q=75", '"url" parameter cannot be recursive'],
+    ["data:image/png;base64,iVBORw0KGgo=", '"url" parameter is invalid'],
+  ])("answers 400 for a redirect to %s", async (location, message) => {
+    const res = await handleImageOptimization(request("/a.png"), {
+      fetchAsset: async () => redirect(location),
+    });
+    expect(await read(res)).toEqual({ status: 400, body: message });
+  });
+
+  it("keeps the 500 for a redirect to an absolute URL, which it does not fetch", async () => {
+    const fetched: string[] = [];
+    const res = await handleImageOptimization(request("/a.png"), {
+      fetchAsset: async (path) => (fetched.push(path), redirect("https://example.com/b.png")),
+    });
+    expect(await read(res)).toEqual({ status: 500, body: INTERNAL_RESPONSE_INVALID });
+    expect(fetched).toEqual(["/a.png"]);
+  });
+
+  it("fetches the source again from the redirect's target", async () => {
+    // A transform that fails leaves the read source behind, so the fallback
+    // fetches it again.
+    const fetched: string[] = [];
+    const res = await handleImageOptimization(request("/a.png"), {
+      fetchAsset: async (path) => {
+        fetched.push(path);
+        return path === "/a.png" ? redirect("/b.png") : png();
+      },
+      transformImage: async () => {
+        throw new Error("transform failed");
+      },
+    });
+    expect(res.status).toBe(200);
+    await res.arrayBuffer();
+    expect(fetched.slice(1).every((path) => path === "/b.png")).toBe(true);
   });
 });

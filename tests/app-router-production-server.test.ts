@@ -2992,6 +2992,26 @@ describe("App Router Production server (startProdServer)", () => {
     expect(head.headers.get("x-vinext-cache")).toBe("MISS");
   });
 
+  // Ported from Next.js: fetchInternalImage follows a local source's redirect
+  // up to images.maximumRedirects, then answers 508
+  // (packages/next/src/server/image-optimizer.ts; test/e2e/image-optimizer/util.ts,
+  // "should return 508 after redirecting too many times").
+  it("follows a redirect a local image source answers with, up to images.maximumRedirects", async () => {
+    const imagePath = (source: string) =>
+      `${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`;
+
+    const redirected = await fetch(imagePath("/image-source-redirect.png"), {
+      headers: { Accept: "image/webp" },
+    });
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("content-type")).toContain("image/png");
+    await redirected.arrayBuffer();
+
+    const loop = await fetch(imagePath("/image-source-redirect-loop.png"));
+    expect(loop.status).toBe(508);
+    expect(await loop.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
   it("sends no x-nextjs-cache or x-vinext-cache on a 304 or an error from /_next/image", async () => {
     const imageUrl = `${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`;
     const first = await fetch(imageUrl);

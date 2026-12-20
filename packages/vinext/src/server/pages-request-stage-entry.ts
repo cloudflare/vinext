@@ -220,6 +220,7 @@ const imageConfig: ImageConfig | undefined = vinextConfig?.images
       contentSecurityPolicy: vinextConfig.images.contentSecurityPolicy,
       minimumCacheTTL: vinextConfig.images.minimumCacheTTL,
       maximumResponseBody: vinextConfig.images.maximumResponseBody,
+      maximumRedirects: vinextConfig.images.maximumRedirects,
     }
   : undefined;
 
@@ -931,8 +932,12 @@ async function handleRequestImpl(
       const sourceStatus = pagesPipelineResultStatus(sourceResult);
       if (sourceStatus !== null && (sourceStatus < 200 || sourceStatus > 299)) {
         await sourceAsset?.body?.cancel().catch(() => {});
-        // The image handler reports a status outside 200-299 as the source's.
-        return internalResponseStatusOnly(sourceStatus);
+        // The image handler reports a status outside 200-299 as the source's,
+        // or follows a redirect's Location.
+        return internalResponseStatusOnly(
+          sourceStatus,
+          sourceResult.type === "response" ? sourceResult.response.headers.get("Location") : null,
+        );
       }
       if (
         sourceResult.type === "response" &&

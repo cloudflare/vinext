@@ -164,9 +164,9 @@ describe("fetchWorkerImageSource", () => {
   });
 
   // Next.js rejects a local source whose internal response is outside 200-299
-  // with that status (fetchInternalImage in
-  // packages/next/src/server/image-optimizer.ts), so the pipeline's status
-  // reaches the image handler without the body.
+  // with that status, and follows a redirect's Location (fetchInternalImage in
+  // packages/next/src/server/image-optimizer.ts), so the pipeline's status and
+  // a redirect's Location reach the image handler without the body.
   it("keeps the status of a non-2xx pipeline outcome without its body", async () => {
     const cancel = vi.fn();
     const denied = new Response(new ReadableStream({ cancel }), { status: 403 });
@@ -184,7 +184,7 @@ describe("fetchWorkerImageSource", () => {
 
       expect(response.status).toBe(status);
       expect(response.body).toBeNull();
-      expect(response.headers.get("location")).toBeNull();
+      expect(response.headers.get("location")).toBe(status === 307 ? "/b.png" : null);
     }
     expect(cancel).toHaveBeenCalledOnce();
   });
@@ -285,7 +285,7 @@ describe("fetchSignalledPublicFile", () => {
     expect(assets.fetch).not.toHaveBeenCalled();
   });
 
-  it("returns only the status of a non-2xx signal or response", async () => {
+  it("returns only the status, and a redirect's Location, of a non-2xx signal or response", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
@@ -299,7 +299,9 @@ describe("fetchSignalledPublicFile", () => {
       const result = await fetchSignalledPublicFile(response, sourceRequest, assets);
       expect(result?.status).toBe(status);
       expect(result?.body).toBeNull();
-      expect(result?.headers.get("location")).toBeNull();
+      expect(result?.headers.get("location")).toBe(
+        status === 307 ? "https://example.com/b.png" : null,
+      );
     }
     expect(assets.fetch).not.toHaveBeenCalled();
   });

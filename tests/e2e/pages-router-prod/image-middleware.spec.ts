@@ -42,12 +42,13 @@ test.describe("image optimization source behind middleware", () => {
     }
   });
 
-  // A redirect is outside 200-299, which Next.js answers with a 500.
-  test("does not follow a redirect middleware answers the source with", async ({ request }) => {
+  // Next.js follows a redirect a local source answers with, up to
+  // images.maximumRedirects (fetchInternalImage in
+  // packages/next/src/server/image-optimizer.ts).
+  test("follows a redirect middleware answers the source with", async ({ request }) => {
     const image = await request.get(imagePath("/image-source-redirect.png"));
-    expect(image.status()).toBe(500);
-    expect(await image.text()).toBe(INTERNAL_RESPONSE_INVALID);
-    expect(image.headers()["content-type"] ?? "").not.toContain("image/");
+    expect(image.status()).toBe(200);
+    expect(image.headers()["content-type"] ?? "").toContain("image/");
   });
 
   test("serves an admitted or rewritten source", async ({ request }) => {

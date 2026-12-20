@@ -116,9 +116,13 @@ export async function fetchWorkerImageSource(
   if (sourceResponse && isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
   if (sourceResponse) cancelResponseBody(sourceResponse);
   // A status outside 200-299 is the pipeline's own answer, which the image
-  // handler reports with that status.
-  if (sourceResponse && !sourceResponse.ok)
-    return internalResponseStatusOnly(sourceResponse.status);
+  // handler reports with that status, or follows when it is a redirect.
+  if (sourceResponse && !sourceResponse.ok) {
+    return internalResponseStatusOnly(
+      sourceResponse.status,
+      sourceResponse.headers.get("Location"),
+    );
+  }
   return invalidImageSourceResponse();
 }
 
@@ -143,7 +147,7 @@ export function withStagedCacheControl(asset: Response, cacheControl: string | n
  * pipeline answered with a body-bearing 2xx outcome. The file is fetched with middleware's
  * request header overrides, as resolveStaticAssetSignal fetches it, and keeps
  * the Cache-Control the pipeline staged. A status outside 200-299 is returned
- * as a bodiless response with that status.
+ * as a bodiless response with that status, and a redirect's Location.
  */
 export function fetchSignalledPublicFile(
   response: Response,
@@ -154,7 +158,9 @@ export function fetchSignalledPublicFile(
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);
-  if (!response.ok) return internalResponseStatusOnly(response.status);
+  if (!response.ok) {
+    return internalResponseStatusOnly(response.status, response.headers.get("Location"));
+  }
   if (signal === null) return null;
   return Promise.resolve(
     assets.fetch(createStaticAssetRequest(signal, sourceRequest, requestHeaders)),
