@@ -129,6 +129,27 @@ describe("use cache: sequential calls in one request", () => {
     expect(counter.executions).toBe(2);
   });
 
+  it('"use cache: private" keeps a result produced after its tag was revalidated', async () => {
+    // Next.js discards only entries produced before the revalidation
+    // (`isRevalidatedAfter`), so a re-render after `updateTag()` still runs the
+    // body once.
+    clearPrivateCache();
+    const { counter, getData } = registerCounted(
+      "test:private-dedup-after-revalidation",
+      "private",
+      "private-dedup-after-tag",
+    );
+
+    const [first, second] = await runWithRequestContext(createRequestContext(), async () => {
+      revalidateTag("private-dedup-after-tag");
+      return callTwice(getData);
+    });
+
+    expect(first).toBe("1:1");
+    expect(second).toBe("1:1");
+    expect(counter.executions).toBe(1);
+  });
+
   it('"use cache: private" runs its body on every call on an on-demand revalidation', async () => {
     clearPrivateCache();
     const { counter, getData } = registerCounted("test:private-dedup-on-demand", "private");

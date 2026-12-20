@@ -619,6 +619,11 @@ type PrivateCacheEntry<TResult> = {
   life?: CacheLifeConfig;
 };
 
+type RetainedPrivateEntry<TResult> = PrivateCacheEntry<TResult> & {
+  /** Its tags and soft tags already revalidated in the request when it was kept. */
+  revalidatedBeforeRetain: ReadonlySet<string>;
+};
+
 /**
  * Hand a retained private result's metadata to the enclosing cache scope, like
  * Next.js's `serveJoinedCacheEntry` for a completed invocation: a private
@@ -788,15 +793,15 @@ function readCompletedCacheInvocation(
  * is bypassed when the request bypasses caches (`shouldForceRevalidate`: an
  * on-demand revalidation, draft mode, or a dev `cache-control: no-cache`
  * request), and dropped once a tag it carries, or one of the request's soft
- * tags, was revalidated earlier in the request. The call then executes again
- * and retains its new result.
+ * tags, was revalidated after it was kept (`shouldDiscardCacheEntry`). The call
+ * then executes again and retains its new result.
  */
 function readRetainedPrivateEntry<TResult>(
   privateCache: Map<string, unknown>,
   key: string,
   forceRevalidateDevPrivate: boolean,
 ): PrivateCacheEntry<TResult> | undefined {
-  const entry = privateCache.get(key) as PrivateCacheEntry<TResult> | undefined;
+  const entry = privateCache.get(key) as RetainedPrivateEntry<TResult> | undefined;
   if (
     entry === undefined ||
     forceRevalidateDevPrivate ||
@@ -805,11 +810,32 @@ function readRetainedPrivateEntry<TResult>(
   ) {
     return undefined;
   }
-  if (_hasPendingRevalidatedTag([...entry.tags, ...getCurrentFetchSoftTags()])) {
+  // Vinext records which tags a request revalidated, not when, so a tag counts
+  // as revalidated after the entry (Next's `isRevalidatedAfter`) when it wasn't
+  // revalidated yet as the entry was kept.
+  const revalidatedSince = [...entry.tags, ...getCurrentFetchSoftTags()].some(
+    (tag) => !entry.revalidatedBeforeRetain.has(tag) && _hasPendingRevalidatedTag([tag]),
+  );
+  if (revalidatedSince) {
     privateCache.delete(key);
     return undefined;
   }
   return entry;
+}
+
+/** Keep a private result for the rest of the request; see readRetainedPrivateEntry. */
+function retainPrivateEntry<TResult>(
+  privateCache: Map<string, unknown>,
+  key: string,
+  entry: PrivateCacheEntry<TResult>,
+): void {
+  const revalidatedBeforeRetain = new Set(
+    [...entry.tags, ...getCurrentFetchSoftTags()].filter((tag) => _hasPendingRevalidatedTag([tag])),
+  );
+  privateCache.set(key, {
+    ...entry,
+    revalidatedBeforeRetain,
+  } satisfies RetainedPrivateEntry<TResult>);
 }
 
 /**
@@ -1296,7 +1322,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         if (!isDevPrivate || isDraftModeEnabled()) {
           const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
           if (execution.cacheable) {
-            privateCache.set(privateKey, {
+            retainPrivateEntry(privateCache, privateKey, {
               result: execution.result,
               serialized: execution.serialized,
               tags: execution.ctx.tags,
@@ -1307,7 +1333,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           return execution.result;
         }
         retainPrivateResult = (entry) => {
-          if (entry.serialized) privateCache.set(privateKey, entry);
+          if (entry.serialized) retainPrivateEntry(privateCache, privateKey, entry);
         };
       }
 
