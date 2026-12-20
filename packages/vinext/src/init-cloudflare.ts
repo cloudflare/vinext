@@ -2292,6 +2292,35 @@ function hasPackageRoot(config: AstObject): boolean {
   );
 }
 
+/**
+ * Whether the config leaves Vite's top-level build.outDir at dist, the directory
+ * that holds dist/server: absent, or a literal naming it. Two-stage cache warming
+ * deploys only a generated config under that directory.
+ */
+function hasDefaultBuildOutDir(config: AstObject): boolean {
+  if (hasDynamicProperties(config)) return false;
+  const build = config.properties.filter(
+    (property): property is AstProperty =>
+      property.type === "Property" && propertyName(property) === "build",
+  );
+  if (build.length === 0) return true;
+  if (build.length > 1) return false;
+  const buildObject = unwrapObject(build[0].value as ESTree.Expression);
+  if (!buildObject || hasDynamicProperties(buildObject)) return false;
+  const outDir = buildObject.properties.filter(
+    (property): property is AstProperty =>
+      property.type === "Property" && propertyName(property) === "outDir",
+  );
+  if (outDir.length === 0) return true;
+  if (outDir.length > 1) return false;
+  const value = outDir[0].value;
+  return (
+    value.type === "Literal" &&
+    typeof value.value === "string" &&
+    path.normalize(value.value).replace(/\/+$/, "") === "dist"
+  );
+}
+
 type LegacyPagesWorkerOutDirPlan =
   | { kind: "present"; dir: string }
   | { kind: "insert"; object: AstObject; index: number }
@@ -2310,6 +2339,10 @@ function planLegacyPagesWorkerOutDir(
   warmCdnCache: boolean,
 ): LegacyPagesWorkerOutDirPlan {
   if (!hasPackageRoot(config)) return { kind: "unsupported" };
+  // Two-stage cache warming only deploys a generated config under the top-level
+  // Vite build directory (resolveGeneratedWranglerArtifact), so dist/server only
+  // works for a warmed deploy while that directory stays dist.
+  if (warmCdnCache && !hasDefaultBuildOutDir(config)) return { kind: "unsupported" };
   const keys = LEGACY_PAGES_WORKER_OUT_DIR_KEYS;
   let object = config;
   for (let index = 0; index < keys.length; index++) {

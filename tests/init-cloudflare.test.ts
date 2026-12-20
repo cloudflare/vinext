@@ -1132,6 +1132,52 @@ export default {
       },
     );
 
+    it.each([
+      ["build/ with an ssr outDir of dist/server", '"build"', `"dist/server"`, false],
+      ["build/ with no ssr outDir", '"build"', undefined, false],
+      ["a dynamic build directory", "process.env.OUT_DIR", undefined, false],
+      ["dist/ with an ssr outDir of dist/server", '"./dist/"', `"dist/server"`, true],
+      ["dist/ with no ssr outDir", '"dist"', undefined, true],
+    ])(
+      "with cache warming and a top-level build outDir of %s, pins the Worker: %s",
+      (_name, buildOutDir, ssrOutDir, pinned) => {
+        // Two-stage warming rejects a generated config outside the top-level build.outDir.
+        const environments = ssrOutDir
+          ? `  environments: { ssr: { build: { outDir: ${ssrOutDir} } } },\n`
+          : "";
+        const input = `import vinext from "vinext";
+export default {
+  build: { outDir: ${buildOutDir} },
+${environments}  plugins: [vinext()],
+};
+`;
+        const warnings: string[] = [];
+        const workerOutput: { dir?: string } = {};
+        const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+          ...options,
+          cache: { ...options.cache, cdnCache: "workers-cache", warmCdnCache: true },
+          warnings,
+          workerOutput,
+        });
+
+        expectValidConfig(output);
+        expect(output.includes('viteEnvironment: { name: "ssr" }')).toBe(pinned);
+        expect(output.match(/\boutDir\s*:/g)).toHaveLength(ssrOutDir || pinned ? 2 : 1);
+        expect(workerOutput.dir).toBe(pinned ? "dist/server" : undefined);
+        expect(warnings.join("\n")).toEqual(
+          pinned ? "" : expect.stringContaining("does not build the Cloudflare Worker"),
+        );
+
+        // Without cache warming, the top-level build directory doesn't matter.
+        const unwarmedOutput: { dir?: string } = {};
+        updateViteConfigForCloudflare("vite.config.ts", input, {
+          ...options,
+          workerOutput: unwarmedOutput,
+        });
+        expect(unwarmedOutput.dir).toBe("dist/server");
+      },
+    );
+
     it("adds environments next to the plugins init adds to a one-line config", () => {
       const input = `export default { build: {} /* keep */ };
 `;
