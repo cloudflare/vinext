@@ -144,6 +144,7 @@ import { traceResponseStart } from "./response-start-tracing.js";
 import { getFrameworkLinkHeader } from "./app-response-header-provenance.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { isUnknownRecord } from "../utils/record.js";
+import { isRscErrorReported } from "./app-rsc-errors.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
 
 type AppPageParams = Record<string, string | string[]>;
@@ -1403,8 +1404,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
                   revalidationRouteHead,
                   (error) => {
                     boundaryRenderError ??= { thrownValue: error };
-                    // The fallback's own RSC error handler has reported it.
-                    reportedRevalidationErrors.add(error);
+                    // Unless the fallback's own RSC error handler skipped it,
+                    // it has reported this error.
+                    if (isRscErrorReported(error)) reportedRevalidationErrors.add(error);
                   },
                 );
                 // As on a miss, only the special error's own document is stored.
