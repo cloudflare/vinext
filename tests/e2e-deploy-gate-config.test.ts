@@ -49,6 +49,8 @@ function runPackageTypeScript(cwd: string, args: string[]) {
 describe("Next.js deploy harness: @gate config resolution after vinext init", () => {
   let fixtureDir: string;
   let restore: ReturnType<typeof runPackageTypeScript>;
+  // dist/package.json as the vinext build left it, before the restore step.
+  let builtOutPackageJson: Record<string, unknown> | undefined;
 
   beforeAll(async () => {
     fixtureDir = await createIsolatedFixture(FIXTURE_SOURCE_DIR, "vinext-deploy-gate-config-");
@@ -77,6 +79,11 @@ describe("Next.js deploy harness: @gate config resolution after vinext init", ()
       logLevel: "silent",
     });
     await builder.buildApp();
+
+    const outPackageJson = path.join(fixtureDir, "dist/package.json");
+    builtOutPackageJson = fs.existsSync(outPackageJson)
+      ? JSON.parse(fs.readFileSync(outPackageJson, "utf8"))
+      : undefined;
 
     restore = runPackageTypeScript(fixtureDir, ["restore", originalType, "dist"]);
   }, 120_000);
@@ -111,6 +118,14 @@ describe("Next.js deploy harness: @gate config resolution after vinext init", ()
     expect(read.stdout).toBe("");
   });
 
+  it('pins the ESM server output to "type": "module" once the app\'s scope isn\'t module', () => {
+    expect(restore.status, restore.stderr).toBe(0);
+    // Without this manifest Node 22+ still loads the output under a typeless
+    // package.json (syntax detection), so the import below alone can't tell.
+    const outPkg = JSON.parse(fs.readFileSync(path.join(fixtureDir, "dist/package.json"), "utf8"));
+    expect(outPkg).toEqual({ ...builtOutPackageJson, type: "module" });
+  });
+
   it("keeps the built server loadable by Node, as vinext start loads it", () => {
     expect(restore.status, restore.stderr).toBe(0);
     const entry = path.join(fixtureDir, "dist/server/index.js");
@@ -121,5 +136,6 @@ describe("Next.js deploy harness: @gate config resolution after vinext init", ()
       { cwd: fixtureDir, encoding: "utf8" },
     );
     expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("MODULE_TYPELESS_PACKAGE_JSON");
   });
 });
