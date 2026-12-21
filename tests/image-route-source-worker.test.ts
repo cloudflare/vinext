@@ -108,6 +108,16 @@ async function expectRefused(baseUrl: string, svgSource: string, htmlSource: str
   expect(await html.text()).toBe("The requested resource isn't a valid image.");
 }
 
+async function expectEmptyRefused(baseUrl: string, source: string) {
+  for (const status of [200, 204, 205]) {
+    const res = await fetch(imageUrl(baseUrl, `${source}/${status}`));
+    expect(res.status, String(status)).toBe(400);
+    expect(await res.text(), String(status)).toBe(
+      '"url" parameter is valid but internal response is invalid',
+    );
+  }
+}
+
 // fetch() adds `Cache-Control: no-cache` to a conditional request, which
 // forces a full response, so revalidate over raw HTTP like a browser does.
 function revalidate(
@@ -174,15 +184,7 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
   // Next.js' fetchInternalImage reads any 2xx source, and refuses one with no
   // body as an invalid internal response.
   it("refuses a Route Handler's empty success as an invalid internal response", async () => {
-    for (const status of [200, 204, 205]) {
-      const res = await fetch(
-        `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fempty%2F${status}&w=64&q=75`,
-      );
-      expect(res.status, String(status)).toBe(400);
-      expect(await res.text(), String(status)).toBe(
-        '"url" parameter is valid but internal response is invalid',
-      );
-    }
+    await expectEmptyRefused(baseUrl(), "/image-route-source/empty");
   });
 
   it("refuses a Route Handler's SVG and a page's HTML", async () => {
@@ -248,6 +250,12 @@ describe("/_next/image with a route-served source on the Workers runtime (Pages 
       expect(res.status, method).toBe(400);
       await res.arrayBuffer();
     }
+  });
+
+  // Next.js' fetchInternalImage reads any 2xx source, and refuses one with no
+  // body as an invalid internal response.
+  it("refuses an API route's empty success as an invalid internal response", async () => {
+    await expectEmptyRefused(baseUrl(), "/api/image-route-source/empty");
   });
 
   it("refuses an API route's SVG and a page's HTML", async () => {

@@ -17,6 +17,7 @@ import {
   handleConfiguredImageOptimization,
   isImageOptimizationPath,
   isImageSourceBodyStatus,
+  isRouteImageSourceStatus,
   routeResponseImageSource,
 } from "./image-optimization.js";
 import type { ImageConfig } from "./image-optimization.js";
@@ -1011,7 +1012,9 @@ async function handleRequestImpl(
         },
       });
       if (sourceResult.type !== "response") return null;
-      if (isImageSourceBodyStatus(sourceResult.response.status) && sourceAsset === null) {
+      // What an API route or page sends with any 2xx is the source, and an
+      // empty one is refused as an invalid internal response, as Next.js does.
+      if (isRouteImageSourceStatus(sourceResult.response.status) && sourceAsset === null) {
         return routeResponseImageSource(sourceResult.response);
       }
       await sourceResult.response.body?.cancel().catch(() => {});

@@ -3206,7 +3206,9 @@ async function createPagesRouterRequestHandler(
           },
         );
         if (result.type !== "response") return null;
-        if (isImageSourceBodyStatus(result.response.status) && source === null) {
+        // What an API route or page sends with any 2xx is the source, and an
+        // empty one is refused as an invalid internal response, as Next.js does.
+        if (isRouteImageSourceStatus(result.response.status) && source === null) {
           return { kind: "route", response: result.response };
         }
         cancelResponseBody(result.response);
