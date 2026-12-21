@@ -162,7 +162,6 @@ import {
   readHistoryStateActiveSlotPaths,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalSourcePaths,
-  resolveActiveSlotPaths,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
   type AppNavigationPayloadOrigin,
@@ -1705,11 +1704,22 @@ function BrowserRoot({
     }
 
     historyController.writeHydratedHistoryMetadata({
-      activeSlotPaths: resolveActiveSlotPaths(treeState.slotBindings),
+      // A child's layout effect can have written a shallow entry before this
+      // one runs, while no router state was attached to resolve its slots.
+      activeSlotPaths: resolveCurrentlyShownActiveSlotPaths({
+        navigationSnapshot: treeState.navigationSnapshot,
+        slotBindings: treeState.slotBindings,
+      }),
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
-  }, [treeState.bfcacheIds, treeState.previousNextUrl, treeState.renderId, treeState.slotBindings]);
+  }, [
+    treeState.bfcacheIds,
+    treeState.navigationSnapshot,
+    treeState.previousNextUrl,
+    treeState.renderId,
+    treeState.slotBindings,
+  ]);
 
   const routeTree = createElement(
     RedirectBoundary,
@@ -3578,14 +3588,21 @@ function bootstrapHydration(
     // From the visible state, which keeps the URL its page was committed at:
     // the paths the current entry recorded can no longer tell the page's slots
     // from one an earlier page left at the same URL.
-    resolveShallowHistoryActiveSlotPaths: (href) =>
-      hasBrowserRouterState()
-        ? resolveShownActiveSlotPaths(
-            getBrowserRouterState(),
-            new URL(href, window.location.href),
-            __basePath,
-          )
-        : null,
+    // The write discards a navigation that hasn't begun committing and keeps
+    // the committed tree (discardPendingNavigation below), so its entry records
+    // that tree's slots, never those of a destination still rendering.
+    resolveShallowHistoryActiveSlotPaths: (href) => {
+      if (!hasBrowserRouterState()) return null;
+      const copiedState =
+        (browserNavigationController.wouldDiscardPendingNavigation()
+          ? historyController.readCurrentTreeSnapshot()
+          : null) ?? getBrowserRouterState();
+      return resolveShownActiveSlotPaths(
+        copiedState,
+        new URL(href, window.location.href),
+        __basePath,
+      );
+    },
   });
 
   // Note: This popstate handler runs for App Router (RSC navigation available).

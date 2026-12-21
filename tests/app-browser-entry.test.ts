@@ -4907,6 +4907,7 @@ describe("app browser navigation controller", () => {
     const commitEffect = createCommitEffectMock();
 
     try {
+      expect(controller.wouldDiscardPendingNavigation()).toBe(false);
       expect(controller.discardPendingNavigation(visibleState)).toBe(false);
 
       const scrollIntent = beginAppRouterScrollIntent("#section");
@@ -4936,6 +4937,10 @@ describe("app browser navigation controller", () => {
       expect(stateRef.current).not.toBe(visibleState);
       expect(getPendingAppRouterScrollIntent()?.id).toBe(scrollIntent.id);
 
+      // The router state already holds the destination's render, which never
+      // commits: a raw history write in this window must record the visible
+      // tree's slots, which is what it keeps.
+      expect(controller.wouldDiscardPendingNavigation()).toBe(true);
       expect(controller.discardPendingNavigation(visibleState)).toBe(true);
       await expect(renderPromise).resolves.toBe("no-commit");
       expect(controller.isCurrentNavigation(navId)).toBe(false);
@@ -4954,6 +4959,7 @@ describe("app browser navigation controller", () => {
       expect(isLatestAppRouterScrollIntent(scrollIntent)).toBe(false);
 
       expect(controller.discardPendingNavigation(visibleState)).toBe(false);
+      expect(controller.wouldDiscardPendingNavigation()).toBe(false);
     } finally {
       clearAppRouterScrollIntent();
       detach();
@@ -5025,6 +5031,9 @@ describe("app browser navigation controller", () => {
         const navId = controller.beginNavigation();
         await commitShell(navId);
 
+        // The write keeps the navigation, so its entry records the navigation's
+        // tree, not the one before it.
+        expect(controller.wouldDiscardPendingNavigation()).toBe(false);
         expect(controller.discardPendingNavigation(stateRef())).toBe(false);
         expect(controller.isCurrentNavigation(navId)).toBe(true);
         expect(commitClientNavigationState).not.toHaveBeenCalled();
