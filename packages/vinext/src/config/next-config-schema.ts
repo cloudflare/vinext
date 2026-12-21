@@ -438,11 +438,37 @@ function isFatalIssue(issue: UnrecognizedKeysIssue, message: string): boolean {
 const MOVED_EXPERIMENTAL_KEYS = ["turbopackGenerateComponentChunks", "turbopackChunkingHeuristics"];
 
 function throwsBeforeValidation(config: Record<string, unknown>): boolean {
+  // `userConfig.experimental?.<key>`: any non-nullish value, functions included.
   const experimental = config.experimental;
-  if (typeof experimental !== "object" || experimental === null) return false;
+  if (experimental == null) return false;
   return MOVED_EXPERIMENTAL_KEYS.some(
     (key) => (experimental as Record<string, unknown>)[key] !== undefined,
   );
+}
+
+/**
+ * Port of Next.js's cloneObject (packages/next/src/server/lib/clone-object.ts),
+ * which loadConfig applies before validating: plain objects and arrays are
+ * copied (own data properties by assignment, so they become enumerable;
+ * accessors as they are), a RegExp is recreated without extra properties, and
+ * functions and class instances are kept as they are.
+ */
+function cloneObject(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+  if (Array.isArray(value)) return value.map(cloneObject);
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const result = Object.create(proto) as Record<PropertyKey, unknown>;
+  for (const key of Reflect.ownKeys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor && (descriptor.get || descriptor.set)) {
+      Object.defineProperty(result, key, descriptor);
+    } else {
+      result[key] = cloneObject((value as Record<PropertyKey, unknown>)[key]);
+    }
+  }
+  return result;
 }
 
 /**
@@ -453,9 +479,10 @@ export function formatUnrecognizedNextConfigKeysWarning(
   config: unknown,
   configFileName: string,
 ): string | null {
-  if (!isZodObject(config) || throwsBeforeValidation(config)) return null;
+  const userConfig = cloneObject(config);
+  if (!isZodObject(userConfig) || throwsBeforeValidation(userConfig)) return null;
   const issues: UnrecognizedKeysIssue[] = [];
-  collectUnrecognizedKeys(config, NEXT_CONFIG_SCHEMA, [], issues);
+  collectUnrecognizedKeys(userConfig, NEXT_CONFIG_SCHEMA, [], issues);
 
   const warnings: string[] = [];
   for (const issue of issues) {

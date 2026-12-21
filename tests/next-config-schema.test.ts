@@ -146,7 +146,7 @@ describe("formatUnrecognizedNextConfigKeysWarning", () => {
 
   it("checks keys only of values zod parses as objects", () => {
     // zod reports a type issue, not unrecognized keys, for a Date, Map, Set or
-    // promise, and checks the keys of class instances and RegExps.
+    // promise, and checks the keys of class instances.
     const withTypo = <T extends object>(value: T) => Object.assign(value, { typo: true });
     for (const compiler of [
       withTypo(new Date()),
@@ -156,12 +156,43 @@ describe("formatUnrecognizedNextConfigKeysWarning", () => {
     ]) {
       expect(formatUnrecognizedNextConfigKeysWarning({ compiler }, "next.config.js")).toBeNull();
     }
+    class CompilerOptions {
+      typo = true;
+    }
     expect(
-      formatUnrecognizedNextConfigKeysWarning({ compiler: withTypo(/x/) }, "next.config.js"),
+      formatUnrecognizedNextConfigKeysWarning(
+        { compiler: new CompilerOptions() },
+        "next.config.js",
+      ),
     ).toBe(expectedWarning([`Unrecognized key(s) in object: 'typo' at "compiler"`]));
     expect(formatUnrecognizedNextConfigKeysWarning(withTypo(new Date()), "next.config.js")).toBe(
       null,
     );
+  });
+
+  it("checks the config as Next.js's cloneObject copies it", () => {
+    // loadConfig validates cloneObject(loadedConfig): a RegExp is recreated
+    // without extra properties, and a plain object's non-enumerable data
+    // properties are copied by assignment, so zod sees them.
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        { compiler: Object.assign(/x/, { typo: true }) },
+        "next.config.js",
+      ),
+    ).toBeNull();
+    const config = { basePath: "/docs" };
+    Object.defineProperty(config, "hiddenTypo", { value: true, enumerable: false });
+    expect(formatUnrecognizedNextConfigKeysWarning(config, "next.config.js")).toBe(
+      expectedWarning(["Unrecognized key(s) in object: 'hiddenTypo'"]),
+    );
+  });
+
+  it("stays silent when a callable experimental carries a moved key", () => {
+    // `userConfig.experimental?.<key>` reads it from any non-nullish value.
+    const experimental = Object.assign(() => {}, { turbopackChunkingHeuristics: {} });
+    expect(
+      formatUnrecognizedNextConfigKeysWarning({ badKey: true, experimental }, "next.config.js"),
+    ).toBeNull();
   });
 
   it("counts inherited enumerable keys, as zod's for...in does", () => {
