@@ -219,6 +219,16 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(ruleBody(css, ".dir7-layered")).toMatch(/color\s*:\s*olive/);
   });
 
+  it("gives a stylesheet that only imports others its own file as the source", async () => {
+    // styles/root/via-import-only.css imports styles/dir4/only-imports.css,
+    // which holds only an @import of styles/dir1/imported.css. dir4's plugin
+    // appends one rule recording the file of the root it gets.
+    const css = await fetchCss(baseUrl, "styles/root/via-import-only.css");
+    expect(countOf(css, ".dir4-appended")).toBe(1);
+    expect(ruleBody(css, ".dir4-appended")).toMatch(/--from:\s*"only-imports\.css"/);
+    expect(ruleBody(css, ".dir1-imported")).toMatch(/color\s*:\s*(blue|#00f)/);
+  });
+
   it("loads a TypeScript config that Node can't run natively", async () => {
     const css = await fetchCss(baseUrl, "styles/dir3/style01.module.css");
     expect(css).toMatch(/color\s*:\s*orange/);
@@ -307,7 +317,7 @@ const config = await resolveConfig(
     root,
     configFile: false,
     logLevel: "silent",
-    css: { postcss: resolvePerFilePostcssConfig(root, true, []) },
+    css: { postcss: resolvePerFilePostcssConfig(root, true, []).config },
   },
   "serve",
 );
@@ -329,29 +339,30 @@ console.log("css:" + JSON.stringify({ dir3: await compile("dir3"), dir5: await c
 
   it("lets a TypeScript config's plugin import a module when PostCSS runs it", async () => {
     // styles/dir8's `.mts` config, which Node can run, imports `./helper.ts`
-    // from its plugin's `Once` hook, after the config has loaded.
+    // from its plugin's `Once` hook, after the config has loaded. `close()`
+    // closes the runner it loaded through; the config loads again after it.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
 import { preprocessCSS, resolveConfig } from "vite";
 import { resolvePerFilePostcssConfig } from ${JSON.stringify(pathToFileURL(distPostcss).href)};
 const root = ${JSON.stringify(fixture)};
+const perFile = resolvePerFilePostcssConfig(root, true, []);
 const config = await resolveConfig(
-  {
-    root,
-    configFile: false,
-    logLevel: "silent",
-    css: { postcss: resolvePerFilePostcssConfig(root, true, []) },
-  },
+  { root, configFile: false, logLevel: "silent", css: { postcss: perFile.config } },
   "serve",
 );
-let css;
-try {
-  css = (await preprocessCSS(".x { color: red; }", path.join(root, "styles/dir8/x.css"), config)).code;
-} catch (error) {
-  css = String(error?.message ?? error);
-}
-console.log("css:" + JSON.stringify(css));
+const compile = async () => {
+  try {
+    return (await preprocessCSS(".x { color: red; }", path.join(root, "styles/dir8/x.css"), config)).code;
+  } catch (error) {
+    return String(error?.message ?? error);
+  }
+};
+const first = await compile();
+await perFile.close();
+const afterClose = await compile();
+console.log("css:" + JSON.stringify({ first, afterClose, loads: globalThis.__dir8PostcssConfigLoads }));
 `;
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -360,7 +371,10 @@ console.log("css:" + JSON.stringify(css));
     );
     const line = stdout.split("\n").find((candidate) => candidate.startsWith("css:"));
     expect(line, stdout).toBeDefined();
-    expect(JSON.parse(line!.slice("css:".length))).toMatch(/color\s*:\s*navy/);
+    const { first, afterClose, loads } = JSON.parse(line!.slice("css:".length));
+    expect(first).toMatch(/color\s*:\s*navy/);
+    expect(afterClose).toMatch(/color\s*:\s*navy/);
+    expect(loads).toBe(2);
   }, 60_000);
 
   it("runs a TypeScript config that throws once, and reports its error", async () => {
@@ -377,7 +391,7 @@ const config = await resolveConfig(
     root,
     configFile: false,
     logLevel: "silent",
-    css: { postcss: resolvePerFilePostcssConfig(root, true, []) },
+    css: { postcss: resolvePerFilePostcssConfig(root, true, []).config },
   },
   "serve",
 );
@@ -440,7 +454,7 @@ describe("default mode: root PostCSS config Vite doesn't search for", () => {
         root,
         configFile: false,
         logLevel: "silent",
-        css: { postcss: resolvePerFilePostcssConfig(root, false, []) as PostcssOption },
+        css: { postcss: resolvePerFilePostcssConfig(root, false, [])?.config as PostcssOption },
       },
       "serve",
     );

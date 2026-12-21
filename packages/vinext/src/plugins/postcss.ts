@@ -295,17 +295,21 @@ const POSTCSS_CONFIG_CONTEXT = { env: "development" };
  * need explicit extensions. So TypeScript configs are loaded only through
  * Vite's module runner, as vinext loads `next.config.ts`, with CommonJS interop
  * for `module.exports` and `require`. The runner stays open, because the
- * config's plugins may import modules through it while PostCSS runs them.
- * JavaScript configs load natively.
+ * config's plugins may import modules through it while PostCSS runs them;
+ * `onRunnerKeptOpen` gets the function that closes it. JavaScript configs load
+ * natively.
  */
-async function importPostcssConfigValue(configPath: string): Promise<unknown> {
+async function importPostcssConfigValue(
+  configPath: string,
+  onRunnerKeptOpen: (close: () => Promise<void>) => void,
+): Promise<unknown> {
   if (/\.[cm]?ts$/.test(configPath)) {
     return importConfigValueThroughRunner(configPath, {
       root: path.dirname(configPath),
       virtualId: "virtual:vinext-resolved-postcss-config",
       callArgs: JSON.stringify(POSTCSS_CONFIG_CONTEXT),
       injectCjsGlobals: true,
-      keepRunnerOpen: true,
+      onRunnerKeptOpen,
     });
   }
   const config = await importExportWithCommonJsFallback(configPath);
@@ -324,10 +328,13 @@ async function importPostcssConfigValue(configPath: string): Promise<unknown> {
  * file's directory. Falsy array entries are skipped, as postcss-load-config
  * does, rather than failing the build.
  */
-async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[] | null> {
+async function loadPostcssConfigPlugins(
+  configPath: string,
+  onRunnerKeptOpen: (close: () => Promise<void>) => void,
+): Promise<unknown[] | null> {
   const config: unknown = isDataPostcssConfig(configPath)
     ? readDataPostcssConfig(configPath)
-    : await importPostcssConfigValue(configPath);
+    : await importPostcssConfigValue(configPath, onRunnerKeptOpen);
   if (config === UNSUPPORTED_CONFIG) return null;
   if (config === undefined) {
     throw new Error(
@@ -390,6 +397,7 @@ type PostcssHelpers = {
     ): PromiseLike<{ messages: unknown[] }>;
   }) & {
     root(defaults?: { source?: PostcssSource }): PostcssContainer;
+    parse(css: string, options: { from: string }): PostcssContainer;
     comment(defaults: { text: string; raws?: Record<string, string> }): PostcssNode;
   };
 };
@@ -474,14 +482,16 @@ type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
  *   packages), which count as app code.
  *
  * When the project has a root config Vite finds and the flag is off, every
- * stylesheet uses that config, so Vite keeps loading it. Otherwise the returned plugin
- * runs the selected config's plugins on each stylesheet.
+ * stylesheet uses that config, so Vite keeps loading it. Otherwise the returned
+ * `config`'s plugin runs the selected config's plugins on each stylesheet.
+ * `close` closes the module runners TypeScript configs were loaded through,
+ * once no more CSS is compiled with `config`; configs load again after it.
  */
 export function resolvePerFilePostcssConfig(
   projectRoot: string,
   localFirst: boolean,
   transpiledPackages: readonly string[],
-): { plugins: unknown[] } | undefined {
+): { config: { plugins: unknown[] }; close: () => Promise<void> } | undefined {
   const stopDir = toSlash(searchForWorkspaceRoot(projectRoot));
   // Search as widely as Vite does, so a config Vite would load is never dropped.
   const projectConfig = findPostcssConfig(projectRoot, stopDir, { packageJsonInParents: true });
@@ -494,10 +504,17 @@ export function resolvePerFilePostcssConfig(
   }
 
   const loaded = new Map<string, Promise<unknown[] | null>>();
+  const runnerClosers: Array<() => Promise<void>> = [];
+  const close = async () => {
+    loaded.clear();
+    await Promise.all(runnerClosers.splice(0).map((closeRunner) => closeRunner()));
+  };
   const load = (configPath: string) => {
     let plugins = loaded.get(configPath);
     if (!plugins) {
-      plugins = loadPostcssConfigPlugins(configPath).then((result) => {
+      plugins = loadPostcssConfigPlugins(configPath, (closeRunner) => {
+        runnerClosers.push(closeRunner);
+      }).then((result) => {
         if (!result) {
           console.warn(
             `[vinext] PostCSS config ${configPath} is ignored: vinext reads per-directory ` +
@@ -531,7 +548,7 @@ export function resolvePerFilePostcssConfig(
     return null;
   }
 
-  return {
+  const config = {
     plugins: [
       {
         postcssPlugin: "vinext:postcss-config",
@@ -703,11 +720,13 @@ export function resolvePerFilePostcssConfig(
             // Each unit is processed as its own file, as Turbopack does: its
             // root has that file's source, and `from` and `to` are that file.
             const own = unit.file === file;
+            // A stylesheet that only imports others has only placeholders,
+            // which have no source: it gets an empty one of its own file.
             const source = own
               ? root.source
-              : (unit.contents?.source ?? {
-                  input: unit.nodes.find((node) => node.source?.input)?.source?.input,
-                });
+              : (unit.contents?.source ??
+                unit.nodes.find((node) => node.source?.input)?.source ??
+                postcss.parse("", { from: unit.file }).source);
             const part = postcss.root({ source });
             part.append(unit.nodes);
             await transform(
@@ -775,4 +794,5 @@ export function resolvePerFilePostcssConfig(
       },
     ],
   };
+  return { config, close };
 }

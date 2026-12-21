@@ -1,5 +1,8 @@
 // A TypeScript config Node can run, whose plugin imports a TypeScript module
-// only when PostCSS runs it.
+// only when PostCSS runs it. It counts how many times it loads.
+const state: { __dir8PostcssConfigLoads?: number } = globalThis;
+state.__dir8PostcssConfigLoads = (state.__dir8PostcssConfigLoads ?? 0) + 1;
+
 export default {
   plugins: [
     {

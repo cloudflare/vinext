@@ -1314,8 +1314,11 @@ export async function importConfigValueThroughRunner(
     alias?: Record<string, string>;
     tsconfigPaths?: boolean;
     injectCjsGlobals: boolean;
-    /** Keep the runner open after the import, for modules imported later. */
-    keepRunnerOpen?: boolean;
+    /**
+     * Keep the runner open after the import, for modules imported later, and
+     * hand over the function that closes it.
+     */
+    onRunnerKeptOpen?: (close: () => Promise<void>) => void;
   },
 ): Promise<unknown> {
   // Symlink-resolved config path, used by the `commonjs()` filter below to
@@ -1406,15 +1409,17 @@ export async function importConfigValueThroughRunner(
       }),
     ],
   };
-  if (!options.keepRunnerOpen) {
+  if (!options.onRunnerKeptOpen) {
     const { runnerImport } = await import("vite");
     const { module: mod } = await runnerImport<{ default: unknown }>(virtualConfigId, inlineConfig);
     return mod.default;
   }
   // `runnerImport` closes its runner once the import settles. This is its
   // environment, left open: functions the config returns may import modules
-  // through the runner later.
+  // through the runner later. Its conditions are `runnerImport`'s, which adds
+  // `module-sync` where Node matches it (where `require()` loads ES modules).
   const { createRunnableDevEnvironment, mergeConfig, resolveConfig } = await import("vite");
+  const conditions = ["node", ...(process.features.require_module ? ["module-sync"] : [])];
   const environment = createRunnableDevEnvironment(
     "inline",
     await resolveConfig(
@@ -1425,7 +1430,7 @@ export async function importConfigValueThroughRunner(
           inline: {
             consumer: "server",
             dev: { moduleRunnerTransform: true },
-            resolve: { external: true, mainFields: [], conditions: ["node"] },
+            resolve: { external: true, mainFields: [], conditions },
           },
         },
       }),
@@ -1434,13 +1439,15 @@ export async function importConfigValueThroughRunner(
     { runnerOptions: { hmr: { logger: false } }, hot: false },
   );
   await environment.init();
+  let mod: { default: unknown };
   try {
-    const mod: { default: unknown } = await environment.runner.import(virtualConfigId);
-    return mod.default;
+    mod = await environment.runner.import(virtualConfigId);
   } catch (error) {
     await environment.close();
     throw error;
   }
+  options.onRunnerKeptOpen(() => environment.close());
+  return mod.default;
 }
 
 /**

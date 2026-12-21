@@ -2472,6 +2472,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // and waits for an in-flight write. A restart creates the new server before
   // closing the old one, so a single plugin-level slot would mix them up.
   const stopDevRouteTypeGeneration = new WeakMap<object, () => Promise<void>>();
+  // Closes the module runners a dev server's TypeScript PostCSS configs were
+  // loaded through, when the server closes. Keyed by its resolved config, for
+  // the same reason. The config hook leaves it pending until configResolved.
+  const closePostcssConfigRunners = new WeakMap<ResolvedConfig, () => Promise<void>>();
+  let pendingPostcssConfigRunnersClose: (() => Promise<void>) | undefined;
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -4648,12 +4653,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // directory's config when the root has none. With
         // `experimental.useLightningcss`, Vite compiles CSS with Lightning CSS
         // and runs no PostCSS config at all, the root's included.
+        pendingPostcssConfigRunnersClose = undefined;
         if (!config.css?.postcss && !nextConfig.useLightningcss) {
-          postcssOverride = resolvePerFilePostcssConfig(
+          const perFilePostcss = resolvePerFilePostcssConfig(
             root,
             nextConfig.turbopackLocalPostcssConfig,
             nextConfig.turbopackTranspilePackages,
           );
+          postcssOverride = perFilePostcss?.config;
+          pendingPostcssConfigRunnersClose = perFilePostcss?.close;
         }
         if (!postcssOverride && (!config.css?.postcss || typeof config.css.postcss === "string")) {
           postcssOverride = await resolvePostcssStringPlugins(root);
@@ -5921,6 +5929,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
 
       async configResolved(config) {
+        if (pendingPostcssConfigRunnersClose) {
+          closePostcssConfigRunners.set(config, pendingPostcssConfigRunnersClose);
+          pendingPostcssConfigRunnersClose = undefined;
+        }
         rscResolveConditions = config.environments.rsc?.resolve.conditions ?? [];
         // Config-loaded plugins claim only after Vite identifies the loaded
         // file. An unused vinext() or a nested server with its own bundled
@@ -9369,6 +9381,9 @@ export const loadServerActionClient = ${
       // Vite runs closeBundle for each dev environment on server.close().
       async closeBundle() {
         await stopDevRouteTypeGeneration.get(this.environment)?.();
+        if (this.environment?.mode === "dev") {
+          await closePostcssConfigRunners.get(this.environment.getTopLevelConfig())?.();
+        }
       },
     },
     createAppSegmentConfigPlugin("pre"),
