@@ -15,6 +15,7 @@ import {
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
+import { EMPTY_ALIAS_MODULE_ID } from "../packages/vinext/src/plugins/resolve-alias-false.js";
 import {
   PHASE_PRODUCTION_BUILD,
   PHASE_DEVELOPMENT_SERVER,
@@ -1926,6 +1927,48 @@ module.exports = function withManifest(config = {}) {
     const config = await resolveNextConfig(rawConfig, tmpDir);
 
     expect(config.aliases["preact/compat"]).toBe("react");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+  // A `false` alias resolves the specifier to an empty module (Turbopack
+  // `ImportMapping::Empty`). tests/resolve-alias-false.test.ts covers the imports.
+  it("maps turbopack aliases set to false to the empty alias module", async () => {
+    tmpDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.mjs"),
+      `export default {
+        experimental: { turbo: { resolveAlias: { "legacy-lib": false } } },
+        turbopack: { resolveAlias: { "some-lib": false, "other-lib": "./other.ts" } }
+      };`,
+    );
+
+    const rawConfig = await loadNextConfig(tmpDir);
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_MODULE_ID);
+    expect(config.aliases["legacy-lib"]).toBe(EMPTY_ALIAS_MODULE_ID);
+    expect(config.aliases["other-lib"]).toBe(canonical(tmpDir, "other.ts"));
+  });
+
+  it("maps webpack aliases set to false to the empty alias module", async () => {
+    tmpDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.js"),
+      `module.exports = {
+        webpack(config) {
+          config.resolve = config.resolve || {};
+          config.resolve.alias = config.resolve.alias || {};
+          config.resolve.alias["some-lib"] = false;
+          return config;
+        }
+      };`,
+    );
+
+    const rawConfig = await loadNextConfig(tmpDir);
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_MODULE_ID);
   });
 
   it("does not attribute turbopack aliases to webpack support warnings", async () => {

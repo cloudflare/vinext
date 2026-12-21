@@ -1,0 +1,16 @@
+// Ported from Next.js: test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+// Alias a non-existent module to `false` to resolve it as an empty module.
+const aliases = {
+  "some-lib": false,
+};
+
+export default {
+  turbopack: {
+    resolveAlias: aliases,
+  },
+  webpack(config) {
+    Object.assign(config.resolve.alias, aliases);
+    return config;
+  },
+};

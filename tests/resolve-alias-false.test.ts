@@ -1,0 +1,171 @@
+// Ported from Next.js: test/e2e/app-dir/turbopack-resolve-alias-false/turbopack-resolve-alias-false.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/turbopack-resolve-alias-false/turbopack-resolve-alias-false.test.ts
+//
+// Aliasing a module to `false` in `turbopack.resolveAlias` (or webpack
+// `resolve.alias`) resolves every import of it to an empty module. The fixture
+// aliases `some-lib`, which is not installed, to `false`. Expectations follow
+// Turbopack (the parity target): namespace `{}`, named `undefined`, default
+// `undefined`, dynamic `import()` `{}`, `require()` `{}`. The upstream test
+// covers route handlers; `/api/reexport` adds re-exports, and `/client` the
+// same imports in a client component.
+
+import fs from "node:fs/promises";
+import type { Server } from "node:http";
+import path from "node:path";
+import type { ViteDevServer } from "vite-plus";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { buildAppFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-resolve-alias-false");
+
+const CLIENT_VALUES = {
+  namespaceImport: {},
+  namedImportIsUndefined: true,
+  defaultImportIsUndefined: true,
+};
+
+const REEXPORT_VALUES = {
+  namespaceExport: {},
+  namedExportIsUndefined: true,
+  defaultExportIsUndefined: true,
+};
+
+async function getJson(baseUrl: string, pathname: string): Promise<Record<string, unknown>> {
+  const res = await fetch(`${baseUrl}${pathname}`);
+  const body = await res.text();
+  expect(res.status, body.slice(0, 500)).toBe(200);
+  return JSON.parse(body) as Record<string, unknown>;
+}
+
+/** The values the `/client` client component rendered during SSR. */
+async function getClientValues(baseUrl: string): Promise<unknown> {
+  const { res, html } = await fetchHtml(baseUrl, "/client");
+  expect(res.status, html.slice(0, 500)).toBe(200);
+  const rendered = /<pre id="client-values">([^<]*)<\/pre>/.exec(html)?.[1];
+  expect(rendered).toBeDefined();
+  return JSON.parse((rendered ?? "").replaceAll("&quot;", '"'));
+}
+
+describe("resolve-alias-false (dev)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appRouter: true }));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  describe("ESM static imports", () => {
+    it("resolves namespace import (import * as ns) to {}", async () => {
+      const response = await getJson(baseUrl, "/api/esm");
+      expect(response.namespaceImport).toEqual({});
+    });
+
+    it("resolves named import (import { foo }) to undefined", async () => {
+      const response = await getJson(baseUrl, "/api/esm");
+      expect(response.namedImportIsUndefined).toBe(true);
+    });
+
+    it("uses Turbopack default import interop", async () => {
+      const response = await getJson(baseUrl, "/api/esm");
+      expect(response.defaultImportIsUndefined).toBe(true);
+    });
+  });
+
+  describe("dynamic import()", () => {
+    it("uses Turbopack dynamic import interop", async () => {
+      const response = await getJson(baseUrl, "/api/dynamic");
+      expect(response.dynamicImport).toEqual({});
+    });
+  });
+
+  describe("CommonJS require()", () => {
+    it("resolves require() to {}", async () => {
+      const response = await getJson(baseUrl, "/api/cjs");
+      expect(response.required).toEqual({});
+    });
+  });
+
+  describe("re-exports", () => {
+    it("re-exports named bindings as undefined and the namespace as {}", async () => {
+      expect(await getJson(baseUrl, "/api/reexport")).toEqual(REEXPORT_VALUES);
+    });
+  });
+
+  describe("client component", () => {
+    it("server-renders the empty module's values", async () => {
+      expect(await getClientValues(baseUrl)).toEqual(CLIENT_VALUES);
+    });
+
+    it("serves the browser no named or default import of the empty module", async () => {
+      // The browser links ES modules natively: a named or default import of an
+      // export the empty module lacks would be a SyntaxError there.
+      const result = await server.environments.client.transformRequest("/app/client/values.tsx");
+      const code = result?.code ?? "";
+      const emptyModuleImports = code
+        .split("\n")
+        .filter((line) => line.startsWith("import ") && line.includes("vinext:empty-alias-module"));
+      expect(emptyModuleImports).toHaveLength(3);
+      for (const line of emptyModuleImports) {
+        expect(line).toMatch(/^import (?:\* as namespaceImport from )?"[^"]+";/);
+      }
+    });
+  });
+});
+
+describe("resolve-alias-false (production)", () => {
+  let outDir: string | undefined;
+  let server: Server | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    // The build fails to resolve "some-lib" unless the `false` alias applies
+    // in every environment (RSC, SSR and client).
+    const rscBundle = await buildAppFixture(FIXTURE_DIR);
+    outDir = path.dirname(path.dirname(rscBundle));
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    ({ server } = await startProdServer({
+      port: 0,
+      host: "127.0.0.1",
+      outDir,
+      noCompression: true,
+      silent: true,
+    }));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    baseUrl = `http://127.0.0.1:${port}`;
+  }, 180_000);
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    if (outDir) await fs.rm(outDir, { recursive: true, force: true });
+  });
+
+  it("resolves ESM static imports like Turbopack", async () => {
+    const response = await getJson(baseUrl, "/api/esm");
+    expect(response.namespaceImport).toEqual({});
+    expect(response.namedImportIsUndefined).toBe(true);
+    expect(response.defaultImportIsUndefined).toBe(true);
+  });
+
+  it("resolves dynamic import() to {}", async () => {
+    const response = await getJson(baseUrl, "/api/dynamic");
+    expect(response.dynamicImport).toEqual({});
+  });
+
+  it("resolves require() to {}", async () => {
+    const response = await getJson(baseUrl, "/api/cjs");
+    expect(response.required).toEqual({});
+  });
+
+  it("re-exports named bindings as undefined and the namespace as {}", async () => {
+    expect(await getJson(baseUrl, "/api/reexport")).toEqual(REEXPORT_VALUES);
+  });
+
+  it("server-renders the empty module's values in a client component", async () => {
+    expect(await getClientValues(baseUrl)).toEqual(CLIENT_VALUES);
+  });
+});

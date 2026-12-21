@@ -21,6 +21,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
+import { EMPTY_ALIAS_MODULE_ID } from "../plugins/resolve-alias-false.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
@@ -647,7 +648,10 @@ export type ResolvedNextConfig = {
   mdx: MdxOptions | null;
   /** next-intl's message catalog loader rule from `createNextIntlPlugin`. */
   nextIntlCatalogLoader: NextIntlCatalogLoader | null;
-  /** Explicit module aliases preserved from wrapped next.config plugins. */
+  /**
+   * Explicit module aliases preserved from wrapped next.config plugins. An
+   * alias set to `false` maps to `EMPTY_ALIAS_MODULE_ID`.
+   */
   aliases: Record<string, string>;
   /** Extra allowed origins for dev server access (from allowedDevOrigins). */
   allowedDevOrigins: string[];
@@ -2754,6 +2758,12 @@ function normalizeAliasEntries(
 
   const normalized: Record<string, string> = {};
   for (const [key, value] of Object.entries(aliases)) {
+    // `false` resolves every import of the specifier to an empty module
+    // (Turbopack `ImportMapping::Empty`, webpack `resolve.alias` `false`).
+    if (value === false) {
+      normalized[key] = EMPTY_ALIAS_MODULE_ID;
+      continue;
+    }
     if (typeof value !== "string") continue;
     if (path.isAbsolute(value)) {
       normalized[key] = value;
