@@ -3397,6 +3397,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     }),
   });
 
+  // A PostCSS config only vinext's CommonJS fallback loads, which then failed,
+  // with the search path it was found from. Reported once the final config
+  // shows Vite would load that config.
+  let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
+
   const plugins: PluginOption[] = [
     buildLifecyclePlugins[0],
     {
@@ -3410,28 +3415,46 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // CommonJS file that "type": "module" makes Node load as ESM).
       //
       // Vite decides from the final merged config whether it loads the
-      // PostCSS config and from where, so this runs after every other config
-      // hook: it skips an inline css.postcss object, searches from a string
+      // PostCSS config and from where, so this runs as late as a config hook
+      // can: it skips an inline css.postcss object, searches from a string
       // css.postcss, and skips lightningcss as the CSS transformer
       // (vinext's `experimental.useLightningcss`, the user's or another
-      // plugin's), since Vite never loads the PostCSS config then.
+      // plugin's), since Vite never loads the PostCSS config then. A plugin
+      // after this one may still change them in its own post-ordered config
+      // hook, so a failure to load the config is only reported from the
+      // resolved config, when Vite would still load it.
       name: "vinext:postcss-config",
       enforce: "post",
       config: {
         order: "post",
         async handler(config) {
+          postcssConfigFailure = undefined;
           if (config.css?.transformer === "lightningcss") return;
           const userPostcss = config.css?.postcss;
           // Like Vite, any string is a search path, even an empty one.
           const searchPath = typeof userPostcss === "string" ? userPostcss : undefined;
           if (userPostcss != null && searchPath === undefined) return;
           // oxlint-disable-next-line typescript/no-explicit-any
-          const postcssOverride: { plugins: any[] } | undefined = await resolvePostcssStringPlugins(
-            root,
-            searchPath,
-          );
+          let postcssOverride: { plugins: any[] } | undefined;
+          try {
+            postcssOverride = await resolvePostcssStringPlugins(root, searchPath);
+          } catch (error) {
+            postcssConfigFailure = { error, searchPath };
+            return;
+          }
           return postcssOverride ? { css: { postcss: postcssOverride } } : undefined;
         },
+      },
+      configResolved(config) {
+        const failure = postcssConfigFailure;
+        postcssConfigFailure = undefined;
+        if (!failure || config.css.transformer === "lightningcss") return;
+        // Vite loads the config file from the same search path, which only
+        // vinext's fallback can load: report why it failed there.
+        const postcss: unknown = config.css.postcss;
+        const searchPath = typeof postcss === "string" ? postcss : undefined;
+        if (postcss != null && searchPath === undefined) return;
+        if (searchPath === failure.searchPath) throw failure.error;
       },
     },
     {

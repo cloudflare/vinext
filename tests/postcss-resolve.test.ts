@@ -679,29 +679,6 @@ describe("PostCSS config requiring a local CommonJS plugin under type: module", 
     }
   });
 
-  it("reads a fixed config again after the fallback failed to process it", async () => {
-    const { resolvePostcssStringPlugins } =
-      await import("../packages/vinext/src/plugins/postcss.js");
-    const dir = await createIsolatedFixture(FIXTURE, "vinext-postcss-retry-");
-    const configPath = path.join(dir, "missing-plugin", "postcss.config.cjs");
-    try {
-      await expect(resolvePostcssStringPlugins(path.dirname(configPath))).rejects.toThrow(
-        "Cannot find module './does-not-exist.js'",
-      );
-      const fsp = await import("node:fs/promises");
-      const config = await fsp.readFile(configPath, "utf8");
-      await fsp.writeFile(
-        configPath,
-        config.replace("./does-not-exist.js", "../postcss-plugin.js"),
-      );
-      const result = await resolvePostcssStringPlugins(path.dirname(configPath));
-      expect(result?.plugins).toHaveLength(1);
-      expect(result!.plugins[0]).toHaveProperty("postcss", true);
-    } finally {
-      await removeIsolatedFixture(dir);
-    }
-  });
-
   it("reports an error the config throws when only the fallback can evaluate it", async () => {
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");
@@ -718,5 +695,61 @@ describe("PostCSS config requiring a local CommonJS plugin under type: module", 
     await expect(resolvePostcssStringPlugins(path.dirname(configPath))).rejects.toThrow(
       `Failed to load PostCSS config (${configPath}): Cannot find module './does-not-exist.js'`,
     );
+  });
+
+  describe("a config only the fallback loads, which then fails", () => {
+    const dirs: string[] = [];
+
+    afterAll(async () => {
+      for (const dir of dirs) await removeIsolatedFixture(dir);
+    });
+
+    // A copy of the fixture per server, so that Node's module cache holds
+    // none of its files yet.
+    const createFailingServer = async (laterPlugins: import("vite").Plugin[]) => {
+      const dir = await createIsolatedFixture(FIXTURE, "vinext-postcss-failing-");
+      dirs.push(dir);
+      // The project root gets fallback-error/'s config, which throws once it
+      // has required its CommonJS options.js.
+      const fsp = await import("node:fs/promises");
+      for (const file of ["postcss.config.cjs", "options.js"]) {
+        await fsp.copyFile(path.join(FIXTURE, "fallback-error", file), path.join(dir, file));
+      }
+      const { createServer } = await import("vite");
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      return createServer({
+        root: dir,
+        cacheDir: testCacheDir(dir),
+        configFile: false,
+        logLevel: "silent",
+        server: { port: 0, ws: false },
+        plugins: [vinext({ appDir: dir }), ...laterPlugins],
+      });
+    };
+
+    it("is reported when Vite would load it", async () => {
+      await expect(createFailingServer([])).rejects.toThrow(
+        /Failed to load PostCSS config \(.*postcss\.config\.cjs\): config failed after loading its options/,
+      );
+    }, 60_000);
+
+    it("isn't reported when a later post-ordered config hook selects lightningcss", async () => {
+      const server = await createFailingServer([
+        {
+          name: "later",
+          enforce: "post",
+          config: {
+            order: "post",
+            handler: () => ({ css: { transformer: "lightningcss" as const } }),
+          },
+        },
+      ]);
+      try {
+        // Vite never loads the PostCSS config then.
+        expect(server.config.css.transformer).toBe("lightningcss");
+      } finally {
+        await server.close();
+      }
+    }, 60_000);
   });
 });

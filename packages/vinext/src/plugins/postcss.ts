@@ -9,9 +9,6 @@ import {
   shouldRetryAsCommonJs,
 } from "../utils/commonjs-loader.js";
 
-/** Node's CommonJS module cache, which vinext's CommonJS loader shares. */
-const requireCache = createRequire(import.meta.url).cache;
-
 /**
  * Exports of `.cjs` configs that only loaded through vinext's CommonJS
  * fallback. A later load finds such a config in Node's require cache without
@@ -139,7 +136,9 @@ export function resolvePostcssStringPlugins(
 
   const promise = resolvePostcssStringPluginsUncached(projectRoot, searchPath, ctx);
   postcssCache.set(cacheKey, promise);
-  // Don't keep a failure: a restarted server loads the fixed config again.
+  // Don't keep a failure: the next Vite config resolves it again. Node's
+  // module cache still holds the modules it loaded, as it does when Vite
+  // loads a `.cjs` config itself, so edits to those need a new process.
   promise.catch(() => {
     if (postcssCache.get(cacheKey) === promise) postcssCache.delete(cacheKey);
   });
@@ -185,7 +184,6 @@ async function resolvePostcssStringPluginsUncached(
     let usedFallback = false;
     let loadError: unknown;
     let loadFailed = false;
-    const cacheBefore = new Set(Object.keys(requireCache));
     try {
       config = loadCommonJsModule(configPath, () => {
         usedFallback = true;
@@ -207,7 +205,6 @@ async function resolvePostcssStringPluginsUncached(
         configPath,
         projectRoot,
         ctx,
-        cacheBefore,
       );
     }
     // The config's own error: let Vite/postcss-load-config load the config
@@ -226,7 +223,6 @@ async function resolvePostcssStringPluginsUncached(
         configPath,
         projectRoot,
         ctx,
-        new Set(Object.keys(requireCache)),
       );
     }
   }
@@ -260,25 +256,16 @@ async function resolvePostcssStringPluginsUncached(
 /**
  * Hand Vite the whole config only vinext's CommonJS fallback can load: Vite's
  * postcss-load-config would load the file natively and fail.
- *
- * `cacheBefore` lists Node's require cache entries from before the config was
- * loaded. On failure, the entries installed since (the config and the modules
- * it, or its plugins, loaded) are evicted, so a retry reads the fixed files
- * instead of the cached exports.
  */
 async function processFallbackConfig(
   load: () => unknown,
   configPath: string,
   projectRoot: string,
   ctx: PostcssConfigContext,
-  cacheBefore: Set<string>,
 ): Promise<PostcssConfigOverride> {
   try {
     return await processPostcssConfig(load(), configPath, projectRoot, ctx);
   } catch (error) {
-    for (const key of Object.keys(requireCache)) {
-      if (!cacheBefore.has(key)) delete requireCache[key];
-    }
     // The config itself, or a plugin, parser or syntax in it, failed to
     // evaluate, resolve or load. Vite can't load this config itself, so it
     // would only report the CommonJS loading error: surface this one instead.
