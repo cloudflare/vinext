@@ -130,6 +130,33 @@ export function resolveKeptSlots(
 }
 
 /**
+ * A state's bindings as of the URL it is shown at. A shallow history write (a
+ * raw pushState or replaceState) moves the URL without a render, as Next.js'
+ * ACTION_RESTORE moves its canonical URL and keeps the tree, so the slots the
+ * state's page rendered still carry the URL it was committed at. They move to
+ * the shown URL, which a refresh or a server action's revalidation requests
+ * itself, as Next.js refreshes a segment with no refresh URL of its own at the
+ * canonical URL. A slot an earlier page left keeps the URL it was rendered at.
+ */
+export function withShownUrlSlotBindings<
+  T extends Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
+>(state: T, shownUrl: URL, basePath: string): T {
+  const committedPathAndSearch =
+    state.navigationSnapshot.pathname + state.navigationSnapshot.search;
+  const shownPathAndSearch = `${stripBasePath(shownUrl.pathname, basePath)}${shownUrl.search}`;
+  if (committedPathAndSearch === shownPathAndSearch) return state;
+  let changed = false;
+  const slotBindings = state.slotBindings.map((binding) => {
+    if (binding.state !== "active" || binding.refreshPathAndSearch !== committedPathAndSearch) {
+      return binding;
+    }
+    changed = true;
+    return { ...binding, refreshPathAndSearch: shownPathAndSearch };
+  });
+  return changed ? { ...state, slotBindings } : state;
+}
+
+/**
  * The slots a history entry's state kept, each with the URL it was rendered
  * at, for a traversal that starts from another entry; null when the entry names
  * none.

@@ -32,6 +32,29 @@ test("refreshes a retained slot using its original URL after multiple navigation
   expect(new URL(page.url()).search).toBe("?value=third");
 });
 
+// A shallow history write moves the URL without a render, as Next.js'
+// ACTION_RESTORE moves its canonical URL and keeps the tree. A refresh then
+// renders the page's own slots at the new URL, never at the one they were
+// rendered at.
+test("refreshes the page's slots at the URL of a shallow history write", async ({ page }) => {
+  await page.goto(`${BASE}${PREFIX}/one?value=first`);
+  await waitForAppRouterHydration(page);
+  const originalRender = await page.locator("#retained-render").textContent();
+
+  await page.evaluate(
+    (href) => window.history.pushState(null, "", href),
+    `${PREFIX}/one?value=new`,
+  );
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=new`);
+  await expect(page.locator("#retained-value")).toHaveText("first");
+
+  await page.locator("#refresh-button").click();
+  await expect(page.locator("#retained-render")).not.toHaveText(originalRender!);
+  await expect(page.locator("#retained-value")).toHaveText("new");
+  await expect(page.locator("#active-page")).toHaveText("one");
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=new`);
+});
+
 // A refresh at /two leaves the /three entry stale, so going back to it
 // refetches its retained slot from the URL that entry kept it from, and that
 // render fills only the slot: the entry's own page stays in children.

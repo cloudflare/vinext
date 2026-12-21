@@ -130,6 +130,7 @@ import {
   resolveSupplementalRefreshes,
   supplyRetainedElements,
   takesSupplementalRefreshes,
+  withShownUrlSlotBindings,
 } from "./app-browser-supplemental-refresh.js";
 import { createAppBrowserNavigationAbortCoordinator } from "./app-browser-navigation-abort.js";
 import {
@@ -1022,17 +1023,25 @@ async function commitSameUrlNavigatePayload(
       actionInitiation.routerState.previousNextUrl,
       __basePath,
     );
+    // The revalidation requests the URL shown when the action started, which a
+    // shallow history write can have moved since the state's page was
+    // committed.
+    const refreshState = withShownUrlSlotBindings(
+      actionInitiation.routerState,
+      refreshUrl,
+      __basePath,
+    );
     const persistedInterceptions = resolvePersistedRefreshInterceptions({
       basePath: __basePath,
       refreshUrl,
       requestInterceptionContext,
       routeManifest: getBrowserRouteManifest(),
-      state: actionInitiation.routerState,
+      state: refreshState,
     });
     const sourcePageRefreshes = resolvePersistedSourcePageRefreshes({
       basePath: __basePath,
       refreshUrl,
-      state: actionInitiation.routerState,
+      state: refreshState,
     });
     if (persistedInterceptions.length > 0 || sourcePageRefreshes.length > 0) {
       supplementalHandle = serverActionSupplementalRefreshCoordinator.begin({
@@ -1044,7 +1053,7 @@ async function commitSameUrlNavigatePayload(
       // only when the server rendered it as an intercept from that source.
       const sourcePageRefreshMerge = createInterceptionSourceRefreshMerge({
         basePath: __basePath,
-        keptSlots: resolveKeptSlots(actionInitiation.routerState.slotBindings),
+        keptSlots: resolveKeptSlots(refreshState.slotBindings),
         previousNextUrl: actionInitiation.routerState.previousNextUrl,
         refreshUrl,
       });
@@ -2499,6 +2508,16 @@ function bootstrapHydration(
       // authoritative payload arrives. Keep every candidate in this navigation
       // anchored to the same pre-navigation identity base.
       const navigationInitiationState = getBrowserRouterState();
+      // A refresh requests the URL shown now, which a shallow history write
+      // can have moved since the state's page was committed.
+      const refreshInitiationState =
+        navigationKind === "refresh"
+          ? withShownUrlSlotBindings(
+              navigationInitiationState,
+              new URL(href, window.location.origin),
+              __basePath,
+            )
+          : navigationInitiationState;
       const mountedSlotsHeader = getMountedSlotIdsHeader(navigationInitiationState.elements);
       // Only a push or replace names the layouts it holds, as only it keeps
       // them: a refresh re-renders every layout, as in Next.js.
@@ -2535,7 +2554,7 @@ function bootstrapHydration(
                 refreshUrl: url,
                 requestInterceptionContext,
                 routeManifest: getBrowserRouteManifest(),
-                state: navigationInitiationState,
+                state: refreshInitiationState,
               })
             : [];
         // A traversal starts from another entry: the slots that entry kept,
@@ -2553,7 +2572,7 @@ function bootstrapHydration(
               state:
                 navigationKind === "traverse"
                   ? { previousNextUrl: requestPreviousNextUrl, slotBindings: [] }
-                  : navigationInitiationState,
+                  : refreshInitiationState,
             })
           : [];
         const hasSupplementalRefresh =
@@ -3162,7 +3181,7 @@ function bootstrapHydration(
             keptSlots:
               navigationKind === "traverse"
                 ? resolveHistoryKeptSlots(traversalActiveSlotPaths)
-                : resolveKeptSlots(navigationInitiationState.slotBindings),
+                : resolveKeptSlots(refreshInitiationState.slotBindings),
             previousNextUrl:
               navigationKind === "traverse"
                 ? requestPreviousNextUrl

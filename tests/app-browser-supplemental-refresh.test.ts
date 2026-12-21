@@ -14,6 +14,7 @@ import {
   SupplementalRefreshError,
   supplyRetainedElements,
   takesSupplementalRefreshes,
+  withShownUrlSlotBindings,
 } from "../packages/vinext/src/server/app-browser-supplemental-refresh.js";
 import {
   APP_ROUTE_HEAD_ID_PREFIX,
@@ -31,6 +32,7 @@ import {
 } from "../packages/vinext/src/server/app-history-state.js";
 
 import { createNestedBfcacheSlotSegmentId } from "../packages/vinext/src/server/bfcache-identity.js";
+import { createClientNavigationRenderSnapshot } from "../packages/vinext/src/shims/navigation.js";
 import type {
   BrowserRouteManifest,
   BrowserRouteManifestInterception,
@@ -1214,6 +1216,57 @@ describe("parallel route supplemental refreshes", () => {
     expect(merged["route:/same"]).toBe("route new");
     expect(merged["page:/same"]).toBe("page new");
     expect(merged[routeHeadId]).toBe("head new");
+  });
+
+  it("refreshes the page's slots at the URL of a shallow history write", () => {
+    // The page was committed at /same?value=old, with the side slot kept from
+    // /other?tab=a; history.pushState then moved the URL to /same?value=new.
+    const slotBindings: AppElementsSlotBinding[] = [
+      {
+        activeRouteId: "route:/same",
+        ownerLayoutId: "layout:/",
+        refreshPathAndSearch: "/same?value=old",
+        slotId: "slot:children:/",
+        state: "active",
+      },
+      {
+        activeRouteId: "route:/other",
+        ownerLayoutId: "layout:/",
+        refreshPathAndSearch: "/other?tab=a",
+        slotId: "slot:side:/",
+        state: "active",
+      },
+    ];
+    const state = {
+      elements: {},
+      navigationSnapshot: createClientNavigationRenderSnapshot(
+        "https://example.com/same?value=old",
+        {},
+      ),
+      previousNextUrl: null,
+      slotBindings,
+    };
+    const refreshUrl = new URL("https://example.com/same?value=new");
+    const shownState = withShownUrlSlotBindings(state, refreshUrl, "");
+
+    expect(
+      resolvePersistedSourcePageRefreshes({ basePath: "", refreshUrl, state: shownState }),
+    ).toEqual(["/other?tab=a"]);
+    expect(resolveKeptSlots(shownState.slotBindings)).toEqual(
+      new Map([
+        ["slot:children:/", { intercepted: false, pathAndSearch: "/same?value=new" }],
+        ["slot:side:/", { intercepted: false, pathAndSearch: "/other?tab=a" }],
+      ]),
+    );
+    // Without the write, the state is shown at the URL it was committed at.
+    expect(withShownUrlSlotBindings(state, new URL("https://example.com/same?value=old"), "")).toBe(
+      state,
+    );
+    // A basePath is not part of a binding's URL.
+    expect(
+      withShownUrlSlotBindings(state, new URL("https://example.com/docs/same?value=new"), "/docs")
+        .slotBindings,
+    ).toEqual(shownState.slotBindings);
   });
 
   it("never refreshes a retained path on another origin", () => {
