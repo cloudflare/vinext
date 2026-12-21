@@ -499,6 +499,46 @@ describe("route-served image sources", () => {
     expect(untyped.headers.get("content-type")).toBe("image/png");
   });
 
+  it("types an SVG source with a leading BOM, whitespace or comment as SVG", async () => {
+    // detectContentType's fallback detector finds an <svg ...> element in the
+    // source's first bytes, wherever it starts.
+    const svg =
+      '\uFEFF\n  <!-- a comment --><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>';
+    const allowed = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(svg, { "Content-Type": "text/plain" }) },
+      [64],
+      { dangerouslyAllowSVG: true },
+    );
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get("content-type")).toBe("image/svg+xml");
+    expect(new Uint8Array(await allowed.arrayBuffer())).toEqual(new TextEncoder().encode(svg));
+
+    const refused = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(svg) },
+      [64],
+    );
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  it("caps a route's max-age at RFC 9111's delta-seconds limit", async () => {
+    // Next.js' getMaxAge clamps the age to 2 ** 31.
+    const response = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () =>
+          routeSource(PNG, { "Cache-Control": "public, max-age=999999999999" }),
+      },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe(
+      "public, max-age=2147483648, must-revalidate",
+    );
+  });
+
   it("serves a JP2 source, which Next.js accepts", async () => {
     const jp2 = Uint8Array.from([
       0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20, 0x0d, 0x0a, 0x87, 0x0a, 0, 0, 0, 0,

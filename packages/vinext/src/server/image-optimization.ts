@@ -352,7 +352,7 @@ async function bufferRouteImageSource(
   const length = bytes.byteLength;
   if (length === 0) return invalidImageSourceResponse();
   const headers = new Headers();
-  const type = sniffImageContentType(bytes);
+  const type = sniffImageContentType(bytes) ?? detectSvgContentType(bytes);
   if (type !== null) headers.set("Content-Type", type);
   headers.set("Content-Length", String(length));
   const cacheControl = source.headers.get("Cache-Control");
@@ -362,9 +362,24 @@ async function bufferRouteImageSource(
 }
 
 /**
+ * The SVG validator Next.js' detectContentType falls back to (its compiled
+ * image-detector, from image-size) when no signature matches: an `<svg ...>`
+ * element anywhere in the first 1000 bytes, decoded as UTF-8. It types an SVG
+ * that starts with a BOM, whitespace or a comment. Next.js' other fallback
+ * detectors are not ported.
+ */
+const SVG_ROOT_ELEMENT = /<svg\s([^>"']|"[^"]*"|'[^']*')*>/;
+function detectSvgContentType(bytes: Uint8Array): string | null {
+  return SVG_ROOT_ELEMENT.test(new TextDecoder().decode(bytes.subarray(0, 1000)))
+    ? "image/svg+xml"
+    : null;
+}
+
+/**
  * Read a stream whole. An abort of `signal` cancels it, and a pending read then
- * settles as done, so a stalled stream stops; callers check `signal.aborted`.
- * Past `limit` bytes the stream is cancelled and null returned.
+ * settles as done, so a stalled stream stops: null is returned without copying
+ * what was read, and callers check `signal.aborted`. Past `limit` bytes the
+ * stream is cancelled and null returned.
  */
 async function readStreamWhole(
   stream: ReadableStream<Uint8Array>,
@@ -396,6 +411,7 @@ async function readStreamWhole(
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
+  if (signal.aborted) return null;
   const bytes = new Uint8Array(length);
   let offset = 0;
   for (const chunk of chunks) {
@@ -804,6 +820,9 @@ function setImageResponseHeaders(
   setCacheStateHeaders(headers, IMAGE_RESPONSE_CACHE_STATE);
 }
 
+/** RFC 9111's delta-seconds limit, at which Next.js' getMaxAge caps an age. */
+const MAX_DELTA_SECONDS = 2 ** 31;
+
 /** The `s-maxage` or `max-age` of a Cache-Control value, like Next.js' getMaxAge. */
 function cacheControlMaxAge(cacheControl: string | null): number {
   const directives = new Map<string, string | undefined>();
@@ -814,7 +833,7 @@ function cacheControlMaxAge(cacheControl: string | null): number {
   let age = directives.get("s-maxage") || directives.get("max-age") || "";
   if (age.startsWith('"') && age.endsWith('"')) age = age.slice(1, -1);
   const seconds = Number.parseInt(age, 10);
-  return Number.isNaN(seconds) ? 0 : seconds;
+  return Number.isNaN(seconds) ? 0 : Math.min(seconds, MAX_DELTA_SECONDS);
 }
 
 const IMAGE_BUILD_ASSET = Symbol.for("vinext.imageBuildAsset");
