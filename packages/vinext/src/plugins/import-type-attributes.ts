@@ -12,7 +12,7 @@ import {
   walkAst,
 } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
-import { stripViteModuleQuery } from "../utils/path.js";
+import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 
 type ImportType = "text" | "bytes";
 
@@ -23,11 +23,19 @@ const VIRTUAL_PREFIX = "\0vinext-import-type:";
 // by extension-based plugins (Vite's JSON plugin for `data.json` as text).
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const VIRTUAL_ID_RE = /^\u0000vinext-import-type:(.+):(text|bytes)$/;
+// Whitespace and comments, which may sit between any two tokens.
+const TRIVIA = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*`;
 // Cheap gate, so only modules that match are parsed: a `with { ... }` clause
 // (or a dynamic import's `with: { ... }` option) holding `type: "text"` or
 // `type: "bytes"`. A bare `type: "text"` isn't enough: React DOM's server
 // renderers have such object literals, and parsing them costs build time.
-const IMPORT_TYPE_PRESCAN = /\bwith["']?\s*:?\s*\{[^}]*\btype["']?\s*:\s*["'`](?:text|bytes)["'`]/;
+// The gate errs on the side of matching: the parser decides.
+const IMPORT_TYPE_PRESCAN = new RegExp(
+  String.raw`\bwith["']?${TRIVIA}:?${TRIVIA}\{(?:[^}/]|/\*[\s\S]*?\*/|//[^\n]*|/)*\btype["']?${TRIVIA}:${TRIVIA}["'\`](?:text|bytes)["'\`]`,
+);
+// Vite and Turbopack treat a module whose file name has no extension as
+// JavaScript.
+const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)[^/.?#]+(?:[?#].*)?$/;
 
 /**
  * vinext:import-type-attributes — `with { type: "text" }` and
@@ -52,9 +60,10 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
     enforce: "pre",
 
     transform: {
-      filter: { id: SCRIPT_MODULE_ID_RE, code: IMPORT_TYPE_PRESCAN },
+      filter: { id: [SCRIPT_MODULE_ID_RE, EXTENSIONLESS_MODULE_ID_RE], code: IMPORT_TYPE_PRESCAN },
       handler(code, id) {
-        const lang = scriptParserLanguage(id);
+        const lang =
+          scriptParserLanguage(id) ?? (EXTENSIONLESS_MODULE_ID_RE.test(id) ? "js" : null);
         if (!lang) return null;
         let program: ESTree.Program;
         try {
@@ -120,6 +129,22 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
         if (!match) return null;
         const type = match[1] as ImportType;
         const request = withoutImportTypeParam(source);
+
+        // Turbopack resolves these requests without extensions
+        // (`turbopack-resolve/src/ecmascript.rs` clears them for
+        // `ImportWithType`), so `./payload` never finds `payload.js`, nor
+        // `./dir` its index file. A relative request names the file itself.
+        const importerPath = importer ? stripViteModuleQuery(importer) : "";
+        if (/^\.\.?(?:\/|$)/.test(request) && path.isAbsolute(importerPath)) {
+          const filePath = path.resolve(path.dirname(importerPath), stripViteModuleQuery(request));
+          if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+            return this.error(
+              `[vinext] Could not resolve "${request}" imported with { type: "${type}" } from "${importerPath}": no file at "${filePath}". Imports with a type attribute name the file exactly, extension included.`,
+            );
+          }
+          return `${VIRTUAL_PREFIX}${canonicalizeFilePath(filePath)}:${type}`;
+        }
+
         const resolved = await this.resolve(request, importer, { ...options, skipSelf: true });
         if (!resolved) return null;
 

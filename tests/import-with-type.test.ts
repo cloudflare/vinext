@@ -61,6 +61,9 @@ const expectedForms = {
   reexportedText: "hello world\n",
   reexportedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
   dynamicText: jsContent,
+  // An extensionless importer, and an attribute clause with comments in it.
+  extensionlessText: "hello world\n",
+  commentedText: "hello world\n",
   dynamicBytes: { instanceofUint8Array: true, content: "this is some data\n" },
 };
 
@@ -121,6 +124,21 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
 
     it("supports type: text and type: bytes in client components", async () => {
       await expectClientPage(baseUrl);
+    }, 60_000);
+
+    // Turbopack clears the resolve extensions for imports with a type
+    // attribute (turbopack-resolve/src/ecmascript.rs), so `./payload` doesn't
+    // find `payload.js`, though an import without the attribute does.
+    it("resolves imports with a type attribute without extension inference", async () => {
+      const container = server!.environments.rsc.pluginContainer;
+      const importer = path.join(root, "app/api/forms/route.js");
+      const plain = await container.resolveId("./payload", importer);
+      expect(plain?.id).toMatch(/\/app\/api\/forms\/payload\.js$/);
+      await expect(
+        container.resolveId("./payload?vinext-import-type=text", importer),
+      ).rejects.toThrow(/Could not resolve "\.\/payload" imported with \{ type: "text" \}/);
+      const exact = await container.resolveId("./payload.js?vinext-import-type=text", importer);
+      expect(exact?.id).toMatch(/^\0vinext-import-type:.*\/app\/api\/forms\/payload\.js:text$/);
     }, 60_000);
 
     it("serves type: text and type: bytes modules to the browser", async () => {
