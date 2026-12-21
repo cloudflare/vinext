@@ -762,22 +762,28 @@ export class AppBrowserHistoryController {
     );
   }
 
-  /** History write performed on the first committed (hydrated) render. */
+  /**
+   * History write performed on the first committed (hydrated) render. The
+   * bootstrap write already made the entry app-owned, so an external marker
+   * here comes from a raw history write in a child's layout effect, which runs
+   * before this root effect. That entry stays external: like any raw-write
+   * entry, it moved the URL without a render, so a traversal can't read the
+   * hydrated slots' URLs as the ones it shows
+   * (readHistoryStateTraversalKeptSlotPaths).
+   */
   writeHydratedHistoryMetadata(options: {
     activeSlotPaths: readonly ActiveSlotPath[];
     bfcacheIds: BfcacheIdMap;
     previousNextUrl: string | null;
   }): void {
     this.#replaceHistoryState(
-      createAppOwnedHistoryState(
-        createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
-          activeSlotPaths: options.activeSlotPaths,
-          bfcacheIds: options.bfcacheIds,
-          bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
-          previousNextUrl: options.previousNextUrl,
-          traversalIndex: this.#currentHistoryTraversalIndex,
-        }),
-      ),
+      createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
+        activeSlotPaths: options.activeSlotPaths,
+        bfcacheIds: options.bfcacheIds,
+        bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
+        previousNextUrl: options.previousNextUrl,
+        traversalIndex: this.#currentHistoryTraversalIndex,
+      }),
     );
   }
 

@@ -15,6 +15,8 @@ import {
   isExternalHistoryState,
   readHistoryStateActiveSlotPaths,
   readHistoryStateTraversalIndex,
+  readHistoryStateTraversalKeptSlotPaths,
+  readHistoryStateTraversalSourcePaths,
   readHistoryStateTreeSnapshotId,
   type ActiveSlotPath,
 } from "../packages/vinext/src/server/app-history-state.js";
@@ -797,6 +799,63 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
       },
     });
     expect(restored).toBe(hydratedTree);
+  });
+
+  // A child's layout effect runs before the root's hydration write. The entry
+  // its raw write made moved the URL without a render, so the hydrated slots'
+  // URLs are not the ones it shows: a traversal reads it as any raw-write
+  // entry, refetching its slots' pathnames with the traversal's search.
+  it("keeps an entry a layout effect writes during hydration external", () => {
+    for (const historyUpdateMode of ["push", "replace"] as const) {
+      const { controller, store } = createController({
+        initialHref: "https://example.com/one?value=first",
+        initialState: createHistoryStateWithNavigationMetadata(null, {
+          previousNextUrl: null,
+          traversalIndex: 0,
+        }),
+      });
+      const initialEntryState = store.state;
+      const shallowEntryState = createExternalHistoryStatePreservingMetadata({}, initialEntryState);
+      if (historyUpdateMode === "push") {
+        store.pushHistoryState(shallowEntryState, "/one?value=new");
+      } else {
+        store.replaceHistoryState(shallowEntryState, "/one?value=new");
+      }
+      controller.claimCurrentHistoryTreeSnapshot(historyUpdateMode, initialEntryState);
+      controller.rememberHistoryStateSnapshot(createRouterState());
+      controller.writeHydratedHistoryMetadata({
+        activeSlotPaths: [sideSlotPath("/one?value=first")],
+        bfcacheIds: {},
+        previousNextUrl: null,
+      });
+
+      expect(isExternalHistoryState(store.state)).toBe(true);
+      expect(readHistoryStateActiveSlotPaths(store.state)).toEqual([
+        sideSlotPath("/one?value=first"),
+      ]);
+      expect(readHistoryStateTraversalKeptSlotPaths(store.state)).toBeNull();
+      expect(readHistoryStateTraversalSourcePaths(store.state, "?value=new")).toEqual([
+        { pathAndSearch: "/one?value=new" },
+      ]);
+    }
+  });
+
+  it("makes the hydrated entry app-owned when no layout effect wrote it", () => {
+    const { controller, store } = createController({
+      initialHref: "https://example.com/one?value=first",
+    });
+    controller.writeBootstrapHistoryMetadata();
+    controller.rememberHistoryStateSnapshot(createRouterState());
+    controller.writeHydratedHistoryMetadata({
+      activeSlotPaths: [sideSlotPath("/one?value=first")],
+      bfcacheIds: {},
+      previousNextUrl: null,
+    });
+
+    expect(isExternalHistoryState(store.state)).toBe(false);
+    expect(readHistoryStateTraversalKeptSlotPaths(store.state)).toEqual([
+      sideSlotPath("/one?value=first"),
+    ]);
   });
 
   it("does not give a later navigation's tree to an entry whose tree was released", () => {
