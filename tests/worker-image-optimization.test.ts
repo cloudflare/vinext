@@ -430,6 +430,37 @@ describe("route-served image sources", () => {
     expect(cancel.mock.calls[0][0]).toEqual(new Error("client disconnected"));
   });
 
+  it("cancels a stalled optimized image when the image request is aborted", async () => {
+    const cancel = vi.fn();
+    const transformImage = async (source: ReadableStream) => {
+      await new Response(source).arrayBuffer();
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(PNG);
+            // Never closes.
+          },
+          cancel,
+        }),
+        { headers: { "Content-Type": "image/png" } },
+      );
+    };
+    const controller = new AbortController();
+    const request = new Request(imageRequest(), { signal: controller.signal });
+    const pending = handleImageOptimization(
+      request,
+      { fetchAsset: async () => routeSource(PNG), transformImage },
+      [64],
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort(new Error("client disconnected"));
+
+    const response = await pending;
+    expect(response.status).toBe(500);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cancel.mock.calls[0][0]).toEqual(new Error("client disconnected"));
+  });
+
   it("types big-endian TIFF and BigTIFF sources by their bytes", async () => {
     for (const signature of [
       [0x4d, 0x4d, 0x00, 0x2a],
