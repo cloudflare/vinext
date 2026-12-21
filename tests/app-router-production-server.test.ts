@@ -2958,6 +2958,26 @@ describe("App Router Production server (startProdServer)", () => {
     }
   });
 
+  // Next.js runs the image handler after middleware, with the request headers
+  // it overrode, so a validator middleware removes yields no 304.
+  it("checks a Route Handler /_next/image source's ETag against middleware's request headers", async () => {
+    const imageUrl = new URL(
+      `${baseUrl}/_next/image?url=%2Fpixel%2Fmw-drops-if-none-match&w=640&q=75`,
+    );
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toMatch(/^[\w-]+$/);
+    await first.arrayBuffer();
+
+    const revalidated = await rawHttpRequest(imageUrl, {
+      headers: { "If-None-Match": etag! },
+    });
+    expect(revalidated.status).toBe(200);
+    expect(revalidated.headers["content-type"]).toBe("image/png");
+    expect(revalidated.body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+
   // Next.js types a source by its bytes (detectContentType), whatever its
   // Content-Type says.
   it("refuses SVG bytes a Route Handler labels image/png as a /_next/image source", async () => {
