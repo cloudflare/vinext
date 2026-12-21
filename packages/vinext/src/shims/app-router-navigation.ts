@@ -1494,6 +1494,11 @@ export async function prefetchAppRouteHead(options: {
   fullHref: string;
   interceptionContext: string | null;
   mountedSlotsHeader: string | null;
+  /**
+   * `router.prefetch()`'s `onInvalidate`, which Next.js attaches to every
+   * cache entry its prefetch task reads, the head's among them.
+   */
+  onInvalidate?: () => void;
   /** Called with the entry already prefetching or holding the head. */
   onReuse?: (entry: PrefetchCacheEntry) => void;
   /**
@@ -1520,9 +1525,10 @@ export async function prefetchAppRouteHead(options: {
     if (setup !== null) endPrefetchSetup(setup);
   }
   if (setup?.cancelled) return;
-  const existing = findPrefetchedHead(rscUrl, interceptionContext, mountedSlotsHeader);
+  const existing = findPrefetchedHeadMatch(rscUrl, interceptionContext, mountedSlotsHeader);
   if (existing !== null) {
-    options.onReuse?.(existing);
+    attachPrefetchInvalidationToEntry(existing.cacheKey, existing.entry, options.onInvalidate);
+    options.onReuse?.(existing.entry);
     return;
   }
   const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
@@ -1532,7 +1538,7 @@ export async function prefetchAppRouteHead(options: {
     options.fetchHead(rscUrl, headers),
     interceptionContext,
     mountedSlotsHeader,
-    undefined,
+    options.onInvalidate === undefined ? undefined : { onInvalidate: options.onInvalidate },
     {
       cacheForNavigation: false,
       dynamicStaleTime: "ignore",
@@ -1555,6 +1561,18 @@ export function findPrefetchedHead(
   mountedSlotsHeader: string | null,
   additionalRscUrls: readonly string[] = [],
 ): PrefetchCacheEntry | null {
+  return (
+    findPrefetchedHeadMatch(rscUrl, interceptionContext, mountedSlotsHeader, additionalRscUrls)
+      ?.entry ?? null
+  );
+}
+
+function findPrefetchedHeadMatch(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  additionalRscUrls: readonly string[] = [],
+): { cacheKey: string; entry: PrefetchCacheEntry } | null {
   const normalizedTargets = new Set(
     [rscUrl, ...additionalRscUrls]
       .map((lookupRscUrl) => normalizeRscCacheLookupUrl(lookupRscUrl))
@@ -1569,9 +1587,9 @@ export function findPrefetchedHead(
     const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
     if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
     if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
-    if (entry.pending !== undefined) return entry;
+    if (entry.pending !== undefined) return { cacheKey, entry };
     if (entry.snapshot !== undefined && resolvePrefetchCacheEntryExpiresAt(entry) > Date.now()) {
-      return entry;
+      return { cacheKey, entry };
     }
     deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, entry, true);
     return null;
@@ -2606,7 +2624,23 @@ const _appRouter: AppRouterInstance = {
     };
     React.startTransition(navigate);
   },
-  prefetch(href: string, options?: PrefetchOptions): void {
+  prefetch(href: string, prefetchOptions?: PrefetchOptions): void {
+    // Next.js calls a prefetch task's onInvalidate once, whichever of the
+    // entries it read is invalidated first. This prefetch has two: the
+    // loading shell and, for a route without a loading boundary, its head.
+    const callerOnInvalidate = prefetchOptions?.onInvalidate;
+    let invalidated = false;
+    const options: PrefetchOptions | undefined =
+      callerOnInvalidate === undefined
+        ? prefetchOptions
+        : {
+            ...prefetchOptions,
+            onInvalidate: () => {
+              if (invalidated) return;
+              invalidated = true;
+              callerOnInvalidate();
+            },
+          };
     assertSafeNavigationUrl(href);
     if (isServer) return;
     if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
@@ -2740,6 +2774,7 @@ const _appRouter: AppRouterInstance = {
           fullHref,
           interceptionContext,
           mountedSlotsHeader,
+          onInvalidate: options?.onInvalidate,
           shellHeaders: headers,
         }).catch(() => {});
       };

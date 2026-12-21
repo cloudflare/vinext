@@ -400,6 +400,52 @@ describe("prefetch cache eviction", () => {
     expect(head?.get("next-router-prefetch")).toBeNull();
   });
 
+  it("automatic router.prefetch attaches onInvalidate to its head entry and calls it once", async () => {
+    // Next.js attaches a prefetch task's onInvalidate to every cache entry the
+    // task reads, and calls it once, whichever is invalidated first
+    // (attachInvalidationListener in segment-cache/cache.ts).
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+    const headEntry = () =>
+      [...navigation.getPrefetchCache().values()].find((entry) => entry.prefetchKind === "head");
+
+    const onInvalidate = vi.fn();
+    navigation.appRouterInstance.prefetch("/dashboard", { onInvalidate });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    await headEntry()?.pending;
+    expect(headEntry()?.onInvalidateCallbacks?.size).toBe(1);
+
+    // A later prefetch that reuses the fresh head subscribes to it too.
+    const onReusedInvalidate = vi.fn();
+    navigation.appRouterInstance.prefetch("/dashboard", { onInvalidate: onReusedInvalidate });
+    await waitForPrefetchSetup(() => headEntry()?.onInvalidateCallbacks?.size === 2);
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    // The head is invalidated first, then the whole cache: each prefetch's
+    // callback runs once.
+    for (const callback of headEntry()?.onInvalidateCallbacks ?? []) callback();
+    navigation.invalidatePrefetchCache();
+    expect(onInvalidate).toHaveBeenCalledTimes(1);
+    expect(onReusedInvalidate).toHaveBeenCalledTimes(1);
+  });
+
   it("automatic router.prefetch keeps a head prefetch for navigations and doesn't repeat it", async () => {
     (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
       {
@@ -1789,9 +1835,13 @@ describe("prefetch cache eviction", () => {
     await waitForPrefetchSetup(() => getPrefetchCache().get(cacheKey)?.outcome === "cache-seeded");
 
     // A second programmatic prefetch while the entry is fresh must not issue
-    // another request.
-    appRouterInstance.prefetch("/dashboard");
-    await settlePrefetchSetup();
+    // another request. It subscribes to the entry it reuses as it finishes, so
+    // wait for that rather than a fixed number of tasks: a setup still running
+    // when the entry is consumed below would fetch during a later test.
+    appRouterInstance.prefetch("/dashboard", { onInvalidate: vi.fn() });
+    await vi.waitFor(() =>
+      expect(getPrefetchCache().get(cacheKey)?.onInvalidateCallbacks?.size).toBe(1),
+    );
     expect(fetch).toHaveBeenCalledTimes(1);
 
     const consumed = consumePrefetchResponse(fetchedUrl, null, null);
