@@ -209,6 +209,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
+    // Deprecated next/legacy/image controls: Next.js consumes them
+    // (get-img-props.ts), so they never reach the <img>.
+    lazyBoundary: _lazyBoundary,
+    lazyRoot: _lazyRoot,
     legacySvg,
     legacyAttributes,
     ...rest

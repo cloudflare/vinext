@@ -74,9 +74,15 @@ describe("next/image passthrough attributes (issue #5397)", () => {
         // Next.js deletes a caller's srcSet (get-img-props.ts), so the browser
         // can't pick a candidate other than `src`.
         srcSet: "https://example.com/other.png 2x",
+        // Deprecated Image controls Next.js consumes (get-img-props.ts).
+        lazyBoundary: "300px",
+        lazyRoot: "root-el",
       } as React.ComponentProps<typeof Image>),
     );
     expectPassthrough(html);
+    expect(html).not.toMatch(/lazyboundary|lazyroot/i);
+    expect(html).not.toContain("300px");
+    expect(html).not.toContain("root-el");
     expect(html).not.toContain("other.png");
     expect(html).not.toMatch(/srcset=/i);
     expect(html).toContain('tabindex="0"');
