@@ -159,6 +159,7 @@ describe("vinext:require-condition-resolution", () => {
       `const Eager = require("eager");`,
       `function load() { return require("lazy"); }`,
       `const loadArrow = (value = require("param")) => value;`,
+      `function loadOptional() { return require?.("optional"); }`,
     ].join("\n");
 
     const kept = await getTransform(createPlugin(resolve, undefined, undefined, () => true))(
@@ -168,6 +169,10 @@ describe("vinext:require-condition-resolution", () => {
     expect(kept?.code).toContain('require("/app/node_modules/eager/index.cjs.vinext-require.js")');
     expect(kept?.code).toContain('require("lazy")');
     expect(kept?.code).toContain('require("param")');
+    // The CommonJS transform still hoists an optional call.
+    expect(kept?.code).toContain(
+      'require?.("/app/node_modules/optional/index.cjs.vinext-require.js")',
+    );
     expect(resolve).not.toHaveBeenCalledWith("lazy", expect.anything(), expect.anything());
     expect(resolve).not.toHaveBeenCalledWith("param", expect.anything(), expect.anything());
 

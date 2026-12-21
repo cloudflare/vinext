@@ -22,6 +22,7 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
+import { isLazyRequireCall, requirePlaceholder } from "./commonjs-lazy-require.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
@@ -135,15 +136,14 @@ function collectLiteralRequires(
   collectDirectScopeBindings(root, rootScope);
   collectVarScopeBindings(root, rootScope);
 
-  function visit(node: ESTree.Node, parentScope: AstScope): void {
+  function visit(node: ESTree.Node, parentScope: AstScope, inFunction = false): void {
     let scope = parentScope;
     if (isFunctionNode(node)) {
-      if (skipFunctionScoped) return;
       const parameterScope = createAstScope(parentScope);
       collectBindingNames(node.id, parameterScope.bindings);
       for (const parameter of node.params) {
         collectBindingNames(parameter, parameterScope.bindings);
-        visit(parameter, parameterScope);
+        visit(parameter, parameterScope, true);
       }
 
       const body = node.body;
@@ -152,19 +152,19 @@ function collectLiteralRequires(
         collectDirectScopeBindings(body, bodyScope);
         collectVarScopeBindings(body, bodyScope);
         if (body.type === "BlockStatement") {
-          for (const statement of body.body) visit(statement, bodyScope);
+          for (const statement of body.body) visit(statement, bodyScope, true);
         } else {
-          visit(body, bodyScope);
+          visit(body, bodyScope, true);
         }
       }
       return;
     }
 
     if (node.type === "SwitchStatement") {
-      visit(node.discriminant, parentScope);
+      visit(node.discriminant, parentScope, inFunction);
       const switchScope = createAstScope(parentScope);
       collectSwitchScopeBindings(node, switchScope);
-      for (const switchCase of node.cases) visit(switchCase, switchScope);
+      for (const switchCase of node.cases) visit(switchCase, switchScope, inFunction);
       return;
     }
 
@@ -194,6 +194,9 @@ function collectLiteralRequires(
     }
 
     if (node.type === "CallExpression") {
+      // The CommonJS transform hides this call from its hoist, and the
+      // bundler resolves it under the `require` conditions itself.
+      if (skipFunctionScoped && inFunction && isLazyRequireCall(node)) return;
       const callee = unwrapExpression(node.callee);
       const args = node.arguments;
       const argument = unwrapExpression(args[0]);
@@ -211,7 +214,7 @@ function collectLiteralRequires(
       }
     }
 
-    forEachAstChild(node, (child) => visit(child, scope));
+    forEachAstChild(node, (child) => visit(child, scope, inFunction));
   }
 
   for (const statement of root.body) visit(statement, rootScope);
@@ -243,7 +246,8 @@ export function createRequireConditionResolutionPlugin(
   defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
   // Modules whose `require()` calls inside functions the CommonJS transform
   // leaves to the bundler (see `hideFunctionScopedRequires`), which resolves
-  // them under the `require` conditions itself.
+  // them under the `require` conditions itself. Optional calls aren't left
+  // to it, and are still pre-resolved.
   leavesFunctionScopedRequires: (id: string, environment: Environment) => boolean = () => false,
 ): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`
@@ -320,7 +324,10 @@ export function createRequireConditionResolutionPlugin(
         const requires = collectLiteralRequires(
           code,
           id,
-          leavesFunctionScopedRequires(cleanId, this.environment),
+          // `hideFunctionScopedRequires` hides exactly these calls, given a
+          // free placeholder.
+          leavesFunctionScopedRequires(cleanId, this.environment) &&
+            requirePlaceholder(code) !== null,
         );
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 

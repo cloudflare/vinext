@@ -2,16 +2,20 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   functionScopedRequireCallees,
   hideFunctionScopedRequires,
+  requirePlaceholder,
 } from "../packages/vinext/src/plugins/commonjs-lazy-require.js";
 
 // A require() inside a function runs only when the function is called, as in
 // Next.js: test/e2e/app-dir/non-root-project-monorepo/apps/web/app/source-maps-rsc/page.tsx
 // (see tests/app-lazy-require.test.ts for the build it keeps working).
 
+// `require` spelled with a unicode escape.
+const ESCAPED_REQUIRE = `req${"\\"}u0075ire`;
+
 function calledSpecifiers(code: string, id = "/app/page.js"): string[] {
   return functionScopedRequireCallees(code, id).map(({ end }) => {
     const rest = code.slice(end);
-    return /^[\s)]*\(\s*["'`]([^"'`]*)/.exec(rest)?.[1] ?? "";
+    return /^(?:[\s)]|\/\*.*?\*\/)*\(\s*["'`]([^"'`]*)/.exec(rest)?.[1] ?? "";
   });
 }
 
@@ -36,6 +40,24 @@ describe("functionScopedRequireCallees", () => {
       "parameter",
       "inner",
     ]);
+  });
+
+  it("finds the commented and unicode-escaped spellings vite-plugin-commonjs hoists", () => {
+    const code = [
+      `function commented() { return require /* comment */ ("commented"); }`,
+      `function parenthesized() { return ( (require /* c */ ) )("parenthesized"); }`,
+      `function escaped() { return ${ESCAPED_REQUIRE}("escaped"); }`,
+    ].join("\n");
+
+    expect(calledSpecifiers(code)).toEqual(["commented", "parenthesized", "escaped"]);
+    // The prescan lets a module through whose only call is escaped.
+    expect(
+      calledSpecifiers(`function escaped() { return ${ESCAPED_REQUIRE}("escaped"); }`),
+    ).toEqual(["escaped"]);
+  });
+
+  it("skips optional calls, which Rolldown keeps as runtime calls", () => {
+    expect(calledSpecifiers(`function load() { return require?.("optional"); }`)).toEqual([]);
   });
 
   it("skips requires with a non-literal argument, which vite-plugin-commonjs maps", () => {
@@ -71,12 +93,25 @@ describe("hideFunctionScopedRequires", () => {
     expect(hideFunctionScopedRequires(`module.exports = require("top");`, "/app/a.js")).toBeNull();
   });
 
-  it("keeps the previous behaviour for a module that already uses the placeholder", () => {
-    expect(
-      hideFunctionScopedRequires(
-        `const __vnxr_ = 1;\nfunction load() { return require("lazy"); }`,
-        "/app/page.js",
-      ),
-    ).toBeNull();
+  it("hides an escaped callee at its own length and restores it as require", () => {
+    const code = `function load() { return (${ESCAPED_REQUIRE})("lazy"); }`;
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+
+    expect(hidden).not.toBeNull();
+    expect(hidden!.code).toHaveLength(code.length);
+    expect(hidden!.code).not.toContain(ESCAPED_REQUIRE);
+    expect(hidden!.restore(hidden!.code)).toBe(
+      `function load() { return (require${" ".repeat(ESCAPED_REQUIRE.length - 7)})("lazy"); }`,
+    );
+  });
+
+  it("picks a placeholder the module doesn't contain, and leaves its own text alone", () => {
+    const code = `const __vn000 = "__vn001";\nfunction load() { return require("lazy"); }`;
+    expect(requirePlaceholder(code)).toBe("__vn002");
+
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+    expect(hidden).not.toBeNull();
+    expect(hidden!.code).not.toContain(`require("lazy")`);
+    expect(hidden!.restore(hidden!.code)).toBe(code);
   });
 });

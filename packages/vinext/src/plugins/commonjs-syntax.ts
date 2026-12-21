@@ -25,6 +25,15 @@ export const COMMONJS_SYNTAX_CODE_FILTER = [
   COMMONJS_MEMBER_BASE_RE,
 ];
 
+/**
+ * Whether `code` may hold a `require` call vite-plugin-commonjs rewrites:
+ * the `require` part of {@link COMMONJS_SYNTAX_CODE_FILTER}, unicode escapes
+ * included.
+ */
+export function mayContainRequireCall(code: string): boolean {
+  return COMMONJS_REQUIRE_CALL_RE.test(code) || code.includes("\\u");
+}
+
 /** Whether `code` passes {@link COMMONJS_SYNTAX_CODE_FILTER}. */
 export function mayContainCommonJsSyntax(code: string): boolean {
   return COMMONJS_SYNTAX_CODE_FILTER.some((pattern) =>
