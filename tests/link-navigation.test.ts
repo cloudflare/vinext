@@ -2227,7 +2227,9 @@ describe("Link prefetch scheduling", () => {
           (entry) => entry.prefetchKind === "head",
         );
       await Promise.all(
-        Array.from(navigation.getPrefetchCache().values()).map((entry) => entry.pending),
+        Array.from(navigation.getPrefetchCache().values()).map(
+          (entry) => entry.pending ?? Promise.resolve(),
+        ),
       );
       expect(headEntry()?.snapshot).toBeDefined();
 
