@@ -105,31 +105,45 @@ function moduleExportsObjectLiteral(
   return assignsModuleExports && value?.type === "ObjectExpression" ? value : undefined;
 }
 
-/** Whether `node` is `module.exports`, or `exports`, which may alias it. */
+/**
+ * Whether `node` is the member expression `<object>.<property>`, also spelled
+ * with a statically known computed name (`<object>["<property>"]`).
+ */
+function isStaticMember(node: ESTree.Node, object: string, property: string): boolean {
+  if (
+    node.type !== "MemberExpression" ||
+    node.object.type !== "Identifier" ||
+    node.object.name !== object
+  ) {
+    return false;
+  }
+  const name = node.computed
+    ? staticStringValue(node.property)
+    : node.property.type === "Identifier"
+      ? node.property.name
+      : null;
+  return name === property;
+}
+
+/**
+ * Whether `node` is `module.exports` (however its member is spelled), or
+ * `exports`, which may alias it.
+ */
 function isExportsObject(node: ESTree.Node | undefined): boolean {
   return (
     node !== undefined &&
-    (isModuleExports(node) || (node.type === "Identifier" && node.name === "exports"))
-  );
-}
-
-/** Whether `node` is the member expression `<object>.<property>`. */
-function isStaticMember(node: ESTree.Node, object: string, property: string): boolean {
-  return (
-    node.type === "MemberExpression" &&
-    !node.computed &&
-    node.object.type === "Identifier" &&
-    node.object.name === object &&
-    node.property.type === "Identifier" &&
-    node.property.name === property
+    (isStaticMember(node, "module", "exports") ||
+      (node.type === "Identifier" && node.name === "exports"))
   );
 }
 
 /**
  * The keys `program` redefines on `module.exports` (or `exports`) with
  * `Object.defineProperty`, `Reflect.defineProperty` or
- * `Object.defineProperties`, anywhere in the module, or `undefined` when one
- * of those calls names a key that can't be read statically. Such a key may be
+ * `Object.defineProperties`, anywhere in the module (members may be spelled
+ * with static computed names, such as `Object["defineProperty"]`), or
+ * `undefined` when one of those calls names a key that can't be read
+ * statically. Such a key may be
  * an accessor by the time the facade reads it.
  */
 function redefinedExportKeys(program: ESTree.Program): Set<string> | undefined {

@@ -240,6 +240,15 @@ describe("addModuleExportsObjectKeys", () => {
     [
       `(() => { Object.defineProperty(exports, "foo", { get() { throw new Error("getter ran"); } }); })();`,
     ],
+    [
+      `Object["defineProperty"](module.exports, "foo", { get() { throw new Error("getter ran"); } });`,
+    ],
+    [
+      `Reflect[\`defineProperty\`](module["exports"], "foo", { get() { throw new Error("getter ran"); } });`,
+    ],
+    [
+      `Object['defineProperties'](module['exports'], { foo: { get() { throw new Error("getter ran"); } } });`,
+    ],
   ])("leaves a key alone when the module redefines it: %s", async (redefinition) => {
     const source = [`exports = module.exports = { foo: 1, bar: 2 };`, redefinition].join("\n");
     const { added } = await transformAndAdd(source);
