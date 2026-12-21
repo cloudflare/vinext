@@ -18,7 +18,7 @@ import { isUnknownRecord } from "./record.js";
 
 const ABSOLUTE_PATH_RE = /^(?:[A-Za-z]:)?[\\/]/;
 
-export function cssModuleNotFoundMessage(specifier: string): string {
+function cssModuleNotFoundMessage(specifier: string): string {
   return (
     `Module not found: Can't resolve '${specifier}'\n\n` +
     "https://nextjs.org/docs/messages/module-not-found"
