@@ -104,6 +104,33 @@ describe("prerender cache reads", () => {
     expect(response.status).toBe(500);
   });
 
+  it("fails the page when a detached call starts in an immediate after the page settled", async () => {
+    const { hanging, prerender } = await setUp(0);
+    // Run the prerender from an immediate, so the event loop's timers come
+    // before its next immediates.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const response = await prerender(() => {
+      // Like work React schedules with `setImmediate`, the call starts in an
+      // immediate the page queues once it settled. Rendering keeps the turn
+      // busy for a few milliseconds after that, so a zero-delay timer queued
+      // when the page settled is due before the immediate runs.
+      const queueLate = (hops: number): void => {
+        if (hops > 0) {
+          void Promise.resolve().then(() => queueLate(hops - 1));
+          return;
+        }
+        const until = Date.now() + 3;
+        while (Date.now() < until);
+        setImmediate(() => void hanging().catch(() => {}));
+      };
+      queueLate(100);
+      return new Response("rendered");
+    });
+
+    expect(response.status).toBe(500);
+  });
+
   it("accepts the page once its detached call settles", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");

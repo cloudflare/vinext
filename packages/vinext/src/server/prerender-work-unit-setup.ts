@@ -53,6 +53,20 @@ export function runAsDevPageRender<T>(fn: () => T): T {
   return workUnitAsyncStorage.run({ ...store, devRenderStage: { dynamic: false } }, fn);
 }
 
+/**
+ * Waits an immediate, then a zero-delay timer, as Next.js's `CacheSignal` does
+ * before it reports the cache ready (`scheduleImmediateAndTimeoutWithCleanup`
+ * in cache-signal.ts, without an immediate tracker). A timer alone can run
+ * before an immediate queued alongside it.
+ */
+function waitForImmediateThenTimer(): Promise<void> {
+  return new Promise((resolve) => {
+    const scheduleTimer = () => setTimeout(resolve, 0);
+    if (typeof setImmediate === "function") setImmediate(scheduleTimer);
+    else scheduleTimer();
+  });
+}
+
 function runWithWorkUnit(
   fn: () => Promise<Response>,
   options?: { cacheComponents?: boolean; route?: string | (() => string) },
@@ -116,15 +130,16 @@ async function runWithPrerenderWorkUnitOwner(
       // accepts a prerender, wait for the cache calls still running, such as
       // one the page started without awaiting it, even while its lookup runs:
       // one whose fill times out fails the page. Each fill settles by its
-      // timeout at the latest. Like `cacheReady()`, which waits a task once no
-      // read is pending, a call started by the work a settled one resumes still
-      // counts.
+      // timeout at the latest. Like `cacheReady()`, which waits an immediate
+      // and then a timer once no read is pending, a call started by the work
+      // a settled one resumes, or by rendering React schedules with
+      // `setImmediate`, still counts.
       while (!failedWith) {
         if (pendingReads.size > 0) {
           await Promise.race([Promise.all(pendingReads), failure]);
           continue;
         }
-        await Promise.race([new Promise<void>((resolve) => setTimeout(resolve, 0)), failure]);
+        await Promise.race([waitForImmediateThenTimer(), failure]);
         if (pendingReads.size === 0) break;
       }
       if (!failedWith) return result.response;
