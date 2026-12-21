@@ -51,7 +51,9 @@ const DATA_URI_SPECIFIER_PREFIX = "vinext-import-type-data:";
 // the media type, an optional encoding, and everything after the first comma
 // as the data, `#` included.
 const DATA_URI_PARTS_RE = /^\s*data:([^;,]*)(?:;([^,]+))?,([\s\S]*)$/i;
-const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// One 4-character base64 block, padded or not.
+const BASE64_BLOCK_RE = /^[A-Za-z0-9+/]{2}(?:==|[A-Za-z0-9+/]=|[A-Za-z0-9+/]{2})$/;
+const HEX_RE = /^[0-9a-fA-F]{2}$/;
 
 /**
  * vinext:import-type-attributes — `with { type: "text" }` and
@@ -79,13 +81,21 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
   // at the very end of a specifier counts.
   const markerParam = `vinext-import-type-${randomBytes(8).toString("hex")}`;
   const markerRe = new RegExp(`[?&]${markerParam}=(text|bytes)$`);
-  // The virtual modules `resolveId` made, by id. `load` reads only these, so a
-  // virtual id a client writes (`/@id/__x00__vinext-import-type:...`) reads
-  // nothing.
+  // The virtual modules `resolveId` made, by environment and id. `load` reads
+  // only the current environment's, so a virtual id a client writes
+  // (`/@id/__x00__vinext-import-type:...`) reads nothing, not even a file
+  // that a server environment imports. Vite shares plugin objects across
+  // environments, hence the environment in the key.
   const virtualModules = new Map<string, VirtualSource>();
-  const virtualId = (label: string, source: VirtualSource, type: ImportType): string => {
+  const virtualModuleKey = (environment: string, id: string) => `${environment}\n${id}`;
+  const virtualId = (
+    environment: string,
+    label: string,
+    source: VirtualSource,
+    type: ImportType,
+  ): string => {
     const id = `${VIRTUAL_PREFIX}${label}:${type}`;
-    virtualModules.set(id, source);
+    virtualModules.set(virtualModuleKey(environment, id), source);
     return id;
   };
 
@@ -134,7 +144,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           // Turbopack reads data URIs as sources (`parse_data_uris` in
           // `apply_esm_specific_options`), and the attribute applies to them.
           const specifier = DATA_URI_RE.test(node.source.value)
-            ? `${DATA_URI_SPECIFIER_PREFIX}${Buffer.from(node.source.value.trim()).toString("base64url")}`
+            ? `${DATA_URI_SPECIFIER_PREFIX}${Buffer.from(node.source.value).toString("base64url")}`
             : node.source.value;
           output.overwrite(
             node.source.start,
@@ -166,7 +176,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
             );
           }
           const hash = createHash("sha256").update(uri).digest("base64url").slice(0, 16);
-          return virtualId(`data:${hash}`, { kind: "data", uri }, type);
+          return virtualId(this.environment.name, `data:${hash}`, { kind: "data", uri }, type);
         }
 
         // Turbopack resolves these requests without extensions
@@ -186,7 +196,12 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
             );
           }
           const canonical = canonicalizeFilePath(filePath);
-          return virtualId(fileLabel(canonical, suffix), { kind: "file", path: canonical }, type);
+          return virtualId(
+            this.environment.name,
+            fileLabel(canonical, suffix),
+            { kind: "file", path: canonical },
+            type,
+          );
         }
 
         const resolved = await this.resolve(request, importer, { ...options, skipSelf: true });
@@ -198,14 +213,19 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
             `[vinext] Could not read "${request}" imported with { type: "${type}" }: it resolved to "${resolved.id}", which is not a file.`,
           );
         }
-        return virtualId(fileLabel(filePath, suffix), { kind: "file", path: filePath }, type);
+        return virtualId(
+          this.environment.name,
+          fileLabel(filePath, suffix),
+          { kind: "file", path: filePath },
+          type,
+        );
       },
     },
 
     load: {
       filter: { id: VIRTUAL_ID_RE },
       handler(id) {
-        const source = virtualModules.get(id);
+        const source = virtualModules.get(virtualModuleKey(this.environment.name, id));
         if (!source) {
           return this.error(
             `[vinext] Unknown module "${id}": modules imported with a type attribute are only loaded for imports in the app's code.`,
@@ -255,10 +275,12 @@ function splitQueryAndFragment(request: string): [path: string, suffix: string] 
   return index === -1 ? [request, ""] : [request.slice(0, index), request.slice(index)];
 }
 
-// A query or fragment is base64url-encoded, so its `?` and `#` don't end up
-// in the dev server's URL for the module.
+// The query and fragment are base64url-encoded after a `~`, so their `?` and
+// `#` don't end up in the dev server's URL for the module. base64url has no
+// `~`, so the last `~` always splits the label the same way: two different
+// files, or queries, never share a label.
 function fileLabel(filePath: string, suffix: string): string {
-  return suffix ? `${filePath}~${Buffer.from(suffix).toString("base64url")}` : filePath;
+  return `${filePath}~${Buffer.from(suffix).toString("base64url")}`;
 }
 
 // Turbopack's `DataUriSource` (`turbopack-core/src/data_uri_source.rs`):
@@ -269,10 +291,42 @@ function decodeDataUri(uri: string): Buffer {
   if (!match) throw new Error("it has no comma before its data");
   const encoding = match[2] ?? "";
   const data = match[3];
-  if (encoding === "base64") {
-    if (!BASE64_RE.test(data)) throw new Error("its base64 data is invalid");
-    return Buffer.from(data, "base64");
-  }
-  if (encoding === "") return Buffer.from(decodeURIComponent(data));
+  if (encoding === "base64") return decodeBase64(data);
+  if (encoding === "") return percentDecode(data);
   throw new Error(`its encoding "${encoding}" is not supported`);
+}
+
+// `data_encoding::BASE64.decode`: padded 4-character blocks, which may be
+// concatenated (`Zg==bw==`), each canonical (no non-zero trailing bits, so
+// `Zh==` is invalid).
+function decodeBase64(data: string): Buffer {
+  if (data.length % 4 !== 0) throw new Error("its base64 data is not padded");
+  const blocks: Buffer[] = [];
+  for (let i = 0; i < data.length; i += 4) {
+    const block = data.slice(i, i + 4);
+    const decoded = BASE64_BLOCK_RE.test(block) ? Buffer.from(block, "base64") : null;
+    if (!decoded || decoded.toString("base64") !== block) {
+      throw new Error(`its base64 data is invalid at "${block}"`);
+    }
+    blocks.push(decoded);
+  }
+  return Buffer.concat(blocks);
+}
+
+// `urlencoding::decode`: `%` and two hex digits is a byte, any other `%` is
+// kept as is, and the result must be UTF-8.
+function percentDecode(data: string): Buffer {
+  const parts: Buffer[] = [];
+  let start = 0;
+  for (let i = data.indexOf("%"); i !== -1; i = data.indexOf("%", i + 1)) {
+    const hex = data.slice(i + 1, i + 3);
+    if (!HEX_RE.test(hex)) continue;
+    parts.push(Buffer.from(data.slice(start, i)), Buffer.from([Number.parseInt(hex, 16)]));
+    start = i + 3;
+    i += 2;
+  }
+  parts.push(Buffer.from(data.slice(start)));
+  const bytes = Buffer.concat(parts);
+  new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return bytes;
 }

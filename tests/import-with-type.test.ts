@@ -7,6 +7,7 @@
 // way is read, never executed. The attribute decides the module type, so the
 // same file imported with different attributes yields distinct modules, and
 // it wins over `turbopack.rules` for that import.
+import fs from "node:fs";
 import path from "node:path";
 import type { Server } from "node:http";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
@@ -15,6 +16,7 @@ import vinext from "../packages/vinext/src/index.js";
 import { createImportTypeAttributesPlugin } from "../packages/vinext/src/plugins/import-type-attributes.js";
 import { createIsolatedFixture, removeIsolatedFixtureSync, testCacheDir } from "./helpers.js";
 
+const VIRTUAL_PREFIX = "\0vinext-import-type:";
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-import-with-type");
 
 const jsContent = `export const nope = 'nope'
@@ -71,6 +73,9 @@ const expectedForms = {
   dataUriText: "hello world\n",
   dataUriQueryText: "hello?vinext-import-type=bytes",
   dataUriFragmentText: "hello#world",
+  dataUriSpaceText: "hello ",
+  dataUriPercentText: "100%",
+  dataUriBase64Text: "fo",
   queryBytes: { content: "this is some data\n", distinctModules: true },
   dynamicText: "executed as JavaScript",
 };
@@ -167,7 +172,20 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
         /Could not resolve "\.\/payload" imported with \{ type: "text" \}/,
       );
       const exact = await container.resolveId(markedSpecifier("./payload.js"), importer);
-      expect(exact?.id).toMatch(/^\0vinext-import-type:.*\/app\/api\/forms\/payload\.js:text$/);
+      expect(exact?.id).toMatch(/^\0vinext-import-type:.*\/app\/api\/forms\/payload\.js~:text$/);
+    }, 60_000);
+
+    // Turbopack's base64 decoding is canonical: `Zh==` has non-zero trailing
+    // bits.
+    it("rejects non-canonical base64 data URIs", async () => {
+      const container = server!.environments.rsc.pluginContainer;
+      const importer = path.join(root, "app/api/forms/route.js");
+      const resolved = await container.resolveId(
+        markedSpecifier("data:text/plain;base64,Zh=="),
+        importer,
+      );
+      if (!resolved) throw new Error("Expected the data URI to resolve");
+      await expect(container.load(resolved.id)).rejects.toThrow(/base64 data is invalid at "Zh=="/);
     }, 60_000);
 
     // Only specifiers the plugin's own transform wrote, and virtual ids its
@@ -178,11 +196,23 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
         "/app/api/some.js?vinext-import-type=text",
         `/@fs${outside}?vinext-import-type=text`,
         `/@id/__x00__vinext-import-type:${outside}:text`,
+        `/@id/__x00__vinext-import-type:${outside}~:text?import`,
         `/@id/__x00__vinext-import-type:${path.join(root, "next.config.mjs")}:text`,
+        `/@id/__x00__vinext-import-type:${path.join(root, "next.config.mjs")}~:text?import`,
       ]) {
         const body = await (await fetch(`${baseUrl}${url}`)).text();
         expect(body, url).not.toMatch(/export default "/);
       }
+      // A file a server environment imports with a type attribute isn't
+      // served to the client by its virtual id.
+      const rscOnly = `${VIRTUAL_PREFIX}${fs.realpathSync(root)}/app/api/some.js~:text`;
+      await fetch(`${baseUrl}/api`);
+      const rscCode = await server!.environments.rsc.pluginContainer.load(rscOnly);
+      expect(JSON.stringify(rscCode)).toContain("please dont execute me");
+      const clientBody = await (
+        await fetch(`${baseUrl}/@id/${rscOnly.replace("\0", "__x00__")}?import`)
+      ).text();
+      expect(clientBody).not.toMatch(/export default "/);
       // The JavaScript module runs as JavaScript.
       const some = await (await fetch(`${baseUrl}/app/api/some.js?vinext-import-type=text`)).text();
       expect(some).toMatch(/throw new Error\(["']please dont execute me["']\)/);
