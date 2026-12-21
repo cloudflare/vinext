@@ -14,7 +14,7 @@ const MAX_LOGGED_EXPORT_PATH_LENGTH = 1024;
  * Ported from Next.js: packages/next/src/export/utils.ts (formatLoggedExportPath)
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/utils.ts
  */
-export function formatLoggedExportPath(path: string): string {
+function formatLoggedExportPath(path: string): string {
   // Bound the input before escaping control characters and limit the output
   // too, since an escape sequence can take up several characters.
   const prefix = path.slice(0, MAX_LOGGED_EXPORT_PATH_LENGTH + 1);
