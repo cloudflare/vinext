@@ -136,6 +136,14 @@ function isPagesNoFallbackRejection(props: WorkerResponseStageProps, response: R
   );
 }
 
+/** A copy of `ctx` without the request's cacheability probe or admission state. */
+function withoutCacheabilityState(ctx: ExecutionContextLike): ExecutionContextLike {
+  if (!Reflect.has(ctx, CACHEABILITY_REQUEST_STATE)) return ctx;
+  const copy: ExecutionContextLike = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx);
+  Reflect.deleteProperty(copy, CACHEABILITY_REQUEST_STATE);
+  return copy;
+}
+
 type PagesStageRuntimeDispatch = (
   request: Request,
   props: WorkerResponseStageProps,
@@ -823,7 +831,18 @@ async function handleRequestImpl(
         // including when a rewrite targets it there.
         if (resolvedPathnameHasBasePath && isImageOptimizationPath(requestPathname)) {
           const imageUrl = new URL(resolvedUrl, request.url);
-          const imageRequest = cloneRequestWithUrl(request, imageUrl.href);
+          // Next.js runs the image handler after middleware, so its ETag check
+          // and format negotiation read the request headers after middleware's
+          // overrides. The handler never reads the body, which middleware may
+          // have read already for a POST, so the request is made without it.
+          const imageRequest = attachRequestCfMetadata(
+            new Request(imageUrl, {
+              method: request.method,
+              headers: filesystemRequest.headers,
+              signal: request.signal,
+            }),
+            request,
+          );
           const allowedWidths = [
             ...(vinextConfig?.images?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
             ...(vinextConfig?.images?.imageSizes ?? DEFAULT_IMAGE_SIZES),
@@ -899,6 +918,10 @@ async function handleRequestImpl(
           : sourcePathname,
         requestContext: requestContextFromRequest(pipelineSourceRequest),
       });
+      // The source's API route or page must not classify itself into this
+      // image request's cacheability probe or admission, which the
+      // single-entry Worker finalizes the optimized image with.
+      const sourceCtx = withoutCacheabilityState(ctx);
       const sourceCacheability = (
         stageRequest: Request,
         routeUrl: string,
@@ -939,7 +962,7 @@ async function handleRequestImpl(
             props,
             { cache: "bypass" },
             env,
-            ctx,
+            sourceCtx,
           );
           // Routing resumes past a `fallback: false` rejection, as for any request.
           return isPagesNoFallbackRejection(props, response)
@@ -960,7 +983,7 @@ async function handleRequestImpl(
             },
             { cache: "bypass" },
             env,
-            ctx,
+            sourceCtx,
           ),
         serveFilesystemRoute: async (
           candidate,

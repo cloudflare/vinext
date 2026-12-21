@@ -13,12 +13,16 @@
  * The worker bundles vinext's `dist`, so rebuild it after changing the source.
  */
 import { randomUUID } from "node:crypto";
+import { glob } from "node:fs/promises";
 import http, { type IncomingHttpHeaders } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { readPrerenderSecret } from "../packages/vinext/src/build/server-manifest.js";
 import vinext from "../packages/vinext/src/index.js";
+import { VINEXT_CACHEABILITY_PROBE_HEADER } from "../packages/vinext/src/server/headers.js";
+import { VINEXT_PRERENDER_SECRET_HEADER } from "../packages/vinext/src/utils/protocol-headers.js";
 import {
   createIsolatedFixture,
   startWorkerdWorker,
@@ -42,7 +46,7 @@ type CloudflarePluginFactory = (options: {
 function useWorkerdFixture(
   fixtureDir: string,
   viteEnvironment: ViteEnvironmentOption,
-): () => string {
+): { baseUrl: () => string; root: () => string } {
   let root = "";
   let worker: WorkerdWorker | undefined;
 
@@ -78,7 +82,7 @@ function useWorkerdFixture(
     if (root) await removeIsolatedFixture(root);
   });
 
-  return () => worker!.baseUrl;
+  return { baseUrl: () => worker!.baseUrl, root: () => root };
 }
 
 function imageUrl(baseUrl: string, source: string, width = 64): string {
@@ -104,18 +108,15 @@ async function expectRefused(baseUrl: string, svgSource: string, htmlSource: str
   await html.arrayBuffer();
 }
 
-// Next.js' sendEtagResponse answers the image's ETag with a 304. fetch() adds
-// `Cache-Control: no-cache` to a conditional request, which forces a full
-// response, so revalidate over raw HTTP like a browser does.
-async function expectNotModified(url: string, etag: string | null): Promise<void> {
-  expect(etag).toBeTruthy();
-  const revalidated = await new Promise<{
-    status?: number;
-    headers: IncomingHttpHeaders;
-    body: string;
-  }>((resolve, reject) => {
+// fetch() adds `Cache-Control: no-cache` to a conditional request, which
+// forces a full response, so revalidate over raw HTTP like a browser does.
+function revalidate(
+  url: string,
+  headers: Record<string, string>,
+): Promise<{ status?: number; headers: IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
     http
-      .get(url, { headers: { "If-None-Match": etag! } }, (response) => {
+      .get(url, { headers }, (response) => {
         let body = "";
         response.setEncoding("utf8");
         response.on("data", (chunk: string) => (body += chunk));
@@ -125,6 +126,12 @@ async function expectNotModified(url: string, etag: string | null): Promise<void
       })
       .on("error", reject);
   });
+}
+
+// Next.js' sendEtagResponse answers the image's ETag with a 304.
+async function expectNotModified(url: string, etag: string | null): Promise<void> {
+  expect(etag).toBeTruthy();
+  const revalidated = await revalidate(url, { "If-None-Match": etag! });
   expect(revalidated.status).toBe(304);
   expect(revalidated.headers.etag).toBe(etag);
   expect(revalidated.headers["x-nextjs-cache"]).toBeUndefined();
@@ -132,7 +139,7 @@ async function expectNotModified(url: string, etag: string | null): Promise<void
 }
 
 describe("/_next/image with a route-served source on the Workers runtime (App Router)", () => {
-  const baseUrl = useWorkerdFixture(CF_APP_FIXTURE_DIR, {
+  const { baseUrl } = useWorkerdFixture(CF_APP_FIXTURE_DIR, {
     name: "rsc",
     childEnvironments: ["ssr"],
   });
@@ -170,7 +177,7 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
 });
 
 describe("/_next/image with a route-served source on the Workers runtime (Pages Router)", () => {
-  const baseUrl = useWorkerdFixture(CF_PAGES_FIXTURE_DIR, { name: "ssr" });
+  const { baseUrl, root } = useWorkerdFixture(CF_PAGES_FIXTURE_DIR, { name: "ssr" });
 
   it("serves a source an API route sends, without the route's cookie", async () => {
     const url = imageUrl(baseUrl(), `/api/pixel/${randomUUID()}`, 640);
@@ -179,6 +186,42 @@ describe("/_next/image with a route-served source on the Workers runtime (Pages 
     const etag = res.headers.get("etag");
     await expectPng(res);
     await expectNotModified(url, etag);
+  });
+
+  // Next.js runs the image handler after middleware, so its ETag check reads
+  // the request headers after middleware's overrides: a validator the
+  // fixture's middleware removes yields a 200.
+  it("checks an API route source's ETag against middleware's request headers", async () => {
+    const url = imageUrl(baseUrl(), `/api/pixel/${randomUUID()}`, 640);
+    const res = await fetch(url);
+    const etag = res.headers.get("etag");
+    await expectPng(res);
+    const revalidated = await revalidate(url, {
+      "If-None-Match": etag!,
+      "x-mw-drop-if-none-match": "1",
+    });
+    expect(revalidated.status).toBe(200);
+    expect(revalidated.headers["content-type"]).toBe("image/png");
+  });
+
+  // The App Router renders a source outside the image request's cacheability
+  // probe too. The image request resolves no page route of its own, so its
+  // probe never reports the source's API route as the route it classified.
+  it("keeps an API route source out of the image request's cacheability probe", async () => {
+    const serverManifest = (await glob("**/vinext-server.json", { cwd: root() }).next()).value;
+    expect(serverManifest).toBeTruthy();
+    const secret = readPrerenderSecret(path.dirname(path.join(root(), serverManifest!)));
+    expect(secret).toBeTruthy();
+    const res = await fetch(imageUrl(baseUrl(), `/api/pixel/${randomUUID()}`, 640), {
+      headers: {
+        [VINEXT_CACHEABILITY_PROBE_HEADER]: "identity",
+        [VINEXT_PRERENDER_SECRET_HEADER]: secret!,
+      },
+    });
+    const probe = (await res.json()) as { kind?: string; pattern?: string; state: string };
+    expect(probe).toMatchObject({ state: "probe-failed" });
+    expect(probe.kind).toBeUndefined();
+    expect(probe.pattern).toBeUndefined();
   });
 
   // Next.js' fetchInternalImage runs the source with the image request's
