@@ -55,6 +55,7 @@ import {
   VINEXT_CACHE_HEADER,
   VINEXT_METADATA_ROUTE_CACHE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
@@ -209,6 +210,11 @@ export type PrerenderRouteResult =
       routeSegments?: string[];
       /** Set to true when this is a PPR fallback shell. */
       fallback?: boolean;
+      /**
+       * Rendered by `route` past a `dynamicParams = false` route that rejected
+       * `path`, so it is seeded under `route`'s own cache entry for the path.
+       */
+      resumed?: true;
     }
   | {
       route: string;
@@ -2163,16 +2169,23 @@ export async function prerenderApp({
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
             // A route reached past a dynamicParams = false route that rejected
-            // the path is left to runtime, where it keeps a cache entry of its
-            // own: the build would store it under the path, which the
-            // rejecting route reads first.
+            // the path keeps a cache entry of its own, which the rejecting
+            // route does not read: the build seeds that entry when this route
+            // answered, and leaves the path to runtime when another one did.
+            const resumedRoute =
+              mode === "default"
+                ? response.headers.get(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER)
+                : null;
             const leftToRuntime =
-              mode === "default" && response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1";
+              mode === "default" &&
+              (response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1" ||
+                (resumedRoute !== null && (resumedRoute !== routePattern || isFallback)));
             if (!ok || leftToRuntime || cacheControl.includes("no-store")) {
               await response.body?.cancel();
               return {
                 cacheControl,
                 leftToRuntime,
+                resumed: false,
                 linkHeader,
                 html: null,
                 ok,
@@ -2193,6 +2206,7 @@ export async function prerenderApp({
             return {
               cacheControl,
               leftToRuntime: false,
+              resumed: resumedRoute !== null,
               linkHeader,
               html,
               ok: true,
@@ -2345,6 +2359,7 @@ export async function prerenderApp({
           ...(htmlRender.isSpecialError ? { responseStatus: htmlRender.status } : {}),
           ...(urlPath !== routePattern ? { path: urlPath } : {}),
           ...(isFallback ? { fallback: true } : {}),
+          ...(htmlRender.resumed ? { resumed: true as const } : {}),
         };
       } catch (e) {
         recordRenderError(e);
@@ -2594,6 +2609,7 @@ export function writePrerenderIndex(
         ...(r.locale ? { locale: r.locale } : {}),
         ...(r.path ? { path: r.path } : {}),
         ...(r.fallback ? { fallback: true } : {}),
+        ...(r.resumed ? { resumed: true as const } : {}),
       };
     }
     if (r.status === "skipped") {

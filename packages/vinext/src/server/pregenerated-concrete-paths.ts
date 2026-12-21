@@ -13,6 +13,17 @@ export function normalizePregeneratedPathname(pathname: string): string {
 }
 
 /**
+ * The cache pathname of an App route reached past a `dynamicParams = false`
+ * route that rejected the path. Next.js rejects before the rejecting route
+ * reads its response cache; vinext reads it first, so the route that answers
+ * keeps an entry of its own, at runtime and when the build seeds it.
+ */
+export function resumedRouteCachePathname(cachePathname: string, routePattern: string): string {
+  const separator = cachePathname.includes("?") ? "&" : "?";
+  return `${cachePathname}${separator}__vinext_route=${encodeURIComponent(routePattern)}`;
+}
+
+/**
  * Stores concrete URL paths pre-rendered at build time per route pattern.
  * Used by the PPR fallback-shell guard to avoid serving fallback shells for
  * known routes whose exact cache entry is temporarily absent.

@@ -36,6 +36,7 @@ import {
   VINEXT_MW_CTX_HEADER,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
@@ -146,7 +147,10 @@ import { openForwardedMiddlewareContext } from "./forwarded-middleware-context.j
 import type { PagesRouteDataKind } from "./pages-route-data-kind.js";
 import { hasPagesPreviewCookie } from "./pages-response-stage.js";
 import { isInterceptionMatchedUrlPath, normalizePath } from "./normalize-path.js";
-import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
+import {
+  getRenderedConcreteUrlPathsForRoute,
+  resumedRouteCachePathname,
+} from "./pregenerated-concrete-paths.js";
 import { getScriptNonceFromHeaderSources } from "./csp.js";
 import { buildPageCacheTags } from "./implicit-tags.js";
 import { parseNextHttpErrorDigest } from "./next-error-digest.js";
@@ -345,11 +349,6 @@ function haveSamePageParams(first: AppPageParams, second: AppPageParams): boolea
 
 function rewriteCachePathname(sourcePathname: string, resolvedPathname: string): string {
   return `${sourcePathname}?__vinext_rewrite=${encodeURIComponent(resolvedPathname)}`;
-}
-
-function resumedRouteCachePathname(cachePathname: string, routePattern: string): string {
-  const separator = cachePathname.includes("?") ? "&" : "?";
-  return `${cachePathname}${separator}__vinext_route=${encodeURIComponent(routePattern)}`;
 }
 
 function requestOptsOutOfWorkerResponseStage(
@@ -3135,6 +3134,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       return canClaim;
     });
   };
+  // The App route that dispatched past a rejection, under its own cache entry.
+  let resumedRoutePattern: string | null = null;
   // The cache bypass a match adds, restored when routing resumes past it.
   let bypassInterceptionContextCacheBeforeMatch = bypassInterceptionContextCache;
   let interceptionResponseUncacheableBeforeMatch = interceptionResponseUncacheable;
@@ -3491,6 +3492,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       rejectedRoutePatterns.size > 0
         ? resumedRouteCachePathname(resolvedCachePathname, route.pattern)
         : resolvedCachePathname;
+    resumedRoutePattern = rejectedRoutePatterns.size > 0 ? route.pattern : null;
     // Hydrate lazy page/route-handler modules before the page-vs-handler dispatch
     // branch and any downstream synchronous module reads.
     if (options.ensureRouteLoaded) {
@@ -3829,6 +3831,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     setInterceptionResponseUncacheable(interceptionResponseUncacheableBeforeMatch);
     if (match) rejectedRoutePatterns.add(match.route.pattern);
     match = null;
+    resumedRoutePattern = null;
     response = await finishRouting();
   }
   if (
@@ -3836,12 +3839,17 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     typeof process !== "undefined" &&
     process.env?.VINEXT_PRERENDER === "1"
   ) {
-    // The build stores a prerender under its path, the entry a rejecting
-    // route reads before it checks its params, so a route reached past a
-    // rejection is left to runtime, which keeps an entry of its own for it,
-    // as the Pages pipeline leaves a page reached past `fallback: false`.
+    // A rejecting route reads the entry stored under the path before it checks
+    // its params, so the build seeds an App route reached past a rejection
+    // under that route's own entry, as runtime stores it. Anything else that
+    // answers is left to runtime, as the Pages pipeline leaves a page reached
+    // past `fallback: false`.
     const headers = new Headers(response.headers);
-    headers.set(VINEXT_PRERENDER_REWRITTEN_HEADER, "1");
+    if (resumedRoutePattern !== null) {
+      headers.set(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, resumedRoutePattern);
+    } else {
+      headers.set(VINEXT_PRERENDER_REWRITTEN_HEADER, "1");
+    }
     return preserveFullyBufferedBodyMetadata(
       response,
       new Response(response.body, {
