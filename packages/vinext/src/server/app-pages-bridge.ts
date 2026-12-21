@@ -174,10 +174,19 @@ export function matchPagesFallbackRoute(
   pagesEntry: PagesEntry,
   pathname: string,
   request: Request,
+  // `fallback: false` pages that already rejected the path, which matching
+  // skips as `renderPagesFallback` does.
+  noFallbackRoutes?: ReadonlySet<string>,
 ): PagesRouteMatch | "indeterminate" | null {
   const isApiPathname = pathname.startsWith("/api/") || pathname === "/api";
-  const matchRoute = isApiPathname ? pagesEntry.matchApiRoute : pagesEntry.matchPageRoute;
-  if (typeof matchRoute === "function") return matchRoute(pathname, request);
+  if (isApiPathname && typeof pagesEntry.matchApiRoute === "function") {
+    return pagesEntry.matchApiRoute(pathname, request);
+  }
+  if (!isApiPathname && typeof pagesEntry.matchPageRoute === "function") {
+    return noFallbackRoutes?.size
+      ? pagesEntry.matchPageRoute(pathname, request, noFallbackRoutes)
+      : pagesEntry.matchPageRoute(pathname, request);
+  }
   const handler = isApiPathname ? pagesEntry.handleApiRoute : pagesEntry.renderPage;
   return typeof handler === "function" ? "indeterminate" : null;
 }

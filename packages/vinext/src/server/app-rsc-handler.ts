@@ -925,6 +925,8 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   matchPagesRoute?: (
     pathname: string,
     request: Request,
+    /** `fallback: false` pages that already rejected the path, which matching skips. */
+    noFallbackRoutes?: ReadonlySet<string>,
   ) => PagesRouteMatchResult | Promise<PagesRouteMatchResult>;
   runMiddleware?: (options: RunAppMiddlewareOptions) => Promise<ApplyAppMiddlewareResult>;
   publicFiles: ReadonlySet<string>;
@@ -3112,10 +3114,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     ) {
       return false;
     }
-    const pagesMatch = await options.matchPagesRoute(
-      cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
-      request,
-    );
+    const pagesPathname = cleanPathnameIsRequestPathname ? requestPathname : cleanPathname;
+    // Matched without the pages that already rejected the path, as
+    // `renderPagesFallback` matches when routing resumes.
+    const pagesMatch = await (pagesNoFallbackRoutes.size > 0
+      ? options.matchPagesRoute(pagesPathname, request, pagesNoFallbackRoutes)
+      : options.matchPagesRoute(pagesPathname, request));
     if (pagesMatch === null) return false;
     if (pagesMatch === "indeterminate") return true;
     return pagesMatch.route.isDynamic && !pagesNoFallbackRoutes.has(pagesMatch.route.pattern);

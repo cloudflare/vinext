@@ -2288,7 +2288,7 @@ describe("App Router entry templates", () => {
       'import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry"',
     );
     expect(code).toContain(
-      "matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);",
+      "matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);",
     );
     expect(code).not.toContain("virtual:vinext-rsc-entry");
     expect(code).toContain(
@@ -2843,7 +2843,7 @@ describe("App Router entry templates", () => {
 
     expect(() => parseAst(code)).not.toThrow();
     expect(code).toContain(
-      "async matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);",
+      "async matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);",
     );
   });
 

@@ -775,8 +775,8 @@ const __requestHandler = createAppRscRequestHandler({
   renderNotFound: async () => null,
   ${
     hasPagesDir
-      ? `matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
+      ? `matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
@@ -2324,8 +2324,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   },
   ${
     hasPagesDir
-      ? `async matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
+      ? `async matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
