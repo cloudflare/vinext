@@ -155,6 +155,7 @@ const projectServers = {
       "app-router/external-rewrite-host-capture.spec.ts",
       "app-router/tsconfig-exact-path.spec.ts",
       "app-router/nextjs-compat/segment-cache-dynamic-params.spec.ts",
+      "app-router/nextjs-compat/client-reference-side-effects.spec.ts",
     ],
     use: { baseURL: "http://localhost:4198" },
     server: {
