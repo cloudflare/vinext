@@ -1005,14 +1005,17 @@ function commonjsTransformFilter(
 const LOOSE_COMMONJS_EXTENSION_RE = /\.c?js$/i;
 
 /**
- * Whether `file` (slash-normalized, without a query) is a `.js` or `.cjs` file
- * in a `node_modules` directory that doesn't belong to a package there, like
- * Next.js's module-ids fixture's `node_modules/external-module-with-long-name.js`.
- * Node's package scope lookup stops at a `node_modules` directory, so such a
- * file is CommonJS (an `.mjs` one stays ESM), and no dependency pre-bundle
- * covers it: the browser would get its `module.exports` as is.
+ * Whether `file` (slash-normalized, without a query) is a CommonJS `.js` or
+ * `.cjs` file in a `node_modules` directory that doesn't belong to a package
+ * there, like Next.js's module-ids fixture's
+ * `node_modules/external-module-with-long-name.js`. Node's package scope
+ * lookup stops at a `node_modules` directory, so such a `.cjs` file is
+ * CommonJS, and so is a `.js` one unless its syntax (`import` / `export`,
+ * `import.meta`, top-level `await`) makes it ESM; an `.mjs` one stays ESM. No
+ * dependency pre-bundle covers it: the browser would get its `module.exports`
+ * as is.
  */
-function isLooseNodeModulesFile(file: string): boolean {
+function isLooseCommonJsNodeModulesFile(file: string, code: string): boolean {
   if (!LOOSE_COMMONJS_EXTENSION_RE.test(file) || !file.includes("/node_modules/")) return false;
   let directory = path.dirname(file);
   while (path.basename(directory) !== "node_modules") {
@@ -1021,7 +1024,9 @@ function isLooseNodeModulesFile(file: string): boolean {
     if (parent === directory) return false;
     directory = parent;
   }
-  return true;
+  if (/\.cjs$/i.test(file)) return true;
+  // Code that doesn't parse as a module can't be ESM.
+  return parseModuleRecord(code, "js")?.hasModuleSyntax !== true;
 }
 
 // Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's
@@ -3312,7 +3317,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // it as a project file. Builds leave it to Rolldown's CommonJS interop,
       // and the dev module runner converts it for server environments.
       const looseNodeModulesFile =
-        isDev && !isServer && !bundledDependency && isLooseNodeModulesFile(normalizedId);
+        isDev &&
+        !isServer &&
+        !bundledDependency &&
+        isLooseCommonJsNodeModulesFile(normalizedId, code);
       const userCondition =
         looseNodeModulesFile ||
         commonjsTransformFilter(

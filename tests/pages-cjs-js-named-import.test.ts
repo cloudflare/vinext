@@ -63,12 +63,15 @@ describe.each([
       expect(nodeModulesClient?.code).toMatch(/\bas bar\b/);
       expect(nodeModulesClient?.code).toMatch(/\bvar module = \{ exports: \{\} \}/);
 
-      // A loose `.mjs` file is ESM, so its local `require` stays a call.
-      const looseEsmClient = await server.environments.client.transformRequest(
-        path.join(fixtureDir, "node_modules/loose-esm.mjs"),
-      );
-      expect(looseEsmClient?.code).toContain('require("not-a-module")');
-      expect(looseEsmClient?.code).not.toContain("vite-plugin-commonjs");
+      // A loose `.mjs` file, or a loose `.js` file with ESM syntax, is ESM, so
+      // its local `require` stays a call.
+      for (const file of ["loose-esm.mjs", "loose-esm-syntax.js"]) {
+        const looseEsmClient = await server.environments.client.transformRequest(
+          path.join(fixtureDir, "node_modules", file),
+        );
+        expect(looseEsmClient?.code).toContain('require("not-a-module")');
+        expect(looseEsmClient?.code).not.toContain("vite-plugin-commonjs");
+      }
     } finally {
       await server.close();
     }
