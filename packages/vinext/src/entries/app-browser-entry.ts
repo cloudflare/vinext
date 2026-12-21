@@ -5,7 +5,7 @@ import type {
   VinextPagesLinkPrefetchRoute,
 } from "../client/vinext-next-data.js";
 import { toClientRewrites } from "../client/client-rewrites.js";
-import type { AppRoute } from "../routing/app-router.js";
+import { appRouteHasMainTreeLoadingBoundary, type AppRoute } from "../routing/app-router.js";
 import { patternsStructurallyEquivalent, type RouteManifest } from "../routing/app-route-graph.js";
 import { toBrowserRouteManifestWire } from "../routing/browser-route-manifest.js";
 import { hashRoutePatternParts } from "../routing/hashed-route-patterns.js";
@@ -119,9 +119,7 @@ function interceptTargetsRoute(interceptTargetPattern: string, route: AppRoute):
 
 function hasLoadingBoundary(route: AppRoute, hasSiblingInterceptLoading: boolean): boolean {
   return (
-    route.loadingPath !== null ||
-    (route.loadingPaths?.some((_, index) => (route.loadingTreePositions?.[index] ?? 0) > 0) ??
-      false) ||
+    appRouteHasMainTreeLoadingBoundary(route) ||
     // Position 0 is already shared only for the main route tree. For a parallel
     // slot or intercepted subtree it is that subtree's local root and must
     // still be advertised as a loading shell.
