@@ -134,7 +134,10 @@ describe("after() errors at build time fail the build", () => {
     });
   });
 
-  it("leaves a page whose dynamic API runs after the shell dynamic, without waiting for its after() work", () => {
+  it("leaves a page whose dynamic API runs inside Suspense dynamic, dropping its after() work (known limitation)", () => {
+    // Next.js waits for this page's after() work (see the page's comment).
+    // vinext can't tell a dynamic API inside Suspense from one in the shell,
+    // so it drops the work as it does for the shell, where Next.js does too.
     // beforeAll would time out if the build started this page's after()
     // callbacks, whose work never settles.
     expect(

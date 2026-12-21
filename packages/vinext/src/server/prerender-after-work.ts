@@ -26,6 +26,10 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * (`isDynamicUsageError`), before `executeAfter()`. The request's render
  * dynamic latch is that signal, not the response's Cache-Control: a stored
  * metadata route or a middleware response can carry `no-store` of its own.
+ * Next.js still awaits `executeAfter()` for a page whose dynamic API ran
+ * only inside a Suspense boundary (the error is digested there). vinext's
+ * dynamic APIs don't throw, so it can't tell that page from one that used the
+ * API in its shell, and drops the work of both (a known limitation).
  *
  * A route handler's response (`isRouteHandler`, set for a metadata route) also
  * has its `after()` work dropped when its status is 400 or more, other than

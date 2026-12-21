@@ -8,10 +8,12 @@ async function LateDynamic() {
   return <p>Rendered after the shell</p>;
 }
 
-// The dynamic API runs in a branch that streams after the shell. Next.js'
-// prerender waits for the whole render, so it still stops at that API before
-// it waits for any after() work, and work that never settles can't hold up
-// the build.
+// Known limitation: the dynamic API runs inside a Suspense boundary. Next.js
+// only digests the DynamicServerError there (create-error-handler.tsx), so
+// its export (export/routes/app-page.ts) still awaits executeAfter() before it
+// leaves the page dynamic. vinext's dynamic APIs set the render dynamic latch
+// without throwing, so it can't tell this page from one that used the API in
+// its shell, where Next.js skips that wait. It drops the after() work of both.
 export default function Index() {
   after(() => new Promise<never>(() => {}));
   after(new Promise<never>(() => {}));
