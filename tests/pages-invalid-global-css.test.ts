@@ -18,7 +18,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import mdx from "@mdx-js/rollup";
-import { createBuilder, type BuildOptions, type PluginOption } from "vite";
+import { createBuilder, createServer, type BuildOptions, type PluginOption } from "vite";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -387,6 +387,47 @@ describe("A stylesheet listed only in import.meta.hot.accept() (dev)", () => {
     expect(res.status, body).toBe(200);
     expect(body).toContain('import.meta.hot?.accept("/styles/global.css"');
     expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
+  });
+});
+
+// The dev check belongs to vinext's Pages client environment (`client`).
+// Another environment with a client consumer, such as one a plugin adds for
+// its own entry, is not the Pages app's graph, like a targeted build.
+describe("Global CSS imported in another client-consumer environment (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-invalid-global-css"),
+      "vinext-pages-invalid-global-css-other-env-",
+    );
+    server = (await createServer({
+      root: fixtureRoot,
+      configFile: false,
+      cacheDir: path.join(fixtureRoot, ".vite"),
+      logLevel: "error",
+      server: { middlewareMode: true, ws: false },
+      environments: { widget: { consumer: "client" } },
+      plugins: [vinext({ appDir: fixtureRoot })],
+    })) as unknown as ViteDevServer;
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("transforms an entry that imports global CSS without a css-global error", async () => {
+    const result = await server.environments.widget.transformRequest("/entry.js");
+
+    expect(result?.code).toContain("/styles/global.scss");
+  });
+
+  it("still rejects the page in the Pages client environment", async () => {
+    await expect(server.environments.client.transformRequest("/pages/index.js")).rejects.toThrow(
+      /Global CSS cannot be imported from files other than your Custom <App>/,
+    );
   });
 });
 

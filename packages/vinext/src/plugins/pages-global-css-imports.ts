@@ -27,6 +27,8 @@ const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|s
 // `accept?.()`). React Refresh's own
 // `import.meta.hot.accept((nextExports) => …)` has no dependency.
 const HOT_ACCEPT_DEPENDENCY_RE = /\bimport\.meta\.hot\??\.accept\s*(?:\?\.\s*)?\(\s*["'`[]/;
+// The environment vinext builds and serves the Pages client in.
+const PAGES_CLIENT_ENVIRONMENT = "client";
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 
 type PagesGlobalCssImportsOptions = {
@@ -173,7 +175,10 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           if (kind !== undefined && kind !== "import-statement" && kind !== "dynamic-import") {
             return null;
           }
-          if (this.environment.config.consumer !== "client") return null;
+          // Only vinext's Pages client environment: another environment with
+          // a client consumer (a plugin's own entry) is not the Pages app's
+          // graph, like a targeted or library build.
+          if (this.environment.name !== PAGES_CLIENT_ENVIRONMENT) return null;
           if (isStylesheetModule(importer) || !options.isEnabled()) return null;
           // A file another plugin passed to `this.addWatchFile()` while
           // transforming the importer, which Vite's dev import analysis
@@ -212,7 +217,7 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
       apply: "serve",
       enforce: "post",
       transform(code, id) {
-        if (this.environment.config.consumer !== "client") return;
+        if (this.environment.name !== PAGES_CLIENT_ENVIRONMENT) return;
         if (HOT_ACCEPT_DEPENDENCY_RE.test(code)) hotAcceptImporters.add(id);
         else hotAcceptImporters.delete(id);
       },
