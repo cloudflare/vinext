@@ -1147,6 +1147,7 @@ export async function buildPageElements<
               nestedSlots: opts?.interceptBranchSlots?.nestedSlots,
               ownerTreePosition: treePosition,
               ownerSegments: branchSegments.slice(0, treePosition),
+              branchSegments,
               params: effectiveParams,
               providerId: `${SIBLING_PAGE_INTERCEPT_SLOT_KEY}:${treePosition}`,
               makeThenableParams,

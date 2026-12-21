@@ -771,6 +771,11 @@ function collectNestedSlotChildSegments(
   return segments;
 }
 
+/**
+ * A nested slot's segments. Its `generateStaticParams` aren't run, at build
+ * or in a `dynamicParams = false` check, so none counts as having one: a
+ * generator that never runs must not make the route SSG-eligible.
+ */
 function collectNestedSlotSegments(
   nestedSlot: NestedSlotSegmentModules,
   slotPath: readonly number[],
@@ -786,7 +791,7 @@ function collectNestedSlotSegments(
     return [
       {
         dynamic: false,
-        generateStaticParams: hasGenerateStaticParamsExport(leaf),
+        generateStaticParams: false,
         identity: [leafName, leaf],
         treePath: slotPath,
       },
@@ -796,7 +801,7 @@ function collectNestedSlotSegments(
   const segments: AppPageStaticParamsWalkSegment[] = [
     {
       dynamic: false,
-      generateStaticParams: hasGenerateStaticParamsExport(rootLayout),
+      generateStaticParams: false,
       identity: [`@${nestedSlot.name ?? ""}`, rootLayout],
       treePath: slotPath,
     },
@@ -812,14 +817,14 @@ function collectNestedSlotSegments(
     const layout = layoutsByPosition.get(index + 1);
     segments.push({
       dynamic: name !== undefined && isDynamicSegment(name),
-      generateStaticParams: hasGenerateStaticParamsExport(layout),
+      generateStaticParams: false,
       identity: [name ?? "", layout],
       treePath,
     });
   }
   segments.push({
     dynamic: false,
-    generateStaticParams: hasGenerateStaticParamsExport(leaf),
+    generateStaticParams: false,
     identity: [leafName, leaf],
     treePath: [...treePath, 0],
   });

@@ -163,6 +163,32 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(html).not.toContain("nested inner dynamic pair page");
   });
 
+  it("doesn't count a nested slot's generator, which isn't run, under dynamicParams = false (/nested-params/x)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-params/x");
+    expect(res.status).toBe(200);
+    expect(html).toMatch(/nested params page: (?:<!-- -->)?x/);
+  });
+
+  it("passes a nested slot page only the params above its owner (/nested-params/x)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-params/x");
+    expect(res.status).toBe(200);
+    // @outer/[id] binds `id` in @outer's children, a sibling of @outer/@inner.
+    expect(html).toMatch(/nested params outer: (?:<!-- -->)?\{&quot;id&quot;:&quot;x&quot;\}/);
+    expect(html).toMatch(/nested params inner: (?:<!-- -->)?\{&quot;slug&quot;:&quot;x&quot;\}/);
+  });
+
+  it("keys a nested slot page by its dynamic segments, so a new param remounts it", async () => {
+    const [first, second] = await Promise.all(
+      ["/nested-params/x", "/nested-params/y"].map(async (pathname) => {
+        const res = await fetchRsc(getBaseUrl(), pathname);
+        expect(res.status).toBe(200);
+        return res.text();
+      }),
+    );
+    expect(first).toContain(JSON.stringify(JSON.stringify(["slug|x|d"])));
+    expect(second).toContain(JSON.stringify(JSON.stringify(["slug|y|d"])));
+  });
+
   it("gives a layout inside a nested slot the segments below its own folder (/nested-parallel/section/details)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/section/details");
     expect(res.status).toBe(200);
