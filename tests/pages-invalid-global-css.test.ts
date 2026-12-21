@@ -152,6 +152,42 @@ describe("Invalid Global CSS imported from a custom-extension page", () => {
   }, 120_000);
 });
 
+// Turbopack checks every edge reachable from the page entry, not only the
+// page's own imports.
+describe("Invalid Global CSS imported from a module a page imports", () => {
+  it("should fail to build", async () => {
+    const { error, output } = await buildFixture("pages-invalid-global-css-nested");
+
+    expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
+    expect(output).toContain("Import path: ../styles/global.css");
+    expect(output).toMatch(/Location:.*components[\\/]theme\.js/);
+  }, 120_000);
+});
+
+// A plugin that adds its own entry (here `entry.js`, which imports global
+// CSS) to vinext's Pages client build.
+function emitAuxiliaryEntry(fileName: string): PluginOption {
+  return {
+    name: "test:emit-auxiliary-entry",
+    apply: "build",
+    buildStart() {
+      if (this.environment.name !== "client") return;
+      this.emitFile({ type: "chunk", id: path.join(this.environment.config.root, fileName) });
+    },
+  };
+}
+
+describe("Invalid Global CSS in a Pages build with an auxiliary entry", () => {
+  it("should still fail to build for the page", async () => {
+    const { error, output } = await buildFixture("pages-invalid-global-css", [
+      emitAuxiliaryEntry("entry.js"),
+    ]);
+
+    expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
+    expect(output).toMatch(/Location:.*pages[\\/]index\.js/);
+  }, 120_000);
+});
+
 describe("Pages Router global CSS imports that Next.js accepts", () => {
   it("builds global CSS from pages/_app, from node_modules, @imported by a CSS Module, ?inline and ?transform-only", async () => {
     // Built in place: the fixture's own node_modules holds the stylesheet
@@ -191,6 +227,22 @@ describe("Pages Router global CSS imports that Next.js accepts", () => {
     });
 
     expect(error, output).toBeUndefined();
+  }, 120_000);
+
+  // The chunk a plugin emits into the Pages client build is not reachable
+  // from the Pages entry: like Turbopack's traversal from the page entry, the
+  // check leaves it alone.
+  it("builds an auxiliary entry, emitted beside the Pages entry, that imports global CSS", async () => {
+    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-auxiliary-entry-"));
+    try {
+      const { error, output } = await buildRoot(fixturePath("pages-valid-global-css"), outDir, [
+        emitAuxiliaryEntry("auxiliary-entry.js"),
+      ]);
+
+      expect(error, output).toBeUndefined();
+    } finally {
+      await fs.rm(outDir, { recursive: true, force: true });
+    }
   }, 120_000);
 
   it("builds a library entry that imports global CSS", async () => {
@@ -390,10 +442,43 @@ describe("A stylesheet listed only in import.meta.hot.accept() (dev)", () => {
   });
 });
 
-// The dev check belongs to vinext's Pages client environment (`client`).
-// Another environment with a client consumer, such as one a plugin adds for
-// its own entry, is not the Pages app's graph, like a targeted build.
-describe("Global CSS imported in another client-consumer environment (dev)", () => {
+describe("Invalid Global CSS imported from a module a page imports (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-invalid-global-css-nested"),
+      "vinext-pages-invalid-global-css-nested-dev-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("should show a build error for the imported module", async () => {
+    // The browser requests the page first, then what it imports.
+    const page = await fetch(`${baseUrl}/pages/index.js`);
+    expect(page.status, await page.text()).toBe(200);
+
+    const res = await fetch(`${baseUrl}/components/theme.js`);
+    const body = await res.text();
+
+    expect(res.status).toBe(500);
+    expect(body).toContain("Import path: ../styles/global.css");
+    expect(body).toMatch(/Location:.*components[\\/]theme\.js/);
+  });
+});
+
+// The dev check belongs to the Pages graph of vinext's Pages client
+// environment (`client`). A module of that environment that no Pages module
+// imports, or another environment with a client consumer, such as one a plugin
+// adds for its own entry, is not the Pages app's graph, like a targeted build.
+describe("Global CSS imported outside the Pages client graph (dev)", () => {
   let fixtureRoot: string;
   let server: ViteDevServer;
 
@@ -418,8 +503,14 @@ describe("Global CSS imported in another client-consumer environment (dev)", () 
     if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
   });
 
-  it("transforms an entry that imports global CSS without a css-global error", async () => {
+  it("transforms an entry of another environment that imports global CSS without a css-global error", async () => {
     const result = await server.environments.widget.transformRequest("/entry.js");
+
+    expect(result?.code).toContain("/styles/global.scss");
+  });
+
+  it("transforms an entry no Pages module imports, in the Pages client environment, without a css-global error", async () => {
+    const result = await server.environments.client.transformRequest("/entry.js");
 
     expect(result?.code).toContain("/styles/global.scss");
   });

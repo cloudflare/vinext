@@ -39,13 +39,20 @@ type PagesGlobalCssImportsOptions = {
    */
   isEnabled: () => boolean;
   /**
-   * The resolved id of vinext's Pages client entry. The build checks a client
-   * graph only when it holds this entry: a build with its own input, or a
-   * library build, leaves it out, and its graph is not the Pages app's.
+   * The resolved id of vinext's Pages client entry. The build checks the
+   * client graph reachable from this entry: a build with its own input, or a
+   * library build, leaves it out, and has no Pages graph.
    */
   pagesClientEntryId: string;
   /** The resolved custom `pages/_app.*` file, or null when there is none. */
   getAppFile: () => string | null;
+  /** The Pages Router's `pages/` directory. */
+  getPagesDir: () => string;
+  /**
+   * The resolved `instrumentation-client.*` file, or null when there is none.
+   * The Pages client entry imports it, so the dev graph starts there too.
+   */
+  getInstrumentationClientFile: () => string | null;
   /** Maps a path to its canonical (real, slash-separated) form. */
   canonicalize: (filePath: string) => string;
 };
@@ -57,6 +64,10 @@ function stripQuery(id: string): string {
 
 function isStylesheetModule(id: string): boolean {
   return STYLESHEET_MODULE_RE.test(stripQuery(id));
+}
+
+function isInsideDir(filePath: string, dir: string): boolean {
+  return filePath.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 }
 
 /**
@@ -71,7 +82,7 @@ function isFileSystemPathInRoot(
   const filePath = path.normalize(stripQuery(source));
   if (!path.isAbsolute(filePath)) return false;
   return [path.normalize(root), options.canonicalize(root)].some((dir) =>
-    filePath.startsWith(dir.endsWith("/") ? dir : `${dir}/`),
+    isInsideDir(filePath, dir),
   );
 }
 
@@ -139,20 +150,59 @@ function checkGlobalCssImport(
  * the project root, so that is allowed here.
  *
  * Like Turbopack, it checks resolved modules, so an import is checked whatever
- * its specifier looks like (an alias, a `package.json#imports` subpath). The
- * build checks the client module graph once it is complete; the dev server
- * checks each import as Vite resolves it, failing the importer's request. Dev
- * leaves out require() calls, imports by an absolute file-system path (how
- * Vite resolves files other plugins add with `this.addWatchFile()`, such as a
- * `new URL()` asset), imports from a module that lists a dependency in
- * `import.meta.hot.accept()`, and imports that another plugin's `pre`
- * resolver, ordered ahead of this one, resolves first: the build checks all
- * of them.
+ * its specifier looks like (an alias, a `package.json#imports` subpath), and
+ * only on the graph reachable from the Pages entry, as
+ * `validate_pages_css_imports_individual` traverses from the page's client
+ * entry: a module that only another entry of the same graph reaches (a chunk
+ * a plugin emits, a plugin's own dev entry) is not the Pages app's. The build
+ * walks the client graph from vinext's Pages client entry once it is complete.
+ * The dev server has no complete graph: it checks each import as Vite resolves
+ * it, from a module reached from the Pages roots (the files in `pages/` and
+ * the instrumentation-client file the entry imports), failing the importer's
+ * request. Dev leaves out require() calls (and what only they reach), imports
+ * by an absolute file-system path (how Vite resolves files other plugins add
+ * with `this.addWatchFile()`, such as a `new URL()` asset), imports from a
+ * module that lists a dependency in `import.meta.hot.accept()`, imports from a
+ * module transformed before any Pages module imported it, and imports that
+ * another plugin's `pre` resolver, ordered ahead of this one, resolves first:
+ * the build checks all of them.
  */
 export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin[] {
   // Client modules whose final code lists a dependency in
   // `import.meta.hot.accept()`, by id, as of their last transform.
   const hotAcceptImporters = new Set<string>();
+  // Dev: ids of the client modules reached from the Pages roots through the
+  // imports the dev hook resolved.
+  const pagesGraphModules = new Set<string>();
+  // The canonical form of each root path, so requests don't read the file
+  // system for it.
+  const canonicalRootPaths = new Map<string, string>();
+
+  function matchesRootPath(importerPath: string, rootPath: string, isDir: boolean): boolean {
+    const normalized = path.normalize(rootPath);
+    let canonical = canonicalRootPaths.get(normalized);
+    if (canonical === undefined) {
+      canonical = options.canonicalize(normalized);
+      canonicalRootPaths.set(normalized, canonical);
+    }
+    return [normalized, canonical].some((candidate) =>
+      isDir ? isInsideDir(importerPath, candidate) : importerPath === candidate,
+    );
+  }
+
+  // Whether a dev importer starts the Pages client graph: a file in `pages/`
+  // (the pages, `_app` and `_error` the client entry imports) or the
+  // instrumentation-client file.
+  function isPagesRoot(importer: string): boolean {
+    const importerPath = stripQuery(importer);
+    if (!path.isAbsolute(importerPath)) return false;
+    if (matchesRootPath(importerPath, options.getPagesDir(), true)) return true;
+    const instrumentationClientFile = options.getInstrumentationClientFile();
+    return (
+      instrumentationClientFile !== null &&
+      matchesRootPath(importerPath, instrumentationClientFile, false)
+    );
+  }
 
   return [
     {
@@ -180,6 +230,17 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // graph, like a targeted or library build.
           if (this.environment.name !== PAGES_CLIENT_ENVIRONMENT) return null;
           if (isStylesheetModule(importer) || !options.isEnabled()) return null;
+          // Only modules of the Pages graph: a module of the same environment
+          // that no Pages module imports (a plugin's own entry) is not part of
+          // the app Next.js checks.
+          if (!pagesGraphModules.has(importer) && !isPagesRoot(importer)) return null;
+
+          const resolved = await this.resolve(source, importer, {
+            ...resolveOptions,
+            skipSelf: true,
+          });
+          if (!resolved || resolved.external) return resolved;
+          pagesGraphModules.add(resolved.id);
           // A file another plugin passed to `this.addWatchFile()` while
           // transforming the importer, which Vite's dev import analysis
           // resolves as an added import by its absolute path: such as the
@@ -187,25 +248,21 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // a URL asset that adds no CSS to the page. Source code imports a
           // project file by a relative, root-relative (`/styles/…`) or bare
           // specifier, not by its absolute file-system path.
-          if (isFileSystemPathInRoot(source, this.environment.config.root, options)) return null;
+          if (isFileSystemPathInRoot(source, this.environment.config.root, options)) {
+            return resolved;
+          }
           // Vite resolves a dependency of `import.meta.hot.accept()` exactly
           // like an import, so imports from such a module can't be told
           // apart from it here, and are left to the build.
-          if (hotAcceptImporters.has(importer)) return null;
+          if (hotAcceptImporters.has(importer)) return resolved;
 
-          const resolved = await this.resolve(source, importer, {
-            ...resolveOptions,
-            skipSelf: true,
-          });
-          if (resolved && !resolved.external) {
-            const error = checkGlobalCssImport(
-              options,
-              this.environment.config.root,
-              importer,
-              resolved.id,
-            );
-            if (error !== null) this.error(error);
-          }
+          const error = checkGlobalCssImport(
+            options,
+            this.environment.config.root,
+            importer,
+            resolved.id,
+          );
+          if (error !== null) this.error(error);
           return resolved;
         },
       },
@@ -228,17 +285,31 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
       buildEnd(buildError) {
         if (buildError) return;
         if (this.environment.config.consumer !== "client" || !options.isEnabled()) return;
+        // A build with its own input, or a library build, leaves vinext's
+        // Pages client entry out: it has no Pages graph to check.
         if (!this.getModuleInfo(options.pagesClientEntryId)) return;
 
+        // Walk the static and dynamic imports reachable from the Pages client
+        // entry and check each edge, like Turbopack's traversal from the page
+        // entry: a module only another entry reaches is not checked.
         const root = this.environment.config.root;
-        for (const id of this.getModuleIds()) {
-          if (!STYLESHEET_PATH_RE.test(stripQuery(id))) continue;
-          if (BUILD_TRANSFORM_ONLY_QUERY_RE.test(id)) continue;
-          const info = this.getModuleInfo(id);
+        const visited = new Set([options.pagesClientEntryId]);
+        const pending = [options.pagesClientEntryId];
+        for (let importer = pending.pop(); importer !== undefined; importer = pending.pop()) {
+          const info = this.getModuleInfo(importer);
           if (!info) continue;
-          for (const importer of [...info.importers, ...info.dynamicImporters]) {
-            const error = checkGlobalCssImport(options, root, importer, id);
-            if (error !== null) this.error(error);
+          for (const id of [...info.importedIds, ...info.dynamicallyImportedIds]) {
+            if (
+              STYLESHEET_PATH_RE.test(stripQuery(id)) &&
+              !BUILD_TRANSFORM_ONLY_QUERY_RE.test(id)
+            ) {
+              const error = checkGlobalCssImport(options, root, importer, id);
+              if (error !== null) this.error(error);
+            }
+            if (!visited.has(id)) {
+              visited.add(id);
+              pending.push(id);
+            }
           }
         }
       },

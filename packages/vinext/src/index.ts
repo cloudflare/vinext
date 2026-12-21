@@ -3820,6 +3820,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
       pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
       getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+      getPagesDir: () => pagesDir,
+      getInstrumentationClientFile: () => instrumentationClientPath,
       canonicalize,
     }),
     // Pins `build.cssTarget` where the app leaves it unset. See plugins/css-target.ts.
