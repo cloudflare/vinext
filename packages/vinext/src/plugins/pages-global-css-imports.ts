@@ -1,6 +1,5 @@
 import path from "pathslash";
 import type { Plugin } from "vite";
-import { skipsDeclarationFiles, type ValidFileMatcher } from "../routing/file-matcher.js";
 
 // Case-sensitive, like Vite's CSS_LANGS_RE and cssModuleRE and Next's
 // webpack and Turbopack rules: Vite compiles `global.MODULE.css` as global CSS.
@@ -41,16 +40,19 @@ type PagesGlobalCssImportsOptions = {
   isEnabled: () => boolean;
   /**
    * The resolved id of vinext's Pages client entry. The build checks the
-   * client graph reachable from this entry: a build with its own input, or a
-   * library build, leaves it out, and has no Pages graph.
+   * client graph reachable from the page loaders of this entry: a build with
+   * its own input, or a library build, leaves it out, and has no Pages graph.
    */
   pagesClientEntryId: string;
   /** The resolved custom `pages/_app.*` file, or null when there is none. */
   getAppFile: () => string | null;
-  /** The Pages Router's `pages/` directory. */
-  getPagesDir: () => string;
-  /** The matcher for the configured `pageExtensions`. */
-  getFileMatcher: () => ValidFileMatcher;
+  /** The resolved custom `pages/_error.*` file, or null when there is none. */
+  getErrorFile: () => string | null;
+  /**
+   * The Pages routes the Pages client entry loads, from the route scanner. It
+   * returns the same array until a page file is added or removed.
+   */
+  getPageRoutes: () => Promise<readonly { filePath: string }[]>;
   /**
    * The resolved `instrumentation-client.*` file, or null when there is none.
    * The Pages client entry imports it, so the dev graph starts there too.
@@ -154,20 +156,23 @@ function checkGlobalCssImport(
  *
  * Like Turbopack, it checks resolved modules, so an import is checked whatever
  * its specifier looks like (an alias, a `package.json#imports` subpath), and
- * only on the graph reachable from the Pages entry, as
- * `validate_pages_css_imports_individual` traverses from the page's client
- * entry: a module that only another entry of the same graph reaches (a chunk
+ * only on the graph reachable from the pages, as
+ * `validate_pages_css_imports_individual` traverses from each page's client
+ * module: a module that only another entry of the same graph reaches (a chunk
  * a plugin emits, a plugin's own dev entry) is not the Pages app's. The build
- * walks the client graph from vinext's Pages client entry once it is complete.
- * The dev server has no complete graph: it checks each import as Vite resolves
- * it, from a module reached from the Pages roots (the pages, with their
- * `pageExtensions`, and the instrumentation-client file the entry imports)
- * through the imports it resolved, as of each importer's last transform,
- * failing the importer's request. Dev leaves out require() calls (and what only they reach), imports
- * by an absolute file-system path (how Vite resolves files other plugins add
- * with `this.addWatchFile()`, such as a `new URL()` asset), imports from a
- * module that lists a dependency in `import.meta.hot.accept()` (and what only
- * they reach), imports from a
+ * walks the client graph from the page loaders of vinext's Pages client entry
+ * once it is complete, leaving out the entry's runtime imports (the
+ * instrumentation-client file), as a Turbopack production build does. The dev
+ * server has no complete graph: it checks each import as Vite resolves it,
+ * from a module reached from the Pages roots (the page routes, `_app`,
+ * `_error`, and the instrumentation-client file, which Turbopack's dev
+ * traversal from the page's chunk-group entries reaches through the client
+ * runtime) through the imports it resolved, as of each importer's last
+ * transform, failing the importer's request. Dev leaves out require() calls
+ * (and what only they reach), imports by an absolute file-system path (how
+ * Vite resolves files other plugins add with `this.addWatchFile()`, such as a
+ * `new URL()` asset), imports from a module that lists a dependency in
+ * `import.meta.hot.accept()` (and what only they reach), imports from a
  * module transformed before any Pages module imported it, and imports that
  * another plugin's `pre` resolver, ordered ahead of this one, resolves first:
  * the build checks all of them.
@@ -182,64 +187,56 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
   // imports are then resolved again.
   const pagesGraphImporters = new Map<string, Set<string>>();
   const pagesGraphImports = new Map<string, Set<string>>();
-  // The canonical form of each root path, so requests don't read the file
-  // system for it.
-  const canonicalRootPaths = new Map<string, string>();
+  // Dev: the paths (as given and canonical) of the modules that start the
+  // Pages client graph, for the route set they were computed from.
+  let pagesRootsRoutes: readonly { filePath: string }[] | undefined;
+  let pagesRoots = new Set<string>();
 
   function resetDevState(): void {
     hotAcceptImporters.clear();
     pagesGraphImporters.clear();
     pagesGraphImports.clear();
-    canonicalRootPaths.clear();
+    pagesRootsRoutes = undefined;
+    pagesRoots = new Set();
   }
 
-  function rootPathCandidates(rootPath: string): string[] {
-    const normalized = path.normalize(rootPath);
-    let canonical = canonicalRootPaths.get(normalized);
-    if (canonical === undefined) {
-      canonical = options.canonicalize(normalized);
-      canonicalRootPaths.set(normalized, canonical);
+  // The modules the Pages client entry imports, which start the Pages client
+  // graph: the page routes the scanner found (so a file it leaves out, such as
+  // `pages/_app/index.js`, an API route or `_document`, is not one, and a
+  // deleted page stops being one), the custom `_app` and `_error`, and the
+  // instrumentation-client file. Recomputed when the route set changes: adding
+  // or removing a page file, `_app` and `_error` included, invalidates it.
+  async function getPagesRoots(): Promise<Set<string>> {
+    const routes = await options.getPageRoutes();
+    if (routes !== pagesRootsRoutes) {
+      const files = routes.map((route) => route.filePath);
+      for (const file of [
+        options.getAppFile(),
+        options.getErrorFile(),
+        options.getInstrumentationClientFile(),
+      ]) {
+        if (file !== null) files.push(file);
+      }
+      pagesRoots = new Set(
+        files.flatMap((file) => {
+          const normalized = path.normalize(file);
+          return [normalized, options.canonicalize(normalized)];
+        }),
+      );
+      pagesRootsRoutes = routes;
     }
-    return [normalized, canonical];
-  }
-
-  // Whether a dev module starts the Pages client graph, as a module the Pages
-  // client entry imports: a page (a file in `pages/` with a page extension,
-  // other than an API route or `_document`, which have no client graph),
-  // including `_app` and `_error`, or the instrumentation-client file.
-  function isPagesRoot(id: string): boolean {
-    const modulePath = stripQuery(id);
-    if (!path.isAbsolute(modulePath)) return false;
-    const instrumentationClientFile = options.getInstrumentationClientFile();
-    if (
-      instrumentationClientFile !== null &&
-      rootPathCandidates(instrumentationClientFile).includes(modulePath)
-    ) {
-      return true;
-    }
-    const pagesDir = rootPathCandidates(options.getPagesDir()).find((dir) =>
-      isInsideDir(modulePath, dir),
-    );
-    if (pagesDir === undefined) return false;
-    const pagePath = path.relative(pagesDir, modulePath);
-    const matcher = options.getFileMatcher();
-    if (!matcher.isPageFile(pagePath)) return false;
-    // Not a route candidate, like the route scanners.
-    if (skipsDeclarationFiles(matcher.extensions) && pagePath.endsWith(".d.ts")) return false;
-    // By its route, as Next.js matches `/_document` and `/api` (isAPIRoute).
-    const route = matcher.stripExtension(pagePath);
-    return route !== "_document" && route !== "api" && !route.startsWith("api/");
+    return pagesRoots;
   }
 
   // Whether a dev module is reachable from a Pages root through the import
   // edges of the Pages graph as they stand.
-  function isInPagesGraph(id: string): boolean {
+  function isInPagesGraph(id: string, roots: Set<string>): boolean {
     const visited = new Set<string>();
     const pending = [id];
     for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
       if (visited.has(current)) continue;
       visited.add(current);
-      if (isPagesRoot(current)) return true;
+      if (roots.has(stripQuery(current))) return true;
       const importers = pagesGraphImporters.get(current);
       if (importers) pending.push(...importers);
     }
@@ -300,7 +297,7 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // Only modules of the Pages graph: a module of the same environment
           // that no Pages module imports (a plugin's own entry) is not part of
           // the app Next.js checks.
-          if (!isInPagesGraph(importer)) return null;
+          if (!isInPagesGraph(importer, await getPagesRoots())) return null;
           // A file another plugin passed to `this.addWatchFile()` while
           // transforming the importer, which Vite's dev import analysis
           // resolves as an added import by its absolute path: such as the
@@ -356,14 +353,19 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         if (this.environment.config.consumer !== "client" || !options.isEnabled()) return;
         // A build with its own input, or a library build, leaves vinext's
         // Pages client entry out: it has no Pages graph to check.
-        if (!this.getModuleInfo(options.pagesClientEntryId)) return;
+        const entryInfo = this.getModuleInfo(options.pagesClientEntryId);
+        if (!entryInfo) return;
 
-        // Walk the static and dynamic imports reachable from the Pages client
-        // entry and check each edge, like Turbopack's traversal from the page
-        // entry: a module only another entry reaches is not checked.
+        // Walk the static and dynamic imports reachable from the page loaders
+        // of the Pages client entry (its dynamic imports of the pages, `_app`
+        // and `_error`) and check each edge, like Turbopack's production
+        // traversal from each page's client module, the page loader
+        // (`validate_pages_css_imports_individual`). The entry's runtime
+        // imports, such as the instrumentation-client file, are not page
+        // modules, and a module only another entry reaches is not checked.
         const root = this.environment.config.root;
-        const visited = new Set([options.pagesClientEntryId]);
-        const pending = [options.pagesClientEntryId];
+        const visited = new Set(entryInfo.dynamicallyImportedIds);
+        const pending = [...visited];
         for (let importer = pending.pop(); importer !== undefined; importer = pending.pop()) {
           const info = this.getModuleInfo(importer);
           if (!info) continue;

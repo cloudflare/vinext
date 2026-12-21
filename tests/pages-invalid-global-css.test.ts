@@ -20,7 +20,7 @@ import path from "node:path";
 import mdx from "@mdx-js/rollup";
 import { createBuilder, createServer, type BuildOptions, type PluginOption } from "vite";
 import type { ViteDevServer } from "vite-plus";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
 
@@ -249,6 +249,16 @@ describe("Pages Router global CSS imports that Next.js accepts", () => {
     const { error, output } = await buildFixture("pages-invalid-global-css", [], {
       lib: { entry: "entry.js", formats: ["es"], fileName: "library" },
     });
+
+    expect(error, output).toBeUndefined();
+  }, 120_000);
+
+  // Turbopack's production check traverses from each page's client module
+  // (crates/next-api/src/pages.rs, `validate_pages_css_imports` with
+  // `self.client_module()`), which doesn't reach the client runtime that loads
+  // instrumentation-client, so `next build --turbopack` accepts this import.
+  it("builds global CSS imported from instrumentation-client, which no page imports", async () => {
+    const { error, output } = await buildFixture("pages-global-css-instrumentation-client");
 
     expect(error, output).toBeUndefined();
   }, 120_000);
@@ -501,6 +511,13 @@ describe("Invalid Global CSS imported from a module a page imports (dev)", () =>
     await retransform("/pages/index.js");
   }
 
+  it("transforms files under reserved pages/ directories, which are not pages, without a css-global error", async () => {
+    for (const url of ["/pages/_app/index.js", "/pages/_error/index.js"]) {
+      const result = await server.environments.client.transformRequest(url);
+      expect(result?.code, url).toContain("/styles/global.css");
+    }
+  });
+
   it("transforms a declaration file in pages/ without a css-global error", async () => {
     const result = await server.environments.client.transformRequest("/pages/env.d.ts");
 
@@ -531,6 +548,54 @@ describe("Invalid Global CSS imported from a module a page imports (dev)", () =>
     await server.restart();
     const result = await server.environments.client.transformRequest("/components/theme.js");
     expect(result?.code).toContain("/styles/global.css");
+  });
+
+  // A deleted page is no longer a route, so the imports it had no longer lead
+  // to the Pages graph, though nothing transforms it again to drop them.
+  it("drops a deleted page's imports from the Pages graph", async () => {
+    await editPage(PAGE_WITH_THEME);
+    await expect(retransform("/components/theme.js")).rejects.toThrow(
+      /Location:.*components[\\/]theme\.js/,
+    );
+
+    await fs.rm(path.join(fixtureRoot, "pages", "index.js"));
+
+    // The watcher invalidates the route set once it sees the deletion.
+    await vi.waitFor(
+      async () => {
+        const result = await retransform("/components/theme.js");
+        expect(result?.code).toContain("/styles/global.css");
+      },
+      { timeout: 10_000, interval: 100 },
+    );
+  });
+});
+
+// Turbopack's dev check traverses from the page's chunk-group entries
+// (`validate_pages_css_imports_individual` with a per-page graph), the client
+// runtime among them, which loads instrumentation-client, and webpack accepts
+// global CSS only from `_app`: both reject this import in dev.
+describe("Global CSS imported from instrumentation-client (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-global-css-instrumentation-client"),
+      "vinext-pages-global-css-instrumentation-client-dev-",
+    );
+    ({ server } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("should show a build error", async () => {
+    await expect(
+      server.environments.client.transformRequest("/instrumentation-client.js"),
+    ).rejects.toThrow(/Location: instrumentation-client\.js/);
   });
 });
 
