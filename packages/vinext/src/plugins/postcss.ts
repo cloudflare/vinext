@@ -214,7 +214,7 @@ function readPackageJsonPostcssKey(packageJsonPath: string): unknown {
  * `packageJsonInParents`, parents' `package.json` files are checked too, as
  * postcss-load-config (Vite's loader) does.
  */
-export function findPostcssConfig(
+function findPostcssConfig(
   dir: string,
   stopDir: string,
   options: { packageJsonInParents?: boolean } = {},
@@ -282,7 +282,7 @@ function isLoadablePostcssConfig(configPath: string): boolean {
  * file's directory. Falsy array entries are skipped, as postcss-load-config
  * does, rather than failing the build.
  */
-export async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[] | null> {
+async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[] | null> {
   let config: unknown = isDataPostcssConfig(configPath)
     ? readDataPostcssConfig(configPath)
     : await importExportWithCommonJsFallback(configPath);
