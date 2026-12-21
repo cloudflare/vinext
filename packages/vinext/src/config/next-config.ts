@@ -517,6 +517,12 @@ export type NextConfig = {
      * Deprecated in Next.js in favour of `cacheComponents`.
      */
     useCache?: boolean;
+    /**
+     * How long a `"use cache"` fill may run, in seconds, before it fails with a
+     * timeout error. Defaults to 90% of `staticPageGenerationTimeout`. In a
+     * prerender it is clamped to that value.
+     */
+    useCacheTimeout?: number;
     [key: string]: unknown;
   };
   /**
@@ -952,7 +958,11 @@ function warnConfigLoadFailure(filename: string, err: Error): void {
  * config that mutates it cannot leak into later loads.
  */
 function createFunctionConfigDefaults(): NextConfig {
-  return { pageExtensions: [...DEFAULT_PAGE_EXTENSIONS], compress: true };
+  return {
+    pageExtensions: [...DEFAULT_PAGE_EXTENSIONS],
+    compress: true,
+    staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
+  };
 }
 
 /**

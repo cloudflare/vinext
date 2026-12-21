@@ -24,7 +24,6 @@ import {
   markDynamicUsage as _markDynamic,
 } from "./headers.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
-import { markDevDynamicStageEnteredOnResolve } from "./internal/headers-state.js";
 import { sha256Hex } from "../utils/hash.js";
 import { isInsideUnifiedScope, getRequestContext } from "./unified-request-context.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
@@ -319,11 +318,21 @@ export function io(): Promise<void> {
 
   if (workUnitStore) {
     switch (workUnitStore.type) {
-      case "request":
-        // Next.js resolves a dev request's `io()` in its Dynamic render stage,
-        // where a `"use cache"` fill arms no timeout.
-        if (process.env.NODE_ENV === "development") markDevDynamicStageEnteredOnResolve();
+      case "request": {
+        // Next.js resolves a dev render's `io()` in its Dynamic stage, where a
+        // `"use cache"` fill arms no timeout. The stage moves when the promise
+        // resolves, not when `io()` is called: code that runs before it settles
+        // (after an unawaited `io()`) is still in the earlier stage. The
+        // microtask runs before the continuation of an `await io()`, which
+        // therefore sees it.
+        const stage = workUnitStore.devRenderStage;
+        if (stage) {
+          queueMicrotask(() => {
+            stage.dynamic = true;
+          });
+        }
         return _resolvedIOPromise;
+      }
       case "prerender":
       case "prerender-client":
       case "prerender-runtime":

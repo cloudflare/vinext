@@ -15,6 +15,8 @@ import {
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
+import type vinext from "../packages/vinext/src/index.js";
+import type { NextConfig as VinextNextConfig } from "../packages/vinext/src/index.js";
 import {
   PHASE_PRODUCTION_BUILD,
   PHASE_DEVELOPMENT_SERVER,
@@ -3061,6 +3063,34 @@ describe("resolveNextConfig use cache timeouts", () => {
     });
     expect(resolved.staticPageGenerationTimeout).toBe(60);
     expect(resolved.useCacheTimeout).toBe(54);
+  });
+
+  // Next.js's `defaultConfig` (config-shared.ts) has
+  // `staticPageGenerationTimeout: 60`, which a function-form config receives.
+  it("passes the staticPageGenerationTimeout default to a function-form config", async () => {
+    const config = await loadNextConfig(
+      path.join(import.meta.dirname, "fixtures/next-config-function-default-timeout"),
+      PHASE_PRODUCTION_BUILD,
+    );
+    expect(config?.staticPageGenerationTimeout).toBe(120);
+    const resolved = await resolveNextConfig(config);
+    expect(resolved.staticPageGenerationTimeout).toBe(120);
+    expect(resolved.useCacheTimeout).toBe(108);
+  });
+
+  it("types experimental.useCacheTimeout as seconds in vinext's NextConfig", () => {
+    const config: VinextNextConfig = { experimental: { useCacheTimeout: 30 } };
+    // @ts-expect-error useCacheTimeout is a number of seconds.
+    const invalid: VinextNextConfig = { experimental: { useCacheTimeout: "30" } };
+    // The plugin's inline `nextConfig` takes the same type.
+    const inline: NonNullable<Parameters<typeof vinext>[0]>["nextConfig"] = {
+      experimental: { useCacheTimeout: 30 },
+    };
+    const invalidInline: NonNullable<Parameters<typeof vinext>[0]>["nextConfig"] = {
+      // @ts-expect-error useCacheTimeout is a number of seconds.
+      experimental: { useCacheTimeout: "30" },
+    };
+    expect([config, invalid, inline, invalidInline]).toHaveLength(4);
   });
 });
 

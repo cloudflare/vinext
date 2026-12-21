@@ -48,14 +48,12 @@ import { VINEXT_RSC_MARKER_HEADER } from "../server/headers.js";
 import {
   addCollectedRequestTags,
   getCurrentFetchSoftTags,
-  peekUncachedFetchObservation,
   runWithDetachedFetchObservations,
 } from "./fetch-cache.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
-  isDevDynamicStageEntered,
   isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
@@ -64,12 +62,7 @@ import {
   getRequestContext,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import {
-  getRequestHeadersAndCookies,
-  isDraftModeEnabled,
-  markDynamicUsage,
-  peekRenderRequestApiUsage,
-} from "./headers.js";
+import { getRequestHeadersAndCookies, isDraftModeEnabled, markDynamicUsage } from "./headers.js";
 import { getDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
 import { getDevHmrGeneration } from "./internal/dev-hmr-generation.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
@@ -332,20 +325,6 @@ function getUseCacheFillTimeoutMs(kind: "prerender" | "request"): number {
 }
 
 /**
- * Whether a dev fill starts in what Next.js calls the Dynamic stage, where it
- * arms no timeout (prerendering never runs such a fill). vinext's dev render
- * has no stages, so this approximates the stage with what moves Next.js into
- * it: `connection()`, `io()`, or a fetch with no cache config.
- */
-function startsInDevDynamicStage(): boolean {
-  return (
-    peekRenderRequestApiUsage().includes("connection") ||
-    isDevDynamicStageEntered() ||
-    peekUncachedFetchObservation()
-  );
-}
-
-/**
  * The fill timeout a `"use cache"` call can hit, decided when the call starts:
  * the error it fails with, and where that error is recorded.
  */
@@ -401,8 +380,14 @@ function prepareUseCacheFillTimeout(
       break;
     }
     case "request": {
-      if (!isDevelopment() || workUnit.cacheFillsCanTimeOut !== true) return undefined;
-      if (startsInDevDynamicStage()) return undefined;
+      // A fill that starts in what Next.js calls the Dynamic stage arms no
+      // timeout (prerendering never runs such a fill). vinext's dev render has
+      // no stages: the page render marks its own once it does what moves
+      // Next.js there, `connection()`, a resolved `io()`, or a fetch with no
+      // cache config.
+      if (!isDevelopment() || !workUnit.devRenderStage || workUnit.devRenderStage.dynamic) {
+        return undefined;
+      }
       kind = "request";
       route = typeof workUnit.route === "function" ? workUnit.route() : workUnit.route;
       const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;

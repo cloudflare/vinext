@@ -51,6 +51,7 @@ import {
   _setRequestScopedCacheLife,
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
+import { enterDevDynamicRenderStage } from "./internal/work-unit-async-storage.js";
 import {
   getRequestContext,
   isInsideUnifiedScope,
@@ -833,6 +834,7 @@ function markNoCacheConfigFetch(
     return;
   }
   _getState().uncachedFetchUrls.add(url);
+  enterDevDynamicRenderStage();
 }
 
 /**
@@ -926,6 +928,7 @@ function carryPendingFetch<T>(promise: Promise<T>, pending: PendingUncachedFetch
 function recordPendingFetch(pending: PendingUncachedFetch | undefined): void {
   if (pending?.url === undefined) return;
   _getState().uncachedFetchUrls.add(pending.url);
+  enterDevDynamicRenderStage();
 }
 
 function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<Response> {

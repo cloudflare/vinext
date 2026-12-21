@@ -41,12 +41,6 @@ export type VinextHeadersShimState = {
   connectionProbe: ConnectionProbeState | null;
   /** Error recorded by throwIfInsideCacheScope for dev diagnostics, persists even if caught by user code. */
   invalidDynamicUsageError: unknown;
-  /**
-   * Set once an `io()` of a dev request resolves, which Next.js does in its
-   * Dynamic render stage. A `"use cache"` fill started after it arms no
-   * timeout.
-   */
-  devDynamicStageEntered?: boolean;
   pendingSetCookies: string[];
   draftModeCookieHeader: string | null;
   phase: HeadersAccessPhase;
@@ -194,27 +188,6 @@ export function recordInvalidDynamicUsageError(
 ): void {
   state.invalidDynamicUsageError ??= error;
   propagateInvalidDynamicUsageError(state, error);
-}
-
-/**
- * Marks the request as in the Dynamic stage once an `io()` promise resolves,
- * not when `io()` is called. Next.js's `io()` resolves only when the render
- * reaches that stage, so code that runs before it settles (after an unawaited
- * `io()`, or in a sibling branch rendered in the same tick) is still in the
- * earlier stage. The microtask runs before the continuation of an
- * `await io()`, which therefore sees the mark.
- */
-export function markDevDynamicStageEnteredOnResolve(): void {
-  const state = getHeadersShimState();
-  // Outside a request the state is shared: leave it alone.
-  if (state === _fallbackState) return;
-  queueMicrotask(() => {
-    state.devDynamicStageEntered = true;
-  });
-}
-
-export function isDevDynamicStageEntered(): boolean {
-  return getHeadersShimState().devDynamicStageEntered === true;
 }
 
 export function markRenderRequestApiUsage(kind: RenderRequestApiKind): void {

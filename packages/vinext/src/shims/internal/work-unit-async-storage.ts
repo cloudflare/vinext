@@ -19,12 +19,15 @@ export type RequestStore = {
   /** Optional route identifier for error messages, resolved when read. */
   readonly route?: string | (() => string);
   /**
-   * Set for a dev page render, like the `cacheSignal` Next.js puts on the
-   * request store of its staged dev render. Only such a render arms the
-   * `"use cache"` fill timeout: route handlers, Server Actions and the render
-   * after an action don't.
+   * Set for a dev page render, like the `cacheSignal` and render stage Next.js
+   * puts on the request store of its staged dev render. Only such a render arms
+   * the `"use cache"` fill timeout: route handlers, Server Actions and the
+   * render after an action don't. `dynamic` is set once the render reaches what
+   * Next.js calls the Dynamic stage, where a fill arms no timeout. Each page
+   * render starts with its own, so what middleware did earlier in the request
+   * doesn't count.
    */
-  readonly cacheFillsCanTimeOut?: boolean;
+  readonly devRenderStage?: { dynamic: boolean };
 };
 
 export type PrerenderStore = {
@@ -72,6 +75,15 @@ export const workUnitAsyncStorage: WorkUnitAsyncStorage = new AsyncLocalStorage(
 // Stays module-local (Sentry resolves this module by specifier), so enrol it
 // for scope exit explicitly instead of creating it via `getOrCreateAls`.
 registerAlsForScopeExit(workUnitAsyncStorage as unknown as AsyncLocalStorage<never>);
+
+/**
+ * Moves the dev page render running here, if any, into the Dynamic stage:
+ * what `connection()` or a fetch with no cache config does in Next.js.
+ */
+export function enterDevDynamicRenderStage(): void {
+  const store = workUnitAsyncStorage.getStore();
+  if (store?.type === "request" && store.devRenderStage) store.devRenderStage.dynamic = true;
+}
 
 // Legacy name (Next 13.x–14.x)
 export const requestAsyncStorage = workUnitAsyncStorage;

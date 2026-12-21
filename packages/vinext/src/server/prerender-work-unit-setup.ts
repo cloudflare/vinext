@@ -35,18 +35,22 @@ export function runWithPrerenderWorkUnit(
  * app-render.tsx). It skips that render after a Server Action, and when caches
  * are bypassed (`isBypassingCachesInDev`: `cache-control: no-cache` or draft
  * mode). Route handlers and the action itself never get one.
+ *
+ * Like the stage of Next.js's staged render, the render's stage is its own and
+ * starts in the static stage: middleware's `connection()`, `io()` or uncached
+ * fetch earlier in the request doesn't move it to the Dynamic stage.
  */
 export function runAsDevPageRender<T>(fn: () => T): T {
   if (process.env.NODE_ENV !== "development") return fn();
   const store = workUnitAsyncStorage.getStore();
-  if (store?.type !== "request" || store.cacheFillsCanTimeOut) return fn();
+  if (store?.type !== "request" || store.devRenderStage) return fn();
   if (
     getRequestHeadersAndCookies()?.headers.get("cache-control") === "no-cache" ||
     isDraftModeEnabled()
   ) {
     return fn();
   }
-  return workUnitAsyncStorage.run({ ...store, cacheFillsCanTimeOut: true }, fn);
+  return workUnitAsyncStorage.run({ ...store, devRenderStage: { dynamic: false } }, fn);
 }
 
 function runWithWorkUnit(

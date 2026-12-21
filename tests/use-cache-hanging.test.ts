@@ -93,6 +93,47 @@ describe("use-cache-hanging (dev, useCacheTimeout: 2)", () => {
   }, 60_000);
 });
 
+// Next.js's render stage belongs to the page render: middleware's fetch with no
+// cache config, earlier in the request, doesn't put an unmatched route's 404
+// render in the Dynamic stage.
+describe("use-cache-hanging not-found (dev, useCacheTimeout: 2)", () => {
+  let server: ViteDevServer;
+  let baseUrl = "";
+
+  beforeAll(async () => {
+    server = await createServer({
+      root: NOT_FOUND_FIXTURE_DIR,
+      configFile: false,
+      plugins: [vinext({ appDir: NOT_FOUND_FIXTURE_DIR })],
+      server: { port: 0, host: "127.0.0.1" },
+      logLevel: "silent",
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    baseUrl = address && typeof address === "object" ? `http://127.0.0.1:${address.port}` : "";
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("errors a not-found fill that hangs after middleware made an uncached fetch", async () => {
+    let body: string;
+    try {
+      const response = await fetch(`${baseUrl}/missing-after-middleware-fetch`, {
+        signal: AbortSignal.timeout(20_000),
+      });
+      expect(response.status).toBe(404);
+      body = unescapeHtml(await response.text());
+    } catch (error) {
+      body = `request did not finish: ${(error as Error).name}`;
+    }
+    // The not-found page catches the timeout error and renders its message.
+    expect(body).toMatch(/<p id="result">Error: <!-- -->Route "[^"]+": /);
+    expect(body).toContain(TIMEOUT_MESSAGE);
+  }, 60_000);
+});
+
 async function buildFixture(
   fixtureDir: string,
   prefix: string,
