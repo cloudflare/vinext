@@ -10,9 +10,10 @@
 // - `/api/reexport`: re-exports, including a local export of an import;
 // - `/api/hoisting` and `/api/cycle`: reads before the importing module's body
 //   runs, above the import declarations and from a module cycle;
-// - `/api/escaped`: an escaped specifier, also after a comment;
+// - `/api/escaped`: an escaped specifier;
 // - `/client`: the same imports in a client component, a dependency
-//   pre-bundled for the browser and a worker;
+//   pre-bundled for the browser (with an escaped specifier, also after a
+//   comment) and a worker;
 // - `app/alias.css`: a stylesheet's `@import` of the aliased module;
 // - `lib/assignment.js`: assignments to the imported bindings;
 // - `overridden-lib`: a `false` alias a user Vite alias overrides.
