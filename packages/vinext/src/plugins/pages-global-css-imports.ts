@@ -17,9 +17,10 @@ const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/;
 const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
 // `import.meta.hot.accept()` with a dependency (a string or an array of
 // them), which Vite's dev import analysis resolves like an import, with no
-// `kind`, though it neither loads nor injects it. React Refresh's own
+// `kind`, though it neither loads nor injects it. Like Vite's import
+// analysis, it reads `import.meta.hot?.accept()` too. React Refresh's own
 // `import.meta.hot.accept((nextExports) => …)` has no dependency.
-const HOT_ACCEPT_DEPENDENCY_RE = /\bimport\.meta\.hot\.accept\s*\(\s*["'`[]/;
+const HOT_ACCEPT_DEPENDENCY_RE = /\bimport\.meta\.hot\??\.accept\s*\(\s*["'`[]/;
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 
 type PagesGlobalCssImportsOptions = {

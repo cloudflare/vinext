@@ -350,6 +350,15 @@ describe("A stylesheet listed only in import.meta.hot.accept() (dev)", () => {
     expect(body).toContain('import.meta.hot.accept("/styles/global.css"');
     expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
   });
+
+  it("serves a page that uses import.meta.hot?.accept(), which Vite also reads", async () => {
+    const res = await fetch(`${baseUrl}/pages/optional.js`);
+    const body = await res.text();
+
+    expect(res.status, body).toBe(200);
+    expect(body).toContain('import.meta.hot?.accept("/styles/global.css"');
+    expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
+  });
 });
 
 describe("A require() whose require target is not a stylesheet (dev)", () => {
