@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import {
   importExportWithCommonJsFallback,
+  isNestedCommonJsMisclassification,
   loadCommonJsModule,
   shouldRetryAsCommonJs,
 } from "../utils/commonjs-loader.js";
@@ -13,27 +14,49 @@ async function loadPluginExport(resolvedPath: string): Promise<unknown> {
 }
 
 /**
- * PostCSS config file names to search for, in priority order.
- * Matches the same search order as postcss-load-config / lilconfig.
+ * PostCSS config file names to search for, in priority order: the search
+ * order of postcss-load-config 6, as Vite bundles it. It checks a `postcss`
+ * field in `package.json` before all of them.
  */
 export const POSTCSS_CONFIG_FILES = [
-  "postcss.config.js",
-  "postcss.config.cjs",
-  "postcss.config.mjs",
-  "postcss.config.ts",
-  "postcss.config.cts",
-  "postcss.config.mts",
   ".postcssrc",
-  ".postcssrc.js",
-  ".postcssrc.cjs",
-  ".postcssrc.mjs",
-  ".postcssrc.ts",
-  ".postcssrc.cts",
-  ".postcssrc.mts",
   ".postcssrc.json",
   ".postcssrc.yaml",
   ".postcssrc.yml",
+  ".postcssrc.ts",
+  ".postcssrc.cts",
+  ".postcssrc.mts",
+  ".postcssrc.js",
+  ".postcssrc.cjs",
+  ".postcssrc.mjs",
+  "postcss.config.ts",
+  "postcss.config.cts",
+  "postcss.config.mts",
+  "postcss.config.js",
+  "postcss.config.cjs",
+  "postcss.config.mjs",
 ];
+
+/**
+ * The PostCSS config file postcss-load-config would load from `projectRoot`,
+ * or `null` when there is none or it comes from `package.json#postcss`.
+ */
+function findPostcssConfigFile(projectRoot: string): string | null {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(projectRoot, "package.json"), "utf-8"));
+    // Like the loader, a falsy `postcss` field doesn't count.
+    if (pkg?.postcss) return null;
+  } catch {
+    // No package.json, or one the loader can't read either.
+  }
+  for (const name of POSTCSS_CONFIG_FILES) {
+    const candidate = path.join(projectRoot, name);
+    if (!fs.existsSync(candidate)) continue;
+    // Like the loader, skip blank config files.
+    if (fs.readFileSync(candidate, "utf-8").trim() !== "") return candidate;
+  }
+  return null;
+}
 
 /**
  * A PostCSS config in the shape Vite takes inline as `css.postcss`: the
@@ -66,7 +89,9 @@ export const postcssCache = new Map<string, Promise<PostcssConfigOverride | unde
  *   with its CommonJS fallback and hands Vite the whole loaded config.
  *
  * Returns the PostCSS config object to inject into Vite's `css.postcss`, or
- * `undefined` if Vite can load the config file itself.
+ * `undefined` if Vite can load the config file itself. Rejects when only the
+ * CommonJS fallback loads the config and a plugin, parser or syntax in it
+ * then fails to load, since Vite would report the wrong error.
  */
 export function resolvePostcssStringPlugins(
   projectRoot: string,
@@ -75,21 +100,18 @@ export function resolvePostcssStringPlugins(
 
   const promise = resolvePostcssStringPluginsUncached(projectRoot);
   postcssCache.set(projectRoot, promise);
+  // Don't keep a failure: a restarted server loads the fixed config again.
+  promise.catch(() => {
+    if (postcssCache.get(projectRoot) === promise) postcssCache.delete(projectRoot);
+  });
   return promise;
 }
 
 async function resolvePostcssStringPluginsUncached(
   projectRoot: string,
 ): Promise<PostcssConfigOverride | undefined> {
-  // Find the PostCSS config file
-  let configPath: string | null = null;
-  for (const name of POSTCSS_CONFIG_FILES) {
-    const candidate = path.join(projectRoot, name);
-    if (fs.existsSync(candidate)) {
-      configPath = candidate;
-      break;
-    }
-  }
+  // Find the PostCSS config file Vite's postcss-load-config would load
+  const configPath = findPostcssConfigFile(projectRoot);
   if (!configPath) {
     return undefined;
   }
@@ -120,10 +142,13 @@ async function resolvePostcssStringPluginsUncached(
       config = mod.default ?? mod;
     } catch (error) {
       // A `.cjs` config is CommonJS itself, but a local `.js` file it
-      // `require()`s is loaded as ESM under `"type": "module"`. The error
-      // comes from that nested file, so retry any `.cjs` failure: the
-      // CommonJS loader only changes how misclassified `.js` files load.
-      if (!configPath.endsWith(".cjs") && !shouldRetryAsCommonJs(error, configPath)) throw error;
+      // `require()`s is loaded as ESM under `"type": "module"`, and the error
+      // comes from that nested file. Retry only that failure: any other error
+      // is the config's own, and running it again would repeat its effects.
+      const retry = configPath.endsWith(".cjs")
+        ? isNestedCommonJsMisclassification(error)
+        : shouldRetryAsCommonJs(error, configPath);
+      if (!retry) throw error;
       config = loadCommonJsModule(configPath);
       loadedAsCommonJs = true;
     }
@@ -137,10 +162,14 @@ async function resolvePostcssStringPluginsUncached(
     // same way, so give Vite the whole config.
     try {
       return await processPostcssConfig(config, configPath, projectRoot);
-    } catch {
-      // A plugin, parser or syntax failed to resolve or load. Let Vite's
-      // postcss-load-config report it rather than abort the config hook.
-      return undefined;
+    } catch (error) {
+      // A plugin, parser or syntax failed to resolve or load. Vite can't load
+      // this config itself, so it would only report the CommonJS loading
+      // error: surface this one instead.
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to load PostCSS config (${configPath}): ${message}`, {
+        cause: error,
+      });
     }
   }
 

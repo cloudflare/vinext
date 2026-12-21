@@ -40,6 +40,32 @@ export function shouldRetryAsCommonJs(error: unknown, resolvedPath: string): boo
       error.message.includes(pathToFileURL(canonicalResolvedPath).href)
     );
   }
+  return readsMissingCommonJsGlobal(error);
+}
+
+/**
+ * Whether `error`, thrown while loading a module that is CommonJS itself (a
+ * `.cjs` file), came from a `.js` file it requires that Node classified as
+ * ESM, so that `loadCommonJsModule` would load the module where Node can't.
+ * Any other error is the module's own and must not be retried.
+ */
+export function isNestedCommonJsMisclassification(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if ("code" in error && error.code === "ERR_REQUIRE_ESM") {
+    // `require() of ES Module <path> from <parent> not supported.`
+    const required = error.message.match(
+      /^require\(\) of ES Module (.+?) (?:from .+ )?not supported/,
+    );
+    return required !== null && canonicalPath(required[1]).endsWith(".js");
+  }
+  return readsMissingCommonJsGlobal(error);
+}
+
+/**
+ * Whether `error` is a CommonJS global (`module`, `require`, ...) read in a
+ * `.js` file Node evaluated as ESM.
+ */
+function readsMissingCommonJsGlobal(error: Error): boolean {
   if (!(error instanceof ReferenceError)) return false;
 
   const match = error.message.match(

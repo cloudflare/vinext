@@ -310,7 +310,7 @@ module.exports = plugin;`,
 
   // --- Config file priority ---
 
-  it("picks postcss.config.js over .postcssrc", async () => {
+  it("picks .postcssrc over postcss.config.js, as postcss-load-config does", async () => {
     const fsp = await import("node:fs/promises");
     const dir = await createTmpProject(
       "postcss.config.js",
@@ -323,9 +323,8 @@ module.exports = plugin;`,
     );
     try {
       const result = await resolvePostcssStringPlugins(dir);
-      // postcss.config.js has array-form with string — should resolve
-      expect(result).toBeDefined();
-      expect(result!.plugins).toHaveLength(1);
+      // .postcssrc (object form) wins, and Vite loads it itself
+      expect(result).toBeUndefined();
     } finally {
       await cleanupDir(dir);
     }
@@ -523,5 +522,39 @@ describe("PostCSS config requiring a local CommonJS plugin under type: module", 
       plugins: [expect.any(Function)],
     });
     expect(result!.plugins[0]).toHaveProperty("postcss", true);
+  });
+
+  it("doesn't evaluate a .cjs config again when its own code throws", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const counter = "__vinextPostcssConfigErrorEvaluations";
+    const globals = globalThis as Record<string, unknown>;
+    delete globals[counter];
+    try {
+      const result = await resolvePostcssStringPlugins(path.join(FIXTURE, "config-error"));
+      // Vite loads the config and reports its error.
+      expect(result).toBeUndefined();
+      expect(globals[counter]).toBe(1);
+    } finally {
+      delete globals[counter];
+    }
+  });
+
+  it.each(["postcssrc-priority", "package-json-priority"])(
+    "leaves the config to Vite when a config postcss-load-config prefers exists (%s)",
+    async (dir) => {
+      const { resolvePostcssStringPlugins } =
+        await import("../packages/vinext/src/plugins/postcss.js");
+      expect(await resolvePostcssStringPlugins(path.join(FIXTURE, dir))).toBeUndefined();
+    },
+  );
+
+  it("reports a plugin that fails to load from a config only the fallback loads", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const configPath = path.join(FIXTURE, "missing-plugin", "postcss.config.cjs");
+    await expect(resolvePostcssStringPlugins(path.dirname(configPath))).rejects.toThrow(
+      `Failed to load PostCSS config (${configPath}): Cannot find module './does-not-exist.js'`,
+    );
   });
 });
