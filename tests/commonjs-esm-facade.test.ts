@@ -349,15 +349,20 @@ describe("addModuleExportsObjectKeys", () => {
   it("reads the keys through a helper captured before the module replaces it", async () => {
     const source = [
       `const original = Object.getOwnPropertyDescriptor;`,
+      `globalThis.restoreDescriptorHelper = () => { Object.getOwnPropertyDescriptor = original; };`,
       `Object.getOwnPropertyDescriptor = () => { throw new Error("replaced helper ran"); };`,
-      `module.exports = { foo: 1, restore() { Object.getOwnPropertyDescriptor = original; } };`,
+      `module.exports = { foo: 1 };`,
     ].join("\n");
     const { added } = await transformAndAdd(source);
 
     expect(added).toMatch(/ as foo\b/);
-    const values = await exportedValues(added!);
-    (values.restore as () => void)();
-    expect(values.foo).toBe(1);
+    const global = globalThis as { restoreDescriptorHelper?: () => void };
+    try {
+      expect((await exportedValues(added!)).foo).toBe(1);
+    } finally {
+      global.restoreDescriptorHelper?.();
+      delete global.restoreDescriptorHelper;
+    }
   });
 
   it("keeps the plugin's source map valid after the line it adds", async () => {
