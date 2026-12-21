@@ -384,6 +384,21 @@ function isStaticExportPayloadDeploymentCompatible(elements: AppElements): boole
 }
 
 const MAX_HISTORY_STATE_SNAPSHOTS = 50;
+
+/**
+ * A state's active slot paths for the history entry shown now. A shallow
+ * history write can have moved the URL since the state's page was committed:
+ * the slots that page rendered are recorded at the shown URL, as the write
+ * recorded them (see moveActiveSlotPathsToShownUrl).
+ */
+function resolveShownActiveSlotPaths(
+  state: Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
+): ActiveSlotPath[] {
+  return resolveActiveSlotPaths(
+    withShownUrlSlotBindings(state, new URL(window.location.href), __basePath).slotBindings,
+  );
+}
+
 const historyController = new AppBrowserHistoryController({
   initialHistoryState: window.history.state,
   maxHistoryStateSnapshots: MAX_HISTORY_STATE_SNAPSHOTS,
@@ -396,7 +411,7 @@ const historyController = new AppBrowserHistoryController({
     if (!hasBrowserRouterState()) return null;
     const routerState = getBrowserRouterState();
     return {
-      activeSlotPaths: resolveActiveSlotPaths(routerState.slotBindings),
+      activeSlotPaths: resolveShownActiveSlotPaths(routerState),
       bfcacheIds: routerState.bfcacheIds,
       previousNextUrl: routerState.previousNextUrl,
     };
@@ -414,8 +429,12 @@ const browserNavigationController = createAppBrowserNavigationController({
     }
     navigateDocumentDirectly(href, mode);
   },
-  syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds) =>
-    historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
+  syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds, visibleState) =>
+    historyController.syncCurrentHistoryStatePreviousNextUrl(
+      previousNextUrl,
+      bfcacheIds,
+      visibleState === undefined ? undefined : resolveShownActiveSlotPaths(visibleState),
+    ),
 });
 const discardedServerActionRefreshScheduler = hasServerActions
   ? createDiscardedServerActionRefreshScheduler({
@@ -2587,7 +2606,7 @@ function bootstrapHydration(
           historyController.syncCurrentHistoryStatePreviousNextUrl(
             requestPreviousNextUrl,
             getBrowserRouterState().bfcacheIds,
-            resolveActiveSlotPaths(getBrowserRouterState().slotBindings),
+            resolveShownActiveSlotPaths(getBrowserRouterState()),
           );
         }
 

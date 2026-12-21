@@ -124,6 +124,8 @@ type BrowserNavigationControllerDeps = {
   syncHistoryStatePreviousNextUrl?: (
     previousNextUrl: string | null,
     bfcacheIds?: Readonly<Record<string, string>> | null,
+    // The state the commit makes visible, whose active slots the entry records.
+    visibleState?: Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
   ) => void;
 };
 
@@ -1304,12 +1306,20 @@ export function createAppBrowserNavigationController(
 
       if (latestApproval.approvedCommit) {
         const approvedRevalidationCommit = latestApproval.approvedCommit;
+        // The entry records the slots the action's render makes visible, as a
+        // navigation commit does, so a later traversal refetches each from the
+        // URL it now shows.
+        const approvedVisibleState = applyApprovedVisibleCommit(
+          getBrowserRouterState(),
+          approvedRevalidationCommit,
+        );
         startTransition(() => {
           dispatchVisibleCommit(approvedRevalidationCommit);
         });
         syncHistoryStatePreviousNextUrl(
           approvedRevalidationCommit.previousNextUrl,
           approvedRevalidationCommit.action.bfcacheIds,
+          approvedVisibleState,
         );
       } else {
         notifyDiscardedServerActionRevalidation(lifecycleOptions);

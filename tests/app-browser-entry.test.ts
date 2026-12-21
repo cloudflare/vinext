@@ -5337,9 +5337,15 @@ describe("app browser navigation controller", () => {
       expect(stateRef.current.routeId).toBe("route:/photos/42");
       expect(stateRef.current.previousNextUrl).toBeNull();
       expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledTimes(1);
+      // The entry also records the slots the action's render made visible, as
+      // a navigation commit does.
       expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledWith(
         null,
         stateRef.current.bfcacheIds,
+        expect.objectContaining({
+          navigationSnapshot: stateRef.current.navigationSnapshot,
+          slotBindings: stateRef.current.slotBindings,
+        }),
       );
     } finally {
       detach();

@@ -282,6 +282,24 @@ export function getCurrentInterceptionContext(): string | null {
   return stripBasePath(window.location.pathname, __basePath);
 }
 
+// The URL a shallow history write moves the shown page from and to, as paths
+// and searches without basePath; undefined for a state-only write.
+function resolveShallowHistoryUrlMove(
+  url: string | URL | null | undefined,
+): { fromPathAndSearch: string; toPathAndSearch: string } | undefined {
+  if (url == null || url === "") return undefined;
+  let target: URL;
+  try {
+    target = new URL(url, window.location.href);
+  } catch {
+    return undefined;
+  }
+  return {
+    fromPathAndSearch: `${stripBasePath(window.location.pathname, __basePath)}${window.location.search}`,
+    toPathAndSearch: `${stripBasePath(target.pathname, __basePath)}${target.search}`,
+  };
+}
+
 type PrefetchInterceptionSource = {
   pathname: string;
   resolvesFromTreePath: boolean;
@@ -2895,7 +2913,11 @@ if (!isServer) {
       const previousHistoryState = window.history.state;
       state.originalPushState.call(
         window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
+        createExternalHistoryStatePreservingMetadata(
+          data,
+          window.history.state,
+          resolveShallowHistoryUrlMove(url),
+        ),
         unused,
         url,
       );
@@ -2937,7 +2959,11 @@ if (!isServer) {
       const previousHistoryState = window.history.state;
       state.originalReplaceState.call(
         window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
+        createExternalHistoryStatePreservingMetadata(
+          data,
+          window.history.state,
+          resolveShallowHistoryUrlMove(url),
+        ),
         unused,
         url,
       );

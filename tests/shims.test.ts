@@ -975,10 +975,12 @@ describe("next/navigation shim", () => {
     const previousWindow = (globalThis as any).window;
     const externalHistoryStateKey = "__vinext_externalHistoryState";
     const historyActiveSlotPathsKey = "__vinext_activeSlotPaths";
-    const activeSlotPaths = [
+    // children was kept from /feed; the modal was rendered at the shown URL.
+    const slotPathsShownAt = (pathAndSearch: string) => [
       { intercepted: false, pathAndSearch: "/feed", slotId: "slot:children:/" },
-      { intercepted: true, pathAndSearch: "/photo/1", slotId: "slot:modal:/" },
+      { intercepted: true, pathAndSearch, slotId: "slot:modal:/" },
     ];
+    const activeSlotPaths = slotPathsShownAt("/photo/1");
     const historyPreviousNextUrlKey = "__vinext_previousNextUrl";
     const historyTraversalIndexKey = "__vinext_historyIndex";
     const win = {
@@ -1038,7 +1040,8 @@ describe("next/navigation shim", () => {
       win.history.pushState({ myData: { foo: "bar" } }, "", "/photo/1?filter=active");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveSlotPathsKey]: activeSlotPaths,
+        // A shallow write moves the slots the shown page rendered to its URL.
+        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=active"),
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
         myData: { foo: "bar" },
@@ -1047,7 +1050,7 @@ describe("next/navigation shim", () => {
       win.history.pushState(null, "", "/photo/1?filter=pending");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveSlotPathsKey]: activeSlotPaths,
+        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=pending"),
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });
@@ -1055,7 +1058,7 @@ describe("next/navigation shim", () => {
       win.history.replaceState(null, "", "/photo/1?filter=archived");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveSlotPathsKey]: activeSlotPaths,
+        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=archived"),
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });
@@ -1063,7 +1066,7 @@ describe("next/navigation shim", () => {
       win.history.replaceState(undefined, "", "/photo/1?filter=all");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveSlotPathsKey]: activeSlotPaths,
+        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=all"),
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });

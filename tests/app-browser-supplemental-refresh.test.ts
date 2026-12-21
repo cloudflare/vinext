@@ -25,6 +25,7 @@ import {
 } from "../packages/vinext/src/server/app-elements.js";
 import { holdsInterceptionSourceTree } from "../packages/vinext/src/server/app-retained-elements.js";
 import {
+  createExternalHistoryStatePreservingMetadata,
   createHistoryStateWithNavigationMetadata,
   readHistoryStateActiveSlotPaths,
   readHistoryStateTraversalSourcePaths,
@@ -1314,6 +1315,30 @@ describe("parallel route supplemental refreshes", () => {
       withShownUrlSlotBindings(state, new URL("https://example.com/docs/same?value=new"), "/docs")
         .slotBindings,
     ).toEqual(shownState.slotBindings);
+
+    // The entry the write creates records the page's slots at the new URL too,
+    // so a cache-miss traversal back to it refetches only the retained slot,
+    // and takes nothing for children from a render of the old URL.
+    const shallowEntryState = createExternalHistoryStatePreservingMetadata(
+      null,
+      createHistoryStateWithNavigationMetadata(null, {
+        activeSlotPaths: resolveActiveSlotPaths(slotBindings),
+        previousNextUrl: null,
+      }),
+      { fromPathAndSearch: "/same?value=old", toPathAndSearch: "/same?value=new" },
+    );
+    expect(
+      resolvePersistedSourcePageRefreshes({
+        activeSlotPaths:
+          readHistoryStateTraversalSourcePaths(shallowEntryState, refreshUrl.search) ?? [],
+        basePath: "",
+        refreshUrl,
+        state: { previousNextUrl: null, slotBindings: [] },
+      }),
+    ).toEqual(["/other?tab=a"]);
+    expect(resolveHistoryKeptSlots(readHistoryStateActiveSlotPaths(shallowEntryState))).toEqual(
+      resolveKeptSlots(shownState.slotBindings),
+    );
   });
 
   it("never refreshes a retained path on another origin", () => {
