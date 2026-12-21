@@ -204,6 +204,7 @@ type AppPageSegmentSlot = {
   notFounds?: SegmentModules;
   notFoundTreePositions?: readonly number[] | null;
   page?: SegmentModule;
+  pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -351,11 +352,16 @@ export function collectAppPageSegmentFiles(options: {
   );
   // A sibling interception renders its own page in place of the route's.
   if (!isSiblingIntercept) add(options.page, "page", leafDepth + 1);
+  // As the route wiring reads them: the per-segment error files at their tree
+  // positions, or, for a route without them (a synthetic slot-only route),
+  // the error files aligned with its layouts.
   addAll(
-    { modules: route.errorPaths ?? route.errors, positions: route.errorTreePositions },
+    route.errorTreePositions
+      ? { modules: route.errorPaths ?? route.errors, positions: route.errorTreePositions }
+      : { modules: route.errors, positions: route.layoutTreePositions },
     "error",
     0,
-    atLeaf,
+    route.errorTreePositions ? atLeaf : atLayout,
   );
   add(route.error, "error", leafDepth);
   addAll({ modules: route.loadings, positions: route.loadingTreePositions }, "loading", 0, atLeaf);
@@ -426,7 +432,9 @@ export function collectAppPageSegmentFiles(options: {
       base,
       atSlotRoot,
     );
-    add(slot.page, "page", base + (slot.routeSegments?.length ?? 0) + 1);
+    // One below its folder. The manifest's pageTreePosition counts route
+    // groups, which are loader-tree segments but absent from routeSegments.
+    add(slot.page, "page", base + (slot.pageTreePosition ?? slot.routeSegments?.length ?? 0) + 1);
     addAll({ modules: slot.errors, positions: slot.errorTreePositions }, "error", base, atSlotRoot);
     addAll(
       { modules: slot.loadings, positions: slot.loadingTreePositions },

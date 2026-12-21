@@ -267,6 +267,50 @@ describe("collectAppPageSegmentFiles", () => {
     ).toContain('"/blog/layout"');
   });
 
+  // A synthetic slot-only route has no per-segment error files, and the route
+  // wiring attaches its layout-aligned error files to the layouts instead.
+  it("checks the layout-aligned error files of a route without per-segment ones", () => {
+    expect(
+      assertRender({
+        route: {
+          layouts: [valid, valid],
+          layoutTreePositions: [0, 1],
+          routeSegments: ["dashboard"],
+          errors: [null, invalid()],
+          errorPaths: [],
+          errorTreePositions: null,
+        },
+        page: valid,
+      }),
+    ).toBe('The default export is not a React Component in "/dashboard/error"');
+  });
+
+  // A route group is a loader-tree segment of its own, which Next.js checks
+  // before it descends to the page inside it.
+  it("places a slot's page below the route groups it sits in", () => {
+    expect(
+      assertRender({
+        route: {
+          layouts: [valid],
+          layoutTreePositions: [0],
+          routeSegments: ["blog"],
+          slots: {
+            "modal@app/@modal": {
+              name: "modal",
+              layoutIndex: 0,
+              page: invalid(),
+              routeSegments: [],
+              pageTreePosition: 1,
+              errors: [invalid()],
+              errorTreePositions: [1],
+            },
+          },
+        },
+        page: valid,
+      }),
+    ).toBe('The default export is not a React Component in "/blog/error"');
+  });
+
   describe("an interception", () => {
     const slotRoute = {
       layouts: [valid, valid],
