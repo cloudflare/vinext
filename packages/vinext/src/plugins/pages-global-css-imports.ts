@@ -48,6 +48,8 @@ type PagesGlobalCssImportsOptions = {
   getAppFile: () => string | null;
   /** The Pages Router's `pages/` directory. */
   getPagesDir: () => string;
+  /** Whether a path has one of the configured `pageExtensions`. */
+  isPageFile: (filePath: string) => boolean;
   /**
    * The resolved `instrumentation-client.*` file, or null when there is none.
    * The Pages client entry imports it, so the dev graph starts there too.
@@ -157,9 +159,10 @@ function checkGlobalCssImport(
  * a plugin emits, a plugin's own dev entry) is not the Pages app's. The build
  * walks the client graph from vinext's Pages client entry once it is complete.
  * The dev server has no complete graph: it checks each import as Vite resolves
- * it, from a module reached from the Pages roots (the files in `pages/` and
- * the instrumentation-client file the entry imports), failing the importer's
- * request. Dev leaves out require() calls (and what only they reach), imports
+ * it, from a module reached from the Pages roots (the pages, with their
+ * `pageExtensions`, and the instrumentation-client file the entry imports)
+ * through the imports it resolved, as of each importer's last transform,
+ * failing the importer's request. Dev leaves out require() calls (and what only they reach), imports
  * by an absolute file-system path (how Vite resolves files other plugins add
  * with `this.addWatchFile()`, such as a `new URL()` asset), imports from a
  * module that lists a dependency in `import.meta.hot.accept()`, imports from a
@@ -171,37 +174,89 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
   // Client modules whose final code lists a dependency in
   // `import.meta.hot.accept()`, by id, as of their last transform.
   const hotAcceptImporters = new Set<string>();
-  // Dev: ids of the client modules reached from the Pages roots through the
-  // imports the dev hook resolved.
-  const pagesGraphModules = new Set<string>();
+  // Dev: the import edges of the Pages client graph, from each module the dev
+  // hook resolved an import to, to the Pages graph modules that import it, and
+  // back. An importer's edges are dropped when it is transformed again, as its
+  // imports are then resolved again.
+  const pagesGraphImporters = new Map<string, Set<string>>();
+  const pagesGraphImports = new Map<string, Set<string>>();
   // The canonical form of each root path, so requests don't read the file
   // system for it.
   const canonicalRootPaths = new Map<string, string>();
 
-  function matchesRootPath(importerPath: string, rootPath: string, isDir: boolean): boolean {
+  function resetDevState(): void {
+    hotAcceptImporters.clear();
+    pagesGraphImporters.clear();
+    pagesGraphImports.clear();
+    canonicalRootPaths.clear();
+  }
+
+  function rootPathCandidates(rootPath: string): string[] {
     const normalized = path.normalize(rootPath);
     let canonical = canonicalRootPaths.get(normalized);
     if (canonical === undefined) {
       canonical = options.canonicalize(normalized);
       canonicalRootPaths.set(normalized, canonical);
     }
-    return [normalized, canonical].some((candidate) =>
-      isDir ? isInsideDir(importerPath, candidate) : importerPath === candidate,
-    );
+    return [normalized, canonical];
   }
 
-  // Whether a dev importer starts the Pages client graph: a file in `pages/`
-  // (the pages, `_app` and `_error` the client entry imports) or the
-  // instrumentation-client file.
-  function isPagesRoot(importer: string): boolean {
-    const importerPath = stripQuery(importer);
-    if (!path.isAbsolute(importerPath)) return false;
-    if (matchesRootPath(importerPath, options.getPagesDir(), true)) return true;
+  // Whether a dev module starts the Pages client graph, as a module the Pages
+  // client entry imports: a page (a file in `pages/` with a page extension,
+  // other than an API route or `_document`, which have no client graph),
+  // including `_app` and `_error`, or the instrumentation-client file.
+  function isPagesRoot(id: string): boolean {
+    const modulePath = stripQuery(id);
+    if (!path.isAbsolute(modulePath)) return false;
     const instrumentationClientFile = options.getInstrumentationClientFile();
-    return (
+    if (
       instrumentationClientFile !== null &&
-      matchesRootPath(importerPath, instrumentationClientFile, false)
+      rootPathCandidates(instrumentationClientFile).includes(modulePath)
+    ) {
+      return true;
+    }
+    const pagesDir = rootPathCandidates(options.getPagesDir()).find((dir) =>
+      isInsideDir(modulePath, dir),
     );
+    if (pagesDir === undefined) return false;
+    const pagePath = path.relative(pagesDir, modulePath);
+    if (!options.isPageFile(pagePath)) return false;
+    return !pagePath.startsWith("api/") && !/^_document\.[^/]+$/.test(pagePath);
+  }
+
+  // Whether a dev module is reachable from a Pages root through the import
+  // edges of the Pages graph as they stand.
+  function isInPagesGraph(id: string): boolean {
+    const visited = new Set<string>();
+    const pending = [id];
+    for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
+      if (visited.has(current)) continue;
+      visited.add(current);
+      if (isPagesRoot(current)) return true;
+      const importers = pagesGraphImporters.get(current);
+      if (importers) pending.push(...importers);
+    }
+    return false;
+  }
+
+  function addPagesGraphEdge(importer: string, id: string): void {
+    let importers = pagesGraphImporters.get(id);
+    if (!importers) pagesGraphImporters.set(id, (importers = new Set()));
+    importers.add(importer);
+    let imports = pagesGraphImports.get(importer);
+    if (!imports) pagesGraphImports.set(importer, (imports = new Set()));
+    imports.add(id);
+  }
+
+  function dropPagesGraphEdgesFrom(importer: string): void {
+    const imports = pagesGraphImports.get(importer);
+    if (!imports) return;
+    pagesGraphImports.delete(importer);
+    for (const id of imports) {
+      const importers = pagesGraphImporters.get(id);
+      importers?.delete(importer);
+      if (importers?.size === 0) pagesGraphImporters.delete(id);
+    }
   }
 
   return [
@@ -209,6 +264,11 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
       name: "vinext:pages-global-css-imports:dev",
       apply: "serve",
       enforce: "pre",
+      // Vite reuses an inline or installed plugin object across
+      // `server.restart()`, so each server starts with no dev graph.
+      configureServer() {
+        resetDevState();
+      },
       resolveId: {
         order: "pre",
         async handler(source, importer, resolveOptions) {
@@ -233,14 +293,14 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // Only modules of the Pages graph: a module of the same environment
           // that no Pages module imports (a plugin's own entry) is not part of
           // the app Next.js checks.
-          if (!pagesGraphModules.has(importer) && !isPagesRoot(importer)) return null;
+          if (!isInPagesGraph(importer)) return null;
 
           const resolved = await this.resolve(source, importer, {
             ...resolveOptions,
             skipSelf: true,
           });
           if (!resolved || resolved.external) return resolved;
-          pagesGraphModules.add(resolved.id);
+          addPagesGraphEdge(importer, resolved.id);
           // A file another plugin passed to `this.addWatchFile()` while
           // transforming the importer, which Vite's dev import analysis
           // resolves as an added import by its absolute path: such as the
@@ -269,12 +329,15 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
     },
     {
       // After the other plugins' transforms, so it sees the code Vite's
-      // import analysis reads.
-      name: "vinext:pages-global-css-imports:dev-hot-accept",
+      // import analysis reads, which then resolves the module's imports.
+      name: "vinext:pages-global-css-imports:dev-transform",
       apply: "serve",
       enforce: "post",
       transform(code, id) {
         if (this.environment.name !== PAGES_CLIENT_ENVIRONMENT) return;
+        // Its imports are about to be resolved again: an import the new code
+        // no longer has (an HMR edit) leaves the Pages graph.
+        dropPagesGraphEdgesFrom(id);
         if (HOT_ACCEPT_DEPENDENCY_RE.test(code)) hotAcceptImporters.add(id);
         else hotAcceptImporters.delete(id);
       },

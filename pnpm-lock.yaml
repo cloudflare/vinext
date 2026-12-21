@@ -2415,6 +2415,8 @@ importers:
 
   tests/fixtures/pages-invalid-global-css-nested: {}
 
+  tests/fixtures/pages-invalid-global-css-page-extensions: {}
+
   tests/fixtures/pages-invalid-global-css-query: {}
 
   tests/fixtures/pages-invalid-global-css-subpath-import: {}

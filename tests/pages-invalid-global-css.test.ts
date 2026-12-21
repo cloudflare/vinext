@@ -472,6 +472,84 @@ describe("Invalid Global CSS imported from a module a page imports (dev)", () =>
     expect(body).toContain("Import path: ../styles/global.css");
     expect(body).toMatch(/Location:.*components[\\/]theme\.js/);
   });
+
+  const PAGE_WITH_THEME =
+    'import { theme } from "../components/theme.js";\n\n' +
+    "export default function Home() {\n  return <div className={theme}>Themed.</div>;\n}\n";
+  const PAGE_WITHOUT_THEME =
+    "export default function Home() {\n  return <div>No theme.</div>;\n}\n";
+
+  // A fresh transform, as after an HMR invalidation.
+  async function retransform(url: string) {
+    const env = server.environments.client;
+    const mod = await env.moduleGraph.getModuleByUrl(url);
+    if (mod) env.moduleGraph.invalidateModule(mod);
+    return env.transformRequest(url);
+  }
+
+  // An HMR edit of the page, then its new transform.
+  async function editPage(code: string): Promise<void> {
+    await fs.writeFile(path.join(fixtureRoot, "pages", "index.js"), code);
+    await retransform("/pages/index.js");
+  }
+
+  it("drops a module from the Pages graph once the page no longer imports it", async () => {
+    await expect(retransform("/components/theme.js")).rejects.toThrow(
+      /Global CSS cannot be imported from files other than your Custom <App>/,
+    );
+
+    await editPage(PAGE_WITHOUT_THEME);
+
+    const result = await retransform("/components/theme.js");
+    expect(result?.code).toContain("/styles/global.css");
+  });
+
+  // Vite reuses the inline plugin object across a restart: the new server
+  // starts with no Pages graph, rather than the edges the old one had.
+  it("starts a restarted server with no Pages graph", async () => {
+    await editPage(PAGE_WITH_THEME);
+    await expect(retransform("/components/theme.js")).rejects.toThrow(
+      /Location:.*components[\\/]theme\.js/,
+    );
+    // The page drops the import while the old server's graph still has it.
+    await fs.writeFile(path.join(fixtureRoot, "pages", "index.js"), PAGE_WITHOUT_THEME);
+
+    await server.restart();
+    const result = await server.environments.client.transformRequest("/components/theme.js");
+    expect(result?.code).toContain("/styles/global.css");
+  });
+});
+
+// With `pageExtensions: ["page.js"]`, `pages/helper.js` is not a page: the
+// Pages client entry leaves it out, so it is not part of the Pages graph.
+describe("Global CSS imported from a file in pages/ without a page extension (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-invalid-global-css-page-extensions"),
+      "vinext-pages-invalid-global-css-page-extensions-dev-",
+    );
+    ({ server } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("transforms the non-page file without a css-global error", async () => {
+    const result = await server.environments.client.transformRequest("/pages/helper.js");
+
+    expect(result?.code).toContain("/styles/global.css");
+  });
+
+  it("still rejects the page", async () => {
+    await expect(
+      server.environments.client.transformRequest("/pages/index.page.js"),
+    ).rejects.toThrow(/Location:.*pages[\\/]index\.page\.js/);
+  });
 });
 
 // The dev check belongs to the Pages graph of vinext's Pages client

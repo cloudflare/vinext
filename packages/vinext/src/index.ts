@@ -3821,6 +3821,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
       getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
       getPagesDir: () => pagesDir,
+      isPageFile: (filePath) => fileMatcher.isPageFile(filePath),
       getInstrumentationClientFile: () => instrumentationClientPath,
       canonicalize,
     }),
