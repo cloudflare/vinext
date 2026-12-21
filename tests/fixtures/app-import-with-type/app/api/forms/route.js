@@ -10,6 +10,8 @@ import escapedText from "../data.txt" with { type: "te\x78t" };
 import afterStringAttributeText from "../data.txt" with { note: "}", type: "text" };
 // Turbopack reads a data URI as a source, and the attribute applies to it.
 import dataUriText from "data:text/plain,hello%20world%0A" with { type: "text" };
+// The data URI's own query is its payload, even when it looks like vinext's.
+import dataUriQueryText from "data:text/plain,hello?vinext-import-type=bytes" with { type: "text" };
 
 export async function GET() {
   // Turbopack ignores import attributes on dynamic import(): the module is
@@ -27,6 +29,7 @@ export async function GET() {
     escapedText,
     afterStringAttributeText,
     dataUriText,
+    dataUriQueryText,
     dynamicText,
   });
 }

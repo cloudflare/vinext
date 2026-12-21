@@ -14,7 +14,9 @@ import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 type ImportType = "text" | "bytes";
 
 const IMPORT_TYPE_PARAM = "vinext-import-type";
-const IMPORT_TYPE_PARAM_RE = new RegExp(`[?&]${IMPORT_TYPE_PARAM}=(text|bytes)(?=&|$)`);
+// The transform appends the marker last, so only a marker at the very end is
+// one: a marker-like query earlier in the specifier is the specifier's own.
+const IMPORT_TYPE_PARAM_RE = new RegExp(`[?&]${IMPORT_TYPE_PARAM}=(text|bytes)$`);
 const VIRTUAL_PREFIX = "\0vinext-import-type:";
 // The type goes last: an id that ends in the file's extension would be claimed
 // by extension-based plugins (Vite's JSON plugin for `data.json` as text).
@@ -42,12 +44,12 @@ const IMPORT_TYPE_PRESCAN = new RegExp(
 // JavaScript. A dotfile (`.route`) has none either, as for `path.extname`.
 const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)\.?[^/.?#]+(?:[?#].*)?$/;
 // Vite leaves `data:` specifiers to the runtime (its dev import analysis and
-// module runner skip them), so a data URI imported with a type attribute is
-// given this prefix, which only this plugin resolves.
+// module runner skip them), so a data URI imported with a type attribute
+// becomes this prefix and the URI base64url-encoded, which only this plugin
+// resolves. Encoded, the URI's own `?`, `&` and `%` escapes can't be taken
+// for the marker, and they survive the dev server's URLs.
 const DATA_URI_RE = /^\s*data:/i;
 const DATA_URI_SPECIFIER_PREFIX = "vinext-import-type-data:";
-// In a virtual id, a data URI is base64url-encoded, so its `%` escapes, `/`
-// and `,` survive the dev server's URLs.
 const VIRTUAL_DATA_URI_PREFIX = "data:";
 
 /**
@@ -113,7 +115,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           // Turbopack reads data URIs as sources (`parse_data_uris` in
           // `apply_esm_specific_options`), and the attribute applies to them.
           const specifier = DATA_URI_RE.test(node.source.value)
-            ? `${DATA_URI_SPECIFIER_PREFIX}${node.source.value.trim()}`
+            ? `${DATA_URI_SPECIFIER_PREFIX}${Buffer.from(node.source.value.trim()).toString("base64url")}`
             : node.source.value;
           output.overwrite(
             node.source.start,
@@ -132,11 +134,17 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
         const match = IMPORT_TYPE_PARAM_RE.exec(source);
         if (!match) return null;
         const type = match[1] as ImportType;
-        const request = withoutImportTypeParam(source);
+        const request = source.slice(0, match.index);
 
         if (request.startsWith(DATA_URI_SPECIFIER_PREFIX)) {
-          const dataUri = request.slice(DATA_URI_SPECIFIER_PREFIX.length);
-          return `${VIRTUAL_PREFIX}${VIRTUAL_DATA_URI_PREFIX}${Buffer.from(dataUri).toString("base64url")}:${type}`;
+          const encoded = request.slice(DATA_URI_SPECIFIER_PREFIX.length);
+          // Only a data URI is read this way: never a URL to fetch.
+          if (!DATA_URI_RE.test(decodeBase64Url(encoded))) {
+            return this.error(
+              `[vinext] "${request}" imported with { type: "${type}" } is not an encoded data URI.`,
+            );
+          }
+          return `${VIRTUAL_PREFIX}${VIRTUAL_DATA_URI_PREFIX}${encoded}:${type}`;
         }
 
         // Turbopack resolves these requests without extensions
@@ -176,10 +184,10 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
         const type = match[2] as ImportType;
         let bytes: Buffer;
         if (source.startsWith(VIRTUAL_DATA_URI_PREFIX)) {
-          const dataUri = Buffer.from(
-            source.slice(VIRTUAL_DATA_URI_PREFIX.length),
-            "base64url",
-          ).toString();
+          const dataUri = decodeBase64Url(source.slice(VIRTUAL_DATA_URI_PREFIX.length));
+          if (!DATA_URI_RE.test(dataUri)) {
+            return this.error(`[vinext] "${id}" does not hold a data URI.`);
+          }
           // fetch() decodes data URIs (base64 and percent-encoded).
           try {
             bytes = Buffer.from(await (await fetch(dataUri)).arrayBuffer());
@@ -221,13 +229,6 @@ function withImportTypeParam(specifier: string, type: ImportType): string {
   return `${specifier}${specifier.includes("?") ? "&" : "?"}${IMPORT_TYPE_PARAM}=${type}`;
 }
 
-function withoutImportTypeParam(specifier: string): string {
-  const queryIndex = specifier.indexOf("?");
-  if (queryIndex === -1) return specifier;
-  const query = specifier
-    .slice(queryIndex + 1)
-    .split("&")
-    .filter((part) => !part.startsWith(`${IMPORT_TYPE_PARAM}=`));
-  const base = specifier.slice(0, queryIndex);
-  return query.length > 0 ? `${base}?${query.join("&")}` : base;
+function decodeBase64Url(encoded: string): string {
+  return Buffer.from(encoded, "base64url").toString();
 }

@@ -69,6 +69,7 @@ const expectedForms = {
   escapedText: "hello world\n",
   afterStringAttributeText: "hello world\n",
   dataUriText: "hello world\n",
+  dataUriQueryText: "hello?vinext-import-type=bytes",
   dynamicText: "executed as JavaScript",
 };
 
@@ -144,6 +145,22 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       ).rejects.toThrow(/Could not resolve "\.\/payload" imported with \{ type: "text" \}/);
       const exact = await container.resolveId("./payload.js?vinext-import-type=text", importer);
       expect(exact?.id).toMatch(/^\0vinext-import-type:.*\/app\/api\/forms\/payload\.js:text$/);
+    }, 60_000);
+
+    // Only an encoded data URI is read through the data URI prefix, never a
+    // URL that load() would fetch.
+    it("rejects a data URI prefix that doesn't hold a data URI", async () => {
+      const container = server!.environments.rsc.pluginContainer;
+      const importer = path.join(root, "app/api/forms/route.js");
+      const url = "http://127.0.0.1:1/private";
+      for (const source of [
+        `vinext-import-type-data:${Buffer.from(url).toString("base64url")}?vinext-import-type=text`,
+        `vinext-import-type-data:${url}?vinext-import-type=text`,
+      ]) {
+        await expect(container.resolveId(source, importer), source).rejects.toThrow(
+          /is not an encoded data URI/,
+        );
+      }
     }, 60_000);
 
     it("serves type: text and type: bytes modules to the browser", async () => {
@@ -292,10 +309,12 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       }
     });
 
-    it("gives data URIs a specifier that Vite doesn't leave to the runtime", () => {
-      const code = `import t from "data:text/plain,hi" with { type: "text" };\nexport default t;\n`;
+    it("gives data URIs an encoded specifier that Vite doesn't leave to the runtime", () => {
+      const uri = "data:text/plain,hi?vinext-import-type=bytes";
+      const code = `import t from "${uri}" with { type: "text" };\nexport default t;\n`;
+      const encoded = Buffer.from(uri).toString("base64url");
       expect(transform(code, false)).toBe(
-        `import t from "vinext-import-type-data:data:text/plain,hi?vinext-import-type=text";\nexport default t;\n`,
+        `import t from "vinext-import-type-data:${encoded}?vinext-import-type=text";\nexport default t;\n`,
       );
     });
 
