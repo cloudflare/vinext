@@ -2399,6 +2399,8 @@ importers:
 
   tests/fixtures/pages-document-style-sheet: {}
 
+  tests/fixtures/pages-global-css-hot-accept: {}
+
   tests/fixtures/pages-global-css-hybrid: {}
 
   tests/fixtures/pages-global-css-new-url: {}
@@ -2414,6 +2416,8 @@ importers:
   tests/fixtures/pages-invalid-global-css-query: {}
 
   tests/fixtures/pages-invalid-global-css-subpath-import: {}
+
+  tests/fixtures/pages-invalid-global-css-uppercase-module: {}
 
   tests/fixtures/pages-invalid-global-css-with-app: {}
 

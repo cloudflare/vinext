@@ -121,6 +121,18 @@ describe.each([
   }, 120_000);
 });
 
+// The CSS Module marker is case-sensitive, like Vite's cssModuleRE and Next's
+// `/\.module\.css$/` rules: Vite compiles `global.MODULE.css` as global CSS.
+describe("Invalid Global CSS with an uppercase .MODULE. in its name", () => {
+  it("should fail to build", async () => {
+    const { error, output } = await buildFixture("pages-invalid-global-css-uppercase-module");
+
+    expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
+    expect(output).toContain("Import path: ../styles/global.MODULE.css");
+    expect(output).toMatch(/Location:.*pages[\\/]index\.js/);
+  }, 120_000);
+});
+
 // A page with a custom `pageExtensions` extension, compiled by the app's own
 // plugin: the check reads the compiled module's imports, whatever the
 // importer's file extension (Turbopack exempts only stylesheet parents).
@@ -159,6 +171,12 @@ describe("Pages Router global CSS imports that Next.js accepts", () => {
 
   it("builds a page that references global CSS with new URL(…, import.meta.url)", async () => {
     const { error, output } = await buildFixture("pages-global-css-new-url");
+
+    expect(error, output).toBeUndefined();
+  }, 120_000);
+
+  it("builds a page that lists global CSS in import.meta.hot.accept()", async () => {
+    const { error, output } = await buildFixture("pages-global-css-hot-accept");
 
     expect(error, output).toBeUndefined();
   }, 120_000);
@@ -300,6 +318,37 @@ describe("A stylesheet referenced with new URL(…, import.meta.url) (dev)", () 
     // No stylesheet import is added to the page module.
     expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
     expect(body).not.toContain("css-global");
+  });
+});
+
+// A dependency listed in `import.meta.hot.accept()` is not loaded by it:
+// Vite tracks it apart from the module's imports and adds no stylesheet, and
+// Turbopack only reads `module.hot` / `import.meta.turbopackHot` as HMR.
+describe("A stylesheet listed only in import.meta.hot.accept() (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-global-css-hot-accept"),
+      "vinext-pages-global-css-hot-accept-dev-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("serves the page without a css-global error", async () => {
+    const res = await fetch(`${baseUrl}/pages/index.js`);
+    const body = await res.text();
+
+    expect(res.status, body).toBe(200);
+    expect(body).toContain('import.meta.hot.accept("/styles/global.css"');
+    expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
   });
 });
 

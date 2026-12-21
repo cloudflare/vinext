@@ -1,7 +1,9 @@
 import path from "pathslash";
 import type { Plugin } from "vite";
 
-const STYLESHEET_PATH_RE = /\.(?:css|scss|sass)$/i;
+// Case-sensitive, like Vite's CSS_LANGS_RE and cssModuleRE and Next's
+// webpack and Turbopack rules: Vite compiles `global.MODULE.css` as global CSS.
+const STYLESHEET_PATH_RE = /\.(?:css|scss|sass)$/;
 // Vite query modes that turn a stylesheet import into something other than a
 // stylesheet added to the page (a string, a URL, a worker), so the import adds
 // no global CSS. Unlike NON_INJECTING_STYLESHEET_QUERY_RE in
@@ -10,9 +12,14 @@ const STYLESHEET_PATH_RE = /\.(?:css|scss|sass)$/i;
 // against the whole id, like Vite's own CSS plugins test SPECIAL_QUERY_RE and
 // inlineRE: an id they skip (even `global&raw.css`) is never compiled as CSS.
 const NON_STYLESHEET_QUERY_RE = /[?&](?:raw|url|worker|sharedworker|inline)\b/;
-const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/i;
+const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/;
 // Every stylesheet language Vite compiles (its CSS_LANGS_RE).
-const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/i;
+const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
+// `import.meta.hot.accept()` with a dependency (a string or an array of
+// them), which Vite's dev import analysis resolves like an import, with no
+// `kind`, though it neither loads nor injects it. React Refresh's own
+// `import.meta.hot.accept((nextExports) => …)` has no dependency.
+const HOT_ACCEPT_DEPENDENCY_RE = /\bimport\.meta\.hot\.accept\s*\(\s*["'`[]/;
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 
 type PagesGlobalCssImportsOptions = {
@@ -122,10 +129,16 @@ function checkGlobalCssImport(
  * checks each import as Vite resolves it, failing the importer's request. Dev
  * leaves out require() calls, imports by an absolute file-system path (how
  * Vite resolves files other plugins add with `this.addWatchFile()`, such as a
- * `new URL()` asset), and imports that another plugin's `pre` resolver,
- * ordered ahead of this one, resolves first: the build checks all of them.
+ * `new URL()` asset), imports from a module that lists a dependency in
+ * `import.meta.hot.accept()`, and imports that another plugin's `pre`
+ * resolver, ordered ahead of this one, resolves first: the build checks all
+ * of them.
  */
 export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin[] {
+  // Client modules whose final code lists a dependency in
+  // `import.meta.hot.accept()`, by id, as of their last transform.
+  const hotAcceptImporters = new Set<string>();
+
   return [
     {
       name: "vinext:pages-global-css-imports:dev",
@@ -138,12 +151,11 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // Only module imports load a stylesheet (Vite's dev import analysis
           // passes no kind for them). A resolution a resolver marks as a
           // `new URL()` or `hot.accept()` reference adds no CSS to the page.
-          // A require() call is left out
-          // too: Vite's dev `this.resolve()` drops `options.kind`, so the
-          // nested result can be a dependency's `import` export where the
-          // outer pass picks its `require` export. Neither this check nor
-          // the resolution may use it: require() calls are checked by the
-          // build only.
+          // A require() call is left out too: Vite's dev `this.resolve()`
+          // drops `options.kind`, so the nested result can be a dependency's
+          // `import` export where the outer pass picks its `require` export.
+          // Neither this check nor the resolution may use it: require() calls
+          // are checked by the build only.
           const kind = resolveOptions.kind;
           if (kind !== undefined && kind !== "import-statement" && kind !== "dynamic-import") {
             return null;
@@ -158,6 +170,10 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // project file by a relative, root-relative (`/styles/…`) or bare
           // specifier, not by its absolute file-system path.
           if (isFileSystemPathInRoot(source, this.environment.config.root, options)) return null;
+          // Vite resolves a dependency of `import.meta.hot.accept()` exactly
+          // like an import, so imports from such a module can't be told
+          // apart from it here, and are left to the build.
+          if (hotAcceptImporters.has(importer)) return null;
 
           const resolved = await this.resolve(source, importer, {
             ...resolveOptions,
@@ -174,6 +190,18 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           }
           return resolved;
         },
+      },
+    },
+    {
+      // After the other plugins' transforms, so it sees the code Vite's
+      // import analysis reads.
+      name: "vinext:pages-global-css-imports:dev-hot-accept",
+      apply: "serve",
+      enforce: "post",
+      transform(code, id) {
+        if (this.environment.config.consumer !== "client") return;
+        if (HOT_ACCEPT_DEPENDENCY_RE.test(code)) hotAcceptImporters.add(id);
+        else hotAcceptImporters.delete(id);
       },
     },
     {
