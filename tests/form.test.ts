@@ -1064,7 +1064,8 @@ describe("Form prefetch prop", () => {
     const headRequestUrl =
       typeof headUrl === "string" ? headUrl : headUrl instanceof URL ? headUrl.href : headUrl.url;
     expect(new URL(headRequestUrl, "http://localhost").pathname).toBe("/search");
-    expect(new Headers(headInit?.headers).get("Next-Router-Prefetch")).toBeNull();
+    expect(new Headers(headInit?.headers).get("Next-Router-Prefetch")).toBe("1");
+    expect(new Headers(headInit?.headers).get("Next-Router-Segment-Prefetch")).toBeNull();
     expect(headInit).toMatchObject({
       credentials: "include",
       priority: "low",

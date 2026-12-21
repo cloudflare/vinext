@@ -57,6 +57,12 @@ export type AppRoutePrefetchPolicy = {
    */
   prefetchesHead?: true;
   /**
+   * No manifest route matches the href, so only the server resolves its route
+   * (a middleware or proxy rewrite). Whether to prefetch the head is decided
+   * from the path the server rendered for the loading shell.
+   */
+  routeResolvedByServer?: true;
+  /**
    * The route renders dynamically (`rendersDynamically`), so the prefetch
    * never renders its page: an href with search params fetches the loading
    * shell instead of the page with empty search params.
@@ -106,6 +112,7 @@ const UNMATCHED_APP_ROUTE_PREFETCH: AppRoutePrefetchPolicy = {
   dynamicStaleTime: "ignore",
   fallbackTtl: "static",
   prefetchShellFirst: false,
+  routeResolvedByServer: true,
   shouldPrefetch: true,
 };
 

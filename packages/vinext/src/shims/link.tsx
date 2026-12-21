@@ -533,8 +533,11 @@ function prefetchUrl(
         // `metadata-only` request once the route tree has arrived, and only
         // while the shell is wanted: a navigation that would reuse a visited
         // response has its head already.
-        const prefetchHead = (shellHeaders: Headers) => {
-          if (mode !== "auto" || autoPrefetch.prefetchesHead !== true) return;
+        const prefetchHead = (shellHeaders: Headers, shellRscUrl: string) => {
+          if (mode !== "auto") return;
+          if (autoPrefetch.prefetchesHead !== true && autoPrefetch.routeResolvedByServer !== true) {
+            return;
+          }
           const ownerLeaveCount = owner?.leaveCount;
           void prefetchAppRouteHead({
             fetchHead: (headRscUrl, headHeaders) => {
@@ -558,6 +561,16 @@ function prefetchUrl(
             interceptionContext,
             mountedSlotsHeader,
             onReuse: (entry) => joinOwnedLinkPrefetch(entry.fetchPromise, owner),
+            ...(autoPrefetch.routeResolvedByServer === true
+              ? {
+                  renderedRoute: {
+                    prefetchesHead: (renderedPathAndSearch: string) =>
+                      resolveAutoAppRoutePrefetch(renderedPathAndSearch, interceptionContext)
+                        .prefetchesHead === true,
+                    shellRscUrl,
+                  },
+                }
+              : {}),
             shellHeaders,
           }).catch(() => {});
         };
@@ -636,7 +649,7 @@ function prefetchUrl(
               additionalRscUrls,
             )
           ) {
-            prefetchHead(headers);
+            prefetchHead(headers, rscUrl);
           }
           return;
         }
@@ -869,7 +882,7 @@ function prefetchUrl(
             searchAgnosticShell: fetchesDynamicShell,
           },
         );
-        prefetchHead(headers);
+        prefetchHead(headers, rscUrl);
       } else if (HAS_PAGES_ROUTER && window.__NEXT_DATA__) {
         // Pages Router prefetch. When a code-split loader is registered for
         // the target route (prod builds expose them on window via the

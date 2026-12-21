@@ -90,3 +90,20 @@ test("shows a settled head prefetch on navigation to another value of the same d
   await expect(page.locator("#item")).toHaveText("2", { timeout: 1_000 });
   await expect(page).toHaveTitle("item 2", { timeout: 1_000 });
 });
+
+test("shows a settled head prefetch on navigation to an href a middleware rewrite resolves", async ({
+  page,
+}) => {
+  // No App route matches the href, so only the server resolves it. Next.js
+  // decides on the head once the server has resolved the route tree.
+  const href = "/metadata-streaming-rewritten-slow";
+  const headPrefetch = waitForHeadPrefetch(page, href);
+  await page.goto(`${ROUTE}/rewrite`);
+  await waitForAppRouterHydration(page);
+  await waitForResponseEnd(page, await headPrefetch);
+
+  await page.click("#to-rewritten-slow");
+  await expect(page.locator("#slow")).toHaveText("slow", { timeout: 1_000 });
+  await expect(page).toHaveTitle("slow page", { timeout: 1_000 });
+  expect(new URL(page.url()).pathname).toBe(href);
+});

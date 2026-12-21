@@ -154,6 +154,12 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   if (pathname === "/middleware-rewrite-prefetch-target") {
     return NextResponse.rewrite(new URL("/about", request.url));
   }
+  // The same for a dynamically rendered route with no loading boundary: its
+  // head is prefetched once the server has resolved the route.
+  // Coverage: tests/e2e/app-router-prod/metadata-streaming-head-prefetch.spec.ts
+  if (pathname === "/metadata-streaming-rewritten-slow") {
+    return NextResponse.rewrite(new URL("/metadata-streaming-prefetch/slow", request.url));
+  }
 
   if (pathname.startsWith("/encoded-parity/middleware/")) {
     const target = request.nextUrl.clone();
@@ -791,6 +797,7 @@ export const config = {
     "/middleware-rewrite-status-gssp-redirect",
     "/middleware-rewrite-unprefixed/:path*",
     "/middleware-rewrite-prefetch-target",
+    "/metadata-streaming-rewritten-slow",
     "/middleware-blocked",
     "/internal-header-secret.txt",
     "/static-file-header-collision.txt",

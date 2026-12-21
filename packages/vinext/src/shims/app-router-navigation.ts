@@ -1505,6 +1505,17 @@ export async function prefetchAppRouteHead(options: {
   /** Called with the entry already prefetching or holding the head. */
   onReuse?: (entry: PrefetchCacheEntry) => void;
   /**
+   * For an href no manifest route matches (a middleware or proxy rewrite can
+   * map it onto a route): the head is prefetched only when the route the
+   * server rendered for the loading shell at `shellRscUrl` needs it, decided
+   * once that shell has arrived, as Next.js decides once the server has
+   * resolved the route tree (scheduler.ts).
+   */
+  renderedRoute?: {
+    prefetchesHead: (renderedPathAndSearch: string) => boolean;
+    shellRscUrl: string;
+  };
+  /**
    * The request headers of the loading shell this head goes with. The head
    * keeps their request context (the source URL and router state the caller
    * captured), so both are keyed and rendered from the same source route.
@@ -1512,9 +1523,22 @@ export async function prefetchAppRouteHead(options: {
   shellHeaders: Headers;
 }): Promise<void> {
   const { fullHref, interceptionContext, mountedSlotsHeader } = options;
+  if (options.renderedRoute !== undefined) {
+    const { prefetchesHead, shellRscUrl } = options.renderedRoute;
+    const shell = getPrefetchCache().get(
+      AppElementsWire.encodeCacheKey(shellRscUrl, interceptionContext),
+    );
+    await (shell?.pending ?? Promise.resolve()).catch(() => {});
+    // The server names the path it rendered, after any rewrite.
+    const renderedPathAndSearch = shell?.snapshot?.renderedPathAndSearch;
+    if (!renderedPathAndSearch || !prefetchesHead(renderedPathAndSearch)) return;
+  }
   const headers = new Headers(options.shellHeaders);
-  // A legacy full prefetch carries no prefetch header.
-  headers.delete(NEXT_ROUTER_PREFETCH_HEADER);
+  // An automatic prefetch is a shell-stage task, whose legacy request,
+  // `metadata-only` included, carries `Next-Router-Prefetch: 1` and no segment
+  // header (`fetchSegmentPrefetchesUsingRuntimeRequest` in
+  // segment-cache/cache.ts).
+  headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
   headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
   headers.set(VINEXT_RSC_RENDER_MODE_HEADER, APP_RSC_RENDER_MODE_PREFETCH_HEAD);
   // A cache invalidation while the URL is computed must not let this insert
@@ -2788,8 +2812,9 @@ const _appRouter: AppRouterInstance = {
       // `metadata-only` request once the route tree has arrived, and only while
       // the shell is wanted: a navigation that would reuse a visited response
       // has its head already.
-      const prefetchHead = () => {
-        if (kind !== "auto" || policy.prefetchesHead !== true) return;
+      const prefetchHead = (shellRscUrl: string) => {
+        if (kind !== "auto") return;
+        if (policy.prefetchesHead !== true && policy.routeResolvedByServer !== true) return;
         void prefetchAppRouteHead({
           fetchHead: (headRscUrl, headHeaders) =>
             scheduleAppPrefetchFetch(
@@ -2806,6 +2831,16 @@ const _appRouter: AppRouterInstance = {
           interceptionContext,
           mountedSlotsHeader,
           onInvalidate: options?.onInvalidate,
+          ...(policy.routeResolvedByServer === true
+            ? {
+                renderedRoute: {
+                  prefetchesHead: (renderedPathAndSearch: string) =>
+                    resolveAutoAppRoutePrefetch(renderedPathAndSearch, interceptionContext)
+                      .prefetchesHead === true,
+                  shellRscUrl,
+                },
+              }
+            : {}),
           shellHeaders: headers,
         }).catch(() => {});
       };
@@ -2873,7 +2908,7 @@ const _appRouter: AppRouterInstance = {
             options?.onInvalidate,
           )
         ) {
-          prefetchHead();
+          prefetchHead(rscUrl);
         }
         return;
       }
@@ -2980,7 +3015,7 @@ const _appRouter: AppRouterInstance = {
             }
           : { ...sharedBehavior, cacheForNavigation: false, optimisticRouteShell: true },
       );
-      prefetchHead();
+      prefetchHead(rscUrl);
     })()
       .catch((error: unknown) => {
         console.error("[vinext] RSC prefetch setup error:", error);

@@ -369,13 +369,14 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               // Pages or a document owns the destination, so no App head
               // renders there (an App catch-all may still match it).
               const hybridOwner = resolveHybridClientRouteOwner(prefetchHref);
-              const prefetchesHead =
-                hybridOwner !== "pages" &&
-                hybridOwner !== "document" &&
-                resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
-                  .prefetchesHead === true;
+              const policy =
+                hybridOwner === "pages" || hybridOwner === "document"
+                  ? null
+                  : resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext);
               const prefetchHead = (shellRscUrl: string) => {
-                if (!prefetchesHead) return;
+                if (policy?.prefetchesHead !== true && policy?.routeResolvedByServer !== true) {
+                  return;
+                }
                 // As Link and router.prefetch() do: a navigation that would
                 // reuse the visited response has its head already.
                 if (
@@ -399,6 +400,16 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                   fullHref: prefetchHref,
                   interceptionContext,
                   mountedSlotsHeader,
+                  ...(policy.routeResolvedByServer === true
+                    ? {
+                        renderedRoute: {
+                          prefetchesHead: (renderedPathAndSearch: string) =>
+                            resolveAutoAppRoutePrefetch(renderedPathAndSearch, interceptionContext)
+                              .prefetchesHead === true,
+                          shellRscUrl,
+                        },
+                      }
+                    : {}),
                   shellHeaders: headers,
                 }).catch(() => {});
               };

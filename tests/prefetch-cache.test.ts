@@ -341,8 +341,10 @@ describe("prefetch cache eviction", () => {
     for (const { headers } of shells) {
       expect(headers.get("next-router-prefetch")).toBe("1");
     }
+    // A shell-stage task's `metadata-only` request carries the prefetch
+    // header, without the segment one (segment-cache/cache.ts).
     for (const { headers } of heads) {
-      expect(headers.get("next-router-prefetch")).toBeNull();
+      expect(headers.get("next-router-prefetch")).toBe("1");
       expect(headers.get("next-router-segment-prefetch")).toBeNull();
     }
     expect(
@@ -397,7 +399,7 @@ describe("prefetch cache eviction", () => {
     expect(shell?.get("next-url")).toBe("/source");
     expect(head?.get("next-url")).toBe("/source");
     expect(head?.get("next-router-state-tree")).toBe(shell?.get("next-router-state-tree"));
-    expect(head?.get("next-router-prefetch")).toBeNull();
+    expect(head?.get("next-router-prefetch")).toBe("1");
   });
 
   it("automatic router.prefetch attaches onInvalidate to its head entry and calls it once", async () => {
@@ -656,6 +658,75 @@ describe("prefetch cache eviction", () => {
     for (const resolve of deferredResponses.slice(0, 4)) {
       resolve(new Response("flight", { headers: { "content-type": "text/x-component" } }));
     }
+  });
+
+  it("automatic router.prefetch fetches the head of the route a server rewrite renders an unmatched href onto", async () => {
+    // No manifest route matches /source, so its route is known only once the
+    // server has rendered its loading shell (a middleware or proxy rewrite).
+    // Next.js decides on the `metadata-only` request once the server has
+    // resolved the route tree (scheduler.ts).
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+      {
+        canPrefetchLoadingShell: true,
+        patternParts: ["settings"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const renderedPaths: Record<string, string> = {
+      "/source": "/dashboard",
+      "/source-with-boundary": "/settings",
+    };
+    const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const pathname = new URL(toRscUrlString(input), "http://localhost").pathname;
+      const renderedPath = renderedPaths[pathname];
+      return new Response("flight", {
+        headers: {
+          "content-type": "text/x-component",
+          ...(renderedPath === undefined
+            ? {}
+            : { "x-vinext-rendered-path-and-search": encodeURIComponent(renderedPath) }),
+        },
+      });
+    });
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+    const headRequests = () =>
+      fetch.mock.calls.filter(
+        ([, init]) =>
+          new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head",
+      );
+
+    navigation.appRouterInstance.prefetch("/source");
+    navigation.appRouterInstance.prefetch("/source-with-boundary");
+    navigation.appRouterInstance.prefetch("/unrewritten");
+    await waitForPrefetchSetup(() => headRequests().length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Only the href rendered onto a dynamic route without a loading boundary.
+    expect(headRequests()).toHaveLength(1);
+    const [headInput, headInit] = headRequests()[0]!;
+    expect(new URL(toRscUrlString(headInput), "http://localhost").pathname).toBe("/source");
+    expect(new Headers(headInit?.headers).get("next-router-prefetch")).toBe("1");
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await Promise.all(
+      [...navigation.getPrefetchCache().values()].map(
+        (entry) => entry.pending ?? Promise.resolve(),
+      ),
+    );
+    const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
+    expect(navigation.findPrefetchedHead(sourceRscUrl, null, null)?.snapshot).toBeDefined();
   });
 
   it("automatic router.prefetch keeps a head fresh from when it arrived", async () => {
