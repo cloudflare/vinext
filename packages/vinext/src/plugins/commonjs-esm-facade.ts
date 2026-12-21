@@ -182,6 +182,19 @@ function redefinedExportKeys(program: ESTree.Program): Set<string> | undefined {
 }
 
 /**
+ * Whether `property` is a `__proto__: value` (or `"__proto__": value`)
+ * prototype setter.
+ */
+function isPrototypeSetter(property: ESTree.ObjectProperty | ESTree.ObjectMethodProperty): boolean {
+  if (property.kind !== "init" || property.computed || property.shorthand || property.method) {
+    return false;
+  }
+  const key =
+    property.key.type === "Identifier" ? property.key.name : staticStringValue(property.key);
+  return key === "__proto__";
+}
+
+/**
  * The keys of the object literals a module assigns to `module.exports` in a
  * top-level statement (`module.exports = { foo, bar: 1 }`, also through a
  * chain such as `exports = module.exports = { … }` or in a declaration such as
@@ -212,6 +225,8 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
   for (const literal of literals) {
     for (const property of literal.properties) {
       if (property.type !== "Property") continue;
+      // `__proto__: value` sets the object's prototype; it defines no key.
+      if (isPrototypeSetter(property)) continue;
       const key = property.computed
         ? staticStringValue(property.key)
         : property.key.type === "Identifier"
@@ -253,8 +268,10 @@ function decodeUnicodeEscapes(source: string): string {
  * with MISSING_EXPORT and dev gives `undefined`. Next.js's bundlers (webpack
  * and Turbopack) read any named import of a CommonJS module from its
  * `module.exports`. Every key of the literal becomes an export that reads
- * `module.exports` once the module has run, as the plugin's own exports do.
- * A key that isn't an identifier name, an accessor, a spread, or a value
+ * `module.exports` once the module has run, as the plugin's own exports do,
+ * but only an own data property of it, so no getter runs there.
+ * A key that isn't an identifier name, an accessor, a `__proto__` setter, a
+ * spread, or a value
  * assigned any other way is left as before, and so is `then`: the module
  * runner resolves every namespace through a promise, so a `then` export would
  * make the import resolve to whatever `then` gives (as in
@@ -294,10 +311,15 @@ export function addModuleExportsObjectKeys(
   const decodedSource = decodeUnicodeEscapes(source);
   let prefix = OBJECT_KEY_BINDING;
   while (decodedSource.includes(prefix)) prefix += "$";
-  const declarations = names.map(
-    (name) =>
-      `const ${prefix}${name}__ = (module.exports == null ? {} : module.exports)[${JSON.stringify(name)}];`,
-  );
+  // Reads only an own data property, so no getter (inherited, or one the
+  // static checks above can't see, such as one defined through an alias of
+  // `module.exports`) runs while the module initializes. Every key binding
+  // ends in `__`, so none can be named like this helper.
+  const read = `${prefix}read`;
+  const declarations = [
+    `function ${read}(key) { const exports = module.exports; const descriptor = exports == null ? undefined : Object.getOwnPropertyDescriptor(exports, key); return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined; }`,
+    ...names.map((name) => `const ${prefix}${name}__ = ${read}(${JSON.stringify(name)});`),
+  ];
   const exports = names.map((name) => `${prefix}${name}__ as ${name}`);
   return `${output.slice(0, end)}${declarations.join("\n")}\nexport { ${exports.join(", ")} };\n${output.slice(end)}`;
 }

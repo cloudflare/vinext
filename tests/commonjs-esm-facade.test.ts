@@ -270,6 +270,49 @@ describe("addModuleExportsObjectKeys", () => {
     expect(added).toBeUndefined();
   });
 
+  it("doesn't export a __proto__ setter or call a getter it inherits", async () => {
+    const source = [
+      `module.exports = {`,
+      `  foo: 1,`,
+      `  __proto__: { get __proto__() { throw new Error("getter ran"); } },`,
+      `};`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeDefined();
+    expect(added).not.toMatch(/ as __proto__\b/);
+    expect(await exportedValues(added!)).toMatchObject({ foo: 1 });
+  });
+
+  it.each([
+    [
+      "an alias of module.exports",
+      [
+        `module.exports = { foo: 1, bar: 2 };`,
+        `const alias = module.exports;`,
+        `Object.defineProperty(alias, "foo", { get() { throw new Error("getter ran"); } });`,
+      ],
+    ],
+    [
+      "a later object that isn't a literal",
+      [
+        `module.exports = { foo: 1, bar: 2 };`,
+        `module.exports = Object.create(null, {`,
+        `  foo: { enumerable: true, get() { throw new Error("getter ran"); } },`,
+        `  bar: { enumerable: true, value: 2 },`,
+        `});`,
+      ],
+    ],
+  ])("reads only own data properties, so a getter from %s never runs", async (_name, lines) => {
+    const { added } = await transformAndAdd(lines.join("\n"));
+
+    expect(added).toMatch(/ as foo\b/);
+    // Evaluating the module doesn't call the getter. (The test runner's
+    // interop reads a missing `foo` from the default export, so `foo` itself
+    // isn't read here.)
+    expect((await exportedValues(added!)).bar).toBe(2);
+  });
+
   it("doesn't export then, which would make the namespace thenable", async () => {
     // A `then` that isn't a function: the test runner's own interop would
     // resolve the import through a callable one on the default export.

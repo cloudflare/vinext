@@ -1012,11 +1012,20 @@ const COMMONJS_WRAPPER_NAMES = new Set(["exports", "require", "module", "__filen
  * `import` / `export`, `import.meta` or top-level `await` (oxc's
  * `hasModuleSyntax`), or a top-level lexical declaration of a CommonJS wrapper
  * parameter (`const require = …`), which can't compile inside the wrapper.
- * Code that doesn't parse as a module can't be ESM.
+ * Code that the script parse rejects but that parses as a module (such as a
+ * top-level `for await`, which `hasModuleSyntax` doesn't report) can only be
+ * ESM, as Node retries it; code that doesn't parse as a module can't be.
  */
 function hasNodeModuleSyntax(code: string): boolean {
   const record = parseModuleRecord(code, "js");
-  if (record === null) return false;
+  if (record === null) {
+    try {
+      parseProgram(code, { sourceType: "module" });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   if (record.hasModuleSyntax) return true;
   let program: ESTree.Program;
   try {
