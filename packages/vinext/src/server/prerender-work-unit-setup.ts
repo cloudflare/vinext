@@ -80,9 +80,19 @@ async function runWithPrerenderWorkUnitOwner(
     signalBailout = () => resolve({ kind: "bailout" });
   });
   let signalError!: (error: Error) => void;
+  let failedWith: { kind: "error"; error: Error } | undefined;
   const failure = new Promise<{ kind: "error"; error: Error }>((resolve) => {
-    signalError = (error) => resolve({ kind: "error", error });
+    signalError = (error) => {
+      failedWith ??= { kind: "error", error };
+      resolve(failedWith);
+    };
   });
+  // Fills whose timeout is armed and that haven't settled yet.
+  const pendingFills = new Set<Promise<void>>();
+  const trackPrerenderFill = (settled: Promise<void>) => {
+    pendingFills.add(settled);
+    void settled.then(() => pendingFills.delete(settled));
+  };
   const render = workUnitAsyncStorage.run(
     {
       type: "prerender",
@@ -90,17 +100,28 @@ async function runWithPrerenderWorkUnitOwner(
       route,
       signalPrerenderBailout: signalBailout,
       signalPrerenderError: signalError,
+      trackPrerenderFill,
     },
     fn,
   );
   try {
-    const result = await Promise.race([
+    let result = await Promise.race([
       render.then((response) => ({ kind: "response" as const, response })),
       bailout,
       failure,
     ]);
     if (result.kind === "response") {
-      return result.response;
+      // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
+      // accepts a prerender, wait for the fills still running, such as one the
+      // page started without awaiting it: one that times out fails the page.
+      // Each settles by its timeout at the latest.
+      while (pendingFills.size > 0 && !failedWith) {
+        await Promise.race([Promise.all(pendingFills), failure]);
+      }
+      if (!failedWith) return result.response;
+      const response = result.response;
+      void response.body?.cancel().catch(() => {});
+      result = failedWith;
     }
 
     if (result.kind === "error") {

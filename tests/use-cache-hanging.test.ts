@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { createServer, type ViteDevServer } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
@@ -20,7 +20,13 @@ const NOT_FOUND_FIXTURE_DIR = path.resolve(
   "fixtures/app-use-cache-hanging-not-found",
 );
 // Pages the build test leaves out.
-const DEV_ONLY_PAGES = ["io", "connection-unawaited", "no-store-fetch", "fetch-then-unawaited"];
+const DEV_ONLY_PAGES = [
+  "io",
+  "connection-unawaited",
+  "no-store-fetch",
+  "fetch-then-unawaited",
+  "caught-then-hangs",
+];
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
 const TIMEOUT_MESSAGE =
   'A `"use cache"` function took too long during prerendering. The most common cause is passing unresolved request-specific arguments, such as `params` or `searchParams`, into the cached function. Resolve the data before calling the function and pass only the values you need.';
@@ -119,6 +125,26 @@ describe("use-cache-hanging (dev, useCacheTimeout: 2)", () => {
       `Error: <!-- -->${expectedTimeoutErrorMessage("/fetch-then-unawaited")}`,
     );
   }, 60_000);
+
+  // An RSC navigation reports the request's invalid dynamic usage error once
+  // its payload is consumed.
+  it("reports the timeout, not an earlier caught error, as the invalid dynamic usage", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await fetch(`${baseUrl}/caught-then-hangs`, {
+        headers: { RSC: "1" },
+        signal: AbortSignal.timeout(20_000),
+      });
+      await response.text();
+      const reported = consoleError.mock.calls
+        .filter((args) => args[0] === "[vinext] Invalid dynamic usage:")
+        .map((args) => (args[1] instanceof Error ? args[1].message : String(args[1])));
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toContain(expectedTimeoutErrorMessage("/caught-then-hangs"));
+    } finally {
+      consoleError.mockRestore();
+    }
+  }, 60_000);
 });
 
 // Next.js's render stage belongs to the page render: middleware's fetch with no
@@ -204,6 +230,9 @@ describe("use-cache-hanging (build)", () => {
     expect(output).not.toContain("[build killed: hung]");
     expect(output).toContain(expectedTimeoutErrorMessage("/static"));
     expect(output).toContain("Prerender failed");
+    // The page doesn't wait on its fill, which still fails it.
+    expect(output).toContain(expectedTimeoutErrorMessage("/detached"));
+    expect(output).toContain("/detached: RSC handler returned 500");
     // The runtime and dynamic pages are dynamic holes the prerender never fills.
     expect(output).not.toContain(expectedTimeoutErrorMessage("/runtime"));
     expect(output).not.toContain(expectedTimeoutErrorMessage("/dynamic"));

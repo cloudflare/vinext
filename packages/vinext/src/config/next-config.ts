@@ -871,6 +871,10 @@ const DEFAULT_EXPIRE_TIME = 31_536_000;
 const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
 
+function readConfiguredSeconds(value: unknown): number | undefined {
+  return value === undefined || value === null ? undefined : Number(value);
+}
+
 /**
  * Resolve `staticPageGenerationTimeout` and `experimental.useCacheTimeout`,
  * in seconds. Like Next.js (server/config.ts), an unset `useCacheTimeout`
@@ -880,17 +884,15 @@ function resolveUseCacheTimeouts(
   staticPageGenerationTimeoutConfig: unknown,
   useCacheTimeoutConfig: unknown,
 ): { staticPageGenerationTimeout: number; useCacheTimeout: number } {
-  // Like Next.js, a configured number is kept as is, even zero, negative,
-  // `Infinity` or NaN: its config schema only warns about those, and its
-  // defaults apply only to unset values.
+  // Like Next.js, a configured value is kept, even zero, negative, `Infinity`,
+  // NaN or a non-number: its config schema only warns about those, and its
+  // defaults apply only to unset (`undefined` or `null`) values. Next.js's
+  // timer arithmetic coerces a non-number, as `Number()` does here.
   const staticPageGenerationTimeout =
-    typeof staticPageGenerationTimeoutConfig === "number"
-      ? staticPageGenerationTimeoutConfig
-      : DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
+    readConfiguredSeconds(staticPageGenerationTimeoutConfig) ??
+    DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
   const useCacheTimeout =
-    typeof useCacheTimeoutConfig === "number"
-      ? useCacheTimeoutConfig
-      : staticPageGenerationTimeout * 0.9;
+    readConfiguredSeconds(useCacheTimeoutConfig) ?? staticPageGenerationTimeout * 0.9;
   return { staticPageGenerationTimeout, useCacheTimeout };
 }
 

@@ -3070,6 +3070,29 @@ describe("resolveNextConfig use cache timeouts", () => {
     expect(derived.useCacheTimeout).toBeNaN();
   });
 
+  // Next.js keeps a non-number its schema only warns about, and its timer
+  // arithmetic coerces it. Its defaults apply to `undefined` and `null` only.
+  it("coerces a configured non-number and treats null as unset", async () => {
+    const strings = await resolveNextConfig({
+      staticPageGenerationTimeout: "0",
+      experimental: { useCacheTimeout: "0" },
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(strings.staticPageGenerationTimeout).toBe(0);
+    expect(strings.useCacheTimeout).toBe(0);
+
+    const derived = await resolveNextConfig({
+      staticPageGenerationTimeout: "10",
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(derived.useCacheTimeout).toBe(9);
+
+    const unset = await resolveNextConfig({
+      staticPageGenerationTimeout: null,
+      experimental: { useCacheTimeout: null },
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(unset.staticPageGenerationTimeout).toBe(60);
+    expect(unset.useCacheTimeout).toBe(54);
+  });
+
   // Next.js's `defaultConfig` (config-shared.ts) has
   // `staticPageGenerationTimeout: 60`, which a function-form config receives.
   it("passes the staticPageGenerationTimeout default to a function-form config", async () => {

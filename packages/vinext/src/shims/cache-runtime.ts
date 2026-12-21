@@ -54,6 +54,7 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
+  assignInvalidDynamicUsageError,
   isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
@@ -333,6 +334,8 @@ type UseCacheFillTimeoutCall = {
   error: UseCacheTimeoutError;
   kind: "prerender" | "request";
   record: (error: Error) => void;
+  /** Keeps the owning prerender open until the armed fill settles. */
+  track?: (settled: Promise<void>) => void;
   /** Set once the call's fill arms it: a nested fill doesn't arm it again. */
   armed: boolean;
 };
@@ -367,6 +370,7 @@ function prepareUseCacheFillTimeout(
   let kind: "prerender" | "request";
   let route: string | undefined;
   let record: (error: Error) => void;
+  let track: ((settled: Promise<void>) => void) | undefined;
   switch (workUnit?.type) {
     case "prerender":
     case "prerender-runtime": {
@@ -378,6 +382,7 @@ function prepareUseCacheFillTimeout(
       kind = "prerender";
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
+      track = workUnit.trackPrerenderFill;
       break;
     }
     case "request": {
@@ -392,8 +397,11 @@ function prepareUseCacheFillTimeout(
       kind = "request";
       route = typeof workUnit.route === "function" ? workUnit.route() : workUnit.route;
       const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
+      // Like Next.js's timeout branch (`workStore.invalidDynamicUsageError =
+      // error`), the timeout replaces an error recorded earlier: it is what
+      // failed the fill.
       record = (error) => {
-        if (requestContext) recordInvalidDynamicUsageError(requestContext, error);
+        if (requestContext) assignInvalidDynamicUsageError(requestContext, error);
       };
       break;
     }
@@ -426,7 +434,7 @@ function prepareUseCacheFillTimeout(
   } else {
     error = new UseCacheTimeoutError(route ?? "unknown route");
   }
-  return { error, kind, record, armed: false };
+  return { error, kind, record, track, armed: false };
 }
 
 /** Runs a call's lookup and fill with the fill timeout decided at its start. */
@@ -452,7 +460,7 @@ function startUseCacheFillTimeout(): UseCacheFillTimeout | undefined {
   const timeout = useCacheFillTimeoutStorage.getStore();
   if (!timeout || timeout.armed) return undefined;
   timeout.armed = true;
-  const { error, kind, record } = timeout;
+  const { error, kind, record, track } = timeout;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const promise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -460,9 +468,21 @@ function startUseCacheFillTimeout(): UseCacheFillTimeout | undefined {
       reject(error);
     }, getUseCacheFillTimeoutMs(kind));
   });
+  // The call clears the timer once its fill settles or times out.
+  let settle: (() => void) | undefined;
+  if (track) {
+    track(
+      new Promise<void>((resolve) => {
+        settle = resolve;
+      }),
+    );
+  }
   return {
     promise,
-    clear: () => clearTimeout(timer),
+    clear: () => {
+      clearTimeout(timer);
+      settle?.();
+    },
   };
 }
 

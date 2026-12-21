@@ -43,6 +43,13 @@ export type PrerenderStore = {
    * like Next.js's `workStore.invalidDynamicUsageError`.
    */
   readonly signalPrerenderError?: (error: Error) => void;
+  /**
+   * Keeps the owning prerender open until `settled` resolves, so a fill that
+   * times out fails it even when the page didn't wait on the fill, like the
+   * `cacheSignal` reads Next.js waits for (`cacheReady()`) before it accepts a
+   * prerender.
+   */
+  readonly trackPrerenderFill?: (settled: Promise<void>) => void;
 };
 
 export type CacheStore = {
