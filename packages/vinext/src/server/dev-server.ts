@@ -1,6 +1,7 @@
 import type { ViteDevServer } from "vite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import type { Route } from "../routing/pages-router.js";
 import { matchRoute, patternToNextFormat } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
@@ -87,6 +88,7 @@ import {
 } from "./pages-page-data.js";
 import { sanitizeDestination } from "../config/config-matchers.js";
 import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
+import { assertPagesStaticPathsUsage } from "./pages-static-paths-usage.js";
 import { createPagesDevModuleUrl } from "./pages-dev-module-url.js";
 import {
   createPagesDevHydrationScript,
@@ -1184,6 +1186,12 @@ export function createSSRHandler(
           }
         }
 
+        assertPagesStaticPathsUsage(
+          pageModule,
+          patternToNextFormat(route.pattern),
+          route.isDynamic,
+        );
+
         // Collect page props via data fetching methods
         let pageProps: Record<string, unknown> = {};
         let renderProps: Record<string, unknown> = { pageProps };
@@ -2055,6 +2063,21 @@ export function createSSRHandler(
 }
 
 /**
+ * The development shape of a render error in `__NEXT_DATA__.err`.
+ *
+ * Ported from Next.js: `errorToJSON` in `packages/next/src/server/render.tsx`.
+ */
+function serializeDevPagesError(err: Error): Record<string, unknown> {
+  return {
+    name: err.name,
+    source: "server",
+    message: stripVTControlCharacters(err.message),
+    stack: err.stack,
+    digest: (err as Error & { digest?: unknown }).digest,
+  };
+}
+
+/**
  * Render a custom error page (404.tsx, 500.tsx, or _error.tsx).
  *
  * Next.js resolution order:
@@ -2306,6 +2329,9 @@ async function renderErrorPage(
           locales: context.locales,
           defaultLocale: context.defaultLocale,
           notFoundSrcPage: context.notFoundSrcPage,
+          // Next.js serializes the render error into the development error
+          // page's data (render.tsx `serializeError` / `errorToJSON`).
+          err: err ? serializeDevPagesError(err) : undefined,
           __vinext: {
             pageModuleUrl: errorModuleUrl ?? undefined,
             appModuleUrl: appModuleUrl ?? undefined,

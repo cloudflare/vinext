@@ -1,0 +1,125 @@
+// A Pages Router page whose getStaticPaths/getStaticProps combination Next.js
+// refuses to render throws from the render, which shows in dev and fails the
+// build while the page is prerendered.
+// Ported from Next.js: test/e2e/catches-missing-getStaticProps/catches-missing-getStaticProps.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/catches-missing-getStaticProps/catches-missing-getStaticProps.test.ts
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/render.tsx
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { format } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import { buildPagesFixture, startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-missing-get-static-props");
+const USAGE_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-get-static-paths-usage",
+);
+const ERROR_REGEX = /getStaticPaths was added without a getStaticProps in/;
+const NON_DYNAMIC_ERROR =
+  "getStaticPaths is only allowed for dynamic SSG pages and was found on '/non-dynamic'.";
+const MISSING_PATHS_ERROR =
+  "getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.";
+
+async function prerenderFixture(fixtureDir: string): Promise<PrerenderRouteResult[]> {
+  const pagesBundlePath = await buildPagesFixture(fixtureDir);
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-missing-gsp-"));
+  try {
+    const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+    const { pagesRouter, apiRouter } =
+      await import("../packages/vinext/src/routing/pages-router.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    const pagesDir = path.join(fixtureDir, "pages");
+    const result = await prerenderPages({
+      mode: "default",
+      pagesBundlePath,
+      routes: await pagesRouter(pagesDir),
+      apiRoutes: await apiRouter(pagesDir),
+      pagesDir,
+      outDir,
+      config: await resolveNextConfig({}),
+    });
+    return result.routes;
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+function routeErrors(routes: PrerenderRouteResult[], pattern: string) {
+  return routes
+    .filter((route) => route.route === pattern)
+    .map((route) => (route.status === "error" ? route : { status: route.status }));
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("Catches Missing getStaticProps", () => {
+  it("should catch it in development mode", async () => {
+    const { server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appDir: null });
+    try {
+      const res = await fetch(`${baseUrl}/hello`);
+      const html = await res.text();
+      expect(html).toMatch(ERROR_REGEX);
+    } finally {
+      await server.close();
+    }
+  }, 60_000);
+
+  it("should catch it in server build mode", async () => {
+    const routes = await prerenderFixture(FIXTURE_DIR);
+    expect(routes.map((route) => route.status)).not.toContain("rendered");
+    expect(routeErrors(routes, "/:slug")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringMatching(ERROR_REGEX),
+      }),
+    ]);
+
+    // The fatal route fails `vinext build`, with the error in its output.
+    const { assertNoFatalPrerenderRoutes } =
+      await import("../packages/vinext/src/build/run-prerender.js");
+    expect(() => assertNoFatalPrerenderRoutes(routes)).toThrow(ERROR_REGEX);
+  }, 120_000);
+});
+
+describe("getStaticPaths usage checks next to it in render.tsx", () => {
+  it("shows the error in development mode", async () => {
+    const { server, baseUrl } = await startFixtureServer(USAGE_FIXTURE_DIR, { appDir: null });
+    try {
+      const nonDynamic = await fetch(`${baseUrl}/non-dynamic`);
+      expect(nonDynamic.status).toBe(500);
+      expect(await nonDynamic.text()).toContain(NON_DYNAMIC_ERROR);
+
+      const missingPaths = await fetch(`${baseUrl}/ssg/1`);
+      expect(missingPaths.status).toBe(500);
+      expect(await missingPaths.text()).toContain(MISSING_PATHS_ERROR);
+    } finally {
+      await server.close();
+    }
+  }, 60_000);
+
+  it("fails the build", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(USAGE_FIXTURE_DIR);
+    const logged = errorLog.mock.calls.map((args) => format(...args)).join("\n");
+
+    expect(routeErrors(routes, "/non-dynamic")).toEqual([
+      expect.objectContaining({ status: "error", fatal: true }),
+    ]);
+    // The render's error reaches the build output through the server's log.
+    expect(logged).toContain(NON_DYNAMIC_ERROR);
+
+    expect(routeErrors(routes, "/ssg/:id")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(MISSING_PATHS_ERROR),
+      }),
+    ]);
+  }, 120_000);
+});

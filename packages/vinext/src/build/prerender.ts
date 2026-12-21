@@ -58,6 +58,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -145,6 +146,10 @@ class PrerenderUserFunctionError extends Error {}
 // segment). Next.js throws from build/static-paths/app.ts validateParams,
 // which fails `next build` in every mode, so prerenderApp marks it fatal too.
 class InvalidStaticParamsError extends Error {}
+
+// The prod server marked a Pages render whose data methods `next build`
+// rejects (x-vinext-prerender-render-error), so the route fails the build.
+class PrerenderPagesRenderError extends Error {}
 
 // The prerender static-params / static-paths endpoints return the real error
 // thrown by a user's generateStaticParams/getStaticPaths as `{ error }` in a 500
@@ -1336,7 +1341,15 @@ export async function prerenderPages({
             outputFiles.push(htmlOutputPath);
           } else {
             if (!renderedOk && !notFound) {
-              throw new Error(`renderPage returned ${response.status} for ${urlPath}`);
+              const message = `renderPage returned ${response.status} for ${urlPath}`;
+              if (
+                response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+                VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+              ) {
+                await response.body?.cancel();
+                throw new PrerenderPagesRenderError(message);
+              }
+              throw new Error(message);
             }
             const html = await response.text();
             fs.mkdirSync(path.dirname(htmlFullPath), { recursive: true });
@@ -1379,6 +1392,7 @@ export async function prerenderPages({
             route: route.pattern,
             status: "error",
             error: config.enablePrerenderSourceMaps ? getErrorMessageWithStack(err) : err.message,
+            ...(e instanceof PrerenderPagesRenderError ? { fatal: true as const } : {}),
           };
         }
         onProgress?.({

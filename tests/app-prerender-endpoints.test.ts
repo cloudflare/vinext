@@ -17,8 +17,12 @@ type TestPageRoute = {
   pattern: string;
   module?: {
     getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => unknown;
+    getStaticProps?: () => unknown;
   };
 };
+
+// A page with getStaticPaths needs getStaticProps, or Next.js refuses it.
+const getStaticProps = () => ({ props: {} });
 
 describe("App prerender endpoint helpers", () => {
   it("composes layout and page generateStaticParams sources top-down", async () => {
@@ -371,7 +375,7 @@ describe("App prerender endpoint helpers", () => {
     }));
     const pageRoutes: TestPageRoute[] = [
       {
-        module: { getStaticPaths },
+        module: { getStaticPaths, getStaticProps },
         pattern: "/posts/:id",
       },
     ];
@@ -407,6 +411,7 @@ describe("App prerender endpoint helpers", () => {
             fallback: false,
             paths: ["/posts", { params: { slug: undefined }, locale: "fr" }, { params: {} }],
           }),
+          getStaticProps,
         },
         pattern: "/posts/:slug*",
       },
@@ -505,6 +510,7 @@ describe("App prerender endpoint helpers", () => {
             {
               module: {
                 getStaticPaths: () => ({ fallback: false, paths: [{ params: { slug: value } }] }),
+                getStaticProps,
               },
               pattern: "/posts/:slug",
             },
@@ -544,7 +550,7 @@ describe("App prerender endpoint helpers", () => {
       {
         isPrerenderEnabled: () => true,
         loadPagesRoutes: async () => [
-          { module: { getStaticPaths: () => result }, pattern: "/:slug*" },
+          { module: { getStaticPaths: () => result, getStaticProps }, pattern: "/:slug*" },
         ],
         pathname: "/__vinext/prerender/pages-static-paths",
         staticParamsMap: {},
@@ -646,6 +652,40 @@ describe("App prerender endpoint helpers", () => {
     await expect(staticParamsResponse?.text()).resolves.toBe("");
     expect(pagesResponse?.status).toBe(204);
     await expect(pagesResponse?.text()).resolves.toBe("");
+  });
+
+  // Next.js refuses to render these pages (render.tsx) and never calls their
+  // getStaticPaths; `next build` fails for them.
+  it("fails a Pages route whose getStaticPaths and getStaticProps don't go together", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const request = (pattern: string) =>
+      handleAppPrerenderEndpoint(
+        new Request(`http://localhost/__vinext/prerender/pages-static-paths?pattern=${pattern}`),
+        {
+          isPrerenderEnabled: () => true,
+          loadPagesRoutes: async () => [
+            { isDynamic: true, module: { getStaticPaths }, pattern: "/:slug" },
+            { isDynamic: true, module: { getStaticProps }, pattern: "/ssg/:id" },
+          ],
+          pathname: "/__vinext/prerender/pages-static-paths",
+          staticParamsMap: {},
+        },
+      );
+
+    const withoutProps = await request("/:slug");
+    expect(withoutProps?.status).toBe(500);
+    await expect(withoutProps?.json()).resolves.toEqual({
+      error:
+        "Error: getStaticPaths was added without a getStaticProps in /[slug]. Without getStaticProps, getStaticPaths does nothing",
+    });
+    expect(getStaticPaths).not.toHaveBeenCalled();
+
+    const withoutPaths = await request("/ssg/:id");
+    expect(withoutPaths?.status).toBe(500);
+    await expect(withoutPaths?.json()).resolves.toEqual({
+      error:
+        "Error: getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.\nRead more: https://nextjs.org/docs/messages/invalid-getstaticpaths-value",
+    });
   });
 
   it("returns no content when a lazy App route resolves without a generator", async () => {

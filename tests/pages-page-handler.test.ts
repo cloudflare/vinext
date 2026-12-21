@@ -620,7 +620,14 @@ describe("createPagesPageHandler — percent-encoded pathname cache tags", () =>
 
   function makeUsersHandler(getStaticProps: () => Promise<Record<string, unknown>>) {
     const usersRoute: PageRoute = {
-      ...makeRoute("/users/:handle", makePageModule({ getStaticProps })),
+      ...makeRoute(
+        "/users/:handle",
+        makePageModule({
+          getStaticProps,
+          // A dynamic getStaticProps page needs getStaticPaths.
+          getStaticPaths: async () => ({ paths: [], fallback: "blocking" }),
+        }),
+      ),
       params: ["handle"],
     };
     const notFoundRoute = makeRoute(

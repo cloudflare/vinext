@@ -5,6 +5,8 @@ import {
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import { assertPagesStaticPathsUsage } from "./pages-static-paths-usage.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
 import {
   paramsFromJson,
   staticParamsToJson,
@@ -27,8 +29,10 @@ export type AppPrerenderRootParamNamesMap = Record<string, readonly string[] | u
 
 type AppPrerenderPageRoute = {
   pattern: string;
+  isDynamic?: boolean;
   module?: {
     getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => unknown;
+    getStaticProps?: unknown;
   };
 };
 
@@ -153,6 +157,15 @@ async function handlePagesStaticPathsEndpoint(
   try {
     const pageRoutes = await options.loadPagesRoutes?.();
     const route = findPageRoute(pageRoutes, pattern);
+    // Next.js never calls getStaticPaths for a page it refuses to render, and
+    // `next build` fails for it, so fail the route's prerender with its error.
+    if (route?.module) {
+      assertPagesStaticPathsUsage(
+        route.module,
+        patternToNextFormat(route.pattern),
+        route.isDynamic !== false,
+      );
+    }
     const getStaticPaths = route?.module?.getStaticPaths;
     if (typeof getStaticPaths !== "function") {
       return jsonNullResponse();

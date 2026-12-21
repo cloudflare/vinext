@@ -91,6 +91,8 @@ import {
 import { computeClientRuntimeMetadata } from "../utils/client-runtime-metadata.js";
 import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-assets.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
+import { assertPagesStaticPathsUsage } from "./pages-static-paths-usage.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
@@ -2518,8 +2520,10 @@ type PagesRouterServerOptions = {
 
 type PagesServerEntryPageRoute = {
   pattern: string;
+  isDynamic?: boolean;
   module?: {
     getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => Promise<unknown>;
+    getStaticProps?: unknown;
   };
 };
 
@@ -2826,13 +2830,22 @@ async function createPagesRouterRequestHandler(
       const locales: string[] = localesRaw ? JSON.parse(localesRaw) : [];
       const defaultLocale = parsedUrl.searchParams.get("defaultLocale") ?? "";
       const route = pageRoutes?.find((r) => r.pattern === pattern);
-      const fn = route?.module?.getStaticPaths;
-      if (typeof fn !== "function") {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
       try {
+        // Next.js never calls getStaticPaths for a page it refuses to render,
+        // and `next build` fails for it, so fail the route's prerender.
+        if (route?.module) {
+          assertPagesStaticPathsUsage(
+            route.module,
+            patternToNextFormat(route.pattern),
+            route.isDynamic !== false,
+          );
+        }
+        const fn = route?.module?.getStaticPaths;
+        if (typeof fn !== "function") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
         const result = await fn({ locales, defaultLocale });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(staticPathsToJson(result)));

@@ -44,6 +44,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { tracePagesData, tracePagesDocument } from "./pages-execution-tracing.js";
+import { assertPagesStaticPathsUsage } from "./pages-static-paths-usage.js";
 
 export type PagesRedirectResult = {
   destination: string;
@@ -1158,6 +1159,8 @@ function finalizeCachedPagesResponse(
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
+  assertPagesStaticPathsUsage(options.pageModule, options.routePattern, options.route.isDynamic);
+
   // Next.js passes `params: null` (effectively) to gSSP/gSP context for
   // non-dynamic routes — see render.tsx's `...(pageIsDynamic ? { params } : undefined)`.
   // Internal bookkeeping (route param hydration, ISR HTML, getStaticPaths

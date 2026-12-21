@@ -34,6 +34,7 @@ import {
   setPagesResponseHeader,
 } from "./pages-page-data.js";
 import type { PagesPageModule } from "./pages-page-data.js";
+import { PagesStaticPathsUsageError } from "./pages-static-paths-usage.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import {
@@ -103,6 +104,8 @@ import {
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
@@ -314,6 +317,23 @@ function renderErrorResponse(body: string): Response {
   const headers = new Headers();
   markPagesPrerenderRenderError(headers);
   return new Response(body, { headers, status: 500 });
+}
+
+/**
+ * Marks the error page rendered for a page whose data methods `next build`
+ * rejects, so the prerender fails the build for it.
+ */
+function markPagesPrerenderDataMethodsError(response: Response): Response {
+  if (typeof process === "undefined" || !process.env || process.env.VINEXT_PRERENDER !== "1") {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR);
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
 }
 
 export function shouldEmitPagesClientTraceMetadata(
@@ -1611,7 +1631,7 @@ export function createPagesPageHandler(
           }
           if (errorRoute) {
             try {
-              return await renderPage(
+              const errorResponse = await renderPage(
                 request,
                 url,
                 manifest,
@@ -1627,6 +1647,18 @@ export function createPagesPageHandler(
                 },
                 initialResponseHeaders,
               );
+              // `next build` prerenders a getStaticProps page, and a page
+              // without getInitialProps (its own or `_app`'s) off the edge
+              // runtime, so the render's data-method error fails the build.
+              const failsPrerender =
+                e instanceof PagesStaticPathsUsageError &&
+                !isEdgeRuntime &&
+                (isStaticPropsRoute ||
+                  (!hasPagesGetInitialProps(pageModule.default) &&
+                    !hasPagesGetInitialProps(AppComponent)));
+              return failsPrerender
+                ? markPagesPrerenderDataMethodsError(errorResponse)
+                : errorResponse;
             } catch (errorPageErr) {
               console.error("[vinext] Error page render failed:", errorPageErr);
             }
