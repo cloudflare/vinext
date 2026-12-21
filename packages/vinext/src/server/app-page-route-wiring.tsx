@@ -171,7 +171,126 @@ export type AppPageRouteWiringSlot<
   slotPatternParts?: readonly string[] | null;
   /** Param names captured by `slotPatternParts`, in order. */
   slotParamNames?: readonly string[] | null;
+  /** The `@slot`s of the layouts inside this slot's active branch. */
+  nestedSlots?: readonly AppPageRouteWiringNestedSlot<TModule>[] | null;
 };
+
+/**
+ * A parallel slot of a layout inside a parallel slot, passed to that layout
+ * as a prop (see `NestedParallelSlot` in app-route-graph.ts).
+ */
+export type AppPageRouteWiringNestedSlot<TModule extends AppPageModule = AppPageModule> = {
+  name: string;
+  /** Tree position of the owning layout, relative to the enclosing slot's root. */
+  ownerTreePosition: number;
+  page?: TModule | null;
+  default?: TModule | null;
+  layouts?: readonly (TModule | null | undefined)[] | null;
+  layoutTreePositions?: readonly number[] | null;
+  routeSegments?: readonly string[] | null;
+  nestedSlots?: readonly AppPageRouteWiringNestedSlot<TModule>[] | null;
+};
+
+type NestedSlotLayoutProps = {
+  /** The nested slots' elements, by prop name. */
+  props: Record<string, ReactNode>;
+  /** The nested slots' selected segments, for the owning layout's segment map. */
+  segmentMap: Record<string, string[]>;
+};
+
+/**
+ * The props an owning layout inside a slot gets from its own nested slots:
+ * each slot's page inside its layouts, or its default, as Next.js's
+ * `createComponentTree` renders every parallel route of a segment into that
+ * segment's layout props.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+ */
+function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
+  nestedSlots: readonly AppPageRouteWiringNestedSlot<TModule>[] | null | undefined;
+  ownerTreePosition: number;
+  /** Segments from the enclosing slot's root down to the owning layout's folder. */
+  ownerSegments: readonly string[];
+  params: AppPageParams;
+  providerId: string;
+  makeThenableParams: MakeThenableParams;
+  renderPage: (component: AppPageComponent, props: Readonly<Record<string, unknown>>) => ReactNode;
+  renderLayout: (
+    component: AppPageComponent,
+    props: Readonly<Record<string, unknown>>,
+  ) => ReactNode;
+  searchParams: unknown;
+}): NestedSlotLayoutProps | null {
+  const result: NestedSlotLayoutProps = { props: {}, segmentMap: {} };
+  for (const nestedSlot of input.nestedSlots ?? []) {
+    if (nestedSlot.ownerTreePosition !== input.ownerTreePosition) continue;
+    const pageComponent = getDefaultExport(nestedSlot.page);
+    const component = pageComponent ?? getDefaultExport(nestedSlot.default);
+    if (!component) continue;
+    const pageProps: Record<string, unknown> = {
+      params: input.makeThenableParams(input.params),
+    };
+    if (input.searchParams !== undefined) pageProps.searchParams = input.searchParams;
+    const nestedSegments = pageComponent ? (nestedSlot.routeSegments ?? []) : [];
+    const providerId = `${input.providerId}@${nestedSlot.name}`;
+    let element = input.renderPage(component, pageProps);
+    if (pageComponent) {
+      const branchSegments = [...input.ownerSegments, ...nestedSegments];
+      const layouts = (nestedSlot.layouts ?? []).flatMap((layoutModule, index) => {
+        const layoutComponent = getDefaultExport(layoutModule);
+        const treePosition = nestedSlot.layoutTreePositions?.[index];
+        return layoutComponent && treePosition !== undefined
+          ? [{ component: layoutComponent, treePosition }]
+          : [];
+      });
+      for (let index = layouts.length - 1; index >= 0; index--) {
+        const { component: LayoutComponent, treePosition } = layouts[index];
+        const nestedLayoutProps = createNestedSlotLayoutProps({
+          ...input,
+          nestedSlots: nestedSlot.nestedSlots,
+          ownerTreePosition: treePosition,
+          ownerSegments: [...input.ownerSegments, ...nestedSegments.slice(0, treePosition)],
+          providerId: `${providerId}:${treePosition}`,
+        });
+        element = input.renderLayout(LayoutComponent, {
+          ...nestedLayoutProps?.props,
+          params: input.makeThenableParams(
+            resolveSlotLayoutParams(
+              branchSegments,
+              input.ownerSegments.length + treePosition,
+              input.params,
+            ),
+          ),
+          children: element,
+        });
+        if (nestedLayoutProps) {
+          element = (
+            <LayoutSegmentProvider
+              providerId={`${providerId}:${treePosition}`}
+              segmentMap={{
+                children: resolveAppPageLayoutSegmentProviderSegments(
+                  nestedSegments,
+                  treePosition,
+                  input.params,
+                ),
+                ...nestedLayoutProps.segmentMap,
+              }}
+            >
+              {element}
+            </LayoutSegmentProvider>
+          );
+        }
+      }
+    }
+    const segments = resolveAppPageLayoutSegmentProviderSegments(nestedSegments, 0, input.params);
+    result.props[nestedSlot.name] = (
+      <LayoutSegmentProvider providerId={providerId} segmentMap={{ children: segments }}>
+        {element}
+      </LayoutSegmentProvider>
+    );
+    result.segmentMap[nestedSlot.name] = segments;
+  }
+  return Object.keys(result.props).length > 0 ? result : null;
+}
 
 export type AppPageRouteWiringRoute<
   TModule extends AppPageModule = AppPageModule,
@@ -2095,17 +2214,68 @@ export function buildAppPageElements<
       }
 
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
+      // A layout inside the slot's own branch gets its own `@slot`s as props.
+      const nestedSlotLayoutProps =
+        hasSlotTreeOverride || prefetchSlotLoadingEntry || !overrideOrPageComponent
+          ? null
+          : createNestedSlotLayoutProps({
+              nestedSlots: slot.nestedSlots,
+              ownerTreePosition: treePosition,
+              ownerSegments: (slotRouteSegments ?? []).slice(0, treePosition),
+              params: slotParams,
+              providerId: slotSegmentElementKey(slotId, treePosition),
+              makeThenableParams: options.makeThenableParams,
+              renderPage: (component, props) =>
+                options.createPageElement
+                  ? options.createPageElement(
+                      component,
+                      props,
+                      targetIndex >= 0 ? targetIndex : undefined,
+                      resolveSlotNotFoundBoundary(treePosition),
+                    )
+                  : (() => {
+                      const NestedSlotComponent = component;
+                      return <NestedSlotComponent {...props} />;
+                    })(),
+              renderLayout: (component, props) =>
+                createSlotLayoutElement(
+                  component,
+                  withUseCacheLayoutMarker(component, props),
+                  targetIndex >= 0 ? targetIndex : undefined,
+                  resolveSlotNotFoundBoundary(treePosition),
+                ),
+              searchParams: options.searchParams,
+            });
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
-        const layoutElement = createSlotLayoutElement(
+        const ownsNestedSlots = nestedSlotLayoutProps && layoutIndex === 0;
+        let layoutElement = createSlotLayoutElement(
           layoutEntry.component,
           withUseCacheLayoutMarker(layoutEntry.component, {
+            ...(ownsNestedSlots ? nestedSlotLayoutProps.props : null),
             params: options.makeThenableParams(layoutEntry.params),
             children: slotElement,
           }),
           targetIndex >= 0 ? targetIndex : undefined,
           prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
         );
+        if (ownsNestedSlots) {
+          layoutElement = (
+            <LayoutSegmentProvider
+              providerId={slotSegmentElementKey(slotId, treePosition)}
+              segmentMap={{
+                children: resolveAppPageLayoutSegmentProviderSegments(
+                  slotRouteSegments ?? [],
+                  treePosition,
+                  slotParams,
+                ),
+                ...nestedSlotLayoutProps.segmentMap,
+              }}
+            >
+              {layoutElement}
+            </LayoutSegmentProvider>
+          );
+        }
         // Each layout inside the outermost one reports when SSR reaches it for
         // its stylesheets, as the page does, since an outer one may still be
         // pending. The outermost renders with the slot's element.

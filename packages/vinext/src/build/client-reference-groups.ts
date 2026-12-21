@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "pathslash";
 import { parseSync, type Rollup } from "vite";
-import type { AppRoute } from "../routing/app-route-graph.js";
+import { collectNestedParallelSlotFiles, type AppRoute } from "../routing/app-route-graph.js";
 import {
   ROUTE_PAGE_ELEMENT_KEY,
   slotSegmentElementKey,
@@ -128,6 +128,11 @@ function renderedRouteFiles(route: ClientReferencePreloadRoute): Map<string, str
               : slotSegmentElementKey(slotId, treePosition),
           ];
         }),
+        // The slot's nested slots render inside its layouts, within its element.
+        ...collectNestedParallelSlotFiles(slot.nestedSlots).map((file): [string, string] => [
+          file,
+          slotId,
+        ]),
       ];
     }),
   ];

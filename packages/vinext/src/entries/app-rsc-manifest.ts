@@ -7,8 +7,10 @@ import {
   type AppRoute,
 } from "../routing/app-router.js";
 import {
+  collectNestedParallelSlotFiles,
   findSlotPageDirectorySegments,
   findSlotPageTreePosition,
+  type NestedParallelSlot,
 } from "../routing/app-route-graph.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
@@ -280,6 +282,9 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
       for (const notFoundPath of slot.notFoundPaths ?? []) {
         imports.getLazyLoaderVar(notFoundPath);
       }
+      for (const nestedSlotPath of collectNestedParallelSlotFiles(slot.nestedSlots)) {
+        imports.getLazyLoaderVar(nestedSlotPath);
+      }
       for (const ir of slot.interceptingRoutes) {
         imports.getLazyLoaderVar(ir.pagePath);
         if (ir.ownerDefaultPath) imports.getLazyLoaderVar(ir.ownerDefaultPath);
@@ -341,6 +346,32 @@ function lazyLoaderArray(
   imports: ImportAllocator,
 ): string {
   return `[${filePaths.map((filePath) => (filePath ? imports.getLazyLoaderVar(filePath) : "null")).join(", ")}]`;
+}
+
+/**
+ * A slot's nested slots, each with the modules it renders: its page and the
+ * layouts around it, or its default.
+ */
+function nestedSlotEntries(
+  nestedSlots: readonly NestedParallelSlot[] | undefined,
+  imports: ImportAllocator,
+): string {
+  const entries = (nestedSlots ?? []).map(
+    (nestedSlot) => `{
+          name: ${JSON.stringify(nestedSlot.name)},
+          ownerTreePosition: ${nestedSlot.ownerTreePosition},
+          page: null,
+          __loadPage: ${nestedSlot.pagePath ? imports.getLazyLoaderVar(nestedSlot.pagePath) : "null"},
+          default: null,
+          __loadDefault: ${!nestedSlot.pagePath && nestedSlot.defaultPath ? imports.getLazyLoaderVar(nestedSlot.defaultPath) : "null"},
+          layouts: ${moduleArray(nestedSlot.layoutPaths.length)},
+          __loadLayouts: ${lazyLoaderArray(nestedSlot.layoutPaths, imports)},
+          layoutTreePositions: ${JSON.stringify(nestedSlot.layoutTreePositions)},
+          routeSegments: ${JSON.stringify(nestedSlot.routeSegments)},
+          nestedSlots: ${nestedSlotEntries(nestedSlot.nestedSlots, imports)},
+        }`,
+  );
+  return `[${entries.join(", ")}]`;
 }
 
 function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string[] {
@@ -473,6 +504,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
         routeSegments: ${JSON.stringify(slot.routeSegments)},
         slotPatternParts: ${slot.slotPatternParts ? JSON.stringify(slot.slotPatternParts) : "null"},
         slotParamNames: ${slot.slotParamNames ? JSON.stringify(slot.slotParamNames) : "null"},
+        nestedSlots: ${nestedSlotEntries(slot.nestedSlots, imports)},
         intercepts: [
 ${interceptEntries.join(",\n")}
         ],

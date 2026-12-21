@@ -174,6 +174,38 @@ type ParallelSlot = {
    * reuse the route's matched params.
    */
   slotParamNames?: string[];
+  /**
+   * The `@slot`s of the layouts inside this slot's active branch, each passed
+   * to its layout as a prop, as Next.js's loader tree holds parallel routes
+   * at every segment. Empty when the slot shows its default.
+   */
+  nestedSlots?: NestedParallelSlot[];
+};
+
+/**
+ * A parallel slot of a layout that is itself inside a parallel slot, such as
+ * `@foo/nested/@a` for `@foo/nested/layout.tsx`.
+ */
+export type NestedParallelSlot = {
+  /** Slot name, and the owning layout's prop name (e.g. "a" from @a). */
+  name: string;
+  /**
+   * Tree position of the owning layout's folder, relative to the root of the
+   * slot (or nested slot) whose branch holds it.
+   */
+  ownerTreePosition: number;
+  /** The page this slot matches for the URL below its owner, if any. */
+  pagePath: string | null;
+  /** The slot's default.tsx, rendered when it matches no page. */
+  defaultPath: string | null;
+  /** Layouts from the slot's root to its page, outermost first. Empty for a default. */
+  layoutPaths: string[];
+  /** Tree positions of layoutPaths relative to the slot's root. */
+  layoutTreePositions: number[];
+  /** Segments from the slot's root to its page, for useSelectedLayoutSegment(s). */
+  routeSegments: string[] | null;
+  /** The slots of this slot's own layouts. */
+  nestedSlots: NestedParallelSlot[];
 };
 
 export type AppRoute = {
@@ -1767,7 +1799,146 @@ function withSlotLoadingEntries<TSlot extends ParallelSlot>(
     loadingTreePositions: loadingEntries.map((entry) => entry.treePosition),
     ...findSlotErrorFields(slot.ownerDir, pagePath, matcher),
     ...findSlotNotFoundFields(slot.ownerDir, pagePath, matcher),
+    nestedSlots: findNestedParallelSlots(slot.ownerDir, pagePath, matcher),
   };
+}
+
+/**
+ * The `@slot`s of every layout on a slot's active branch, from the slot's root
+ * folder down to its page's folder. Next.js's loader tree walks the parallel
+ * routes of every segment, slot segments included, and passes each to that
+ * segment's layout as a prop (`createComponentTree`). Each nested slot matches
+ * the page for the same folders below its owner, or shows its default, the
+ * way Next.js's next-app-loader fills it with `__DEFAULT__` when it matches
+ * nothing. A slot whose page fills one of its own nested slots (the slot's
+ * fallback when it has no page of its own for the URL) keeps none.
+ */
+function findNestedParallelSlots(
+  slotDir: string,
+  pagePath: string | null,
+  matcher: ValidFileMatcher,
+): NestedParallelSlot[] {
+  if (!pagePath) return [];
+  const pageDir = path.dirname(pagePath);
+  const relativeDir = path.relative(slotDir, pageDir);
+  if (relativeDir === ".." || relativeDir.startsWith(`..${path.sep}`)) return [];
+  const pageSegments = relativeDir ? relativeDir.split(path.sep).filter(Boolean) : [];
+  if (isNestedSlotSubPage({ relativePath: relativeDir, pagePath })) return [];
+
+  const nestedSlots: NestedParallelSlot[] = [];
+  let ownerDir = slotDir;
+  for (let ownerTreePosition = 0; ; ownerTreePosition++) {
+    if (findFile(ownerDir, "layout", matcher)) {
+      const segmentsBelow = pageSegments.slice(ownerTreePosition);
+      for (const entry of readDirEntriesCached(ownerDir, matcher)
+        .filter(
+          (entry) =>
+            entry.isDirectory() && entry.name.startsWith("@") && entry.name !== "@children",
+        )
+        .map((entry) => entry.name)
+        .sort(compareFolderNames)) {
+        const nestedSlot = resolveNestedParallelSlot(
+          path.join(ownerDir, entry),
+          entry.slice(1),
+          ownerTreePosition,
+          segmentsBelow,
+          matcher,
+        );
+        if (nestedSlot) nestedSlots.push(nestedSlot);
+      }
+    }
+    if (ownerTreePosition >= pageSegments.length) break;
+    ownerDir = path.join(ownerDir, pageSegments[ownerTreePosition]);
+  }
+  return nestedSlots;
+}
+
+function resolveNestedParallelSlot(
+  nestedSlotDir: string,
+  name: string,
+  ownerTreePosition: number,
+  segmentsBelow: readonly string[],
+  matcher: ValidFileMatcher,
+): NestedParallelSlot | null {
+  const pagePath = findNestedSlotPage(nestedSlotDir, segmentsBelow, matcher);
+  const defaultPath = findFile(nestedSlotDir, "default", matcher);
+  if (!pagePath && !defaultPath) return null;
+  if (!pagePath) {
+    return {
+      name,
+      ownerTreePosition,
+      pagePath: null,
+      defaultPath,
+      layoutPaths: [],
+      layoutTreePositions: [],
+      routeSegments: null,
+      nestedSlots: [],
+    };
+  }
+  const rootLayoutPath = findFile(nestedSlotDir, "layout", matcher);
+  const layoutPaths = [
+    ...(rootLayoutPath ? [rootLayoutPath] : []),
+    ...findSlotConfigLayoutPaths(nestedSlotDir, pagePath, matcher),
+  ];
+  return {
+    name,
+    ownerTreePosition,
+    pagePath,
+    defaultPath,
+    layoutPaths,
+    layoutTreePositions: findSlotConfigLayoutTreePositions(nestedSlotDir, layoutPaths),
+    routeSegments:
+      convertSegmentsToRouteParts([...segmentsBelow])?.urlSegments.length === 0
+        ? findSlotRootPageSegments(nestedSlotDir, pagePath)
+        : toSlotRouteSegments(
+            path.relative(nestedSlotDir, path.dirname(pagePath)).split(path.sep).filter(Boolean),
+          ),
+    nestedSlots: findNestedParallelSlots(nestedSlotDir, pagePath, matcher),
+  };
+}
+
+/**
+ * The page of a nested slot for the folders below its owner: the same folders,
+ * or another path with the same URL pattern (route groups are transparent).
+ * Only an identical pattern matches, so the page's params are the route's.
+ */
+function findNestedSlotPage(
+  nestedSlotDir: string,
+  segmentsBelow: readonly string[],
+  matcher: ValidFileMatcher,
+): string | null {
+  const urlBelow = convertSegmentsToRouteParts([...segmentsBelow]);
+  if (!urlBelow) return null;
+  if (urlBelow.urlSegments.length === 0) return findSlotRootPage(nestedSlotDir, matcher);
+  const literalPage = findFile(path.join(nestedSlotDir, ...segmentsBelow), "page", matcher);
+  if (literalPage) return literalPage;
+  const pattern = urlBelow.urlSegments.join("/");
+  for (const entry of findSlotSubPages(nestedSlotDir, matcher)) {
+    if (isNestedSlotSubPage(entry)) continue;
+    const slotUrl = convertSegmentsToRouteParts(entry.relativePath.split(path.sep));
+    if (slotUrl && slotUrl.urlSegments.join("/") === pattern) return entry.pagePath;
+  }
+  return null;
+}
+
+/**
+ * Every file a slot's nested slots render: each matched page with its
+ * layouts, or each default, recursively.
+ */
+export function collectNestedParallelSlotFiles(
+  nestedSlots: readonly NestedParallelSlot[] | undefined,
+): string[] {
+  return (nestedSlots ?? []).flatMap((nestedSlot) =>
+    nestedSlot.pagePath
+      ? [
+          ...nestedSlot.layoutPaths,
+          nestedSlot.pagePath,
+          ...collectNestedParallelSlotFiles(nestedSlot.nestedSlots),
+        ]
+      : nestedSlot.defaultPath
+        ? [nestedSlot.defaultPath]
+        : [],
+  );
 }
 
 /**
@@ -2740,6 +2911,7 @@ function discoverParallelSlots(
       interceptingRoutes,
       layoutIndex: -1, // Will be set by discoverInheritedParallelSlots
       routeSegments: pagePath ? findSlotRootPageSegments(slotDir, pagePath) : null,
+      nestedSlots: findNestedParallelSlots(slotDir, pagePath, matcher),
     });
   }
 
