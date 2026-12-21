@@ -1018,7 +1018,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
     );
   };
-  if (options.hasPageModule && !options.hasPageDefaultExport) {
+  // Dev and the build's prerender build the page's tree anyway, which throws
+  // Next.js's "The default export is not a React Component" error for it.
+  const checksSegmentDefaultExports = process.env.NODE_ENV === "development" || isPrerender;
+  if (options.hasPageModule && !options.hasPageDefaultExport && !checksSegmentDefaultExports) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -1600,7 +1603,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     AppPageElement
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
-      if (rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
+      if (!checksSegmentDefaultExports && rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
         interceptPageHasNoDefaultExport = true;
         return null;
       }
@@ -1737,7 +1740,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   if (interceptResult.response) {
     return interceptResult.response;
   }
-  if (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) {
+  if (
+    !checksSegmentDefaultExports &&
+    rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)
+  ) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -1786,7 +1792,18 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           },
         );
       },
-      renderErrorBoundaryPage(buildError) {
+      async renderErrorBoundaryPage(buildError) {
+        if (isPrerender) {
+          // Like next build, a segment file without a component default
+          // export fails the page's prerender, and so the build.
+          const { createMissingDefaultExportPrerenderResponse } =
+            await import("./app-segment-default-export.js");
+          const response = createMissingDefaultExportPrerenderResponse(buildError);
+          if (response) {
+            options.clearRequestContext();
+            return response;
+          }
+        }
         return options.renderErrorBoundaryPage(
           buildError,
           undefined,

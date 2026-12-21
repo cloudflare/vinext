@@ -1,0 +1,135 @@
+/**
+ * Ported from Next.js: test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+ *
+ * A page, layout or not-found file without a React component default export
+ * makes Next.js throw `The default export is not a React Component in
+ * "<page path>/<convention>"` (create-component-tree.tsx,
+ * errorMissingDefaultExport) in dev and while prerendering, where it fails the
+ * build.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import type { ViteDevServer } from "vite-plus";
+import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import {
+  buildAppFixture,
+  createIsolatedFixture,
+  removeIsolatedFixtureSync,
+  startFixtureServer,
+} from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-undefined-default-export");
+
+const FAILING_PATHS = [
+  ["/specific-path/1", "/specific-path/1/page"],
+  ["/specific-path/2", "/specific-path/2/layout"],
+  ["/will-not-found", "/will-not-found/not-found"],
+] as const;
+
+describe("App Router segment file without a default export (dev)", () => {
+  let root: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(FIXTURE_DIR, "vinext-undefined-default-export-");
+    ({ server, baseUrl } = await startFixtureServer(root));
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (root) removeIsolatedFixtureSync(root);
+  });
+
+  it("renders the valid root page", async () => {
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("hello world");
+  });
+
+  it.each(FAILING_PATHS)(
+    "errors for %s with Next.js' message",
+    async (pathname, segment) => {
+      const res = await fetch(`${baseUrl}${pathname}`);
+      const body = await res.text();
+      expect(res.status, body.slice(0, 300)).toBe(500);
+      expect(body.replace(/&quot;|&#34;|\\"/g, '"')).toContain(
+        `The default export is not a React Component in "${segment}"`,
+      );
+    },
+    60_000,
+  );
+});
+
+describe("App Router segment file without a default export (prerender)", () => {
+  let outDir: string;
+  let routes: PrerenderRouteResult[];
+  let loggedErrors: string[];
+
+  beforeAll(async () => {
+    const rscBundlePath = await buildAppFixture(FIXTURE_DIR);
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-undefined-default-export-out-"));
+    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath,
+        routes: await appRouter(path.join(FIXTURE_DIR, "app")),
+        outDir,
+        config: await resolveNextConfig({}),
+      });
+      routes = result.routes;
+      loggedErrors = consoleError.mock.calls.map((args) => args.map(String).join(" "));
+    } finally {
+      consoleError.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("still prerenders the valid root page", () => {
+    expect(routes.find((route) => route.route === "/")).toMatchObject({ status: "rendered" });
+  });
+
+  it.each(FAILING_PATHS)(
+    "fails the prerender of %s, printing Next.js' message",
+    (pathname, segment) => {
+      const error =
+        `Error occurred prerendering page "${pathname}". Read more: https://nextjs.org/docs/messages/prerender-error\n` +
+        `Error: The default export is not a React Component in "${segment}"`;
+      expect(routes.find((route) => route.route === pathname)).toEqual({
+        route: pathname,
+        status: "error",
+        error,
+        fatal: true,
+      });
+      expect(loggedErrors).toContain(error);
+    },
+  );
+
+  it("fails the build, printing each failing path and its error", async () => {
+    const { assertNoFatalPrerenderRoutes } =
+      await import("../packages/vinext/src/build/run-prerender.js");
+    let message = "";
+    try {
+      assertNoFatalPrerenderRoutes(routes);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("Prerender failed: 3 routes errored during static generation.");
+    for (const [pathname, segment] of FAILING_PATHS) {
+      expect(message).toContain(
+        `Error occurred prerendering page "${pathname}". Read more: https://nextjs.org/docs/messages/prerender-error
+Error: The default export is not a React Component in "${segment}"`,
+      );
+    }
+  });
+});

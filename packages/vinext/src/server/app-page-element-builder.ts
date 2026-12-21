@@ -441,6 +441,48 @@ export async function buildPageElements<
   // the source/slot no-export handling. For a normal request this is identical
   // to `pageModule?.default` since `effectivePageModule === pageModule`.
   const EffectivePageComponent = effectivePageModule?.default;
+
+  // Like Next.js's createComponentTree, dev and the build's prerender check
+  // that each segment file the render uses default-exports a React component.
+  // Production requests skip the check, as Next.js does.
+  if (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") {
+    const { assertAppPageSegmentDefaultExports, createAppPageSegmentPagePath } =
+      await import("./app-segment-default-export.js");
+    assertAppPageSegmentDefaultExports(createAppPageSegmentPagePath(route.routeSegments ?? []), {
+      pages: [effectivePageModule, opts?.interceptPage],
+      layouts: [...route.layouts, ...(opts?.interceptLayouts ?? [])],
+      errors: [
+        ...(route.errors ?? []),
+        ...(route.errorPaths ?? []),
+        route.error,
+        ...(opts?.interceptErrors ?? []),
+      ],
+      loadings: [...(route.loadings ?? []), route.loading, ...(opts?.interceptLoadings ?? [])],
+      notFounds: [
+        ...(route.notFounds ?? []),
+        ...(route.segmentNotFounds ?? []),
+        route.notFound,
+        rootNotFoundModule,
+        opts?.interceptNotFound,
+        ...(opts?.interceptNotFounds ?? []),
+      ],
+      forbiddens: [
+        ...(route.forbiddens ?? []),
+        ...(route.segmentForbiddens ?? []),
+        route.forbidden,
+        rootForbiddenModule,
+        ...(opts?.interceptForbiddens ?? []),
+      ],
+      unauthorizeds: [
+        ...(route.unauthorizeds ?? []),
+        ...(route.segmentUnauthorizeds ?? []),
+        route.unauthorized,
+        rootUnauthorizedModule,
+        ...(opts?.interceptUnauthorizeds ?? []),
+      ],
+      slots: route.slots,
+    });
+  }
   const effectiveParams = isSiblingIntercept ? (opts!.interceptParams ?? params) : params;
   // A whole intercepting route's tree reaches its page through the slot, so
   // its source page is the intercepting page's, without the slot's own

@@ -146,6 +146,16 @@ class PrerenderUserFunctionError extends Error {}
 // which fails `next build` in every mode, so prerenderApp marks it fatal too.
 class InvalidStaticParamsError extends Error {}
 
+/**
+ * Next.js's build output for a page whose prerender threw: the path, then the
+ * error.
+ * Ported from Next.js: packages/next/src/export/worker.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+ */
+export function formatPrerenderRenderError(urlPath: string, error: string): string {
+  return `Error occurred prerendering page "${urlPath}". Read more: https://nextjs.org/docs/messages/prerender-error\n${error}`;
+}
+
 // The prerender static-params / static-paths endpoints return the real error
 // thrown by a user's generateStaticParams/getStaticPaths as `{ error }` in a 500
 // body (app-prerender-endpoints.ts). Extract that message. For our JSON envelope
@@ -2163,7 +2173,9 @@ export async function prerenderApp({
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
             if (!ok || cacheControl.includes("no-store")) {
-              await response.body?.cancel();
+              // A render error's body is the error, which the build prints.
+              const errorText = fatal && !ok ? await response.text() : null;
+              if (errorText === null) await response.body?.cancel();
               return {
                 cacheControl,
                 linkHeader,
@@ -2173,6 +2185,7 @@ export async function prerenderApp({
                 tags: [],
                 status: response.status,
                 fatal,
+                errorText,
                 specialErrorLocation: null,
                 isSpecialError,
               };
@@ -2192,6 +2205,7 @@ export async function prerenderApp({
               status: response.status,
               tags: cacheTags,
               fatal: false,
+              errorText: null,
               specialErrorLocation: specialError?.location ?? null,
               isSpecialError,
             };
@@ -2202,11 +2216,19 @@ export async function prerenderApp({
           if (isSpeculative && !htmlRender.fatal) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
+          if (htmlRender.fatal) {
+            const error = formatPrerenderRenderError(
+              urlPath,
+              htmlRender.errorText || `RSC handler returned ${htmlRender.status}`,
+            );
+            // Like next build's export worker, print it as the page fails.
+            console.error(error);
+            return { route: routePattern, status: "error", error, fatal: true };
+          }
           return {
             route: routePattern,
             status: "error",
             error: `RSC handler returned ${htmlRender.status}`,
-            ...(htmlRender.fatal ? { fatal: true as const } : {}),
           };
         }
 

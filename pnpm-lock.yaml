@@ -1636,6 +1636,8 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/vinext
 
+  tests/fixtures/app-undefined-default-export: {}
+
   tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:

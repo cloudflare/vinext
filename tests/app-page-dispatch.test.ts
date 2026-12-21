@@ -77,9 +77,11 @@ import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
+import { createMissingDefaultExportError } from "../packages/vinext/src/server/app-segment-default-export.js";
 import {
   hasFrameworkLinkHeaders,
   markFrameworkLinkHeaders,
@@ -9302,13 +9304,39 @@ describe("app page dispatch", () => {
       const staticResponse = await dispatch({});
       expect(staticResponse.status).toBe(500);
       expect(staticResponse.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+    });
 
-      // The build's prerender reads no-store as a dynamic render, so it gets
-      // no pending policy.
+    // Ported from Next.js: test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+    it("fails the prerender of a page whose tree has a segment file without a component default export", async () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
-      const prerenderResponse = await dispatch({});
-      expect(prerenderResponse.status).toBe(500);
-      expect(prerenderResponse.headers.get("cache-control")).toBeNull();
+      const buildPageElement = vi.fn(async () => {
+        throw createMissingDefaultExportError("/posts/[slug]", "page");
+      });
+      const { options } = createDispatchOptions({ buildPageElement, isProduction: true });
+      const response = await dispatchAppPage({ ...options, hasPageDefaultExport: false });
+
+      // The page's tree is built, rather than answered with a plain 500.
+      expect(buildPageElement).toHaveBeenCalledOnce();
+      expect(response.status).toBe(500);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      await expect(response.text()).resolves.toBe(
+        'Error: The default export is not a React Component in "/posts/[slug]/page"',
+      );
+      expect(options.renderErrorBoundaryPage).not.toHaveBeenCalled();
+    });
+
+    it("leaves other errors of a prerendered page's tree to its error boundary", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const { options } = createDispatchOptions({
+        buildPageElement: vi.fn(async () => {
+          throw new Error("boom");
+        }),
+        isProduction: true,
+      });
+      // The test's error boundary renders nothing, so the error is rethrown.
+      await expect(dispatchAppPage(options)).rejects.toThrow("boom");
+      expect(options.renderErrorBoundaryPage).toHaveBeenCalledOnce();
     });
 
     it("renders non-GET requests to a dynamic-segment route without generateStaticParams", async () => {
