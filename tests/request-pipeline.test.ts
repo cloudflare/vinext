@@ -471,6 +471,36 @@ describe("applyConfigHeadersToResponse", () => {
     expect(headers.get("x-added")).toBe("config");
   });
 
+  it("drops vinext's prerender markers from a config rule", () => {
+    // The build reads these to seed a page under a resumed route's own key or
+    // leave it to runtime: only the handler sets them.
+    const headers = new Headers();
+
+    applyConfigHeadersToResponse(headers, {
+      configHeaders: [
+        {
+          source: "/about",
+          headers: [
+            { key: VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, value: "/:slug" },
+            { key: VINEXT_PRERENDER_REWRITTEN_HEADER, value: "1" },
+            { key: "x-added", value: "config" },
+          ],
+        },
+      ],
+      pathname: "/about",
+      requestContext: {
+        headers: new Headers(),
+        cookies: {},
+        query: new URLSearchParams(),
+        host: "example.com",
+      },
+    });
+
+    expect(headers.has(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER)).toBe(false);
+    expect(headers.has(VINEXT_PRERENDER_REWRITTEN_HEADER)).toBe(false);
+    expect(headers.get("x-added")).toBe("config");
+  });
+
   // Next.js stages config headers before middleware: config cookies precede
   // the response's own, and middleware's Set-Cookie replaces them.
   it.each([

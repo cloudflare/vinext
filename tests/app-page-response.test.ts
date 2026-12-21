@@ -14,6 +14,7 @@ import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { withEnvVar } from "./env-test-helpers.js";
@@ -763,17 +764,23 @@ describe("mergeMiddlewareResponseHeaders", () => {
     expect(target.get("X-Custom")).toBe("kept");
   });
 
-  it("drops vinext's resumed-route prerender marker", () => {
-    // The build seeds a page stored under this route's own cache key only when
-    // the handler sets the marker past a dynamicParams = false rejection.
+  it("drops vinext's resumed-route and rewritten prerender markers", () => {
+    // The build seeds a page under this route's own cache key, or leaves it to
+    // runtime, only when the handler sets these past a dynamicParams = false
+    // rejection or a rewrite.
     const target = new Headers();
 
     mergeMiddlewareResponseHeaders(
       target,
-      new Headers({ [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/blog/:slug", "X-Custom": "kept" }),
+      new Headers({
+        [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/blog/:slug",
+        [VINEXT_PRERENDER_REWRITTEN_HEADER]: "1",
+        "X-Custom": "kept",
+      }),
     );
 
     expect(target.has(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER)).toBe(false);
+    expect(target.has(VINEXT_PRERENDER_REWRITTEN_HEADER)).toBe(false);
     expect(target.get("X-Custom")).toBe("kept");
   });
 

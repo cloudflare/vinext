@@ -9,13 +9,16 @@ export default {
       fallback: [],
     };
   },
-  // A config header can't forge vinext's resumed-route prerender marker: the
-  // closed route's own listed path stays under the path's entry.
+  // A config header can't forge vinext's prerender markers: the closed
+  // route's own listed path is still prerendered, under the path's entry.
   async headers() {
     return [
       {
         source: "/isr-overlap/known",
-        headers: [{ key: "x-vinext-prerender-resumed-route", value: "/isr-overlap/:slug" }],
+        headers: [
+          { key: "x-vinext-prerender-resumed-route", value: "/isr-overlap/:slug" },
+          { key: "x-vinext-prerender-rewritten", value: "1" },
+        ],
       },
     ];
   },
