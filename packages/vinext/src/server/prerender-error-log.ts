@@ -44,15 +44,27 @@ function formatLoggedExportPath(path: string): string {
  *
  * `requestPath` is the pathname the prerender requested. With `trailingSlash`
  * that ends in a slash, which Next.js adds only to the request URL: it logs
- * the export path (`/page`, not `/page/`).
+ * the export path (`/page`, not `/page/`). `staticGenBailout` marks a
+ * `dynamic = "error"` page's request API read, Next.js's StaticGenBailoutError.
  *
  * Ported from Next.js: packages/next/src/export/worker.ts (exportPage)
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
  */
-export function logPrerenderPageError(requestPath: string, error: unknown): void {
+export function logPrerenderPageError(
+  requestPath: string,
+  error: unknown,
+  options?: { staticGenBailout?: boolean },
+): void {
   console.error(
     `Error occurred prerendering page "${formatLoggedExportPath(removeTrailingSlash(requestPath))}". Read more: https://nextjs.org/docs/messages/prerender-error`,
   );
+  // A static-generation bailout is a framework signal whose message gives the
+  // reason; Next.js prints that message alone, withholding the internal stack.
+  if (options?.staticGenBailout) {
+    const message = thrownValueMessage(error);
+    if (message) console.error(`Error: ${message}`);
+    return;
+  }
   console.error(error);
 }
 

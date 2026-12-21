@@ -877,8 +877,14 @@ export function createPagesPageHandler(
     });
     const reportSsrError = async (e: unknown) => {
       // A build-time prerender reports the failed page as `next build` does
-      // (export/worker.ts); a served request logs as `next start` does.
-      if (typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1") {
+      // (export/worker.ts), once: the forced /500 or _error render that follows
+      // a failure logs its own error without the page's line again. A served
+      // request logs as `next start` does.
+      if (
+        !isInternalErrorRender &&
+        typeof process !== "undefined" &&
+        process.env?.VINEXT_PRERENDER === "1"
+      ) {
         logPrerenderPageError(url.split("?")[0] ?? url, e);
       } else {
         logRequestError("[vinext] SSR error:", e);

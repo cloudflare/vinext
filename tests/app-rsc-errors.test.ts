@@ -403,6 +403,40 @@ describe("app RSC error primitives", () => {
     },
   );
 
+  it("logs a failed page once when the RSC and SSR passes both see its error during prerender", () => {
+    // Next.js's export worker logs a failed page once, from its outer catch.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const loggedErrors = new WeakSet<object>();
+      const handler = () =>
+        createRscOnErrorHandler({
+          errorContext: renderErrorContext("/posts/[slug]"),
+          loggedErrors,
+          nodeEnv: "production",
+          reportRequestError() {},
+          requestInfo: { path: "/posts/intro", method: "GET", headers: {} },
+        });
+      const onRscError = handler();
+      const onSsrError = handler();
+      const error = new Error("boom");
+
+      onRscError(error);
+      onSsrError(error);
+
+      expect(consoleError.mock.calls).toEqual([
+        [
+          'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+        ],
+        [error],
+      ]);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   // Next.js's export worker logs any thrown value, which its RSC error handler
   // turned into an Error (getProperError), and the export path without the
   // slash `trailingSlash` adds to the request URL.

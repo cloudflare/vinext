@@ -79,6 +79,11 @@ async function buildFailingFixture(fixture: string): Promise<string> {
 // The user's error with its stack: a frame line follows its message.
 const STACK_FRAME = /\n\s+at /;
 
+/** How many times `line` appears in `output`. */
+function countOf(output: string, line: string): number {
+  return output.split(line).length - 1;
+}
+
 it("prints Next.js's prerender-error and page-data lines when the build fails", async () => {
   const output = await buildFailingFixture("app-prerender-error-output");
   // App Router: the page's prerender-error line, then the thrown error. With
@@ -113,6 +118,21 @@ it("prints Next.js's prerender-error and page-data lines when the build fails", 
     "Error: Failed to collect page data for /paths/[slug]",
     STACK_FRAME,
   ]);
+  // Each failed page gets one prerender-error line, as the export worker logs
+  // it once: not again from the SSR pass, nor from the throwing custom 500
+  // page a failed Pages render renders.
+  expect(countOf(output, 'Error occurred prerendering page "/page-throws".')).toBe(1);
+  expect(countOf(output, 'Error occurred prerendering page "/pages-throws".')).toBe(1);
+  // A `dynamic = "error"` page's static-generation bailout prints only its
+  // message, not vinext's internal stack (export/worker.ts,
+  // isStaticGenBailoutError).
+  const bailoutMessage = 'Error: Page with `dynamic = "error"` used a dynamic API.';
+  expectLinesInOrder(output, [
+    `Error occurred prerendering page "/dynamic-error". ${PRERENDER_ERROR}`,
+    bailoutMessage,
+  ]);
+  const bailoutLineEnd = output.indexOf("\n", output.indexOf(bailoutMessage));
+  expect(output.slice(bailoutLineEnd)).not.toMatch(/^\n\s+at /);
   expect(output).not.toContain('prerendering page "/page-throws/"');
   expect(output).not.toContain("[vinext] Error prerendering route");
 }, 120_000);

@@ -5,6 +5,7 @@ import { getProperError } from "./proper-error.js";
 import { logPrerenderPageError } from "./prerender-error-log.js";
 import { logRequestError } from "./request-error-log.js";
 import { rewriteClientHookError } from "vinext/shims/client-hook-error";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 
 type DigestError = Error & { digest?: string };
 const ORIGINAL_SERVER_ERROR = Symbol.for("vinext.originalServerError");
@@ -143,12 +144,26 @@ export function createRscOnErrorHandler(
   // alone is a no-op without a user hook. A digest may come from sanitization
   // or user code, so deduplicate by the original error, not digest presence.
   // Worded as `next build` reports a failed page (export/worker.ts), which
-  // logs any thrown value, a string or `null` too, as an Error.
+  // logs any thrown value, a string or `null` too, as an Error, once per page:
+  // an object goes in the request's shared set, so the RSC and SSR passes'
+  // handlers log it once; a primitive, which a WeakSet can't hold, in this
+  // handler's own set.
   const logPrerenderError = (reportableError: unknown, properError: Error): void => {
-    if (loggedPrerenderErrors?.has(reportableError)) return;
-    (loggedPrerenderErrors ??= new Set()).add(reportableError);
+    if (
+      (typeof reportableError === "object" && reportableError !== null) ||
+      typeof reportableError === "function"
+    ) {
+      if (wasLogged(reportableError)) return;
+    } else {
+      if (loggedPrerenderErrors?.has(reportableError)) return;
+      (loggedPrerenderErrors ??= new Set()).add(reportableError);
+    }
     const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
-    logPrerenderPageError(route, properError);
+    logPrerenderPageError(route, properError, {
+      // A `dynamic = "error"` page's request API read: Next.js's
+      // StaticGenBailoutError, a framework signal printed without its stack.
+      staticGenBailout: isStaticGenerationAccessError(reportableError),
+    });
   };
   return (error) => {
     const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
