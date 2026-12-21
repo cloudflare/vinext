@@ -1273,7 +1273,8 @@ export async function handleProgressiveServerActionRequest(
     // decoding: React's decodeAction() loads each one and runs the last.
     const actionIds: string[] = [];
     let seenActionRefs = 0;
-    // The first action field this deployment can't run decides the answer.
+    // The first field whose id is malformed, or plausible but not plugin-rsc's,
+    // decides the answer. Route ownership is checked after the loop.
     let rejectedActionField: {
       actionId: string | null;
       status: UnrecognizedServerActionStatus;
