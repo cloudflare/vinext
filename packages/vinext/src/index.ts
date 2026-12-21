@@ -6640,6 +6640,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               nextConfig?.basePath,
               nextConfig?.trailingSlash,
               {
+                projectRoot: root,
                 redirects: nextConfig?.redirects,
                 rewrites: nextConfig?.rewrites,
                 headers: nextConfig?.headers,
