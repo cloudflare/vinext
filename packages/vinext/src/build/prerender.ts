@@ -58,6 +58,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -2427,7 +2428,20 @@ export async function prerenderApp({
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      if (notFoundRes.status === 404) {
+      // Like next build's /_not-found prerender, an error of the not-found
+      // page's own render fails the build, not one of a dynamic route the
+      // nonexistent path reached.
+      if (
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+        VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR
+      ) {
+        const error = formatPrerenderRenderError(
+          "/_not-found",
+          (await notFoundRes.text()) || `RSC handler returned ${notFoundRes.status}`,
+        );
+        console.error(error);
+        results.push({ route: "/404", status: "error", error, fatal: true });
+      } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
           route: "/404",

@@ -68,7 +68,12 @@ import { sanitizeErrorForClient } from "./app-rsc-errors.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
 import { resolveSlotParamOverrides } from "./app-page-navigation-params.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
-import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
+import {
+  APP_RSC_RENDER_MODE_NAVIGATION,
+  APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
+  APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+  type AppRscRenderMode,
+} from "./app-rsc-render-mode.js";
 import { createAppPageRenderIdentity } from "./app-page-render-identity.js";
 import {
   createAppPageMetadataSearchParamsObserver,
@@ -444,8 +449,14 @@ export async function buildPageElements<
 
   // Like Next.js's createComponentTree, dev and the build's prerender check
   // that each segment file the render uses default-exports a React component.
-  // Production requests skip the check, as Next.js does.
-  if (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") {
+  // Production requests skip the check, as Next.js does. So do the empty and
+  // loading-shell prefetches, which stop short of the page: Next.js checks
+  // only the segments a render reaches.
+  if (
+    (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") &&
+    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
+    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
+  ) {
     const { assertAppPageSegmentDefaultExports, createAppPageSegmentPagePath } =
       await import("./app-segment-default-export.js");
     assertAppPageSegmentDefaultExports(createAppPageSegmentPagePath(route.routeSegments ?? []), {

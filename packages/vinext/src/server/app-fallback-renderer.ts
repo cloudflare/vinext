@@ -7,6 +7,7 @@ import {
   type AppPageBoundaryRoute,
 } from "./app-page-boundary-render.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
+import { VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR } from "./headers.js";
 import {
   DEFAULT_GLOBAL_NOT_FOUND_MODULE,
   withDefaultLayout,
@@ -308,8 +309,64 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         useGlobalNotFound ||
         (statusCode === 404 && !route && !hasAppRootLayout && !opts?.boundaryComponent);
 
+      // A route miss renders Next.js's /_not-found page. Like a route's tree
+      // (see buildPageElements), dev and the build's prerender check that its
+      // root segment's files default-export a React component: the root
+      // layout, or global-not-found in its place, and the root boundaries.
+      const renderInvalidNotFoundPage = async (
+        layouts: readonly (TModule | null | undefined)[],
+      ): Promise<Response | null> => {
+        if (
+          statusCode !== 404 ||
+          route ||
+          opts?.boundaryComponent ||
+          (process.env.NODE_ENV !== "development" && process.env.VINEXT_PRERENDER !== "1")
+        ) {
+          return null;
+        }
+        const segmentFiles = await import("./app-segment-default-export.js");
+        try {
+          segmentFiles.assertAppPageSegmentDefaultExports(
+            segmentFiles.APP_NOT_FOUND_PAGE_PATH,
+            hasAppRootLayout
+              ? {
+                  layouts,
+                  notFounds: [rootNotFoundModule],
+                  forbiddens: [rootForbiddenModule],
+                  unauthorizeds: [rootUnauthorizedModule],
+                }
+              : { layouts, notFounds: [appNotFoundModule] },
+          );
+          return null;
+        } catch (error) {
+          if (process.env.VINEXT_PRERENDER === "1") {
+            // Like next build's /_not-found prerender, this fails the 404's.
+            const response = segmentFiles.createMissingDefaultExportPrerenderResponse(
+              error,
+              VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+            );
+            if (response) {
+              clearRequestContext();
+              return response;
+            }
+          }
+          return this.renderErrorBoundary(
+            null,
+            error,
+            isRscRequest,
+            request,
+            opts?.matchedParams,
+            scriptNonce,
+            middlewareContext,
+            callContext,
+          );
+        }
+      };
+
       if (useGlobalNotFound && loadGlobalNotFoundModule) {
         const globalNotFoundModule = await resolveGlobalNotFoundModule();
+        const invalidNotFoundPage = await renderInvalidNotFoundPage([globalNotFoundModule]);
+        if (invalidNotFoundPage) return invalidNotFoundPage;
         const globalNotFoundComponent = globalNotFoundModule?.default ?? null;
         if (globalNotFoundComponent) {
           return renderAppPageHttpAccessFallback({
@@ -352,6 +409,11 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           });
         }
       }
+
+      const invalidNotFoundPage = await renderInvalidNotFoundPage(
+        useStandaloneNotFound ? [] : rootLayouts,
+      );
+      if (invalidNotFoundPage) return invalidNotFoundPage;
 
       const routeMissRootNotFoundModule = useStandaloneNotFound
         ? ((useGlobalNotFound ? null : standaloneAppNotFoundModule) ??

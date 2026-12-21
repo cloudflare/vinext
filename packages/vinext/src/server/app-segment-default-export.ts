@@ -11,7 +11,10 @@
  * when the render checks segments (dev, or the build's prerender).
  */
 import { isAppPageRouteGroupSegment } from "./app-page-segment-state.js";
-import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
+import {
+  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "./headers.js";
 
 type SegmentConvention =
   | "page"
@@ -99,16 +102,25 @@ export function isMissingDefaultExportError(error: unknown): error is Error {
  * with the error as its body, which the build prints. `null` for any other
  * error.
  */
-export function createMissingDefaultExportPrerenderResponse(error: unknown): Response | null {
+export function createMissingDefaultExportPrerenderResponse(
+  error: unknown,
+  marker: "1" | typeof VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "1",
+): Response | null {
   if (!isMissingDefaultExportError(error)) return null;
   return new Response(String(error), {
     status: 500,
     headers: {
       "content-type": "text/plain; charset=utf-8",
-      [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "1",
+      [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: marker,
     },
   });
 }
+
+/**
+ * Next.js's App path of the page a route miss renders, whose root segment holds
+ * the root layout (or global-not-found) and the root boundary files.
+ */
+export const APP_NOT_FOUND_PAGE_PATH = "/_not-found";
 
 /** A segment module's component, read as Next.js's `interopDefault` reads it. */
 function hasValidDefaultExport(module: Readonly<Record<string, unknown>>): boolean {

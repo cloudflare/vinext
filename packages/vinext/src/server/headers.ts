@@ -145,6 +145,12 @@ export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 
 /**
+ * The render error header's value for an error of the root not-found page's
+ * own render (Next.js's `/_not-found`), which fails the build's 404 prerender.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.

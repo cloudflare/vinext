@@ -102,6 +102,8 @@ import {
 } from "./app-rsc-cache-busting.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
+  APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   APP_RSC_RENDER_MODE_NAVIGATION,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -1019,8 +1021,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     );
   };
   // Dev and the build's prerender build the page's tree anyway, which throws
-  // Next.js's "The default export is not a React Component" error for it.
-  const checksSegmentDefaultExports = process.env.NODE_ENV === "development" || isPrerender;
+  // Next.js's "The default export is not a React Component" error for it,
+  // except for the prefetches that stop short of the page (see
+  // buildPageElements).
+  const checksSegmentDefaultExports =
+    (process.env.NODE_ENV === "development" || isPrerender) &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
   if (options.hasPageModule && !options.hasPageDefaultExport && !checksSegmentDefaultExports) {
     return respondWithoutPageDefaultExport();
   }
