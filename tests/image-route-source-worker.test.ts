@@ -255,7 +255,7 @@ describe("/_next/image with a route-served source on the Workers runtime (Pages 
   // Next.js' fetchInternalImage reads any 2xx source, and refuses one with no
   // body as an invalid internal response.
   it("refuses an API route's empty success as an invalid internal response", async () => {
-    await expectEmptyRefused(baseUrl(), "/api/image-route-source/empty");
+    await expectEmptyRefused(baseUrl(), "/api/image-route-source-empty");
   });
 
   it("refuses an API route's SVG and a page's HTML", async () => {

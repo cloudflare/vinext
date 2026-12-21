@@ -8470,7 +8470,7 @@ describe("Production server middleware (Pages Router)", () => {
   it("refuses an API route's empty success as an invalid internal /_next/image source", async () => {
     for (const status of [200, 204, 205]) {
       const res = await fetch(
-        `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fempty%2F${status}&w=64&q=75`,
+        `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source-empty%2F${status}&w=64&q=75`,
       );
       expect(res.status, String(status)).toBe(400);
       expect(await res.text(), String(status)).toBe(
