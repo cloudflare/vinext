@@ -9,7 +9,9 @@ import {
 
 // Ported from Next.js: packages/next/src/server/image-optimizer.ts
 // https://github.com/vercel/next.js/blob/v16.2.6/packages/next/src/server/image-optimizer.ts
-// `imageOptimizer` serves `BYPASS_TYPES` (SVG, ICO, ICNS, BMP, JPEG XL, HEIC)
+// `imageOptimizer` serves `BYPASS_TYPES` (SVG, ICO, ICNS, BMP, JPEG XL, HEIC,
+// and in canary TIFF: image-optimizer/transform.ts, "should maintain tiff" in
+// test/e2e/image-optimizer/util.ts)
 // and animated GIF, PNG and WebP sources as-is, and rejects SVG unless
 // `images.dangerouslyAllowSVG` is set.
 
@@ -163,6 +165,7 @@ describe("handleImageOptimization formats Next.js does not optimize", () => {
     ["/image.bmp", "image/bmp", "image/bmp"],
     ["/image.jxl", "image/jxl", "image/jxl"],
     ["/image.heic", "image/heic", "image/heic"],
+    ["/image.tiff", "image/tiff", "image/tiff"],
   ] as const) {
     it(`serves ${contentType} as-is without transforming it`, async () => {
       const { handlers: imageHandlers, transformed } = handlers("source-bytes", contentType);
