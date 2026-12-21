@@ -39,8 +39,10 @@ import {
   getPrefetchedUrls,
   hasPrefetchCacheEntryForNavigation,
   navigateClientSide,
+  preloadHybridClientRouteOwner,
   prefetchAppRouteHead,
   prefetchRscResponse,
+  resolveLoadedHybridClientRewriteHref,
 } from "./app-router-navigation.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { withBasePath } from "./url-utils.js";
@@ -56,6 +58,7 @@ import { isBotUserAgent } from "../utils/html-limited-bots.js";
 // upstream `form.tsx` notes "this should not have basePath added, because we
 // can't add it before hydration").
 const __basePath: string = process.env.__NEXT_ROUTER_BASEPATH ?? "";
+const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
 
 // Props that <Form> does not allow users to set directly, matching Next.js's
 // DISALLOWED_FORM_PROPS in packages/next/src/client/form-shared.tsx.
@@ -341,14 +344,29 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 prefetchHref,
                 interceptionSource,
               );
+              const headers = createRscRequestHeaders({
+                interceptionContext,
+                renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+              });
+              if (mountedSlotsHeader) {
+                headers.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
+              }
               // Next.js's Form prefetches through the same shell-stage path as
               // an automatic Link prefetch, which fetches the head of a route
               // without Partial Prefetching too, after the loading shell.
-              const { resolveAutoAppRoutePrefetch } =
-                await import("./internal/app-route-prefetch-policy.js");
+              // As Link and router.prefetch() do, the policy describes the
+              // destination a configured rewrite maps the action onto.
+              const [{ resolveAutoAppRoutePrefetch }] = await Promise.all([
+                import("./internal/app-route-prefetch-policy.js"),
+                HAS_CLIENT_REWRITES ? preloadHybridClientRouteOwner() : null,
+              ]);
+              const prefetchPolicyHref =
+                (HAS_CLIENT_REWRITES
+                  ? resolveLoadedHybridClientRewriteHref(prefetchHref, __basePath)
+                  : null) ?? prefetchHref;
               const prefetchesHead =
-                resolveAutoAppRoutePrefetch(prefetchHref, interceptionContext).prefetchesHead ===
-                true;
+                resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
+                  .prefetchesHead === true;
               const prefetchHead = () => {
                 if (!prefetchesHead) return;
                 void prefetchAppRouteHead({
@@ -363,16 +381,9 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                   fullHref: prefetchHref,
                   interceptionContext,
                   mountedSlotsHeader,
-                  priority: "low",
+                  shellHeaders: headers,
                 }).catch(() => {});
               };
-              const headers = createRscRequestHeaders({
-                interceptionContext,
-                renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
-              });
-              if (mountedSlotsHeader) {
-                headers.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
-              }
               const rscUrl = await createRscRequestUrl(prefetchHref, headers);
               const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
               // Dedup: skip if already in-flight or a fresh cache entry exists,

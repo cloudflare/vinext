@@ -356,6 +356,50 @@ describe("prefetch cache eviction", () => {
     ).toHaveLength(2);
   });
 
+  it("automatic router.prefetch sends its head with the call-time request context of its shell", async () => {
+    // router.prefetch() captures nextUrl and the router tree when it is called.
+    // The head goes out after the shell, so a URL change in between must not
+    // make the two requests come from different source routes.
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    const location = (globalThis as any).window.location;
+    Object.assign(location, { pathname: "/source", href: "http://localhost/source" });
+    let routerState = { pathAndSearch: "/source", routeId: "route:/source" };
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn(), getPrefetchRouterState: () => routerState },
+    };
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    Object.assign(location, { pathname: "/elsewhere", href: "http://localhost/elsewhere" });
+    routerState = { pathAndSearch: "/elsewhere", routeId: "route:/elsewhere" };
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+
+    const requestHeaders = (renderMode: string) =>
+      fetch.mock.calls
+        .map(([, init]) => new Headers(init?.headers))
+        .find((headers) => headers.get("x-vinext-rsc-render-mode") === renderMode);
+    const shell = requestHeaders("prefetch-loading-shell");
+    const head = requestHeaders("prefetch-head");
+    expect(shell?.get("next-url")).toBe("/source");
+    expect(head?.get("next-url")).toBe("/source");
+    expect(head?.get("next-router-state-tree")).toBe(shell?.get("next-router-state-tree"));
+    expect(head?.get("next-router-prefetch")).toBeNull();
+  });
+
   it("automatic router.prefetch keeps a head prefetch for navigations and doesn't repeat it", async () => {
     (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
       {

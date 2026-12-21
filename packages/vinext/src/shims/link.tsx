@@ -533,7 +533,7 @@ function prefetchUrl(
         // `metadata-only` request once the route tree has arrived, and only
         // while the shell is wanted: a navigation that would reuse a visited
         // response has its head already.
-        const prefetchHead = () => {
+        const prefetchHead = (shellHeaders: Headers) => {
           if (mode !== "auto" || autoPrefetch.prefetchesHead !== true) return;
           const ownerLeaveCount = owner?.leaveCount;
           void prefetchAppRouteHead({
@@ -558,7 +558,7 @@ function prefetchUrl(
             interceptionContext,
             mountedSlotsHeader,
             onReuse: (entry) => joinOwnedLinkPrefetch(entry.fetchPromise, owner),
-            priority,
+            shellHeaders,
           }).catch(() => {});
         };
 
@@ -626,7 +626,7 @@ function prefetchUrl(
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
           joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner);
-          prefetchHead();
+          prefetchHead(headers);
           return;
         }
         if (autoPrefetch.cacheForNavigation) {
@@ -858,7 +858,7 @@ function prefetchUrl(
             searchAgnosticShell: fetchesDynamicShell,
           },
         );
-        prefetchHead();
+        prefetchHead(headers);
       } else if (HAS_PAGES_ROUTER && window.__NEXT_DATA__) {
         // Pages Router prefetch. When a code-split loader is registered for
         // the target route (prod builds expose them on window via the

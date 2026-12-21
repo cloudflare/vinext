@@ -1491,16 +1491,19 @@ export async function prefetchAppRouteHead(options: {
   mountedSlotsHeader: string | null;
   /** Called with the entry already prefetching or holding the head. */
   onReuse?: (entry: PrefetchCacheEntry) => void;
-  priority: "auto" | "high" | "low";
+  /**
+   * The request headers of the loading shell this head goes with. The head
+   * keeps their request context (the source URL and router state the caller
+   * captured), so both are keyed and rendered from the same source route.
+   */
+  shellHeaders: Headers;
 }): Promise<void> {
   const { fullHref, interceptionContext, mountedSlotsHeader } = options;
-  const headers = createAppPrefetchRequestHeaders({
-    fetchPriority: options.priority,
-    interceptionContext,
-    mountedSlotsHeader,
-    prefetchKind: "full",
-    renderMode: APP_RSC_RENDER_MODE_PREFETCH_HEAD,
-  });
+  const headers = new Headers(options.shellHeaders);
+  // A legacy full prefetch carries no prefetch header.
+  headers.delete(NEXT_ROUTER_PREFETCH_HEADER);
+  headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
+  headers.set(VINEXT_RSC_RENDER_MODE_HEADER, APP_RSC_RENDER_MODE_PREFETCH_HEAD);
   // A cache invalidation while the URL is computed must not let this insert
   // an entry from the generation it voided.
   const destination = toAppPrefetchDestination(fullHref);
@@ -2732,7 +2735,7 @@ const _appRouter: AppRouterInstance = {
           fullHref,
           interceptionContext,
           mountedSlotsHeader,
-          priority: "low",
+          shellHeaders: headers,
         }).catch(() => {});
       };
       // The call-time header snapshot defaults to AUTO/learning semantics.
