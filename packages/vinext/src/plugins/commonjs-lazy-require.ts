@@ -87,9 +87,28 @@ function optionalCallToken(code: string, from: number): number | undefined {
 }
 
 /**
- * The `require` callees of the calls inside a function (its body or its
- * parameters) that {@link isLazyRequireCall} accepts, which run only when the
- * function is called.
+ * The part of `node` that runs only when something calls it, after the module
+ * has loaded: a function, or the initializer of an instance class field
+ * (plain or `accessor`), which runs on each instantiation. A static field's
+ * initializer and a static block run with the class, and a computed key or a
+ * decorator with the class definition, so none of them is lazy.
+ */
+export function lazyScopeOf(node: ESTree.Node): ESTree.Node | null {
+  if (isFunctionNode(node)) return node;
+  if (
+    (node.type === "PropertyDefinition" || node.type === "AccessorProperty") &&
+    !node.static &&
+    node.value
+  ) {
+    return node.value;
+  }
+  return null;
+}
+
+/**
+ * The `require` callees of the calls in a lazy scope ({@link lazyScopeOf}: a
+ * function's body or parameters, an instance field's initializer) that
+ * {@link isLazyRequireCall} accepts, which run only when the scope does.
  */
 export function functionScopedRequireCallees(code: string, id: string): Callee[] {
   if (!mayContainRequireCall(code)) return [];
@@ -97,17 +116,18 @@ export function functionScopedRequireCallees(code: string, id: string): Callee[]
   if (!program) return [];
 
   const callees: Callee[] = [];
-  // The ends of the functions around the node being visited, innermost last:
-  // the walk is pre-order, so a function ending before a node no longer
-  // encloses it.
-  const enclosingFunctionEnds: number[] = [];
+  // The lazy scopes entered around the node being visited, innermost last:
+  // the walk is pre-order, so a scope ending before a node no longer encloses
+  // it. An instance field's key is visited after the field, but before its
+  // initializer starts, so a node is in a scope only within its range.
+  const enclosingLazyScopes: ESTree.Node[] = [];
   walkAstScopes(program, (node, scope) => {
-    while (enclosingFunctionEnds.length > 0 && enclosingFunctionEnds.at(-1)! <= node.start) {
-      enclosingFunctionEnds.pop();
+    while (enclosingLazyScopes.length > 0 && enclosingLazyScopes.at(-1)!.end <= node.start) {
+      enclosingLazyScopes.pop();
     }
     if (
-      enclosingFunctionEnds.length > 0 &&
       node.type === "CallExpression" &&
+      enclosingLazyScopes.some((lazy) => lazy.start <= node.start && node.end <= lazy.end) &&
       isLazyRequireCall(node)
     ) {
       const callee = unwrapExpression(node.callee)!;
@@ -123,13 +143,15 @@ export function functionScopedRequireCallees(code: string, id: string): Callee[]
             : undefined,
       });
     }
-    if (isFunctionNode(node)) enclosingFunctionEnds.push(node.end);
+    const lazy = lazyScopeOf(node);
+    if (lazy) enclosingLazyScopes.push(lazy);
   });
   return callees.sort((a, b) => a.start - b.start);
 }
 
 /**
- * Hides the `require()` calls inside functions from vite-plugin-commonjs,
+ * Hides the `require()` calls inside functions (and instance field
+ * initializers) from vite-plugin-commonjs,
  * which would hoist each one into a top-level import and so evaluate the
  * required module when this module loads. Next.js (webpack and Turbopack)
  * keeps such a call lazy, and so does Rolldown, which bundles the required

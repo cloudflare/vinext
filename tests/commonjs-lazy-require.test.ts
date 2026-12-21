@@ -64,6 +64,27 @@ describe("functionScopedRequireCallees", () => {
     ).toEqual(["optional", "commented"]);
   });
 
+  it("finds requires in instance field initializers, which run on instantiation", () => {
+    const code = [
+      `class Service {`,
+      `  [require("computed-key")] = 1;`,
+      `  @decorate(require("decorator")) field = require("instance");`,
+      `  accessor wrapped = require("accessor");`,
+      `  static shared = require("static");`,
+      `  static { require("static-block"); }`,
+      `  #secret = require("private");`,
+      `}`,
+      `function make() { return class { static shared = require("static-in-function"); }; }`,
+    ].join("\n");
+
+    expect(calledSpecifiers(code, "/app/page.ts")).toEqual([
+      "instance",
+      "accessor",
+      "private",
+      "static-in-function",
+    ]);
+  });
+
   it("skips requires with a non-literal argument, which vite-plugin-commonjs maps", () => {
     expect(
       calledSpecifiers(`function load(name) { return require("./locales/" + name); }`),

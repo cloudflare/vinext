@@ -4,11 +4,9 @@
 import { useEffect } from "react";
 
 export default function Page() {
-  useEffect(() => {
-    if (process.env.NODE_ENV === "development") {
-      innerFunction();
-    }
-  }, []);
+  useEffect(function effectCallback() {
+    innerFunction();
+  });
   return <p id="client">Hello Source Maps</p>;
 }
 

@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
@@ -79,13 +80,22 @@ describe("require() inside a function, in a production build", () => {
     }
   });
 
-  it("keeps the required module out of the client bundle when the call is dead", () => {
+  it("evaluates the required module in the client bundle only when the call runs", () => {
+    // The client page's effect calls the function, as upstream's does, so the
+    // module is in the client bundle; its code must sit in a function the
+    // call runs, never at the top level of a chunk, which runs on load.
     const clientFiles = files.filter(
       (file) => file.startsWith(path.join("dist", "client")) && file.endsWith(".js"),
     );
-    expect(clientFiles.length).toBeGreaterThan(0);
-    for (const file of clientFiles) {
-      expect(fs.readFileSync(path.join(root, file), "utf8"), file).not.toContain("Expected error");
+    const throwing = clientFiles
+      .map((file) => ({ file, code: fs.readFileSync(path.join(root, file), "utf8") }))
+      .filter(({ code }) => code.includes("Expected error"));
+    expect(throwing.length, "the client bundle lost the required module").toBeGreaterThan(0);
+    for (const { file, code } of throwing) {
+      const topLevelThrows = parseProgram(code).body.filter(
+        (statement) => statement.type === "ThrowStatement",
+      );
+      expect(topLevelThrows, `${file} evaluates the module when it loads`).toEqual([]);
     }
   });
 
@@ -97,7 +107,9 @@ describe("require() inside a function, in a production build", () => {
     expect(prerenderedHtml("require-on-call")).toMatch(/<p id="condition">require<\/p>/);
   });
 
-  it("keeps commented, escaped and optional require() calls lazy, on the require condition", () => {
-    expect(prerenderedHtml("require-forms")).toMatch(/<p id="forms">require,require,require<\/p>/);
+  it("keeps commented, escaped, optional and class field require() calls lazy, on the require condition", () => {
+    expect(prerenderedHtml("require-forms")).toMatch(
+      /<p id="forms">require,require,require,require<\/p>/,
+    );
   });
 });

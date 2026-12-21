@@ -22,7 +22,7 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
-import { isLazyRequireCall, requirePlaceholder } from "./commonjs-lazy-require.js";
+import { isLazyRequireCall, lazyScopeOf, requirePlaceholder } from "./commonjs-lazy-require.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
@@ -191,6 +191,13 @@ function collectLiteralRequires(
     } else if (node.type === "ClassExpression" && node.id) {
       scope = createAstScope(parentScope);
       collectBindingNames(node.id, scope.bindings);
+    }
+
+    if (node.type === "PropertyDefinition" || node.type === "AccessorProperty") {
+      // An instance field's initializer runs on instantiation, like a function.
+      const lazy = lazyScopeOf(node);
+      forEachAstChild(node, (child) => visit(child, scope, inFunction || child === lazy));
+      return;
     }
 
     if (node.type === "CallExpression") {

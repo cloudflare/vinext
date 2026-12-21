@@ -160,6 +160,7 @@ describe("vinext:require-condition-resolution", () => {
       `function load() { return require("lazy"); }`,
       `const loadArrow = (value = require("param")) => value;`,
       `function loadOptional() { return require?.("optional"); }`,
+      `class Service { field = require("field"); static shared = require("static"); }`,
     ].join("\n");
 
     const kept = await getTransform(createPlugin(resolve, undefined, undefined, () => true))(
@@ -170,9 +171,12 @@ describe("vinext:require-condition-resolution", () => {
     expect(kept?.code).toContain('require("lazy")');
     expect(kept?.code).toContain('require("param")');
     expect(kept?.code).toContain('require?.("optional")');
+    expect(kept?.code).toContain('require("field")');
+    expect(kept?.code).toContain('require("/app/node_modules/static/index.cjs.vinext-require.js")');
     expect(resolve).not.toHaveBeenCalledWith("lazy", expect.anything(), expect.anything());
     expect(resolve).not.toHaveBeenCalledWith("param", expect.anything(), expect.anything());
     expect(resolve).not.toHaveBeenCalledWith("optional", expect.anything(), expect.anything());
+    expect(resolve).not.toHaveBeenCalledWith("field", expect.anything(), expect.anything());
 
     const rewritten = await getTransform(createPlugin(resolve))(code, "/app/page.ts");
     expect(rewritten?.code).toContain(
