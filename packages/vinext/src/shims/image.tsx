@@ -516,7 +516,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           layout="constrained"
           // Same translation as above — never pass `priority` to the DOM.
           loading={imageLoading}
-          fetchPriority={priorityFetchPriority}
+          // A caller's `fetchPriority` wins, as it does in the other branches
+          // (where `rest` is spread after it) and in Next.js.
+          fetchPriority={rest.fetchPriority ?? priorityFetchPriority}
           sizes={sizes}
           className={className}
           data-nimg="1"

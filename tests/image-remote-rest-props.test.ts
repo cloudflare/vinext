@@ -82,6 +82,32 @@ describe("next/image passthrough attributes (issue #5397)", () => {
     expect(html).toMatch(/style="[^"]*opacity:0\.5/);
   });
 
+  it("remote src forwards a caller's fetchPriority", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "remote",
+        src: "https://example.com/a.png",
+        width: 100,
+        height: 100,
+        fetchPriority: "low",
+      }),
+    );
+    expect(html).toContain('fetchPriority="low"');
+  });
+
+  it("remote src with priority still renders fetchPriority high", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "remote",
+        src: "https://example.com/a.png",
+        width: 100,
+        height: 100,
+        priority: true,
+      }),
+    );
+    expect(html).toContain('fetchPriority="high"');
+  });
+
   it("next/legacy/image remote src with width/height forwards id", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(LegacyImage, {
