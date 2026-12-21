@@ -11,6 +11,8 @@ import {
   commonJsPrependedBlocksEnd,
   EXPORT_FACADE_END,
   EXPORT_FACADE_START,
+  HELPERS_BLOCK_END,
+  HELPERS_BLOCK_START,
 } from "./commonjs-markers.js";
 
 // The word `export`, but not the plugin's `export-runtime-S/E` marker comments.
@@ -364,7 +366,9 @@ function decodeUnicodeEscapes(source: string): string {
  * The exports go at the end of the facade, after the module's code. The
  * descriptor helper they read through is captured on a new first line, before
  * the module's code runs, so the module can't replace it; `map` (the plugin's
- * source map) is shifted down by that line.
+ * source map) is shifted down by that line. The line is marked as a prepended
+ * block, so `commonJsProloguePlugin` moves it after a hashbang or directives
+ * with the plugin's blocks.
  */
 export function addModuleExportsObjectKeys(
   source: string,
@@ -407,7 +411,9 @@ export function addModuleExportsObjectKeys(
   // binding ends in `__`, so none can be named like these helpers.
   const descriptorOf = `${prefix}descriptor`;
   const read = `${prefix}read`;
-  const capture = `const ${descriptorOf} = ({}).constructor.getOwnPropertyDescriptor;\n`;
+  // `commonJsProloguePlugin` moves this line after a hashbang or directives
+  // together with the plugin's own blocks.
+  const capture = `${HELPERS_BLOCK_START} const ${descriptorOf} = ({}).constructor.getOwnPropertyDescriptor; ${HELPERS_BLOCK_END}`;
   const declarations = [
     `function ${read}(key) { const exports = module.exports; const descriptor = exports == null ? undefined : ${descriptorOf}(exports, key); return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined; }`,
     ...names.map((name) => `const ${prefix}${name}__ = ${read}(${JSON.stringify(name)});`),

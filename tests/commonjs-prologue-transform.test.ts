@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
+  addModuleExportsObjectKeys,
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "../packages/vinext/src/plugins/commonjs-esm-facade.js";
@@ -11,7 +12,10 @@ import {
   moveCommonJsPrependedBlocksAfterPrologue,
 } from "../packages/vinext/src/plugins/commonjs-prologue.js";
 
-type CommonJsTransform = (code: string, id: string) => Promise<{ code: string } | null | undefined>;
+type CommonJsTransform = (
+  code: string,
+  id: string,
+) => Promise<{ code: string; map?: unknown } | null | undefined>;
 
 const require = createRequire(path.join(import.meta.dirname, "../packages/vinext/package.json"));
 const FIXTURES_DIR = path.join(import.meta.dirname, "fixtures");
@@ -193,6 +197,42 @@ describe.each(["vite", "optimizer"] as const)(
     });
   },
 );
+
+// A module written `module.exports = { … }` gets vinext's helpers line ahead
+// of the plugin's blocks (as the conversion's wrapper adds it), and that line
+// must move after the prologue with them.
+describe("CommonJS repairs of object-literal exports", () => {
+  async function convertWithObjectKeys(source: string): Promise<string> {
+    const transformed = await transformCommonJs(source, id);
+    if (!transformed) throw new Error("vite-plugin-commonjs left the module unchanged");
+    const withKeys = addModuleExportsObjectKeys(source, transformed, id);
+    expect(withKeys?.code).toMatch(/^\/\* \[vinext:commonjs\] helpers-S \*\//);
+    return runHandler(commonJsProloguePlugin, withKeys!.code);
+  }
+
+  it("keeps a hashbang on the first line", async () => {
+    const output = await convertWithObjectKeys(
+      "#!/usr/bin/env node\nmodule.exports = { foo: 1 };\n",
+    );
+    expect(output).toMatch(/^#!\/usr\/bin\/env node\n\/\* \[vinext:commonjs\] helpers-S/);
+    expect(exportedNames(output)).toContain("foo");
+  });
+
+  it.each([
+    ['"use client";\nmodule.exports = { foo: 1 };\n'],
+    ['"use client"\nmodule.exports = { foo: 1 };\n'],
+  ])("keeps the directive prologue first: %j", async (source) => {
+    const output = await convertWithObjectKeys(source);
+    expect(output).toMatch(/^"use client";\/\* \[vinext:commonjs\] helpers-S/);
+    expect(directives(output)).toEqual(["use client"]);
+    expect(exportedNames(output)).toContain("foo");
+  });
+
+  it("leaves a module that starts with a source-authored helpers line alone", () => {
+    const code = `/* [vinext:commonjs] helpers-S */ sideEffect(); /* [vinext:commonjs] helpers-E */\n"use client";\nexport const a = 1;\n`;
+    expect(moveCommonJsPrependedBlocksAfterPrologue(code)).toBeUndefined();
+  });
+});
 
 // Only the blocks vite-plugin-commonjs generates move: marker-like comments
 // from the module's own source stay where the source put them.
