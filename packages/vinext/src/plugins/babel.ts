@@ -56,8 +56,10 @@ const BABEL_CONFIG_FILES = [
   "babel.config.cjs",
 ] as const;
 
-// Turbopack's rule glob: `*.{js,jsx,ts,tsx,cjs,mjs,mts,cts}`.
-const BABEL_SOURCE_RE = /\.(?:[cm]?[jt]s|[jt]sx)(?:[?#]|$)/;
+// Turbopack's rule glob: `*.{js,jsx,ts,tsx,cjs,mjs,mts,cts}`, on the path
+// before the first `?` or `#` (where `stripViteModuleQuery` cuts), so a query
+// value like `style.css?tag=.js` doesn't make a stylesheet a script.
+const BABEL_SOURCE_RE = /^[^?#]*\.(?:[cm]?[jt]s|[jt]sx)(?:[?#]|$)/;
 
 // `?raw`, `?url` and worker imports load as wrappers Vite generates: leave
 // them to Vite, as vite:json does.

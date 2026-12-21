@@ -289,6 +289,10 @@ describe("project Babel config", () => {
       // ...but ?raw stays the file's own text.
       const raw = await client.transformRequest("/src/target.js?raw");
       expect(raw?.code).toContain("__BABEL_TARGET__");
+      // A query value ending in a script extension doesn't make a stylesheet a
+      // script: the extension is the pathname's, before the query.
+      const css = await client.transformRequest("/src/style.css?tag=.js");
+      expect(css?.code).toContain("rebeccapurple");
     } finally {
       await server.close();
     }
