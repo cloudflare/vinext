@@ -705,6 +705,25 @@ describe("App prerender endpoint helpers", () => {
     expect(missingPatternResponse?.headers.get("cache-control")).toBe("no-store");
     await expect(missingPatternResponse?.text()).resolves.toBe("missing pattern");
     expect(thrownResponse?.status).toBe(500);
+    // A `stack` getter that throws still gets the JSON error envelope.
+    const thrownGetterResponse = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/static-params?pattern=/blog/:slug"),
+      {
+        isPrerenderEnabled: () => true,
+        pathname: "/__vinext/prerender/static-params",
+        staticParamsMap: {
+          "/blog/:slug": () => {
+            throw Object.defineProperty(new Error("boom"), "stack", {
+              get() {
+                throw new Error("getter failed");
+              },
+            });
+          },
+        },
+      },
+    );
+    expect(thrownGetterResponse?.status).toBe(500);
+    await expect(thrownGetterResponse?.json()).resolves.toEqual({ error: "Error: boom" });
     // The stack goes along, so the build prints it as `next build` does.
     await expect(thrownResponse?.json()).resolves.toEqual({
       error: "Error: boom",

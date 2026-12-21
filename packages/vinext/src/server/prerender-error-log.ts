@@ -84,13 +84,26 @@ export function prerenderEndpointErrorBody(
   error: unknown,
   page?: string,
 ): PrerenderEndpointErrorBody {
-  const stack =
-    typeof error === "object" && error !== null ? Reflect.get(error, "stack") : undefined;
   return {
     error: String(error),
-    ...(typeof stack === "string" && stack.length > 0 ? { stack } : {}),
+    ...readStack(error),
     ...(page ? { page } : {}),
   };
+}
+
+/**
+ * The thrown value's stack, when it has one. A user's `stack` getter can
+ * throw; the endpoint still answers with the error's text then.
+ */
+function readStack(error: unknown): { stack?: string } {
+  if (typeof error !== "object" || error === null) return {};
+  let stack: unknown;
+  try {
+    stack = Reflect.get(error, "stack");
+  } catch {
+    return {};
+  }
+  return typeof stack === "string" && stack.length > 0 ? { stack } : {};
 }
 
 /**

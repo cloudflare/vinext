@@ -2405,6 +2405,8 @@ importers:
 
   tests/fixtures/pages-isr-query-context: {}
 
+  tests/fixtures/pages-prerender-error-output: {}
+
   tests/fixtures/pages-prerender-node-serve: {}
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}

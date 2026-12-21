@@ -123,3 +123,14 @@ it("prints Next.js's page-data line when a metadata route's generateStaticParams
     "Failed to collect page data for /[slug]/icon",
   ]);
 }, 120_000);
+
+// A Pages-only build answers getStaticPaths from the Node production server's
+// own prerender endpoint, which must send the stack too.
+it("prints a Pages-only build's getStaticPaths error with its stack", async () => {
+  const output = await buildFailingFixture("pages-prerender-error-output");
+  expectLinesInOrder(output, [
+    "Error: boom from getStaticPaths",
+    STACK_FRAME,
+    "Failed to collect page data for /paths/[slug]",
+  ]);
+}, 120_000);
