@@ -249,7 +249,29 @@ cleanup_on_error() {
     echo "=== vinext e2e deploy debug ==="
     if [ -f "${BUILD_LOG}" ]; then
       local build_log_tail
-      build_log_tail="$(tail -80 "${BUILD_LOG}" 2>/dev/null || true)"
+      # Since Vite 8.4.2 the CLI prints a failed build as `error during build:`
+      # followed by the error with every line indented by two spaces (blank
+      # lines included) and coloured red. Next.js tests assert multi-line build
+      # errors as unindented substrings of cliOutput, so surface that block
+      # without the CLI's indentation and colour codes. Everything else, and
+      # the persisted raw log, stays as it is.
+      build_log_tail="$(tail -80 "${BUILD_LOG}" 2>/dev/null | awk -v esc="$(printf '\033')" '
+        {
+          plain = $0
+          gsub(esc "\\[[0-9;]*m", "", plain)
+          if (in_block && substr(plain, 1, 2) == "  ") {
+            print substr(plain, 3)
+            next
+          }
+          in_block = 0
+          if (plain ~ /^error during build:/) {
+            in_block = 1
+            print plain
+            next
+          }
+          print
+        }
+      ' || true)"
       echo "--- last 80 lines of ${BUILD_LOG} ---"
       printf '%s\n' "${build_log_tail}"
       echo "--- end ${BUILD_LOG} (persisted to ${DEBUG_RUN_DIR}/${BUILD_LOG}) ---"
