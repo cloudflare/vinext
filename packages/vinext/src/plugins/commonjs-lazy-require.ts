@@ -19,7 +19,8 @@ import { mayContainRequireCall } from "./commonjs-syntax.js";
 const PLACEHOLDER_PREFIX = "__vn";
 const PLACEHOLDER_COUNT = 36 ** 3;
 
-type Range = { start: number; end: number };
+// A `require` callee, and for an optional call the offset of its `?.`.
+type Callee = { start: number; end: number; optionalToken?: number };
 
 function parse(code: string, id: string): ESTree.Program | null {
   const lang = scriptParserLanguage(id) ?? "jsx";
@@ -48,20 +49,41 @@ export function requirePlaceholder(code: string): string | null {
 
 /**
  * Whether a call inside a function is one the build leaves to Rolldown: a
- * call of `require` (plain, parenthesized, with comments or with unicode
- * escapes) whose first argument is a literal string. Rolldown bundles such a
- * call behind an initializer the call runs. An optional call
- * (`require?.("x")`) is left out, as Rolldown keeps it a runtime call that
- * fails without a global `require`; so is a non-literal argument, which
- * vite-plugin-commonjs maps to the files it may load and Rolldown can't.
+ * call of `require` (plain, parenthesized, optional, with comments or with
+ * unicode escapes) whose first argument is a literal string. Rolldown bundles
+ * such a call behind an initializer the call runs, as webpack does. A
+ * non-literal argument is left out: vite-plugin-commonjs maps it to the files
+ * it may load, and Rolldown can't.
  */
 export function isLazyRequireCall(node: ESTree.CallExpression): boolean {
   return (
-    !node.optional &&
     node.arguments.length > 0 &&
     isIdentifierNamed(unwrapExpression(node.callee), "require") &&
     staticStringValue(unwrapExpression(node.arguments[0])) !== null
   );
+}
+
+// The offset of the `?.` that follows a callee ending at `from`, through
+// closing parentheses, whitespace and comments.
+function optionalCallToken(code: string, from: number): number | undefined {
+  let index = from;
+  while (index < code.length) {
+    if (code.startsWith("?.", index)) return index;
+    if (code.startsWith("/*", index)) {
+      const end = code.indexOf("*/", index + 2);
+      if (end === -1) return undefined;
+      index = end + 2;
+    } else if (code.startsWith("//", index)) {
+      const end = code.indexOf("\n", index + 2);
+      if (end === -1) return undefined;
+      index = end + 1;
+    } else if (/[\s)]/.test(code[index]!)) {
+      index++;
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -69,17 +91,21 @@ export function isLazyRequireCall(node: ESTree.CallExpression): boolean {
  * parameters) that {@link isLazyRequireCall} accepts, which run only when the
  * function is called.
  */
-export function functionScopedRequireCallees(code: string, id: string): Range[] {
+export function functionScopedRequireCallees(code: string, id: string): Callee[] {
   if (!mayContainRequireCall(code)) return [];
   const program = parse(code, id);
   if (!program) return [];
 
-  const callees: Range[] = [];
+  const callees: Callee[] = [];
   function visit(node: ESTree.Node, inFunction: boolean): void {
     const nested = inFunction || isFunctionNode(node);
     if (nested && node.type === "CallExpression" && isLazyRequireCall(node)) {
       const callee = unwrapExpression(node.callee)!;
-      callees.push({ start: callee.start, end: callee.end });
+      callees.push({
+        start: callee.start,
+        end: callee.end,
+        optionalToken: node.optional ? optionalCallToken(code, callee.end) : undefined,
+      });
     }
     forEachAstChild(node, (child) => visit(child, nested));
   }
@@ -112,11 +138,19 @@ export function hideFunctionScopedRequires(
 
   let hidden = "";
   let last = 0;
-  for (const { start, end } of callees) {
+  for (const { start, end, optionalToken } of callees) {
     // A callee spelled with unicode escapes is longer than the placeholder:
     // pad it with `_`, and restore the padding as spaces before the call.
     hidden += code.slice(last, start) + placeholder.padEnd(end - start, "_");
     last = end;
+    if (optionalToken !== undefined) {
+      // `require?.("x")` becomes `require  ("x")`: Rolldown keeps an optional
+      // call a runtime call, which fails without a global `require`, and
+      // bundles a plain one. In the bundle `require` is always defined, as
+      // `__webpack_require__` is in webpack's output of the optional call.
+      hidden += code.slice(last, optionalToken) + "  ";
+      last = optionalToken + 2;
+    }
   }
   hidden += code.slice(last);
   const hiddenCallee = new RegExp(`${placeholder}(_*)`, "g");

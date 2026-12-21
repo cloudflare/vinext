@@ -246,8 +246,7 @@ export function createRequireConditionResolutionPlugin(
   defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
   // Modules whose `require()` calls inside functions the CommonJS transform
   // leaves to the bundler (see `hideFunctionScopedRequires`), which resolves
-  // them under the `require` conditions itself. Optional calls aren't left
-  // to it, and are still pre-resolved.
+  // them under the `require` conditions itself.
   leavesFunctionScopedRequires: (id: string, environment: Environment) => boolean = () => false,
 ): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`

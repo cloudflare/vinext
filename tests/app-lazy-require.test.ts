@@ -97,9 +97,7 @@ describe("require() inside a function, in a production build", () => {
     expect(prerenderedHtml("require-on-call")).toMatch(/<p id="condition">require<\/p>/);
   });
 
-  it("keeps commented and escaped require() calls lazy, and every form on the require condition", () => {
-    // Commented and unicode-escaped calls stay lazy like plain ones; an
-    // optional call is still hoisted, but keeps the `require` condition.
+  it("keeps commented, escaped and optional require() calls lazy, on the require condition", () => {
     expect(prerenderedHtml("require-forms")).toMatch(/<p id="forms">require,require,require<\/p>/);
   });
 });

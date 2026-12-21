@@ -15,7 +15,7 @@ const ESCAPED_REQUIRE = `req${"\\"}u0075ire`;
 function calledSpecifiers(code: string, id = "/app/page.js"): string[] {
   return functionScopedRequireCallees(code, id).map(({ end }) => {
     const rest = code.slice(end);
-    return /^(?:[\s)]|\/\*.*?\*\/)*\(\s*["'`]([^"'`]*)/.exec(rest)?.[1] ?? "";
+    return /^(?:[\s)]|\/\*.*?\*\/|\?\.)*\(\s*["'`]([^"'`]*)/.exec(rest)?.[1] ?? "";
   });
 }
 
@@ -56,8 +56,12 @@ describe("functionScopedRequireCallees", () => {
     ).toEqual(["escaped"]);
   });
 
-  it("skips optional calls, which Rolldown keeps as runtime calls", () => {
-    expect(calledSpecifiers(`function load() { return require?.("optional"); }`)).toEqual([]);
+  it("finds optional calls, which webpack also bundles lazily", () => {
+    expect(
+      calledSpecifiers(
+        `function load() { return require?.("optional") ?? (require) /* c */ ?.("commented"); }`,
+      ),
+    ).toEqual(["optional", "commented"]);
   });
 
   it("skips requires with a non-literal argument, which vite-plugin-commonjs maps", () => {
@@ -102,6 +106,19 @@ describe("hideFunctionScopedRequires", () => {
     expect(hidden!.code).not.toContain(ESCAPED_REQUIRE);
     expect(hidden!.restore(hidden!.code)).toBe(
       `function load() { return (require${" ".repeat(ESCAPED_REQUIRE.length - 7)})("lazy"); }`,
+    );
+  });
+
+  it("hides an optional call as a plain call of the same length", () => {
+    const code = `function load() { return require?.("a") ?? (require) /* ?. */ ?.("b"); }`;
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+
+    expect(hidden).not.toBeNull();
+    expect(hidden!.code).toHaveLength(code.length);
+    expect(hidden!.code).not.toMatch(/\brequire\b/);
+    // Rolldown bundles a plain call, but keeps an optional one a runtime call.
+    expect(hidden!.restore(hidden!.code)).toBe(
+      `function load() { return require  ("a") ?? (require) /* ?. */   ("b"); }`,
     );
   });
 
