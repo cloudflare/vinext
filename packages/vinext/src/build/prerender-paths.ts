@@ -29,6 +29,7 @@ import {
 } from "./report.js";
 import { classifyAppPageRouteStaticEligibility } from "./app-page-static-eligibility.js";
 import {
+  assertRootParamsProvided,
   buildUrlFromParams,
   localizePagesPath,
   layoutOnlyParamSets,
@@ -1009,6 +1010,13 @@ async function collectAppPaths(options: {
       const generateStaticParams = staticParamsMap[route.pattern];
       if (typeof generateStaticParams !== "function") continue;
 
+      const partialPrerender = options.cacheComponents && !isRouteHandler;
+      // Under partial prerendering, the route's composed sets (none when no
+      // segment has generateStaticParams) must give its root params a value
+      // before anything else checks them, as in Next.js's validateParams.
+      const checkRootParams = (sets: readonly Record<string, string | string[]>[]): void => {
+        if (partialPrerender && options.baseUrl) assertRootParamsProvided(route, sets);
+      };
       const parentParamSets = await resolveParentParams(route, staticParamsMap);
       let paramSets: Record<string, string | string[]>[] | null;
 
@@ -1019,6 +1027,7 @@ async function collectAppPaths(options: {
           if (childResults === null) {
             // The route's own segments have no generateStaticParams, so its
             // layouts' params stand alone.
+            checkRootParams(parentParamSets);
             paramSets = layoutOnlyParamSets(route, parentParamSets);
             break;
           }
@@ -1033,18 +1042,15 @@ async function collectAppPaths(options: {
           }
         }
         if (paramSets !== null) {
-          paramSets = routeStaticParamSets(route, paramSets, {
-            partialPrerender: options.cacheComponents && !isRouteHandler,
-          });
+          checkRootParams(paramSets);
+          paramSets = routeStaticParamSets(route, paramSets, { partialPrerender });
         }
       } else {
         const results = await generateStaticParams({ params: {} });
+        const resultSets = Array.isArray(results) ? results : [];
+        checkRootParams(resultSets);
         paramSets =
-          results === null
-            ? null
-            : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
-                partialPrerender: options.cacheComponents && !isRouteHandler,
-              });
+          results === null ? null : routeStaticParamSets(route, resultSets, { partialPrerender });
       }
 
       if (!paramSets?.length) {

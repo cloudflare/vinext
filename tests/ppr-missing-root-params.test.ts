@@ -1,0 +1,82 @@
+/**
+ * Ported from Next.js: test/e2e/app-dir/ppr-missing-root-params/ppr-missing-root-params.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/ppr-missing-root-params/ppr-missing-root-params.test.ts
+ *
+ * With cacheComponents, `next build` fails when an App page under a dynamic
+ * root layout provides no value for a root param through generateStaticParams
+ * (validateParams in packages/next/src/build/static-paths/app.ts).
+ */
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
+import { expect, it } from "vite-plus/test";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
+const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
+
+async function build(
+  fixture: string,
+  filter?: (src: string) => boolean,
+): Promise<{ ok: boolean; output: string }> {
+  const root = await createIsolatedFixture(
+    path.resolve(import.meta.dirname, "fixtures", fixture),
+    `vinext-${fixture}-`,
+    filter,
+    NODE_MODULES_DIR,
+  );
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, "build"], {
+      cwd: root,
+      env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
+      timeout: 90_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return { ok: true, output: stdout + stderr };
+  } catch (error) {
+    const e = error as { stdout?: string; stderr?: string };
+    return { ok: false, output: `${e.stdout ?? ""}${e.stderr ?? ""}` };
+  } finally {
+    removeIsolatedFixtureSync(root);
+  }
+}
+
+it.each([
+  {
+    name: "single",
+    message:
+      "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang], please provide at least one value.",
+  },
+  {
+    name: "multiple",
+    message:
+      "Error: Required root params (lang, region) were not provided in generateStaticParams for /[lang]/[region], please provide at least one value for each.",
+  },
+  {
+    name: "nested",
+    message:
+      "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang]/blog/[slug], please provide at least one value.",
+  },
+])(
+  "ppr-missing-root-params ($name) should result in a build error",
+  async ({ name, message }) => {
+    const result = await build(`app-ppr-missing-root-params-${name}`);
+    expect(result.ok, result.output.slice(-4000)).toBe(false);
+    expect(result.output).toContain(message);
+  },
+  120_000,
+);
+
+// Next.js checks root params only for a route with partial prerendering
+// (build/static-paths/app.ts validateParams), so the same app without
+// cacheComponents builds. The Cache Components app that provides its root
+// params is covered by tests/app-ppr-fallback-shell-prerender.test.ts.
+it("builds the same app without cacheComponents", async () => {
+  const result = await build(
+    "app-ppr-missing-root-params-single",
+    (src) => path.basename(src) !== "next.config.js",
+  );
+  expect(result.ok, result.output.slice(-4000)).toBe(true);
+  expect(result.output).not.toContain("root param");
+}, 120_000);

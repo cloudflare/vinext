@@ -24,6 +24,7 @@ import {
   extractRscPayloadFromPrerenderedHtml,
   resolveParentParams,
   routeStaticParamSets,
+  assertRootParamsProvided,
   writePrerenderIndex,
   type PrerenderRouteResult,
   type StaticParamsMap,
@@ -3061,6 +3062,41 @@ describe("routeStaticParamSets", () => {
   it("rejects a set whose value does not fit its segment", () => {
     expect(() => routeStaticParamSets({ pattern: "/:id" }, [{ id: 1 }])).toThrow(
       "A required parameter (id) was not provided as a string received number in generateStaticParams for /[id]",
+    );
+  });
+});
+
+describe("assertRootParamsProvided", () => {
+  // Ported from Next.js build/static-paths/app.ts: generateAllParamCombinations
+  // drops each set missing a root param, then validateParams throws when none
+  // is left. A route without root params is never checked.
+  it("passes when one set gives every root param a value", () => {
+    const route = { pattern: "/:lang/:region/:slug", rootParamNames: ["lang", "region"] };
+    expect(() =>
+      assertRootParamsProvided(route, [{ slug: "a" }, { lang: "en", region: "us" }]),
+    ).not.toThrow();
+    expect(() =>
+      assertRootParamsProvided({ pattern: "/:slug", rootParamNames: [] }, []),
+    ).not.toThrow();
+    expect(() => assertRootParamsProvided({ pattern: "/:slug" }, [])).not.toThrow();
+  });
+
+  it("throws Next.js's messages when no set gives every root param a value", () => {
+    expect(() =>
+      assertRootParamsProvided({ pattern: "/:lang/blog/:slug", rootParamNames: ["lang"] }, [
+        { slug: "a" },
+        { lang: undefined, slug: "b" },
+      ]),
+    ).toThrow(
+      "A required root parameter (lang) was not provided in generateStaticParams for /[lang]/blog/[slug], please provide at least one value.",
+    );
+    expect(() =>
+      assertRootParamsProvided({ pattern: "/:lang/:region", rootParamNames: ["lang", "region"] }, [
+        { lang: "en" },
+        { region: "us" },
+      ]),
+    ).toThrow(
+      "Required root params (lang, region) were not provided in generateStaticParams for /[lang]/[region], please provide at least one value for each.",
     );
   });
 });

@@ -1585,6 +1585,12 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-ppr-missing-root-params-multiple: {}
+
+  tests/fixtures/app-ppr-missing-root-params-nested: {}
+
+  tests/fixtures/app-ppr-missing-root-params-single: {}
+
   tests/fixtures/app-proxy-headers-live-view: {}
 
   tests/fixtures/app-public-basepath: {}
