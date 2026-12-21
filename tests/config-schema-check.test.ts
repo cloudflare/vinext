@@ -10,7 +10,7 @@ const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
 
-async function buildOutput(fixture: string): Promise<string> {
+async function buildOutput(fixture: string, command = "build"): Promise<string> {
   const root = await createIsolatedFixture(
     path.resolve(import.meta.dirname, "fixtures", fixture),
     `vinext-${fixture}-`,
@@ -18,7 +18,7 @@ async function buildOutput(fixture: string): Promise<string> {
     NODE_MODULES_DIR,
   );
   try {
-    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, "build"], {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, command], {
       cwd: root,
       env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
       timeout: 90_000,
@@ -50,5 +50,15 @@ describe("next.config.js schema validating - invalid config", () => {
     expect(output).toContain(
       "See more info here: https://nextjs.org/docs/messages/invalid-next-config",
     );
+  }, 120_000);
+
+  // Not from the Next.js test: `next typegen` loads the config with
+  // loadConfig's default `silent: true` (packages/next/src/cli/next-typegen.ts),
+  // so it doesn't validate it.
+  it("does not warn from typegen", async () => {
+    const output = await buildOutput("config-schema-check-invalid", "typegen");
+
+    expect(output).toContain("Generated route types");
+    expect(output).not.toContain("Invalid next.config.js options detected");
   }, 120_000);
 });
