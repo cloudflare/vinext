@@ -87,11 +87,12 @@ async function runWithPrerenderWorkUnitOwner(
       resolve(failedWith);
     };
   });
-  // Fills whose timeout is armed and that haven't settled yet.
-  const pendingFills = new Set<Promise<void>>();
-  const trackPrerenderFill = (settled: Promise<void>) => {
-    pendingFills.add(settled);
-    void settled.then(() => pendingFills.delete(settled));
+  // `"use cache"` calls that can time out and haven't settled yet, from the
+  // start of their lookup.
+  const pendingReads = new Set<Promise<void>>();
+  const trackPrerenderCacheRead = (settled: Promise<void>) => {
+    pendingReads.add(settled);
+    void settled.then(() => pendingReads.delete(settled));
   };
   const render = workUnitAsyncStorage.run(
     {
@@ -100,7 +101,7 @@ async function runWithPrerenderWorkUnitOwner(
       route,
       signalPrerenderBailout: signalBailout,
       signalPrerenderError: signalError,
-      trackPrerenderFill,
+      trackPrerenderCacheRead,
     },
     fn,
   );
@@ -112,11 +113,19 @@ async function runWithPrerenderWorkUnitOwner(
     ]);
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
-      // accepts a prerender, wait for the fills still running, such as one the
-      // page started without awaiting it: one that times out fails the page.
-      // Each settles by its timeout at the latest.
-      while (pendingFills.size > 0 && !failedWith) {
-        await Promise.race([Promise.all(pendingFills), failure]);
+      // accepts a prerender, wait for the cache calls still running, such as
+      // one the page started without awaiting it, even while its lookup runs:
+      // one whose fill times out fails the page. Each fill settles by its
+      // timeout at the latest. Like `cacheReady()`, which waits a task once no
+      // read is pending, a call started by the work a settled one resumes still
+      // counts.
+      while (!failedWith) {
+        if (pendingReads.size > 0) {
+          await Promise.race([Promise.all(pendingReads), failure]);
+          continue;
+        }
+        await Promise.race([new Promise<void>((resolve) => setTimeout(resolve, 0)), failure]);
+        if (pendingReads.size === 0) break;
       }
       if (!failedWith) return result.response;
       const response = result.response;

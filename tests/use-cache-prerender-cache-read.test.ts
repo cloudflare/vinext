@@ -1,0 +1,125 @@
+// A prerender waits for a `"use cache"` call the page didn't await from the
+// start of its lookup, not only once its fill arms the timeout, like Next.js's
+// `cacheSignal.beginRead()` before `cacheHandler.get()` and the task
+// `cacheSignal.cacheReady()` waits once no read is pending
+// (packages/next/src/server/use-cache/use-cache-wrapper.ts,
+// packages/next/src/server/app-render/cache-signal.ts). So a fill that hangs
+// past `useCacheTimeout` fails the page even when the page settled while the
+// call's lookup was still running.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const ENV_KEYS = ["VINEXT_PRERENDER", "__VINEXT_USE_CACHE_TIMEOUT"] as const;
+
+describe("prerender cache reads", () => {
+  const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
+
+  beforeEach(() => {
+    vi.resetModules();
+    for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+    process.env.VINEXT_PRERENDER = "1";
+    // Seconds; a prerender clamps it to 90% of the 60s page timeout.
+    process.env.__VINEXT_USE_CACHE_TIMEOUT = "0.3";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    vi.restoreAllMocks();
+  });
+
+  async function setUp(lookupDelayMs: number) {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+
+    class SlowLookupHandler extends MemoryCacheHandler {
+      override async get(key: string, ctx?: Record<string, unknown>) {
+        await new Promise((resolve) => setTimeout(resolve, lookupDelayMs));
+        return super.get(key, ctx);
+      }
+    }
+    setCacheHandler(new SlowLookupHandler());
+
+    // Load the RSC codec the runtime imports on first use, as an earlier page
+    // of the build has.
+    const warmUp = registerCachedFunction(
+      async () => "warm",
+      "test:prerender-cache-read-warm-up",
+      "remote",
+    );
+    await warmUp();
+
+    // A fill that never settles, so it runs past the timeout.
+    const hanging = registerCachedFunction(
+      async () => {
+        await new Promise<void>(() => {});
+        return "data";
+      },
+      "test:prerender-cache-read-hanging",
+      "remote",
+    );
+
+    const prerender = (render: () => Response) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runWithPrerenderWorkUnit(async () => render(), {
+          cacheComponents: true,
+          route: "/page",
+        }),
+      );
+    return { hanging, prerender };
+  }
+
+  it("fails the page when it settled while a detached call's lookup still ran", async () => {
+    const { hanging, prerender } = await setUp(100);
+
+    const response = await prerender(() => {
+      void hanging().catch(() => {});
+      return new Response("rendered");
+    });
+
+    expect(response.status).toBe(500);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('Route "/page": A `"use cache"` function took too long'),
+      }),
+    );
+  });
+
+  it("fails the page when a detached call starts a task after the page settled", async () => {
+    const { hanging, prerender } = await setUp(0);
+
+    const response = await prerender(() => {
+      setTimeout(() => void hanging().catch(() => {}), 0);
+      return new Response("rendered");
+    });
+
+    expect(response.status).toBe(500);
+  });
+
+  it("accepts the page once its detached call settles", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { prerender } = await setUp(100);
+    const settles = registerCachedFunction(
+      async () => "data",
+      "test:prerender-cache-read-settles",
+      "remote",
+    );
+
+    const response = await prerender(() => {
+      void settles();
+      return new Response("rendered");
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("rendered");
+  });
+});

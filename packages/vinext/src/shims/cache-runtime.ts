@@ -135,7 +135,7 @@ const MIN_PREFETCHABLE_STALE = 30;
 function excludeUnprefetchableEntry<T>(stale: number | undefined, value: T): T | Promise<T> {
   if (!isUnprefetchableInRender(stale)) return value;
   markDynamicUsage();
-  return createPprFallbackShellSuspensePromise<T>('dynamic "use cache"') ?? value;
+  return suspendInPprFallbackShell<T>('dynamic "use cache"') ?? value;
 }
 
 function isUnprefetchableInRender(stale: number | undefined): boolean {
@@ -195,7 +195,7 @@ async function excludeUnprefetchableRejection<R>(
   } catch (error) {
     if (rejectedLife && isUnprefetchableInRender(rejectedLife.stale)) {
       markDynamicUsage();
-      const suspended = createPprFallbackShellSuspensePromise<R>('dynamic "use cache"');
+      const suspended = suspendInPprFallbackShell<R>('dynamic "use cache"');
       if (suspended) return suspended;
     }
     throw error;
@@ -336,6 +336,11 @@ type UseCacheFillTimeoutCall = {
   record: (error: Error) => void;
   /** Keeps the owning prerender open until the armed fill settles. */
   track?: (settled: Promise<void>) => void;
+  /**
+   * Ends the call's read of the owning prerender, once its lookup opened it
+   * (`beginPrerenderCacheRead`).
+   */
+  endRead?: () => void;
   /** Set once the call's fill arms it: a nested fill doesn't arm it again. */
   armed: boolean;
 };
@@ -382,7 +387,7 @@ function prepareUseCacheFillTimeout(
       kind = "prerender";
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
-      track = workUnit.trackPrerenderFill;
+      track = workUnit.trackPrerenderCacheRead;
       break;
     }
     case "request": {
@@ -435,6 +440,34 @@ function prepareUseCacheFillTimeout(
     error = new UseCacheTimeoutError(route ?? "unknown route");
   }
   return { error, kind, record, track, armed: false };
+}
+
+/**
+ * Opens the call's read of the owning prerender, once its key is built and
+ * before its lookup, like Next.js's `cacheSignal.beginRead()` before
+ * `cacheHandler.get()` (use-cache-wrapper.ts): the prerender waits for the call
+ * from here, not only once its fill arms the timer, so a page that doesn't wait
+ * on the call can't settle while the lookup still runs. The read ends when the
+ * call settles or suspends.
+ */
+function beginPrerenderCacheRead(timeout: UseCacheFillTimeoutCall | undefined): void {
+  if (!timeout?.track || timeout.endRead) return;
+  timeout.track(
+    new Promise<void>((resolve) => {
+      timeout.endRead = resolve;
+    }),
+  );
+}
+
+/**
+ * Like Next.js, which ends the call's cache read before it returns a hanging
+ * promise, a call that suspends in a PPR fallback shell stops holding the
+ * owning prerender open.
+ */
+function suspendInPprFallbackShell<T>(expression: string): Promise<T> | null {
+  const suspended = createPprFallbackShellSuspensePromise<T>(expression);
+  if (suspended) useCacheFillTimeoutStorage.getStore()?.endRead?.();
+  return suspended;
 }
 
 /** Runs a call's lookup and fill with the fill timeout decided at its start. */
@@ -1436,6 +1469,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         keySeed,
         flightArgumentsKey(flightArguments),
       );
+      beginPrerenderCacheRead(fillTimeout);
       let callArgs = (await rsc.decodeReply(restoreFlightReply(flightArguments), {
         temporaryReferences: serverReferences,
       })) as TArgs;
@@ -1667,8 +1701,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             }
             if (rejected && excludesShortStale && isUnprefetchableInRender(cacheControl.stale)) {
               markDynamicUsage();
-              const suspended =
-                createPprFallbackShellSuspensePromise<TResult>('dynamic "use cache"');
+              const suspended = suspendInPprFallbackShell<TResult>('dynamic "use cache"');
               if (suspended) return suspended;
             }
           }
@@ -2103,6 +2136,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // A failed function has already failed the fill (only the first
         // settlement counts); any other failure lets joiners run their own lookup.
         lookup.catch(() => registeredFillLeader?.settle(null));
+        // The call's read of the owning prerender ends when it settles.
+        if (fillTimeout?.track) {
+          const endRead = () => fillTimeout.endRead?.();
+          lookup.then(endRead, endRead);
+        }
         return lookup;
       }, cacheVariant),
     );
