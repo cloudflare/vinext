@@ -1,5 +1,6 @@
 import {
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -55,6 +56,7 @@ export function mergeMiddlewareResponseHeaders(
     if (
       lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
       lowerName === VINEXT_ROUTE_MISS_HEADER ||
+      lowerName === VINEXT_PRERENDER_RESUMED_ROUTE_HEADER ||
       lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER
     ) {
       continue;

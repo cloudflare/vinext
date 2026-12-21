@@ -170,6 +170,8 @@ describe.each(targets)("dynamicParams = false overlap (%s)", (_name, start) => {
         status: "rendered",
       }),
     );
+    // next.config sends a forged resumed-route marker for this path, which
+    // must not move it to a `__vinext_route` key no request reads.
     expect(isrRoutes.find((route) => route.route === "/isr-overlap/:slug")).not.toHaveProperty(
       "resumed",
     );
