@@ -377,21 +377,25 @@ describe("App Worker response stage", () => {
   });
 
   // A Response Store data entry replays the stored props of the build that
-  // wrote it; one from an older protocol is incompatible, not invalid.
-  it("rejects response-stage payloads from the previous protocol as incompatible", async () => {
-    const response = await handleResponseStage(
-      new Request("https://example.com/missing"),
-      undefined,
-      undefined,
-      { ...notFoundStage, protocolVersion: 9 } as unknown as AppWorkerResponseStageProps,
-      async () => new Response("request-stage"),
-      { cache: "shared" },
-    );
+  // wrote it; one from an older protocol is incompatible, not invalid. Version
+  // 14 is the last without the `prefetch-head` render mode.
+  it.each([9, 14])(
+    "rejects response-stage payloads from protocol %i as incompatible",
+    async (protocolVersion) => {
+      const response = await handleResponseStage(
+        new Request("https://example.com/missing"),
+        undefined,
+        undefined,
+        { ...notFoundStage, protocolVersion } as unknown as AppWorkerResponseStageProps,
+        async () => new Response("request-stage"),
+        { cache: "shared" },
+      );
 
-    expect(response.status).toBe(409);
-    expect(stages.ensureInstrumentation).not.toHaveBeenCalled();
-    expect(stages.renderResponse).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(409);
+      expect(stages.ensureInstrumentation).not.toHaveBeenCalled();
+      expect(stages.renderResponse).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { name: "missing", requestOrigin: undefined },
