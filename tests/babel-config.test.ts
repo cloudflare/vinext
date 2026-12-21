@@ -61,6 +61,10 @@ const LINKED_FLOW_ROUTE_FIXTURE = path.resolve(
   import.meta.dirname,
   "fixtures/pages-babel-flow-linked-route",
 );
+const LINKED_FLOW_MIDDLEWARE_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-babel-flow-linked-middleware",
+);
 const buildDirs: string[] = [];
 
 afterAll(() => {
@@ -152,28 +156,67 @@ describe("project Babel config", () => {
     );
   }, 120_000);
 
-  it("checks the route a page symlink links to after it is retargeted in dev", async () => {
-    // pages/index.js links to real/index.js. Retargeted to real/retargeted.js,
-    // it is that file Vite transforms, and vinext reads the exports of.
-    const link = path.join(LINKED_FLOW_FILE_FIXTURE, "pages/index.js");
-    const { server } = await startFixtureServer(LINKED_FLOW_FILE_FIXTURE);
+  /**
+   * Starts a dev server on a fixture, checks that the transform of the file
+   * `link` points at stops with the route-file error, then retargets `link`
+   * to `retarget` and waits for the watcher to report it, as it does (a
+   * `change` or an `add`), before the new target's transform is checked too.
+   * The link is restored afterwards.
+   */
+  async function expectRetargetedLinkChecked(
+    fixture: string,
+    link: string,
+    retarget: string,
+  ): Promise<void> {
+    const linkPath = path.join(fixture, link);
+    const original = fs.readlinkSync(linkPath);
+    const { server } = await startFixtureServer(fixture);
     try {
       const ssr = server.environments.ssr;
-      await expect(ssr.transformRequest("/real/index.js")).rejects.toThrow(
-        /Can't read the exports of real\/index\.js/,
-      );
-      fs.unlinkSync(link);
-      fs.symlinkSync("../real/retargeted.js", link);
-      server.watcher.emit("unlink", link);
-      server.watcher.emit("add", link);
-      await expect(ssr.transformRequest("/real/retargeted.js")).rejects.toThrow(
-        /Can't read the exports of real\/retargeted\.js/,
+      const target = toSlash(path.join(path.dirname(link), original));
+      const retargeted = toSlash(path.join(path.dirname(link), retarget));
+      const routeFileError = (file: string) =>
+        new RegExp(`Can't read the exports of ${file.replace(/[.]/g, "\\.")}:`);
+      await expect(ssr.transformRequest(`/${target}`)).rejects.toThrow(routeFileError(target));
+      const reported = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no watcher event for ${link}`)), 10_000);
+        const onEvent = (file: string) => {
+          if (toSlash(file) !== toSlash(linkPath)) return;
+          clearTimeout(timer);
+          resolve();
+        };
+        server.watcher.on("add", onEvent);
+        server.watcher.on("change", onEvent);
+      });
+      fs.unlinkSync(linkPath);
+      fs.symlinkSync(retarget, linkPath);
+      await reported;
+      await expect(ssr.transformRequest(`/${retargeted}`)).rejects.toThrow(
+        routeFileError(retargeted),
       );
     } finally {
       await server.close();
-      fs.rmSync(link, { force: true });
-      fs.symlinkSync("../real/index.js", link);
+      fs.rmSync(linkPath, { force: true });
+      fs.symlinkSync(original, linkPath);
     }
+  }
+
+  it("checks the route a page symlink links to after it is retargeted in dev", async () => {
+    // pages/index.js links to real/index.js. Retargeted to real/retargeted.js,
+    // it is that file Vite transforms, and vinext reads the exports of.
+    await expectRetargetedLinkChecked(
+      LINKED_FLOW_FILE_FIXTURE,
+      "pages/index.js",
+      "../real/retargeted.js",
+    );
+  }, 60_000);
+
+  it("checks the middleware a symlink links to after it is retargeted in dev", async () => {
+    await expectRetargetedLinkChecked(
+      LINKED_FLOW_MIDDLEWARE_FIXTURE,
+      "middleware.js",
+      "real/retargeted.js",
+    );
   }, 60_000);
 
   /**

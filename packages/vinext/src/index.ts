@@ -2363,7 +2363,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // server checks again when the first TypeScript file or tsconfig appears.
   let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
   let middlewarePath: string | null = null;
-  let canonicalMiddlewarePath: string | null = null;
   let instrumentationPath: string | null = null;
   let instrumentationClientPath: string | null = null;
   let clientInjectModule: string | null = null;
@@ -2745,10 +2744,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     routes: Awaited<ReturnType<typeof pagesRouter>>;
     files: ReadonlySet<string>;
   } | null = null;
-  // A route file's logical path can point at another real file once the
-  // route tree changes in dev (a route symlink retargeted), so the dev
-  // watcher forgets the memoized real paths, and the route identities built
-  // from them, whenever it invalidates the route scans.
+  // A route or middleware file's logical path can point at another real file
+  // once it changes in dev (a symlink retargeted, which the watcher may report
+  // as a change rather than unlink/add), so the dev watcher forgets the
+  // memoized real paths, and the route identities built from them, on any
+  // event for such a file.
   const invalidateRouteFileIdentities = (): void => {
     pageTransformCanonicalPaths.clear();
     babelPageRouteFilesCache = null;
@@ -2764,7 +2764,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // target is outside pages/ or app/.
     isRouteFile: async (file) => {
       const canonicalFile = canonicalizePageTransformPath(file);
-      if (canonicalMiddlewarePath !== null && canonicalMiddlewarePath === canonicalFile) {
+      if (middlewarePath && canonicalizePageTransformPath(middlewarePath) === canonicalFile) {
         return true;
       }
       if (hasPagesDir) {
@@ -3675,7 +3675,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         handler(code, id) {
           if (!middlewarePath) return null;
           const modulePath = stripViteModuleQuery(id);
-          if (canonicalizePageTransformPath(modulePath) !== canonicalMiddlewarePath) return null;
+          if (
+            canonicalizePageTransformPath(modulePath) !==
+            canonicalizePageTransformPath(middlewarePath)
+          ) {
+            return null;
+          }
           validateMiddlewareModuleExports(
             code,
             modulePath,
@@ -4300,7 +4305,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // With resolve.preserveSymlinks the module id stays the logical path,
         // so a realpath memoized before a restart can be stale.
         pageTransformCanonicalPaths.clear();
-        canonicalMiddlewarePath = middlewarePath ? canonicalize(middlewarePath) : null;
         if (middlewarePath) {
           const staticMatcher = extractMiddlewareMatcherConfigValue(middlewarePath);
           if (staticMatcher !== undefined) {
@@ -7893,7 +7897,6 @@ export const loadServerActionClient = ${
 
         function invalidateAppRoutingModules() {
           invalidateAppRouteCache();
-          invalidateRouteFileIdentities();
           invalidateMetadataFileCache();
           invalidateRscEntryModule();
           invalidateRootParamsModule();
@@ -8078,7 +8081,19 @@ export const loadServerActionClient = ${
           server.ws.send({ type: "full-reload" });
         }
 
+        const invalidateRouteFileIdentitiesFor = (filePath: string): void => {
+          const file = toSlash(filePath);
+          if (
+            (middlewarePath !== null && file === middlewarePath) ||
+            (hasPagesDir && file.startsWith(pagesDir) && pageExtensions.test(filePath)) ||
+            (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher))
+          ) {
+            invalidateRouteFileIdentities();
+          }
+        };
+
         server.watcher.on("add", (filePath: string) => {
+          invalidateRouteFileIdentitiesFor(filePath);
           if (typeScriptVersionCheck && isTypeScriptIntentFile(filePath, typeScriptVersionCheck)) {
             const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
             if (typeScriptWarning) {
@@ -8106,7 +8121,6 @@ export const loadServerActionClient = ${
           ) {
             devPageRouteDataKinds.delete(toSlash(filePath));
             invalidateRouteCache(pagesDir);
-            invalidateRouteFileIdentities();
             // Typed links include Pages Router routes.
             if (nextConfig.typedRoutes) regenerateAppRouteTypes();
             routeChanged = true;
@@ -8125,6 +8139,7 @@ export const loadServerActionClient = ${
           }
         });
         server.watcher.on("change", (filePath: string) => {
+          invalidateRouteFileIdentitiesFor(filePath);
           invalidatePagesModuleDependencies(filePath, "update");
           invalidatePagesMiddlewareMatcher(filePath);
           if (
@@ -8153,6 +8168,7 @@ export const loadServerActionClient = ${
           }
         });
         server.watcher.on("unlink", (filePath: string) => {
+          invalidateRouteFileIdentitiesFor(filePath);
           invalidatePagesModuleDependencies(filePath, "delete");
           invalidatePagesMiddlewareMatcher(filePath);
           updatePublicFileRoute(filePath, false);
@@ -8173,7 +8189,6 @@ export const loadServerActionClient = ${
           ) {
             devPageRouteDataKinds.delete(toSlash(filePath));
             invalidateRouteCache(pagesDir);
-            invalidateRouteFileIdentities();
             // Typed links include Pages Router routes.
             if (nextConfig.typedRoutes) regenerateAppRouteTypes();
             routeChanged = true;
