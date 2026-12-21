@@ -98,6 +98,14 @@ it("prints Next.js's prerender-error and page-data lines when the build fails", 
     `Error occurred prerendering page "/page-throws-string". ${PRERENDER_ERROR}`,
     "Error: boom string from page render",
   ]);
+  // A metadata route that throws while it renders gets the same lines, as
+  // Next.js exports it as an App Route.
+  expectLinesInOrder(output, [
+    `Error occurred prerendering page "/metadata-throws/icon". ${PRERENDER_ERROR}`,
+    "Error: boom from metadata route render",
+    STACK_FRAME,
+  ]);
+  expect(countOf(output, 'Error occurred prerendering page "/metadata-throws/icon".')).toBe(1);
   // App Router: the thrown error with its stack, then the page (not the
   // `:param` pattern).
   expectLinesInOrder(output, [

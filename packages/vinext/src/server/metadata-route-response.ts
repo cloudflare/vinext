@@ -62,7 +62,8 @@ import {
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import { buildPageCacheTags } from "./implicit-tags.js";
 import { interceptionMarkerPatternParam, patternToNextRoute } from "../routing/route-pattern.js";
-import { PrerenderPageDataError } from "./prerender-error-log.js";
+import { logPrerenderPageError, PrerenderPageDataError } from "./prerender-error-log.js";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { VINEXT_METADATA_ROUTE_CACHE_HEADER } from "./headers.js";
 import {
@@ -1244,7 +1245,20 @@ export async function handleMetadataRouteRequest(
   // Like a Route Handler response, a metadata route response carries the
   // adapter's build identity, which deploy warm-up checks against the staged
   // version.
-  const response = await renderMetadataRouteRequest(requestOptions);
+  let response: Response | null;
+  try {
+    response = await renderMetadataRouteRequest(requestOptions);
+  } catch (error) {
+    // A metadata route that throws while it prerenders fails the build. Next.js
+    // exports it as an App Route (export/routes/app-route.ts), and exportPage
+    // logs the failure with its prerender-error line, then the error.
+    if (process.env.VINEXT_PRERENDER === "1") {
+      logPrerenderPageError(requestOptions.cleanPathname, error, {
+        staticGenBailout: isStaticGenerationAccessError(error),
+      });
+    }
+    throw error;
+  }
   return response ? applyCdnResponseBuildIdentityHeaders(response) : null;
 }
 
