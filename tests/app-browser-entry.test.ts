@@ -14,7 +14,6 @@ import {
 import { BailoutToCSRError } from "../packages/vinext/src/shims/navigation-errors.js";
 import { applyServerActionResultDecision } from "../packages/vinext/src/server/app-browser-server-action-navigation.js";
 import {
-  createDiscardedServerActionRefreshScheduler,
   createServerActionInitiationSnapshot,
   createServerActionResultFacts,
   normalizeServerActionThrownValue,
@@ -33,6 +32,7 @@ import {
   resolveFetchedHydrationLocation,
 } from "../packages/vinext/src/server/app-browser-hydration.js";
 import { createAppBrowserNavigationController } from "../packages/vinext/src/server/app-browser-navigation-controller.js";
+import { createServerActionQueue } from "../packages/vinext/src/server/app-browser-server-action-queue.js";
 import { shouldRecoverSamePathSearchCommitOnResponseCompletion } from "../packages/vinext/src/server/app-browser-navigation-response.js";
 import {
   peekSettledPrefetchResponseForNavigation,
@@ -1585,28 +1585,169 @@ describe("app browser entry navigation scheduling", () => {
   it("coalesces discarded action refreshes until active navigation settles", () => {
     const queued: Array<() => void> = [];
     const runRefresh = vi.fn();
-    const scheduler = createDiscardedServerActionRefreshScheduler({
+    const queue = createServerActionQueue({
       queueTask(callback) {
         queued.push(callback);
       },
       runRefresh,
     });
 
-    scheduler.markNavigationStart();
-    scheduler.schedule();
-    scheduler.schedule();
+    queue.markNavigationStart();
+    queue.scheduleRefresh();
+    queue.scheduleRefresh();
     expect(runRefresh).not.toHaveBeenCalled();
 
     queued.shift()?.();
     expect(runRefresh).not.toHaveBeenCalled();
 
-    scheduler.markNavigationSettled();
+    queue.markNavigationSettled();
     queued.shift()?.();
     expect(runRefresh).toHaveBeenCalledTimes(1);
 
-    scheduler.schedule();
+    queue.scheduleRefresh();
     queued.shift()?.();
     expect(runRefresh).toHaveBeenCalledTimes(2);
+  });
+
+  // Ported from Next.js' action queue: packages/next/src/client/components/app-router-instance.ts
+  // (dispatchAction, runAction, runRemainingActions).
+  describe("server action queue", () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, reject, resolve };
+    }
+
+    const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    it("runs actions one at a time, in dispatch order", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      const started: string[] = [];
+      const a = deferred<string>();
+      const b = deferred<string>();
+
+      const resultA = queue.run(() => {
+        started.push("a");
+        return a.promise;
+      });
+      const resultB = queue.run(() => {
+        started.push("b");
+        return b.promise;
+      });
+      await flush();
+      expect(started).toEqual(["a"]);
+
+      a.resolve("a-result");
+      await expect(resultA).resolves.toBe("a-result");
+      expect(started).toEqual(["a", "b"]);
+
+      b.resolve("b-result");
+      await expect(resultB).resolves.toBe("b-result");
+    });
+
+    it("starts the next action when the one before it rejects", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      const started: string[] = [];
+      const resultA = queue.run(() => {
+        started.push("a");
+        return Promise.reject(new Error("a failed"));
+      });
+      const resultB = queue.run(() => {
+        started.push("b");
+        return Promise.resolve("b-result");
+      });
+
+      await expect(resultA).rejects.toThrow("a failed");
+      await expect(resultB).resolves.toBe("b-result");
+      expect(started).toEqual(["a", "b"]);
+    });
+
+    it("holds an action dispatched during a navigation until it settles", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      const start = vi.fn(() => Promise.resolve("b-result"));
+
+      queue.markNavigationStart();
+      const result = queue.run(start);
+      await flush();
+      expect(start).not.toHaveBeenCalled();
+
+      queue.markNavigationSettled();
+      expect(start).toHaveBeenCalledTimes(1);
+      await expect(result).resolves.toBe("b-result");
+    });
+
+    it("lets a navigation take the in-flight action's place at the head", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      const a = deferred<string>();
+      const startB = vi.fn(() => Promise.resolve("b-result"));
+
+      const resultA = queue.run(() => a.promise);
+      const resultB = queue.run(startB);
+      queue.markNavigationStart();
+
+      // The discarded action settling mid-navigation doesn't start B: B would
+      // run against the state from before the navigation.
+      a.resolve("a-result");
+      await expect(resultA).resolves.toBe("a-result");
+      expect(startB).not.toHaveBeenCalled();
+
+      queue.markNavigationSettled();
+      expect(startB).toHaveBeenCalledTimes(1);
+      await expect(resultB).resolves.toBe("b-result");
+    });
+
+    it("runs the next action after a navigation even while the discarded one is in flight", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      const a = deferred<string>();
+      const b = deferred<string>();
+      const startC = vi.fn(() => Promise.resolve("c-result"));
+
+      const resultA = queue.run(() => a.promise);
+      const resultB = queue.run(() => b.promise);
+      queue.markNavigationStart();
+      queue.markNavigationSettled();
+      const resultC = queue.run(startC);
+
+      // A was discarded: settling it now must not start C while B is in flight.
+      a.resolve("a-result");
+      await expect(resultA).resolves.toBe("a-result");
+      expect(startC).not.toHaveBeenCalled();
+
+      b.resolve("b-result");
+      await expect(resultB).resolves.toBe("b-result");
+      await expect(resultC).resolves.toBe("c-result");
+    });
+
+    it("defers a discarded action's refresh until the queue drains", async () => {
+      const runRefresh = vi.fn();
+      const queue = createServerActionQueue({ runRefresh });
+      const a = deferred<string>();
+      const b = deferred<string>();
+
+      const resultA = queue.run(() => a.promise);
+      const resultB = queue.run(() => b.promise);
+      queue.markNavigationStart();
+
+      // A revalidated, but the navigation discarded it.
+      a.resolve("revalidated");
+      await resultA;
+      queue.scheduleRefresh();
+      await flush();
+      expect(runRefresh).not.toHaveBeenCalled();
+
+      queue.markNavigationSettled();
+      await flush();
+      expect(runRefresh).not.toHaveBeenCalled();
+
+      b.resolve("b-result");
+      await resultB;
+      await flush();
+      expect(runRefresh).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("does not expose a per-navigation transition override at the controller boundary", () => {

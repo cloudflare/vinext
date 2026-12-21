@@ -1,0 +1,264 @@
+/**
+ * Next.js Compat E2E: actions-discarded-navigation-revert
+ *
+ * Ported from Next.js: test/e2e/app-dir/actions-discarded-navigation-revert/actions-discarded-navigation-revert.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-discarded-navigation-revert/actions-discarded-navigation-revert.test.ts
+ *
+ * Server Actions run one at a time through the router's action queue. A
+ * navigation discards the action in flight and takes its place, and actions
+ * dispatched meanwhile wait until the navigation finishes. The upstream test
+ * withholds responses with `router-act`; here `page.route` holds them, and an
+ * "act(..., 'no-requests')" scope is a window in which no action request may
+ * start.
+ */
+
+import { test, expect, type Page, type Request, type Route } from "@playwright/test";
+import { isAppRouterRscRequestForPath, waitForAppRouterHydration } from "../../helpers";
+
+const BASE = "http://localhost:4174";
+const ORIGIN = "/nextjs-compat/action-queue";
+const DEST = "/nextjs-compat/action-queue/dest";
+// How long a "no-requests" scope waits for a request that must not start.
+const NO_REQUEST_WINDOW_MS = 750;
+
+function isServerActionRequest(request: Request): boolean {
+  return request.method() === "POST" && request.headers()["next-action"] !== undefined;
+}
+
+type HeldRequest = { release(): void };
+
+/**
+ * Holds the next Server Action request, or the next RSC request for the
+ * destination page, until it is released, and records every action request.
+ */
+async function createRequestGate(page: Page) {
+  const actionRequests: Request[] = [];
+  const waiters: Array<{
+    matches(request: Request): boolean;
+    resolve(held: HeldRequest): void;
+  }> = [];
+
+  await page.route(
+    (url) => url.pathname.startsWith(ORIGIN),
+    async (route: Route) => {
+      const request = route.request();
+      if (isServerActionRequest(request)) actionRequests.push(request);
+      const waiterIndex = waiters.findIndex((waiter) => waiter.matches(request));
+      if (waiterIndex === -1) return route.continue();
+      const [waiter] = waiters.splice(waiterIndex, 1);
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      waiter.resolve({ release });
+      await released;
+      return route.continue();
+    },
+  );
+
+  function hold(matches: (request: Request) => boolean): Promise<HeldRequest> {
+    return new Promise((resolve) => waiters.push({ matches, resolve }));
+  }
+
+  return {
+    actionRequests,
+    holdNextAction: () => hold(isServerActionRequest),
+    holdNextNavigation: () =>
+      hold((request) => request.method() === "GET" && isAppRouterRscRequestForPath(request, DEST)),
+  };
+}
+
+type RequestGate = Awaited<ReturnType<typeof createRequestGate>>;
+
+async function openOrigin(page: Page): Promise<{ gate: RequestGate; initialRender: string }> {
+  await page.goto(`${BASE}${ORIGIN}`);
+  await expect(page.locator("#origin")).toHaveText("Origin page");
+  await waitForAppRouterHydration(page);
+  // data-render counts how many times the client received new data for the
+  // layout. Navigations preserve the layout, so it only changes when the
+  // router refreshes.
+  await expect(page.locator("#stamp")).toHaveAttribute("data-render", "0");
+  const initialRender = (await page.locator("#stamp").getAttribute("data-render")) ?? "";
+  return { gate: await createRequestGate(page), initialRender };
+}
+
+async function expectNoNewActionRequest(page: Page, gate: RequestGate, run: () => Promise<void>) {
+  const before = gate.actionRequests.length;
+  await run();
+  await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
+  expect(gate.actionRequests.length, "no action request may start in this scope").toBe(before);
+}
+
+async function expectOnDestination(page: Page) {
+  expect(new URL(page.url()).pathname).toBe(DEST);
+  await expect(page.locator("#dest")).toHaveText("Destination page");
+}
+
+test.describe("Next.js compat: discarded action settling while a navigation is pending (#86151)", () => {
+  // Navigating while a server action is in flight discards that action: its
+  // result is never applied. These tests cover the window where the discarded
+  // action's response arrives while the navigation is still ongoing. The
+  // navigation must not be reverted, and later actions must not run until it
+  // finishes.
+  async function interleave(page: Page, dispatchButton: string) {
+    const { gate, initialRender } = await openOrigin(page);
+
+    // Start server action A. Its request is withheld, so it stays in flight.
+    const heldA = gate.holdNextAction();
+    await page.click(`#${dispatchButton}`);
+    const actionA = await heldA;
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "pending");
+
+    // Start server action B. Actions run one at a time, so B waits for A and
+    // no request is issued yet.
+    await expectNoNewActionRequest(page, gate, async () => {
+      await page.click("#dispatch-b");
+      await expect(page.locator("#status-b")).toHaveAttribute("data-status", "pending");
+    });
+
+    // Navigate before A or B finished. This discards A. The navigation
+    // response is withheld too, so the navigation is still ongoing when A's
+    // response arrives below.
+    const heldNavigation = gate.holdNextNavigation();
+    await page.click("#go-dest");
+    const navigation = await heldNavigation;
+
+    // Deliver A's response mid-navigation (the moment under test), then the
+    // navigation's. Only then may B run.
+    actionA.release();
+    await expect(page.locator("#status-a")).not.toHaveAttribute("data-status", "pending");
+    expect(gate.actionRequests).toHaveLength(1);
+    navigation.release();
+
+    // B completing means all three operations have settled.
+    await expect(page.locator("#status-b")).toHaveAttribute("data-status", "b-result");
+
+    // If B ran too early, it saw the pre-navigation page. Running one more
+    // action makes that visible: the URL would flip back to the origin here.
+    await page.click("#dispatch-c");
+    await expect(page.locator("#status-c")).toHaveAttribute("data-status", "c-result");
+
+    await expectOnDestination(page);
+    return { initialRender };
+  }
+
+  test("keeps the navigation when the discarded action resolves", async ({ page }) => {
+    const { initialRender } = await interleave(page, "dispatch-resolve");
+
+    // The discarded action didn't revalidate anything, so there must be no
+    // refresh.
+    await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
+    await expect(page.locator("#stamp")).toHaveAttribute("data-render", initialRender);
+  });
+
+  // Same scenario, but the discarded action fails.
+  test("keeps the navigation when the discarded action rejects", async ({ page }) => {
+    const { initialRender } = await interleave(page, "dispatch-reject");
+
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "rejected");
+    await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
+    await expect(page.locator("#stamp")).toHaveAttribute("data-render", initialRender);
+  });
+
+  // An action can also be dispatched while the navigation is ongoing. It must
+  // run once the navigation finishes.
+  test("runs an action dispatched during the navigation once it finishes", async ({ page }) => {
+    const { gate } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-resolve");
+    const actionA = await heldA;
+
+    // Navigate before A finished. This discards A. The navigation response is
+    // withheld, so the navigation is still ongoing when B is dispatched.
+    const heldNavigation = gate.holdNextNavigation();
+    await page.click("#go-dest");
+    const navigation = await heldNavigation;
+
+    // Dispatch server action B while the navigation is ongoing. It must wait
+    // for the navigation, so no request is issued yet.
+    await expectNoNewActionRequest(page, gate, async () => {
+      await page.click("#dispatch-b");
+      await expect(page.locator("#status-b")).toHaveAttribute("data-status", "pending");
+    });
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "a-result");
+    expect(gate.actionRequests).toHaveLength(1);
+    navigation.release();
+
+    // B ran once the withheld responses were delivered.
+    await expect(page.locator("#status-b")).toHaveAttribute("data-status", "b-result");
+    await expectOnDestination(page);
+  });
+
+  // An action queued behind the navigation runs after it, and the state it
+  // produces must also render: B revalidates here, so its settlement must
+  // repaint the layout stamp without any further interaction.
+  test("renders the state produced by an action that settles after the navigation", async ({
+    page,
+  }) => {
+    const { gate, initialRender } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-resolve");
+    const actionA = await heldA;
+
+    // Start server action B, which revalidates. It queues behind A.
+    await expectNoNewActionRequest(page, gate, async () => {
+      await page.click("#dispatch-b-revalidate");
+      await expect(page.locator("#status-b")).toHaveAttribute("data-status", "pending");
+    });
+
+    // Navigate before A or B finished. This discards A.
+    const heldNavigation = gate.holdNextNavigation();
+    await page.click("#go-dest");
+    const navigation = await heldNavigation;
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "a-result");
+    navigation.release();
+
+    // B ran after the navigation and returned its result.
+    await expect(page.locator("#status-b")).toHaveAttribute("data-status", "revalidated");
+
+    // B revalidated, so the layout stamp it produced must render.
+    await expect(page.locator("#stamp")).not.toHaveAttribute("data-render", initialRender);
+    await expectOnDestination(page);
+  });
+
+  test("defers the refresh from a discarded revalidating action until the queue drains", async ({
+    page,
+  }) => {
+    const { initialRender } = await interleave(page, "dispatch-revalidate");
+
+    // The discarded action revalidated, so a refresh must still happen, after
+    // everything else and without undoing the navigation.
+    await expect(page.locator("#stamp")).not.toHaveAttribute("data-render", initialRender);
+    await expectOnDestination(page);
+  });
+});
+
+test.describe("Server Action queue", () => {
+  // Not in the upstream suite, which only queues actions behind one a
+  // navigation discards: without a navigation, B starts once A settles.
+  test("a second action waits until the first one settles, then runs", async ({ page }) => {
+    const { gate, initialRender } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-resolve");
+    const actionA = await heldA;
+
+    await expectNoNewActionRequest(page, gate, async () => {
+      await page.click("#dispatch-b");
+      await expect(page.locator("#status-b")).toHaveAttribute("data-status", "pending");
+    });
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "a-result");
+    await expect(page.locator("#status-b")).toHaveAttribute("data-status", "b-result");
+    expect(gate.actionRequests).toHaveLength(2);
+    expect(new URL(page.url()).pathname).toBe(ORIGIN);
+    await expect(page.locator("#stamp")).toHaveAttribute("data-render", initialRender);
+  });
+});
