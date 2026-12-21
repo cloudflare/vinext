@@ -195,8 +195,16 @@ function normalizeAppPath(page: string): string {
 }
 
 export type ValidateAppSegmentConfigOptions = {
-  /** Whether `cacheComponents` is enabled in next.config. */
+  /**
+   * Whether `cacheComponents` counts as enabled for this module: false for a
+   * dynamic metadata file, which Next.js analyses with an empty next.config.
+   */
   cacheComponents: boolean;
+  /**
+   * Whether `cacheComponents` is enabled in the app's next.config. When it
+   * is off, the RSC transform rejects an `instant` export itself.
+   */
+  appCacheComponents: boolean;
   /** The module's path, as named in the "use client" diagnostic. */
   filePath: string;
   /** The module id, used to choose the parser language. */
@@ -296,8 +304,9 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
 
     if (!options.cacheComponents) {
       // A Server Component exporting only `instant` is left to the RSC
-      // transform's "requires `nextConfig.cacheComponents`" check.
-      if (exported.size === 1 && exportName === "instant") return;
+      // transform's "requires `nextConfig.cacheComponents`" check, which
+      // runs only while the app's cacheComponents is off.
+      if (exported.size === 1 && exportName === "instant" && !options.appCacheComponents) return;
       throw new Error(
         `Route "${page}" cannot use \`export const ${exportName} = ...\` without enabling \`cacheComponents\`.`,
       );

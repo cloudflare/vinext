@@ -40,6 +40,11 @@ const METADATA_FIXTURE_DIR = path.resolve(
   "fixtures/app-prefetch-segment-config-metadata",
 );
 
+const INSTANT_METADATA_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-instant-segment-config-metadata",
+);
+
 const BUILD_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/app-prefetch-segment-config-build",
@@ -420,6 +425,23 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(
       escaped(
         'Route "/sitemap" cannot use `export const prefetch = ...` without enabling `cacheComponents`.',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // Canary's route discovery analyses dynamic metadata files with
+  // `nextConfig: {}` (packages/next/src/build/route-discovery.ts), so an
+  // `instant` export alone fails there too.
+  it("rejects instant in a dynamic metadata file even with cacheComponents", async () => {
+    const baseUrl = await start(INSTANT_METADATA_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/robots.txt`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route "/robots" cannot use `export const instant = ...` without enabling `cacheComponents`.',
       ),
     );
     expect(body).toContain(PLUGIN_MARKER);
