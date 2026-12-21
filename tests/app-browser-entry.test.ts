@@ -7123,8 +7123,8 @@ describe("app browser entry previousNextUrl helpers", () => {
     for (const activeRoutePaths of [
       ["detail-page"],
       ["//other-origin.example/detail-page"],
-      ["/detail-page?stale=1"],
       ["/detail-page#stale"],
+      ["/detail-page?stale#1"],
       ["/detail-page\\stale"],
       ["/detail-page\0stale"],
       // A URL parser drops a tab, so this would name //other-origin.example.
@@ -7135,6 +7135,12 @@ describe("app browser entry previousNextUrl helpers", () => {
         readHistoryStateActiveRoutePaths({ __vinext_activeRoutePaths: activeRoutePaths }),
       ).toBeNull();
     }
+    // A retained slot is refetched with the search it was rendered with.
+    expect(
+      readHistoryStateActiveRoutePaths({
+        __vinext_activeRoutePaths: ["/detail-page?value=first", "/feed"],
+      }),
+    ).toEqual(["/detail-page?value=first", "/feed"]);
   });
 
   // Next.js refetches a reused segment at the URL of the route it came from:
@@ -7156,7 +7162,7 @@ describe("app browser entry previousNextUrl helpers", () => {
         {
           activeRouteId: "route:/feed",
           ownerLayoutId: "layout:/",
-          refreshPathname: "/feed",
+          refreshPathAndSearch: "/feed",
           slotId: "slot:aside:/",
           state: "active",
         },
@@ -7177,9 +7183,12 @@ describe("app browser entry previousNextUrl helpers", () => {
     });
 
     const expected = [
-      expect.objectContaining({ slotId: "slot:aside:/", refreshPathname: "/feed" }),
-      expect.objectContaining({ slotId: "slot:info:/", refreshPathname: "/p/caf%C3%A9" }),
-      expect.not.objectContaining({ refreshPathname: expect.anything() }),
+      expect.objectContaining({ slotId: "slot:aside:/", refreshPathAndSearch: "/feed" }),
+      expect.objectContaining({
+        slotId: "slot:info:/",
+        refreshPathAndSearch: "/p/caf%C3%A9?tab=new",
+      }),
+      expect.not.objectContaining({ refreshPathAndSearch: expect.anything() }),
     ];
     expect(pending.action.slotBindings).toEqual(expected);
     expect(AppElementsWire.readMetadata(pending.action.elements).slotBindings).toEqual(expected);
@@ -7188,7 +7197,7 @@ describe("app browser entry previousNextUrl helpers", () => {
       AppElementsWire.readMetadata(nextElements).slotBindings.find(
         (binding) => binding.slotId === "slot:info:/",
       ),
-    ).not.toHaveProperty("refreshPathname");
+    ).not.toHaveProperty("refreshPathAndSearch");
   });
 
   it("resolves back, forward, and unknown traversal intent from history state", () => {

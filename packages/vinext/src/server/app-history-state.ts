@@ -1,4 +1,4 @@
-import { AppElementsWire, isSameOriginRefreshPathname } from "./app-elements.js";
+import { AppElementsWire, isSameOriginRefreshPathAndSearch } from "./app-elements.js";
 import type { TraverseDirection } from "./navigation-planner.js";
 import { isNonNegativeSafeInteger } from "../utils/number.js";
 import { isBfcacheSegmentId } from "./app-bfcache-identity.js";
@@ -377,23 +377,23 @@ export function readHistoryStateActiveRoutePaths(state: unknown): readonly strin
   if (!Array.isArray(value)) return null;
   const paths: string[] = [];
   for (const entry of value) {
-    if (!isSameOriginRefreshPathname(entry)) return null;
+    if (!isSameOriginRefreshPathAndSearch(entry)) return null;
     paths.push(entry);
   }
   return paths.length > 0 ? [...new Set(paths)] : null;
 }
 
 /**
- * The pathnames, without basePath, at which a refresh or traversal refetches
- * the active slots: the URL of the navigation that rendered each slot, which
- * the client records on its binding. The slots the current page rendered carry
- * its own URL, which the refresh request already covers. A binding without
- * one falls back to its route path.
+ * The paths and searches, without basePath, at which a refresh or traversal
+ * refetches the active slots: the URL of the navigation that rendered each
+ * slot, which the client records on its binding. The slots the current page
+ * rendered carry its own URL, which the refresh request already covers. A
+ * binding without one falls back to its route path.
  */
 export function resolveActiveRoutePaths(
   slotBindings: readonly {
     activeRouteId?: string | null;
-    refreshPathname?: string;
+    refreshPathAndSearch?: string;
     state: string;
   }[],
 ): string[] {
@@ -402,7 +402,7 @@ export function resolveActiveRoutePaths(
     if (binding.state !== "active" || binding.activeRouteId == null) continue;
     const route = AppElementsWire.parseElementKey(binding.activeRouteId);
     if (route?.kind === "route" && route.interceptionContext === null) {
-      paths.add(binding.refreshPathname ?? route.path);
+      paths.add(binding.refreshPathAndSearch ?? route.path);
     }
   }
   return [...paths];

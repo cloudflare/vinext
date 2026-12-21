@@ -141,7 +141,7 @@ import { stripBasePath } from "../utils/base-path.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
   AppElementsWire,
-  bindAppElementsSlotRefreshPathname,
+  bindAppElementsSlotRefreshPathAndSearch,
   getMountedSlotIdsHeader,
   resolveVisitedResponseInterceptionContext,
   type AppElements,
@@ -771,9 +771,10 @@ async function decodeSupplementalRefresh(
   );
   // The slots it rendered are refetched at the URL it was fetched from, like
   // the slots a navigation commits.
-  return bindAppElementsSlotRefreshPathname(
+  const targetUrl = new URL(targetPathname, window.location.origin);
+  return bindAppElementsSlotRefreshPathAndSearch(
     elements,
-    stripBasePath(new URL(targetPathname, window.location.origin).pathname, __basePath),
+    `${stripBasePath(targetUrl.pathname, __basePath)}${targetUrl.search}`,
   );
 }
 
@@ -1523,7 +1524,10 @@ function BrowserRoot({
   const resolvedElements = use(initialElements);
   // The slots the document rendered are refetched at the document's URL.
   const initialMetadata = AppElementsWire.readMetadata(
-    bindAppElementsSlotRefreshPathname(resolvedElements, initialNavigationSnapshot.pathname),
+    bindAppElementsSlotRefreshPathAndSearch(
+      resolvedElements,
+      createSnapshotPathAndSearch(initialNavigationSnapshot),
+    ),
   );
   const [treeStateValue, setTreeStateValue] = useState<
     AppRouterState | Promise<AppRouterState> | MpaNavigationState
