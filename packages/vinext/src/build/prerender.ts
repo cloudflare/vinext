@@ -2279,6 +2279,13 @@ export async function prerenderApp({
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
+          // This request renders the page itself, so its after() work can
+          // fail too: fail the route before writing anything.
+          const rscAfterError = readPrerenderAfterErrorHeader(rscRes.headers);
+          if (rscAfterError !== null) {
+            await rscRes.body?.cancel();
+            return { route: routePattern, status: "error", error: rscAfterError, fatal: true };
+          }
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
             throw new Error(
