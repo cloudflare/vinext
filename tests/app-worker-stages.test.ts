@@ -97,6 +97,7 @@ describe("App Worker response stage", () => {
         encryptedArgs: "[]",
         referenceId: "test#cached",
         rootParams: {},
+        route: null,
         softTags: [],
       },
       undefined,
@@ -121,9 +122,13 @@ describe("App Worker response stage", () => {
   it("replays a targeted cache function in the work store scope", async () => {
     const { isInsideWorkStoreScope } =
       await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+    const { getCurrentFetchRoute } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
     let inScope: boolean | undefined;
+    let route: string | null | undefined;
     stages.invokeCacheFunction.mockImplementation(async () => {
       inScope = isInsideWorkStoreScope();
+      route = getCurrentFetchRoute();
     });
 
     await invokeCacheFunction(
@@ -131,6 +136,7 @@ describe("App Worker response stage", () => {
         encryptedArgs: "[]",
         referenceId: "test#cached",
         rootParams: {},
+        route: "/blog/[slug]",
         softTags: [],
       },
       undefined,
@@ -139,6 +145,8 @@ describe("App Worker response stage", () => {
     );
 
     expect(inScope).toBe(true);
+    // The route of the work that stored the entry, which a fetch's errors name.
+    expect(route).toBe("/blog/[slug]");
   });
 
   it("validates readiness from inside the App response stage", async () => {

@@ -323,6 +323,7 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
           typeof parsed.referenceId !== "string" ||
           typeof parsed.encryptedArgs !== "string" ||
           !isRouteParams(parsed.rootParams) ||
+          (parsed.route !== null && typeof parsed.route !== "string") ||
           !Array.isArray(parsed.softTags)
         ) {
           throw new TypeError("Invalid vinext cache function invocation");
@@ -331,6 +332,7 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
           encryptedArgs: parsed.encryptedArgs,
           referenceId: parsed.referenceId,
           rootParams: parsed.rootParams,
+          route: parsed.route,
           softTags: parsed.softTags,
         };
         return captureResponseStoreDataRegeneration(input.args[0], async () => {

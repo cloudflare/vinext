@@ -247,6 +247,7 @@ test("prefers a cache function invocation over route replay", async () => {
     encryptedArgs: "encrypted",
     referenceId: "module#cached",
     rootParams: {},
+    route: "/",
     softTags: ["path-tag"],
   };
 

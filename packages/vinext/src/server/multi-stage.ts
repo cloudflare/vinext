@@ -137,6 +137,8 @@ export type VinextCacheFunctionInvocation = {
   encryptedArgs: string;
   referenceId: string;
   rootParams: Record<string, string | string[]>;
+  /** The route of the work that stored it, which a replayed fetch's errors name. */
+  route: string | null;
   softTags: string[];
 };
 

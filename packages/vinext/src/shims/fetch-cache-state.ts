@@ -146,6 +146,11 @@ export function getCurrentFetchSoftTags(): string[] {
   return getFetchCacheState().currentFetchSoftTags;
 }
 
+/** The App Router route the current work renders, set by `setCurrentFetchRoute`. */
+export function getCurrentFetchRoute(): string | null {
+  return getFetchCacheState().currentFetchRoute;
+}
+
 /**
  * Run `fn` with the request's fetch settings but its own record of the tags and
  * URLs its fetches touch, so work done on the request's behalf after the fact

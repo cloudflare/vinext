@@ -765,6 +765,12 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
   // keyParts array don't move the entry. The source is minification-sensitive,
   // so the same callback may key differently across builds.
   // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+  // Next.js rejects `revalidate: 0` first, with an invariant error of its own.
+  if (options?.revalidate === 0) {
+    throw new Error(
+      `Invariant revalidate: 0 can not be passed to unstable_cache(), must be "false" or "> 0" ${fn.toString()}`,
+    );
+  }
   const fixedKey = JSON.stringify([fn.toString(), keyParts ?? null]);
   const tags = encodeCacheTags(options?.tags ?? []);
   const revalidateSeconds = options?.revalidate;

@@ -62,6 +62,7 @@ import {
 
 export {
   addCollectedRequestTags,
+  getCurrentFetchRoute,
   getCurrentFetchSoftTags,
   runWithDetachedFetchObservations,
 } from "./fetch-cache-state.js";

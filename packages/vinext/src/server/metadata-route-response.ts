@@ -378,20 +378,26 @@ function runMetadataRouteGenerator<T>(
   fn: () => Promise<T>,
   generatesIds = false,
 ): Promise<T> {
-  const pattern = metadataRouteCacheabilityPattern(route);
   return runStaticParamsGeneration(
     route.module ?? {},
-    pattern,
+    metadataRouteCacheabilityPattern(route),
     route.routeSegments ?? [],
     fn,
-    // Next.js serves a route whose generateSitemaps or generateImageMetadata
-    // makes ids as a route handler below the metadata route's page, which its
-    // errors name: /sitemap.xml as /sitemap/[__metadata_id__]
-    // (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
-    generatesIds
-      ? `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`
-      : pattern,
+    metadataRouteWorkStorePattern(route, generatesIds),
   );
+}
+
+/**
+ * The route Next.js's work store names for a metadata route. Next.js serves a
+ * route whose generateSitemaps or generateImageMetadata makes ids as a route
+ * handler below the metadata route's page: /sitemap.xml as
+ * /sitemap/[__metadata_id__]
+ * (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
+ */
+function metadataRouteWorkStorePattern(route: MetadataRuntimeRoute, generatesIds: boolean): string {
+  const pattern = metadataRouteCacheabilityPattern(route);
+  if (!generatesIds) return pattern;
+  return `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`;
 }
 
 /**
@@ -713,7 +719,6 @@ async function runMetadataRouteRegeneration(
         ensureFetchPatch();
         beginMetadataRouteCacheability(route);
         setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-        setCurrentFetchRoute(patternToNextRoute(route.servedUrl));
         const rendered = await render();
         if (rendered) {
           try {
@@ -1273,7 +1278,7 @@ async function renderMetadataRouteRequest(
           beginMetadataRouteCacheability(route);
           const render = async (): Promise<RenderedMetadataRoute | null> => {
             setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-            setCurrentFetchRoute(patternToNextRoute(route.servedUrl));
+            setCurrentFetchRoute(patternToNextRoute(metadataRouteWorkStorePattern(route, true)));
             const response = await handleGeneratedSitemap(route, options.cleanPathname, functions);
             return response
               ? captureRenderedMetadataRoute(response, route, options.cleanPathname)
@@ -1319,7 +1324,11 @@ async function renderMetadataRouteRequest(
 
     const render = async (): Promise<RenderedMetadataRoute> => {
       setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-      setCurrentFetchRoute(patternToNextRoute(route.servedUrl));
+      setCurrentFetchRoute(
+        patternToNextRoute(
+          metadataRouteWorkStorePattern(route, functions.generateImageMetadata !== null),
+        ),
+      );
       const response = route.isDynamic
         ? await callDynamicMetadataRoute(route, match, options.makeThenableParams, functions)
         : serveStaticMetadataRoute(route);

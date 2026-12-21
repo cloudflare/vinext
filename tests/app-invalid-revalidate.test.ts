@@ -75,6 +75,16 @@ describe("invalid revalidate values", () => {
     );
   });
 
+  it("names a generated sitemap by the route Next.js gives its ids", async () => {
+    const { status, body } = await request("/sitemap/0.xml");
+    expect(status).toBe(500);
+    // The dev server shows a metadata route's error in its error page, with the
+    // message JSON-escaped.
+    expect(body).toContain(
+      String.raw`Invalid revalidate value \"1\" on \"/sitemap/[__metadata_id__]\", must be a non-negative number or false`,
+    );
+  });
+
   it("accepts the value on a no-store fetch, which Next.js validates as 0", async () => {
     const { status, body } = await request("/no-store");
     expect(status).toBe(200);

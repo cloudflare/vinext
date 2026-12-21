@@ -47,6 +47,7 @@ import {
 import { VINEXT_RSC_MARKER_HEADER } from "../server/headers.js";
 import {
   addCollectedRequestTags,
+  getCurrentFetchRoute,
   getCurrentFetchSoftTags,
   runWithDetachedFetchObservations,
 } from "./fetch-cache.js";
@@ -1645,6 +1646,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                   rootParams: Object.fromEntries(
                     Object.entries(rootParams ?? {}).filter((entry) => entry[1] !== undefined),
                   ) as Record<string, string | string[]>,
+                  route: getCurrentFetchRoute(),
                   softTags,
                 };
               } catch {
