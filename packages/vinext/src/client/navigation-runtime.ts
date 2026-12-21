@@ -134,6 +134,12 @@ export type NavigationRuntimeFunctions = {
    */
   discardPendingNavigation?: () => void;
   /**
+   * Called after a raw history.pushState/replaceState with a URL, once the
+   * write landed, to show that URL in a Transition as Next.js' ACTION_RESTORE
+   * does. Returns false when the router can't, so the caller publishes it now.
+   */
+  restoreHistoryUrl?: () => boolean;
+  /**
    * Called before any history.pushState/replaceState so a navigation React is
    * committing writes its URL first, as Next.js does from an insertion effect.
    */
@@ -197,6 +203,7 @@ export function isNavigationRuntimeFunctions(value: unknown): value is Navigatio
     isOptionalRuntimeFunction(Reflect.get(value, "claimCurrentHistoryTreeSnapshot")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "commitAppOwnedHistoryStateWrite")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "discardPendingNavigation")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "restoreHistoryUrl")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "flushCommittingNavigationUrl")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "loadRouteManifest"))
   );
