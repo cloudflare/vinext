@@ -329,10 +329,23 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
     if (!node) return;
     if (typeof IntersectionObserver === "undefined") return;
 
+    // Next.js cancels a Form's prefetch task when the Form unmounts, its action
+    // changes or it leaves the viewport (`unmountPrefetchableInstance` and
+    // `rescheduleLinkPrefetch` in client/components/links.ts). The head request
+    // waits on the loading shell, so it checks these before it goes out.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/links.ts
+    let disposed = false;
+    let visible = false;
+    let prefetchStarted = false;
+    const isHeadWanted = () => !disposed && visible;
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting || entry.intersectionRatio > 0) {
+          visible = entry.isIntersecting || entry.intersectionRatio > 0;
+          // The Form prefetches once; it keeps observing only to know whether
+          // it is still in view when its head request would go out.
+          if (visible && !prefetchStarted) {
+            prefetchStarted = true;
             let setup: PendingPrefetchSetup | null = null;
             void (async () => {
               if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
@@ -411,6 +424,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                     }),
                   fullHref: prefetchHref,
                   interceptionContext,
+                  isWanted: isHeadWanted,
                   mountedSlotsHeader,
                   ...(policy.routeResolvedByServer === true
                     ? {
@@ -474,7 +488,6 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
             })().finally(() => {
               if (setup !== null) endPrefetchSetup(setup);
             });
-            observer.unobserve(node);
           }
         }
       },
@@ -482,6 +495,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
     );
     observer.observe(node);
     return () => {
+      disposed = true;
       observer.unobserve(node);
     };
     // `actionHref` is derived purely from `action` (+ the module-constant

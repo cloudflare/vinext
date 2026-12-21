@@ -1706,10 +1706,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       // production, so is any other interception that can read the request:
       // this response is never stored and can still reach a dynamic API as it
       // streams. Middleware's policy still wins, merged after, as in the RSC
-      // builder.
+      // builder. A head-only prefetch is never stored either, as on the
+      // page's own render path (renderAppPageLifecycle).
       const isInterceptStaticEligible =
         options.pprRuntime !== undefined || interceptConfig?.isStaticEligible === true;
       if (
+        options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_HEAD ||
         !isInterceptStaticEligible ||
         isDraftMode ||
         isInterceptKnownDynamic ||

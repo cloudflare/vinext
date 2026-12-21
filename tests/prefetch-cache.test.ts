@@ -608,6 +608,46 @@ describe("prefetch cache eviction", () => {
     expect([...navigation.getPrefetchCache().values()]).not.toContain(sourceHead);
   });
 
+  it("a head prefetch whose stale-entry lookup refreshes the router registers nothing", async () => {
+    // Dropping a stale head runs its onInvalidate callbacks synchronously. A
+    // callback that refreshes the router voids the cache generation, so the
+    // prefetch that found the stale head must not repopulate it afterwards.
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("head", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+    const prefetchHead = (onInvalidate?: () => void) =>
+      navigation.prefetchAppRouteHead({
+        fetchHead: (rscUrl, headers) => fetch(rscUrl, { headers }),
+        fullHref: "/dashboard",
+        interceptionContext: null,
+        mountedSlotsHeader: null,
+        onInvalidate,
+        shellHeaders: new Headers(),
+      });
+    const refresh = vi.fn(() => navigation.invalidatePrefetchCache({ pingVisibleLinks: false }));
+    await prefetchHead(refresh);
+    const [staleHead] = [...navigation.getPrefetchCache().values()].filter(
+      (entry) => entry.prefetchKind === "head",
+    );
+    await staleHead.pending;
+    staleHead.expiresAt = Date.now() - 1;
+
+    await prefetchHead();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(
+      [...navigation.getPrefetchCache().values()].filter((entry) => entry.prefetchKind === "head"),
+    ).toHaveLength(0);
+  });
+
   it("a navigation waiting on a queued head prefetch starts it and claims it", async () => {
     vi.resetModules();
     const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");

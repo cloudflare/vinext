@@ -1542,7 +1542,6 @@ export async function prefetchAppRouteHead(options: {
   // so neither may let this insert an entry afterwards.
   const destination = toAppPrefetchDestination(fullHref);
   const setup = destination === null ? null : beginPrefetchSetup(destination);
-  let rscUrl: string;
   try {
     if (options.renderedRoute !== undefined) {
       const { prefetchesHead, shellRscUrl } = options.renderedRoute;
@@ -1555,36 +1554,41 @@ export async function prefetchAppRouteHead(options: {
       const renderedPathAndSearch = shell?.snapshot?.renderedPathAndSearch;
       if (!renderedPathAndSearch || !prefetchesHead(renderedPathAndSearch)) return;
     }
-    rscUrl = await createRscRequestUrl(fullHref, headers);
+    const rscUrl = await createRscRequestUrl(fullHref, headers);
+    if (setup?.cancelled) return;
+    // A dropped prefetch registers nothing: an entry that fails at once would
+    // be reused by the next prefetch of this head, which then fetches nothing.
+    if (options.isWanted?.() === false) return;
+    // The lookup can delete a stale head and run its `onInvalidate` callbacks
+    // synchronously. The setup stays live through it, so a callback that
+    // refreshes the router cancels this prefetch before it registers an entry
+    // from the pre-refresh generation.
+    const existing = findPrefetchedHeadMatch(rscUrl, interceptionContext, mountedSlotsHeader);
+    if (setup?.cancelled) return;
+    if (existing !== null) {
+      attachPrefetchInvalidationToEntry(existing.cacheKey, existing.entry, options.onInvalidate);
+      options.onReuse?.(existing.entry);
+      return;
+    }
+    const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
+    getPrefetchedUrls().add(cacheKey);
+    prefetchRscResponse(
+      rscUrl,
+      options.fetchHead(rscUrl, headers),
+      interceptionContext,
+      mountedSlotsHeader,
+      options.onInvalidate === undefined ? undefined : { onInvalidate: options.onInvalidate },
+      {
+        cacheForNavigation: false,
+        dynamicStaleTime: "ignore",
+        fallbackTtlMs: PREFETCH_CACHE_TTL,
+        optimisticRouteShell: false,
+        prefetchKind: "head",
+      },
+    );
   } finally {
     if (setup !== null) endPrefetchSetup(setup);
   }
-  if (setup?.cancelled) return;
-  // A dropped prefetch registers nothing: an entry that fails at once would
-  // be reused by the next prefetch of this head, which then fetches nothing.
-  if (options.isWanted?.() === false) return;
-  const existing = findPrefetchedHeadMatch(rscUrl, interceptionContext, mountedSlotsHeader);
-  if (existing !== null) {
-    attachPrefetchInvalidationToEntry(existing.cacheKey, existing.entry, options.onInvalidate);
-    options.onReuse?.(existing.entry);
-    return;
-  }
-  const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
-  getPrefetchedUrls().add(cacheKey);
-  prefetchRscResponse(
-    rscUrl,
-    options.fetchHead(rscUrl, headers),
-    interceptionContext,
-    mountedSlotsHeader,
-    options.onInvalidate === undefined ? undefined : { onInvalidate: options.onInvalidate },
-    {
-      cacheForNavigation: false,
-      dynamicStaleTime: "ignore",
-      fallbackTtlMs: PREFETCH_CACHE_TTL,
-      optimisticRouteShell: false,
-      prefetchKind: "head",
-    },
-  );
 }
 
 /**

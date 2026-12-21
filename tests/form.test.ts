@@ -83,7 +83,14 @@ function createFormDataClass({ supportsSubmitter }: { supportsSubmitter: boolean
 
 function renderClientForm(
   props: Record<string, unknown>,
-  { effects = [] }: { effects?: Array<() => void | (() => void)> } = {},
+  {
+    component = Form,
+    effects = [],
+  }: {
+    /** A Form loaded after `window` is stubbed, so its modules run as in a browser. */
+    component?: unknown;
+    effects?: Array<() => void | (() => void)>;
+  } = {},
 ) {
   // `forwardRef()` exposes the wrapped render function on `.render`, which lets us
   // exercise the submit handler directly without adding a DOM renderer just for this shim.
@@ -127,9 +134,9 @@ function renderClientForm(
   ReactSharedInternals.H = dispatcher;
   hookIndex = 0;
   try {
-    const rendered = (
-      Form as unknown as { render: (props: Record<string, unknown>) => any }
-    ).render(props);
+    const rendered = (component as { render: (props: Record<string, unknown>) => any }).render(
+      props,
+    );
     expect(rendered.type).toBe("form");
     return rendered.props as {
       onSubmit: (event: any) => Promise<void>;
@@ -1276,6 +1283,106 @@ describe("Form prefetch prop", () => {
       { pathname: "/find", renderMode: "prefetch-head" },
     ]);
   });
+
+  it.each([
+    ["stays mounted and in view", "none", 2],
+    ["unmounts", "dispose", 1],
+    ["leaves the viewport", "leave", 1],
+  ] as const)(
+    "sends the head of a server-resolved action only if the Form %s while its shell is pending",
+    async (_label, drop, expectedFetches) => {
+      // Next.js cancels a Form's prefetch task when the Form unmounts, its
+      // action changes or it leaves the viewport (client/components/links.ts).
+      // No manifest route matches the action, so its head waits on the shell.
+      vi.stubEnv("NODE_ENV", "production");
+      const effects: Array<() => void | (() => void)> = [];
+      let resolveShell: (response: Response) => void = () => {};
+      const fetch = vi.fn(
+        (_input: RequestInfo | URL, _init?: RequestInit) =>
+          new Promise<Response>((resolve) => {
+            resolveShell = resolve;
+          }),
+      );
+      let intersectionCallback: IntersectionObserverCallback | undefined;
+
+      class FakeIntersectionObserver {
+        constructor(callback: IntersectionObserverCallback) {
+          intersectionCallback = callback;
+        }
+
+        observe = vi.fn();
+        unobserve = vi.fn();
+        disconnect = vi.fn();
+        takeRecords = vi.fn(() => []);
+      }
+
+      const { window } = createWindowStub();
+      vi.stubGlobal("window", {
+        ...window,
+        navigator: { userAgent: "Mozilla/5.0" },
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            patternParts: ["search"],
+            isDynamic: false,
+            rendersDynamically: true,
+          },
+        ],
+      });
+      vi.stubGlobal("fetch", fetch);
+      vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+      // The head reads the shell's cache entry, which the navigation module
+      // keeps only when it loads in a browser.
+      vi.resetModules();
+      const { default: BrowserForm } = await import("../packages/vinext/src/shims/form.js");
+
+      const { ref } = renderClientForm(
+        { action: "/rewritten-source" },
+        { component: BrowserForm, effects },
+      );
+      const form = {} as HTMLFormElement;
+      ref(form);
+      const cleanups = effects.map((effect) => effect());
+      const intersect = (isIntersecting: boolean) =>
+        intersectionCallback?.(
+          [
+            {
+              intersectionRatio: isIntersecting ? 1 : 0,
+              isIntersecting,
+              target: form,
+            } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      intersect(true);
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+      expect(new Headers(fetch.mock.calls[0]![1]?.headers).get("X-Vinext-Rsc-Render-Mode")).toBe(
+        "prefetch-loading-shell",
+      );
+
+      if (drop === "dispose") {
+        for (const cleanup of cleanups) cleanup?.();
+      } else if (drop === "leave") {
+        intersect(false);
+      }
+      resolveShell(
+        new Response("", {
+          headers: {
+            "content-type": "text/x-component",
+            "x-vinext-rendered-path-and-search": encodeURIComponent("/search"),
+          },
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(fetch).toHaveBeenCalledTimes(expectedFetches);
+      if (expectedFetches === 2) {
+        expect(new Headers(fetch.mock.calls[1]![1]?.headers).get("X-Vinext-Rsc-Render-Mode")).toBe(
+          "prefetch-head",
+        );
+      }
+    },
+  );
 
   it("doesn't prefetch a head for an action a rewrite maps onto a Pages route", async () => {
     // As Link and router.prefetch() do, a destination Pages owns gets no App
