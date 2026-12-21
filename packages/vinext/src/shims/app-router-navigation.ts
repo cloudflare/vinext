@@ -1587,8 +1587,12 @@ function findPrefetchedHeadMatch(
     const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
     if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
     if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
-    if (entry.pending !== undefined) return { cacheKey, entry };
-    if (entry.snapshot !== undefined && resolvePrefetchCacheEntryExpiresAt(entry) > Date.now()) {
+    if (
+      entry.pending !== undefined ||
+      (entry.snapshot !== undefined && resolvePrefetchCacheEntryExpiresAt(entry) > Date.now())
+    ) {
+      // A reused head is recently used, for the byte budget's LRU eviction.
+      touchPrefetchCacheEntry(cache, cacheKey, entry);
       return { cacheKey, entry };
     }
     deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, entry, true);
@@ -2834,7 +2838,18 @@ const _appRouter: AppRouterInstance = {
         hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
       ) {
         attachPrefetchInvalidationCallback(cacheKey, options?.onInvalidate);
-        prefetchHead();
+        // A learning shell can outlive a visited response's arrival. A
+        // navigation that would reuse that response has its head already.
+        if (
+          !hasNavigationFreshVisitedResponse(
+            rscUrl,
+            interceptionContext,
+            mountedSlotsHeader,
+            additionalRscUrls,
+          )
+        ) {
+          prefetchHead();
+        }
         return;
       }
       if (reusable) {

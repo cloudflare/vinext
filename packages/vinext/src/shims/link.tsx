@@ -626,7 +626,18 @@ function prefetchUrl(
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
           joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner);
-          prefetchHead(headers);
+          // A learning shell can outlive a visited response's arrival. A
+          // navigation that would reuse that response has its head already.
+          if (
+            !hasNavigationFreshVisitedResponse(
+              rscUrl,
+              interceptionContext,
+              mountedSlotsHeader,
+              additionalRscUrls,
+            )
+          ) {
+            prefetchHead(headers);
+          }
           return;
         }
         if (autoPrefetch.cacheForNavigation) {

@@ -2202,6 +2202,61 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("skips a Link's head beside a fresh learning shell while a navigation would reuse its visited response", async () => {
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({ href: "/products/1", nodeEnv: "production" });
+    const { getPrefetchCache, getPrefetchedUrls } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const renderModeOf = (call: unknown[] | undefined) =>
+      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
+        VINEXT_RSC_RENDER_MODE_HEADER,
+      );
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 2);
+      await Promise.all(
+        Array.from(getPrefetchCache().values()).map((entry) => entry.pending ?? Promise.resolve()),
+      );
+      // The head failed or was canceled, while its learning shell stays fresh.
+      for (const [cacheKey, entry] of getPrefetchCache()) {
+        if (entry.prefetchKind !== "head") continue;
+        getPrefetchCache().delete(cacheKey);
+        getPrefetchedUrls().delete(cacheKey);
+      }
+
+      // Back on the source after visiting the destination: a navigation would
+      // reuse its visited response, which carries the head.
+      let navigationFreshUntil: number | null = Date.now() + 180_000;
+      const runtime = Reflect.get(
+        window,
+        Symbol.for("vinext.navigationRuntime"),
+      ) as NavigationRuntime;
+      runtime.functions.readVisitedResponseForFullPrefetch = () => ({
+        navigatedAt: Date.now(),
+        navigationFreshUntil,
+        response: {
+          buffer: new TextEncoder().encode("visited").buffer,
+          contentType: "text/x-component",
+          paramsHeader: null,
+          renderedPathAndSearch: null,
+          url: "/products/1",
+        },
+      });
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await flushPrefetchTasks();
+      expect(result.fetch).toHaveBeenCalledTimes(2);
+
+      // Once a navigation wouldn't reuse it, the head is fetched again.
+      navigationFreshUntil = null;
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await waitForFetchCalls(result.fetch, 3);
+      expect(renderModeOf(result.fetch.mock.calls[2])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
   it("skips a Link's loading shell while a navigation would reuse its visited response", async () => {
     // Ported from Next.js: test/e2e/app-dir/segment-cache/optimistic-route-cache-keying-regression
     const observer = stubIntersectionObserver();

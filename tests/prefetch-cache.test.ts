@@ -446,6 +446,71 @@ describe("prefetch cache eviction", () => {
     expect(onReusedInvalidate).toHaveBeenCalledTimes(1);
   });
 
+  it("automatic router.prefetch skips a head beside a fresh learning shell while a navigation would reuse its visited response", async () => {
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const isHeadRequest = (init?: RequestInit) =>
+      new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head";
+    let failHead = true;
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (isHeadRequest(init) && failHead) throw new TypeError("network error");
+      return new Response("flight", { headers: { "content-type": "text/x-component" } });
+    });
+    (globalThis as any).fetch = fetch;
+    let navigationFreshUntil: number | null = null;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: {
+        navigate: vi.fn(),
+        readVisitedResponseForFullPrefetch: () => ({
+          navigatedAt: Date.now(),
+          navigationFreshUntil,
+          response: {
+            buffer: new TextEncoder().encode("visited").buffer,
+            contentType: "text/x-component",
+            paramsHeader: null,
+            renderedPathAndSearch: null,
+            url: "/dashboard",
+          },
+        }),
+      },
+    };
+    const headRequestCount = () => fetch.mock.calls.filter(([, init]) => isHeadRequest(init)).length;
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    await Promise.all(
+      [...navigation.getPrefetchCache().values()].map((entry) =>
+        (entry.pending ?? Promise.resolve()).catch(() => {}),
+      ),
+    );
+    // The head failed, while its learning shell stays fresh.
+    expect(
+      [...navigation.getPrefetchCache().values()].some((entry) => entry.prefetchKind === "head"),
+    ).toBe(false);
+    failHead = false;
+
+    // A navigation to it would reuse its visited response, which has the head.
+    navigationFreshUntil = Date.now() + 180_000;
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(headRequestCount()).toBe(1);
+
+    // Once it wouldn't, the head is fetched again.
+    navigationFreshUntil = null;
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await waitForPrefetchSetup(() => headRequestCount() === 2);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
   it("automatic router.prefetch keeps a head fresh from when it arrived", async () => {
     // generateMetadata() can take longer than the stale window. Next.js dates a
     // fulfilled entry from the response (resolveStaleAt(now, ...) in
@@ -3276,6 +3341,30 @@ describe("prefetch cache eviction", () => {
     expect(cache.has("/page-1.rsc")).toBe(true);
     expect(getPrefetchedUrls().has("/page-0.rsc")).toBe(false);
     expect(getPrefetchedUrls().has("/page-1.rsc")).toBe(true);
+  });
+
+  it("keeps a recently reused head entry during byte LRU cleanup", async () => {
+    const now = 1_000_000;
+    const oneMiB = 1024 * 1024;
+    const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+    fillCache(51, now, "/page-", oneMiB);
+    getPrefetchCache().get("/page-1.rsc")!.prefetchKind = "head";
+
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    expect(nav.findPrefetchedHead("/page-1.rsc", null, null)).not.toBeNull();
+    seedPrefetchResponseSnapshot("/new.rsc", {
+      buffer: new ArrayBuffer(oneMiB),
+      contentType: "text/x-component",
+      mountedSlotsHeader: null,
+      paramsHeader: null,
+      renderedPathAndSearch: null,
+      url: "/new.rsc",
+    });
+
+    const cache = getPrefetchCache();
+    expect(cache.has("/page-0.rsc")).toBe(false);
+    expect(cache.has("/page-1.rsc")).toBe(true);
   });
 
   it("skips pending prefetches when byte LRU cleanup needs to free memory", async () => {
