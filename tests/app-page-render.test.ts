@@ -3305,7 +3305,12 @@ describe("ISR storage of a page's special error", () => {
     await expect(response.text()).resolves.toBe("page:404");
   });
 
-  it("doesn't mark a special error from a speculative prerender", async () => {
+  // A page without segment config is prerendered speculatively. Next.js's
+  // build prerenders every page, and writes a status above 300 into the
+  // route's metadata, so its static notFound() is stored as a 404.
+  // Ported from Next.js: test/e2e/app-dir/cache-components/cache-components.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components/cache-components.test.ts
+  it("marks a special error from a speculative prerender as the page's own", async () => {
     const common = createCommonOptions();
 
     const { markers, response } = await recordPrerenderSpecialErrors(() =>
@@ -3320,7 +3325,31 @@ describe("ISR storage of a page's special error", () => {
     );
 
     expect(response.status).toBe(404);
-    expect(markers).toEqual([]);
+    expect(markers).toEqual([{ headers: {}, status: 404 }]);
+    expect(response.headers.get("cache-control") ?? "").not.toContain("no-store");
+    await expect(response.text()).resolves.toBe("page:404");
+  });
+
+  it("prerenders a speculative special error whose page reads a dynamic API after its shell rejected as no-store", async () => {
+    const common = createCommonOptions();
+    let dynamicUsed = false;
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      consumeDynamicUsage: () => dynamicUsed,
+      isPrerender: true,
+      isProduction: true,
+      isSpeculativePrerender: true,
+      loadSsrHandler: shellRejectingSsrHandler(notFoundError),
+      peekDynamicUsage: () => dynamicUsed,
+      renderToReadableStream: () =>
+        lateFlightStream(() => {
+          dynamicUsed = true;
+        }),
+    });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("cache-control")).toContain("no-store");
     await response.text();
   });
 
