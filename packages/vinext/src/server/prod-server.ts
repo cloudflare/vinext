@@ -3387,6 +3387,8 @@ async function createPagesRouterRequestHandler(
                 res,
                 source.response,
                 parsedUrl,
+                // The request headers after middleware's overrides.
+                filesystemRequest.headers,
                 allowedImageWidths,
                 pagesImageConfig,
                 webRequest.signal,

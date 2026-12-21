@@ -8426,6 +8426,29 @@ describe("Production server middleware (Pages Router)", () => {
     expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   });
 
+  // Next.js answers the image's ETag with a 304 (sendEtagResponse), from the
+  // request headers after middleware's overrides, so a validator middleware
+  // removes yields a 200. fetch() adds `Cache-Control: no-cache` to a
+  // conditional request, so these go over raw HTTP like a browser's.
+  it("checks an API route /_next/image source's ETag against middleware's request headers", async () => {
+    const imageUrl = new URL(`${prodUrl}/_next/image?url=%2Fapi%2Fpixel%2Fetag&w=640&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toMatch(/^[\w-]+$/);
+    await first.arrayBuffer();
+
+    const revalidate = (headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        httpGet(imageUrl, { headers: { "If-None-Match": etag!, ...headers } }, (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode ?? 0));
+        }).on("error", reject);
+      });
+    expect(await revalidate({})).toBe(304);
+    expect(await revalidate({ "x-mw-drop-if-none-match": "1" })).toBe(200);
+  });
+
   // Next.js' fetchInternalImage runs the source with the image request's
   // method, and HEAD as GET.
   it("runs an API route /_next/image source with the image request's method", async () => {
