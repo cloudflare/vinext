@@ -82,29 +82,3 @@ test("keeps a retained slot's URL and the page on a cache-miss traversal", async
   await expect(page.locator("#retained-value")).toHaveText("first");
   await expect(page.locator("#active-page")).toHaveText("three");
 });
-
-// A child's layout effect can write a shallow entry during the first render,
-// before the router's hydration effects run. The router then records the
-// page's slots on that entry at the URL it shows, as for any shallow write.
-test("records the page's slots at the URL of a shallow write made during hydration", async ({
-  page,
-}) => {
-  await page.goto(`${BASE}${PREFIX}/shallow-on-mount?value=old`);
-  await waitForAppRouterHydration(page);
-  await expect(page).toHaveURL(`${BASE}${PREFIX}/shallow-on-mount?value=new`);
-
-  const readSlotPaths = () =>
-    page.evaluate(
-      () =>
-        (window.history.state?.__vinext_activeSlotPaths ?? []) as {
-          pathAndSearch: string;
-          slotId: string;
-        }[],
-    );
-  await expect
-    .poll(async () => (await readSlotPaths()).map((slotPath) => slotPath.pathAndSearch))
-    .toContain(`${PREFIX}/shallow-on-mount?value=new`);
-  expect(
-    (await readSlotPaths()).filter((slotPath) => slotPath.pathAndSearch.includes("value=old")),
-  ).toEqual([]);
-});

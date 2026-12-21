@@ -48,7 +48,6 @@ import {
   createHashOnlyHistoryStatePreservingNavigationMetadata,
   isAppOwnedHistoryState,
   readHistoryStateTraversalIndex,
-  type ActiveSlotPath,
 } from "../server/app-history-state.js";
 import {
   createRscRequestHeaders,
@@ -281,25 +280,6 @@ export function getCurrentInterceptionContext(): string | null {
   }
 
   return stripBasePath(window.location.pathname, __basePath);
-}
-
-// The active slot paths the entry of a shallow history write records, from the
-// visible router state; undefined for a state-only write or without a router,
-// which keep the current entry's.
-function resolveShallowHistoryActiveSlotPaths(
-  url: string | URL | null | undefined,
-): readonly ActiveSlotPath[] | undefined {
-  if (url == null || url === "") return undefined;
-  let target: URL;
-  try {
-    target = new URL(url, window.location.href);
-  } catch {
-    return undefined;
-  }
-  return (
-    getNavigationRuntime()?.functions.resolveShallowHistoryActiveSlotPaths?.(target.href) ??
-    undefined
-  );
 }
 
 type PrefetchInterceptionSource = {
@@ -2915,11 +2895,7 @@ if (!isServer) {
       const previousHistoryState = window.history.state;
       state.originalPushState.call(
         window.history,
-        createExternalHistoryStatePreservingMetadata(
-          data,
-          window.history.state,
-          resolveShallowHistoryActiveSlotPaths(url),
-        ),
+        createExternalHistoryStatePreservingMetadata(data, window.history.state),
         unused,
         url,
       );
@@ -2961,11 +2937,7 @@ if (!isServer) {
       const previousHistoryState = window.history.state;
       state.originalReplaceState.call(
         window.history,
-        createExternalHistoryStatePreservingMetadata(
-          data,
-          window.history.state,
-          resolveShallowHistoryActiveSlotPaths(url),
-        ),
+        createExternalHistoryStatePreservingMetadata(data, window.history.state),
         unused,
         url,
       );

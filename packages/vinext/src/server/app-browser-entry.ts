@@ -127,7 +127,6 @@ import {
   resolveHistoryKeptSlots,
   resolveKeptSlots,
   resolveServerActionSupplementalRefresh,
-  resolveShownActiveSlotPaths,
   resolveSupplementalRefreshes,
   supplyRetainedElements,
   takesSupplementalRefreshes,
@@ -159,9 +158,10 @@ import {
   isCacheRestorableAppPayloadMetadata,
   isCompleteAppPayloadMetadata,
   isExternalHistoryState,
-  readHistoryStateActiveSlotPaths,
   readHistoryStatePreviousNextUrl,
+  readHistoryStateTraversalKeptSlotPaths,
   readHistoryStateTraversalSourcePaths,
+  resolveActiveSlotPaths,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
   type AppNavigationPayloadOrigin,
@@ -385,18 +385,6 @@ function isStaticExportPayloadDeploymentCompatible(elements: AppElements): boole
 
 const MAX_HISTORY_STATE_SNAPSHOTS = 50;
 
-/**
- * A state's active slot paths for the history entry shown now. A shallow
- * history write can have moved the URL since the state's page was committed:
- * the slots that page rendered are recorded at the shown URL, as the write
- * recorded them (resolveShallowHistoryActiveSlotPaths).
- */
-function resolveCurrentlyShownActiveSlotPaths(
-  state: Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
-): ActiveSlotPath[] {
-  return resolveShownActiveSlotPaths(state, new URL(window.location.href), __basePath);
-}
-
 const historyController = new AppBrowserHistoryController({
   initialHistoryState: window.history.state,
   maxHistoryStateSnapshots: MAX_HISTORY_STATE_SNAPSHOTS,
@@ -409,7 +397,7 @@ const historyController = new AppBrowserHistoryController({
     if (!hasBrowserRouterState()) return null;
     const routerState = getBrowserRouterState();
     return {
-      activeSlotPaths: resolveCurrentlyShownActiveSlotPaths(routerState),
+      activeSlotPaths: resolveActiveSlotPaths(routerState.slotBindings),
       bfcacheIds: routerState.bfcacheIds,
       previousNextUrl: routerState.previousNextUrl,
     };
@@ -431,7 +419,7 @@ const browserNavigationController = createAppBrowserNavigationController({
     historyController.syncCurrentHistoryStatePreviousNextUrl(
       previousNextUrl,
       bfcacheIds,
-      visibleState === undefined ? undefined : resolveCurrentlyShownActiveSlotPaths(visibleState),
+      visibleState === undefined ? undefined : resolveActiveSlotPaths(visibleState.slotBindings),
     ),
 });
 const discardedServerActionRefreshScheduler = hasServerActions
@@ -1704,22 +1692,11 @@ function BrowserRoot({
     }
 
     historyController.writeHydratedHistoryMetadata({
-      // A child's layout effect can have written a shallow entry before this
-      // one runs, while no router state was attached to resolve its slots.
-      activeSlotPaths: resolveCurrentlyShownActiveSlotPaths({
-        navigationSnapshot: treeState.navigationSnapshot,
-        slotBindings: treeState.slotBindings,
-      }),
+      activeSlotPaths: resolveActiveSlotPaths(treeState.slotBindings),
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
-  }, [
-    treeState.bfcacheIds,
-    treeState.navigationSnapshot,
-    treeState.previousNextUrl,
-    treeState.renderId,
-    treeState.slotBindings,
-  ]);
+  }, [treeState.bfcacheIds, treeState.previousNextUrl, treeState.renderId, treeState.slotBindings]);
 
   const routeTree = createElement(
     RedirectBoundary,
@@ -2587,10 +2564,12 @@ function bootstrapHydration(
               })
             : [];
         // A traversal starts from another entry: the slots that entry kept,
-        // each with the URL it was rendered at, come from its history state.
+        // each with the URL it was rendered at, come from its history state,
+        // unless a raw history write made it (see
+        // readHistoryStateTraversalKeptSlotPaths).
         const traversalActiveSlotPaths =
           navigationKind === "traverse"
-            ? readHistoryStateActiveSlotPaths(activeTraversalIntent?.historyState)
+            ? readHistoryStateTraversalKeptSlotPaths(activeTraversalIntent?.historyState)
             : null;
         const persistedSourcePageRefreshes = shouldSupplementVisibleBranches
           ? resolvePersistedSourcePageRefreshes({
@@ -2615,7 +2594,7 @@ function bootstrapHydration(
           historyController.syncCurrentHistoryStatePreviousNextUrl(
             requestPreviousNextUrl,
             getBrowserRouterState().bfcacheIds,
-            resolveCurrentlyShownActiveSlotPaths(getBrowserRouterState()),
+            resolveActiveSlotPaths(getBrowserRouterState().slotBindings),
           );
         }
 
@@ -3584,24 +3563,6 @@ function bootstrapHydration(
     flushCommittingNavigationUrl: () => {
       flushPendingHistoryRestoreCommit();
       browserNavigationController.flushCommittingNavigationUrl();
-    },
-    // From the visible state, which keeps the URL its page was committed at:
-    // the paths the current entry recorded can no longer tell the page's slots
-    // from one an earlier page left at the same URL.
-    // The write discards a navigation that hasn't begun committing and keeps
-    // the committed tree (discardPendingNavigation below), so its entry records
-    // that tree's slots, never those of a destination still rendering.
-    resolveShallowHistoryActiveSlotPaths: (href) => {
-      if (!hasBrowserRouterState()) return null;
-      const copiedState =
-        (browserNavigationController.wouldDiscardPendingNavigation()
-          ? historyController.readCurrentTreeSnapshot()
-          : null) ?? getBrowserRouterState();
-      return resolveShownActiveSlotPaths(
-        copiedState,
-        new URL(href, window.location.href),
-        __basePath,
-      );
     },
   });
 

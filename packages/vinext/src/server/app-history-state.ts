@@ -288,27 +288,16 @@ export function createHistoryStateWithNavigationMetadata(
   return Object.keys(nextState).length > 0 ? nextState : null;
 }
 
-/**
- * The state of an entry a raw history write creates, keeping the current
- * entry's App Router metadata. `shownSlotPaths` are the visible state's active
- * slot paths as of the URL written, when the write moves the URL and the router
- * runs: a shallow write moves the URL without a render, as Next.js'
- * ACTION_RESTORE moves its canonical URL and keeps the tree, so the slots the
- * shown page rendered are recorded at the new URL, which a refresh or traversal
- * of that entry requests itself (see resolveShownActiveSlotPaths). Otherwise
- * the current entry's are kept.
- */
 export function createExternalHistoryStatePreservingMetadata(
   callerState: unknown,
   currentHistoryState: unknown,
-  shownSlotPaths?: readonly ActiveSlotPath[],
 ): unknown {
   const previousNextUrl = readHistoryStatePreviousNextUrl(currentHistoryState);
   const traversalIndex = readHistoryStateTraversalIndex(currentHistoryState);
   const bfcacheIds = readHistoryStateBfcacheIds(currentHistoryState);
   const bfcacheVersion = readHistoryStateBfcacheVersion(currentHistoryState);
   const treeSnapshotId = readHistoryStateTreeSnapshotId(currentHistoryState);
-  const activeSlotPaths = shownSlotPaths ?? readHistoryStateActiveSlotPaths(currentHistoryState);
+  const activeSlotPaths = readHistoryStateActiveSlotPaths(currentHistoryState);
 
   const state = createHistoryStateWithNavigationMetadata(callerState, {
     activeSlotPaths,
@@ -402,27 +391,48 @@ function isTreeSnapshotId(value: unknown): value is string {
 }
 
 /**
+ * The slots a traversal to an entry keeps, each with the URL it was rendered
+ * at, or null when the entry can't name them: an entry a raw history write
+ * created (a shallow write moves the URL without a render, so the slots it
+ * copied may not be the ones it shows) or one an earlier bundle wrote. A
+ * traversal to such an entry merges its retained renders unconstrained, as
+ * before slots were kept with their URLs.
+ */
+export function readHistoryStateTraversalKeptSlotPaths(
+  state: unknown,
+): readonly ActiveSlotPath[] | null {
+  return isExternalHistoryState(state) ? null : readHistoryStateActiveSlotPaths(state);
+}
+
+/**
  * The URLs a traversal to an entry refetches the slots it kept from, without
- * basePath. An entry written before history kept each slot with its URL holds
- * only their pathnames, under `__vinext_activeRoutePaths`. History state
- * outlives the document, so a traversal after a reload onto a newer bundle can
- * start from such an entry: its slots are refetched at those pathnames with the
- * traversal URL's search, as that bundle refetched them. It names no slot, so
- * a render of one of its URLs is merged as before, unconstrained.
+ * basePath. An entry that can't name its slots' URLs (see
+ * readHistoryStateTraversalKeptSlotPaths) has them refetched at their pathnames
+ * with the traversal URL's search, as before: that is the pathnames of the
+ * slots a raw history write copied, or those an earlier bundle recorded under
+ * `__vinext_activeRoutePaths`. History state outlives the document, so a
+ * traversal after a reload onto a newer bundle can start from such an entry.
  */
 export function readHistoryStateTraversalSourcePaths(
   state: unknown,
   traversalSearch: string,
 ): readonly Pick<ActiveSlotPath, "pathAndSearch">[] | null {
-  const slotPaths = readHistoryStateActiveSlotPaths(state);
-  if (slotPaths !== null) return slotPaths;
-  const value = readHistoryStateRecord(state)?.[VINEXT_LEGACY_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY];
-  if (!Array.isArray(value)) return null;
+  const keptSlotPaths = readHistoryStateTraversalKeptSlotPaths(state);
+  if (keptSlotPaths !== null) return keptSlotPaths;
+  const copiedSlotPaths = readHistoryStateActiveSlotPaths(state);
+  const pathnames =
+    copiedSlotPaths === null
+      ? readHistoryStateRecord(state)?.[VINEXT_LEGACY_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY]
+      : copiedSlotPaths.map(({ pathAndSearch }) => {
+          const searchIndex = pathAndSearch.indexOf("?");
+          return searchIndex === -1 ? pathAndSearch : pathAndSearch.slice(0, searchIndex);
+        });
+  if (!Array.isArray(pathnames)) return null;
   const sourcePaths = new Set<string>();
-  for (const entry of value) {
-    // Those entries recorded pathnames only, on the current origin.
-    if (!isSameOriginRefreshPathAndSearch(entry) || entry.includes("?")) return null;
-    sourcePaths.add(`${entry}${traversalSearch}`);
+  for (const pathname of pathnames) {
+    // Pathnames only, on the current origin: history state is page-writable.
+    if (!isSameOriginRefreshPathAndSearch(pathname) || pathname.includes("?")) return null;
+    sourcePaths.add(`${pathname}${traversalSearch}`);
   }
   return sourcePaths.size > 0 ? [...sourcePaths].map((pathAndSearch) => ({ pathAndSearch })) : null;
 }

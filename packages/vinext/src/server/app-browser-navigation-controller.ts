@@ -179,11 +179,6 @@ type BrowserNavigationController = {
   abandonPendingBrowserRouterState(pending: PendingBrowserRouterState | null | undefined): void;
   finalizeNavigation(navId: number, pending: PendingBrowserRouterState | null | undefined): void;
   discardPendingNavigation(visibleState: AppRouterState | null): boolean;
-  /**
-   * Whether discardPendingNavigation would discard the pending navigation now,
-   * leaving the visible state it is given in place of the destination.
-   */
-  wouldDiscardPendingNavigation(): boolean;
   flushCommittingNavigationUrl(): void;
   restoreHistorySnapshotVisibleState(options: {
     restoreCopiedExternalHistoryEntry?: boolean;
@@ -545,14 +540,6 @@ export function createAppBrowserNavigationController(
    * tree in a transition, which replaces the navigation's suspended one.
    * Returns whether a navigation was discarded.
    */
-  function wouldDiscardPendingNavigation(): boolean {
-    return (
-      pendingUserNavigationId !== null &&
-      !pendingUserNavigationCommitStarted &&
-      pendingUserNavigationShellHref === null
-    );
-  }
-
   function discardPendingNavigation(visibleState: AppRouterState | null): boolean {
     // Once a render of the navigation starts committing, the destination is
     // visible and later history writes (including from its own layout
@@ -1380,7 +1367,6 @@ export function createAppBrowserNavigationController(
     abandonPendingBrowserRouterState,
     finalizeNavigation,
     discardPendingNavigation,
-    wouldDiscardPendingNavigation,
     flushCommittingNavigationUrl,
     restoreHistorySnapshotVisibleState,
     renderNavigationPayload,

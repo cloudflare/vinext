@@ -975,12 +975,10 @@ describe("next/navigation shim", () => {
     const previousWindow = (globalThis as any).window;
     const externalHistoryStateKey = "__vinext_externalHistoryState";
     const historyActiveSlotPathsKey = "__vinext_activeSlotPaths";
-    // children was kept from /feed; the modal was rendered at the shown URL.
-    const slotPathsShownAt = (pathAndSearch: string) => [
+    const activeSlotPaths = [
       { intercepted: false, pathAndSearch: "/feed", slotId: "slot:children:/" },
-      { intercepted: true, pathAndSearch, slotId: "slot:modal:/" },
+      { intercepted: true, pathAndSearch: "/photo/1", slotId: "slot:modal:/" },
     ];
-    const activeSlotPaths = slotPathsShownAt("/photo/1");
     const historyPreviousNextUrlKey = "__vinext_previousNextUrl";
     const historyTraversalIndexKey = "__vinext_historyIndex";
     const win = {
@@ -1028,19 +1026,11 @@ describe("next/navigation shim", () => {
       const commitAppOwnedHistoryStateWrite = vi.fn();
       const discardPendingNavigation = vi.fn();
       const flushCommittingNavigationUrl = vi.fn();
-      // The router resolves the slot paths of a write with a URL from its
-      // visible state (resolveShownActiveSlotPaths), which keeps the URL its
-      // page was committed at.
-      const resolveShallowHistoryActiveSlotPaths = vi.fn((href: string) => {
-        const url = new URL(href);
-        return slotPathsShownAt(url.pathname + url.search);
-      });
       registerNavigationRuntimeFunctions({
         claimCurrentHistoryTreeSnapshot,
         commitAppOwnedHistoryStateWrite,
         discardPendingNavigation,
         flushCommittingNavigationUrl,
-        resolveShallowHistoryActiveSlotPaths,
       });
       const { pushHistoryStateWithoutNotify } =
         await import("../packages/vinext/src/shims/app-router-navigation.js");
@@ -1048,8 +1038,7 @@ describe("next/navigation shim", () => {
       win.history.pushState({ myData: { foo: "bar" } }, "", "/photo/1?filter=active");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        // A shallow write records the slots the shown page rendered at its URL.
-        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=active"),
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
         myData: { foo: "bar" },
@@ -1058,7 +1047,7 @@ describe("next/navigation shim", () => {
       win.history.pushState(null, "", "/photo/1?filter=pending");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=pending"),
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });
@@ -1066,7 +1055,7 @@ describe("next/navigation shim", () => {
       win.history.replaceState(null, "", "/photo/1?filter=archived");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=archived"),
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });
@@ -1074,20 +1063,11 @@ describe("next/navigation shim", () => {
       win.history.replaceState(undefined, "", "/photo/1?filter=all");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveSlotPathsKey]: slotPathsShownAt("/photo/1?filter=all"),
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });
 
-      expect(resolveShallowHistoryActiveSlotPaths.mock.calls).toEqual([
-        ["http://localhost/photo/1?filter=active"],
-        ["http://localhost/photo/1?filter=pending"],
-        ["http://localhost/photo/1?filter=archived"],
-        ["http://localhost/photo/1?filter=all"],
-      ]);
-
-      // Without a router state, the entry keeps the current entry's paths.
-      resolveShallowHistoryActiveSlotPaths.mockReturnValue(null as never);
       win.history.state = { [historyTraversalIndexKey]: 7 };
       win.history.pushState({ next: true }, "", "/photo/1?filter=done");
       expect(win.history.state).toEqual({
@@ -1109,8 +1089,6 @@ describe("next/navigation shim", () => {
       win.history.replaceState({ scroll: 2 }, "", null);
       win.history.pushState({ scroll: 3 }, "", "");
       expect(discardPendingNavigation).toHaveBeenCalledTimes(5);
-      // A state-only write moves no URL: it keeps the current entry's paths.
-      expect(resolveShallowHistoryActiveSlotPaths).toHaveBeenCalledTimes(5);
       expect(win.location.pathname).toBe("/photo/2");
       win.history.state = externalEntryState;
 
