@@ -480,6 +480,8 @@ function runWithUseCacheFillTimeout<T>(
 
 type UseCacheFillTimeout = {
   promise: Promise<never>;
+  /** Aborted with the timeout error when the timer fires. */
+  signal: AbortSignal;
   clear: () => void;
 };
 
@@ -495,10 +497,15 @@ function startUseCacheFillTimeout(): UseCacheFillTimeout | undefined {
   timeout.armed = true;
   const { error, kind, record, track } = timeout;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Like Next.js, which passes a timeout abort signal to the Flight render of
+  // the fill (`timeoutAbortController` in use-cache-wrapper.ts), a timed-out
+  // fill stops rendering, not only loses the race.
+  const controller = new AbortController();
   const promise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       record(error);
       reject(error);
+      controller.abort(error);
     }, getUseCacheFillTimeoutMs(kind));
   });
   // The call clears the timer once its fill settles or times out.
@@ -512,6 +519,7 @@ function startUseCacheFillTimeout(): UseCacheFillTimeout | undefined {
   }
   return {
     promise,
+    signal: controller.signal,
     clear: () => {
       clearTimeout(timer);
       settle?.();
@@ -595,7 +603,11 @@ export function getCacheContext(): CacheContext | null {
 type RscModule = {
   renderToReadableStream: (
     data: unknown,
-    options?: { onError?: (error: unknown) => string | undefined; temporaryReferences?: unknown },
+    options?: {
+      onError?: (error: unknown) => string | undefined;
+      temporaryReferences?: unknown;
+      signal?: AbortSignal;
+    },
   ) => ReadableStream<Uint8Array>;
   createFromReadableStream: <T>(
     stream: ReadableStream<Uint8Array>,
@@ -717,6 +729,8 @@ function uint8ToStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
 async function serializeCacheResult<TResult>(
   result: PromiseLike<TResult>,
   rsc: RscModule,
+  // Aborts the Flight render when the fill times out.
+  signal?: AbortSignal,
 ): Promise<SerializedCacheResult<TResult>> {
   let serializationError: { value: unknown } | undefined;
   const stream = rsc.renderToReadableStream(result, {
@@ -724,6 +738,7 @@ async function serializeCacheResult<TResult>(
       serializationError ??= { value: error };
       return undefined;
     },
+    signal,
   });
   const [returnStream, savedStream] = stream.tee();
 
@@ -1818,7 +1833,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             callFn,
             callArgs,
             cacheVariant,
-            (value) => serializeCacheResult(value, rsc),
+            (value, _ctx, signal) => serializeCacheResult(value, rsc, signal),
             (life) => {
               rejected = true;
               onRejected?.(life);
@@ -2342,7 +2357,13 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   const { result, collectedResult, ctx, effectiveLife } = await runCachedFunctionWithContext<
     T,
     SerializedCacheResult<Awaited<ReturnType<T>>> | null
-  >(fn, args, variant, (value) => serializeCacheResult(value, rsc), onRejected);
+  >(
+    fn,
+    args,
+    variant,
+    (value, _ctx, signal) => serializeCacheResult(value, rsc, signal),
+    onRejected,
+  );
   return {
     result: collectedResult ? collectedResult.result : result,
     cacheable: collectedResult?.cacheEntry !== null,
@@ -2402,6 +2423,8 @@ async function runCachedFunctionWithContext<
   collectResult?: (
     result: PromiseLike<Awaited<ReturnType<T>>>,
     context: CacheContext,
+    /** Aborted when the fill times out, to stop the render collecting it. */
+    signal?: AbortSignal,
   ) => Promise<TCollected>,
   /** Called with the resolved life when `fn` rejects, before the rejection propagates. */
   onRejected?: (life: CacheLifeConfig) => void,
@@ -2481,7 +2504,7 @@ async function runCachedFunctionWithContext<
               onRejected,
             ),
         };
-        collectedResult = await collectResult(lazyValue, ctx);
+        collectedResult = await collectResult(lazyValue, ctx, fillTimeout?.signal);
         return await lazyValue;
       }),
     );

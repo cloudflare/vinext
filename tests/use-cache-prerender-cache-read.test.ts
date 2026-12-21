@@ -131,6 +131,46 @@ describe("prerender cache reads", () => {
     expect(response.status).toBe(500);
   });
 
+  it("stops serializing a fill once it times out", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { prerender } = await setUp(0);
+    let serializedAfterTimeout = false;
+    // The function returns at once, but part of its result resolves only
+    // after the 300ms timeout. The Flight render reads the thenable inside it
+    // only if it is still running then.
+    const slowResult = registerCachedFunction(
+      async () => ({
+        later: new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                inner: {
+                  // oxlint-disable-next-line unicorn/no-thenable
+                  then(onFulfilled: (value: string) => void) {
+                    serializedAfterTimeout = true;
+                    onFulfilled("data");
+                  },
+                },
+              }),
+            600,
+          ),
+        ),
+      }),
+      "test:prerender-cache-read-slow-result",
+      "remote",
+    );
+
+    const response = await prerender(() => {
+      void slowResult().catch(() => {});
+      return new Response("rendered");
+    });
+    expect(response.status).toBe(500);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    expect(serializedAfterTimeout).toBe(false);
+  });
+
   it("accepts the page once its detached call settles", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
