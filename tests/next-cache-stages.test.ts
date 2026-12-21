@@ -7,8 +7,10 @@
  *
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cache-stages.ts
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/lifecycle.js";
@@ -94,5 +96,48 @@ describe("next/cache navigation() and prefetch()", () => {
     const res = await fetch(`${baseUrl}/static-navigation`);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("static stage content");
+  });
+});
+
+describe("next/cache navigation() and prefetch() consumer types", () => {
+  it("declares both through vinext/types", () => {
+    // `vinext/types` loads @vinext/types/next. Its vendored next/cache
+    // declarations come from the pinned next, which doesn't declare these yet.
+    const declarationPath = fileURLToPath(
+      new URL("../packages/types/next/index.d.ts", import.meta.url),
+    );
+    const pages = [
+      "app/static-navigation/page.tsx",
+      "app/runtime-navigation/[id]/page.tsx",
+      "app/runtime-prefetch/[id]/page.tsx",
+    ].map((page) => path.join(FIXTURE_DIR, page));
+    const tscPath = fileURLToPath(
+      new URL("bin/tsc", import.meta.resolve("typescript/package.json")),
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        tscPath,
+        declarationPath,
+        ...pages,
+        "--ignoreConfig",
+        "--jsx",
+        "react-jsx",
+        "--module",
+        "esnext",
+        "--moduleResolution",
+        "bundler",
+        "--noEmit",
+        "--skipLibCheck",
+        "--strict",
+        "--target",
+        "es2022",
+      ],
+      { encoding: "utf8" },
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.stdout + result.stderr).toBe("");
+    expect(result.status).toBe(0);
   });
 });
