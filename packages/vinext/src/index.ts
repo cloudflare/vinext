@@ -458,6 +458,7 @@ import {
   createConvertedCommonJsModules,
   runsOnModuleRunner,
 } from "./plugins/commonjs-module-runner.js";
+import { hideFunctionScopedRequires } from "./plugins/commonjs-lazy-require.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
 import {
@@ -3290,6 +3291,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
+      // A require() inside a function runs only when the function is called.
+      // In a build, keep it out of the hoist so Rolldown bundles it lazily.
+      const hidden = isDev ? null : hideFunctionScopedRequires(code, id);
       const previousProjectLocal = transformProjectLocalCommonJs;
       const previous = transformBundledCommonJsDependencies;
       transformProjectLocalCommonJs = projectLocal && isDev;
@@ -3299,7 +3303,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Do not await here: the filter is consulted synchronously while this
         // environment-scoped flag is set. The remaining async transform work
         // does not read it, so concurrent module transforms cannot cross-talk.
-        result = commonJsTransform.call(this, code, id, ...args);
+        result = commonJsTransform.call(this, hidden?.code ?? code, id, ...args);
       } finally {
         transformProjectLocalCommonJs = previousProjectLocal;
         transformBundledCommonJsDependencies = previous;
@@ -3308,8 +3312,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
           return transformed;
         }
-        const stripped = stripEsmCommonJsExportFacade(transformed.code);
-        return stripped === undefined ? transformed : { ...transformed, code: stripped };
+        const restored = hidden ? hidden.restore(transformed.code) : transformed.code;
+        const stripped = stripEsmCommonJsExportFacade(restored);
+        if (stripped !== undefined) return { ...transformed, code: stripped };
+        return hidden ? { ...transformed, code: restored } : transformed;
       });
     };
     // Modules without any syntax vite-plugin-commonjs could rewrite never
@@ -3648,6 +3654,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // modules vinext:commonjs-module-runner converts, as Node's `require`
       // does. Elsewhere it fails the transform, as before.
       (id, environment) => convertsCommonJsOnModuleRunner(environment, id),
+      // A build leaves require() calls inside functions to Rolldown (see the
+      // vite-plugin-commonjs wrapper above), which keeps their conditions.
+      (_id, environment) => environment.mode !== "dev",
     ),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)

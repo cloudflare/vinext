@@ -21,6 +21,7 @@ function createPlugin(
   resolve: TestResolve,
   filter: TestFilter = (id) => (isConditionalRequireScriptModuleId(id) ? true : undefined),
   defersResolutionErrors?: (id: string) => boolean,
+  leavesFunctionScopedRequires?: (id: string) => boolean,
 ) {
   const createResolver = vi.fn(
     (_config: unknown, options?: { isRequire?: boolean }) =>
@@ -32,6 +33,7 @@ function createPlugin(
     filter,
     undefined,
     defersResolutionErrors,
+    leavesFunctionScopedRequires,
   );
   const configResolved = plugin.configResolved;
   if (typeof configResolved !== "function") throw new Error("missing configResolved hook");
@@ -145,6 +147,34 @@ describe("vinext:require-condition-resolution", () => {
 
     expect(result).toBeNull();
     expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("leaves require calls inside functions to the bundler where the caller says so", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire
+        ? `/app/node_modules/${specifier}/index.cjs`
+        : `/app/node_modules/${specifier}/index.mjs`,
+    );
+    const code = [
+      `const Eager = require("eager");`,
+      `function load() { return require("lazy"); }`,
+      `const loadArrow = (value = require("param")) => value;`,
+    ].join("\n");
+
+    const kept = await getTransform(createPlugin(resolve, undefined, undefined, () => true))(
+      code,
+      "/app/page.ts",
+    );
+    expect(kept?.code).toContain('require("/app/node_modules/eager/index.cjs.vinext-require.js")');
+    expect(kept?.code).toContain('require("lazy")');
+    expect(kept?.code).toContain('require("param")');
+    expect(resolve).not.toHaveBeenCalledWith("lazy", expect.anything(), expect.anything());
+    expect(resolve).not.toHaveBeenCalledWith("param", expect.anything(), expect.anything());
+
+    const rewritten = await getTransform(createPlugin(resolve))(code, "/app/page.ts");
+    expect(rewritten?.code).toContain(
+      'require("/app/node_modules/lazy/index.cjs.vinext-require.js")',
+    );
   });
 
   it("leaves relative, external, and unresolved requires unchanged", async () => {

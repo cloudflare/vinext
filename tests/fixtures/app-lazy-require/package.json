@@ -1,0 +1,11 @@
+{
+  "name": "app-lazy-require-fixture",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#condition": {
+      "require": "./condition-require.js",
+      "import": "./condition-import.js"
+    }
+  }
+}

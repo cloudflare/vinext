@@ -110,7 +110,11 @@ function isPackageSpecifier(specifier: string): boolean {
   );
 }
 
-function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+function collectLiteralRequires(
+  code: string,
+  id: string,
+  skipFunctionScoped: boolean,
+): LiteralRequire[] {
   const lang = scriptParserLanguage(id) ?? "jsx";
   let ast: ESTree.Program;
   try {
@@ -134,6 +138,7 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
   function visit(node: ESTree.Node, parentScope: AstScope): void {
     let scope = parentScope;
     if (isFunctionNode(node)) {
+      if (skipFunctionScoped) return;
       const parameterScope = createAstScope(parentScope);
       collectBindingNames(node.id, parameterScope.bindings);
       for (const parameter of node.params) {
@@ -216,7 +221,8 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
 /**
  * Resolve literal package `require()` calls while Vite still knows they are
  * CommonJS references. `vite-plugin-commonjs` subsequently hoists each call
- * into a static import (`vinext:commonjs-module-runner` into an `import()`);
+ * (in a build, each call outside a function) into a static import
+ * (`vinext:commonjs-module-runner` into an `import()`);
  * without this pre-resolution, Vite sees an
  * `import-statement` and selects the package's `import` export condition. Use
  * Vite's explicit `isRequire` resolver because the dev plugin container does
@@ -235,6 +241,10 @@ export function createRequireConditionResolutionPlugin(
   // call runs (see `failedRequires`). In any other module a resolution error
   // fails the transform.
   defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
+  // Modules whose `require()` calls inside functions the CommonJS transform
+  // leaves to the bundler (see `hideFunctionScopedRequires`), which resolves
+  // them under the `require` conditions itself.
+  leavesFunctionScopedRequires: (id: string, environment: Environment) => boolean = () => false,
 ): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`
   // condition) points at a module that throws the resolution error when it is
@@ -307,7 +317,11 @@ export function createRequireConditionResolutionPlugin(
         ) {
           return null;
         }
-        const requires = collectLiteralRequires(code, id);
+        const requires = collectLiteralRequires(
+          code,
+          id,
+          leavesFunctionScopedRequires(cleanId, this.environment),
+        );
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 
         const defersErrors = defersResolutionErrors(cleanId, this.environment);
