@@ -9,12 +9,17 @@ import type http from "node:http";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-dynamic-params-overlap");
 
-type Target = { baseUrl: string; close: () => Promise<void> };
+type Target = {
+  baseUrl: string;
+  close: () => Promise<void>;
+  prerenderRoutes?: PrerenderRouteResult[];
+};
 
 const targets: Array<[string, () => Promise<Target>]> = [
   [
@@ -42,6 +47,18 @@ const targets: Array<[string, () => Promise<Target>]> = [
         logLevel: "silent",
       });
       await builder.buildApp();
+      const serverDir = path.join(root, "dist", "server");
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const { routes: prerenderRoutes } = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(serverDir, "index.js"),
+        routes: await appRouter(path.join(root, "app")),
+        outDir: path.join(serverDir, "prerendered-routes"),
+        manifestDir: serverDir,
+        config: await resolveNextConfig({}),
+      });
       const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
       const { server } = await startProdServer({
         host: "127.0.0.1",
@@ -53,6 +70,7 @@ const targets: Array<[string, () => Promise<Target>]> = [
       if (!address || typeof address === "string") throw new Error("Server did not bind");
       return {
         baseUrl: `http://127.0.0.1:${address.port}`,
+        prerenderRoutes,
         async close() {
           await new Promise<void>((resolve) => server.close(() => resolve()));
           await removeIsolatedFixture(root);
@@ -112,6 +130,57 @@ describe.each(targets)("dynamicParams = false overlap (%s)", (_name, start) => {
     });
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ route: "catch-all", rest: ["unlisted"] });
+  });
+
+  it("keeps a cached catch-all's entry apart from the closed route's", async () => {
+    // The closed route reads the cache before it checks its params, so the
+    // catch-all's entry must not be the one the closed route reads for the
+    // path, or a stale hit would regenerate it as the closed route. That holds
+    // for a path the catch-all lists too, which the build leaves to runtime.
+    for (const pathname of ["/isr-overlap/unlisted", "/isr-overlap/prerendered"]) {
+      const segment = pathname.slice("/isr-overlap/".length);
+      const cacheStates: Array<string | null> = [];
+      const read = async () => {
+        const response = await fetch(`${target.baseUrl}${pathname}`);
+        cacheStates.push(response.headers.get("x-nextjs-cache"));
+        return { status: response.status, html: await response.text() };
+      };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { status, html } = await read();
+        expect(status).toBe(200);
+        expect(html).toContain(`<p id="catch-all">${segment}</p>`);
+        expect(html).not.toContain("Specific route");
+        // Let the entry go stale, so the next read regenerates it.
+        await new Promise((resolve) => setTimeout(resolve, 1_200));
+      }
+      const { html } = await read();
+      expect(html).toContain(`<p id="catch-all">${segment}</p>`);
+      expect(html).not.toContain("Specific route");
+      // The catch-all's response is stored and read back, as for its own path.
+      if (_name === "production") expect(cacheStates).toContain("STALE");
+    }
+  });
+
+  it("leaves a catch-all path the closed route rejects to runtime at build time", () => {
+    if (!target.prerenderRoutes) return;
+    const isrRoutes = target.prerenderRoutes.filter((route) =>
+      route.route.startsWith("/isr-overlap/"),
+    );
+    expect(isrRoutes).toHaveLength(2);
+    expect(isrRoutes).toContainEqual(
+      expect.objectContaining({
+        route: "/isr-overlap/:slug",
+        path: "/isr-overlap/known",
+        status: "rendered",
+      }),
+    );
+    // Rendered only past the closed route's rejection, so not stored under
+    // the path the closed route reads.
+    expect(isrRoutes).toContainEqual({
+      route: "/isr-overlap/:rest+",
+      status: "skipped",
+      reason: "dynamic",
+    });
   });
 
   it("answers an unlisted route-tree prefetch with the less specific catch-all's tree", async () => {

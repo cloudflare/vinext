@@ -2162,10 +2162,17 @@ export async function prerenderApp({
               mode === "export" ? null : readPrerenderSpecialErrorHeader(response.headers);
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
-            if (!ok || cacheControl.includes("no-store")) {
+            // A route reached past a dynamicParams = false route that rejected
+            // the path is left to runtime, where it keeps a cache entry of its
+            // own: the build would store it under the path, which the
+            // rejecting route reads first.
+            const leftToRuntime =
+              mode === "default" && response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1";
+            if (!ok || leftToRuntime || cacheControl.includes("no-store")) {
               await response.body?.cancel();
               return {
                 cacheControl,
+                leftToRuntime,
                 linkHeader,
                 html: null,
                 ok,
@@ -2185,6 +2192,7 @@ export async function prerenderApp({
             const processCacheLife = _consumeRequestScopedCacheLife();
             return {
               cacheControl,
+              leftToRuntime: false,
               linkHeader,
               html,
               ok: true,
@@ -2198,6 +2206,9 @@ export async function prerenderApp({
           },
         );
         const htmlCacheControl = htmlRender.cacheControl;
+        if (htmlRender.leftToRuntime) {
+          return { route: routePattern, status: "skipped", reason: "dynamic" };
+        }
         if (!htmlRender.ok) {
           if (isSpeculative && !htmlRender.fatal) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
