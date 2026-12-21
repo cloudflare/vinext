@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#conditional": {
+      "import": "./styles/global.css",
+      "require": "./lib/value.cjs"
+    }
+  }
+}

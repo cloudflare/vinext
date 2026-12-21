@@ -103,7 +103,9 @@ function checkGlobalCssImport(
  * Like Turbopack, it checks resolved modules, so an import is checked whatever
  * its specifier looks like (an alias, a `package.json#imports` subpath). The
  * build checks the client module graph once it is complete; the dev server
- * checks each import as Vite resolves it, failing the importer's request.
+ * checks each import as Vite resolves it, failing the importer's request. Dev
+ * leaves out require() calls, and imports that another plugin's `pre`
+ * resolver, ordered ahead of this one, resolves first: the build checks both.
  */
 export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin[] {
   return [
@@ -115,6 +117,12 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         order: "pre",
         async handler(source, importer, resolveOptions) {
           if (!importer || source.startsWith("data:")) return null;
+          // Vite's dev `this.resolve()` drops `options.kind`, so for a
+          // require() call the nested result can be a dependency's `import`
+          // export where the outer pass picks its `require` export. Neither
+          // this check nor the resolution may use it: require() calls are
+          // checked by the build only.
+          if (resolveOptions.kind === "require-call") return null;
           if (this.environment.config.consumer !== "client") return null;
           if (isStylesheetModule(importer) || !options.isEnabled()) return null;
 
@@ -131,11 +139,7 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
             );
             if (error !== null) this.error(error);
           }
-          // Reuse the nested result, except for require() calls: Vite's dev
-          // `this.resolve()` drops `options.kind`, so the nested result can
-          // carry a dependency's `import` export where the outer pass would
-          // pick its `require` export.
-          return resolveOptions.kind === "require-call" ? null : resolved;
+          return resolved;
         },
       },
     },

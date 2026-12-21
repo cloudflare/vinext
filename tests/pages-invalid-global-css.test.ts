@@ -262,3 +262,33 @@ describe("Invalid Global CSS imported from a custom-extension page (dev)", () =>
     expect(body).toMatch(/Location:.*pages[\\/]index\.md/);
   });
 });
+
+describe("A require() whose require target is not a stylesheet (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-global-css-require-condition"),
+      "vinext-pages-global-css-require-condition-dev-",
+    );
+    ({ server } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("resolves it with the require condition, without a css-global error", async () => {
+    // `#conditional` maps `import` to global CSS and `require` to a CommonJS
+    // file: a require() loads the CommonJS file, so it adds no global CSS.
+    const resolved = await server.environments.client.pluginContainer.resolveId(
+      "#conditional",
+      path.join(fixtureRoot, "pages", "index.js"),
+      { kind: "require-call" },
+    );
+
+    expect(resolved?.id).toMatch(/[\\/]lib[\\/]value\.cjs$/);
+  });
+});
