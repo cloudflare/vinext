@@ -1067,11 +1067,16 @@ function bindsRequire(program: ESTree.Program): boolean {
  * itself ({@link bindsRequire}) is left as it is too.
  */
 function shouldConvertLooseCommonJs(code: string, isCjsExtension: boolean): boolean {
-  const record = parseModuleRecord(code, "js");
+  // `vinext:jsx-in-js` lowers JSX in a `node_modules` file with a React
+  // directive before the conversion sees it, but after
+  // `vinext:require-condition-resolution` does. Parse such a file as JSX, so
+  // both hooks reach the same answer from the raw and the lowered source.
+  const lang = hasReactDirective(code) ? "jsx" : "js";
+  const record = parseModuleRecord(code, lang);
   if (record === null || (!isCjsExtension && record.hasModuleSyntax)) return false;
   let program: ESTree.Program;
   try {
-    program = parseProgram(code);
+    program = parseProgram(code, { lang });
   } catch {
     return false;
   }
