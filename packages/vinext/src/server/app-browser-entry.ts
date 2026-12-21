@@ -124,6 +124,7 @@ import {
   requireCompleteSupplementalRefresh,
   resolvePersistedRefreshInterceptions,
   resolvePersistedSourcePageRefreshes,
+  resolveHistoryKeptSlots,
   resolveKeptSlots,
   resolveServerActionSupplementalRefresh,
   resolveSupplementalRefreshes,
@@ -156,12 +157,13 @@ import {
   isCacheRestorableAppPayloadMetadata,
   isCompleteAppPayloadMetadata,
   isExternalHistoryState,
-  readHistoryStateActiveRoutePaths,
+  readHistoryStateActiveSlotPaths,
   readHistoryStatePreviousNextUrl,
-  resolveActiveRoutePaths,
+  resolveActiveSlotPaths,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
   type AppNavigationPayloadOrigin,
+  type ActiveSlotPath,
   type AppRouterState,
   type HistoryTraversalIntent,
   type OperationLane,
@@ -392,7 +394,7 @@ const historyController = new AppBrowserHistoryController({
     if (!hasBrowserRouterState()) return null;
     const routerState = getBrowserRouterState();
     return {
-      activeRoutePaths: resolveActiveRoutePaths(routerState.slotBindings),
+      activeSlotPaths: resolveActiveSlotPaths(routerState.slotBindings),
       bfcacheIds: routerState.bfcacheIds,
       previousNextUrl: routerState.previousNextUrl,
     };
@@ -716,7 +718,7 @@ function resolveUnheldSourcePageRefreshes(
     return [];
   }
   return resolvePersistedSourcePageRefreshes({
-    activeRoutePaths: [],
+    activeSlotPaths: [],
     basePath: __basePath,
     refreshUrl: targetUrl,
     state: { previousNextUrl, slotBindings: [] },
@@ -873,7 +875,7 @@ function createActionInitiationSnapshot() {
 type ActionInitiationSnapshot = ReturnType<typeof createActionInitiationSnapshot>;
 
 function createNavigationCommitEffect(options: {
-  activeRoutePaths: readonly string[];
+  activeSlotPaths: readonly ActiveSlotPath[];
   bfcacheIds: Readonly<Record<string, string>>;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -886,7 +888,7 @@ function createNavigationCommitEffect(options: {
   publish(commit: { releaseSnapshot: boolean }): void;
 } {
   const {
-    activeRoutePaths,
+    activeSlotPaths,
     bfcacheIds,
     href,
     historyUpdateMode,
@@ -904,7 +906,7 @@ function createNavigationCommitEffect(options: {
       if (!browserNavigationController.isCurrentNavigation(navId)) return;
 
       historyController.commitNavigationHistory({
-        activeRoutePaths,
+        activeSlotPaths,
         bfcacheIds,
         href,
         // Without an update mode the current entry keeps its URL and only
@@ -1675,7 +1677,7 @@ function BrowserRoot({
     }
 
     historyController.writeHydratedHistoryMetadata({
-      activeRoutePaths: resolveActiveRoutePaths(treeState.slotBindings),
+      activeSlotPaths: resolveActiveSlotPaths(treeState.slotBindings),
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
@@ -2536,12 +2538,16 @@ function bootstrapHydration(
                 state: navigationInitiationState,
               })
             : [];
+        // A traversal starts from another entry: the slots that entry kept,
+        // each with the URL it was rendered at, come from its history state.
+        const traversalActiveSlotPaths =
+          navigationKind === "traverse"
+            ? readHistoryStateActiveSlotPaths(activeTraversalIntent?.historyState)
+            : null;
         const persistedSourcePageRefreshes = shouldSupplementVisibleBranches
           ? resolvePersistedSourcePageRefreshes({
-              activeRoutePaths:
-                navigationKind === "traverse"
-                  ? (readHistoryStateActiveRoutePaths(activeTraversalIntent?.historyState) ?? [])
-                  : undefined,
+              activeSlotPaths:
+                navigationKind === "traverse" ? (traversalActiveSlotPaths ?? []) : undefined,
               basePath: __basePath,
               refreshUrl: url,
               state:
@@ -2556,7 +2562,7 @@ function bootstrapHydration(
           historyController.syncCurrentHistoryStatePreviousNextUrl(
             requestPreviousNextUrl,
             getBrowserRouterState().bfcacheIds,
-            resolveActiveRoutePaths(getBrowserRouterState().slotBindings),
+            resolveActiveSlotPaths(getBrowserRouterState().slotBindings),
           );
         }
 
@@ -3155,7 +3161,7 @@ function bootstrapHydration(
             basePath: __basePath,
             keptSlots:
               navigationKind === "traverse"
-                ? null
+                ? resolveHistoryKeptSlots(traversalActiveSlotPaths)
                 : resolveKeptSlots(navigationInitiationState.slotBindings),
             previousNextUrl:
               navigationKind === "traverse"

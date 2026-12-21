@@ -12,7 +12,7 @@ import {
   type AppElementsSlotBinding,
 } from "./app-elements.js";
 import { rendersSiblingIntercept, type AppRouterState } from "./app-browser-state.js";
-import { resolveActiveRoutePaths } from "./app-history-state.js";
+import { resolveActiveSlotPaths, type ActiveSlotPath } from "./app-history-state.js";
 import { isRouteMissInterceptionSource } from "./app-interception-context-header.js";
 import { isNestedBfcacheSlotSegmentIdFor } from "./bfcache-identity.js";
 import type {
@@ -127,6 +127,23 @@ export function resolveKeptSlots(
     }
   }
   return keptSlots;
+}
+
+/**
+ * The slots a history entry's state kept, each with the URL it was rendered
+ * at, for a traversal that starts from another entry; null when the entry names
+ * none.
+ */
+export function resolveHistoryKeptSlots(
+  activeSlotPaths: readonly ActiveSlotPath[] | null,
+): ReadonlyMap<string, KeptSlot> | null {
+  if (activeSlotPaths === null) return null;
+  return new Map(
+    activeSlotPaths.map(({ intercepted, pathAndSearch, slotId }) => [
+      slotId,
+      { intercepted, pathAndSearch },
+    ]),
+  );
 }
 
 function keptFrom(
@@ -330,9 +347,14 @@ export function mergeRefreshedParallelSlot(
       refreshedBindings.map((binding) => binding.slotId),
     );
     // An intercepted payload's own entries stay its own: the source's render
-    // fills only the ones it left out.
+    // fills only the ones it left out. So do the current route's: a render of
+    // the same route at another URL, a retained slot's search, fills only the
+    // slots kept from that URL, never the page the current URL rendered.
     copyRefreshedBranchElements(merged, refreshedElements, {
-      overwrite: currentMetadata.retainedElementIds.length === 0,
+      overwrite:
+        currentMetadata.retainedElementIds.length === 0 &&
+        (currentMetadata.interception !== null ||
+          refreshedMetadata.routeId !== currentMetadata.routeId),
     });
     return supplyRetainedElements(merged, refreshedElements);
   }
@@ -411,8 +433,9 @@ export function createInterceptionSourceRefreshMerge(options: {
   basePath?: string;
   /**
    * The slots of the state the fan-out refreshes, each with the URL it was kept
-   * from and whether it showed an intercept (see resolveKeptSlots), or null
-   * when the fan-out starts from another entry.
+   * from and whether it showed an intercept (see resolveKeptSlots and, for a
+   * traversal, resolveHistoryKeptSlots), or null when the fan-out starts from
+   * an entry whose history state names none.
    */
   keptSlots?: ReadonlyMap<string, KeptSlot> | null;
   previousNextUrl: string | null;
@@ -471,8 +494,8 @@ export function createInterceptionSourceRefreshMerge(options: {
   const untakenPayloads = new WeakSet<AppElements>();
   // Whether the render fetched from this path can fill a slot the whole
   // intercepting route left: the render of the URL the client kept the slot
-  // from or, for a fan-out that starts from another entry, which names no such
-  // URL, the render of the source's.
+  // from or, for a fan-out that starts from an entry that names no such URL,
+  // the render of the source's.
   const fillsLeftSlot = (
     pathAndSearch: string,
     primary: AppElements,
@@ -707,7 +730,7 @@ function copyRefreshedBranchElements(
 }
 
 export function resolvePersistedSourcePageRefreshes(options: {
-  activeRoutePaths?: readonly string[];
+  activeSlotPaths?: readonly ActiveSlotPath[];
   basePath: string;
   refreshUrl: URL;
   state: Pick<AppRouterState, "previousNextUrl" | "slotBindings"> &
@@ -750,8 +773,9 @@ export function resolvePersistedSourcePageRefreshes(options: {
   // the refresh URL itself, so the last filter below leaves them to the
   // refresh request, as Next.js refetches only a reused segment's URL that
   // differs from the current one.
-  const activeRoutePaths =
-    options.activeRoutePaths ?? resolveActiveRoutePaths(options.state.slotBindings);
+  const activeSlotPaths =
+    options.activeSlotPaths ?? resolveActiveSlotPaths(options.state.slotBindings);
+  const activeRoutePaths = new Set(activeSlotPaths.map((slotPath) => slotPath.pathAndSearch));
   for (const activeRoutePathAndSearch of activeRoutePaths) {
     const searchIndex = activeRoutePathAndSearch.indexOf("?");
     const activeRoutePath =

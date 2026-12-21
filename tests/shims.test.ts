@@ -657,7 +657,9 @@ describe("next/navigation shim", () => {
     const previousWindow = (globalThis as any).window;
     const previousDocument = (globalThis as any).document;
     let historyState: unknown = {
-      __vinext_activeRoutePaths: ["/current"],
+      __vinext_activeSlotPaths: [
+        { intercepted: false, pathAndSearch: "/current", slotId: "slot:children:/" },
+      ],
       __vinext_bfcacheIds: { "page:/current": "_b_1_" },
       __vinext_bfcacheVersion: 2,
       __vinext_previousNextUrl: "/feed",
@@ -727,7 +729,9 @@ describe("next/navigation shim", () => {
       );
       expect(pushState).toHaveBeenCalledWith(
         {
-          __vinext_activeRoutePaths: ["/current"],
+          __vinext_activeSlotPaths: [
+            { intercepted: false, pathAndSearch: "/current", slotId: "slot:children:/" },
+          ],
           __vinext_bfcacheIds: { "page:/current": "_b_1_" },
           __vinext_bfcacheVersion: 2,
           __vinext_previousNextUrl: "/feed",
@@ -970,7 +974,11 @@ describe("next/navigation shim", () => {
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/shallow-routing/shallow-routing.test.ts
     const previousWindow = (globalThis as any).window;
     const externalHistoryStateKey = "__vinext_externalHistoryState";
-    const historyActiveRoutePathsKey = "__vinext_activeRoutePaths";
+    const historyActiveSlotPathsKey = "__vinext_activeSlotPaths";
+    const activeSlotPaths = [
+      { intercepted: false, pathAndSearch: "/feed", slotId: "slot:children:/" },
+      { intercepted: true, pathAndSearch: "/photo/1", slotId: "slot:modal:/" },
+    ];
     const historyPreviousNextUrlKey = "__vinext_previousNextUrl";
     const historyTraversalIndexKey = "__vinext_historyIndex";
     const win = {
@@ -983,7 +991,7 @@ describe("next/navigation shim", () => {
       },
       history: {
         state: {
-          [historyActiveRoutePathsKey]: ["/feed", "/photo/1"],
+          [historyActiveSlotPathsKey]: activeSlotPaths,
           [historyPreviousNextUrlKey]: "/feed",
           [historyTraversalIndexKey]: 4,
         } as unknown,
@@ -1030,7 +1038,7 @@ describe("next/navigation shim", () => {
       win.history.pushState({ myData: { foo: "bar" } }, "", "/photo/1?filter=active");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveRoutePathsKey]: ["/feed", "/photo/1"],
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
         myData: { foo: "bar" },
@@ -1039,7 +1047,7 @@ describe("next/navigation shim", () => {
       win.history.pushState(null, "", "/photo/1?filter=pending");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveRoutePathsKey]: ["/feed", "/photo/1"],
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });
@@ -1047,7 +1055,7 @@ describe("next/navigation shim", () => {
       win.history.replaceState(null, "", "/photo/1?filter=archived");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveRoutePathsKey]: ["/feed", "/photo/1"],
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });
@@ -1055,7 +1063,7 @@ describe("next/navigation shim", () => {
       win.history.replaceState(undefined, "", "/photo/1?filter=all");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
-        [historyActiveRoutePathsKey]: ["/feed", "/photo/1"],
+        [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
       });

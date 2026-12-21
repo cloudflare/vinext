@@ -125,14 +125,14 @@ import {
   isCacheRestorableAppPayloadMetadata,
   isHistoryStateBfcacheVersionCurrent,
   isExternalHistoryState,
-  readHistoryStateActiveRoutePaths,
+  readHistoryStateActiveSlotPaths,
   readHistoryStateBfcacheIds,
   readHistoryStateBfcacheVersion,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
-  resolveActiveRoutePaths,
+  resolveActiveSlotPaths,
   resolveHistoryTraversalIntent,
   resolveServerActionRequestState,
   resolvePendingNavigationCommitDispositionDecision,
@@ -4331,7 +4331,7 @@ describe("app browser navigation controller", () => {
       const committedState = await pendingRouterState.promise;
       expect(createNavigationCommitEffect).toHaveBeenCalledWith(
         expect.objectContaining({
-          activeRoutePaths: resolveActiveRoutePaths(committedState.slotBindings),
+          activeSlotPaths: resolveActiveSlotPaths(committedState.slotBindings),
           bfcacheIds: committedState.bfcacheIds,
         }),
       );
@@ -7107,40 +7107,54 @@ describe("app browser entry previousNextUrl helpers", () => {
     expect(readHistoryStateTraversalIndex(state)).toBe(4);
   });
 
-  it("stores canonical active route evidence for the history entry", () => {
+  it("stores each active slot with the URL it was rendered at for the history entry", () => {
+    const activeSlotPaths = [
+      { intercepted: false, pathAndSearch: "/detail-page?value=first", slotId: "slot:side:/" },
+      { intercepted: true, pathAndSearch: "/dashboard/settings", slotId: "slot:modal:/" },
+    ];
     const state = createHistoryStateWithNavigationMetadata(null, {
-      activeRoutePaths: ["/detail-page", "/detail-page", "/dashboard/settings"],
+      activeSlotPaths,
       previousNextUrl: null,
     });
 
-    expect(readHistoryStateActiveRoutePaths(state)).toEqual([
-      "/detail-page",
-      "/dashboard/settings",
-    ]);
+    expect(readHistoryStateActiveSlotPaths(state)).toEqual(activeSlotPaths);
   });
 
-  it("rejects malformed active route evidence from history state", () => {
-    for (const activeRoutePaths of [
-      ["detail-page"],
-      ["//other-origin.example/detail-page"],
-      ["/detail-page#stale"],
-      ["/detail-page?stale#1"],
-      ["/detail-page\\stale"],
-      ["/detail-page\0stale"],
+  it("rejects malformed active slot evidence from history state", () => {
+    const slotPath = (pathAndSearch: unknown, slotId: unknown = "slot:side:/") => ({
+      intercepted: false,
+      pathAndSearch,
+      slotId,
+    });
+    for (const activeSlotPaths of [
+      ["/detail-page"],
+      [slotPath("detail-page")],
+      [slotPath("//other-origin.example/detail-page")],
+      [slotPath("/detail-page#stale")],
+      [slotPath("/detail-page?stale#1")],
+      [slotPath("/detail-page\\stale")],
+      [slotPath("/detail-page\0stale")],
       // A URL parser drops a tab, so this would name //other-origin.example.
-      ["/\t/other-origin.example/detail-page"],
-      ["/detail-page", 42],
+      [slotPath("/\t/other-origin.example/detail-page")],
+      [slotPath("/detail-page"), slotPath(42, "slot:other:/")],
+      [slotPath("/detail-page", "side")],
+      [slotPath("/detail-page"), slotPath("/feed")],
+      [{ pathAndSearch: "/detail-page", slotId: "slot:side:/" }],
     ]) {
       expect(
-        readHistoryStateActiveRoutePaths({ __vinext_activeRoutePaths: activeRoutePaths }),
+        readHistoryStateActiveSlotPaths({ __vinext_activeSlotPaths: activeSlotPaths }),
       ).toBeNull();
     }
-    // A retained slot is refetched with the search it was rendered with.
+    // A retained slot is refetched with the search it was rendered with, and a
+    // URL parser keeps a backslash in the search.
     expect(
-      readHistoryStateActiveRoutePaths({
-        __vinext_activeRoutePaths: ["/detail-page?value=first", "/feed"],
+      readHistoryStateActiveSlotPaths({
+        __vinext_activeSlotPaths: [
+          slotPath("/detail-page?value=a\\b"),
+          slotPath("/feed", "slot:children:/"),
+        ],
       }),
-    ).toEqual(["/detail-page?value=first", "/feed"]);
+    ).toEqual([slotPath("/detail-page?value=a\\b"), slotPath("/feed", "slot:children:/")]);
   });
 
   // Next.js refetches a reused segment at the URL of the route it came from:

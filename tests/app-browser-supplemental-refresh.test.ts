@@ -8,6 +8,7 @@ import {
   resolvePersistedRefreshInterceptions,
   resolvePersistedSourcePageRefreshes,
   resolveServerActionSupplementalRefresh,
+  resolveHistoryKeptSlots,
   resolveKeptSlots,
   resolveSupplementalRefreshes,
   SupplementalRefreshError,
@@ -15,17 +16,34 @@ import {
   takesSupplementalRefreshes,
 } from "../packages/vinext/src/server/app-browser-supplemental-refresh.js";
 import {
+  APP_ROUTE_HEAD_ID_PREFIX,
   AppElementsWire,
   bindAppElementsSlotRefreshPathAndSearch,
   type AppElements,
+  type AppElementsSlotBinding,
 } from "../packages/vinext/src/server/app-elements.js";
 import { holdsInterceptionSourceTree } from "../packages/vinext/src/server/app-retained-elements.js";
-import { resolveActiveRoutePaths } from "../packages/vinext/src/server/app-history-state.js";
+import {
+  createHistoryStateWithNavigationMetadata,
+  readHistoryStateActiveSlotPaths,
+  resolveActiveSlotPaths,
+  type ActiveSlotPath,
+} from "../packages/vinext/src/server/app-history-state.js";
+
 import { createNestedBfcacheSlotSegmentId } from "../packages/vinext/src/server/bfcache-identity.js";
 import type {
   BrowserRouteManifest,
   BrowserRouteManifestInterception,
 } from "../packages/vinext/src/routing/browser-route-manifest.js";
+
+// The slots a history entry names, one per URL.
+function historySlotPaths(...paths: string[]): ActiveSlotPath[] {
+  return paths.map((pathAndSearch, index) => ({
+    intercepted: false,
+    pathAndSearch,
+    slotId: `slot:s${index}:/`,
+  }));
+}
 
 afterEach(() => {
   vi.useRealTimers();
@@ -647,7 +665,7 @@ describe("parallel route supplemental refreshes", () => {
   it("keeps a route segment that repeats the basePath when adding it back", () => {
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: ["/docs/guide"],
+        activeSlotPaths: historySlotPaths("/docs/guide"),
         basePath: "/docs",
         refreshUrl: new URL("https://example.com/docs/docs/guide/modal"),
         state: {
@@ -785,7 +803,7 @@ describe("parallel route supplemental refreshes", () => {
   it("uses the traversed-to history entry instead of routes from the page being left", () => {
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: ["/detail-page"],
+        activeSlotPaths: historySlotPaths("/detail-page"),
         basePath: "",
         refreshUrl: new URL("https://example.com/detail-page"),
         state: {
@@ -841,26 +859,26 @@ describe("parallel route supplemental refreshes", () => {
   it.each([
     {
       name: "a trailing-slash route",
-      activeRoutePaths: ["/foo/bar"],
+      activeSlotPaths: historySlotPaths("/foo/bar"),
       basePath: "",
       refreshUrl: "https://example.com/foo/",
     },
     {
       name: "a trailing-slash route under basePath",
-      activeRoutePaths: ["/foo/bar"],
+      activeSlotPaths: historySlotPaths("/foo/bar"),
       basePath: "/docs",
       refreshUrl: "https://example.com/docs/foo/",
     },
     {
       name: "an encoded Unicode route",
-      activeRoutePaths: ["/café/bar"],
+      activeSlotPaths: historySlotPaths("/café/bar"),
       basePath: "",
       refreshUrl: "https://example.com/caf%C3%A9",
     },
   ])("does not refresh a retained descendant of $name", (testCase) => {
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: testCase.activeRoutePaths,
+        activeSlotPaths: testCase.activeSlotPaths,
         basePath: testCase.basePath,
         refreshUrl: new URL(testCase.refreshUrl),
         state: {
@@ -992,7 +1010,7 @@ describe("parallel route supplemental refreshes", () => {
     // A traversal reads the same URLs from its history entry.
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: resolveActiveRoutePaths(slotBindings),
+        activeSlotPaths: resolveActiveSlotPaths(slotBindings),
         basePath: "/docs",
         refreshUrl,
         state: { previousNextUrl: null, slotBindings: [] },
@@ -1001,7 +1019,7 @@ describe("parallel route supplemental refreshes", () => {
     // A slot rendered at a URL without search is refetched without one.
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: ["/retained-search/one"],
+        activeSlotPaths: historySlotPaths("/retained-search/one"),
         basePath: "/docs",
         refreshUrl,
         state: { previousNextUrl: null, slotBindings: [] },
@@ -1016,113 +1034,192 @@ describe("parallel route supplemental refreshes", () => {
   // The refresh of the retained slot's URL renders that URL's own page in
   // children too. Only the slot kept from that URL takes its render: children
   // stays the refreshed URL's, as Next.js fills only the segments it reused.
-  it("takes only the slots kept from the URL a retained render was fetched from", () => {
-    const keptSlots = resolveKeptSlots([
-      {
-        activeRouteId: "route:/retained-search/three",
-        ownerLayoutId: "layout:/retained-search",
-        refreshPathAndSearch: "/retained-search/three?value=third",
-        slotId: "slot:children:/retained-search",
-        state: "active",
-      },
-      {
-        activeRouteId: "route:/retained-search/one",
-        ownerLayoutId: "layout:/retained-search",
-        refreshPathAndSearch: "/retained-search/one?value=first",
-        slotId: "slot:side:/retained-search",
-        state: "active",
-      },
-    ]);
-    const primary: AppElements = {
+  const retainedSearchBindings: AppElementsSlotBinding[] = [
+    {
+      activeRouteId: "route:/retained-search/three",
+      ownerLayoutId: "layout:/retained-search",
+      refreshPathAndSearch: "/retained-search/three?value=third",
+      slotId: "slot:children:/retained-search",
+      state: "active",
+    },
+    {
+      activeRouteId: "route:/retained-search/one",
+      ownerLayoutId: "layout:/retained-search",
+      refreshPathAndSearch: "/retained-search/one?value=first",
+      slotId: "slot:side:/retained-search",
+      state: "active",
+    },
+  ];
+
+  // A cache-miss traversal starts from another entry, so it reads the slots
+  // that entry kept, each with its URL, from the entry's history state.
+  it.each([
+    { name: "a refresh", keptSlots: resolveKeptSlots(retainedSearchBindings) },
+    {
+      name: "a traversal",
+      keptSlots: resolveHistoryKeptSlots(
+        readHistoryStateActiveSlotPaths(
+          createHistoryStateWithNavigationMetadata(null, {
+            activeSlotPaths: resolveActiveSlotPaths(retainedSearchBindings),
+            previousNextUrl: null,
+          }),
+        ),
+      ),
+    },
+  ])(
+    "takes only the slots kept from the URL a retained render was fetched from on $name",
+    ({ keptSlots }) => {
+      expect(keptSlots).not.toBeNull();
+      const primary: AppElements = {
+        ...AppElementsWire.createMetadataEntries({
+          interceptionContext: null,
+          layoutIds: ["layout:/", "layout:/retained-search"],
+          rootLayoutTreePath: "/",
+          routeId: "route:/retained-search/three",
+          slotBindings: [
+            {
+              activeRouteId: "route:/retained-search/three",
+              ownerLayoutId: "layout:/retained-search",
+              slotId: "slot:children:/retained-search",
+              state: "active",
+            },
+            {
+              ownerLayoutId: "layout:/retained-search",
+              slotId: "slot:side:/retained-search",
+              state: "default",
+            },
+          ],
+        }),
+        "slot:children:/retained-search": "three",
+        "slot:side:/retained-search": "side default",
+      };
+      const renderOf = (pathAndSearch: string, value: string): AppElements =>
+        bindAppElementsSlotRefreshPathAndSearch(
+          {
+            ...AppElementsWire.createMetadataEntries({
+              interceptionContext: null,
+              layoutIds: ["layout:/", "layout:/retained-search"],
+              rootLayoutTreePath: "/",
+              routeId: "route:/retained-search/one",
+              slotBindings: [
+                {
+                  activeRouteId: "route:/retained-search/one",
+                  ownerLayoutId: "layout:/retained-search",
+                  slotId: "slot:children:/retained-search",
+                  state: "active",
+                },
+                {
+                  activeRouteId: "route:/retained-search/one",
+                  ownerLayoutId: "layout:/retained-search",
+                  slotId: "slot:side:/retained-search",
+                  state: "active",
+                },
+              ],
+            }),
+            "slot:children:/retained-search": "one",
+            "slot:side:/retained-search": value,
+          },
+          pathAndSearch,
+        );
+      const refresh = createInterceptionSourceRefreshMerge({
+        basePath: "/docs",
+        keptSlots,
+        previousNextUrl: null,
+        refreshUrl: new URL("https://example.com/docs/retained-search/three?value=third"),
+      });
+
+      const merged = refresh.merge(
+        primary,
+        refresh.track(
+          "/docs/retained-search/one?value=first",
+          renderOf("/retained-search/one?value=first", "first"),
+        ),
+      );
+      expect(merged["slot:children:/retained-search"]).toBe("three");
+      expect(merged["slot:side:/retained-search"]).toBe("first");
+      expect(AppElementsWire.readMetadata(merged).slotBindings).toEqual([
+        expect.objectContaining({
+          slotId: "slot:children:/retained-search",
+          activeRouteId: "route:/retained-search/three",
+        }),
+        expect.objectContaining({
+          slotId: "slot:side:/retained-search",
+          refreshPathAndSearch: "/retained-search/one?value=first",
+          state: "active",
+        }),
+      ]);
+      // A render of the same path with another search fills no slot.
+      expect(
+        refresh.merge(primary, renderOf("/retained-search/one?value=third", "third"))[
+          "slot:side:/retained-search"
+        ],
+      ).toBe("side default");
+    },
+  );
+
+  it("keeps the current page's entries when a retained slot's render is of the same route", () => {
+    const routeHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}route:/same`;
+    const renderOf = (value: string, side: string): AppElements => ({
       ...AppElementsWire.createMetadataEntries({
         interceptionContext: null,
-        layoutIds: ["layout:/", "layout:/retained-search"],
+        layoutIds: ["layout:/"],
         rootLayoutTreePath: "/",
-        routeId: "route:/retained-search/three",
+        routeId: "route:/same",
         slotBindings: [
           {
-            activeRouteId: "route:/retained-search/three",
-            ownerLayoutId: "layout:/retained-search",
-            slotId: "slot:children:/retained-search",
+            activeRouteId: "route:/same",
+            ownerLayoutId: "layout:/",
+            slotId: "slot:children:/",
             state: "active",
           },
           {
-            ownerLayoutId: "layout:/retained-search",
-            slotId: "slot:side:/retained-search",
-            state: "default",
+            activeRouteId: "route:/same",
+            ownerLayoutId: "layout:/",
+            slotId: "slot:side:/",
+            state: "active",
           },
         ],
       }),
-      "slot:children:/retained-search": "three",
-      "slot:side:/retained-search": "side default",
-    };
-    const renderOf = (pathAndSearch: string, value: string): AppElements =>
-      bindAppElementsSlotRefreshPathAndSearch(
-        {
-          ...AppElementsWire.createMetadataEntries({
-            interceptionContext: null,
-            layoutIds: ["layout:/", "layout:/retained-search"],
-            rootLayoutTreePath: "/",
-            routeId: "route:/retained-search/one",
-            slotBindings: [
-              {
-                activeRouteId: "route:/retained-search/one",
-                ownerLayoutId: "layout:/retained-search",
-                slotId: "slot:children:/retained-search",
-                state: "active",
-              },
-              {
-                activeRouteId: "route:/retained-search/one",
-                ownerLayoutId: "layout:/retained-search",
-                slotId: "slot:side:/retained-search",
-                state: "active",
-              },
-            ],
-          }),
-          "slot:children:/retained-search": "one",
-          "slot:side:/retained-search": value,
-        },
-        pathAndSearch,
-      );
-    const refresh = createInterceptionSourceRefreshMerge({
-      basePath: "/docs",
-      keptSlots,
-      previousNextUrl: null,
-      refreshUrl: new URL("https://example.com/docs/retained-search/three?value=third"),
+      "page:/same": `page ${value}`,
+      "route:/same": `route ${value}`,
+      [routeHeadId]: `head ${value}`,
+      "slot:children:/": `children ${value}`,
+      "slot:side:/": side,
     });
-
-    const merged = refresh.merge(
-      primary,
-      refresh.track(
-        "/docs/retained-search/one?value=first",
-        renderOf("/retained-search/one?value=first", "first"),
-      ),
+    // The current URL, /same?value=new, rendered the page; the side slot was
+    // kept from /same?value=old.
+    const current = renderOf("new", "side old");
+    const currentBindings = AppElementsWire.readMetadata(current).slotBindings.map((binding) => ({
+      ...binding,
+      refreshPathAndSearch:
+        binding.slotId === "slot:side:/" ? "/same?value=old" : "/same?value=new",
+    }));
+    const currentState: AppElements = {
+      ...current,
+      [AppElementsWire.keys.slotBindings]: currentBindings,
+    };
+    const retained = bindAppElementsSlotRefreshPathAndSearch(
+      renderOf("old", "side old refreshed"),
+      "/same?value=old",
     );
-    expect(merged["slot:children:/retained-search"]).toBe("three");
-    expect(merged["slot:side:/retained-search"]).toBe("first");
-    expect(AppElementsWire.readMetadata(merged).slotBindings).toEqual([
-      expect.objectContaining({
-        slotId: "slot:children:/retained-search",
-        activeRouteId: "route:/retained-search/three",
-      }),
-      expect.objectContaining({
-        slotId: "slot:side:/retained-search",
-        refreshPathAndSearch: "/retained-search/one?value=first",
-        state: "active",
-      }),
-    ]);
-    // A render of the same path with another search fills no slot.
-    expect(
-      refresh.merge(primary, renderOf("/retained-search/one?value=third", "third"))[
-        "slot:side:/retained-search"
-      ],
-    ).toBe("side default");
+
+    const merged = mergeRefreshedParallelSlot(
+      currentState,
+      retained,
+      resolveKeptSlots(currentBindings),
+    );
+
+    expect(merged["slot:side:/"]).toBe("side old refreshed");
+    expect(merged["slot:children:/"]).toBe("children new");
+    expect(merged["route:/same"]).toBe("route new");
+    expect(merged["page:/same"]).toBe("page new");
+    expect(merged[routeHeadId]).toBe("head new");
   });
 
   it("never refreshes a retained path on another origin", () => {
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: ["//other-origin.example/feed", "/feed"],
+        activeSlotPaths: historySlotPaths("//other-origin.example/feed", "/feed"),
         basePath: "",
         refreshUrl: new URL("https://example.com/p/shoe"),
         state: { previousNextUrl: null, slotBindings: [] },
@@ -1173,10 +1270,18 @@ describe("parallel route supplemental refreshes", () => {
       "p/shoe",
       "/p/shoe#hash",
       "/p/shoe?q=\n",
-      "/p/shoe?q=a\\b",
+      "/p\\shoe?q=a",
     ]) {
       expect(bindAppElementsSlotRefreshPathAndSearch(elements, pathname)).toBe(elements);
     }
+    // A URL parser reads a backslash as `/` in the path only: the search
+    // keeps it, so a slot rendered at such a URL keeps its query.
+    expect(new URL("/p/shoe?q=a\\b", "https://example.com").search).toBe("?q=a\\b");
+    expect(
+      AppElementsWire.readMetadata(
+        bindAppElementsSlotRefreshPathAndSearch(elements, "/p/shoe?q=a\\b"),
+      ).slotBindings[1],
+    ).toEqual(expect.objectContaining({ refreshPathAndSearch: "/p/shoe?q=a\\b" }));
     expect(() =>
       AppElementsWire.readMetadata({
         ...elements,
@@ -1196,7 +1301,7 @@ describe("parallel route supplemental refreshes", () => {
   it("does not treat a shared pathname prefix as a descendant", () => {
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeRoutePaths: ["/foobar"],
+        activeSlotPaths: historySlotPaths("/foobar"),
         basePath: "",
         refreshUrl: new URL("https://example.com/foo"),
         state: {

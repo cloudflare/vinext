@@ -27,7 +27,8 @@ import {
   FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
   createPendingNavigationCommit,
   createPendingNavigationCommitFromElements,
-  resolveActiveRoutePaths,
+  resolveActiveSlotPaths,
+  type ActiveSlotPath,
   type AppNavigationPayloadOrigin,
   type AppRouterState,
   type OperationLane,
@@ -90,7 +91,7 @@ type QueuedNavigationCommitEffect = {
 };
 
 type BrowserNavigationCommitEffectFactory = (options: {
-  activeRoutePaths: readonly string[];
+  activeSlotPaths: readonly ActiveSlotPath[];
   bfcacheIds: Readonly<Record<string, string>>;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -1153,7 +1154,7 @@ export function createAppBrowserNavigationController(
       );
 
       const commitEffect = options.createNavigationCommitEffect({
-        activeRoutePaths: resolveActiveRoutePaths(approvedVisibleState.slotBindings),
+        activeSlotPaths: resolveActiveSlotPaths(approvedVisibleState.slotBindings),
         bfcacheIds: approvedVisibleState.bfcacheIds,
         href: options.targetHref,
         historyUpdateMode: options.historyUpdateMode,

@@ -148,17 +148,18 @@ export type AppElementsSlotBinding = Readonly<{
 
 /**
  * Whether a path and search can only name a URL on the current origin: one
- * leading slash, no `#`, no backslash (a URL parser reads it as `/`), and no
- * control character (a URL parser drops tabs and newlines, so `/\t/x` would
- * become `//x`).
+ * leading slash, no `#`, no backslash in the path (a URL parser reads it there
+ * as `/`, but keeps it in the search), and no control character (a URL parser
+ * drops tabs and newlines, so `/\t/x` would become `//x`).
  */
 export function isSameOriginRefreshPathAndSearch(value: unknown): value is string {
   if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) return false;
+  let inSearch = false;
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
-    if (code <= 0x1f || code === 0x7f || value[index] === "#" || value[index] === "\\") {
-      return false;
-    }
+    if (code <= 0x1f || code === 0x7f || value[index] === "#") return false;
+    if (value[index] === "?") inSearch = true;
+    else if (value[index] === "\\" && !inSearch) return false;
   }
   return true;
 }

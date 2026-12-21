@@ -64,11 +64,12 @@ export {
   isHistoryStateBfcacheVersionCurrent,
   readHistoryStateBfcacheIds,
   readHistoryStateBfcacheVersion,
-  readHistoryStateActiveRoutePaths,
+  readHistoryStateActiveSlotPaths,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
-  resolveActiveRoutePaths,
+  resolveActiveSlotPaths,
   resolveHistoryTraversalIntent,
+  type ActiveSlotPath,
   type HistoryTraversalIntent,
 } from "./app-history-state.js";
 
