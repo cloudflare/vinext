@@ -97,9 +97,17 @@ describe.each(FIXTURES)("%s", (_name, fixtureName) => {
   }, 120_000);
 });
 
-describe("Invalid Global CSS imported with a query", () => {
+// Imports Next.js has no counterpart for, which still add global CSS to a
+// vinext build: a query Vite compiles as CSS, `?direct` (non-injecting only in
+// Vite's dev server), and an extensionless package.json#imports specifier
+// that resolves to the stylesheet.
+describe.each([
+  ["with a query", "pages-invalid-global-css-query"],
+  ["with ?direct", "pages-invalid-global-css-direct"],
+  ["through a package.json#imports subpath", "pages-invalid-global-css-subpath-import"],
+])("Invalid Global CSS imported %s", (_name, fixtureName) => {
   it("should fail to build", async () => {
-    const { error, output } = await buildFixture("pages-invalid-global-css-query");
+    const { error, output } = await buildFixture(fixtureName);
 
     expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
     expect(output).toContain("Import path: ../styles/global.scss");
@@ -170,5 +178,33 @@ describe("Valid and Invalid Global CSS with Custom App (dev)", () => {
 
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("styles/global.scss");
+  });
+});
+
+describe("Invalid Global CSS imported through a package.json#imports subpath (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-invalid-global-css-subpath-import"),
+      "vinext-pages-invalid-global-css-subpath-import-dev-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("should show a build error", async () => {
+    const res = await fetch(`${baseUrl}/pages/index.js`);
+    const body = await res.text();
+
+    expect(res.status).toBe(500);
+    expect(body).toContain("Import path: ../styles/global.scss");
+    expect(body).toMatch(/Location:.*pages[\\/]index\.js/);
   });
 });

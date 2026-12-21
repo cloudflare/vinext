@@ -2,16 +2,13 @@ import path from "pathslash";
 import type { Plugin } from "vite";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
 
-// Specifiers that may name a global stylesheet, with or without a query: Vite
-// compiles `global.css?theme=dark` as CSS like `global.css`. `.module.*` files
-// are CSS Modules and are checked in the handler.
-const STYLESHEET_SPECIFIER_RE = /\.(?:css|scss|sass)(?:$|[?#])/i;
 const STYLESHEET_PATH_RE = /\.(?:css|scss|sass)$/i;
 // Vite query modes that turn a stylesheet import into something other than a
 // stylesheet added to the page (a string, a URL, a worker), so the import adds
-// no global CSS. The same set as NON_INJECTING_STYLESHEET_QUERY_RE in
-// server/pages-dev-stylesheets.ts.
-const NON_STYLESHEET_QUERY_RE = /[?&](?:raw|url|worker|sharedworker|inline|direct)\b/;
+// no global CSS. Unlike NON_INJECTING_STYLESHEET_QUERY_RE in
+// server/pages-dev-stylesheets.ts, `direct` is not in the set: it only skips
+// the stylesheet in Vite's dev server, and a build still emits it.
+const NON_STYLESHEET_QUERY_RE = /[?&](?:raw|url|worker|sharedworker|inline)\b/;
 const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/i;
 const MDX_RE = /\.mdx(?:[?#].*)?$/i;
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
@@ -34,6 +31,10 @@ function stripQuery(id: string): string {
   return index === -1 ? id : id.slice(0, index);
 }
 
+function isScriptModule(id: string): boolean {
+  return SCRIPT_MODULE_ID_RE.test(id) || MDX_RE.test(id);
+}
+
 /**
  * Next.js's error for a first-party global stylesheet imported from a module
  * other than the custom `<App>`. Text from Turbopack's `CssGlobalImportIssue`
@@ -51,6 +52,41 @@ function formatGlobalCssImportError(location: string, importPath: string): strin
 }
 
 /**
+ * Returns the css-global error for an edge of the client module graph, from
+ * the importer's id to the resolved id of what it imports, or null when
+ * Next.js accepts the edge.
+ */
+function checkGlobalCssImport(
+  options: PagesGlobalCssImportsOptions,
+  root: string,
+  importer: string,
+  resolvedId: string,
+): string | null {
+  if (NON_STYLESHEET_QUERY_RE.test(resolvedId)) return null;
+  const resolvedPath = stripQuery(resolvedId);
+  if (!path.isAbsolute(resolvedPath)) return null;
+  if (!STYLESHEET_PATH_RE.test(resolvedPath) || CSS_MODULE_RE.test(resolvedPath)) return null;
+  // Stylesheets may import other stylesheets (`@import`, `composes`): only
+  // script modules are checked, like Turbopack's CSS-parent rule.
+  if (!isScriptModule(importer)) return null;
+
+  const stylesheet = options.canonicalize(resolvedPath);
+  if (NODE_MODULES_RE.test(resolvedPath) || NODE_MODULES_RE.test(stylesheet)) return null;
+  const canonicalRoot = options.canonicalize(root);
+  const relativeToRoot = path.relative(canonicalRoot, stylesheet);
+  if (relativeToRoot.startsWith("../") || path.isAbsolute(relativeToRoot)) return null;
+
+  const importerPath = options.canonicalize(stripQuery(importer));
+  const appFile = options.getAppFile();
+  if (appFile !== null && importerPath === options.canonicalize(appFile)) return null;
+
+  return formatGlobalCssImportError(
+    path.relative(canonicalRoot, importerPath),
+    path.relative(path.dirname(importerPath), stylesheet),
+  );
+}
+
+/**
  * Fails a Pages Router project's client build (and the dev request) when a
  * JS/TS module other than `pages/_app` imports a first-party global
  * stylesheet, like `next build` does with both bundlers.
@@ -60,54 +96,60 @@ function formatGlobalCssImportError(location: string, importPath: string): strin
  * stylesheet is inside `node_modules`, or it is a `data:` URL), limited to
  * what webpack rejects too: webpack also accepts global CSS that lives outside
  * the project root, so that is allowed here.
+ *
+ * Like Turbopack, it checks resolved modules, so an import is checked whatever
+ * its specifier looks like (an alias, a `package.json#imports` subpath). The
+ * build checks the client module graph once it is complete; the dev server
+ * checks each import as Vite resolves it, failing the importer's request.
  */
-export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin {
-  return {
-    name: "vinext:pages-global-css-imports",
-    enforce: "pre",
-    resolveId: {
-      order: "pre",
-      filter: { id: STYLESHEET_SPECIFIER_RE },
-      async handler(source, importer, resolveOptions) {
-        if (!importer) return null;
-        if (this.environment.config.consumer !== "client") return null;
-        if (source.startsWith("data:") || NON_STYLESHEET_QUERY_RE.test(source)) return null;
-        if (CSS_MODULE_RE.test(stripQuery(source))) return null;
-        // Stylesheets may import other stylesheets (`@import`, `composes`):
-        // only script modules are checked, like Turbopack's CSS-parent rule.
-        if (!SCRIPT_MODULE_ID_RE.test(importer) && !MDX_RE.test(importer)) return null;
-        if (!options.isEnabled()) return null;
+export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin[] {
+  return [
+    {
+      name: "vinext:pages-global-css-imports:dev",
+      apply: "serve",
+      enforce: "pre",
+      resolveId: {
+        order: "pre",
+        async handler(source, importer, resolveOptions) {
+          if (!importer || source.startsWith("data:")) return null;
+          if (this.environment.config.consumer !== "client") return null;
+          if (!isScriptModule(importer) || !options.isEnabled()) return null;
 
-        const resolved = await this.resolve(source, importer, {
-          ...resolveOptions,
-          skipSelf: true,
-        });
-        if (!resolved || resolved.external) return resolved;
+          const resolved = await this.resolve(source, importer, {
+            ...resolveOptions,
+            skipSelf: true,
+          });
+          if (!resolved || resolved.external) return resolved;
 
-        if (NON_STYLESHEET_QUERY_RE.test(resolved.id)) return resolved;
-        const resolvedPath = stripQuery(resolved.id);
-        if (!path.isAbsolute(resolvedPath)) return resolved;
-        if (CSS_MODULE_RE.test(resolvedPath) || !STYLESHEET_PATH_RE.test(resolvedPath)) {
+          const error = checkGlobalCssImport(
+            options,
+            this.environment.config.root,
+            importer,
+            resolved.id,
+          );
+          if (error !== null) this.error(error);
           return resolved;
-        }
-
-        const stylesheet = options.canonicalize(resolvedPath);
-        if (NODE_MODULES_RE.test(resolvedPath) || NODE_MODULES_RE.test(stylesheet)) return resolved;
-        const root = options.canonicalize(this.environment.config.root);
-        const relativeToRoot = path.relative(root, stylesheet);
-        if (relativeToRoot.startsWith("../") || path.isAbsolute(relativeToRoot)) return resolved;
-
-        const importerPath = options.canonicalize(stripQuery(importer));
-        const appFile = options.getAppFile();
-        if (appFile !== null && importerPath === options.canonicalize(appFile)) return resolved;
-
-        this.error(
-          formatGlobalCssImportError(
-            path.relative(root, importerPath),
-            path.relative(path.dirname(importerPath), stylesheet),
-          ),
-        );
+        },
       },
     },
-  };
+    {
+      name: "vinext:pages-global-css-imports:build",
+      apply: "build",
+      buildEnd(buildError) {
+        if (buildError) return;
+        if (this.environment.config.consumer !== "client" || !options.isEnabled()) return;
+
+        const root = this.environment.config.root;
+        for (const id of this.getModuleIds()) {
+          if (!STYLESHEET_PATH_RE.test(stripQuery(id))) continue;
+          const info = this.getModuleInfo(id);
+          if (!info) continue;
+          for (const importer of [...info.importers, ...info.dynamicImporters]) {
+            const error = checkGlobalCssImport(options, root, importer, id);
+            if (error !== null) this.error(error);
+          }
+        }
+      },
+    },
+  ];
 }

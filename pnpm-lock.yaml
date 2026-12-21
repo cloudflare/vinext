@@ -2403,7 +2403,11 @@ importers:
 
   tests/fixtures/pages-invalid-global-css: {}
 
+  tests/fixtures/pages-invalid-global-css-direct: {}
+
   tests/fixtures/pages-invalid-global-css-query: {}
+
+  tests/fixtures/pages-invalid-global-css-subpath-import: {}
 
   tests/fixtures/pages-invalid-global-css-with-app: {}
 
