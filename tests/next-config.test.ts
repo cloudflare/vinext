@@ -3143,6 +3143,7 @@ describe("detectNextIntlConfig", () => {
       cacheLife: parseCacheLifeProfiles(undefined),
       useLightningcss: false,
       lightningCssFeatures: { include: 0, exclude: 0 },
+      turbopackLocalPostcssConfig: false,
       ...overrides,
     };
   }

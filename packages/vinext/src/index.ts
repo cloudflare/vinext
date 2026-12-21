@@ -386,7 +386,7 @@ import {
   ModuleDependencyStore,
   type ModuleDependencyEntry,
 } from "./build/module-dependency-cache.js";
-import { resolvePostcssStringPlugins } from "./plugins/postcss.js";
+import { resolvePerFilePostcssConfig, resolvePostcssStringPlugins } from "./plugins/postcss.js";
 import {
   buildSassPreprocessorOptions,
   createSassCssUrlAssetImporter,
@@ -4642,7 +4642,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Only do this if the user hasn't already set css.postcss inline.
         // oxlint-disable-next-line typescript/no-explicit-any
         let postcssOverride: { plugins: any[] } | undefined;
-        if (!config.css?.postcss || typeof config.css.postcss === "string") {
+        // Like Turbopack, pick a PostCSS config per stylesheet when one can
+        // differ from the project root's: per-directory configs with
+        // `experimental.turbopackLocalPostcssConfig`, or a stylesheet
+        // directory's config when the root has none.
+        if (!config.css?.postcss && !nextConfig.useLightningcss) {
+          postcssOverride = resolvePerFilePostcssConfig(
+            root,
+            nextConfig.turbopackLocalPostcssConfig,
+          );
+        }
+        if (!postcssOverride && (!config.css?.postcss || typeof config.css.postcss === "string")) {
           postcssOverride = await resolvePostcssStringPlugins(root);
         }
 

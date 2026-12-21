@@ -328,6 +328,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.clientTraceMetadata": { status: "supported" },
   "experimental.useLightningcss": { status: "supported" },
   "experimental.lightningCssFeatures": { status: "supported" },
+  "experimental.turbopackLocalPostcssConfig": { status: "supported" },
   "experimental.disableOptimizedLoading": { status: "supported" },
   "experimental.gestureTransition": { status: "supported" },
   "experimental.appNavFailHandling": { status: "supported" },
