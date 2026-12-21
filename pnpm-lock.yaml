@@ -2405,6 +2405,8 @@ importers:
 
   tests/fixtures/pages-invalid-global-css-direct: {}
 
+  tests/fixtures/pages-invalid-global-css-md-page: {}
+
   tests/fixtures/pages-invalid-global-css-query: {}
 
   tests/fixtures/pages-invalid-global-css-subpath-import: {}

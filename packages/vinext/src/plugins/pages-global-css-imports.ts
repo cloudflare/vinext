@@ -1,16 +1,18 @@
 import path from "pathslash";
 import type { Plugin } from "vite";
-import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
 
 const STYLESHEET_PATH_RE = /\.(?:css|scss|sass)$/i;
 // Vite query modes that turn a stylesheet import into something other than a
 // stylesheet added to the page (a string, a URL, a worker), so the import adds
 // no global CSS. Unlike NON_INJECTING_STYLESHEET_QUERY_RE in
 // server/pages-dev-stylesheets.ts, `direct` is not in the set: it only skips
-// the stylesheet in Vite's dev server, and a build still emits it.
+// the stylesheet in Vite's dev server, and a build still emits it. Tested
+// against the whole id, like Vite's own CSS plugins test SPECIAL_QUERY_RE and
+// inlineRE: an id they skip (even `global&raw.css`) is never compiled as CSS.
 const NON_STYLESHEET_QUERY_RE = /[?&](?:raw|url|worker|sharedworker|inline)\b/;
 const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/i;
-const MDX_RE = /\.mdx(?:[?#].*)?$/i;
+// Every stylesheet language Vite compiles (its CSS_LANGS_RE).
+const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/i;
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 
 type PagesGlobalCssImportsOptions = {
@@ -31,8 +33,8 @@ function stripQuery(id: string): string {
   return index === -1 ? id : id.slice(0, index);
 }
 
-function isScriptModule(id: string): boolean {
-  return SCRIPT_MODULE_ID_RE.test(id) || MDX_RE.test(id);
+function isStylesheetModule(id: string): boolean {
+  return STYLESHEET_MODULE_RE.test(stripQuery(id));
 }
 
 /**
@@ -66,9 +68,10 @@ function checkGlobalCssImport(
   const resolvedPath = stripQuery(resolvedId);
   if (!path.isAbsolute(resolvedPath)) return null;
   if (!STYLESHEET_PATH_RE.test(resolvedPath) || CSS_MODULE_RE.test(resolvedPath)) return null;
-  // Stylesheets may import other stylesheets (`@import`, `composes`): only
-  // script modules are checked, like Turbopack's CSS-parent rule.
-  if (!isScriptModule(importer)) return null;
+  // Stylesheets may import other stylesheets (`@import`, `composes`). Every
+  // other importer is checked, whatever its file extension (a page compiled
+  // from a custom `pageExtensions` file), like Turbopack's CSS-parent rule.
+  if (isStylesheetModule(importer)) return null;
 
   const stylesheet = options.canonicalize(resolvedPath);
   if (NODE_MODULES_RE.test(resolvedPath) || NODE_MODULES_RE.test(stylesheet)) return null;
@@ -88,7 +91,7 @@ function checkGlobalCssImport(
 
 /**
  * Fails a Pages Router project's client build (and the dev request) when a
- * JS/TS module other than `pages/_app` imports a first-party global
+ * module other than `pages/_app` or a stylesheet imports a first-party global
  * stylesheet, like `next build` does with both bundlers.
  *
  * Ported from Turbopack's `validate_pages_css_imports` (an error for every
@@ -113,22 +116,26 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         async handler(source, importer, resolveOptions) {
           if (!importer || source.startsWith("data:")) return null;
           if (this.environment.config.consumer !== "client") return null;
-          if (!isScriptModule(importer) || !options.isEnabled()) return null;
+          if (isStylesheetModule(importer) || !options.isEnabled()) return null;
 
           const resolved = await this.resolve(source, importer, {
             ...resolveOptions,
             skipSelf: true,
           });
-          if (!resolved || resolved.external) return resolved;
-
-          const error = checkGlobalCssImport(
-            options,
-            this.environment.config.root,
-            importer,
-            resolved.id,
-          );
-          if (error !== null) this.error(error);
-          return resolved;
+          if (resolved && !resolved.external) {
+            const error = checkGlobalCssImport(
+              options,
+              this.environment.config.root,
+              importer,
+              resolved.id,
+            );
+            if (error !== null) this.error(error);
+          }
+          // Reuse the nested result, except for require() calls: Vite's dev
+          // `this.resolve()` drops `options.kind`, so the nested result can
+          // carry a dependency's `import` export where the outer pass would
+          // pick its `require` export.
+          return resolveOptions.kind === "require-call" ? null : resolved;
         },
       },
     },

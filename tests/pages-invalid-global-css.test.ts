@@ -17,7 +17,8 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createBuilder } from "vite";
+import mdx from "@mdx-js/rollup";
+import { createBuilder, type PluginOption } from "vite";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -36,6 +37,7 @@ function fixturePath(fixtureName: string): string {
 async function buildRoot(
   root: string,
   outDir: string,
+  plugins: PluginOption[] = [],
 ): Promise<{ error: unknown; output: string }> {
   let error: unknown;
   const logged: string[] = [];
@@ -45,7 +47,7 @@ async function buildRoot(
       configFile: false,
       cacheDir: path.join(outDir, ".vite"),
       build: { outDir },
-      plugins: [vinext({ appDir: root })],
+      plugins: [...plugins, vinext({ appDir: root })],
       logLevel: "error",
       customLogger: {
         info: (msg) => logged.push(msg),
@@ -65,13 +67,16 @@ async function buildRoot(
   return { error, output: `${logged.join("\n")}\n${message}` };
 }
 
-async function buildFixture(fixtureName: string): Promise<{ error: unknown; output: string }> {
+async function buildFixture(
+  fixtureName: string,
+  plugins: PluginOption[] = [],
+): Promise<{ error: unknown; output: string }> {
   const fixtureRoot = await createIsolatedFixture(
     fixturePath(fixtureName),
     `vinext-${fixtureName}-`,
   );
   try {
-    return await buildRoot(fixtureRoot, path.join(fixtureRoot, "dist"));
+    return await buildRoot(fixtureRoot, path.join(fixtureRoot, "dist"), plugins);
   } finally {
     await removeIsolatedFixture(fixtureRoot);
   }
@@ -113,6 +118,23 @@ describe.each([
     expect(output).toContain("Import path: ../styles/global.scss");
     expect(output).toMatch(/Please move all first-party global CSS imports.*?pages(\/|\\)_app/);
     expect(output).toMatch(/Location:.*pages[\\/]index\.js/);
+  }, 120_000);
+});
+
+// A page with a custom `pageExtensions` extension, compiled by the app's own
+// plugin: the check reads the compiled module's imports, whatever the
+// importer's file extension (Turbopack exempts only stylesheet parents).
+const markdownAsMdx = () => mdx({ mdExtensions: [], mdxExtensions: [".mdx", ".md"] });
+
+describe("Invalid Global CSS imported from a custom-extension page", () => {
+  it("should fail to build", async () => {
+    const { error, output } = await buildFixture("pages-invalid-global-css-md-page", [
+      markdownAsMdx(),
+    ]);
+
+    expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
+    expect(output).toContain("Import path: ../styles/global.scss");
+    expect(output).toMatch(/Location:.*pages[\\/]index\.md/);
   }, 120_000);
 });
 
@@ -206,5 +228,37 @@ describe("Invalid Global CSS imported through a package.json#imports subpath (de
     expect(res.status).toBe(500);
     expect(body).toContain("Import path: ../styles/global.scss");
     expect(body).toMatch(/Location:.*pages[\\/]index\.js/);
+  });
+});
+
+describe("Invalid Global CSS imported from a custom-extension page (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-invalid-global-css-md-page"),
+      "vinext-pages-invalid-global-css-md-page-dev-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot, {
+      prependPlugins: [markdownAsMdx()],
+    }));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("should show a build error", async () => {
+    // Vite adds `?import` to imports of non-JS extensions, as the browser
+    // requests the page module.
+    const res = await fetch(`${baseUrl}/pages/index.md?import`);
+    const body = await res.text();
+
+    expect(res.status).toBe(500);
+    expect(body).toContain("Import path: ../styles/global.scss");
+    expect(body).toMatch(/Location:.*pages[\\/]index\.md/);
   });
 });
