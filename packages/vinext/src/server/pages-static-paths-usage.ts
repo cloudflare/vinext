@@ -1,5 +1,5 @@
 import { getRuntimePagesDataKind } from "./pages-route-data-kind.js";
-import { isEdgeRuntimePage } from "./pages-styled-jsx.js";
+import { isEdgeApiRuntime } from "./edge-api-runtime.js";
 
 /**
  * A page's data methods are combined in a way Next.js refuses to render. The
@@ -77,6 +77,15 @@ export function pagesStaticPathsUsageFailsBuild(
   return dataKind === "static" || (dataKind === "none" && !isEdgeRuntime);
 }
 
+// The page's `runtime` (or `config.runtime`) export. Read here rather than
+// through `pages-styled-jsx.ts`, which imports React: the prod server imports
+// this module before it sets NODE_ENV, and React must not load before that.
+function isEdgeRuntimePageModule(pageModule: PagesStaticPathsUsageModule): boolean {
+  const page = pageModule as { runtime?: unknown; config?: { runtime?: unknown } };
+  const runtime = page.runtime ?? page.config?.runtime;
+  return typeof runtime === "string" && isEdgeApiRuntime(runtime);
+}
+
 /**
  * Check a page before the prerender calls its `getStaticPaths`. Throws the
  * usage error when it fails `next build`, and returns false when Next.js
@@ -93,7 +102,11 @@ export function shouldCallPagesStaticPathsForBuild(
   } catch (error) {
     if (
       error instanceof PagesStaticPathsUsageError &&
-      !pagesStaticPathsUsageFailsBuild(pageModule, appComponent, isEdgeRuntimePage(pageModule))
+      !pagesStaticPathsUsageFailsBuild(
+        pageModule,
+        appComponent,
+        isEdgeRuntimePageModule(pageModule),
+      )
     ) {
       return false;
     }
