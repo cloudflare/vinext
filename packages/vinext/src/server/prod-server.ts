@@ -43,7 +43,7 @@ import {
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
   IMAGE_OPTIMIZATION_PATH,
-  invalidImageSourceResponse,
+  imageSourceMethod,
   IMAGE_RESPONSE_CACHE_STATE,
   INVALID_IMAGE_SOURCE_MESSAGE,
   parseImageParams,
@@ -135,7 +135,7 @@ import {
   resolveResponseCompression,
 } from "./response-compression.js";
 import { ifRangeAllowsRange, parseByteRange, type ByteRange } from "./http-range.js";
-import { evaluateStaticPreconditions } from "./http-conditional.js";
+import { evaluateStaticPreconditions, isPageNotModified } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
@@ -894,9 +894,11 @@ function withImageSourceCacheControl(
  * Serve the 2xx response a Route Handler, API route or page sent for a local
  * image source, as Next.js' optimizer serves the body its internal request
  * receives. The Node server has no optimizer, so handleImageOptimization
- * passes the body through, typed by its Content-Type and bytes, with the
- * checks and headers a Worker without an optimizer applies. Anything else it
- * answers goes to `sendError`.
+ * reads the body once, within `images.maximumResponseBody`, and passes it
+ * through, typed by its bytes, with the checks and headers a Worker without an
+ * optimizer applies. Like Next.js' sendEtagResponse, a request whose
+ * If-None-Match holds the image's ETag gets a 304. Anything else it answers
+ * goes to `sendError`.
  */
 async function serveRouteImageSource(
   req: IncomingMessage,
@@ -907,26 +909,46 @@ async function serveRouteImageSource(
   imageConfig: ImageConfig | undefined,
   sendError: (status: number, body: string) => void,
 ): Promise<void> {
-  // The body can be read once, so a second fetch finds no image.
-  let source: Response | null = routeResponseImageSource(sourceResponse);
+  const source = routeResponseImageSource(sourceResponse);
   const response = await handleImageOptimization(
     new Request(imageRequestUrl),
-    {
-      fetchAsset: async () => {
-        const fetched = source ?? invalidImageSourceResponse();
-        source = null;
-        return fetched;
-      },
-    },
+    { fetchAsset: async () => source },
     allowedWidths,
     imageConfig,
   );
+  // handleImageOptimization reads the source unless it rejects the query.
+  cancelResponseBody(source);
   if (response.status !== 200) {
-    cancelResponseBody(sourceResponse);
     sendError(response.status, await response.text());
     return;
   }
+  const etag = response.headers.get("ETag");
+  if (
+    etag !== null &&
+    isPageNotModified(
+      {
+        cacheControl: readNodeHeader(req.headers["cache-control"]),
+        ifModifiedSince: readNodeHeader(req.headers["if-modified-since"]),
+        ifNoneMatch: readNodeHeader(req.headers["if-none-match"]),
+      },
+      etag,
+    )
+  ) {
+    cancelResponseBody(response);
+    // Next.js sets only Vary, Cache-Control and the ETag before its 304.
+    res.writeHead(304, {
+      "Cache-Control": response.headers.get("Cache-Control") ?? "",
+      ETag: etag,
+      Vary: response.headers.get("Vary") ?? "Accept",
+    });
+    res.end();
+    return;
+  }
   await sendWebResponse(response, req, res, false);
+}
+
+function readNodeHeader(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value.join(", ") : value;
 }
 
 /**
@@ -2294,7 +2316,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // is the image source.
     if (sourcePathname !== null) {
       const sourceResponse = await rscHandler(
-        new Request(sourceUrl, { signal: request.signal }),
+        // Next.js keeps the image request's method, but runs HEAD as GET.
+        new Request(sourceUrl, { method: imageSourceMethod(request), signal: request.signal }),
         createNodeExecutionContext(resolveTrustedNodeRevalidateOrigin(req, host, port), {
           middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
         }),

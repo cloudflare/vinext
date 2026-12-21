@@ -8,6 +8,7 @@ import { isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   handleConfiguredImageOptimization,
+  imageSourceMethod,
   invalidImageSourceResponse,
   isImageSourceBodyStatus,
   markImageBuildAsset,
@@ -108,9 +109,13 @@ export async function fetchWorkerImageSource(
   }
 
   // Without the caller's headers, but with the connection's Cloudflare
-  // metadata, as Next.js keeps the caller's socket.
+  // metadata, as Next.js keeps the caller's socket, and with the image
+  // request's method.
   const sourceResponse = await options.fetchPipelineSource(
-    attachRequestCfMetadata(new Request(sourceUrl, { signal: request.signal }), request),
+    attachRequestCfMetadata(
+      new Request(sourceUrl, { method: imageSourceMethod(request), signal: request.signal }),
+      request,
+    ),
   );
   if (sourceResponse && isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
   if (sourceResponse) cancelResponseBody(sourceResponse);
