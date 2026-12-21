@@ -126,20 +126,35 @@ function warnFillImageSizes(img: HTMLImageElement, sizesInput: string | undefine
   }
 }
 
-function preloadImageResource(input: {
-  shouldPreload: boolean;
-  src: string;
-  srcSet?: string;
-  sizes?: string;
+/**
+ * The request attributes the rendered <img> carries, which its preload must
+ * share. Next.js builds its preload options from the final image attributes
+ * (`ImagePreload` in packages/next/src/client/image-component.tsx).
+ */
+type ImagePreloadRequest = {
   fetchPriority?: ReactDOM.PreloadOptions["fetchPriority"];
-}): void {
+  crossOrigin?: ReactDOM.PreloadOptions["crossOrigin"];
+  referrerPolicy?: ReactDOM.PreloadOptions["referrerPolicy"];
+};
+
+function preloadImageResource(
+  input: {
+    shouldPreload: boolean;
+    src: string;
+    srcSet?: string;
+    sizes?: string;
+  },
+  request: ImagePreloadRequest,
+): void {
   if (!input.shouldPreload) return;
   if (typeof ReactDOM.preload !== "function") return;
   ReactDOM.preload(input.src, {
     as: "image",
     imageSrcSet: input.srcSet,
     imageSizes: input.sizes,
-    fetchPriority: input.fetchPriority,
+    crossOrigin: request.crossOrigin,
+    referrerPolicy: request.referrerPolicy,
+    fetchPriority: request.fetchPriority,
   });
 }
 
@@ -248,8 +263,19 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     height: imgHeight,
     blurDataURL: imgBlurDataURL,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
+  // A caller's `srcSet` never reaches the <img>, as in Next.js
+  // (get-img-props.ts deletes `rest.srcSet`): its candidates could make the
+  // browser load a URL other than `src`.
+  delete (rest as { srcSet?: string }).srcSet;
   const shouldPreload = preload === true || priority === true;
   const priorityFetchPriority = priority ? "high" : undefined;
+  // The rendered <img> spreads `rest`, so a caller's `fetchPriority`,
+  // `crossOrigin` and `referrerPolicy` win; the preload uses the same values.
+  const preloadRequest: ImagePreloadRequest = {
+    fetchPriority: rest.fetchPriority ?? priorityFetchPriority,
+    crossOrigin: rest.crossOrigin,
+    referrerPolicy: rest.referrerPolicy,
+  };
   // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
   const isInlineSrc = isDataOrBlobUrl(src);
   const imageLoading = priority
@@ -375,11 +401,13 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
             backgroundPosition: "center",
           }
         : undefined;
-    preloadImageResource({
-      shouldPreload,
-      src: renderedSrc,
-      fetchPriority: priorityFetchPriority,
-    });
+    preloadImageResource(
+      {
+        shouldPreload,
+        src: renderedSrc,
+      },
+      preloadRequest,
+    );
     return (
       <img
         ref={mergedRef}
@@ -405,12 +433,14 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   if (loader && !legacyAttributes) {
     const resolvedQuality = parseImageQuality(quality) ?? 75;
     const resolvedSrc = loader({ src, width: imgWidth ?? 0, quality: resolvedQuality });
-    preloadImageResource({
-      shouldPreload,
-      src: resolvedSrc,
-      sizes,
-      fetchPriority: priorityFetchPriority,
-    });
+    preloadImageResource(
+      {
+        shouldPreload,
+        src: resolvedSrc,
+        sizes,
+      },
+      preloadRequest,
+    );
     return (
       <img
         ref={mergedRef}
@@ -461,12 +491,14 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
 
     if (fill) {
       const imageSizes = sizes ?? "100vw";
-      preloadImageResource({
-        shouldPreload,
-        src,
-        sizes: imageSizes,
-        fetchPriority: priorityFetchPriority,
-      });
+      preloadImageResource(
+        {
+          shouldPreload,
+          src,
+          sizes: imageSizes,
+        },
+        preloadRequest,
+      );
       return (
         <img
           ref={mergedRef}
@@ -497,12 +529,14 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       const unpicRuntimeStyleProps: { style?: React.CSSProperties } = {
         style: getImageStyle(false, style, undefined, undefined, showAltText),
       };
-      preloadImageResource({
-        shouldPreload,
-        src,
-        sizes,
-        fetchPriority: priorityFetchPriority,
-      });
+      preloadImageResource(
+        {
+          shouldPreload,
+          src,
+          sizes,
+        },
+        preloadRequest,
+      );
       return (
         <UnpicImage
           // Forward unconsumed props (`id`, `title`, `data-*`, `aria-*`, ...)
@@ -518,7 +552,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           loading={imageLoading}
           // A caller's `fetchPriority` wins, as it does in the other branches
           // (where `rest` is spread after it) and in Next.js.
-          fetchPriority={rest.fetchPriority ?? priorityFetchPriority}
+          fetchPriority={preloadRequest.fetchPriority}
           sizes={sizes}
           className={className}
           data-nimg="1"
@@ -593,13 +627,15 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     : unoptimizedSvg
       ? undefined
       : (sizes ?? (fill ? "100vw" : undefined));
-  preloadImageResource({
-    shouldPreload,
-    src: optimizedSrc,
-    srcSet,
-    sizes: imageSizes,
-    fetchPriority: priorityFetchPriority,
-  });
+  preloadImageResource(
+    {
+      shouldPreload,
+      src: optimizedSrc,
+      srcSet,
+      sizes: imageSizes,
+    },
+    preloadRequest,
+  );
 
   // For local images, render a standard <img> tag with srcSet and blur support.
   // The src and srcSet point to the /_next/image optimization endpoint.

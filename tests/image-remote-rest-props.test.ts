@@ -71,9 +71,14 @@ describe("next/image passthrough attributes (issue #5397)", () => {
         height: 100,
         sizes: "50vw",
         style: { opacity: 0.5 },
+        // Next.js deletes a caller's srcSet (get-img-props.ts), so the browser
+        // can't pick a candidate other than `src`.
+        srcSet: "https://example.com/other.png 2x",
       } as React.ComponentProps<typeof Image>),
     );
     expectPassthrough(html);
+    expect(html).not.toContain("other.png");
+    expect(html).not.toMatch(/srcset=/i);
     expect(html).toContain('tabindex="0"');
     expect(html).toContain('src="https://example.com/a.png"');
     expect(html).toContain('data-nimg="1"');
@@ -106,6 +111,33 @@ describe("next/image passthrough attributes (issue #5397)", () => {
       }),
     );
     expect(html).toContain('fetchPriority="high"');
+  });
+
+  // Ported from Next.js: ImagePreload in packages/next/src/client/image-component.tsx
+  // builds its preload options from the final image attributes.
+  it("remote src preload uses the image's fetchPriority, crossOrigin and referrerPolicy", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "remote",
+        src: "https://example.com/a.png",
+        width: 100,
+        height: 100,
+        priority: true,
+        fetchPriority: "low",
+        crossOrigin: "anonymous",
+        referrerPolicy: "no-referrer",
+      }),
+    );
+    const preload = html.match(/<link rel="preload"[^>]*>/)?.[0];
+    const img = html.match(/<img[^>]*>/)?.[0];
+    expect(preload).toContain('href="https://example.com/a.png"');
+    expect(preload).toContain('fetchPriority="low"');
+    // React writes crossOrigin="anonymous" on a preload link as crossorigin="".
+    expect(preload).toMatch(/crossorigin=""/);
+    expect(preload).toContain('referrerPolicy="no-referrer"');
+    expect(img).toContain('fetchPriority="low"');
+    expect(img).toContain('crossorigin="anonymous"');
+    expect(img).toContain('referrerPolicy="no-referrer"');
   });
 
   it("next/legacy/image remote src with width/height forwards id", () => {
