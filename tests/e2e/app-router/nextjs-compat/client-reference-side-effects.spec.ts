@@ -92,3 +92,26 @@ test("a client navigation runs only the rendered modules and applies the stylesh
   );
   await expect(page.locator(".client-sideeffect-styled")).toHaveCSS("color", "rgb(1, 2, 3)");
 });
+
+// A side-effect-only client module imported after a rendered client component
+// keeps its place in the cascade, so its stylesheet overrides the component's.
+test("a side-effect-only client module's stylesheet keeps its import order", async ({
+  page,
+}, testInfo) => {
+  test.fixme(
+    testInfo.project.name === "app-router",
+    "vinext dev links a client module's stylesheets only once it renders",
+  );
+  const ordered = page.locator(".client-sideeffect-ordered");
+  await page.goto("/client-reference-side-effects/ordered");
+  await waitForAppRouterHydration(page);
+  await expect(ordered).toHaveCSS("color", "rgb(20, 20, 20)");
+
+  await page.goto("/");
+  await waitForAppRouterHydration(page);
+  await page.evaluate(() => {
+    void window.next?.router?.push("/client-reference-side-effects/ordered");
+  });
+  await expect(page.locator("body")).toContainText("ordered client component");
+  await expect(ordered).toHaveCSS("color", "rgb(20, 20, 20)");
+});

@@ -76,38 +76,38 @@ describe("collectClientReferenceChunks", () => {
     });
   });
 
-  it("links the stylesheets of references without rendered exports with their carriers", () => {
+  it("links the stylesheets of references without rendered exports in import order", () => {
     const entry = chunk("entry.js");
     const bundle = bundleOf(
       entry,
-      chunk("group.js", { moduleIds: ["\0group-module"], css: ["group.css"] }),
-      chunk("solo.js", { moduleIds: ["\0solo-module"] }),
-      chunk("side.js", { moduleIds: ["\0side-module"], css: ["shared.css", "side.css"] }),
-      chunk("other.js", { moduleIds: ["\0other-module"], css: ["other.css"] }),
+      chunk("group.js", { moduleIds: ["\0group-module"], css: ["shared.css", "group.css"] }),
+      chunk("solo.js", { moduleIds: ["\0solo-module"], css: ["solo.css"] }),
+      chunk("before.js", { moduleIds: ["\0before-module"], css: ["shared.css", "before.css"] }),
+      chunk("after.js", { moduleIds: ["\0after-module"], css: ["after.css"] }),
       chunk("plain.js", { moduleIds: ["\0plain-module"] }),
     );
     const modules = new Map([
       ["\0group-module", ["aaa", "bbb"]],
       ["\0solo-module", ["ccc"]],
-      ["\0side-module", ["side"]],
-      ["\0other-module", ["other"]],
+      ["\0before-module", ["before"]],
+      ["\0after-module", ["after"]],
       ["\0plain-module", ["plain"]],
     ]);
-    const carriers = new Map([
-      ["side", ["aaa", "bbb", "ccc"]],
-      ["other", ["ccc", "missing"]],
-      ["plain", ["aaa"]],
-    ]);
+    const member = (key: string, exportless = false) => ({ key, exportless });
 
-    const result = collectClientReferenceChunks(bundle, modules, entry, undefined, carriers)!;
+    const result = collectClientReferenceChunks(bundle, modules, entry, undefined, [
+      [member("before", true), member("aaa"), member("after", true), member("bbb")],
+      [member("ccc"), member("after", true), member("missing"), member("plain", true)],
+    ])!;
     const cssOf = (key: string) => result.modules[result.references[key]!]!.css;
-    // Each carrier's row links them ahead of its own, in the carriers' order.
-    expect(cssOf("aaa")).toEqual(["shared.css", "side.css", "group.css"]);
+    // Each stylesheet links where the routes first import it: a reference
+    // without rendered exports imported after a carrier links after its own.
+    expect(cssOf("aaa")).toEqual(["shared.css", "before.css", "group.css", "after.css"]);
     expect(cssOf("bbb")).toEqual(cssOf("aaa"));
-    expect(cssOf("ccc")).toEqual(["shared.css", "side.css", "other.css"]);
+    expect(cssOf("ccc")).toEqual(["solo.css", "after.css"]);
     // The references without rendered exports keep their own.
-    expect(cssOf("side")).toEqual(["shared.css", "side.css"]);
-    expect(cssOf("plain")).toEqual([]);
+    expect(cssOf("before")).toEqual(["shared.css", "before.css"]);
+    expect(cssOf("after")).toEqual(["after.css"]);
   });
 
   it("honors build.modulePreload", () => {

@@ -4,6 +4,7 @@ import {
   getClientReferenceHostModuleIds,
   RESOLVED_CLIENT_REFERENCE_CHUNKS_ID,
   RESOLVED_CLIENT_REFERENCE_MODULE_PREFIX,
+  type SharedRouteClientReferences,
 } from "../plugins/rsc-client-reference-loaders.js";
 import type { ClientReferenceChunks } from "../utils/client-reference-chunks.js";
 
@@ -32,11 +33,12 @@ function isStylesheet(file: string): boolean {
  *   the JS chunks to modulepreload, as it does for Vite's preload helper. Its
  *   `resolveDependencies` sees the chunk that dynamically imports each
  *   registering module as the host, as Vite passes it.
- * @param stylesheetCarriers The keys of references without rendered exports,
- *   with the keys of the references whose chunks link their stylesheets too
- *   (see plugins/rsc-client-reference-loaders.ts). No Flight row names a
- *   reference without rendered exports, so its stylesheets load, ahead of the
- *   carrier's own, whenever a carrier's row does, a client navigation's
+ * @param sharedRouteReferences The references the same routes reach, in the
+ *   order the routes import them, for each set with references without
+ *   rendered exports (see plugins/rsc-client-reference-loaders.ts). No Flight
+ *   row names a reference without rendered exports, so the chunk of each other
+ *   reference of its set (its carrier) links its stylesheets too, in import
+ *   order. They load whenever a carrier's row does, a client navigation's
  *   included, while its code never runs.
  */
 export function collectClientReferenceChunks(
@@ -44,7 +46,7 @@ export function collectClientReferenceChunks(
   moduleKeys: ReadonlyMap<string, readonly string[]>,
   appBrowserEntry: Rollup.OutputChunk | undefined,
   modulePreload?: ResolvedConfig["build"]["modulePreload"],
-  stylesheetCarriers?: ReadonlyMap<string, readonly string[]>,
+  sharedRouteReferences?: SharedRouteClientReferences,
 ): ClientReferenceChunks | undefined {
   const chunks = new Map<string, Rollup.OutputChunk>();
   let host: Rollup.OutputChunk | undefined;
@@ -163,23 +165,29 @@ export function collectClientReferenceChunks(
       for (const key of hostedKeys) result.references[key] = index;
     }
   }
-  // Each carrier's module, with the stylesheets it links for references
-  // without rendered exports, in the order of `stylesheetCarriers`.
-  const borrowed = new Map<ClientReferenceChunks["modules"][number], string[]>();
-  for (const [key, carriers] of stylesheetCarriers ?? []) {
-    const index = result.references[key];
-    const css = index === undefined ? [] : result.modules[index]!.css;
-    if (css.length === 0) continue;
-    for (const carrier of carriers) {
-      const carrierIndex = result.references[carrier];
-      if (carrierIndex === undefined) continue;
-      const module = result.modules[carrierIndex]!;
-      let list = borrowed.get(module);
-      if (!list) borrowed.set(module, (list = []));
-      list.push(...css);
+  // A carrier links the stylesheets of the references without rendered
+  // exports that its routes reach, each where its routes import it: before
+  // the carrier's own when imported before the carrier, after when after.
+  // Each carrier's chunk registers references of one signature only.
+  const merged = new Map<ClientReferenceChunks["modules"][number], string[]>();
+  for (const members of sharedRouteReferences ?? []) {
+    const moduleOf = (key: string) => {
+      const index = result.references[key];
+      return index === undefined ? undefined : result.modules[index];
+    };
+    for (const { key, exportless } of members) {
+      const carrier = exportless ? undefined : moduleOf(key);
+      if (!carrier || merged.has(carrier)) continue;
+      const css: string[] = [];
+      for (const member of members) {
+        const module = moduleOf(member.key);
+        if (module && (member.exportless || module === carrier)) css.push(...module.css);
+      }
+      // A stylesheet links once, where the first module to import it does.
+      merged.set(carrier, [...new Set(css)]);
     }
   }
-  for (const [module, css] of borrowed) module.css = [...new Set([...css, ...module.css])];
+  for (const [module, css] of merged) module.css = css;
   return result.modules.length > 0 ? result : undefined;
 }
 

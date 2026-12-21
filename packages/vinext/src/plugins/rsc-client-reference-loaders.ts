@@ -47,6 +47,16 @@ const NO_ROUTE_CLIENT_REFERENCES_EXPORT = "export const routeClientReferences = 
 
 type RscClientReferenceMeta = PluginApi["manager"]["clientReferenceMetaMap"][string];
 
+/**
+ * For each set of client references the same routes reach that holds
+ * references without rendered exports, its references' keys in the order the
+ * routes import them, each marked when it has no rendered exports.
+ */
+export type SharedRouteClientReferences = readonly (readonly {
+  key: string;
+  exportless: boolean;
+}[])[];
+
 type RscPluginWithApi = Plugin & {
   api?: PluginApi;
 };
@@ -299,13 +309,13 @@ export function createRscClientReferenceLoadersPlugin(
     /**
      * Receives the client build's client reference modules: each resolved
      * module id with the keys of the references it registers. Also receives
-     * the keys of references without rendered exports, each with the keys of
-     * the references whose chunks link its stylesheets too (see
+     * the references without rendered exports with the references the same
+     * routes reach, whose chunks link their stylesheets too (see
      * build/client-reference-chunks.ts).
      */
     onClientReferenceModules?: (
       modules: ReadonlyMap<string, readonly string[]>,
-      stylesheetCarriers: ReadonlyMap<string, readonly string[]>,
+      sharedRouteReferences: SharedRouteClientReferences,
     ) => void;
   } = {},
 ): Plugin {
@@ -365,7 +375,7 @@ export function createRscClientReferenceLoadersPlugin(
       }
       if (this.environment.name === "client") {
         referenceModules.clear();
-        options.onClientReferenceModules?.(new Map(), new Map());
+        options.onClientReferenceModules?.(new Map(), []);
       }
     },
     buildEnd(error) {
@@ -622,18 +632,24 @@ export function createRscClientReferenceLoadersPlugin(
         // Route groups leave out references without rendered exports, so their
         // code never runs, but their stylesheets still load with the
         // references they would have joined: those reached by the same routes.
-        const stylesheetCarriers = new Map<string, string[]>();
+        // The signatures map is in import order, which sets their CSS order.
+        const sharedRouteReferences: { key: string; exportless: boolean }[][] = [];
         if (grouping && groupingEnabled && isClientBuild && exportless.size > 0) {
-          const carriersBySignature = new Map<string, string[]>();
+          const membersBySignature = new Map<string, { key: string; exportless: boolean }[]>();
           for (const [referenceId, signature] of routeSignatures) {
-            if (!referenceIds.has(referenceId) || exportless.has(referenceId)) continue;
-            let carriers = carriersBySignature.get(signature);
-            if (!carriers) carriersBySignature.set(signature, (carriers = []));
-            carriers.push(referenceKeys.get(referenceId)!);
+            if (!referenceIds.has(referenceId)) continue;
+            let members = membersBySignature.get(signature);
+            if (!members) membersBySignature.set(signature, (members = []));
+            members.push({
+              key: referenceKeys.get(referenceId)!,
+              exportless: exportless.has(referenceId),
+            });
           }
-          for (const [referenceId, signature] of routeSignatures) {
-            const carriers = exportless.has(referenceId) && carriersBySignature.get(signature);
-            if (carriers) stylesheetCarriers.set(referenceKeys.get(referenceId)!, carriers);
+          for (const members of membersBySignature.values()) {
+            const withoutExports = members.filter((member) => member.exportless).length;
+            if (withoutExports > 0 && withoutExports < members.length) {
+              sharedRouteReferences.push(members);
+            }
           }
         }
 
@@ -673,7 +689,7 @@ export function createRscClientReferenceLoadersPlugin(
             id: CLIENT_REFERENCE_CHUNKS_ID,
             preserveSignature: "strict",
           });
-          options.onClientReferenceModules?.(moduleKeys, stylesheetCarriers);
+          options.onClientReferenceModules?.(moduleKeys, sharedRouteReferences);
           return {
             code: generateBrowserClientReferencesModule(loaderPath, eager.length > 0),
             map: null,

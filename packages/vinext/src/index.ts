@@ -297,6 +297,7 @@ import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
   createRscClientReferenceLoadersPlugin,
+  type SharedRouteClientReferences,
 } from "./plugins/rsc-client-reference-loaders.js";
 import { createRscReferenceValidationNormalizerPlugin } from "./plugins/rsc-reference-validation-normalizer.js";
 import { createScanBuildCssPlugin } from "./plugins/scan-build-css.js";
@@ -2554,9 +2555,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let rscActionOwnerSharedRoots: string[] = [];
   let clientReferenceRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
   // The client build's client reference modules, with the keys each registers,
-  // and the references that link the stylesheets of those without exports.
+  // and the references the same routes reach, for the stylesheets of those
+  // without rendered exports.
   let clientReferenceModules: ReadonlyMap<string, readonly string[]> | null = null;
-  let clientReferenceStylesheetCarriers: ReadonlyMap<string, readonly string[]> | null = null;
+  let clientReferenceSharedRouteReferences: SharedRouteClientReferences | undefined;
   let clientReferenceAlwaysRenderedFiles: string[] = [];
   let clientReferenceRoutelessFiles: string[] = [];
   // App routes whose fonts the route font manifest scopes, in dev and build,
@@ -7382,7 +7384,7 @@ export const loadServerActionClient = ${
               clientReferenceModules,
               appBrowserEntry?.type === "chunk" ? appBrowserEntry : undefined,
               this.environment.config.build.modulePreload,
-              clientReferenceStylesheetCarriers ?? undefined,
+              clientReferenceSharedRouteReferences,
             );
             const sources = collectClientReferenceSources(
               bundle,
@@ -10920,9 +10922,9 @@ export const loadServerActionClient = ${
     plugins.push(createRscReferenceValidationNormalizerPlugin());
     plugins.push(
       createRscClientReferenceLoadersPlugin({
-        onClientReferenceModules(modules, stylesheetCarriers) {
+        onClientReferenceModules(modules, sharedRouteReferences) {
           clientReferenceModules = modules;
-          clientReferenceStylesheetCarriers = stylesheetCarriers;
+          clientReferenceSharedRouteReferences = sharedRouteReferences;
         },
         routes: {
           canonicalizeModuleId: canonicalize,
