@@ -931,6 +931,38 @@ describe("planClientReferenceGroups", () => {
     ).toEqual([["/b.tsx", "/a.tsx"]]);
   });
 
+  // A group chunk has one stylesheet for all its members, so a reference
+  // without rendered exports between two of them couldn't keep its place in
+  // the cascade. It ends the group there; at either end it doesn't.
+  it("ends a group at a reference without rendered exports between its members", () => {
+    const ordered = new Map([
+      ["/lead.tsx", "/"],
+      ["/a.tsx", "/"],
+      ["/b.tsx", "/"],
+      ["/middle.tsx", "/"],
+      ["/c.tsx", "/"],
+      ["/d.tsx", "/"],
+      ["/other.tsx", "/blog"],
+      ["/e.tsx", "/"],
+      ["/tail.tsx", "/"],
+    ]);
+    const groups = planClientReferenceGroups({
+      referenceIds: new Set(ordered.keys()),
+      referenceKeys: new Map([...ordered.keys()].map((id) => [id, `key${id}`])),
+      exportless: new Set(["/lead.tsx", "/middle.tsx", "/other.tsx", "/tail.tsx"]),
+      signatures: ordered,
+      costs: new Map([...ordered.keys()].map((id) => [id, 10])),
+      maxCostBytes: 100,
+    });
+
+    // "/other.tsx" has another signature, so "/e.tsx" stays in the second run.
+    expect(groups.map((group) => group.referenceIds)).toEqual([
+      ["/a.tsx", "/b.tsx"],
+      ["/c.tsx", "/d.tsx", "/e.tsx"],
+    ]);
+    expect(groups[0]!.key).not.toBe(groups[1]!.key);
+  });
+
   it("derives stable keys from the members, not the routes that reach them", () => {
     const plan = (routeSignatures: ReadonlyMap<string, string>) =>
       planClientReferenceGroups({

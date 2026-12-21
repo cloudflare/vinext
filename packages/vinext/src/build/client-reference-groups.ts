@@ -895,9 +895,10 @@ export type ClientReferenceGroup = {
 };
 
 /**
- * Group client references that share a route signature. References without a
+ * Group client references that share a route signature, in runs a reference
+ * without rendered exports of the same signature ends. References without a
  * signature, references without rendered exports, references whose cost is
- * unknown or above `maxCostBytes`, and signatures with a single member stay
+ * unknown or above `maxCostBytes`, and runs with a single member stay
  * ungrouped. Group keys derive from the members' `referenceKeys`, so a group
  * keeps its chunk name when routes change but its members do not.
  *
@@ -919,31 +920,40 @@ export function planClientReferenceGroups(options: {
   costs: ReadonlyMap<string, number | null>;
   maxCostBytes: number;
 }): ClientReferenceGroup[] {
-  const membersBySignature = new Map<string, string[]>();
+  // Each signature's members in runs: a reference without rendered exports
+  // ends a run, so its stylesheets keep their place between the stylesheets of
+  // the references its routes import before and after it, which a group chunk's
+  // single stylesheet couldn't hold.
+  const runsBySignature = new Map<string, string[][]>();
   for (const [referenceId, signature] of options.signatures) {
-    if (!options.referenceIds.has(referenceId) || options.exportless.has(referenceId)) continue;
+    if (!options.referenceIds.has(referenceId)) continue;
+    let runs = runsBySignature.get(signature);
+    if (!runs) {
+      runs = [[]];
+      runsBySignature.set(signature, runs);
+    }
+    if (options.exportless.has(referenceId)) {
+      if (runs.at(-1)!.length > 0) runs.push([]);
+      continue;
+    }
     const cost = options.costs.get(referenceId);
     if (cost == null || cost > options.maxCostBytes) continue;
-    let members = membersBySignature.get(signature);
-    if (!members) {
-      members = [];
-      membersBySignature.set(signature, members);
-    }
-    members.push(referenceId);
+    runs.at(-1)!.push(referenceId);
   }
 
   const groups: ClientReferenceGroup[] = [];
   const usedKeys = new Set<string>();
-  for (const signature of [...membersBySignature.keys()].sort()) {
-    const members = membersBySignature.get(signature)!;
-    if (members.length < 2) continue;
-    const memberKeys = members.map((referenceId) => options.referenceKeys.get(referenceId)!);
-    const hash = createHash("sha256").update(memberKeys.sort().join("\0")).digest("hex");
-    let length = 10;
-    while (usedKeys.has(hash.slice(0, length))) length++;
-    const key = hash.slice(0, length);
-    usedKeys.add(key);
-    groups.push({ key, referenceIds: members });
+  for (const signature of [...runsBySignature.keys()].sort()) {
+    for (const members of runsBySignature.get(signature)!) {
+      if (members.length < 2) continue;
+      const memberKeys = members.map((referenceId) => options.referenceKeys.get(referenceId)!);
+      const hash = createHash("sha256").update(memberKeys.sort().join("\0")).digest("hex");
+      let length = 10;
+      while (usedKeys.has(hash.slice(0, length))) length++;
+      const key = hash.slice(0, length);
+      usedKeys.add(key);
+      groups.push({ key, referenceIds: members });
+    }
   }
   return groups;
 }

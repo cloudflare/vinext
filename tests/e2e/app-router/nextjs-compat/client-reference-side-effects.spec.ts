@@ -115,3 +115,31 @@ test("a side-effect-only client module's stylesheet keeps its import order", asy
   await expect(page.locator("body")).toContainText("ordered client component");
   await expect(ordered).toHaveCSS("color", "rgb(20, 20, 20)");
 });
+
+// A side-effect-only client module imported between two rendered client
+// components keeps its place between their stylesheets: it overrides the
+// first one's color, and the second one overrides its background color.
+test("a side-effect-only client module's stylesheet keeps its place between two others", async ({
+  page,
+}, testInfo) => {
+  test.fixme(
+    testInfo.project.name === "app-router",
+    "vinext dev links a client module's stylesheets only once it renders",
+  );
+  const between = page.locator(".client-sideeffect-between");
+  const expectCascade = async () => {
+    await expect(between).toHaveCSS("color", "rgb(40, 40, 40)");
+    await expect(between).toHaveCSS("background-color", "rgb(50, 50, 50)");
+  };
+  await page.goto("/client-reference-side-effects/between");
+  await waitForAppRouterHydration(page);
+  await expectCascade();
+
+  await page.goto("/");
+  await waitForAppRouterHydration(page);
+  await page.evaluate(() => {
+    void window.next?.router?.push("/client-reference-side-effects/between");
+  });
+  await expect(page.locator("body")).toContainText("before client component");
+  await expectCascade();
+});

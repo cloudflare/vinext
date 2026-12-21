@@ -632,7 +632,8 @@ export function createRscClientReferenceLoadersPlugin(
         // Route groups leave out references without rendered exports, so their
         // code never runs, but their stylesheets still load with the
         // references they would have joined: those reached by the same routes.
-        // The signatures map is in import order, which sets their CSS order.
+        // The signatures map is in import order, which sets their CSS order
+        // (see build/client-reference-chunks.ts).
         const sharedRouteReferences: { key: string; exportless: boolean }[][] = [];
         if (grouping && groupingEnabled && isClientBuild && exportless.size > 0) {
           const membersBySignature = new Map<string, { key: string; exportless: boolean }[]>();
