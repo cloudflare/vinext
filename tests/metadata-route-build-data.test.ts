@@ -209,6 +209,23 @@ describe("metadata route build data", () => {
     );
   });
 
+  // Turbopack's `get_meta_data` reads an SVG as UTF-8 before parsing it.
+  it("fails with Turbopack's utf-8 issue when an svg icon is not valid utf-8", () => {
+    const projectRoot = path.resolve("tests/fixtures");
+
+    expect(() =>
+      createMetadataRouteEntryData(
+        createRoute({
+          type: "icon",
+          filePath: path.join(projectRoot, "images/invalid-utf8.svg"),
+          servedUrl: "/icon.svg",
+          contentType: "image/svg+xml",
+        }),
+        projectRoot,
+      ),
+    ).toThrow("./images/invalid-utf8.svg\nProcessing image failed\nInput image is not valid utf-8");
+  });
+
   it("serializes dynamic metadata route entries with module and pattern wiring", () => {
     const route = createRoute({
       type: "sitemap",
