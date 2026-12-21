@@ -164,16 +164,31 @@ export function segmentConfigErrorModulePath(
 }
 
 /**
- * Throws the messages for every rejected export, after the module's path. Like
- * both Next.js bundlers, the error names the module by its `./`-prefixed path
- * relative to the project directory (`./app/blog/route.ts`), which Vite's own
- * header, with the absolute module id, doesn't show.
+ * Where a route segment config error names its module: `filePath` is the path
+ * from `segmentConfigErrorModulePath`, and `build` is whether the check runs in
+ * a build, rather than in dev.
  */
-function throwIfIncompatible(ast: Program, mode: SegmentConfigCheckMode, filePath: string): void {
+export type SegmentConfigErrorLocation = { filePath: string; build: boolean };
+
+/**
+ * Throws the messages for every rejected export. Both Next.js bundlers name the
+ * module by `location.filePath` (`./app/blog/route.ts`), but in different places.
+ * In dev, Next.js puts the path in the error's source location and keeps the
+ * message to the incompatibility text, so the path goes on the error's `id`,
+ * which Vite keeps for its overlay's file field. In a build, Rolldown replaces
+ * that `id` with the absolute module id in its `[plugin …] <id>` header, so the
+ * path leads the message, which is the only place the build log shows it.
+ */
+function throwIfIncompatible(
+  ast: Program,
+  mode: SegmentConfigCheckMode,
+  location: SegmentConfigErrorLocation,
+): void {
   const exports = findIncompatibleSegmentConfigExports(ast, mode);
   if (exports.length === 0) return;
   const messages = exports.map((name) => SEGMENT_CONFIG_RULES[mode].get(name)!(name));
-  throw new Error([filePath, ...messages].join("\n"));
+  if (location.build) throw new Error([location.filePath, ...messages].join("\n"));
+  throw Object.assign(new Error(messages.join("\n")), { id: location.filePath });
 }
 
 /** Whether the entry is a script module, checked on its source. */
@@ -185,19 +200,18 @@ export function isScriptEntry(id: string): boolean {
  * Validates a script entry on its source, as Next.js checks the module before
  * TypeScript is stripped and before the RSC plugin replaces a "use client"
  * module's exports with client reference proxies: neither the exports those
- * synthesize nor the names they rename are the module's own. `filePath` is the
- * module's project-relative path the error names it by.
+ * synthesize nor the names they rename are the module's own.
  */
 export function validateCacheComponentsSourceEntry(
   source: string,
   id: string,
   mode: SegmentConfigCheckMode,
-  filePath: string,
+  location: SegmentConfigErrorLocation,
 ): void {
   const lang = scriptParserLanguage(id);
   if (!lang || !SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang });
-  if (ast) throwIfIncompatible(ast, mode, filePath);
+  if (ast) throwIfIncompatible(ast, mode, location);
 }
 
 /**
@@ -207,9 +221,9 @@ export function validateCacheComponentsSourceEntry(
 export function validateCacheComponentsCompiledEntry(
   source: string,
   mode: SegmentConfigCheckMode,
-  filePath: string,
+  location: SegmentConfigErrorLocation,
 ): void {
   if (!SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang: "jsx" });
-  if (ast) throwIfIncompatible(ast, mode, filePath);
+  if (ast) throwIfIncompatible(ast, mode, location);
 }

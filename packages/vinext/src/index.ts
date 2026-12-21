@@ -323,6 +323,7 @@ import {
   SEGMENT_CONFIG_SOURCE_CANDIDATE_RE,
   segmentConfigErrorModulePath,
   type SegmentConfigCheckMode,
+  type SegmentConfigErrorLocation,
   validateCacheComponentsCompiledEntry,
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
@@ -2786,11 +2787,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
-  // The path a route segment config error names an App Router entry by:
+  // Where a route segment config error names an App Router entry: by
   // `./app/route.ts`, as in Next.js, or the absolute path for an `appDir`
   // outside the root.
-  const projectRelativeModulePath = (modulePath: string): string =>
-    segmentConfigErrorModulePath(canonicalRoot, canonicalizePageTransformPath(modulePath));
+  const segmentConfigErrorLocation = (
+    modulePath: string,
+    environment: { mode: string },
+  ): SegmentConfigErrorLocation => ({
+    filePath: segmentConfigErrorModulePath(
+      canonicalRoot,
+      canonicalizePageTransformPath(modulePath),
+    ),
+    build: environment.mode === "build",
+  });
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
@@ -9414,7 +9423,7 @@ export const loadServerActionClient = ${
             code,
             modulePath,
             segmentConfigCheckMode(),
-            projectRelativeModulePath(modulePath),
+            segmentConfigErrorLocation(modulePath, this.environment),
           );
           return null;
         },
@@ -9441,7 +9450,7 @@ export const loadServerActionClient = ${
           validateCacheComponentsCompiledEntry(
             code,
             segmentConfigCheckMode(),
-            projectRelativeModulePath(modulePath),
+            segmentConfigErrorLocation(modulePath, this.environment),
           );
           return null;
         },

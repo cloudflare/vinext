@@ -199,9 +199,14 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       const res = await fetch(`${baseUrl}/revalidate`);
       const body = await res.text();
       expect(res.status).toBe(500);
-      // Vite's error overlay page carries the transform error as JSON.
-      expect(body).toContain(JSON.stringify(incompatibleMessage("revalidate")).slice(1, -1));
-      expect(body).toContain("./app/revalidate/page.tsx");
+      // Vite's error overlay page carries the transform error as JSON. As in
+      // Next.js's redbox, the message is only the incompatibility text, and the
+      // module's project-relative path is its location, the overlay's file.
+      const json = /const error = (\{.*\});?\s*$/m.exec(body)?.[1];
+      expect(json, "the overlay's error JSON").toBeDefined();
+      const error = JSON.parse(json!) as { message: string; id?: string };
+      expect(error.message).toBe(incompatibleMessage("revalidate"));
+      expect(error.id).toBe("./app/revalidate/page.tsx");
     } finally {
       await server.close();
       removeIsolatedFixtureSync(root);
