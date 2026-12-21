@@ -276,6 +276,16 @@ export function isImageSourceBodyStatus(status: number): boolean {
 }
 
 /**
+ * Whether a Route Handler's, API route's or page's pipeline status makes its
+ * response the image source: any 2xx, as Next.js' fetchInternalImage reads it.
+ * An empty body, such as a 204's, is then refused as an invalid internal
+ * response.
+ */
+export function isRouteImageSourceStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+/**
  * The method Next.js' fetchInternalImage runs a local source with: the image
  * request's own, with HEAD run as GET.
  */
@@ -304,6 +314,11 @@ export function routeResponseImageSource(response: Response): Response {
   const source = new Response(response.body, { status: response.status, headers });
   Reflect.set(source, ROUTE_IMAGE_SOURCE, true);
   return source;
+}
+
+/** Whether a source is a route's response, taken by routeResponseImageSource. */
+export function isRouteImageSource(source: Response): boolean {
+  return Reflect.get(source, ROUTE_IMAGE_SOURCE) === true;
 }
 
 function base64url(bytes: Uint8Array): string {
@@ -338,7 +353,8 @@ async function bufferRouteImageSource(
   limit: number,
   signal: AbortSignal,
 ): Promise<Response> {
-  if (!source.body) return invalidImageSourceResponse();
+  // Like Next.js, a route that sends no body is an invalid internal response.
+  if (!source.body) return invalidInternalResponse(400);
   let bytes: Uint8Array<ArrayBuffer> | null;
   try {
     bytes = await readStreamWhole(source.body, signal, limit);
@@ -350,7 +366,7 @@ async function bufferRouteImageSource(
   if (signal.aborted) return upstreamImageSourceFailedResponse();
   if (bytes === null) return sourceTooLargeResponse();
   const length = bytes.byteLength;
-  if (length === 0) return invalidImageSourceResponse();
+  if (length === 0) return invalidInternalResponse(400);
   const type = sniffImageContentType(bytes) ?? detectSvgContentType(bytes);
   // Like Next.js' imageOptimizerTransform, a source whose bytes are not one
   // image type, such as a page's HTML or a PDF, is not a valid image.
@@ -894,11 +910,16 @@ function declaresMoreThan(source: Response, limit: number): boolean {
   return Number(source.headers.get("Content-Length") ?? Number.NaN) > limit;
 }
 
-/** Next.js's 413 for a source larger than `images.maximumResponseBody`. */
+/**
+ * Next.js's error for a local source it cannot use, such as a route's empty
+ * body (400) or a source larger than `images.maximumResponseBody` (413).
+ */
+function invalidInternalResponse(status: number): Response {
+  return new Response('"url" parameter is valid but internal response is invalid', { status });
+}
+
 function sourceTooLargeResponse(): Response {
-  return new Response('"url" parameter is valid but internal response is invalid', {
-    status: 413,
-  });
+  return invalidInternalResponse(413);
 }
 
 /**
@@ -986,7 +1007,7 @@ async function optimizeImageRequest(
   // Fetch source image
   const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   let fetchedSource = await handlers.fetchAsset(imageUrl, request);
-  if (Reflect.get(fetchedSource, ROUTE_IMAGE_SOURCE) === true) {
+  if (isRouteImageSource(fetchedSource)) {
     state.routeSource = true;
     fetchedSource = await bufferRouteImageSource(fetchedSource, limit, request.signal);
     if (!fetchedSource.ok) return fetchedSource;

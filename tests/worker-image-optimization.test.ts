@@ -300,7 +300,7 @@ describe("resolvePipelineImageSource", () => {
     expect([...assetRequest.headers]).toEqual([["x-from-middleware", "1"]]);
   });
 
-  it("returns null for a non-2xx or no-body outcome", async () => {
+  it("returns null for a non-2xx outcome or a no-body public file", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
@@ -308,11 +308,31 @@ describe("resolvePipelineImageSource", () => {
       createStaticFileSignal("/a.png", { headers: null, status: 404 }),
       createStaticFileSignal("/a.png", { headers: null, status: 204 }),
       new Response("not found", { status: 404 }),
-      new Response(null, { status: 205 }),
     ]) {
       expect(resolvePipelineImageSource(response, sourceRequest, assets)).toBeNull();
     }
     expect(assets.fetch).not.toHaveBeenCalled();
+  });
+
+  // Next.js' fetchInternalImage reads any 2xx a route sends, and refuses an
+  // empty one as an invalid internal response.
+  it("keeps a route's no-body 2xx response, which the optimizer refuses", async () => {
+    const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
+    const source = resolvePipelineImageSource(
+      new Response(null, { status: 205 }),
+      new Request("https://example.com/empty"),
+      assets,
+    ) as Response;
+    expect(source.status).toBe(205);
+    expect(assets.fetch).not.toHaveBeenCalled();
+
+    const response = await handleImageOptimization(
+      new Request("https://example.com/_next/image?url=%2Fempty&w=64&q=75"),
+      { fetchAsset: async () => source },
+      [64],
+    );
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
   // Next.js' fetchInternalImage optimizes the body any route sends for a local

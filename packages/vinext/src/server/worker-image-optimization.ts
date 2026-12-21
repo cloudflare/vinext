@@ -11,6 +11,8 @@ import {
   imageSourceMethod,
   invalidImageSourceResponse,
   isImageSourceBodyStatus,
+  isRouteImageSource,
+  isRouteImageSourceStatus,
   markImageBuildAsset,
   routeResponseImageSource,
   type ImageConfig,
@@ -121,7 +123,14 @@ export async function fetchWorkerImageSource(
   const sourceResponse = await options.fetchPipelineSource(
     attachRequestCfMetadata(new Request(sourceUrl, { method, signal: request.signal }), request),
   );
-  if (sourceResponse && isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
+  // A route's response is kept on any 2xx, for the optimizer to refuse an
+  // empty body as Next.js does.
+  if (
+    sourceResponse &&
+    (isImageSourceBodyStatus(sourceResponse.status) || isRouteImageSource(sourceResponse))
+  ) {
+    return sourceResponse;
+  }
   if (sourceResponse) cancelResponseBody(sourceResponse);
   return invalidImageSourceResponse();
 }
@@ -144,23 +153,28 @@ export function withStagedCacheControl(asset: Response, cacheControl: string | n
 
 /**
  * Return the image source the pipeline served for a source request, provided
- * it answered with a body-bearing 2xx outcome. A framework static-file signal
- * selects a public file, fetched with middleware's request header overrides,
- * as resolveStaticAssetSignal fetches it, and kept with the Cache-Control the
- * pipeline staged. Any other 2xx response is what a Route Handler, API route or
- * page sent, which Next.js' fetchInternalImage optimizes like a file.
+ * it answered with a 2xx outcome. A framework static-file signal with a
+ * body-bearing status selects a public file, fetched with middleware's request
+ * header overrides, as resolveStaticAssetSignal fetches it, and kept with the
+ * Cache-Control the pipeline staged. Any other 2xx response is what a Route
+ * Handler, API route or page sent, which Next.js' fetchInternalImage optimizes
+ * like a file, and refuses as an invalid internal response when it is empty.
  */
 export function resolvePipelineImageSource(
   response: Response,
   sourceRequest: Request,
   assets: VinextAssetFetcher,
 ): Promise<Response> | Response | null {
-  if (!isImageSourceBodyStatus(response.status)) {
+  if (!isRouteImageSourceStatus(response.status)) {
     cancelResponseBody(response);
     return null;
   }
   const signal = readStaticFileSignal(response);
   if (signal === null) return routeResponseImageSource(response);
+  if (!isImageSourceBodyStatus(response.status)) {
+    cancelResponseBody(response);
+    return null;
+  }
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);
