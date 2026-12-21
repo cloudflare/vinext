@@ -249,6 +249,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     objectPosition,
     __legacyLayout: legacyLayout,
     __legacyWidths: legacyWidths,
+    // Deprecated next/legacy/image controls: Next.js consumes them
+    // (get-img-props.ts), so they never reach the <img>.
+    lazyBoundary: _lazyBoundary,
+    lazyRoot: _lazyRoot,
     legacySvg,
     legacyAttributes,
     ...rest
@@ -303,6 +307,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     height: imgHeight,
     blurDataURL: imgBlurDataURL,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
+  // A caller's `srcSet` never reaches the <img>, as in Next.js
+  // (get-img-props.ts deletes `rest.srcSet`): its candidates could make the
+  // browser load a URL other than `src`.
+  delete (rest as { srcSet?: string }).srcSet;
   const shouldPreload = preload === true || priority === true;
   const nimg = legacyLayout ?? (fill ? "fill" : "1");
   // A legacy image's size comes from its wrapper <span>s, not attributes.
@@ -620,6 +628,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       });
       return (
         <UnpicImage
+          // Forward unconsumed props (`id`, `title`, `data-*`, `aria-*`, ...)
+          // first, as Next.js does in get-img-props.ts, so the explicit props
+          // below still win.
+          {...rest}
           src={src}
           alt={alt}
           width={imgWidth}
@@ -627,7 +639,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           {...unpicLayoutProps}
           // Same translation as above — never pass `priority` to the DOM.
           loading={imageLoading}
-          fetchPriority={priorityFetchPriority}
+          // A caller's `fetchPriority` wins, as it does in the other branches
+          // (where `rest` is spread after it) and in Next.js.
+          fetchPriority={rest.fetchPriority ?? priorityFetchPriority}
           sizes={sizes}
           className={className}
           data-nimg={nimg}
@@ -743,5 +757,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
 // @deprecated tags (https://github.com/vercel/next.js/pull/98597).
 const Image: React.ForwardRefExoticComponent<ImageProps & React.RefAttributes<HTMLImageElement>> =
   ImageImpl;
+
+// `next/image` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/shared/lib/image-external.js), so a CommonJS dependency's
+// `__importDefault(require("next/image")).default` is the component.
+export const __esModule = true;
 
 export default Image;

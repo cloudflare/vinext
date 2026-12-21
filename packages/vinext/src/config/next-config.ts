@@ -314,6 +314,12 @@ export type NextConfig = {
    */
   skipTrailingSlashRedirect?: boolean;
   /**
+   * Generate statically typed links (`.next/types/link.d.ts`) for `next/link`,
+   * `next/navigation` and `next/form`. Replaces `experimental.typedRoutes`.
+   * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/typedRoutes
+   */
+  typedRoutes?: boolean;
+  /**
    * Compress responses from the Node production server. Defaults to true.
    * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compress
    */
@@ -501,6 +507,11 @@ export type NextConfig = {
     prefetchInlining?: boolean | { maxBundleSize?: number; maxSize?: number };
     /** Header names forwarded by Pages Router `res.revalidate()` internal requests. */
     allowedRevalidateHeaderKeys?: string[];
+    /**
+     * Enables `"use cache"`. Defaults to the `cacheComponents` value.
+     * Deprecated in Next.js in favour of `cacheComponents`.
+     */
+    useCache?: boolean;
     [key: string]: unknown;
   };
   /**
@@ -573,6 +584,11 @@ export type ResolvedNextConfig = {
   assetPrefix: string;
   trailingSlash: boolean;
   skipTrailingSlashRedirect: boolean;
+  /**
+   * `typedRoutes` (or the legacy `experimental.typedRoutes`): typegen also
+   * writes `.next/types/link.d.ts`.
+   */
+  typedRoutes: boolean;
   /** Whether the Node production server compresses responses (`compress`, default true). */
   compress: boolean;
   skipProxyUrlNormalize: boolean;
@@ -592,6 +608,12 @@ export type ResolvedNextConfig = {
    * navigation responses. Requires `cacheComponents`.
    */
   cachedNavigations: boolean;
+  /**
+   * `experimental.useCache`, defaulting to `cacheComponents` as Next.js does.
+   * With `cacheComponents` off, it makes App Router entries reject the
+   * `runtime` route segment config.
+   */
+  useCache: boolean;
   appNavFailHandling: boolean;
   /**
    * Enables the experimental App Router gesture transition API:
@@ -608,6 +630,15 @@ export type ResolvedNextConfig = {
     beforeFiles: NextRewrite[];
     afterFiles: NextRewrite[];
     fallback: NextRewrite[];
+  };
+  /**
+   * `redirects` and `rewrites` as next.config returned them, before i18n
+   * locale prefixing. Typed links accept these sources: Next.js's typegen
+   * calls the config callbacks itself.
+   */
+  unprocessedCustomRoutes: {
+    redirects: NextRedirect[];
+    rewrites: ResolvedNextConfig["rewrites"];
   };
   headers: NextHeader[];
   images: NextConfig["images"];
@@ -1126,6 +1157,37 @@ function warnConfigOnce(message: string): void {
   console.warn(message);
 }
 
+/**
+ * Warn that a Next.js Deployment Adapter is configured but won't run.
+ * Like Next.js, the first non-nullish source wins, even an empty string:
+ * `experimental.adapterPath` (copied over the top-level key), then
+ * `adapterPath`, then the `NEXT_ADAPTER_PATH` default, with or without a
+ * config file (server/config.ts assignDefaults and
+ * warnOptionHasBeenMovedOutOfExperimental, config-shared.ts defaultConfig).
+ * An adapter loads only when the result is truthy (`if (config.adapterPath)`
+ * in applyModifyConfig). vinext has no adapter API, so its hooks never run.
+ */
+function warnUnsupportedAdapterPath(config: NextConfig | null): void {
+  const experimental = readOptionalRecord(config?.experimental);
+  let source: string;
+  let value: unknown;
+  if (experimental?.adapterPath != null) {
+    source = 'next.config option "experimental.adapterPath"';
+    value = experimental.adapterPath;
+  } else if (config?.adapterPath != null) {
+    source = 'next.config option "adapterPath"';
+    value = config.adapterPath;
+  } else {
+    source = "environment variable NEXT_ADAPTER_PATH";
+    value = process.env.NEXT_ADAPTER_PATH;
+  }
+  if (!value) return;
+  warnConfigOnce(
+    `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
+      "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.",
+  );
+}
+
 function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
   const warnings = [
@@ -1158,6 +1220,7 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   const experimental = readOptionalRecord(config.experimental);
   for (const key of [
     "skipTrailingSlashRedirect",
+    "typedRoutes",
     "cacheComponents",
     "cacheLife",
     "outputFileTracingIncludes",
@@ -1169,6 +1232,28 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
       );
     }
   }
+}
+
+/**
+ * Resolves `experimental.useCache`, ported from Next.js's loadConfig
+ * (packages/next/src/server/config.ts): an explicit value is deprecated in
+ * favour of `cacheComponents` and can't disable `"use cache"` while
+ * `cacheComponents` is on, and an unset one takes the `cacheComponents` value.
+ */
+function resolveUseCache(value: unknown, cacheComponents: boolean, root: string): boolean {
+  if (typeof value !== "boolean") return cacheComponents;
+  const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
+  if (!value && cacheComponents) {
+    throw new Error(
+      `\`experimental.useCache\` cannot be disabled when \`cacheComponents\` is enabled, because Cache Components relies on the \`"use cache"\` directive. Please remove it from ${configFileName}.`,
+    );
+  }
+  warnConfigOnce(
+    cacheComponents
+      ? `\`experimental.useCache\` is no longer needed, because \`cacheComponents\` already enables the \`"use cache"\` directive. You can remove it from ${configFileName}.`
+      : `\`experimental.useCache\` is deprecated. Please use the top-level \`cacheComponents\` option instead in ${configFileName}.`,
+  );
+  return value;
 }
 
 export async function resolveNextConfigInput(
@@ -2039,6 +2124,7 @@ export async function resolveNextConfig(
   root: string = toSlash(process.cwd()),
   options: { dev?: boolean } = {},
 ): Promise<ResolvedNextConfig> {
+  warnUnsupportedAdapterPath(config);
   if (!config) {
     const buildId = await resolveBuildId(undefined);
     const deploymentId = resolveDeploymentId(undefined);
@@ -2048,6 +2134,7 @@ export async function resolveNextConfig(
       assetPrefix: "",
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
+      typedRoutes: false,
       compress: true,
       skipProxyUrlNormalize: false,
       typescript: {},
@@ -2057,11 +2144,16 @@ export async function resolveNextConfig(
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      unprocessedCustomRoutes: {
+        redirects: [],
+        rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      },
       headers: [],
       images: undefined,
       i18n: null,
@@ -2264,6 +2356,7 @@ export async function resolveNextConfig(
   // Next.js copies a set legacy `experimental.cacheComponents` over the
   // top-level key (warnOptionHasBeenMovedOutOfExperimental).
   const cacheComponents = (experimental?.cacheComponents ?? config.cacheComponents) === true;
+  const useCache = resolveUseCache(experimental?.useCache, cacheComponents, root);
   const expireTime =
     typeof config.expireTime === "number" ? config.expireTime : DEFAULT_EXPIRE_TIME;
   const staleTimes = resolveStaleTimes(experimental);
@@ -2449,6 +2542,8 @@ export async function resolveNextConfig(
   const cacheMaxMemorySize: number | undefined =
     typeof config.cacheMaxMemorySize === "number" ? config.cacheMaxMemorySize : undefined;
 
+  const unprocessedCustomRoutes = { redirects, rewrites };
+
   // Apply Next.js i18n locale-prefix transformation to redirects, rewrites,
   // and headers.
   // When i18n is configured and a rule does NOT carry `locale: false`, the
@@ -2495,6 +2590,8 @@ export async function resolveNextConfig(
     // dropping nullish nested values, so only a set legacy value overrides it.
     skipTrailingSlashRedirect:
       (experimental?.skipTrailingSlashRedirect ?? config.skipTrailingSlashRedirect) === true,
+    // Same for the legacy `experimental.typedRoutes`.
+    typedRoutes: (experimental?.typedRoutes ?? config.typedRoutes) === true,
     // Next.js disables compression only for an explicit `compress: false`.
     compress: config.compress !== false,
     skipProxyUrlNormalize:
@@ -2516,11 +2613,13 @@ export async function resolveNextConfig(
     instrumentationServerValueInjections: webpackProbe.instrumentationServerValueInjections,
     cacheComponents,
     cachedNavigations: cacheComponents && experimental?.cachedNavigations === true,
+    useCache,
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
     prefetchInlining,
     redirects,
     rewrites,
+    unprocessedCustomRoutes,
     headers,
     images,
     i18n,
@@ -3033,6 +3132,8 @@ function invokeLoaderSideEffects(rules: any[], root: string): void {
           loaderFn = (loaderFn as any).default;
         }
       } catch {
+        // Best effort: a loader that fails to load outside webpack is skipped,
+        // not invoked. Env vars its top-level code set before throwing stay set.
         return;
       }
     }

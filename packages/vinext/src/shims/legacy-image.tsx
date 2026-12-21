@@ -451,4 +451,9 @@ function renderNoscriptFallback(
   );
 }
 
+// `next/legacy/image` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/legacy/image.js), so a CommonJS dependency's
+// `__importDefault(require("next/legacy/image")).default` is the component.
+export const __esModule = true;
+
 export default LegacyImage;

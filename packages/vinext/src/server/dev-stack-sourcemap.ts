@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path, { toSlash } from "pathslash";
 import { VINEXT_ORIGINAL_STACK_TRACE_ENDPOINT } from "../utils/dev-stack-sourcemap-endpoint.js";
+import { isUnknownRecord } from "../utils/record.js";
 
 export { VINEXT_ORIGINAL_STACK_TRACE_ENDPOINT } from "../utils/dev-stack-sourcemap-endpoint.js";
 
@@ -126,8 +127,10 @@ async function handleOriginalStackTraceRequest(
 
 function parseStackTraceRequestBody(body: string): { stack: string } | null {
   try {
-    const payload = JSON.parse(body) as { stack?: unknown };
-    return typeof payload.stack === "string" ? { stack: payload.stack } : null;
+    const payload: unknown = JSON.parse(body);
+    return isUnknownRecord(payload) && typeof payload.stack === "string"
+      ? { stack: payload.stack }
+      : null;
   } catch {
     return null;
   }

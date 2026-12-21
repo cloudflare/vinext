@@ -45,10 +45,13 @@ function markUseCache<T extends (...args: never[]) => unknown>(fn: T): T {
 }
 
 describe("handleMetadataRouteRequest", () => {
-  it("enumerates cached text metadata routes for build prerendering", async () => {
+  it("enumerates generated metadata routes for build prerendering without use cache", async () => {
     // Ported from Next.js:
-    // test/e2e/app-dir/use-cache-metadata-route-handler/use-cache-metadata-route-handler.test.ts
-    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-metadata-route-handler/use-cache-metadata-route-handler.test.ts
+    // test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
+    // ("should contain generated routes in prerender manifest")
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
+    // A plain metadata function is prerendered, as a "use cache" one is
+    // (test/e2e/app-dir/use-cache-metadata-route-handler).
     const generateSitemaps = vi.fn(async () => [{ id: 0 }, { id: "one" }]);
     const routes = [
       {
@@ -71,7 +74,7 @@ describe("handleMetadataRouteRequest", () => {
         contentType: "application/xml",
         module: {
           generateSitemaps,
-          default: markUseCache(async () => []),
+          default: async () => [],
         },
       },
       {
@@ -82,7 +85,7 @@ describe("handleMetadataRouteRequest", () => {
         routeSegments: [],
         servedUrl: "/robots.txt",
         contentType: "text/plain",
-        module: { default: markUseCache(async () => ({})) },
+        module: { default: async () => ({}) },
       },
       {
         type: "manifest",
@@ -92,7 +95,7 @@ describe("handleMetadataRouteRequest", () => {
         routeSegments: [],
         servedUrl: "/manifest.webmanifest",
         contentType: "application/manifest+json",
-        module: { default: markUseCache(async () => ({})) },
+        module: { default: async () => ({}) },
       },
       {
         type: "icon",
@@ -124,6 +127,7 @@ describe("handleMetadataRouteRequest", () => {
         routePattern: "/manifest.webmanifest",
         routeSegments: [],
       },
+      { path: "/icon", routePattern: "/icon", routeSegments: [] },
     ]);
     // Next.js' generated generateStaticParams calls generateSitemaps() with no arguments.
     expect(generateSitemaps).toHaveBeenCalledWith();
@@ -230,6 +234,37 @@ describe("handleMetadataRouteRequest", () => {
     expect(generateStaticParams).toHaveBeenCalledWith({ params: {} });
     expect(generateSitemaps).toHaveBeenCalledWith();
 
+    // Build prerendering lists the same code-generated routes; static files
+    // are embedded in the build instead.
+    generateImageMetadata.mockClear();
+    await expect(getPrerenderableMetadataRoutePaths(routes)).resolves.toEqual([
+      { path: "/sitemap.xml", routePattern: "/sitemap.xml", routeSegments: [] },
+      { path: "/robots.txt", routePattern: "/robots.txt", routeSegments: [] },
+      { path: "/products/sitemap/0.xml", routePattern: "/products/sitemap.xml", routeSegments: [] },
+      {
+        path: "/products/sitemap/one.xml",
+        routePattern: "/products/sitemap.xml",
+        routeSegments: [],
+      },
+      {
+        path: "/gallery/opengraph-image/small",
+        routePattern: "/gallery/opengraph-image",
+        routeSegments: [],
+      },
+      {
+        path: "/gallery/opengraph-image/large",
+        routePattern: "/gallery/opengraph-image",
+        routeSegments: [],
+      },
+      {
+        routePattern: "/blog/:slug/opengraph-image",
+        routeSegments: [],
+        staticParams: [{ slug: "first" }, { slug: "second" }],
+      },
+      { routePattern: "/news/:slug/opengraph-image", routeSegments: [], staticParams: null },
+    ]);
+    expect(generateImageMetadata).toHaveBeenCalledTimes(2);
+
     generateSitemaps.mockClear();
     generateImageMetadata.mockClear();
     generateStaticParams.mockClear();
@@ -274,7 +309,7 @@ describe("handleMetadataRouteRequest", () => {
     const image = async () => new Response("image");
     const routes = [
       route("/sitemap.xml", "sitemap", {
-        default: markUseCache(async () => []),
+        default: async () => [],
         generateSitemaps: readHeaders,
       }),
       route("/gallery/opengraph-image", "opengraph-image", {
@@ -303,10 +338,10 @@ describe("handleMetadataRouteRequest", () => {
       await expect(
         discover(() => getWarmableMetadataRoutes([listed], { enumerateDynamicPaths: true })),
       ).rejects.toThrow("used a request API such as `headers()`");
+      await expect(discover(() => getPrerenderableMetadataRoutePaths([listed]))).rejects.toThrow(
+        "used a request API such as `headers()`",
+      );
     }
-    await expect(discover(() => getPrerenderableMetadataRoutePaths([routes[0]!]))).rejects.toThrow(
-      "used a request API such as `headers()`",
-    );
   });
 
   it("fails discovery when a generator reads a root param", async () => {
@@ -335,7 +370,7 @@ describe("handleMetadataRouteRequest", () => {
     });
     const image = async () => new Response("image");
     const sitemap = route("/sitemap.xml", "sitemap", {
-      default: markUseCache(async () => []),
+      default: async () => [],
       generateSitemaps: readLang,
     });
     // A generated metadata route is named as Next.js names its route handler
@@ -366,10 +401,10 @@ describe("handleMetadataRouteRequest", () => {
       await expect(
         getWarmableMetadataRoutes([metadataRoute], { enumerateDynamicPaths: true }),
       ).rejects.toThrow(unprovided(routeName));
+      await expect(getPrerenderableMetadataRoutePaths([metadataRoute])).rejects.toThrow(
+        unprovided(routeName),
+      );
     }
-    await expect(getPrerenderableMetadataRoutePaths([sitemap])).rejects.toThrow(
-      unprovided("/sitemap/[__metadata_id__]"),
-    );
   });
 
   it("fails discovery when a generator result isn't iterable", async () => {
@@ -387,7 +422,7 @@ describe("handleMetadataRouteRequest", () => {
         module,
       }) satisfies MetadataFileRoute;
     const sitemap = route("/sitemap.xml", "sitemap", {
-      default: markUseCache(async () => []),
+      default: async () => [],
       generateSitemaps: async () => ({ id: "a" }),
     });
     const image = route("/opengraph-image", "opengraph-image", {
@@ -404,6 +439,9 @@ describe("handleMetadataRouteRequest", () => {
     await expect(
       getWarmableMetadataRoutes([image], { enumerateDynamicPaths: true }),
     ).rejects.toThrow("generateImageMetadata() must return an array");
+    await expect(getPrerenderableMetadataRoutePaths([image])).rejects.toThrow(
+      "generateImageMetadata() must return an array",
+    );
     // An iterable result is read like Next.js' for...of.
     await expect(
       getWarmableMetadataRoutes(
@@ -766,26 +804,11 @@ describe("handleMetadataRouteRequest", () => {
       contentType,
       module: { runtime, default: defaultExport },
     });
-    const routes = (runtime: string, cached = false) => {
-      const wrap = <T extends () => unknown>(fn: T) => (cached ? markUseCache(fn) : fn);
-      return [
-        route("/icon", "icon", "image/png", runtime, async () => new Response("icon")),
-        route(
-          "/sitemap.xml",
-          "sitemap",
-          "application/xml",
-          runtime,
-          wrap(async () => []),
-        ),
-        route(
-          "/robots.txt",
-          "robots",
-          "text/plain",
-          runtime,
-          wrap(async () => ({})),
-        ),
-      ];
-    };
+    const routes = (runtime: string) => [
+      route("/icon", "icon", "image/png", runtime, async () => new Response("icon")),
+      route("/sitemap.xml", "sitemap", "application/xml", runtime, async () => []),
+      route("/robots.txt", "robots", "text/plain", runtime, async () => ({})),
+    ];
 
     for (const runtime of ["edge", "experimental-edge"]) {
       for (const enumerateDynamicPaths of [true, false]) {
@@ -793,8 +816,8 @@ describe("handleMetadataRouteRequest", () => {
           getWarmableMetadataRoutes(routes(runtime), { enumerateDynamicPaths }),
         ).resolves.toEqual([]);
       }
-      // Nor is a `"use cache"` one prerendered at build.
-      await expect(getPrerenderableMetadataRoutePaths(routes(runtime, true))).resolves.toEqual([]);
+      // Nor are they prerendered at build.
+      await expect(getPrerenderableMetadataRoutePaths(routes(runtime))).resolves.toEqual([]);
     }
 
     // The Node.js runtime still lists them.
@@ -805,7 +828,8 @@ describe("handleMetadataRouteRequest", () => {
       { routePattern: "/sitemap.xml", paths: ["/sitemap.xml"] },
       { routePattern: "/robots.txt", paths: ["/robots.txt"] },
     ]);
-    await expect(getPrerenderableMetadataRoutePaths(routes("nodejs", true))).resolves.toEqual([
+    await expect(getPrerenderableMetadataRoutePaths(routes("nodejs"))).resolves.toEqual([
+      { path: "/icon", routePattern: "/icon", routeSegments: [] },
       { path: "/sitemap.xml", routePattern: "/sitemap.xml", routeSegments: [] },
       { path: "/robots.txt", routePattern: "/robots.txt", routeSegments: [] },
     ]);

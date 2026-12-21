@@ -42,6 +42,7 @@ import {
   VINEXT_TRACE_BUFFERED_BODY_HEADER,
   VINEXT_TRACE_ERROR_HEADER,
   VINEXT_TRACE_ROUTE_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import {
   buildRequestHeadersFromMiddlewareResponse,
@@ -441,6 +442,32 @@ describe("applyConfigHeadersToResponse", () => {
     expect(response.headers.get("x-added")).toBe("config");
     expect(response.headers.get("vary")).toBe("RSC, Accept");
     expect(response.headers.get("set-cookie")).toBe("from=config; Path=/");
+  });
+
+  it("drops vinext's route-handler own-policy marker from a config rule", () => {
+    const headers = new Headers();
+
+    applyConfigHeadersToResponse(headers, {
+      configHeaders: [
+        {
+          source: "/about",
+          headers: [
+            { key: VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER, value: "1" },
+            { key: "x-added", value: "config" },
+          ],
+        },
+      ],
+      pathname: "/about",
+      requestContext: {
+        headers: new Headers(),
+        cookies: {},
+        query: new URLSearchParams(),
+        host: "example.com",
+      },
+    });
+
+    expect(headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+    expect(headers.get("x-added")).toBe("config");
   });
 
   // Next.js stages config headers before middleware: config cookies precede

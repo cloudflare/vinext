@@ -74,6 +74,42 @@ describe('"use cache" root-param entry generation', () => {
     knownRootParams?.clear();
   });
 
+  // Next.js keeps a failed shared entry's root params, so a concurrent request
+  // with other root params retries under its own key instead of failing with
+  // the leader's error, and one with the same root params shares the failure.
+  it("retries a failed shared fill under the joiner's own root params", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { getRootParam, runWithRootParamsScope } =
+      await import("../packages/vinext/src/shims/root-params.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const runs: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(async () => {
+      const lang = String(await getRootParam("lang"));
+      runs.push(lang);
+      await gate;
+      throw new Error(`failed:${lang}`);
+    }, "test:cross-request-failed-fill-root-params");
+    const request = (lang: string) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runWithRootParamsScope({ lang }, () => cached()),
+      );
+
+    const en = request("en");
+    const sameRoot = request("en");
+    const fr = request("fr");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    await expect(en).rejects.toThrow("failed:en");
+    await expect(sameRoot).rejects.toThrow("failed:en");
+    await expect(fr).rejects.toThrow("failed:fr");
+    expect(runs).toEqual(["en", "fr"]);
+  });
+
   // Ported from Next.js: test/e2e/app-dir/app-root-params-getters/use-cache.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-root-params-getters/use-cache.test.ts
   it("tracks root params read by a returned lazy Server Component", async () => {
@@ -153,5 +189,154 @@ describe('"use cache" root-param entry generation', () => {
     await expect(
       runWithGenerateStaticParamsRootParams("/[lang]", {}, ["lang"], () => getRootParam("lang")),
     ).rejects.toThrow("the `lang` parameter was not provided by a parent `generateStaticParams`");
+  });
+
+  it('keys a dev "use cache: private" parent by root params a reused child read', async () => {
+    // Like Next.js's `serveJoinedCacheEntry`, a private value reused within the
+    // request hands its root params to the private parent that reuses it, so
+    // the parent's persisted dev entry is keyed by them.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+
+      const child = registerCachedFunction(
+        async () => String(await getRootParam("lang")),
+        "test:dev-private-root-param-child",
+        "private",
+      );
+      const parent = registerCachedFunction(
+        async () => `${await child()}:${Math.random()}`,
+        "test:dev-private-root-param-parent",
+        "private",
+      );
+      // Each request reads the child before the parent reuses it. A request
+      // serves a stale entry, as a page render does.
+      const request = async (lang: string) => {
+        const pending: Promise<unknown>[] = [];
+        const context = createRequestContext({
+          unstableCacheRevalidation: "background",
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        });
+        const value = await runWithRequestContext(context, () =>
+          runWithRootParamsScope({ lang }, async () => {
+            await child();
+            return parent();
+          }),
+        );
+        await Promise.all(pending);
+        return value;
+      };
+
+      const en = await request("en");
+      expect(en).toMatch(/^en:/);
+      // The persisted entry is served (stale) to the same root param...
+      await expect(request("en")).resolves.toBe(en);
+      // ...but not to another one: without the child's root param, the parent's
+      // entry would sit at the coarse key and serve "en" here.
+      await expect(request("fr")).resolves.toMatch(/^fr:/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("retries a joined dev private fill that read other root params", async () => {
+    // Like Next.js's cross-request root param mismatch retry: before the first
+    // fill, no root params are known, so both requests share the coarse key.
+    // Once the fill shows it read `lang`, the `fr` joiner retries with its key.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          runs++;
+          await gate;
+          return String(await getRootParam("lang"));
+        },
+        "test:dev-private-cross-request-root-params",
+        "private",
+      );
+      const request = (lang: string) =>
+        runWithRequestContext(createRequestContext(), () =>
+          runWithRootParamsScope({ lang }, () => cached()),
+        );
+
+      const en = request("en");
+      const fr = request("fr");
+      release();
+      await expect(Promise.all([en, fr])).resolves.toEqual(["en", "fr"]);
+      expect(runs).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("joins a dev private fill by its root-param key before its write lands", async () => {
+    // Once a fill shows it read `lang`, a same-root request computes the
+    // specific key. Until the fill's writes land, it must join the fill there,
+    // not run the function again.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const { getDevPrivateCacheHandler } =
+        await import("../packages/vinext/src/shims/internal/dev-private-cache-handler.js");
+
+      // Hold the fill's first write (the coarse redirect) until released.
+      const store = getDevPrivateCacheHandler();
+      const set = store.set.bind(store);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let firstWriteStarted!: () => void;
+      const writing = new Promise<void>((resolve) => (firstWriteStarted = resolve));
+      let writes = 0;
+      const spy = vi.spyOn(store, "set").mockImplementation(async (...args) => {
+        if (writes++ === 0) {
+          firstWriteStarted();
+          await gate;
+        }
+        return set(...args);
+      });
+      try {
+        let runs = 0;
+        const cached = registerCachedFunction(
+          async () => `${String(await getRootParam("lang"))}:${++runs}`,
+          "test:dev-private-cross-request-specific-key",
+          "private",
+        );
+        const request = () =>
+          runWithRequestContext(createRequestContext(), () =>
+            runWithRootParamsScope({ lang: "en" }, () => cached()),
+          );
+
+        const first = request();
+        await writing;
+        const second = request();
+        release();
+        await expect(Promise.all([first, second])).resolves.toEqual(["en:1", "en:1"]);
+        expect(runs).toBe(1);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

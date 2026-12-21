@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path, { toSlash } from "pathslash";
+import { isUnknownRecord } from "../utils/record.js";
 
 const MINIMUM_TYPESCRIPT_VERSION: readonly [number, number, number] = [5, 1, 0];
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?/;
@@ -32,10 +33,8 @@ function installedTypeScriptVersion(root: string): string | null {
     return null;
   }
   try {
-    const { version } = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as {
-      version?: unknown;
-    };
-    return typeof version === "string" ? version : null;
+    const pkg: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
+    return isUnknownRecord(pkg) && typeof pkg.version === "string" ? pkg.version : null;
   } catch {
     return null;
   }

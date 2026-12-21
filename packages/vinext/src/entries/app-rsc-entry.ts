@@ -1982,6 +1982,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       decodeFormState: _decodeFormState,
       getAndClearPendingCookies,
       getDraftModeCookieHeader,
+      // Without an action-owner manifest (dev), the action the form runs is
+      // checked by loading it before the form is decoded.
+      loadServerAction: __VINEXT_ACTION_OWNERS() ? undefined : loadServerAction,
       forwardAction(__progressiveActionId) {
         return __forwardServerActionIfNeeded({
           actionId: __progressiveActionId,
@@ -2380,7 +2383,14 @@ export default {
 export default __appRscHandler;`
 }
 
+import { trackDevHmrGeneration as __trackDevHmrGeneration } from "vinext/shims/internal/dev-hmr-generation";
+
 if (import.meta.hot) {
+  // Dev "use cache: private" keys carry this count, like Next.js's HMR refresh
+  // hash, so no persisted entry outlives a server edit. It advances when this
+  // entry is evaluated, and before and after every update the RSC runner
+  // applies, wherever its HMR boundary is.
+  __trackDevHmrGeneration(import.meta.hot);
   import.meta.hot.accept();
 }
 `;
