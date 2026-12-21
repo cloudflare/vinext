@@ -114,6 +114,9 @@ function rematchAppWorkerResponseStageRoute<TRoute extends AppRscHandlerRoute>(
   props: AppMatchedWorkerResponseStageProps,
 ): { params: AppPageParams; route: TRoute } | null {
   let match: { params: AppPageParams; route: TRoute } | null = null;
+  const excluded = props.excludedRoutePatterns?.length
+    ? new Set(props.excludedRoutePatterns)
+    : undefined;
   if (props.matchKind === "interception") {
     if (normalized.interceptionContextHeader !== null) {
       match =
@@ -124,15 +127,24 @@ function rematchAppWorkerResponseStageRoute<TRoute extends AppRscHandlerRoute>(
         ) ?? null;
     }
   } else if (props.matchKind === "raw-request") {
-    match = options.matchRawRequestRoute?.(props.routePathname) ?? null;
+    match =
+      (excluded
+        ? options.matchRawRequestRoute?.(props.routePathname, excluded)
+        : options.matchRawRequestRoute?.(props.routePathname)) ?? null;
   } else if (props.matchKind === "request") {
-    match = options.matchRequestRoute?.(props.routePathname) ?? null;
+    match =
+      (excluded
+        ? options.matchRequestRoute?.(props.routePathname, excluded)
+        : options.matchRequestRoute?.(props.routePathname)) ?? null;
   } else {
-    match = options.matchRoute(props.routePathname);
+    match = excluded
+      ? options.matchRoute(props.routePathname, excluded)
+      : options.matchRoute(props.routePathname);
   }
   if (!match) return null;
   if (
     match.route.pattern !== props.routePattern ||
+    excluded?.has(props.routePattern) ||
     !haveSamePageParams(match.params, props.params)
   ) {
     return null;

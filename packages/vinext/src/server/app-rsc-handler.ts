@@ -3562,6 +3562,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ? requestPathname || "/"
         : cleanPathname || "/";
     const matchedResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
+    // The response stage rematches the route, skipping the routes that already
+    // rejected the path, as matching here did.
+    const responseStageExcludedRoutes =
+      rejectedRoutePatterns.size > 0 ? { excludedRoutePatterns: [...rejectedRoutePatterns] } : {};
     let runtimeFallbackShells: AppPagePprFallbackCacheShell[] = [];
     if (
       options.createPprFallbackShells &&
@@ -3592,6 +3596,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     const routeMissRequestHeaders = getHeadersContext()?.headers ?? request.headers;
     const isNonHtmlSubresourceMiss = () =>
       isNonHtmlSubresourceRequest(request.method, routeMissRequestHeaders.get("sec-fetch-dest"));
+    // A response stage holds the route's modules but not routing, so it
+    // answers a dynamicParams = false miss with its route-miss 404, which no
+    // cache keeps (`markRouteMissResponse`). Routing resumes here past it, as
+    // dispatch's resume callback does in a single stage.
+    const resumeRoutingPastResponseStageMiss = async (response: Response): Promise<boolean> => {
+      if (!response.headers.has(VINEXT_ROUTE_MISS_HEADER)) return false;
+      if (!(await resumeRoutingAfterMiss())) return false;
+      await response.body?.cancel().catch(() => {});
+      return true;
+    };
 
     const settleRouteHandlerCachePolicy = (response: Response): Response => {
       const marker = takeAppRouteHandlerOwnCachePolicyMarker(response);
@@ -3645,8 +3659,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           resolvedUrl,
           routePattern: route.pattern,
           routePathname: responseStageRoutePathname,
+          ...responseStageExcludedRoutes,
           scriptNonce: scriptNonce ?? null,
         });
+        if (await resumeRoutingPastResponseStageMiss(response)) {
+          return new Response(null, { status: 404 });
+        }
         const settledResponse = settleRouteHandlerCachePolicy(response);
         return withRouteMissCacheControl(
           await composeResponseStageResponse(
@@ -3735,9 +3753,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           resolvedUrl,
           routePattern: route.pattern,
           routePathname: responseStageRoutePathname,
+          ...responseStageExcludedRoutes,
           scriptNonce: scriptNonce ?? null,
-        })
-          .then((response) =>
+        }).then(async (response) => {
+          // An action has already run for the matched page, and routing ends
+          // at an intercepted route, as for dispatch's resume callback below.
+          if (
+            !isFinalRouteMatch &&
+            !isServerActionRequest &&
+            !isProgressiveActionRequest &&
+            (await resumeRoutingPastResponseStageMiss(response))
+          ) {
+            return null;
+          }
+          return composeResponseStageResponse(
             transportedResponseStage && isRscRequest
               ? withRoutedRscHeaders(
                   response,
@@ -3748,8 +3777,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
                   interceptionSourceContext !== null,
                 )
               : response,
-          )
-          .then(composeResponseStageResponse)
+          );
+        })
       : await options.dispatchMatchedPage({
           bypassInterceptionContextCache,
           cachePathname,
@@ -3792,6 +3821,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           searchParams: resolvedSearchParams,
           renderMode,
         });
+    // Routing resumes past the response stage's miss and discards this.
+    if (renderedPageResponse === null) return new Response(null, { status: 404 });
     const pageResponse = withStoredSpecialErrorStatus(
       withRouteMissCacheControl(renderedPageResponse, isNonHtmlSubresourceMiss, request.method),
       // Next.js reads the segment header only on a prefetch.

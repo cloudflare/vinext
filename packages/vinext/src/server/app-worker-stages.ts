@@ -16,7 +16,7 @@ import {
 } from "./multi-stage.js";
 import { isTrustedPrerenderState, type TrustedPrerenderState } from "./prerender-route-params.js";
 
-export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 14;
+export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 15;
 export const APP_METADATA_RESPONSE_STAGE_NO_MATCH_HEADER = "x-vinext-app-metadata-stage-no-match";
 const STATIC_FILE_SIGNAL_TOKEN_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -54,6 +54,12 @@ export type AppMatchedWorkerResponseStageProps = AppWorkerResponseStageEnvelope 
   canUseCanonicalLoadingShell: boolean;
   canonicalPathname: string;
   cleanPathname: string;
+  /**
+   * Present when routing resumed past a dynamicParams = false rejection: the
+   * routes that already rejected the path, which the response stage's
+   * rematch skips, as the request stage's matching did.
+   */
+  excludedRoutePatterns?: string[];
   forceDynamic?: boolean;
   interceptionContext: string | null;
   interceptionId: string | null;
@@ -418,6 +424,9 @@ export function isAppWorkerResponseStageProps(
     props.canonicalPathname.startsWith("/") &&
     typeof props.cleanPathname === "string" &&
     props.cleanPathname.startsWith("/") &&
+    (props.excludedRoutePatterns === undefined ||
+      (Array.isArray(props.excludedRoutePatterns) &&
+        props.excludedRoutePatterns.every((pattern) => typeof pattern === "string"))) &&
     (props.forceDynamic === undefined || typeof props.forceDynamic === "boolean") &&
     (props.interceptionContext === null || typeof props.interceptionContext === "string") &&
     (props.interceptionId === null || typeof props.interceptionId === "string") &&
