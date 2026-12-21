@@ -1,0 +1,113 @@
+/**
+ * Ported from Next.js: test/e2e/app-dir/scss/npm-import-bad/npm-import-bad.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/scss/npm-import-bad/npm-import-bad.test.ts
+ *
+ * A stylesheet that `@import`s a package path that doesn't resolve fails the
+ * build, and Next.js reports it as `Module not found: Can't resolve '<spec>'`
+ * (Turbopack: turbopack-core/src/issue/resolve.rs; webpack: css-loader). In
+ * dev, Next.js shows the same message in its error overlay.
+ */
+import path from "node:path";
+import { createBuilder, type ViteDevServer } from "vite";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
+
+const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-scss-npm-import-bad");
+const tempDirs: string[] = [];
+const servers: ViteDevServer[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(servers.splice(0).map((server) => server.close()));
+  await Promise.all(tempDirs.splice(0).map(removeIsolatedFixture));
+});
+
+async function isolatedFixture(): Promise<string> {
+  const root = await createIsolatedFixture(FIXTURE, "vinext-scss-npm-import-bad-");
+  tempDirs.push(root);
+  return root;
+}
+
+describe("CSS Import from node_modules", () => {
+  it("should fail the build", async () => {
+    const root = await isolatedFixture();
+
+    let error: unknown;
+    try {
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [vinext({ appDir: root })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(Error);
+    const message = String((error as Error).message);
+    expect(message).toMatch(/Can't resolve '[^']*?nprogress[^']*?'/);
+    expect(message).toMatch(/Build failed|Build error occurred/);
+    expect(message).toContain("Module not found: Can't resolve 'nprogress/nprogress.css'");
+    // Names the importing stylesheet, without postcss's missing position.
+    expect(message).toContain(`[plugin vite:css] ${path.join(root, "styles/global.scss")}\n`);
+    expect(message).not.toContain("ENOENT");
+  }, 120_000);
+
+  describe("dev", () => {
+    async function startDevServer(): Promise<{ server: ViteDevServer; baseUrl: string }> {
+      const root = await isolatedFixture();
+      const result = await startFixtureServer(root);
+      servers.push(result.server);
+      return result;
+    }
+
+    it.each(["styles/global.scss", "styles/plain.css", "styles/indented.sass"])(
+      "sends Next's message to the error overlay for %s",
+      async (file) => {
+        const { server, baseUrl } = await startDevServer();
+        const send = vi.spyOn(server.environments.client.hot, "send");
+
+        const res = await fetch(`${baseUrl}/${file}`);
+        expect(res.status).toBe(500);
+
+        const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+        const overlay = payloads.find(isErrorPayload);
+        expect(overlay?.err.message).toBe(
+          "Module not found: Can't resolve 'nprogress/nprogress.css'\n\n" +
+            "https://nextjs.org/docs/messages/module-not-found",
+        );
+        expect(overlay?.err.id).toBe(path.join(server.config.root, file));
+        expect(overlay?.err.plugin).toBe("vite:css");
+      },
+      60_000,
+    );
+
+    it("logs Next's message when the page's stylesheet fails to load", async () => {
+      const { baseUrl } = await startDevServer();
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const res = await fetch(`${baseUrl}/`);
+      expect(res.status).toBe(500);
+
+      const logged = consoleError.mock.calls.flat().filter((arg) => arg instanceof Error);
+      expect(logged.map((error) => error.message)).toContain(
+        "Module not found: Can't resolve 'nprogress/nprogress.css'\n\n" +
+          "https://nextjs.org/docs/messages/module-not-found",
+      );
+      expect(logged.map((error) => error.message).join("\n")).not.toContain("ENOENT");
+    }, 60_000);
+  });
+});
+
+function isErrorPayload(
+  payload: unknown,
+): payload is { type: "error"; err: { message: string; id?: string; plugin?: string } } {
+  return (
+    typeof payload === "object" &&
+    payload !== null &&
+    (payload as { type?: unknown }).type === "error"
+  );
+}

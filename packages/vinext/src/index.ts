@@ -289,6 +289,7 @@ import {
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
+import { createCssImportNotFoundPlugin } from "./plugins/css-import-not-found.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
@@ -3585,6 +3586,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
     },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
+    // Like next build and next dev, report a stylesheet `@import` that can't
+    // be resolved as `Module not found: Can't resolve '<specifier>'`.
+    createCssImportNotFoundPlugin(),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
