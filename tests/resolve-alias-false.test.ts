@@ -6,13 +6,14 @@
 // aliases `some-lib`, which is not installed, to `false`. Expectations follow
 // Turbopack (the parity target): namespace `{}`, named `undefined`, default
 // `undefined`, dynamic `import()` `{}`, `require()` `{}`. The upstream test
-// covers route handlers; `/api/reexport` adds re-exports, and `/client` the
-// same imports in a client component.
+// covers route handlers; `/api/reexport` adds re-exports, `/client` the same
+// imports in a client component, a dependency pre-bundled for the browser and
+// a worker, and `lib/assignment.js` assignments to the imported bindings.
 
 import fs from "node:fs/promises";
 import type { Server } from "node:http";
 import path from "node:path";
-import type { ViteDevServer } from "vite-plus";
+import { isRunnableDevEnvironment, type ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { buildAppFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 
@@ -37,11 +38,18 @@ async function getJson(baseUrl: string, pathname: string): Promise<Record<string
   return JSON.parse(body) as Record<string, unknown>;
 }
 
-/** The values the `/client` client component rendered during SSR. */
-async function getClientValues(baseUrl: string): Promise<unknown> {
+/**
+ * The values the `/client` page rendered during SSR into `<pre id>`: the
+ * client component's own imports (`client-values`), or those of the
+ * `optional-dep-user` dependency it imports (`dependency-values`).
+ */
+async function getClientValues(
+  baseUrl: string,
+  id: "client-values" | "dependency-values" = "client-values",
+): Promise<unknown> {
   const { res, html } = await fetchHtml(baseUrl, "/client");
   expect(res.status, html.slice(0, 500)).toBe(200);
-  const rendered = /<pre id="client-values">([^<]*)<\/pre>/.exec(html)?.[1];
+  const rendered = new RegExp(`<pre id="${id}">([^<]*)</pre>`).exec(html)?.[1];
   expect(rendered).toBeDefined();
   return JSON.parse((rendered ?? "").replaceAll("&quot;", '"'));
 }
@@ -100,6 +108,30 @@ describe("resolve-alias-false (dev)", () => {
       expect(await getClientValues(baseUrl)).toEqual(CLIENT_VALUES);
     });
 
+    it("server-renders a dependency's imports of the aliased module", async () => {
+      expect(await getClientValues(baseUrl, "dependency-values")).toEqual(CLIENT_VALUES);
+    });
+
+    it("pre-bundles a dependency that imports the aliased module for the browser", async () => {
+      // Vite's dependency optimizer bundles `optional-dep-user` with its own
+      // Rolldown pipeline. Its named and default imports of the empty module
+      // must not fail that bundle with MISSING_EXPORT.
+      const result = await server.environments.client.transformRequest("/app/client/values.tsx");
+      const importLine = (result?.code ?? "")
+        .split("\n")
+        .find((line) => line.includes("optional-dep-user"));
+      const url = /from "([^"]*\/deps[^/"]*\/optional-dep-user\.js[^"]*)"/.exec(
+        importLine ?? "",
+      )?.[1];
+      expect(url, importLine).toBeDefined();
+      const res = await fetch(`${baseUrl}${url}`);
+      const code = await res.text();
+      expect(res.status, code.slice(0, 500)).toBe(200);
+      expect(code).toContain("dependencyValues");
+      expect(code).not.toContain('some-lib"');
+      expect(code).not.toContain("vinext:empty-alias-module");
+    });
+
     it("serves the browser no named or default import of the empty module", async () => {
       // The browser links ES modules natively: a named or default import of an
       // export the empty module lacks would be a SyntaxError there.
@@ -114,6 +146,22 @@ describe("resolve-alias-false (dev)", () => {
       }
     });
   });
+
+  describe("assignments", () => {
+    it("keeps the imported bindings read-only", async () => {
+      const rsc = server.environments.rsc;
+      if (!isRunnableDevEnvironment(rsc)) throw new Error("rsc is not a runnable environment");
+      const { assignToImports } = (await rsc.runner.import("/lib/assignment.js")) as {
+        assignToImports: () => Record<string, boolean>;
+      };
+      expect(assignToImports()).toEqual({
+        namedAssignmentThrew: true,
+        defaultAssignmentThrew: true,
+        namedImportIsUndefined: true,
+        defaultImportIsUndefined: true,
+      });
+    });
+  });
 });
 
 describe("resolve-alias-false (production)", () => {
@@ -123,7 +171,7 @@ describe("resolve-alias-false (production)", () => {
 
   beforeAll(async () => {
     // The build fails to resolve "some-lib" unless the `false` alias applies
-    // in every environment (RSC, SSR and client).
+    // in every environment (RSC, SSR and client) and in worker bundles.
     const rscBundle = await buildAppFixture(FIXTURE_DIR);
     outDir = path.dirname(path.dirname(rscBundle));
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
@@ -167,5 +215,16 @@ describe("resolve-alias-false (production)", () => {
 
   it("server-renders the empty module's values in a client component", async () => {
     expect(await getClientValues(baseUrl)).toEqual(CLIENT_VALUES);
+    expect(await getClientValues(baseUrl, "dependency-values")).toEqual(CLIENT_VALUES);
+  });
+
+  it("bundles a worker that imports the aliased module", async () => {
+    const workersDir = path.join(outDir ?? "", "client", "_next", "static", "workers");
+    const workers = await fs.readdir(workersDir);
+    expect(workers).toHaveLength(1);
+    const code = await fs.readFile(path.join(workersDir, workers[0]), "utf8");
+    expect(code).toContain("postMessage");
+    expect(code).not.toContain('some-lib"');
+    expect(code).not.toContain("vinext:empty-alias-module");
   });
 });

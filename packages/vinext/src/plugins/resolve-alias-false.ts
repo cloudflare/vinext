@@ -23,21 +23,18 @@ const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_
  * The module is an ES module without exports. Rolldown rejects named and
  * default imports of an export it lacks (`MISSING_EXPORT`), and so does the
  * browser in dev, so modules that import the aliased specifier get those
- * bindings as `undefined` variables instead. Namespace imports, `export *`,
+ * bindings as `undefined` constants instead. Namespace imports, `export *`,
  * dynamic `import()` and `require()` need no rewrite.
  *
  * Apps without a `false` alias don't get the plugin in any environment.
  */
 export function createResolveAliasFalsePlugin(getAliases: () => Record<string, string>): Plugin {
-  const falseAliasSpecifiers = (): string[] =>
-    Object.entries(getAliases())
-      .filter(([, target]) => target === EMPTY_ALIAS_MODULE_ID)
-      .map(([specifier]) => specifier);
+  const specifiersOf = (): string[] => falseAliasSpecifiers(getAliases());
 
   return {
     name: "vinext:resolve-alias-false",
     configEnvironment() {
-      const specifiers = falseAliasSpecifiers();
+      const specifiers = specifiersOf();
       if (specifiers.length === 0) return;
       // The dependency optimizer bundles with its own Rolldown pipeline, which
       // applies `resolve.alias` but no Vite plugins. Pre-bundled dependencies
@@ -47,11 +44,27 @@ export function createResolveAliasFalsePlugin(getAliases: () => Record<string, s
       };
     },
     applyToEnvironment() {
-      const specifiers = falseAliasSpecifiers();
+      const specifiers = specifiersOf();
       if (specifiers.length === 0) return false;
       return createEmptyAliasModulePlugin(specifiers);
     },
   };
+}
+
+/**
+ * The plugins for a worker bundle (`new Worker(new URL(...))`). Vite bundles
+ * workers with a plugin container of their own, built from `worker.plugins`,
+ * which inherits `resolve.alias` but not this plugin.
+ */
+export function createResolveAliasFalseWorkerPlugins(aliases: Record<string, string>): Plugin[] {
+  const specifiers = falseAliasSpecifiers(aliases);
+  return specifiers.length === 0 ? [] : [createEmptyAliasModulePlugin(specifiers)];
+}
+
+function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
+  return Object.entries(aliases)
+    .filter(([, target]) => target === EMPTY_ALIAS_MODULE_ID)
+    .map(([specifier]) => specifier);
 }
 
 function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
@@ -84,7 +97,10 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
         const isEmptyAliasModule = (specifier: string): Promise<boolean> => {
           let result = resolved.get(specifier);
           if (!result) {
-            result = this.resolve(specifier, id).then(
+            // `this.resolve` skips the calling plugin by default. The dependency
+            // optimizer's own resolver then returns the id rooted at the
+            // working directory, so let this plugin answer with its own id.
+            result = this.resolve(specifier, id, { skipSelf: false }).then(
               (resolution) => resolution?.id === EMPTY_ALIAS_MODULE_ID,
             );
             resolved.set(specifier, result);
@@ -104,13 +120,14 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
 
 /**
  * Replaces the named and default bindings that static imports and re-exports
- * take from the empty alias module with `undefined` variables. Returns `null`
+ * take from the empty alias module with `undefined` constants. Returns `null`
  * when nothing changes.
  *
- * `import d, { a as b } from "x"` becomes `import "x";var d, b;`, and
- * `import d, * as ns from "x"` becomes `import * as ns from "x";var d;`.
+ * `import d, { a as b } from "x"` becomes
+ * `import "x";const d = void 0, b = void 0;`, and `import d, * as ns from "x"`
+ * becomes `import * as ns from "x";const d = void 0;`.
  * `export { a as b, default as c } from "x"` becomes
- * `var _e;export { _e as b, _e as c };`. The import that stays keeps the module
+ * `const _e = void 0;export { _e as b, _e as c };`. The import that stays keeps the module
  * in the graph, and import attributes stay where they were.
  */
 async function rewriteEmptyAliasImports(
@@ -145,10 +162,11 @@ async function rewriteEmptyAliasImports(
       request.start,
       namespace ? `import * as ${namespace.localName.value} from ` : "import ",
     );
+    // `const` keeps imported bindings read-only: assigning to one throws.
     output.appendLeft(
       statement.end,
-      `${code[statement.end - 1] === ";" ? "" : ";"}var ${bindings
-        .map((entry) => entry.localName.value)
+      `${code[statement.end - 1] === ";" ? "" : ";"}const ${bindings
+        .map((entry) => `${entry.localName.value} = void 0`)
         .join(", ")};`,
     );
   }
@@ -169,7 +187,7 @@ async function rewriteEmptyAliasImports(
     output.overwrite(
       statement.start,
       statement.end,
-      `var ${binding};export { ${entries
+      `const ${binding} = void 0;export { ${entries
         .map((entry) => `${binding} as ${exportNameSource(entry.exportName.name ?? "")}`)
         .join(", ")} };`,
     );
