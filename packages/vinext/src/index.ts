@@ -23,6 +23,7 @@ import {
   transformWithOxc,
 } from "vite";
 import {
+  collectBindingNames,
   hasImportAttributes,
   isTypeOnlyImport,
   parseModuleRecord,
@@ -1003,6 +1004,37 @@ function commonjsTransformFilter(
 
 // The extensions Node reads as CommonJS outside any package scope.
 const LOOSE_COMMONJS_EXTENSION_RE = /\.c?js$/i;
+// The parameters of Node's CommonJS module wrapper.
+const COMMONJS_WRAPPER_NAMES = new Set(["exports", "require", "module", "__filename", "__dirname"]);
+
+/**
+ * Whether `code` has the syntax Node's module syntax detection reads as ESM:
+ * `import` / `export`, `import.meta` or top-level `await` (oxc's
+ * `hasModuleSyntax`), or a top-level lexical declaration of a CommonJS wrapper
+ * parameter (`const require = …`), which can't compile inside the wrapper.
+ * Code that doesn't parse as a module can't be ESM.
+ */
+function hasNodeModuleSyntax(code: string): boolean {
+  const record = parseModuleRecord(code, "js");
+  if (record === null) return false;
+  if (record.hasModuleSyntax) return true;
+  let program: ESTree.Program;
+  try {
+    program = parseProgram(code);
+  } catch {
+    return false;
+  }
+  const names = new Set<string>();
+  for (const statement of program.body) {
+    if (statement.type === "ClassDeclaration") {
+      collectBindingNames(statement.id, names);
+    } else if (statement.type === "VariableDeclaration" && statement.kind !== "var") {
+      for (const declarator of statement.declarations) collectBindingNames(declarator.id, names);
+    }
+  }
+  for (const name of names) if (COMMONJS_WRAPPER_NAMES.has(name)) return true;
+  return false;
+}
 
 /**
  * Whether `file` (slash-normalized, without a query) is a CommonJS `.js` or
@@ -1010,8 +1042,8 @@ const LOOSE_COMMONJS_EXTENSION_RE = /\.c?js$/i;
  * there, like Next.js's module-ids fixture's
  * `node_modules/external-module-with-long-name.js`. Node's package scope
  * lookup stops at a `node_modules` directory, so such a `.cjs` file is
- * CommonJS, and so is a `.js` one unless its syntax (`import` / `export`,
- * `import.meta`, top-level `await`) makes it ESM; an `.mjs` one stays ESM. No
+ * CommonJS, and so is a `.js` one unless its syntax makes it ESM
+ * ({@link hasNodeModuleSyntax}); an `.mjs` one stays ESM. No
  * dependency pre-bundle covers it: the browser would get its `module.exports`
  * as is.
  */
@@ -1024,9 +1056,7 @@ function isLooseCommonJsNodeModulesFile(file: string, code: string): boolean {
     if (parent === directory) return false;
     directory = parent;
   }
-  if (/\.cjs$/i.test(file)) return true;
-  // Code that doesn't parse as a module can't be ESM.
-  return parseModuleRecord(code, "js")?.hasModuleSyntax !== true;
+  return /\.cjs$/i.test(file) || !hasNodeModuleSyntax(code);
 }
 
 // Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's

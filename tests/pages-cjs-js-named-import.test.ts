@@ -63,9 +63,10 @@ describe.each([
       expect(nodeModulesClient?.code).toMatch(/\bas bar\b/);
       expect(nodeModulesClient?.code).toMatch(/\bvar module = \{ exports: \{\} \}/);
 
-      // A loose `.mjs` file, or a loose `.js` file with ESM syntax, is ESM, so
-      // its local `require` stays a call.
-      for (const file of ["loose-esm.mjs", "loose-esm-syntax.js"]) {
+      // A loose `.mjs` file, or a loose `.js` file with ESM syntax (including
+      // a top-level `const require`), is ESM, so its local `require` stays a
+      // call.
+      for (const file of ["loose-esm.mjs", "loose-esm-syntax.js", "loose-esm-lexical.js"]) {
         const looseEsmClient = await server.environments.client.transformRequest(
           path.join(fixtureDir, "node_modules", file),
         );

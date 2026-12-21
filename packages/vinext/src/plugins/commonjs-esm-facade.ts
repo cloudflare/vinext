@@ -1,6 +1,6 @@
 import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
-import { parseProgram, scriptParserLanguage, staticStringValue } from "./ast-utils.js";
+import { parseProgram, scriptParserLanguage, staticStringValue, walkAst } from "./ast-utils.js";
 import {
   commonJsPrependedBlocksEnd,
   EXPORT_FACADE_END,
@@ -105,6 +105,68 @@ function moduleExportsObjectLiteral(
   return assignsModuleExports && value?.type === "ObjectExpression" ? value : undefined;
 }
 
+/** Whether `node` is `module.exports`, or `exports`, which may alias it. */
+function isExportsObject(node: ESTree.Node | undefined): boolean {
+  return (
+    node !== undefined &&
+    (isModuleExports(node) || (node.type === "Identifier" && node.name === "exports"))
+  );
+}
+
+/** Whether `node` is the member expression `<object>.<property>`. */
+function isStaticMember(node: ESTree.Node, object: string, property: string): boolean {
+  return (
+    node.type === "MemberExpression" &&
+    !node.computed &&
+    node.object.type === "Identifier" &&
+    node.object.name === object &&
+    node.property.type === "Identifier" &&
+    node.property.name === property
+  );
+}
+
+/**
+ * The keys `program` redefines on `module.exports` (or `exports`) with
+ * `Object.defineProperty`, `Reflect.defineProperty` or
+ * `Object.defineProperties`, anywhere in the module, or `undefined` when one
+ * of those calls names a key that can't be read statically. Such a key may be
+ * an accessor by the time the facade reads it.
+ */
+function redefinedExportKeys(program: ESTree.Program): Set<string> | undefined {
+  const keys = new Set<string>();
+  let unknownKey = false;
+  walkAst(program, (node) => {
+    if (unknownKey) return false;
+    if (node.type !== "CallExpression") return;
+    const [target, key] = node.arguments;
+    if (!isExportsObject(target)) return;
+    if (
+      isStaticMember(node.callee, "Object", "defineProperty") ||
+      isStaticMember(node.callee, "Reflect", "defineProperty")
+    ) {
+      const name = key?.type === "SpreadElement" ? null : staticStringValue(key);
+      if (name === null) unknownKey = true;
+      else keys.add(name);
+    } else if (isStaticMember(node.callee, "Object", "defineProperties")) {
+      if (key?.type !== "ObjectExpression") {
+        unknownKey = true;
+        return;
+      }
+      for (const property of key.properties) {
+        const name =
+          property.type !== "Property"
+            ? null
+            : !property.computed && property.key.type === "Identifier"
+              ? property.key.name
+              : staticStringValue(property.key);
+        if (name === null) unknownKey = true;
+        else keys.add(name);
+      }
+    }
+  });
+  return unknownKey ? undefined : keys;
+}
+
 /**
  * The keys of the object literals a module assigns to `module.exports` in a
  * top-level statement (`module.exports = { foo, bar: 1 }`, also through a
@@ -112,8 +174,10 @@ function moduleExportsObjectLiteral(
  * `const api = module.exports = { … }`).
  *
  * Accessors are left out, along with any data property of the same key in
- * any of the literals: the facade reads each key once the module has run, and
- * calling a getter there would run code the module never runs itself.
+ * any of the literals, and so are keys the module redefines with
+ * `Object.defineProperty` and its kin ({@link redefinedExportKeys}): the
+ * facade reads each key once the module has run, and calling a getter there
+ * would run code the module never runs itself.
  */
 function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
   const keys = new Set<string>();
@@ -142,8 +206,13 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
       if (key !== null) (property.kind === "init" ? keys : accessorKeys).add(key);
     }
   }
-  // A key that any of the literals defines as an accessor may end up one.
+  // A key that any of the literals defines as an accessor may end up one, and
+  // so may a key the module redefines.
   for (const key of accessorKeys) keys.delete(key);
+  if (keys.size === 0) return keys;
+  const redefined = redefinedExportKeys(program);
+  if (redefined === undefined) return new Set();
+  for (const key of redefined) keys.delete(key);
   return keys;
 }
 

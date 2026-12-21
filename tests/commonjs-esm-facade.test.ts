@@ -229,6 +229,38 @@ describe("addModuleExportsObjectKeys", () => {
     expect((await exportedValues(added!)).bar).toBe(2);
   });
 
+  it.each([
+    [`Object.defineProperty(module.exports, "foo", { get() { throw new Error("getter ran"); } });`],
+    [
+      `Reflect.defineProperty(module.exports, "foo", { get() { throw new Error("getter ran"); } });`,
+    ],
+    [
+      `Object.defineProperties(module.exports, { foo: { get() { throw new Error("getter ran"); } } });`,
+    ],
+    [
+      `(() => { Object.defineProperty(exports, "foo", { get() { throw new Error("getter ran"); } }); })();`,
+    ],
+  ])("leaves a key alone when the module redefines it: %s", async (redefinition) => {
+    const source = [`exports = module.exports = { foo: 1, bar: 2 };`, redefinition].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeDefined();
+    expect(added).not.toMatch(/ as foo\b/);
+    // Evaluating the module doesn't call the getter.
+    expect((await exportedValues(added!)).bar).toBe(2);
+  });
+
+  it("leaves every key alone when the module redefines a key it doesn't name statically", async () => {
+    const source = [
+      `module.exports = { foo: 1, bar: 2 };`,
+      `const key = "foo";`,
+      `Object.defineProperty(module.exports, key, { get() { throw new Error("getter ran"); } });`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeUndefined();
+  });
+
   it("doesn't export then, which would make the namespace thenable", async () => {
     // A `then` that isn't a function: the test runner's own interop would
     // resolve the import through a callable one on the default export.
