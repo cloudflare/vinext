@@ -86,6 +86,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/lone-surrogate",
     "/callback/:myParam",
     "/robots.txt",
+    "/no-store-metadata/icon",
   ]) {
     it(`fails ${route} as fatal when an after() task throws`, () => {
       const entry = result.routes.find((r) => r.route === route);

@@ -1,3 +1,7 @@
+import {
+  ensureRenderDynamicLatch,
+  type UnifiedRequestContext,
+} from "vinext/shims/unified-request-context";
 import type { AfterTaskRunner } from "./after-task-runner.js";
 import { markFullyBufferedBody } from "./fully-buffered-response.js";
 import { VINEXT_PRERENDER_AFTER_ERROR_HEADER } from "./headers.js";
@@ -17,20 +21,18 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * it. A failed task marks the response with
  * {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER}.
  *
- * A no-store response is a render the build leaves dynamic: Next.js' prerender
- * of such a route stops at its dynamic API, before `executeAfter()`, so its
- * `after()` work is dropped, never awaited. The 404 page is the exception
- * (`storesNoStoreResponse`): the build stores it whatever its Cache-Control.
+ * A render that used a dynamic API has its `after()` work dropped, never
+ * awaited: in Next.js that API interrupts the route's prerender
+ * (`isDynamicUsageError`), before `executeAfter()`. The request's render
+ * dynamic latch is that signal, not the response's Cache-Control: a stored
+ * metadata route or a middleware response can carry `no-store` of its own.
  */
 export async function finishBuildPrerenderResponse(
   response: Response,
   runner: AfterTaskRunner,
-  storesNoStoreResponse: boolean,
+  ctx: UnifiedRequestContext,
 ): Promise<Response> {
-  if (
-    !storesNoStoreResponse &&
-    (response.headers.get("cache-control") ?? "").includes("no-store")
-  ) {
+  if (ensureRenderDynamicLatch(ctx).dynamic) {
     runner.cancel();
     if (!response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER)) return response;
     const headers = new Headers(response.headers);
