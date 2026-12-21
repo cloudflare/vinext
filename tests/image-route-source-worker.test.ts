@@ -1,0 +1,94 @@
+/**
+ * `/_next/image` with a local source that a route serves instead of a file,
+ * on the Cloudflare Workers runtime (via wrangler's workerd).
+ *
+ * Ported from Next.js: test/e2e/og-api/index.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/og-api/index.test.ts
+ * ("should work in app route in node runtime after image optimization").
+ * Next.js runs a local source through its own request handler
+ * (fetchInternalImage in packages/next/src/server/image-optimizer.ts), so the
+ * body a Route Handler sends is optimized like a file, typed by its content.
+ *
+ * The worker bundles vinext's `dist`, so rebuild it after changing the source.
+ */
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { createBuilder } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import {
+  createIsolatedFixture,
+  startWorkerdWorker,
+  type WorkerdWorker,
+  removeIsolatedFixture,
+} from "./helpers.js";
+
+const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
+const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
+
+type CloudflarePluginFactory = (options: {
+  viteEnvironment: { name: string; childEnvironments: string[] };
+}) => import("vite").Plugin;
+
+describe("/_next/image with a route-served source on the Cloudflare Workers runtime", () => {
+  let root = "";
+  let worker: WorkerdWorker | undefined;
+  let baseUrl = "";
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(
+      CF_APP_FIXTURE_DIR,
+      "vinext-image-route-source-worker-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    const cloudflarePluginPath = path.join(
+      root,
+      "node_modules/@cloudflare/vite-plugin/dist/index.mjs",
+    );
+    const { cloudflare } = (await import(pathToFileURL(cloudflarePluginPath).href)) as {
+      cloudflare: CloudflarePluginFactory;
+    };
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      plugins: [
+        vinext({ appDir: root }),
+        cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+      ],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+
+    worker = await startWorkerdWorker(root, path.join(root, "dist/server/wrangler.json"));
+    baseUrl = worker.baseUrl;
+  }, 180_000);
+
+  afterAll(async () => {
+    await worker?.teardown();
+    if (root) await removeIsolatedFixture(root);
+  });
+
+  it("serves a source an App Router Route Handler sends", async () => {
+    const res = await fetch(
+      `${baseUrl}/_next/image?url=${encodeURIComponent(`/pixel/${randomUUID()}`)}&w=640&q=75`,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+
+  it("refuses a Route Handler's SVG and a page's HTML", async () => {
+    const svg = await fetch(`${baseUrl}/_next/image?url=%2Fimage-route-source%2Fsvg&w=64&q=75`);
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const html = await fetch(`${baseUrl}/_next/image?url=%2Fabout&w=64&q=75`);
+    expect(html.status).toBe(400);
+    expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
+    await html.arrayBuffer();
+  });
+});

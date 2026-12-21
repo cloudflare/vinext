@@ -39,8 +39,11 @@ import {
 import { signalFromNodeResponse } from "./node-response-signal.js";
 import { toFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
+  handleImageOptimization,
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
+  IMAGE_OPTIMIZATION_PATH,
+  invalidImageSourceResponse,
   IMAGE_RESPONSE_CACHE_STATE,
   INVALID_IMAGE_SOURCE_MESSAGE,
   parseImageParams,
@@ -49,6 +52,7 @@ import {
   isSafeImageContentType,
   sourceImageCacheControl,
   readImageOptimizationSignal,
+  routeResponseImageSource,
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
   type ImageConfig,
@@ -884,6 +888,45 @@ function withImageSourceCacheControl(
       config,
     ),
   };
+}
+
+/**
+ * Serve the 2xx response a Route Handler, API route or page sent for a local
+ * image source, as Next.js' optimizer serves the body its internal request
+ * receives. The Node server has no optimizer, so handleImageOptimization
+ * passes the body through, typed by its Content-Type and bytes, with the
+ * checks and headers a Worker without an optimizer applies. Anything else it
+ * answers goes to `sendError`.
+ */
+async function serveRouteImageSource(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sourceResponse: Response,
+  imageRequestUrl: URL,
+  allowedWidths: number[],
+  imageConfig: ImageConfig | undefined,
+  sendError: (status: number, body: string) => void,
+): Promise<void> {
+  // The body can be read once, so a second fetch finds no image.
+  let source: Response | null = routeResponseImageSource(sourceResponse);
+  const response = await handleImageOptimization(
+    new Request(imageRequestUrl),
+    {
+      fetchAsset: async () => {
+        const fetched = source ?? invalidImageSourceResponse();
+        source = null;
+        return fetched;
+      },
+    },
+    allowedWidths,
+    imageConfig,
+  );
+  if (response.status !== 200) {
+    cancelResponseBody(sourceResponse);
+    sendError(response.status, await response.text());
+    return;
+  }
+  await sendWebResponse(response, req, res, false);
 }
 
 /**
@@ -2167,14 +2210,15 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     }
     // Next.js sets config and middleware headers before the image handler, so
     // only an image replaces their Content-Type and Content-Encoding.
-    const sendBadRequest = (body: string) => {
+    const sendImageError = (status: number, body: string) => {
       for (const name of IMAGE_ERROR_SIGNAL_HEADERS) {
         const value = signalHeaders[name];
         if (value !== undefined) res.setHeader(name, value);
       }
-      res.writeHead(400);
+      res.writeHead(status);
       res.end(body);
     };
+    const sendBadRequest = (body: string) => sendImageError(400, body);
     // The query middleware and rewrites selected, which the handler validated.
     const parsedUrl = new URL(`/${signal.search}`, "http://localhost");
     const params = parseImageParams(parsedUrl, appImageAllowedWidths, imageConfig?.qualities, {
@@ -2228,19 +2272,26 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     } catch {
       // A malformed source is never served.
     }
-    if (!isSafeSourcePath(sourcePathname ?? params.imageUrl)) {
-      sendUnsafeContentType();
-      return;
-    }
     const assetLookupPath =
       sourcePathname !== null
         ? resolveAppRouterAssetPath(sourcePathname, appAssetPathPrefix, appRouterAssetPrefix)
         : null;
+    // A build asset is a file, typed by its extension. Any other source is
+    // typed by what the application serves for it, below.
+    if (
+      (sourcePathname === null || assetLookupPath !== null) &&
+      !isSafeSourcePath(sourcePathname ?? params.imageUrl)
+    ) {
+      sendUnsafeContentType();
+      return;
+    }
     if (assetLookupPath && (await serveSource(assetLookupPath))) return;
 
     // Any other source goes through the application pipeline as a GET without
     // the caller's headers, like Next.js' fetchInternalImage, so middleware
-    // admits it. Only a public file that pipeline selects is served.
+    // admits it. A public file the pipeline selects is served from disk, and
+    // anything else it serves with a 2xx outcome (a Route Handler or a page)
+    // is the image source.
     if (sourcePathname !== null) {
       const sourceResponse = await rscHandler(
         new Request(sourceUrl, { signal: request.signal }),
@@ -2248,9 +2299,20 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
         }),
       );
-      const sourceSignal = isImageSourceBodyStatus(sourceResponse.status)
-        ? readStaticFileSignal(sourceResponse)
-        : null;
+      const isSourceBody = isImageSourceBodyStatus(sourceResponse.status);
+      const sourceSignal = isSourceBody ? readStaticFileSignal(sourceResponse) : null;
+      if (isSourceBody && sourceSignal === null && !request.signal.aborted) {
+        await serveRouteImageSource(
+          req,
+          res,
+          sourceResponse,
+          new URL(`${IMAGE_OPTIMIZATION_PATH}${signal.search}`, request.url),
+          appImageAllowedWidths,
+          imageConfig,
+          sendImageError,
+        );
+        return;
+      }
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
       if (sourceSignal !== null) {

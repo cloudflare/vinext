@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { handleImageOptimization } from "../packages/vinext/src/server/image-optimization.js";
 import { createStaticFileSignal } from "../packages/vinext/src/server/static-file-signal.js";
 import {
-  fetchSignalledPublicFile,
+  resolvePipelineImageSource,
   fetchWorkerImageSource,
   type WorkerImageSourceOptions,
 } from "../packages/vinext/src/server/worker-image-optimization.js";
@@ -20,7 +20,7 @@ const callerRequest = () =>
 
 function sourceOptions(overrides: Partial<WorkerImageSourceOptions> = {}) {
   const assets = { fetch: vi.fn(async (_request: Request) => new Response("asset")) };
-  const fetchPublicFile = vi.fn(
+  const fetchPipelineSource = vi.fn(
     async (_request: Request): Promise<Response | null> => new Response("public"),
   );
   const options: WorkerImageSourceOptions = {
@@ -28,15 +28,15 @@ function sourceOptions(overrides: Partial<WorkerImageSourceOptions> = {}) {
     basePath: "",
     assetPathPrefix: "",
     clientBuildFiles: new Set(),
-    fetchPublicFile,
+    fetchPipelineSource,
     ...overrides,
   };
-  return { options, assets, fetchPublicFile };
+  return { options, assets, fetchPipelineSource };
 }
 
 describe("fetchWorkerImageSource", () => {
   it("fetches build output from the asset binding without the caller's headers", async () => {
-    const { options, assets, fetchPublicFile } = sourceOptions();
+    const { options, assets, fetchPipelineSource } = sourceOptions();
 
     const response = await fetchWorkerImageSource(
       "/_next/static/media/a.png",
@@ -45,21 +45,21 @@ describe("fetchWorkerImageSource", () => {
     );
 
     expect(await response.text()).toBe("asset");
-    expect(fetchPublicFile).not.toHaveBeenCalled();
+    expect(fetchPipelineSource).not.toHaveBeenCalled();
     const assetRequest = assets.fetch.mock.calls[0][0];
     expect(new URL(assetRequest.url).pathname).toBe("/_next/static/media/a.png");
     expect([...assetRequest.headers]).toEqual([]);
   });
 
   it("fetches build output under a path assetPrefix at its emitted URL", async () => {
-    const { options, assets, fetchPublicFile } = sourceOptions({
+    const { options, assets, fetchPipelineSource } = sourceOptions({
       basePath: "/docs",
       assetPathPrefix: "/cdn",
     });
 
     await fetchWorkerImageSource("/cdn/_next/static/media/a.png", callerRequest(), options);
 
-    expect(fetchPublicFile).not.toHaveBeenCalled();
+    expect(fetchPipelineSource).not.toHaveBeenCalled();
     expect(new URL(assets.fetch.mock.calls[0][0].url).pathname).toBe(
       "/cdn/_next/static/media/a.png",
     );
@@ -75,11 +75,11 @@ describe("fetchWorkerImageSource", () => {
       ["/_next/static/media/logo@2x.png", "/_next/static/media/logo%402x.png"],
       ["/_next/static/media/100%25.png", "/_next/static/media/100%25.png"],
     ]) {
-      const { options, assets, fetchPublicFile } = sourceOptions();
+      const { options, assets, fetchPipelineSource } = sourceOptions();
 
       await fetchWorkerImageSource(source, callerRequest(), options);
 
-      expect(fetchPublicFile, source).not.toHaveBeenCalled();
+      expect(fetchPipelineSource, source).not.toHaveBeenCalled();
       expect(new URL(assets.fetch.mock.calls[0][0].url).pathname, source).toBe(pathname);
     }
   });
@@ -101,12 +101,12 @@ describe("fetchWorkerImageSource", () => {
       "/_next/static/media%2F%2Fa.png",
       "/_next/static//media/a.png",
     ]) {
-      const { options, assets, fetchPublicFile } = sourceOptions();
+      const { options, assets, fetchPipelineSource } = sourceOptions();
 
       await fetchWorkerImageSource(source, callerRequest(), options);
 
       expect(assets.fetch, source).not.toHaveBeenCalled();
-      expect(new URL(fetchPublicFile.mock.calls[0][0].url).pathname, source).toBe(source);
+      expect(new URL(fetchPipelineSource.mock.calls[0][0].url).pathname, source).toBe(source);
     }
   });
 
@@ -121,34 +121,34 @@ describe("fetchWorkerImageSource", () => {
   });
 
   it("runs any other source through the pipeline as a GET without the caller's headers", async () => {
-    const { options, assets, fetchPublicFile } = sourceOptions({ basePath: "/docs" });
+    const { options, assets, fetchPipelineSource } = sourceOptions({ basePath: "/docs" });
 
     const response = await fetchWorkerImageSource("/docs/a.png?v=1", callerRequest(), options);
 
     expect(await response.text()).toBe("public");
     expect(assets.fetch).not.toHaveBeenCalled();
-    const sourceRequest = fetchPublicFile.mock.calls[0][0];
+    const sourceRequest = fetchPipelineSource.mock.calls[0][0];
     expect(sourceRequest.method).toBe("GET");
     expect(sourceRequest.url).toBe("https://example.com/docs/a.png?v=1");
     expect([...sourceRequest.headers]).toEqual([]);
   });
 
   it("keeps the connection's Cloudflare metadata on the source request", async () => {
-    const { options, fetchPublicFile } = sourceOptions();
+    const { options, fetchPipelineSource } = sourceOptions();
     const request = callerRequest();
     const cf = { country: "NZ" };
     Object.defineProperty(request, "cf", { value: cf, enumerable: true });
 
     await fetchWorkerImageSource("/a.png", request, options);
 
-    expect(Reflect.get(fetchPublicFile.mock.calls[0][0], "cf")).toBe(cf);
+    expect(Reflect.get(fetchPipelineSource.mock.calls[0][0], "cf")).toBe(cf);
   });
 
-  it("answers 400 when the pipeline selects no public file or a non-2xx or no-body outcome", async () => {
+  it("answers 400 when the pipeline serves nothing or a non-2xx or no-body outcome", async () => {
     const cancel = vi.fn();
     const denied = new Response(new ReadableStream({ cancel }), { status: 403 });
     for (const result of [null, denied, new Response(null, { status: 204 })]) {
-      const { options } = sourceOptions({ fetchPublicFile: async () => result });
+      const { options } = sourceOptions({ fetchPipelineSource: async () => result });
 
       const response = await fetchWorkerImageSource("/a.png", callerRequest(), options);
 
@@ -183,7 +183,7 @@ describe("Worker image source Cache-Control", () => {
   });
 
   it("revalidates a public file under a _next/static folder", async () => {
-    const { options } = sourceOptions({ fetchPublicFile: async () => icon() });
+    const { options } = sourceOptions({ fetchPipelineSource: async () => icon() });
     const response = await serve("/avatars/_next/static/a.ico", options);
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
   });
@@ -192,8 +192,8 @@ describe("Worker image source Cache-Control", () => {
     const assets = { fetch: async () => icon("public, max-age=0, must-revalidate") };
     const { options } = sourceOptions({
       assets,
-      fetchPublicFile: async (sourceRequest) =>
-        fetchSignalledPublicFile(
+      fetchPipelineSource: async (sourceRequest) =>
+        resolvePipelineImageSource(
           createStaticFileSignal("/a.ico", {
             headers: new Headers({ "Cache-Control": "public, max-age=86400" }),
             status: null,
@@ -207,12 +207,12 @@ describe("Worker image source Cache-Control", () => {
   });
 });
 
-describe("fetchSignalledPublicFile", () => {
+describe("resolvePipelineImageSource", () => {
   it("fetches the decoded public file a 2xx static-file signal selects", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/members%20only/a.png");
 
-    const response = await fetchSignalledPublicFile(
+    const response = await resolvePipelineImageSource(
       createStaticFileSignal("/members%20only/a.png", { headers: null, status: null }),
       sourceRequest,
       assets,
@@ -226,7 +226,7 @@ describe("fetchSignalledPublicFile", () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
-    await fetchSignalledPublicFile(
+    await resolvePipelineImageSource(
       createStaticFileSignal(
         "/a.png",
         { headers: null, status: null },
@@ -241,17 +241,49 @@ describe("fetchSignalledPublicFile", () => {
     expect([...assetRequest.headers]).toEqual([["x-from-middleware", "1"]]);
   });
 
-  it("returns null for a non-2xx or no-body signal or a response that is not a signal", async () => {
+  it("returns null for a non-2xx or no-body outcome", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
     for (const response of [
       createStaticFileSignal("/a.png", { headers: null, status: 404 }),
       createStaticFileSignal("/a.png", { headers: null, status: 204 }),
-      new Response("rendered by middleware"),
+      new Response("not found", { status: 404 }),
+      new Response(null, { status: 205 }),
     ]) {
-      expect(fetchSignalledPublicFile(response, sourceRequest, assets)).toBeNull();
+      expect(resolvePipelineImageSource(response, sourceRequest, assets)).toBeNull();
     }
+    expect(assets.fetch).not.toHaveBeenCalled();
+  });
+
+  // Next.js' fetchInternalImage optimizes the body any route sends for a local
+  // source (test/e2e/og-api/index.test.ts, a Route Handler's PNG).
+  it("keeps the body and descriptive headers of a 2xx response a route sent", async () => {
+    const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
+    const sourceRequest = new Request("https://example.com/pixel/1");
+    const headers = new Headers({
+      "Cache-Control": "public, max-age=60",
+      "Content-Length": "5",
+      "Content-Type": "image/png",
+      ETag: '"route"',
+      "X-Route": "1",
+    });
+    headers.append("Set-Cookie", "route=1");
+
+    const response = await resolvePipelineImageSource(
+      new Response("bytes", { headers }),
+      sourceRequest,
+      assets,
+    );
+
+    expect(response?.status).toBe(200);
+    expect(Object.fromEntries(response?.headers ?? [])).toEqual({
+      "cache-control": "public, max-age=60",
+      "content-length": "5",
+      "content-type": "image/png",
+      etag: '"route"',
+    });
+    expect(await response?.text()).toBe("bytes");
     expect(assets.fetch).not.toHaveBeenCalled();
   });
 });

@@ -717,9 +717,16 @@ describe("App Router Production server worker entry compatibility", () => {
       expect(admitted.headers.get("x-middleware-image")).toBe("admitted");
       expect(fetchAsset).toHaveBeenCalledOnce();
 
-      // A source is served only as a public file; it never renders a page.
-      expect((await requestImage("/page.png")).status).toBe(400);
-      expect(dispatchResponseStage).not.toHaveBeenCalled();
+      // A source a route serves renders in the response stage, like a direct
+      // request (Next.js: test/e2e/og-api/index.test.ts). This one's body is
+      // not an image.
+      const page = await requestImage("/page.png");
+      expect(page.status).toBe(400);
+      expect(await page.text()).toBe('"url" parameter is valid but image type is not allowed');
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [pageRequest] = dispatchResponseStage.mock.calls[0] as unknown as [Request];
+      expect(new URL(pageRequest.url).pathname).toBe("/page.png");
+      expect(pageRequest.headers.has("cookie")).toBe(false);
       expect(fetchAsset).toHaveBeenCalledOnce();
 
       // A probe of a route that resolves to the image endpoint still receives

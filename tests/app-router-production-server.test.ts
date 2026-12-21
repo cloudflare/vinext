@@ -2904,6 +2904,47 @@ describe("App Router Production server (startProdServer)", () => {
     }
   });
 
+  // Ported from Next.js: test/e2e/og-api/index.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/og-api/index.test.ts
+  // ("should work in app route in node runtime after image optimization").
+  // Next.js runs a local source through its own request handler
+  // (fetchInternalImage), so a Route Handler's body is optimized like a file.
+  it("serves a /_next/image source a Route Handler sends", async () => {
+    const res = await fetch(
+      `${baseUrl}/_next/image?url=${encodeURIComponent(`/pixel/${randomUUID()}`)}&w=640&q=75`,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
+    expect(res.headers.get("content-security-policy")).toBe(
+      "script-src 'none'; frame-src 'none'; sandbox;",
+    );
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+
+  it("types a Route Handler's /_next/image source by its bytes and keeps its headers off the image", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Fimage-route-source%2Funtyped&w=64&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    // The source's max-age wins over the default images.minimumCacheTTL.
+    expect(res.headers.get("cache-control")).toBe("public, max-age=86400, must-revalidate");
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(res.headers.get("x-image-route-source")).toBeNull();
+    await res.arrayBuffer();
+  });
+
+  it("refuses a Route Handler's SVG and a page's HTML as a /_next/image source", async () => {
+    const svg = await fetch(`${baseUrl}/_next/image?url=%2Fimage-route-source%2Fsvg&w=64&q=75`);
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const html = await fetch(`${baseUrl}/_next/image?url=%2Fabout&w=64&q=75`);
+    expect(html.status).toBe(400);
+    expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
+    await html.arrayBuffer();
+  });
+
   describe("with basePath", () => {
     const fixtureRoot = useFixtureBuild(() =>
       copyIsolatedFixture(APP_PUBLIC_BASEPATH_FIXTURE_DIR, "vinext-app-public-basepath-"),

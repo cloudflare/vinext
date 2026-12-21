@@ -274,6 +274,26 @@ export function isImageSourceBodyStatus(status: number): boolean {
   return status >= 200 && status < 300 && status !== 204 && status !== 205;
 }
 
+// What Next.js' fetchInternalImage keeps of the response a route sends for a
+// local source: its body, typed later by its bytes and Content-Type, and the
+// validators and lifetime it gives the image. Content-Length bounds the read.
+const ROUTE_IMAGE_SOURCE_HEADERS = ["cache-control", "content-length", "content-type", "etag"];
+
+/**
+ * Take the 2xx response a Route Handler, API route or page sent for a local
+ * source as the image source, as Next.js' fetchInternalImage does. Only its
+ * body and the headers that describe it are kept: cookies and other headers
+ * the route or middleware set are not sent with the image.
+ */
+export function routeResponseImageSource(response: Response): Response {
+  const headers = new Headers();
+  for (const name of ROUTE_IMAGE_SOURCE_HEADERS) {
+    const value = response.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  return new Response(response.body, { status: response.status, headers });
+}
+
 /**
  * Body Next.js answers, with a 400, for a local source that yields no image:
  * a missing file, or anything middleware or routing answers in its place.
