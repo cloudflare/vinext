@@ -139,7 +139,12 @@ export function resolveLoadedHybridClientRewriteHref(
   return hybridClientRouteOwnerModule?.resolveHybridClientRewriteHref(href, basePath) ?? null;
 }
 
-function resolveHybridClientRouteOwner(href: string): HybridClientOwner | null {
+/**
+ * Whether Pages or a document owns an href, as Link and `router.prefetch()`
+ * decide before an App RSC prefetch. Rewrite-aware once
+ * `preloadHybridClientRouteOwner()` has run.
+ */
+export function resolveHybridClientRouteOwner(href: string): HybridClientOwner | null {
   if (!HAS_PAGES_ROUTER) return null;
   return hybridClientRouteOwnerModule
     ? hybridClientRouteOwnerModule.resolveHybridClientRouteOwner(href, __basePath)

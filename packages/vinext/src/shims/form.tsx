@@ -42,6 +42,7 @@ import {
   preloadHybridClientRouteOwner,
   prefetchAppRouteHead,
   prefetchRscResponse,
+  resolveHybridClientRouteOwner,
   resolveLoadedHybridClientRewriteHref,
 } from "./app-router-navigation.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
@@ -364,7 +365,12 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 (HAS_CLIENT_REWRITES
                   ? resolveLoadedHybridClientRewriteHref(prefetchHref, __basePath)
                   : null) ?? prefetchHref;
+              // Pages or a document owns the destination, so no App head
+              // renders there (an App catch-all may still match it).
+              const hybridOwner = resolveHybridClientRouteOwner(prefetchHref);
               const prefetchesHead =
+                hybridOwner !== "pages" &&
+                hybridOwner !== "document" &&
                 resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
                   .prefetchesHead === true;
               const prefetchHead = () => {

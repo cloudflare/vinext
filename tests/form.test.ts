@@ -1144,6 +1144,73 @@ describe("Form prefetch prop", () => {
     ]);
   });
 
+  it("doesn't prefetch a head for an action a rewrite maps onto a Pages route", async () => {
+    // As Link and router.prefetch() do, a destination Pages owns gets no App
+    // head prefetch, though an App catch-all also matches it.
+    vi.stubEnv("NODE_ENV", "production");
+    const effects: Array<() => void | (() => void)> = [];
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Promise.resolve(new Response("prefetched")),
+    );
+    let intersectionCallback: IntersectionObserverCallback | undefined;
+
+    class FakeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        intersectionCallback = callback;
+      }
+
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+    }
+
+    const { window } = createWindowStub();
+    vi.stubGlobal("window", {
+      ...window,
+      navigator: { userAgent: "Mozilla/5.0" },
+      __VINEXT_CLIENT_REWRITES__: {
+        beforeFiles: [{ source: "/find", destination: "/legacy" }],
+        afterFiles: [],
+        fallback: [],
+      },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: [":slug+"],
+          isDynamic: true,
+          rendersDynamically: true,
+        },
+      ],
+      __VINEXT_PAGES_LINK_PREFETCH_ROUTES__: [{ patternParts: ["legacy"], isDynamic: false }],
+    });
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+
+    const { ref } = renderClientForm({ action: "/find" }, { effects });
+    const form = {} as HTMLFormElement;
+    ref(form);
+    for (const effect of effects) effect();
+    intersectionCallback?.(
+      [
+        {
+          intersectionRatio: 1,
+          isIntersecting: true,
+          target: form,
+        } as unknown as IntersectionObserverEntry,
+      ],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(
+      fetch.mock.calls.map(([, init]) =>
+        new Headers(init?.headers).get("X-Vinext-Rsc-Render-Mode"),
+      ),
+    ).toEqual(["prefetch-loading-shell"]);
+  });
+
   it("resolves a relative viewport-prefetch action from the URL before the route manifest wait", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const effects: Array<() => void | (() => void)> = [];
