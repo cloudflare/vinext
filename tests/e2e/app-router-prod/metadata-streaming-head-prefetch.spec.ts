@@ -59,7 +59,8 @@ test("shows a settled head prefetch on navigation while the page's own metadata 
   const headPayload = await (
     await page.request.get(headResponse.url(), { headers: headRequestHeaders })
   ).text();
-  expect(headPayload).toContain("<title>slow page</title>");
+  // The streamed metadata goes out as elements.
+  expect(headPayload).toMatch(/\["\$","title",[^,]*,\{"children":"slow page"\}\]/);
   expect(headPayload).not.toContain('"id":"slow"');
 
   await page.click("#to-slow");
