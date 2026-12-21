@@ -725,6 +725,12 @@ describe("App prerender endpoint helpers", () => {
               module: { config: { runtime: "experimental-edge" }, getStaticProps },
               pattern: "/edge-ssg/:id",
             },
+            {
+              isDynamic: true,
+              // Next.js counts any truthy export (build/utils.ts `!!getStaticProps`).
+              module: { config: { runtime: "experimental-edge" }, getStaticProps: {} },
+              pattern: "/edge-ssg-value/:id",
+            },
           ],
           pathname: "/__vinext/prerender/pages-static-paths",
           staticParamsMap: {},
@@ -746,6 +752,7 @@ describe("App prerender endpoint helpers", () => {
     // runtime doesn't exempt a getStaticProps page (build/utils.ts).
     expect((await request("/:slug", InheritingApp))?.status).toBe(500);
     expect((await request("/edge-ssg/:id"))?.status).toBe(500);
+    expect((await request("/edge-ssg-value/:id"))?.status).toBe(500);
   });
 
   it("returns no content when a lazy App route resolves without a generator", async () => {

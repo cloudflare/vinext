@@ -69,12 +69,15 @@ export function pagesStaticPathsUsageFailsBuild(
   appComponent: unknown,
   isEdgeRuntime: boolean,
 ): boolean {
+  // Any truthy export, as in the assertion and `next build`
+  // (build/utils.ts `hasStaticProps = !!getStaticProps`).
+  if (pageModule.getStaticProps) return true;
   type DataKindArgs = Parameters<typeof getRuntimePagesDataKind>;
   const dataKind = getRuntimePagesDataKind(
     pageModule as DataKindArgs[0],
     (appComponent ?? null) as DataKindArgs[1],
   );
-  return dataKind === "static" || (dataKind === "none" && !isEdgeRuntime);
+  return dataKind === "none" && !isEdgeRuntime;
 }
 
 // The page's `runtime` (or `config.runtime`) export. Read here rather than
