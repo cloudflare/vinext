@@ -1496,6 +1496,11 @@ export async function prefetchAppRouteHead(options: {
   fetchHead: (rscUrl: string, headers: Headers) => Promise<Response>;
   fullHref: string;
   interceptionContext: string | null;
+  /**
+   * Checked once the awaits are done, before the head entry is registered or
+   * reused: false drops this prefetch (a Link that left the viewport meanwhile).
+   */
+  isWanted?: () => boolean;
   mountedSlotsHeader: string | null;
   /**
    * `router.prefetch()`'s `onInvalidate`, which Next.js attaches to every
@@ -1555,6 +1560,9 @@ export async function prefetchAppRouteHead(options: {
     if (setup !== null) endPrefetchSetup(setup);
   }
   if (setup?.cancelled) return;
+  // A dropped prefetch registers nothing: an entry that fails at once would
+  // be reused by the next prefetch of this head, which then fetches nothing.
+  if (options.isWanted?.() === false) return;
   const existing = findPrefetchedHeadMatch(rscUrl, interceptionContext, mountedSlotsHeader);
   if (existing !== null) {
     attachPrefetchInvalidationToEntry(existing.cacheKey, existing.entry, options.onInvalidate);

@@ -2310,6 +2310,57 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("fetches the head of a server-resolved href for a Link that left and came back while its shell was pending", async () => {
+    // No manifest route matches the href, so its head prefetch waits on the
+    // loading shell to learn the route the server rendered (a rewrite). The
+    // prefetch dropped when the Link left must not leave an entry the visible
+    // Link's prefetch then reuses instead of fetching the head. Without
+    // `crypto.subtle` (a non-secure context), the request URL is hashed
+    // synchronously, so both prefetches resume in the same microtask drain.
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/rewritten-source",
+      nodeEnv: "production",
+    });
+    vi.stubGlobal("crypto", {});
+    let resolveShell: (response: Response) => void = () => {};
+    result.fetch.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveShell = resolve;
+        }),
+    );
+    const renderModeOf = (call: unknown[] | undefined) =>
+      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
+        VINEXT_RSC_RENDER_MODE_HEADER,
+      );
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      );
+      observer.dispatchIntersectingEntry(result.anchor, false);
+      await flushPrefetchTasks();
+      observer.dispatchIntersectingEntry(result.anchor);
+      await flushPrefetchTasks();
+
+      resolveShell(
+        createFlightResponse("", {
+          "x-vinext-rendered-path-and-search": encodeURIComponent("/products/1"),
+        }),
+      );
+      await waitForFetchCalls(result.fetch, 2);
+      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
+      await flushPrefetchTasks();
+      expect(result.fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
   it("skips a Link's loading shell while a navigation would reuse its visited response", async () => {
     // Ported from Next.js: test/e2e/app-dir/segment-cache/optimistic-route-cache-keying-regression
     const observer = stubIntersectionObserver();

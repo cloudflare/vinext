@@ -1073,6 +1073,71 @@ describe("Form prefetch prop", () => {
     });
   });
 
+  it("drops a viewport prefetch whose setup a submission to the same action supersedes", async () => {
+    // As Link and router.prefetch() do: the navigation fetches the action
+    // itself, so a prefetch still loading its modules must not send its loading
+    // shell or head alongside it.
+    vi.stubEnv("NODE_ENV", "production");
+    const effects: Array<() => void | (() => void)> = [];
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Promise.resolve(new Response("prefetched")),
+    );
+    let intersectionCallback: IntersectionObserverCallback | undefined;
+
+    class FakeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        intersectionCallback = callback;
+      }
+
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+    }
+
+    const { navigate } = installClientGlobals({ supportsSubmitter: true });
+    vi.stubGlobal("window", {
+      ...(globalThis as any).window,
+      navigator: { userAgent: "Mozilla/5.0" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["search"],
+          isDynamic: false,
+          rendersDynamically: true,
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+    // The modules the prefetch loads are ready, so it settles within the wait
+    // below unless the submission cancels it.
+    await Promise.all([
+      import("../packages/vinext/src/shims/internal/app-route-prefetch-policy.js"),
+      import("../packages/vinext/src/shims/internal/hybrid-client-route-owner.js"),
+    ]);
+
+    const { onSubmit, ref } = renderClientForm({ action: "/search" }, { effects });
+    const form = {} as HTMLFormElement;
+    ref(form);
+    for (const effect of effects) effect();
+    intersectionCallback?.(
+      [
+        {
+          intersectionRatio: 1,
+          isIntersecting: true,
+          target: form,
+        } as unknown as IntersectionObserverEntry,
+      ],
+      {} as IntersectionObserver,
+    );
+    void onSubmit(createSubmitEvent({ entries: [] }));
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("doesn't prefetch a head for an action whose visited response a navigation would reuse", async () => {
     // As Link and router.prefetch() do: the visited response carries the head.
     vi.stubEnv("NODE_ENV", "production");

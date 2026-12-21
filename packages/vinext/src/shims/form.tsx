@@ -33,6 +33,12 @@ import {
 } from "../client/navigation-runtime.js";
 import { useMergedRef } from "./use-merged-ref.js";
 import {
+  beginPrefetchSetup,
+  endPrefetchSetup,
+  toAppPrefetchDestination,
+  type PendingPrefetchSetup,
+} from "./internal/app-prefetch-setup.js";
+import {
   getMountedSlotsHeader,
   getPrefetchInterceptionContext,
   getPrefetchInterceptionSource,
@@ -327,6 +333,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting || entry.intersectionRatio > 0) {
+            let setup: PendingPrefetchSetup | null = null;
             void (async () => {
               if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
               // Mirror the Link/router prefetch computation so the cache key the
@@ -340,6 +347,11 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               const resolvedAction = new URL(actionHref, window.location.href);
               const prefetchHref = resolvedAction.pathname + resolvedAction.search;
               const mountedSlotsHeader = getMountedSlotsHeader();
+              // Registered before the first await, as Link and router.prefetch()
+              // do: a submission to the same destination, or a cache
+              // invalidation, while this awaits cancels it.
+              const destination = toAppPrefetchDestination(prefetchHref);
+              if (destination !== null) setup = beginPrefetchSetup(destination);
               const routeManifestLoad = loadNavigationRuntimeRouteManifest();
               if (routeManifestLoad !== null && !(await routeManifestLoad)) return;
               const interceptionContext = getPrefetchInterceptionContext(
@@ -414,6 +426,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 }).catch(() => {});
               };
               const rscUrl = await createRscRequestUrl(prefetchHref, headers);
+              if (setup?.cancelled) return;
               const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
               // Dedup: skip if already in-flight or a fresh cache entry exists,
               // matching the gate link.tsx applies to avoid double-fetching a
@@ -458,7 +471,9 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 },
               );
               prefetchHead(rscUrl);
-            })();
+            })().finally(() => {
+              if (setup !== null) endPrefetchSetup(setup);
+            });
             observer.unobserve(node);
           }
         }

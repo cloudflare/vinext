@@ -541,12 +541,6 @@ function prefetchUrl(
           const ownerLeaveCount = owner?.leaveCount;
           void prefetchAppRouteHead({
             fetchHead: (headRscUrl, headHeaders) => {
-              // The Link left meanwhile, so this prefetch was dropped.
-              if (owner && owner.leaveCount !== ownerLeaveCount) {
-                return Promise.reject(
-                  new DOMException("Prefetch is no longer wanted", "AbortError"),
-                );
-              }
               const headOwned = createOwnedLinkPrefetch(owner);
               const headFetchPromise = scheduleOwnedLinkPrefetch(
                 headOwned,
@@ -559,6 +553,8 @@ function prefetchUrl(
             },
             fullHref,
             interceptionContext,
+            // The Link left meanwhile, so this prefetch was dropped.
+            isWanted: () => !owner || owner.leaveCount === ownerLeaveCount,
             mountedSlotsHeader,
             onReuse: (entry) => joinOwnedLinkPrefetch(entry.fetchPromise, owner),
             ...(autoPrefetch.routeResolvedByServer === true
