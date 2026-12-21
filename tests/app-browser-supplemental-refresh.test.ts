@@ -8,6 +8,7 @@ import {
   resolvePersistedRefreshInterceptions,
   resolvePersistedSourcePageRefreshes,
   resolveServerActionSupplementalRefresh,
+  resolveShownActiveSlotPaths,
   resolveHistoryKeptSlots,
   resolveKeptSlots,
   resolveSupplementalRefreshes,
@@ -1325,7 +1326,7 @@ describe("parallel route supplemental refreshes", () => {
         activeSlotPaths: resolveActiveSlotPaths(slotBindings),
         previousNextUrl: null,
       }),
-      { fromPathAndSearch: "/same?value=old", toPathAndSearch: "/same?value=new" },
+      resolveShownActiveSlotPaths(state, refreshUrl, ""),
     );
     expect(
       resolvePersistedSourcePageRefreshes({
@@ -1338,6 +1339,73 @@ describe("parallel route supplemental refreshes", () => {
     ).toEqual(["/other?tab=a"]);
     expect(resolveHistoryKeptSlots(readHistoryStateActiveSlotPaths(shallowEntryState))).toEqual(
       resolveKeptSlots(shownState.slotBindings),
+    );
+  });
+
+  // Chained shallow writes can move the shown URL onto the URL a retained slot
+  // was rendered at. The paths an entry records then no longer tell the page's
+  // slots from the retained one; the state still does, from the URL its page
+  // was committed at.
+  it("keeps a retained slot's URL across shallow writes that pass through it", () => {
+    const state = {
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/b", {}),
+      slotBindings: [
+        {
+          activeRouteId: "route:/b",
+          ownerLayoutId: "layout:/",
+          refreshPathAndSearch: "/b",
+          slotId: "slot:children:/",
+          state: "active" as const,
+        },
+        {
+          activeRouteId: "route:/a",
+          ownerLayoutId: "layout:/",
+          refreshPathAndSearch: "/a",
+          slotId: "slot:side:/",
+          state: "active" as const,
+        },
+      ],
+    };
+    const committedEntry = createHistoryStateWithNavigationMetadata(null, {
+      activeSlotPaths: resolveActiveSlotPaths(state.slotBindings),
+      previousNextUrl: null,
+    });
+    // pushState("/a"), then pushState("/c").
+    const entryAtA = createExternalHistoryStatePreservingMetadata(
+      null,
+      committedEntry,
+      resolveShownActiveSlotPaths(state, new URL("https://example.com/a"), ""),
+    );
+    expect(readHistoryStateActiveSlotPaths(entryAtA)).toEqual([
+      { intercepted: false, pathAndSearch: "/a", slotId: "slot:children:/" },
+      { intercepted: false, pathAndSearch: "/a", slotId: "slot:side:/" },
+    ]);
+    const traversalUrl = new URL("https://example.com/c");
+    const entryAtC = createExternalHistoryStatePreservingMetadata(
+      null,
+      entryAtA,
+      resolveShownActiveSlotPaths(state, traversalUrl, ""),
+    );
+    expect(readHistoryStateActiveSlotPaths(entryAtC)).toEqual([
+      { intercepted: false, pathAndSearch: "/c", slotId: "slot:children:/" },
+      { intercepted: false, pathAndSearch: "/a", slotId: "slot:side:/" },
+    ]);
+
+    // A cache-miss traversal back to the /c entry refetches the retained slot
+    // from /a, and takes only that slot from its render.
+    expect(
+      resolvePersistedSourcePageRefreshes({
+        activeSlotPaths: readHistoryStateTraversalSourcePaths(entryAtC, traversalUrl.search) ?? [],
+        basePath: "",
+        refreshUrl: traversalUrl,
+        state: { previousNextUrl: null, slotBindings: [] },
+      }),
+    ).toEqual(["/a"]);
+    expect(resolveHistoryKeptSlots(readHistoryStateActiveSlotPaths(entryAtC))).toEqual(
+      new Map([
+        ["slot:children:/", { intercepted: false, pathAndSearch: "/c" }],
+        ["slot:side:/", { intercepted: false, pathAndSearch: "/a" }],
+      ]),
     );
   });
 

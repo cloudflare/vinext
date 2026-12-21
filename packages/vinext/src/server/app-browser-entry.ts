@@ -127,6 +127,7 @@ import {
   resolveHistoryKeptSlots,
   resolveKeptSlots,
   resolveServerActionSupplementalRefresh,
+  resolveShownActiveSlotPaths,
   resolveSupplementalRefreshes,
   supplyRetainedElements,
   takesSupplementalRefreshes,
@@ -389,14 +390,12 @@ const MAX_HISTORY_STATE_SNAPSHOTS = 50;
  * A state's active slot paths for the history entry shown now. A shallow
  * history write can have moved the URL since the state's page was committed:
  * the slots that page rendered are recorded at the shown URL, as the write
- * recorded them (see moveActiveSlotPathsToShownUrl).
+ * recorded them (resolveShallowHistoryActiveSlotPaths).
  */
-function resolveShownActiveSlotPaths(
+function resolveCurrentlyShownActiveSlotPaths(
   state: Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
 ): ActiveSlotPath[] {
-  return resolveActiveSlotPaths(
-    withShownUrlSlotBindings(state, new URL(window.location.href), __basePath).slotBindings,
-  );
+  return resolveShownActiveSlotPaths(state, new URL(window.location.href), __basePath);
 }
 
 const historyController = new AppBrowserHistoryController({
@@ -411,7 +410,7 @@ const historyController = new AppBrowserHistoryController({
     if (!hasBrowserRouterState()) return null;
     const routerState = getBrowserRouterState();
     return {
-      activeSlotPaths: resolveShownActiveSlotPaths(routerState),
+      activeSlotPaths: resolveCurrentlyShownActiveSlotPaths(routerState),
       bfcacheIds: routerState.bfcacheIds,
       previousNextUrl: routerState.previousNextUrl,
     };
@@ -433,7 +432,7 @@ const browserNavigationController = createAppBrowserNavigationController({
     historyController.syncCurrentHistoryStatePreviousNextUrl(
       previousNextUrl,
       bfcacheIds,
-      visibleState === undefined ? undefined : resolveShownActiveSlotPaths(visibleState),
+      visibleState === undefined ? undefined : resolveCurrentlyShownActiveSlotPaths(visibleState),
     ),
 });
 const discardedServerActionRefreshScheduler = hasServerActions
@@ -2606,7 +2605,7 @@ function bootstrapHydration(
           historyController.syncCurrentHistoryStatePreviousNextUrl(
             requestPreviousNextUrl,
             getBrowserRouterState().bfcacheIds,
-            resolveShownActiveSlotPaths(getBrowserRouterState()),
+            resolveCurrentlyShownActiveSlotPaths(getBrowserRouterState()),
           );
         }
 
@@ -3576,6 +3575,17 @@ function bootstrapHydration(
       flushPendingHistoryRestoreCommit();
       browserNavigationController.flushCommittingNavigationUrl();
     },
+    // From the visible state, which keeps the URL its page was committed at:
+    // the paths the current entry recorded can no longer tell the page's slots
+    // from one an earlier page left at the same URL.
+    resolveShallowHistoryActiveSlotPaths: (href) =>
+      hasBrowserRouterState()
+        ? resolveShownActiveSlotPaths(
+            getBrowserRouterState(),
+            new URL(href, window.location.href),
+            __basePath,
+          )
+        : null,
   });
 
   // Note: This popstate handler runs for App Router (RSC navigation available).

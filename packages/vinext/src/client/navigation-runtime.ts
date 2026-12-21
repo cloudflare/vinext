@@ -7,6 +7,7 @@ import {
 import { isUnknownRecord } from "../utils/record.js";
 import type { AppRouterScrollIntent } from "vinext/shims/app-router-scroll-state";
 import type { CachedRscResponse } from "vinext/shims/app-router-navigation";
+import type { ActiveSlotPath } from "../server/app-history-state.js";
 import { NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION } from "./browser-globals.js";
 
 type NavigationRuntimeSnapshot = {
@@ -134,6 +135,12 @@ export type NavigationRuntimeFunctions = {
    */
   discardPendingNavigation?: () => void;
   /**
+   * The active slot paths the entry of a raw history.pushState/replaceState
+   * with a URL records: the visible state's, with the slots its page rendered
+   * at the URL written. Null before the router state exists.
+   */
+  resolveShallowHistoryActiveSlotPaths?: (href: string) => readonly ActiveSlotPath[] | null;
+  /**
    * Called before any history.pushState/replaceState so a navigation React is
    * committing writes its URL first, as Next.js does from an insertion effect.
    */
@@ -197,6 +204,7 @@ export function isNavigationRuntimeFunctions(value: unknown): value is Navigatio
     isOptionalRuntimeFunction(Reflect.get(value, "claimCurrentHistoryTreeSnapshot")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "commitAppOwnedHistoryStateWrite")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "discardPendingNavigation")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "resolveShallowHistoryActiveSlotPaths")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "flushCommittingNavigationUrl")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "loadRouteManifest"))
   );

@@ -157,6 +157,21 @@ export function withShownUrlSlotBindings<
 }
 
 /**
+ * A state's active slot paths for a history entry shown at a URL: the state's
+ * bindings as of that URL (withShownUrlSlotBindings). It goes by the URL the
+ * state's page was committed at, never by the paths an earlier entry recorded,
+ * so a slot an earlier page left keeps its URL even when a shallow write moved
+ * the shown URL to it.
+ */
+export function resolveShownActiveSlotPaths(
+  state: Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
+  shownUrl: URL,
+  basePath: string,
+): ActiveSlotPath[] {
+  return resolveActiveSlotPaths(withShownUrlSlotBindings(state, shownUrl, basePath).slotBindings);
+}
+
+/**
  * The slots a history entry's state kept, each with the URL it was rendered
  * at, for a traversal that starts from another entry; null when the entry names
  * none.

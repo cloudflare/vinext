@@ -289,45 +289,26 @@ export function createHistoryStateWithNavigationMetadata(
 }
 
 /**
- * Active slot paths as of a URL a shallow history write moved to. The write
- * moves the URL without a render, as Next.js' ACTION_RESTORE moves its canonical
- * URL and keeps the tree, so the slots the shown page rendered move to the new
- * URL, which a refresh or traversal of that entry requests itself. A slot an
- * earlier page left keeps the URL it was rendered at. Both URLs are paths and
- * searches without basePath.
+ * The state of an entry a raw history write creates, keeping the current
+ * entry's App Router metadata. `shownSlotPaths` are the visible state's active
+ * slot paths as of the URL written, when the write moves the URL and the router
+ * runs: a shallow write moves the URL without a render, as Next.js'
+ * ACTION_RESTORE moves its canonical URL and keeps the tree, so the slots the
+ * shown page rendered are recorded at the new URL, which a refresh or traversal
+ * of that entry requests itself (see resolveShownActiveSlotPaths). Otherwise
+ * the current entry's are kept.
  */
-export function moveActiveSlotPathsToShownUrl(
-  slotPaths: readonly ActiveSlotPath[] | null,
-  fromPathAndSearch: string,
-  toPathAndSearch: string,
-): readonly ActiveSlotPath[] | null {
-  if (slotPaths === null || fromPathAndSearch === toPathAndSearch) return slotPaths;
-  return slotPaths.map((slotPath) =>
-    slotPath.pathAndSearch === fromPathAndSearch
-      ? { ...slotPath, pathAndSearch: toPathAndSearch }
-      : slotPath,
-  );
-}
-
 export function createExternalHistoryStatePreservingMetadata(
   callerState: unknown,
   currentHistoryState: unknown,
-  urlMove?: Readonly<{ fromPathAndSearch: string; toPathAndSearch: string }>,
+  shownSlotPaths?: readonly ActiveSlotPath[],
 ): unknown {
   const previousNextUrl = readHistoryStatePreviousNextUrl(currentHistoryState);
   const traversalIndex = readHistoryStateTraversalIndex(currentHistoryState);
   const bfcacheIds = readHistoryStateBfcacheIds(currentHistoryState);
   const bfcacheVersion = readHistoryStateBfcacheVersion(currentHistoryState);
   const treeSnapshotId = readHistoryStateTreeSnapshotId(currentHistoryState);
-  const currentSlotPaths = readHistoryStateActiveSlotPaths(currentHistoryState);
-  const activeSlotPaths =
-    urlMove === undefined
-      ? currentSlotPaths
-      : moveActiveSlotPathsToShownUrl(
-          currentSlotPaths,
-          urlMove.fromPathAndSearch,
-          urlMove.toPathAndSearch,
-        );
+  const activeSlotPaths = shownSlotPaths ?? readHistoryStateActiveSlotPaths(currentHistoryState);
 
   const state = createHistoryStateWithNavigationMetadata(callerState, {
     activeSlotPaths,

@@ -48,6 +48,7 @@ import {
   createHashOnlyHistoryStatePreservingNavigationMetadata,
   isAppOwnedHistoryState,
   readHistoryStateTraversalIndex,
+  type ActiveSlotPath,
 } from "../server/app-history-state.js";
 import {
   createRscRequestHeaders,
@@ -282,11 +283,12 @@ export function getCurrentInterceptionContext(): string | null {
   return stripBasePath(window.location.pathname, __basePath);
 }
 
-// The URL a shallow history write moves the shown page from and to, as paths
-// and searches without basePath; undefined for a state-only write.
-function resolveShallowHistoryUrlMove(
+// The active slot paths the entry of a shallow history write records, from the
+// visible router state; undefined for a state-only write or without a router,
+// which keep the current entry's.
+function resolveShallowHistoryActiveSlotPaths(
   url: string | URL | null | undefined,
-): { fromPathAndSearch: string; toPathAndSearch: string } | undefined {
+): readonly ActiveSlotPath[] | undefined {
   if (url == null || url === "") return undefined;
   let target: URL;
   try {
@@ -294,10 +296,10 @@ function resolveShallowHistoryUrlMove(
   } catch {
     return undefined;
   }
-  return {
-    fromPathAndSearch: `${stripBasePath(window.location.pathname, __basePath)}${window.location.search}`,
-    toPathAndSearch: `${stripBasePath(target.pathname, __basePath)}${target.search}`,
-  };
+  return (
+    getNavigationRuntime()?.functions.resolveShallowHistoryActiveSlotPaths?.(target.href) ??
+    undefined
+  );
 }
 
 type PrefetchInterceptionSource = {
@@ -2916,7 +2918,7 @@ if (!isServer) {
         createExternalHistoryStatePreservingMetadata(
           data,
           window.history.state,
-          resolveShallowHistoryUrlMove(url),
+          resolveShallowHistoryActiveSlotPaths(url),
         ),
         unused,
         url,
@@ -2962,7 +2964,7 @@ if (!isServer) {
         createExternalHistoryStatePreservingMetadata(
           data,
           window.history.state,
-          resolveShallowHistoryUrlMove(url),
+          resolveShallowHistoryActiveSlotPaths(url),
         ),
         unused,
         url,
