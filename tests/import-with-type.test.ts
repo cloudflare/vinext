@@ -70,6 +70,8 @@ const expectedForms = {
   afterStringAttributeText: "hello world\n",
   dataUriText: "hello world\n",
   dataUriQueryText: "hello?vinext-import-type=bytes",
+  dataUriFragmentText: "hello#world",
+  queryBytes: { content: "this is some data\n", distinctModules: true },
   dynamicText: "executed as JavaScript",
 };
 
@@ -81,6 +83,11 @@ async function expectClientPage(baseUrl: string): Promise<void> {
   expect(res.status, html.slice(0, 2000)).toBe(200);
   expect(html).toContain('<p id="client-text">hello world\n</p>');
   expect(html).toContain('<p id="client-bytes">this is some data\n</p>');
+}
+
+function transformedCode(result: unknown): string | null {
+  if (!result || typeof result !== "object" || !("code" in result)) return null;
+  return typeof result.code === "string" ? result.code : null;
 }
 
 async function expectForms(baseUrl: string): Promise<void> {
@@ -135,32 +142,50 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
     // Turbopack clears the resolve extensions for imports with a type
     // attribute (turbopack-resolve/src/ecmascript.rs), so `./payload` doesn't
     // find `payload.js`, though an import without the attribute does.
+    // The specifier the dev server's plugin writes for an import with a type
+    // attribute: its marker holds a key of that plugin instance's own.
+    function markedSpecifier(specifier: string): string {
+      const plugin = server!.environments.rsc
+        .getTopLevelConfig()
+        .plugins.find((p) => p.name === "vinext:import-type-attributes");
+      const hook = plugin?.transform;
+      if (!hook || typeof hook !== "object") throw new Error("Expected an object transform hook");
+      const code = `import t from ${JSON.stringify(specifier)} with { type: "text" };\n`;
+      const result = hook.handler.call({} as never, code, "/app/page.js", {} as never);
+      const output = transformedCode(result) ?? "";
+      const match = /"([^"]*[?&]vinext-import-type-[0-9a-f]+=text)"/.exec(output);
+      if (!match) throw new Error(`No marked specifier in:\n${output}`);
+      return match[1];
+    }
+
     it("resolves imports with a type attribute without extension inference", async () => {
       const container = server!.environments.rsc.pluginContainer;
       const importer = path.join(root, "app/api/forms/route.js");
       const plain = await container.resolveId("./payload", importer);
       expect(plain?.id).toMatch(/\/app\/api\/forms\/payload\.js$/);
-      await expect(
-        container.resolveId("./payload?vinext-import-type=text", importer),
-      ).rejects.toThrow(/Could not resolve "\.\/payload" imported with \{ type: "text" \}/);
-      const exact = await container.resolveId("./payload.js?vinext-import-type=text", importer);
+      await expect(container.resolveId(markedSpecifier("./payload"), importer)).rejects.toThrow(
+        /Could not resolve "\.\/payload" imported with \{ type: "text" \}/,
+      );
+      const exact = await container.resolveId(markedSpecifier("./payload.js"), importer);
       expect(exact?.id).toMatch(/^\0vinext-import-type:.*\/app\/api\/forms\/payload\.js:text$/);
     }, 60_000);
 
-    // Only an encoded data URI is read through the data URI prefix, never a
-    // URL that load() would fetch.
-    it("rejects a data URI prefix that doesn't hold a data URI", async () => {
-      const container = server!.environments.rsc.pluginContainer;
-      const importer = path.join(root, "app/api/forms/route.js");
-      const url = "http://127.0.0.1:1/private";
-      for (const source of [
-        `vinext-import-type-data:${Buffer.from(url).toString("base64url")}?vinext-import-type=text`,
-        `vinext-import-type-data:${url}?vinext-import-type=text`,
+    // Only specifiers the plugin's own transform wrote, and virtual ids its
+    // resolveId made, are read: a client can't name a file to read.
+    it("reads no file for a marker or virtual id a client writes", async () => {
+      const outside = path.resolve(import.meta.dirname, "../package.json");
+      for (const url of [
+        "/app/api/some.js?vinext-import-type=text",
+        `/@fs${outside}?vinext-import-type=text`,
+        `/@id/__x00__vinext-import-type:${outside}:text`,
+        `/@id/__x00__vinext-import-type:${path.join(root, "next.config.mjs")}:text`,
       ]) {
-        await expect(container.resolveId(source, importer), source).rejects.toThrow(
-          /is not an encoded data URI/,
-        );
+        const body = await (await fetch(`${baseUrl}${url}`)).text();
+        expect(body, url).not.toMatch(/export default "/);
       }
+      // The JavaScript module runs as JavaScript.
+      const some = await (await fetch(`${baseUrl}/app/api/some.js?vinext-import-type=text`)).text();
+      expect(some).toMatch(/throw new Error\(["']please dont execute me["']\)/);
     }, 60_000);
 
     it("serves type: text and type: bytes modules to the browser", async () => {
@@ -242,6 +267,8 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
     }
 
     // Runs the hook as Vite does: only when its native code filter matches.
+    // The marker's key is random per plugin instance; it reads as
+    // `vinext-import-type=` here.
     function transform(code: string, bytesEnabled: boolean) {
       const plugin = createImportTypeAttributesPlugin(() => bytesEnabled);
       const hook = plugin.transform;
@@ -250,7 +277,8 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       if (!(codeFilter instanceof RegExp)) throw new Error("Expected a code filter");
       if (!codeFilter.test(code)) return null;
       const result = hook.handler.call({} as never, code, "/app/page.js", {} as never);
-      return result && typeof result === "object" && "code" in result ? result.code : null;
+      const output = transformedCode(result);
+      return output && output.replace(/vinext-import-type-[0-9a-f]{16}=/g, "vinext-import-type=");
     }
 
     it("leaves type: bytes imports alone without the flag, as Next.js does", () => {

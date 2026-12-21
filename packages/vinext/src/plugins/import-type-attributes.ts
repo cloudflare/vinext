@@ -1,4 +1,5 @@
 import MagicString from "magic-string";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "pathslash";
 import type { ESTree, Plugin } from "vite";
@@ -12,16 +13,13 @@ import { magicStringTransformResult } from "./transform-result.js";
 import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 
 type ImportType = "text" | "bytes";
+type VirtualSource = { kind: "file"; path: string } | { kind: "data"; uri: string };
 
-const IMPORT_TYPE_PARAM = "vinext-import-type";
-// The transform appends the marker last, so only a marker at the very end is
-// one: a marker-like query earlier in the specifier is the specifier's own.
-const IMPORT_TYPE_PARAM_RE = new RegExp(`[?&]${IMPORT_TYPE_PARAM}=(text|bytes)$`);
 const VIRTUAL_PREFIX = "\0vinext-import-type:";
 // The type goes last: an id that ends in the file's extension would be claimed
 // by extension-based plugins (Vite's JSON plugin for `data.json` as text).
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
-const VIRTUAL_ID_RE = /^\u0000vinext-import-type:(.+):(text|bytes)$/;
+const VIRTUAL_ID_RE = /^\u0000vinext-import-type:.+:(?:text|bytes)$/;
 // A comment, written so that each comment matches one way only (no
 // backtracking): `/* ... */` up to its first `*/`, or `//` up to the next
 // ECMAScript line terminator (LF, CR, U+2028 or U+2029).
@@ -46,11 +44,14 @@ const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)\.?[^/.?#]+(?:[?#].*)?$/;
 // Vite leaves `data:` specifiers to the runtime (its dev import analysis and
 // module runner skip them), so a data URI imported with a type attribute
 // becomes this prefix and the URI base64url-encoded, which only this plugin
-// resolves. Encoded, the URI's own `?`, `&` and `%` escapes can't be taken
-// for the marker, and they survive the dev server's URLs.
+// resolves.
 const DATA_URI_RE = /^\s*data:/i;
 const DATA_URI_SPECIFIER_PREFIX = "vinext-import-type-data:";
-const VIRTUAL_DATA_URI_PREFIX = "data:";
+// Turbopack's `Request::DataUri` (`turbopack-core/src/resolve/parse.rs`):
+// the media type, an optional encoding, and everything after the first comma
+// as the data, `#` included.
+const DATA_URI_PARTS_RE = /^\s*data:([^;,]*)(?:;([^,]+))?,([\s\S]*)$/i;
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 /**
  * vinext:import-type-attributes — `with { type: "text" }` and
@@ -64,12 +65,30 @@ const VIRTUAL_DATA_URI_PREFIX = "data:";
  *
  * Vite and Rolldown pick a loader from the file extension and don't pass
  * import attributes to `resolveId`, so this pre-transform moves the attribute
- * into the specifier (`?vinext-import-type=text`) and drops the attribute
- * clause. `resolveId` then maps the specifier to a virtual id of its own,
- * one per file and type, so the same file imported with different
- * attributes yields distinct modules, and `load` reads the file.
+ * into the specifier (`?vinext-import-type-<key>=text`) and drops the
+ * attribute clause. `resolveId` then maps the specifier to a virtual id of its
+ * own, one per file (with its query and fragment) and type, so the same file
+ * imported with different attributes yields distinct modules, and `load`
+ * reads the file.
  */
 export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean): Plugin {
+  // The marker holds a key of this plugin instance's own, so only specifiers
+  // its transform wrote are read as files: a source or a dev server URL with a
+  // marker-like query (`/@fs/etc/hostname?vinext-import-type=text`) stays an
+  // ordinary request. The transform appends the marker last, so only a marker
+  // at the very end of a specifier counts.
+  const markerParam = `vinext-import-type-${randomBytes(8).toString("hex")}`;
+  const markerRe = new RegExp(`[?&]${markerParam}=(text|bytes)$`);
+  // The virtual modules `resolveId` made, by id. `load` reads only these, so a
+  // virtual id a client writes (`/@id/__x00__vinext-import-type:...`) reads
+  // nothing.
+  const virtualModules = new Map<string, VirtualSource>();
+  const virtualId = (label: string, source: VirtualSource, type: ImportType): string => {
+    const id = `${VIRTUAL_PREFIX}${label}:${type}`;
+    virtualModules.set(id, source);
+    return id;
+  };
+
   return {
     name: "vinext:import-type-attributes",
     enforce: "pre",
@@ -120,7 +139,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           output.overwrite(
             node.source.start,
             node.end,
-            `${JSON.stringify(withImportTypeParam(specifier, type))};`,
+            `${JSON.stringify(`${specifier}${specifier.includes("?") ? "&" : "?"}${markerParam}=${type}`)};`,
           );
         }
 
@@ -129,77 +148,83 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
     },
 
     resolveId: {
-      filter: { id: IMPORT_TYPE_PARAM_RE },
+      filter: { id: markerRe },
       async handler(source, importer, options) {
-        const match = IMPORT_TYPE_PARAM_RE.exec(source);
+        const match = markerRe.exec(source);
         if (!match) return null;
         const type = match[1] as ImportType;
         const request = source.slice(0, match.index);
 
         if (request.startsWith(DATA_URI_SPECIFIER_PREFIX)) {
-          const encoded = request.slice(DATA_URI_SPECIFIER_PREFIX.length);
-          // Only a data URI is read this way: never a URL to fetch.
-          if (!DATA_URI_RE.test(decodeBase64Url(encoded))) {
+          const uri = Buffer.from(
+            request.slice(DATA_URI_SPECIFIER_PREFIX.length),
+            "base64url",
+          ).toString();
+          if (!DATA_URI_RE.test(uri)) {
             return this.error(
               `[vinext] "${request}" imported with { type: "${type}" } is not an encoded data URI.`,
             );
           }
-          return `${VIRTUAL_PREFIX}${VIRTUAL_DATA_URI_PREFIX}${encoded}:${type}`;
+          const hash = createHash("sha256").update(uri).digest("base64url").slice(0, 16);
+          return virtualId(`data:${hash}`, { kind: "data", uri }, type);
         }
 
         // Turbopack resolves these requests without extensions
         // (`turbopack-resolve/src/ecmascript.rs` clears them for
         // `ImportWithType`), so `./payload` never finds `payload.js`, nor
         // `./dir` its index file. A relative request names the file itself.
+        // Like Turbopack's `FileSource::new_with_query_and_fragment`, the
+        // module keeps the request's query and fragment, and only the file
+        // part is read.
         const importerPath = importer ? stripViteModuleQuery(importer) : "";
         if (/^\.\.?(?:\/|$)/.test(request) && path.isAbsolute(importerPath)) {
-          const filePath = path.resolve(path.dirname(importerPath), stripViteModuleQuery(request));
+          const [requestPath, suffix] = splitQueryAndFragment(request);
+          const filePath = path.resolve(path.dirname(importerPath), requestPath);
           if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
             return this.error(
               `[vinext] Could not resolve "${request}" imported with { type: "${type}" } from "${importerPath}": no file at "${filePath}". Imports with a type attribute name the file exactly, extension included.`,
             );
           }
-          return `${VIRTUAL_PREFIX}${canonicalizeFilePath(filePath)}:${type}`;
+          const canonical = canonicalizeFilePath(filePath);
+          return virtualId(fileLabel(canonical, suffix), { kind: "file", path: canonical }, type);
         }
 
         const resolved = await this.resolve(request, importer, { ...options, skipSelf: true });
         if (!resolved) return null;
 
-        const filePath = stripViteModuleQuery(resolved.id);
+        const [filePath, suffix] = splitQueryAndFragment(resolved.id);
         if (!path.isAbsolute(filePath) || !fs.existsSync(filePath)) {
           return this.error(
             `[vinext] Could not read "${request}" imported with { type: "${type}" }: it resolved to "${resolved.id}", which is not a file.`,
           );
         }
-        return `${VIRTUAL_PREFIX}${filePath}:${type}`;
+        return virtualId(fileLabel(filePath, suffix), { kind: "file", path: filePath }, type);
       },
     },
 
     load: {
       filter: { id: VIRTUAL_ID_RE },
-      async handler(id) {
-        const match = VIRTUAL_ID_RE.exec(id);
-        if (!match) return null;
-        const source = match[1];
-        const type = match[2] as ImportType;
+      handler(id) {
+        const source = virtualModules.get(id);
+        if (!source) {
+          return this.error(
+            `[vinext] Unknown module "${id}": modules imported with a type attribute are only loaded for imports in the app's code.`,
+          );
+        }
+        const type: ImportType = id.endsWith(":bytes") ? "bytes" : "text";
         let bytes: Buffer;
-        if (source.startsWith(VIRTUAL_DATA_URI_PREFIX)) {
-          const dataUri = decodeBase64Url(source.slice(VIRTUAL_DATA_URI_PREFIX.length));
-          if (!DATA_URI_RE.test(dataUri)) {
-            return this.error(`[vinext] "${id}" does not hold a data URI.`);
-          }
-          // fetch() decodes data URIs (base64 and percent-encoded).
+        if (source.kind === "data") {
           try {
-            bytes = Buffer.from(await (await fetch(dataUri)).arrayBuffer());
+            bytes = decodeDataUri(source.uri);
           } catch (error) {
             return this.error(
-              `[vinext] Could not read the data URI imported with { type: "${type}" }: ${String(error)}`,
+              `[vinext] Could not read the data URI imported with { type: "${type}" }: ${error instanceof Error ? error.message : String(error)}`,
             );
           }
         } else {
           // Editing the file in dev invalidates its importers.
-          this.addWatchFile(source);
-          bytes = fs.readFileSync(source);
+          this.addWatchFile(source.path);
+          bytes = fs.readFileSync(source.path);
         }
 
         if (type === "text") {
@@ -225,10 +250,29 @@ function staticAttributeType(attributes: readonly ESTree.ImportAttribute[]): str
   return null;
 }
 
-function withImportTypeParam(specifier: string, type: ImportType): string {
-  return `${specifier}${specifier.includes("?") ? "&" : "?"}${IMPORT_TYPE_PARAM}=${type}`;
+function splitQueryAndFragment(request: string): [path: string, suffix: string] {
+  const index = request.search(/[?#]/);
+  return index === -1 ? [request, ""] : [request.slice(0, index), request.slice(index)];
 }
 
-function decodeBase64Url(encoded: string): string {
-  return Buffer.from(encoded, "base64url").toString();
+// A query or fragment is base64url-encoded, so its `?` and `#` don't end up
+// in the dev server's URL for the module.
+function fileLabel(filePath: string, suffix: string): string {
+  return suffix ? `${filePath}~${Buffer.from(suffix).toString("base64url")}` : filePath;
+}
+
+// Turbopack's `DataUriSource` (`turbopack-core/src/data_uri_source.rs`):
+// `base64` data is base64-decoded, data without an encoding is
+// percent-decoded, and any other encoding is an error.
+function decodeDataUri(uri: string): Buffer {
+  const match = DATA_URI_PARTS_RE.exec(uri);
+  if (!match) throw new Error("it has no comma before its data");
+  const encoding = match[2] ?? "";
+  const data = match[3];
+  if (encoding === "base64") {
+    if (!BASE64_RE.test(data)) throw new Error("its base64 data is invalid");
+    return Buffer.from(data, "base64");
+  }
+  if (encoding === "") return Buffer.from(decodeURIComponent(data));
+  throw new Error(`its encoding "${encoding}" is not supported`);
 }
