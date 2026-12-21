@@ -1151,6 +1151,8 @@ function hasConfigProperty(config: NextConfig, propertyPath: string): boolean {
 }
 
 const emittedConfigWarnings = new Set<string>();
+/** Schema warnings already printed, by config file, phase and message. */
+const emittedSchemaWarnings = new Set<string>();
 
 function warnConfigOnce(message: string): void {
   if (emittedConfigWarnings.has(message)) return;
@@ -1312,11 +1314,16 @@ export async function loadNextConfig(
   );
   // Like Next.js's loadConfig, validate the loaded config file unless silent.
   // The build loads it more than once (plugin config hook, prerender), so the
-  // warning prints once per process.
+  // warning prints once per config file and phase, as Next.js's config cache
+  // (keyed by directory and phase) makes it.
   const configPath = config && !options.silent ? findNextConfigPath(root) : null;
   if (configPath) {
     const warning = formatUnrecognizedNextConfigKeysWarning(config, path.basename(configPath));
-    if (warning) warnConfigOnce(warning);
+    const key = `${configPath}\0${phase}\0${warning}`;
+    if (warning && !emittedSchemaWarnings.has(key)) {
+      emittedSchemaWarnings.add(key);
+      console.warn(warning);
+    }
   }
   return config;
 }

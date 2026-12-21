@@ -367,7 +367,8 @@ function collectUnrecognizedKeys(
         });
       }
     } else if (isUnknownRecord(child)) {
-      for (const [recordKey, item] of Object.entries(child)) {
+      for (const recordKey of enumerableKeys(child)) {
+        const item = child[recordKey];
         if (isUnknownRecord(item)) {
           collectUnrecognizedKeys(item, nested.schema, [...configPath, key, recordKey], issues);
         }
@@ -375,8 +376,20 @@ function collectUnrecognizedKeys(
     }
   }
   const known = new Set(schema.keys);
-  const unrecognized = Object.keys(value).filter((key) => !known.has(key));
+  const unrecognized = enumerableKeys(value).filter((key) => !known.has(key));
   if (unrecognized.length > 0) issues.push({ path: configPath, keys: unrecognized });
+}
+
+/**
+ * zod's object and record parsers read keys with `for...in`, so inherited
+ * enumerable keys count too (Next.js's cloneObject keeps a non-plain object's
+ * prototype as is).
+ */
+function enumerableKeys(value: Record<string, unknown>): string[] {
+  const keys: string[] = [];
+  // oxlint-disable-next-line guard-for-in -- inherited keys are wanted, as in zod.
+  for (const key in value) keys.push(key);
+  return keys;
 }
 
 /** Port of `processZodErrorMessage`'s path formatting (packages/next/src/shared/lib/zod.ts). */
@@ -395,14 +408,19 @@ function formatIssuePath(configPath: ConfigPath): string {
 }
 
 /**
- * Port of `normalizeNextConfigZodErrors`'s fatal cases for unrecognized keys:
- * Next.js exits the build for these instead of warning. vinext doesn't port
- * the fatal errors, so they are left out of the warning.
+ * Port of `normalizeNextConfigZodErrors`'s fatal cases for unrecognized keys,
+ * plus the two moved `experimental` keys loadConfig throws for before
+ * validating: Next.js exits the build for these instead of warning. vinext
+ * doesn't port the fatal errors, so they are left out of the warning.
  */
 function isFatalIssue(issue: UnrecognizedKeysIssue, message: string): boolean {
   return (
     issue.path[0] === "experimental" &&
-    (message.includes("turbopackPersistentCaching") || message.includes("dynamicIO"))
+    (message.includes("turbopackPersistentCaching") ||
+      message.includes("dynamicIO") ||
+      // loadConfig throws for these two before it validates the schema.
+      message.includes("turbopackGenerateComponentChunks") ||
+      message.includes("turbopackChunkingHeuristics"))
   );
 }
 

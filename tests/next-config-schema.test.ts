@@ -1,7 +1,10 @@
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { formatUnrecognizedNextConfigKeysWarning } from "../packages/vinext/src/config/next-config-schema.js";
-import { PHASE_PRODUCTION_BUILD } from "../packages/vinext/src/shims/constants.js";
+import {
+  PHASE_DEVELOPMENT_SERVER,
+  PHASE_PRODUCTION_BUILD,
+} from "../packages/vinext/src/shims/constants.js";
 
 const HEADER = "Invalid next.config.js options detected: ";
 const FOOTER = "See more info here: https://nextjs.org/docs/messages/invalid-next-config";
@@ -123,6 +126,31 @@ describe("formatUnrecognizedNextConfigKeysWarning", () => {
         "next.config.js",
       ),
     ).toBeNull();
+    // loadConfig throws for these moved keys before validating the schema.
+    for (const key of ["turbopackGenerateComponentChunks", "turbopackChunkingHeuristics"]) {
+      expect(
+        formatUnrecognizedNextConfigKeysWarning(
+          { experimental: { [key]: true } },
+          "next.config.js",
+        ),
+      ).toBeNull();
+    }
+  });
+
+  it("counts inherited enumerable keys, as zod's for...in does", () => {
+    // Next.js's cloneObject keeps a non-plain config object as it is.
+    const config = Object.assign(Object.create({ inheritedTypo: true }) as object, {
+      basePath: "/docs",
+      experimental: {
+        turbopackAdditionalRoots: Object.create({ shared: { path: "../shared", extra: true } }),
+      },
+    });
+    expect(formatUnrecognizedNextConfigKeysWarning(config, "next.config.js")).toBe(
+      expectedWarning([
+        `Unrecognized key(s) in object: 'extra' at "experimental.turbopackAdditionalRoots.shared"`,
+        "Unrecognized key(s) in object: 'inheritedTypo'",
+      ]),
+    );
   });
 });
 
@@ -148,7 +176,7 @@ describe("loadNextConfig unrecognized key warning", () => {
 
   const warnings = () => warned;
 
-  it("warns once per process, however often the config is loaded", async () => {
+  it("warns once per config file and phase, however often the config is loaded", async () => {
     const root = fixture("config-schema-check-invalid");
     await expect(loadNextConfig(root, PHASE_PRODUCTION_BUILD)).resolves.toEqual({
       badKey: "badValue",
@@ -156,6 +184,17 @@ describe("loadNextConfig unrecognized key warning", () => {
     await loadNextConfig(root, PHASE_PRODUCTION_BUILD);
 
     expect(warnings()).toEqual([expectedWarning(["Unrecognized key(s) in object: 'badKey'"])]);
+  });
+
+  it("warns again for another project root or phase with the same typo", async () => {
+    // Next.js caches loaded configs by directory and phase, and validates on
+    // every cache miss.
+    await loadNextConfig(fixture("config-schema-check-invalid"), PHASE_PRODUCTION_BUILD);
+    await loadNextConfig(fixture("config-schema-check-invalid-other"), PHASE_PRODUCTION_BUILD);
+    await loadNextConfig(fixture("config-schema-check-invalid"), PHASE_DEVELOPMENT_SERVER);
+
+    const warning = expectedWarning(["Unrecognized key(s) in object: 'badKey'"]);
+    expect(warnings()).toEqual([warning, warning, warning]);
   });
 
   it("does not warn for a silent load", async () => {
