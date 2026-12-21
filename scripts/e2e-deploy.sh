@@ -254,8 +254,9 @@ cleanup_on_error() {
       # lines included) and coloured red. Next.js tests assert multi-line build
       # errors as unindented substrings of cliOutput, so surface that block
       # without the CLI's indentation and colour codes. Everything else, and
-      # the persisted raw log, stays as it is.
-      build_log_tail="$(tail -80 "${BUILD_LOG}" 2>/dev/null | awk -v esc="$(printf '\033')" '
+      # the persisted raw log, stays as it is. The filter reads the whole log
+      # before `tail`, so a block longer than the tail still loses its padding.
+      build_log_tail="$(awk -v esc="$(printf '\033')" '
         {
           plain = $0
           gsub(esc "\\[[0-9;]*m", "", plain)
@@ -271,7 +272,7 @@ cleanup_on_error() {
           }
           print
         }
-      ' || true)"
+      ' "${BUILD_LOG}" 2>/dev/null | tail -80 || true)"
       echo "--- last 80 lines of ${BUILD_LOG} ---"
       printf '%s\n' "${build_log_tail}"
       echo "--- end ${BUILD_LOG} (persisted to ${DEBUG_RUN_DIR}/${BUILD_LOG}) ---"

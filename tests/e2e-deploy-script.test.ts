@@ -169,6 +169,60 @@ describe("Next.js deploy harness", () => {
     }
   });
 
+  it("unindents a Vite CLI build error block whose header falls outside the 80-line tail", () => {
+    const script = fs.readFileSync(path.resolve("scripts/e2e-deploy.sh"), "utf8");
+    const cleanup = script.match(
+      /(cleanup_on_error\(\) \{[\s\S]*?\n\})\n\ntrap cleanup_on_error EXIT/,
+    )?.[1];
+    expect(cleanup).toBeDefined();
+
+    const detailLines = Array.from({ length: 90 }, (_, i) => `  detail line ${i + 1}`);
+    const rawLog = [
+      "\u001b[31merror during build:",
+      ...detailLines,
+      "  ./proxy.ts",
+      "  Error: Proxy is missing expected function export name",
+      "  }\u001b[39m",
+      "",
+    ].join("\n");
+
+    const tempRoot = fs.mkdtempSync(path.join(process.cwd(), ".e2e-deploy-cleanup-test-"));
+    try {
+      const buildLog = path.join(tempRoot, "build.log");
+      fs.writeFileSync(buildLog, rawLog);
+
+      const result = execFileSync(
+        "bash",
+        [
+          "-c",
+          [
+            "persist_debug_artifacts() { :; }",
+            cleanup!,
+            "DEPLOYMENT_READY=0 PID_FILE=missing.pid PORT_FILE=missing.port SERVER_LOG=missing.log DEBUG_RUN_DIR=debug",
+            "cleanup_on_error 2>&1",
+          ].join("\n"),
+        ],
+        { cwd: tempRoot, env: { ...process.env, BUILD_LOG: buildLog }, timeout: 2_000 },
+      ).toString();
+
+      const surfaced = result
+        .split(`--- last 80 lines of ${buildLog} ---\n`)[1]
+        ?.split(`\n--- end ${buildLog}`)[0];
+      expect(surfaced).toBeDefined();
+      const lines = surfaced!.split("\n");
+      expect(lines).toHaveLength(80);
+      // The header is outside the tail, yet every surfaced line lost its pad.
+      expect(lines).not.toContain("error during build:");
+      expect(lines.filter((line) => line.startsWith("  "))).toEqual([]);
+      expect(surfaced).toContain(
+        ["./proxy.ts", "Error: Proxy is missing expected function export name", "}"].join("\n"),
+      );
+      expect(fs.readFileSync(buildLog, "utf8")).toBe(rawLog);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("materializes workspace dependencies required by the local vinext package", () => {
     const repoRoot = path.resolve(".");
     const script = fs.readFileSync(path.join(repoRoot, "scripts/e2e-deploy.sh"), "utf8");
