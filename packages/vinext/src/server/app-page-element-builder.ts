@@ -457,42 +457,17 @@ export async function buildPageElements<
     renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
     renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
   ) {
-    const { assertAppPageSegmentDefaultExports, createAppPageSegmentPagePath } =
+    const { assertAppPageSegmentDefaultExports, collectAppPageSegmentFiles } =
       await import("./app-segment-default-export.js");
-    assertAppPageSegmentDefaultExports(createAppPageSegmentPagePath(route.routeSegments ?? []), {
-      pages: [effectivePageModule, opts?.interceptPage],
-      layouts: [...route.layouts, ...(opts?.interceptLayouts ?? [])],
-      errors: [
-        ...(route.errors ?? []),
-        ...(route.errorPaths ?? []),
-        route.error,
-        ...(opts?.interceptErrors ?? []),
-      ],
-      loadings: [...(route.loadings ?? []), route.loading, ...(opts?.interceptLoadings ?? [])],
-      notFounds: [
-        ...(route.notFounds ?? []),
-        ...(route.segmentNotFounds ?? []),
-        route.notFound,
-        rootNotFoundModule,
-        opts?.interceptNotFound,
-        ...(opts?.interceptNotFounds ?? []),
-      ],
-      forbiddens: [
-        ...(route.forbiddens ?? []),
-        ...(route.segmentForbiddens ?? []),
-        route.forbidden,
-        rootForbiddenModule,
-        ...(opts?.interceptForbiddens ?? []),
-      ],
-      unauthorizeds: [
-        ...(route.unauthorizeds ?? []),
-        ...(route.segmentUnauthorizeds ?? []),
-        route.unauthorized,
-        rootUnauthorizedModule,
-        ...(opts?.interceptUnauthorizeds ?? []),
-      ],
-      slots: route.slots,
+    const { pagePath, files } = collectAppPageSegmentFiles({
+      route,
+      page: effectivePageModule,
+      rootNotFound: rootNotFoundModule,
+      rootForbidden: rootForbiddenModule,
+      rootUnauthorized: rootUnauthorizedModule,
+      intercept: opts,
     });
+    assertAppPageSegmentDefaultExports(pagePath, files);
   }
   const effectiveParams = isSiblingIntercept ? (opts!.interceptParams ?? params) : params;
   // A whole intercepting route's tree reaches its page through the slot, so

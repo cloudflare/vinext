@@ -1602,7 +1602,39 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const onHeadPrepared = (head: AppPagePreparedRouteHead) => {
     renderedRouteHead.value = head;
   };
+  // A page's tree that threw renders its error boundary page. During the
+  // build's prerender, a segment file without a component default export
+  // fails the page's prerender instead, and so the build, like next build.
+  const renderMissingDefaultExportError = async (
+    buildError: unknown,
+    errorRoute: TRoute,
+    errorParams?: AppPageParams,
+  ) => {
+    if (isPrerender) {
+      const { createMissingDefaultExportPrerenderResponse } =
+        await import("./app-segment-default-export.js");
+      const response = createMissingDefaultExportPrerenderResponse(buildError);
+      if (response) {
+        options.clearRequestContext();
+        return response;
+      }
+    }
+    return options.renderErrorBoundaryPage(
+      buildError,
+      undefined,
+      errorParams,
+      errorRoute,
+      options.isEdgeRuntime,
+    );
+  };
   let interceptPageHasNoDefaultExport = false;
+  // The interception's segment file without a component default export, which
+  // its tree threw (see buildPageElements).
+  let interceptMissingDefaultExport: {
+    error: unknown;
+    params: AppPageParams;
+    route: TRoute;
+  } | null = null;
   const interceptResult = await resolveAppPageIntercept<
     TRoute,
     unknown,
@@ -1649,22 +1681,39 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         interceptOpts,
       );
       if (interceptRootParams) setRootParams(interceptRootParams);
-      return options.buildPageElement(
-        interceptRoute,
-        interceptParams,
-        interceptOpts,
-        interceptSearchParams,
-        {
-          isForceStatic: interceptDynamicConfig === "force-static",
-          observeMetadataSearchParamsAccess: interceptDynamicConfig !== "force-static",
-          observePageSearchParamsAccess: interceptDynamicConfig !== "force-static",
-          isUncacheableRender,
-          routeTreeOnlyPrefetchShell,
-          serveStreamingMetadata: placeGeneratedMetadataInBody,
-          placeStreamedMetadataInHead: options.renderWholeDocument === true,
-          onHeadPrepared,
-        },
-      );
+      try {
+        return await options.buildPageElement(
+          interceptRoute,
+          interceptParams,
+          interceptOpts,
+          interceptSearchParams,
+          {
+            isForceStatic: interceptDynamicConfig === "force-static",
+            observeMetadataSearchParamsAccess: interceptDynamicConfig !== "force-static",
+            observePageSearchParamsAccess: interceptDynamicConfig !== "force-static",
+            isUncacheableRender,
+            routeTreeOnlyPrefetchShell,
+            serveStreamingMetadata: placeGeneratedMetadataInBody,
+            placeStreamedMetadataInHead: options.renderWholeDocument === true,
+            onHeadPrepared,
+          },
+        );
+      } catch (buildError) {
+        // Like the page's own tree below, the error renders as the page's
+        // error, not as a rejected request.
+        if (checksSegmentDefaultExports) {
+          const { isMissingDefaultExportError } = await import("./app-segment-default-export.js");
+          if (isMissingDefaultExportError(buildError)) {
+            interceptMissingDefaultExport = {
+              error: buildError,
+              params: interceptParams,
+              route: resolveRenderedRoute(interceptRoute, interceptOpts),
+            };
+            return null;
+          }
+        }
+        throw buildError;
+      }
     },
     cleanPathname: options.cleanPathname,
     currentRoute: route,
@@ -1682,8 +1731,14 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     resolveNavigationParams(sourceRoute, navigationParams, pathname, interceptOpts) {
       return resolveAppPageNavigationParams(sourceRoute, navigationParams, pathname, interceptOpts);
     },
-    renderInterceptResponse(sourceRoute, interceptElement, navigationParams) {
+    async renderInterceptResponse(sourceRoute, interceptElement, navigationParams) {
       if (interceptPageHasNoDefaultExport) return respondWithoutPageDefaultExport();
+      if (interceptMissingDefaultExport) {
+        const { error, params, route: errorRoute } = interceptMissingDefaultExport;
+        const response = await renderMissingDefaultExportError(error, errorRoute, params);
+        if (response) return response;
+        throw error;
+      }
       const interceptOnError = options.createRscOnErrorHandler(
         options.cleanPathname,
         sourceRoute.pattern,
@@ -1799,25 +1854,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           },
         );
       },
-      async renderErrorBoundaryPage(buildError) {
-        if (isPrerender) {
-          // Like next build, a segment file without a component default
-          // export fails the page's prerender, and so the build.
-          const { createMissingDefaultExportPrerenderResponse } =
-            await import("./app-segment-default-export.js");
-          const response = createMissingDefaultExportPrerenderResponse(buildError);
-          if (response) {
-            options.clearRequestContext();
-            return response;
-          }
-        }
-        return options.renderErrorBoundaryPage(
-          buildError,
-          undefined,
-          renderParams,
-          renderedRoute,
-          options.isEdgeRuntime,
-        );
+      renderErrorBoundaryPage(buildError) {
+        return renderMissingDefaultExportError(buildError, renderedRoute, renderParams);
       },
       renderSpecialError(specialError) {
         return renderPageSpecialError(

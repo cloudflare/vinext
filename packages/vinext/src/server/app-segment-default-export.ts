@@ -11,6 +11,7 @@
  * when the render checks segments (dev, or the build's prerender).
  */
 import { isAppPageRouteGroupSegment } from "./app-page-segment-state.js";
+import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import {
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
@@ -127,73 +128,324 @@ function hasValidDefaultExport(module: Readonly<Record<string, unknown>>): boole
   return isValidElementType(module.default || module);
 }
 
-type AppPageSegmentSlotModules = {
-  configLayouts?: SegmentModules;
-  default?: SegmentModule;
-  error?: SegmentModule;
-  errors?: SegmentModules;
-  layout?: SegmentModule;
-  loading?: SegmentModule;
-  loadings?: SegmentModules;
-  notFound?: SegmentModule;
-  notFounds?: SegmentModules;
-  page?: SegmentModule;
+/**
+ * A segment file the render uses, at the depth of the segment it belongs to in
+ * the tree (the app directory is 0, a page is one below its folder).
+ */
+export type AppPageSegmentFile = {
+  module: SegmentModule;
+  convention: SegmentConvention;
+  depth: number;
 };
 
-export type AppPageSegmentModules = {
-  /** The page, or the `default` file a layout-only route renders. */
-  pages?: SegmentModules;
-  layouts?: SegmentModules;
-  errors?: SegmentModules;
-  loadings?: SegmentModules;
-  notFounds?: SegmentModules;
-  forbiddens?: SegmentModules;
-  unauthorizeds?: SegmentModules;
-  slots?: Readonly<Record<string, AppPageSegmentSlotModules>> | null;
+// Within a segment, Next.js checks its layout (or, for a page segment, its
+// page), then its error, loading, not-found, forbidden and unauthorized files.
+const CONVENTION_ORDER: Readonly<Record<SegmentConvention, number>> = {
+  layout: 0,
+  page: 0,
+  error: 1,
+  loading: 2,
+  "not-found": 3,
+  forbidden: 4,
+  unauthorized: 5,
 };
 
 /**
  * Throws Next.js's "The default export is not a React Component" error for the
  * first segment file the render uses whose default export isn't a React
  * component. A missing file (`null`/`undefined`) is fine. `pagePath` is the
- * route's App path, as Next.js names every segment of the render by it.
+ * render's App path, as Next.js names every segment of the render by it.
+ *
+ * Next.js checks a segment's files before it renders the segments below it,
+ * so the files are checked from the root down, a segment's in the order above.
+ * Next.js renders sibling parallel routes concurrently, so between files of
+ * different branches at the same depth either can be reported.
  */
 export function assertAppPageSegmentDefaultExports(
   pagePath: string,
-  modules: AppPageSegmentModules,
+  files: readonly AppPageSegmentFile[],
 ): void {
+  const ordered = [...files].sort(
+    (left, right) =>
+      left.depth - right.depth ||
+      CONVENTION_ORDER[left.convention] - CONVENTION_ORDER[right.convention],
+  );
   const checked = new Set<object>();
-  const check = (module: SegmentModule, convention: SegmentConvention): void => {
-    if (!module || checked.has(module)) return;
+  for (const { module, convention } of ordered) {
+    if (!module || checked.has(module)) continue;
     checked.add(module);
     if (!hasValidDefaultExport(module)) {
       throw createMissingDefaultExportError(pagePath, convention);
     }
-  };
-  const checkAll = (list: SegmentModules, convention: SegmentConvention): void => {
-    for (const module of list ?? []) check(module, convention);
-  };
-
-  // Next.js checks each segment's layout or page, then its error, loading,
-  // not-found, forbidden and unauthorized files.
-  checkAll(modules.layouts, "layout");
-  checkAll(modules.pages, "page");
-  checkAll(modules.errors, "error");
-  checkAll(modules.loadings, "loading");
-  checkAll(modules.notFounds, "not-found");
-  checkAll(modules.forbiddens, "forbidden");
-  checkAll(modules.unauthorizeds, "unauthorized");
-
-  for (const slot of Object.values(modules.slots ?? {})) {
-    check(slot.layout, "layout");
-    checkAll(slot.configLayouts, "layout");
-    // A slot renders its page when it has one, and its default otherwise.
-    check(slot.page ?? slot.default, "page");
-    check(slot.error, "error");
-    checkAll(slot.errors, "error");
-    check(slot.loading, "loading");
-    checkAll(slot.loadings, "loading");
-    check(slot.notFound, "not-found");
-    checkAll(slot.notFounds, "not-found");
   }
+}
+
+type PositionedModules = {
+  modules: SegmentModules;
+  positions?: readonly number[] | null;
+};
+
+type AppPageSegmentSlot = {
+  name: string;
+  layoutIndex: number;
+  ownerTreePosition?: number | null;
+  configLayouts?: SegmentModules;
+  configLayoutTreePositions?: readonly number[] | null;
+  default?: SegmentModule;
+  error?: SegmentModule;
+  errors?: SegmentModules;
+  errorTreePositions?: readonly number[] | null;
+  layout?: SegmentModule;
+  loading?: SegmentModule;
+  loadings?: SegmentModules;
+  loadingTreePositions?: readonly number[] | null;
+  notFound?: SegmentModule;
+  notFoundTreePosition?: number | null;
+  notFounds?: SegmentModules;
+  notFoundTreePositions?: readonly number[] | null;
+  page?: SegmentModule;
+  routeSegments?: readonly string[] | null;
+};
+
+type AppPageSegmentRoute = {
+  routeSegments?: readonly string[] | null;
+  layouts: SegmentModules;
+  layoutTreePositions?: readonly number[] | null;
+  error?: SegmentModule;
+  errors?: SegmentModules;
+  errorPaths?: SegmentModules;
+  errorTreePositions?: readonly number[] | null;
+  loading?: SegmentModule;
+  loadings?: SegmentModules;
+  loadingTreePositions?: readonly number[] | null;
+  notFound?: SegmentModule;
+  notFoundTreePosition?: number | null;
+  notFounds?: SegmentModules;
+  segmentNotFounds?: SegmentModules;
+  segmentNotFoundTreePositions?: readonly number[] | null;
+  forbidden?: SegmentModule;
+  forbiddenTreePosition?: number | null;
+  forbiddens?: SegmentModules;
+  segmentForbiddens?: SegmentModules;
+  segmentForbiddenTreePositions?: readonly number[] | null;
+  unauthorized?: SegmentModule;
+  unauthorizedTreePosition?: number | null;
+  unauthorizeds?: SegmentModules;
+  segmentUnauthorizeds?: SegmentModules;
+  segmentUnauthorizedTreePositions?: readonly number[] | null;
+  slots?: Readonly<Record<string, AppPageSegmentSlot>> | null;
+};
+
+type AppPageSegmentIntercept = {
+  interceptSlotKey?: string | null;
+  interceptPage?: SegmentModule;
+  interceptSourcePageSegments?: readonly string[] | null;
+  interceptBranchSegments?: readonly string[] | null;
+  interceptLayouts?: SegmentModules;
+  interceptLayoutSegments?: readonly (readonly string[])[] | null;
+  interceptErrors?: SegmentModules;
+  interceptErrorTreePositions?: readonly number[] | null;
+  interceptLoadings?: SegmentModules;
+  interceptLoadingTreePositions?: readonly number[] | null;
+  interceptNotFound?: SegmentModule;
+  interceptNotFoundTreePosition?: number | null;
+  interceptNotFounds?: SegmentModules;
+  interceptNotFoundTreePositions?: readonly number[] | null;
+  interceptForbiddens?: SegmentModules;
+  interceptForbiddenTreePositions?: readonly number[] | null;
+  interceptUnauthorizeds?: SegmentModules;
+  interceptUnauthorizedTreePositions?: readonly number[] | null;
+};
+
+const INTERCEPTION_MARKER_PREFIXES = ["(.)", "(..)", "(...)"] as const;
+
+/**
+ * The slot an interception replaces the page, layouts and boundaries of, found
+ * as the route wiring finds its override: by key, or by name when unambiguous.
+ */
+function findInterceptedSlotKey(
+  slots: Readonly<Record<string, AppPageSegmentSlot>>,
+  interceptSlotKey: string,
+): string | null {
+  if (interceptSlotKey in slots) return interceptSlotKey;
+  const byName = Object.keys(slots).filter((key) => slots[key]?.name === interceptSlotKey);
+  return byName.length === 1 ? byName[0]! : null;
+}
+
+/**
+ * The App path and segment files of a matched route's render, as Next.js's
+ * createComponentTree reaches them: the route's layouts and boundaries, its
+ * page (or the default a layout-only render shows), each parallel slot's, and
+ * an interception's files in place of the slot (or page) it replaces.
+ */
+export function collectAppPageSegmentFiles(options: {
+  route: AppPageSegmentRoute;
+  /** The page the render shows in the route's children. */
+  page: SegmentModule;
+  rootNotFound?: SegmentModule;
+  rootForbidden?: SegmentModule;
+  rootUnauthorized?: SegmentModule;
+  intercept?: AppPageSegmentIntercept | null;
+}): { pagePath: string; files: AppPageSegmentFile[] } {
+  const { route, intercept } = options;
+  const files: AppPageSegmentFile[] = [];
+  const add = (module: SegmentModule, convention: SegmentConvention, depth: number): void => {
+    if (module) files.push({ module, convention, depth });
+  };
+  const addAll = (
+    { modules, positions }: PositionedModules,
+    convention: SegmentConvention,
+    base: number,
+    fallbackDepth: (index: number) => number,
+  ): void => {
+    for (const [index, module] of (modules ?? []).entries()) {
+      const position = positions?.[index];
+      add(module, convention, position === undefined ? fallbackDepth(index) : base + position);
+    }
+  };
+
+  const routeSegments = route.routeSegments ?? [];
+  const leafDepth = routeSegments.length;
+  const atLayout = (index: number) => route.layoutTreePositions?.[index] ?? index;
+  const atLeaf = () => leafDepth;
+  const isIntercepting = !!intercept?.interceptSlotKey && !!intercept.interceptPage;
+  const isSiblingIntercept =
+    isIntercepting && intercept.interceptSlotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY;
+
+  addAll(
+    { modules: route.layouts, positions: route.layoutTreePositions },
+    "layout",
+    0,
+    (index) => index,
+  );
+  // A sibling interception renders its own page in place of the route's.
+  if (!isSiblingIntercept) add(options.page, "page", leafDepth + 1);
+  addAll(
+    { modules: route.errorPaths ?? route.errors, positions: route.errorTreePositions },
+    "error",
+    0,
+    atLeaf,
+  );
+  add(route.error, "error", leafDepth);
+  addAll({ modules: route.loadings, positions: route.loadingTreePositions }, "loading", 0, atLeaf);
+  add(route.loading, "loading", leafDepth);
+  for (const [convention, own, ownPosition, perLayout, perSegment, segmentPositions, root] of [
+    [
+      "not-found",
+      route.notFound,
+      route.notFoundTreePosition,
+      route.notFounds,
+      route.segmentNotFounds,
+      route.segmentNotFoundTreePositions,
+      options.rootNotFound,
+    ],
+    [
+      "forbidden",
+      route.forbidden,
+      route.forbiddenTreePosition,
+      route.forbiddens,
+      route.segmentForbiddens,
+      route.segmentForbiddenTreePositions,
+      options.rootForbidden,
+    ],
+    [
+      "unauthorized",
+      route.unauthorized,
+      route.unauthorizedTreePosition,
+      route.unauthorizeds,
+      route.segmentUnauthorizeds,
+      route.segmentUnauthorizedTreePositions,
+      options.rootUnauthorized,
+    ],
+  ] as const) {
+    add(root, convention, 0);
+    // Aligned with the layouts.
+    addAll({ modules: perLayout, positions: route.layoutTreePositions }, convention, 0, atLayout);
+    addAll({ modules: perSegment, positions: segmentPositions }, convention, 0, atLeaf);
+    add(own, convention, ownPosition ?? leafDepth);
+  }
+
+  const slots = route.slots ?? {};
+  const interceptedSlotKey =
+    isIntercepting && !isSiblingIntercept
+      ? findInterceptedSlotKey(slots, intercept.interceptSlotKey!)
+      : null;
+  for (const [slotKey, slot] of Object.entries(slots)) {
+    // The slot's own directory, one below the segment that renders it.
+    const base = (slot.ownerTreePosition ?? route.layoutTreePositions?.[slot.layoutIndex] ?? 0) + 1;
+    const atSlotRoot = () => base;
+    add(slot.layout, "layout", base);
+    add(slot.error, "error", base);
+    add(slot.loading, "loading", base);
+    // An interception replaces the rest of the slot's branch with its own.
+    if (slotKey === interceptedSlotKey) continue;
+    addAll(
+      { modules: slot.configLayouts, positions: slot.configLayoutTreePositions },
+      "layout",
+      base,
+      atSlotRoot,
+    );
+    // A slot renders its page when it has one, and its default otherwise.
+    add(slot.page ?? slot.default, "page", base + (slot.routeSegments?.length ?? 0) + 1);
+    addAll({ modules: slot.errors, positions: slot.errorTreePositions }, "error", base, atSlotRoot);
+    addAll(
+      { modules: slot.loadings, positions: slot.loadingTreePositions },
+      "loading",
+      base,
+      atSlotRoot,
+    );
+    add(slot.notFound, "not-found", base + (slot.notFoundTreePosition ?? 0));
+    addAll(
+      { modules: slot.notFounds, positions: slot.notFoundTreePositions },
+      "not-found",
+      base,
+      atSlotRoot,
+    );
+  }
+
+  if (!isIntercepting) {
+    return { pagePath: createAppPageSegmentPagePath(routeSegments), files };
+  }
+
+  // An interception's tree positions count from the directory that owns its
+  // marker.
+  const sourcePageSegments = intercept.interceptSourcePageSegments ?? null;
+  const markerIndex =
+    sourcePageSegments?.findIndex((segment) =>
+      INTERCEPTION_MARKER_PREFIXES.some((prefix) => segment.startsWith(prefix)),
+    ) ?? -1;
+  const interceptBase = markerIndex >= 0 ? markerIndex : leafDepth;
+  const atInterceptLeaf = () => interceptBase + (intercept.interceptBranchSegments?.length ?? 0);
+  for (const [index, module] of (intercept.interceptLayouts ?? []).entries()) {
+    const segments = intercept.interceptLayoutSegments?.[index];
+    add(module, "layout", segments ? interceptBase + segments.length : atInterceptLeaf());
+  }
+  add(intercept.interceptPage, "page", atInterceptLeaf() + 1);
+  for (const [modules, positions, convention] of [
+    [intercept.interceptErrors, intercept.interceptErrorTreePositions, "error"],
+    [intercept.interceptLoadings, intercept.interceptLoadingTreePositions, "loading"],
+    [intercept.interceptNotFounds, intercept.interceptNotFoundTreePositions, "not-found"],
+    [intercept.interceptForbiddens, intercept.interceptForbiddenTreePositions, "forbidden"],
+    [
+      intercept.interceptUnauthorizeds,
+      intercept.interceptUnauthorizedTreePositions,
+      "unauthorized",
+    ],
+  ] as const) {
+    addAll({ modules, positions }, convention, interceptBase, atInterceptLeaf);
+  }
+  add(
+    intercept.interceptNotFound,
+    "not-found",
+    intercept.interceptNotFoundTreePosition == null
+      ? atInterceptLeaf()
+      : interceptBase + intercept.interceptNotFoundTreePosition,
+  );
+
+  // Next.js renders the interception as the intercepting route, and names the
+  // render by that route's App path.
+  return {
+    pagePath: createAppPageSegmentPagePath(sourcePageSegments ?? routeSegments),
+    files,
+  };
 }

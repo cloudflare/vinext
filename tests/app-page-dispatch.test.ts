@@ -9326,6 +9326,53 @@ describe("app page dispatch", () => {
       expect(options.renderErrorBoundaryPage).not.toHaveBeenCalled();
     });
 
+    it("renders a source-route interception's segment file without a component default export as the page's error", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const error = createMissingDefaultExportError("/feed/(.)photos/[id]", "page");
+      const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
+      const renderErrorBoundaryPage = vi.fn(
+        async () => new Response("error page", { status: 500 }),
+      );
+      const { options } = createDispatchOptions({
+        buildPageElement: vi.fn(async () => {
+          throw error;
+        }),
+        cleanPathname: "/photos/1",
+        findIntercept: () => ({
+          matchedParams: { id: "1" },
+          page: { default: "photo-modal" },
+          slotKey: "modal@app/feed/@modal",
+          sourceRouteIndex: 1,
+        }),
+        getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+        interceptionContext: "/feed",
+        isRscRequest: true,
+        params: { id: "1" },
+        route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
+      });
+      options.renderErrorBoundaryPage = renderErrorBoundaryPage;
+
+      const response = await dispatchAppPage(options);
+      expect(response.status).toBe(500);
+      await expect(response.text()).resolves.toBe("error page");
+      expect(renderErrorBoundaryPage).toHaveBeenCalledWith(
+        error,
+        undefined,
+        {},
+        sourceRoute,
+        undefined,
+      );
+
+      // The build's prerender fails the page instead.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      renderErrorBoundaryPage.mockClear();
+      const prerenderResponse = await dispatchAppPage(options);
+      expect(prerenderResponse.status).toBe(500);
+      expect(prerenderResponse.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      await expect(prerenderResponse.text()).resolves.toBe(String(error));
+      expect(renderErrorBoundaryPage).not.toHaveBeenCalled();
+    });
+
     it("leaves other errors of a prerendered page's tree to its error boundary", async () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const { options } = createDispatchOptions({

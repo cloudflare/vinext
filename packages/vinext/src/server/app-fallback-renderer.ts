@@ -326,17 +326,22 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         }
         const segmentFiles = await import("./app-segment-default-export.js");
         try {
-          segmentFiles.assertAppPageSegmentDefaultExports(
-            segmentFiles.APP_NOT_FOUND_PAGE_PATH,
-            hasAppRootLayout
-              ? {
-                  layouts,
-                  notFounds: [rootNotFoundModule],
-                  forbiddens: [rootForbiddenModule],
-                  unauthorizeds: [rootUnauthorizedModule],
-                }
-              : { layouts, notFounds: [appNotFoundModule] },
-          );
+          // The root segment holds the root layout (or global-not-found) and
+          // the root boundaries, and the not-found page renders below it.
+          const rootSegment = (
+            modules: readonly (TModule | null | undefined)[],
+            convention: "layout" | "not-found" | "forbidden" | "unauthorized",
+          ) => modules.map((module) => ({ module, convention, depth: 0 }));
+          segmentFiles.assertAppPageSegmentDefaultExports(segmentFiles.APP_NOT_FOUND_PAGE_PATH, [
+            ...rootSegment(layouts, "layout"),
+            ...(hasAppRootLayout
+              ? [
+                  ...rootSegment([rootNotFoundModule], "not-found"),
+                  ...rootSegment([rootForbiddenModule], "forbidden"),
+                  ...rootSegment([rootUnauthorizedModule], "unauthorized"),
+                ]
+              : rootSegment([appNotFoundModule], "not-found")),
+          ]);
           return null;
         } catch (error) {
           if (process.env.VINEXT_PRERENDER === "1") {

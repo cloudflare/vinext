@@ -4662,6 +4662,53 @@ describe("buildPageElements", () => {
     expect(html).not.toContain("no modal");
   });
 
+  // Ported from Next.js: packages/next/src/server/app-render/create-component-tree.tsx
+  // (the isValidElementType checks of each segment the render reaches)
+  describe("in dev, a slot interception's segment files without a component default export", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const valid = createSyntheticPageModule(() => null);
+    const build = (interceptPage: AppPageModule) =>
+      buildPageElements(
+        createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [valid, valid],
+            layoutTreePositions: [0, 1],
+            page: valid,
+            pattern: "/feed",
+            routeSegments: ["feed"],
+            slots: {
+              "modal@app/feed/@modal": {
+                name: "modal",
+                layoutIndex: 1,
+                ownerTreePosition: 1,
+                // The intercepting page renders in the slot instead.
+                page: createSyntheticPageModuleWithoutDefault(),
+              },
+            },
+          }),
+          routePath: "/feed",
+          opts: {
+            interceptSlotKey: "modal@app/feed/@modal",
+            interceptPage,
+            interceptSourcePageSegments: ["feed", "@modal", "(.)photo", "[id]"],
+            interceptBranchSegments: ["(.)photo", "[id]"],
+            interceptParams: { id: "1" },
+          },
+        }),
+      );
+
+    it("checks the intercepting files, not the slot's own page", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      await expect(build(valid)).resolves.toBeDefined();
+      await expect(build(createSyntheticPageModuleWithoutDefault())).rejects.toThrow(
+        'The default export is not a React Component in "/feed/(.)photo/[id]/page"',
+      );
+    });
+  });
+
   describe("the source route beneath a slot intercept", () => {
     // Next.js renders the intercepting route's tree for an intercepted
     // navigation: the layouts down to the slot's owner and the intercepting
