@@ -1,0 +1,8 @@
+// Global CSS from node_modules and a CSS Module that imports global CSS are
+// both allowed outside pages/_app.
+import "fake-global-css/style.css";
+import styles from "../styles/index.module.css";
+
+export default function Home() {
+  return <div className={`red-text vendor-text ${styles.blueText}`}>This text should be red.</div>;
+}

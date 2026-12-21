@@ -232,8 +232,8 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
   );
   fs.writeFileSync(path.join(stylesDir, "page.module.css"), ".pageText { margin-left: 29px; }\n");
   fs.writeFileSync(
-    path.join(stylesDir, "side-effect.css"),
-    ".side-effect-text { margin-bottom: 37px; }\n",
+    path.join(stylesDir, "side-effect.module.css"),
+    ".sideEffectText { margin-bottom: 37px; }\n",
   );
   fs.writeFileSync(
     path.join(stylesDir, "type-only.module.css"),
@@ -260,7 +260,15 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
     path.join(libDir, "reexport.ts"),
     'export { transitiveClassName } from "./transitive";\n',
   );
-  fs.writeFileSync(path.join(libDir, "side-effect.ts"), 'import "../styles/side-effect.css";\n');
+  // A Pages-only app may import global CSS only from pages/_app (Next.js
+  // css-global error), so the page's side-effect module uses a CSS Module.
+  fs.writeFileSync(
+    path.join(libDir, "side-effect.ts"),
+    'import sideEffectStyles from "../styles/side-effect.module.css";\n' +
+      'if (typeof document !== "undefined") {\n' +
+      "  document.documentElement.classList.add(sideEffectStyles.sideEffectText);\n" +
+      "}\n",
+  );
   fs.writeFileSync(
     path.join(libDir, "type-only.ts"),
     'import "../styles/type-only.module.css";\n' +
@@ -321,7 +329,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "/styles/app.module.css",
       "/styles/transitive.module.css",
       "/styles/page.module.css",
-      "/styles/side-effect.css",
+      "/styles/side-effect.module.css",
     ],
     isrDevStylesheetHrefs: [
       "/styles/global%20style.css",
@@ -340,7 +348,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "styles/app.module.css",
       "styles/transitive.module.css",
     ],
-    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.css"],
+    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.module.css"],
     isrManifestAssets: ["styles/isr.module.css"],
     errorManifestAssets: ["styles/error.module.css"],
     cssMarkers: [
@@ -11796,12 +11804,13 @@ describe("Pages production asset manifest reuse", () => {
         await fsp.writeFile(
           path.join(root, "pages", "index.tsx"),
           `
-import "./style.css";
+import styles from "./style.module.css";
 export const getServerSideProps = () => ({ props: {} });
-export default function Page() { return <p>manifest reuse</p>; }
+export default function Page() { return <p className={styles.text}>manifest reuse</p>; }
 `,
         );
-        await fsp.writeFile(path.join(root, "pages", "style.css"), "p { color: red }");
+        // A CSS Module: a Pages-only app may import global CSS only from _app.
+        await fsp.writeFile(path.join(root, "pages", "style.module.css"), ".text { color: red }");
         await fsp.copyFile(
           path.join(root, "pages", "index.tsx"),
           path.join(root, "pages", "other.tsx"),

@@ -293,6 +293,7 @@ import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.j
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
+import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
@@ -3811,6 +3812,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // `css-modules-data-urls` fixture. See plugins/css-data-url.ts.
     dataUrlCssPlugin(),
     createCssModuleImportCompatibilityPlugin(),
+    // Rejects first-party global CSS imported outside pages/_app in a
+    // Pages-only project, like next build. See plugins/pages-global-css-imports.ts.
+    createPagesGlobalCssImportsPlugin({
+      // Turbopack skips the check when an `app/` directory exists, even when
+      // vinext's App Router is disabled.
+      isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
+      getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+      canonicalize,
+    }),
     // Pins `build.cssTarget` where the app leaves it unset. See plugins/css-target.ts.
     createCssTargetPlugin(),
     createDevServerLifecyclePlugin(

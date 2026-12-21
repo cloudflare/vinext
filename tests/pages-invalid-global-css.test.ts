@@ -1,0 +1,163 @@
+/**
+ * Ported from Next.js:
+ * - test/e2e/app-dir/scss/invalid-global/invalid-global.test.ts
+ *   https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/scss/invalid-global/invalid-global.test.ts
+ * - test/e2e/app-dir/scss/invalid-global-with-app/invalid-global-with-app.test.ts
+ *   https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/scss/invalid-global-with-app/invalid-global-with-app.test.ts
+ * - test/e2e/app-dir/scss/valid-and-invalid-global/valid-and-invalid-global.test.ts
+ *   https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/scss/valid-and-invalid-global/valid-and-invalid-global.test.ts
+ *
+ * In a Pages Router project with no app/ directory, both of Next's bundlers
+ * fail `next build` when a module other than pages/_app imports first-party
+ * global CSS (Turbopack: validate_pages_css_imports / CssGlobalImportIssue in
+ * crates/next-api/src/module_graph.rs; webpack: getGlobalImportError() in
+ * build/webpack/config/blocks/css). The deploy suite runs these with
+ * IS_TURBOPACK_TEST=1, so the webpack-only "Failed to compile" check is skipped.
+ */
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createBuilder } from "vite";
+import type { ViteDevServer } from "vite-plus";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
+
+const FIXTURES = [
+  ["Invalid Global CSS", "pages-invalid-global-css"],
+  ["Invalid Global CSS with Custom App", "pages-invalid-global-css-with-app"],
+  ["Valid and Invalid Global CSS with Custom App", "pages-valid-and-invalid-global-css"],
+] as const;
+
+function fixturePath(fixtureName: string): string {
+  return path.resolve(import.meta.dirname, "fixtures", fixtureName);
+}
+
+async function buildRoot(
+  root: string,
+  outDir: string,
+): Promise<{ error: unknown; output: string }> {
+  let error: unknown;
+  const logged: string[] = [];
+  try {
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      cacheDir: path.join(outDir, ".vite"),
+      build: { outDir },
+      plugins: [vinext({ appDir: root })],
+      logLevel: "error",
+      customLogger: {
+        info: (msg) => logged.push(msg),
+        warn: (msg) => logged.push(msg),
+        warnOnce: (msg) => logged.push(msg),
+        error: (msg) => logged.push(msg),
+        clearScreen: () => {},
+        hasErrorLogged: () => false,
+        hasWarned: false,
+      },
+    });
+    await builder.buildApp();
+  } catch (caught) {
+    error = caught;
+  }
+  const message = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : "";
+  return { error, output: `${logged.join("\n")}\n${message}` };
+}
+
+async function buildFixture(fixtureName: string): Promise<{ error: unknown; output: string }> {
+  const fixtureRoot = await createIsolatedFixture(
+    fixturePath(fixtureName),
+    `vinext-${fixtureName}-`,
+  );
+  try {
+    return await buildRoot(fixtureRoot, path.join(fixtureRoot, "dist"));
+  } finally {
+    await removeIsolatedFixture(fixtureRoot);
+  }
+}
+
+async function readEmittedCss(dir: string): Promise<string> {
+  const entries = await fs.readdir(dir, { recursive: true, withFileTypes: true });
+  const cssFiles = entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+    .map((entry) => path.join(entry.parentPath, entry.name));
+  const contents = await Promise.all(cssFiles.map((file) => fs.readFile(file, "utf8")));
+  return contents.join("\n").replace(/\s+/g, "");
+}
+
+describe.each(FIXTURES)("%s", (_name, fixtureName) => {
+  it("should fail to build", async () => {
+    const { error, output } = await buildFixture(fixtureName);
+
+    expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
+    expect(output).toContain("styles/global.scss");
+    expect(output).toMatch(/Please move all first-party global CSS imports.*?pages(\/|\\)_app/);
+    expect(output).toMatch(/Location:.*pages[\\/]index\.js/);
+  }, 120_000);
+});
+
+describe("Pages Router global CSS imports that Next.js accepts", () => {
+  it("builds global CSS from pages/_app, from node_modules, and @imported by a CSS Module", async () => {
+    // Built in place: the fixture's own node_modules holds the stylesheet
+    // package, and output and caches go to a temporary directory.
+    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-valid-global-css-"));
+    try {
+      const { error, output } = await buildRoot(fixturePath("pages-valid-global-css"), outDir);
+
+      expect(error, output).toBeUndefined();
+      const css = await readEmittedCss(path.join(outDir, "client"));
+      expect(css).toContain(".red-text{color:red}");
+      expect(css).toContain(".vendor-text{margin-left:7px}");
+      // The stylesheet the CSS Module @imports is bundled into it.
+      expect(css).toContain("{margin-top:11px}");
+    } finally {
+      await fs.rm(outDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("builds a page that imports global CSS when the project has an app/ directory", async () => {
+    const { error, output } = await buildFixture("pages-global-css-hybrid");
+
+    expect(error, output).toBeUndefined();
+  }, 120_000);
+});
+
+// Ported from the dev variants ("should show a build error") of the same
+// Next.js suites: the request for the page's client module fails with the
+// error, which Vite reports in its overlay.
+describe("Valid and Invalid Global CSS with Custom App (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-valid-and-invalid-global-css"),
+      "vinext-pages-valid-and-invalid-global-css-dev-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("should show a build error", async () => {
+    const res = await fetch(`${baseUrl}/pages/index.js`);
+    const body = await res.text();
+
+    expect(res.status).toBe(500);
+    expect(body).toContain("styles/global.scss");
+    expect(body).toMatch(/Please move all first-party global CSS imports.*?pages(\/|\\)_app/);
+    expect(body).toMatch(/Location:.*pages[\\/]index\.js/);
+  });
+
+  it("serves pages/_app, which may import global CSS", async () => {
+    const res = await fetch(`${baseUrl}/pages/_app.js`);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("styles/global.scss");
+  });
+});
