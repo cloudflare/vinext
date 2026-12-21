@@ -61,6 +61,23 @@ function ruleBody(css: string, selector: string): string {
   return css.slice(start, css.indexOf("}", start));
 }
 
+/** The contents of the first block with this prelude, braces matched. */
+function blockBody(css: string, prelude: string): string {
+  const open = css.indexOf(`${prelude} {`);
+  expect(open, `${prelude} in ${css}`).toBeGreaterThanOrEqual(0);
+  const start = css.indexOf("{", open) + 1;
+  let depth = 1;
+  for (let i = start; i < css.length; i++) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}" && --depth === 0) return css.slice(start, i);
+  }
+  throw new Error(`Unclosed ${prelude} in ${css}`);
+}
+
+function countOf(css: string, text: string): number {
+  return css.split(text).length - 1;
+}
+
 async function fetchCss(baseUrl: string, file: string): Promise<string> {
   const res = await fetch(`${baseUrl}/${file}?direct`);
   expect(res.status).toBe(200);
@@ -124,6 +141,34 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     const importer = ruleBody(css, ".root-imports");
     expect(importer).toMatch(TEXT_RED);
     expect(importer).toMatch(/background-color\s*:\s*green/);
+  });
+
+  it("runs an imported stylesheet's config inside the import's conditions, as that file", async () => {
+    // styles/root/conditional-imports.css imports styles/dir4 files, three of
+    // them with media, supports and layer conditions. dir4's plugin appends a
+    // rule to the root it gets, recording its source file and `to`. Turbopack
+    // transforms each file before it applies the import's conditions, so the
+    // rule stays inside them, and the plugin sees the imported file.
+    const css = await fetchCss(baseUrl, "styles/root/conditional-imports.css");
+    const wrapped = [
+      blockBody(css, "@media screen"),
+      blockBody(css, "@supports (display: grid)"),
+      blockBody(css, "@layer base"),
+    ];
+    for (const body of wrapped) {
+      expect(body).toContain(".dir4-child");
+      expect(countOf(body, ".dir4-appended")).toBe(1);
+      expect(body).toMatch(/--from:\s*"child\.css"/);
+      expect(body).toMatch(/--to:\s*"child\.css"/);
+    }
+    // The unconditioned import's rule is appended after its own nodes.
+    expect(countOf(css, ".dir4-appended")).toBe(4);
+    const plain = ruleBody(css, ".dir4-appended");
+    expect(plain).toMatch(/--from:\s*"plain\.css"/);
+    expect(plain).toMatch(/--to:\s*"plain\.css"/);
+    expect(css.indexOf(".dir4-plain")).toBeLessThan(css.indexOf(".dir4-appended"));
+    // The importer itself still gets the root config.
+    expect(ruleBody(css, ".root-conditional-imports")).toMatch(/background-color\s*:\s*green/);
   });
 
   it("loads a TypeScript config that Node can't run natively", async () => {
@@ -226,6 +271,44 @@ console.log("css:" + JSON.stringify(code));
     const line = stdout.split("\n").find((candidate) => candidate.startsWith("css:"));
     expect(line, stdout).toBeDefined();
     expect(JSON.parse(line!.slice("css:".length))).toMatch(/color\s*:\s*orange/);
+  }, 60_000);
+
+  it("runs a TypeScript config that throws once, and reports its error", async () => {
+    // Node loads this config natively. Only Node's TypeScript load errors fall
+    // back to Vite's module runner, so the config isn't run a second time.
+    if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
+    const script = `
+import path from "node:path";
+import { preprocessCSS, resolveConfig } from "vite";
+import { resolvePerFilePostcssConfig } from ${JSON.stringify(pathToFileURL(distPostcss).href)};
+const root = ${JSON.stringify(fixture)};
+const config = await resolveConfig(
+  {
+    root,
+    configFile: false,
+    logLevel: "silent",
+    css: { postcss: resolvePerFilePostcssConfig(root, true, []) },
+  },
+  "serve",
+);
+let message = "no error";
+try {
+  await preprocessCSS(".x { color: red; }", path.join(root, "styles/throwing-config/x.css"), config);
+} catch (error) {
+  message = String(error?.message ?? error);
+}
+console.log("result:" + JSON.stringify({ runs: globalThis.__postcssConfigRuns, message }));
+`;
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--input-type=module", "--eval", script],
+      { cwd: path.resolve(import.meta.dirname, ".."), timeout: 50_000 },
+    );
+    const line = stdout.split("\n").find((candidate) => candidate.startsWith("result:"));
+    expect(line, stdout).toBeDefined();
+    const { runs, message } = JSON.parse(line!.slice("result:".length));
+    expect(runs).toBe(1);
+    expect(message).toContain("postcss config failed while running");
   }, 60_000);
 });
 

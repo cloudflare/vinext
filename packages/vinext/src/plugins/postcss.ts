@@ -280,12 +280,41 @@ function isLoadablePostcssConfig(configPath: string): boolean {
  * by default. Turbopack runs configs through its own module pipeline, so a
  * TypeScript config Node rejects is loaded through Vite's module runner
  * instead. A `.cts` config written with `module.exports` still loads natively.
+ *
+ * Node also parses a `.ts` file as CommonJS in a `"type": "commonjs"` package,
+ * where ES module syntax fails to compile.
+ *
+ * Only those rejections are retried: Node raises them while it compiles a
+ * file, before that file runs. Any other error, such as one the config throws
+ * while it runs (a `SyntaxError` from `JSON.parse` included), is the config's
+ * own and is rethrown, so the config doesn't run a second time.
  */
+const NODE_TYPESCRIPT_LOAD_ERRORS = new Set([
+  // Strip-only type stripping rejects syntax that needs a transform (enums,
+  // namespaces, parameter properties).
+  "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX",
+  // Node runs without type stripping, so it doesn't know `.ts` files.
+  "ERR_UNKNOWN_FILE_EXTENSION",
+]);
+
+function isNodeTypescriptLoadError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if ("code" in error && typeof error.code === "string") {
+    return NODE_TYPESCRIPT_LOAD_ERRORS.has(error.code);
+  }
+  // A compile error is thrown from Node's loader (`at wrapSafe (node:…)`); a
+  // SyntaxError thrown while the code runs has the code's own frame first.
+  if (!(error instanceof SyntaxError) || !error.stack) return false;
+  const firstFrame = error.stack.split("\n").find((line) => /^\s+at /.test(line));
+  return firstFrame !== undefined && /^\s+at (?:[^(]* \()?node:/.test(firstFrame);
+}
+
 async function importPostcssConfigModule(configPath: string): Promise<unknown> {
   if (!/\.[cm]?ts$/.test(configPath)) return importExportWithCommonJsFallback(configPath);
   try {
     return await importExportWithCommonJsFallback(configPath);
-  } catch {
+  } catch (error) {
+    if (!isNodeTypescriptLoadError(error)) throw error;
     const { runnerImport } = await import("vite");
     const { module } = await runnerImport<Record<string, unknown>>(configPath, {
       root: path.dirname(configPath),
@@ -349,8 +378,19 @@ async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[] |
 }
 
 /** The parts of PostCSS's node API the per-file config plugin uses. */
-type PostcssNode = { source?: { input?: { file?: string } } };
-type PostcssContainer = { nodes: PostcssNode[]; append(nodes: PostcssNode[]): unknown };
+type PostcssSource = { input?: { file?: string } };
+type PostcssNode = {
+  type?: string;
+  name?: string;
+  raws?: { afterName?: string };
+  source?: PostcssSource;
+  nodes?: PostcssNode[];
+};
+type PostcssContainer = {
+  nodes: PostcssNode[];
+  source?: PostcssSource;
+  append(nodes: PostcssNode[]): unknown;
+};
 
 /** The parts of PostCSS's plugin API the per-file config plugin uses. */
 type PostcssHelpers = {
@@ -360,8 +400,42 @@ type PostcssHelpers = {
       root: PostcssContainer,
       options: Record<string, unknown>,
     ): PromiseLike<{ messages: unknown[] }>;
-  }) & { root(): PostcssContainer };
+  }) & { root(defaults?: { source?: PostcssSource }): PostcssContainer };
 };
+
+const IMPORT_CONDITION_AT_RULES = new Set(["media", "supports", "layer"]);
+
+/**
+ * Whether `node` is a wrapper that postcss-import added around an imported
+ * stylesheet's nodes for the import's conditions (`@import "a.css" screen`).
+ *
+ * postcss-import builds these with `atRule()`, so they have no `afterName` raw,
+ * which PostCSS's parser sets on every at-rule it parses.
+ */
+function isImportConditionWrapper(
+  node: PostcssNode | undefined,
+): node is PostcssNode & PostcssContainer {
+  return (
+    node?.type === "atrule" &&
+    IMPORT_CONDITION_AT_RULES.has(node.name ?? "") &&
+    node.raws?.afterName === undefined &&
+    Array.isArray(node.nodes)
+  );
+}
+
+/**
+ * The innermost of the condition wrappers postcss-import nested around an
+ * imported stylesheet's nodes (`@media screen { @supports (…) { … } }`), or
+ * `null` when `node` isn't one.
+ */
+function importConditionContents(node: PostcssNode): PostcssContainer | null {
+  if (!isImportConditionWrapper(node)) return null;
+  let inner: PostcssNode & PostcssContainer = node;
+  while (inner.nodes.length === 1 && isImportConditionWrapper(inner.nodes[0])) {
+    inner = inner.nodes[0];
+  }
+  return inner;
+}
 
 /** A config picked for a stylesheet, with its loaded plugins. */
 type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
@@ -455,12 +529,13 @@ export function resolvePerFilePostcssConfig(
           const transform = async (
             container: PostcssContainer,
             containerFrom: string,
+            containerTo: string | undefined,
             selection: PostcssConfigSelection | null,
           ) => {
             if (!selection || selection.plugins.length === 0) return;
             const { messages } = await postcss(selection.plugins).process(container, {
               from: containerFrom,
-              to: result.opts.to,
+              to: containerTo,
               map: false,
             });
             result.messages.push(...messages);
@@ -469,37 +544,72 @@ export function resolvePerFilePostcssConfig(
           // Vite's postcss-import runs before this plugin and has already
           // inlined each `@import`ed stylesheet into this root. Its nodes, and
           // the @media, @supports and @layer wrappers postcss-import adds
-          // around them, keep their own file as `source.input.file`. Turbopack
-          // transforms each file with its own config, so split the root into
-          // runs of consecutive nodes whose files select the same config.
-          const runs: {
+          // around them for the import's conditions, keep their own file as
+          // `source.input.file`. Turbopack transforms each file with its own
+          // config, before it handles imports, so split the root into runs of
+          // consecutive nodes whose files select the same config.
+          //
+          // A wrapped stylesheet whose config differs from this stylesheet's
+          // gets a run of its own, holding the nodes inside its wrappers, so
+          // what its plugins add stays inside the import's conditions. Wrapped
+          // nodes that select this stylesheet's config stay in its run, as in
+          // Vite: plugins that read the whole tree, like Tailwind CSS, still
+          // see `@import "tailwindcss"` as one tree.
+          const ownSelection = await selectFor(file);
+          type Run = {
             file: string;
             selection: PostcssConfigSelection | null;
             nodes: PostcssNode[];
-          }[] = [];
+            // The innermost wrapper of a wrapped stylesheet's run.
+            contents?: PostcssContainer;
+          };
+          const runs: Run[] = [];
           for (const node of root.nodes) {
             const nodeFile = node.source?.input?.file ?? file;
             const selection = await selectFor(nodeFile);
+            const contents =
+              selection?.configPath === ownSelection?.configPath
+                ? null
+                : importConditionContents(node);
             const last = runs[runs.length - 1];
-            if (last && last.selection?.configPath === selection?.configPath) {
+            if (contents) {
+              runs.push({ file: nodeFile, selection, nodes: [node], contents });
+            } else if (
+              last &&
+              !last.contents &&
+              last.selection?.configPath === selection?.configPath
+            ) {
               last.nodes.push(node);
             } else {
               runs.push({ file: nodeFile, selection, nodes: [node] });
             }
           }
 
-          if (runs.length <= 1) {
-            await transform(root, from, runs[0] ? runs[0].selection : await selectFor(file));
+          if (runs.length === 0 || (runs.length === 1 && !runs[0].contents)) {
+            await transform(root, from, result.opts.to, runs[0]?.selection ?? ownSelection);
             return;
           }
-          const parts = runs.map((run) => {
-            const part = postcss.root();
-            part.append(run.nodes);
-            return { run, part };
-          });
-          for (const { run, part } of parts) {
-            await transform(part, run.file === file ? from : run.file, run.selection);
-            root.append([...part.nodes]);
+          for (const run of runs) {
+            // Each run is processed as its own file, as Turbopack does: its
+            // root has that file's source, and `from` and `to` are that file.
+            const own = run.file === file;
+            const source = own
+              ? root.source
+              : (run.contents?.source ?? { input: run.nodes[0].source?.input });
+            const part = postcss.root({ source });
+            part.append(run.contents ? [...run.contents.nodes] : run.nodes);
+            await transform(
+              part,
+              own ? from : run.file,
+              own ? result.opts.to : run.file,
+              run.selection,
+            );
+            if (run.contents) {
+              run.contents.append([...part.nodes]);
+              root.append(run.nodes);
+            } else {
+              root.append([...part.nodes]);
+            }
           }
         },
       },
