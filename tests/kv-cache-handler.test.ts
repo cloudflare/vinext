@@ -451,6 +451,29 @@ describe("KVCacheHandler", () => {
       expect(kv.delete).toHaveBeenCalledWith("cache:val-str");
     });
 
+    it.each([
+      ["no data", {}],
+      ["non-object data", { data: "body" }],
+      ["no data.headers", { data: { body: "", url: "" } }],
+      ["non-object data.headers", { data: { headers: "x", body: "", url: "" } }],
+      ["array data.headers", { data: { headers: [], body: "", url: "" } }],
+      ["non-string data.body", { data: { headers: {}, body: 1, url: "" } }],
+    ])("rejects a FETCH entry with %s", async (_name, fields) => {
+      store.set("cache:bad-fetch", validEntry({ kind: "FETCH", revalidate: 60, ...fields }));
+      const result = await handler.get("bad-fetch");
+      expect(result).toBeNull();
+      expect(kv.delete).toHaveBeenCalledWith("cache:bad-fetch");
+    });
+
+    it("accepts a FETCH entry without data.url", async () => {
+      store.set(
+        "cache:fetch-no-url",
+        validEntry({ kind: "FETCH", data: { headers: {}, body: "" }, revalidate: 60 }),
+      );
+      const result = await handler.get("fetch-no-url");
+      expect(result?.value?.kind).toBe("FETCH");
+    });
+
     it("rejects entry where value has no kind field", async () => {
       store.set("cache:no-kind", validEntry({ html: "<html></html>" }));
       const result = await handler.get("no-kind");
@@ -461,7 +484,8 @@ describe("KVCacheHandler", () => {
     it("accepts all valid cache value kinds", async () => {
       const kinds = ["FETCH", "APP_PAGE", "PAGES", "APP_ROUTE", "REDIRECT", "IMAGE"];
       for (const kind of kinds) {
-        store.set(`cache:kind-${kind}`, validEntry({ kind }));
+        const fields = kind === "FETCH" ? { data: { headers: {}, body: "", url: "" } } : {};
+        store.set(`cache:kind-${kind}`, validEntry({ kind, ...fields }));
         const result = await handler.get(`kind-${kind}`);
         expect(result).not.toBeNull();
         expect(result!.value!.kind).toBe(kind);

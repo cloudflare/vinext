@@ -297,6 +297,7 @@ import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
   createRscClientReferenceLoadersPlugin,
+  type SharedRouteClientReferences,
 } from "./plugins/rsc-client-reference-loaders.js";
 import { createRscReferenceValidationNormalizerPlugin } from "./plugins/rsc-reference-validation-normalizer.js";
 import { createScanBuildCssPlugin } from "./plugins/scan-build-css.js";
@@ -321,14 +322,16 @@ import {
   isScriptEntry,
   SEGMENT_CONFIG_CANDIDATE_RE,
   SEGMENT_CONFIG_SOURCE_CANDIDATE_RE,
+  segmentConfigErrorModulePath,
   type SegmentConfigCheckMode,
+  type SegmentConfigErrorLocation,
   validateCacheComponentsCompiledEntry,
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
 import { patternToNextFormat } from "./routing/route-validation.js";
 import {
-  APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+  APP_SEGMENT_CONFIG_CANDIDATE_RE,
   isAppSegmentScriptSource,
   validateAppSegmentConfig,
 } from "./plugins/app-segment-config-validation.js";
@@ -2338,6 +2341,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let pagesDir: string;
   let canonicalPagesDir: string;
   let canonicalAppDir: string;
+  let canonicalRoot: string;
   let appDir: string;
   let hasAppDir = false;
   let hasPagesDir = false;
@@ -2554,8 +2558,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let rscActionOwnerRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
   let rscActionOwnerSharedRoots: string[] = [];
   let clientReferenceRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
-  // The client build's client reference modules, with the keys each registers.
+  // The client build's client reference modules, with the keys each registers,
+  // and the references the same routes reach, for the stylesheets of those
+  // without rendered exports.
   let clientReferenceModules: ReadonlyMap<string, readonly string[]> | null = null;
+  let clientReferenceSharedRouteReferences: SharedRouteClientReferences | undefined;
   let clientReferenceAlwaysRenderedFiles: string[] = [];
   let clientReferenceRoutelessFiles: string[] = [];
   // App routes whose fonts the route font manifest scopes, in dev and build,
@@ -2764,9 +2771,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       return hasAppDir && (await getAppSegmentConfigFiles()).has(canonicalFile);
     },
   });
-  // Next.js statically checks the `prefetch` route segment config of App
-  // pages and layouts: its value, that the module is a Server Component,
-  // and that cacheComponents is enabled. Every App segment module reaches
+  // Next.js statically checks the `instant`, `prefetch` and `ensureStatic`
+  // route segment configs of App pages and layouts: the `prefetch` value,
+  // that the module is a Server Component, and that cacheComponents is
+  // enabled. Every App segment module reaches
   // the RSC environment, so checking there reports each module once.
   // Script sources are checked before any transform, as Next reads their
   // source when it discovers routes, before it compiles them; other sources
@@ -2784,7 +2792,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       order: stage === "post" ? "post" : undefined,
       filter: {
         id: { exclude: VIRTUAL_MODULE_ID_RE },
-        code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+        code: APP_SEGMENT_CONFIG_CANDIDATE_RE,
       },
       async handler(code, id) {
         if (!hasAppDir || this.environment?.name !== "rsc") return null;
@@ -2811,6 +2819,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
         validateAppSegmentConfig(code, {
           cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
+          instantRejectedByRscTransform:
+            segmentConfigCheckMode() !== "cacheComponents" && isAppEntryModule(modulePath),
           filePath: modulePath,
           id: modulePath,
           page: segmentFile.page,
@@ -2830,6 +2840,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
+  // Where a route segment config error names an App Router entry: by
+  // `./app/route.ts`, as in Next.js, or the absolute path for an `appDir`
+  // outside the root.
+  const segmentConfigErrorLocation = (
+    modulePath: string,
+    environment: { mode: string },
+  ): SegmentConfigErrorLocation => ({
+    filePath: segmentConfigErrorModulePath(
+      canonicalRoot,
+      canonicalizePageTransformPath(modulePath),
+    ),
+    build: environment.mode === "build",
+  });
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
@@ -4054,6 +4077,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         canonicalPagesDir = canonicalize(pagesDir);
         appDir = path.join(baseDir, "app");
         canonicalAppDir = canonicalize(appDir);
+        canonicalRoot = canonicalize(root);
         hasPagesDir = fs.existsSync(pagesDir);
         hasAppDir = !options.disableAppRouter && fs.existsSync(appDir);
 
@@ -7456,6 +7480,7 @@ export const loadServerActionClient = ${
               clientReferenceModules,
               appBrowserEntry?.type === "chunk" ? appBrowserEntry : undefined,
               this.environment.config.build.modulePreload,
+              clientReferenceSharedRouteReferences,
             );
             const sources = collectClientReferenceSources(
               bundle,
@@ -9457,7 +9482,12 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (!isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsSourceEntry(code, modulePath, segmentConfigCheckMode());
+          validateCacheComponentsSourceEntry(
+            code,
+            modulePath,
+            segmentConfigCheckMode(),
+            segmentConfigErrorLocation(modulePath, this.environment),
+          );
           return null;
         },
       },
@@ -9480,7 +9510,11 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsCompiledEntry(code, segmentConfigCheckMode());
+          validateCacheComponentsCompiledEntry(
+            code,
+            segmentConfigCheckMode(),
+            segmentConfigErrorLocation(modulePath, this.environment),
+          );
           return null;
         },
       },
@@ -10972,8 +11006,9 @@ export const loadServerActionClient = ${
     plugins.push(createRscReferenceValidationNormalizerPlugin());
     plugins.push(
       createRscClientReferenceLoadersPlugin({
-        onClientReferenceModules(modules) {
+        onClientReferenceModules(modules, sharedRouteReferences) {
           clientReferenceModules = modules;
+          clientReferenceSharedRouteReferences = sharedRouteReferences;
         },
         routes: {
           canonicalizeModuleId: canonicalize,

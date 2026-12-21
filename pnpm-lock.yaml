@@ -1517,6 +1517,8 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-route-handler-errors: {}
+
   tests/fixtures/app-cache-components-segment-config: {}
 
   tests/fixtures/app-cache-components-static: {}
