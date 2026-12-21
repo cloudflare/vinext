@@ -14,8 +14,8 @@ const ESCAPED_REQUIRE = `req${"\\"}u0075ire`;
 
 function calledSpecifiers(code: string, id = "/app/page.js"): string[] {
   return functionScopedRequireCallees(code, id).map(({ end }) => {
-    const rest = code.slice(end);
-    return /^(?:[\s)]|\/\*.*?\*\/|\?\.)*\(\s*["'`]([^"'`]*)/.exec(rest)?.[1] ?? "";
+    const rest = code.slice(end).replace(/\/\*[^*]*\*+(?:[^*/][^*]*\*+)*\//g, "");
+    return /^[\s)?.]*\(\s*["'`]([^"'`]*)/.exec(rest)?.[1] ?? "";
   });
 }
 
