@@ -88,7 +88,10 @@ import {
 } from "./pages-page-data.js";
 import { sanitizeDestination } from "../config/config-matchers.js";
 import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
-import { assertPagesStaticPathsUsage } from "./pages-static-paths-usage.js";
+import {
+  assertPagesStaticPathsUsage,
+  rendersPagesStaticPathsUsageCheck,
+} from "./pages-static-paths-usage.js";
 import { createPagesDevModuleUrl } from "./pages-dev-module-url.js";
 import {
   createPagesDevHydrationScript,
@@ -1113,8 +1116,10 @@ export function createSSRHandler(
         // getStaticPaths admission gate below for it (pages-handler.ts
         // `hasStaticPaths && !isDraftMode`). A page without either props
         // method (getStaticPaths alone) then reaches the render's usage error.
-        // Next.js decodes preview data only off the edge runtime, so an edge
-        // page is never in draft mode there.
+        // An edge page keeps its previous behaviour here (no draft mode).
+        // Next.js never runs this gate for one: next-server.ts
+        // `renderPageComponent` runs edge pages before base-server.ts's dev
+        // getStaticPaths block.
         const isDraftModeRequest = supportsPreview
           ? requestPreviewData !== false
           : !isEdgeRuntimeRender &&
@@ -1321,12 +1326,15 @@ export function createSSRHandler(
         // dynamic page's getStaticPaths before rendering, even without
         // getStaticProps, so an unlisted `fallback: false` path 404s above
         // first (base-server.ts, pages-handler.ts `NoFallbackError`), unless
-        // the request is in draft mode.
-        assertPagesStaticPathsUsage(
-          pageModule,
-          patternToNextFormat(route.pattern),
-          route.isDynamic,
-        );
+        // the request is in draft mode. An edge page never throws them on
+        // request (`rendersPagesStaticPathsUsageCheck`).
+        if (rendersPagesStaticPathsUsageCheck(pageModule, isEdgeRuntimeRender, false)) {
+          assertPagesStaticPathsUsage(
+            pageModule,
+            patternToNextFormat(route.pattern),
+            route.isDynamic,
+          );
+        }
 
         // Headers set by getServerSideProps for explicit forwarding to
         // streamPageToResponse. Without this, they survive only through

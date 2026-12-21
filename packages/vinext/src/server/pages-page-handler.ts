@@ -1017,8 +1017,9 @@ export function createPagesPageHandler(
 
         // Next.js answers 405 only for a getStaticProps page (base-server.ts
         // `isSSG`), so a page without one throws its usage error first, for
-        // any method (render.tsx).
-        if (!pageModule.getStaticProps) {
+        // any method (render.tsx). An edge page without getStaticProps never
+        // throws it (`rendersPagesStaticPathsUsageCheck`).
+        if (!pageModule.getStaticProps && !isEdgeRuntime) {
           assertPagesStaticPathsUsage(pageModule, routePattern, route.isDynamic);
         }
 
@@ -1291,6 +1292,7 @@ export function createPagesPageHandler(
           expireSeconds: vinextConfig.expireTime,
           isBuildTimePrerendering:
             typeof process !== "undefined" && process.env && process.env.VINEXT_PRERENDER === "1",
+          isEdgeRuntime,
           validatePropsSerialization:
             process.env.NODE_ENV !== "production" || process.env.VINEXT_PRERENDER === "1",
           // `res.revalidate()` issues an internal request carrying the

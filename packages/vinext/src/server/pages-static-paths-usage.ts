@@ -53,6 +53,25 @@ export function assertPagesStaticPathsUsage(
 }
 
 /**
+ * Whether a request's render runs `assertPagesStaticPathsUsage`.
+ *
+ * Next.js's edge SSR template passes neither `getStaticProps` nor
+ * `getStaticPaths` to the render (build/templates/edge-ssr.ts, `invokeRender`),
+ * so an edge page never throws these errors on request. `next build` still
+ * rejects an edge page with `getStaticProps` (build/utils.ts `isPageStatic`),
+ * so the build prerender runs the check for one, and its render fails the
+ * build.
+ */
+export function rendersPagesStaticPathsUsageCheck(
+  pageModule: { getStaticProps?: unknown },
+  isEdgeRuntime: boolean,
+  isBuildTimePrerendering: boolean,
+): boolean {
+  if (!isEdgeRuntime) return true;
+  return isBuildTimePrerendering && !!pageModule.getStaticProps;
+}
+
+/**
  * Whether the usage error `assertPagesStaticPathsUsage` throws for a page
  * fails `next build`.
  *

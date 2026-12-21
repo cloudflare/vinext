@@ -1657,6 +1657,46 @@ describe("createPagesPageHandler — 405 method check", () => {
     expect(res.headers.get("Allow")).toBeNull();
   });
 
+  // Next.js's edge SSR template passes neither getStaticProps nor
+  // getStaticPaths to the render (build/templates/edge-ssr.ts), so an edge
+  // page never throws the usage errors on request.
+  it("renders an edge page whose data methods the render would reject", async () => {
+    const edgeConfig = { runtime: "experimental-edge" };
+    const routes = [
+      makeRoute(
+        "/:slug",
+        makePageModule({
+          config: edgeConfig,
+          getStaticPaths: async () => ({ paths: ["/hello"], fallback: false }),
+        }),
+      ),
+      makeRoute(
+        "/edge-ssg",
+        makePageModule({
+          config: edgeConfig,
+          getStaticPaths: async () => ({ paths: [], fallback: false }),
+          getStaticProps: async () => ({ props: {} }),
+        }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (url, r) => {
+          const pathname = url.split("?")[0];
+          const route = r.find((rt) => rt.pattern === pathname);
+          const params: Record<string, string> = route ? {} : { slug: pathname.slice(1) };
+          return { route: route ?? r[0], params };
+        },
+      }),
+    );
+    for (const pathname of ["/hello", "/edge-ssg"]) {
+      const res = await handler(makeRequest(pathname), pathname, null, null, null);
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toContain("getStaticPaths");
+    }
+  });
+
   it("returns 405 before the getStaticPaths usage error for a getStaticProps page", async () => {
     const routes = [
       makeRoute(
