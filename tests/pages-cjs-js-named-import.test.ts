@@ -63,6 +63,13 @@ describe.each([
       expect(nodeModulesClient?.code).toMatch(/\bas bar\b/);
       expect(nodeModulesClient?.code).toMatch(/\bvar module = \{ exports: \{\} \}/);
 
+      // Its require() calls become imports that keep the `require` condition.
+      const requireConditionClient = await server.environments.client.transformRequest(
+        path.join(fixtureDir, "node_modules/loose-commonjs-require-condition.js"),
+      );
+      expect(requireConditionClient?.code).toContain("require-condition-pkg/require.cjs");
+      expect(requireConditionClient?.code).not.toContain("require-condition-pkg/import.mjs");
+
       // A loose `.mjs` file, or a loose `.js` file with ESM syntax (including
       // a top-level `const require` or `for await`), is ESM, so its
       // `require` stays a call. So does a local `require` that CommonJS

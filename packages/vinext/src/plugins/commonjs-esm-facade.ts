@@ -226,6 +226,7 @@ function isWriteTarget(node: ESTree.Node, parents: ReadonlyMap<ESTree.Node, ESTr
  * as `module.exports` (however its member is spelled), and `module.exports` is
  * never given a value anywhere else. The facade then reads an ordinary object,
  * never a `Proxy` whose traps would run code the module never runs itself.
+ * A call of `eval` could assign it out of sight, so it counts as such a use.
  */
 function moduleExportsIsOnlyLiterals(
   program: ESTree.Program,
@@ -236,6 +237,14 @@ function moduleExportsIsOnlyLiterals(
   walkAst(program, (node) => {
     if (!safe) return false;
     forEachAstChild(node, (child) => parents.set(child, node));
+    if (
+      node.type === "CallExpression" &&
+      node.callee.type === "Identifier" &&
+      node.callee.name === "eval"
+    ) {
+      safe = false;
+      return;
+    }
     if (node.type !== "Identifier" || node.name !== "module") return;
     const parent = parents.get(node);
     // A property name or a label, not a reference, or a `typeof module` check.

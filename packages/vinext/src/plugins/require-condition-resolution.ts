@@ -223,7 +223,13 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
  * not preserve a synthetic `kind: "require-call"` passed through `this.resolve`.
  */
 type IdResolverFactory = typeof createIdResolver;
-type CommonJsTransformFilter = (id: string, environment: Environment) => boolean | undefined;
+// Whether the CommonJS transforms convert module `id` (whose source is `code`)
+// in `environment`: true, false, or undefined for their default.
+type CommonJsTransformFilter = (
+  id: string,
+  environment: Environment,
+  code: string,
+) => boolean | undefined;
 
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
@@ -294,7 +300,7 @@ export function createRequireConditionResolutionPlugin(
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
-        const commonjsDisposition = commonjsTransformFilter?.(cleanId, this.environment);
+        const commonjsDisposition = commonjsTransformFilter?.(cleanId, this.environment, code);
         // Only pre-resolve calls that the following CommonJS transforms
         // (vite-plugin-commonjs, vinext:commonjs-module-runner) will turn into
         // imports. Ordinary dependencies and project

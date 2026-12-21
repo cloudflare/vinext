@@ -1112,6 +1112,24 @@ function isLooseCommonJsNodeModulesFile(file: string, code: string): boolean {
   return shouldConvertLooseCommonJs(code, /\.cjs$/i.test(file));
 }
 
+/**
+ * Whether vite-plugin-commonjs converts module `id` (with source `code`) in
+ * `environment` as a loose `node_modules` CommonJS file
+ * ({@link isLooseCommonJsNodeModulesFile}): only for the browser in dev, and
+ * never an optimized dependency, which the pre-bundle already converted.
+ * `vinext:require-condition-resolution` asks too, so the file's `require()`
+ * calls keep the `require` condition once they become imports.
+ */
+function convertsLooseCommonJsNodeModulesFile(
+  environment: Environment,
+  id: string,
+  code: string,
+): boolean {
+  if (environment.mode !== "dev" || environment.config.consumer === "server") return false;
+  if ((environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) return false;
+  return isLooseCommonJsNodeModulesFile(toSlash(stripViteModuleQuery(id)), code);
+}
+
 // Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's
 // module record omits those, but they still load `x`.
 const EMPTY_EXPORT_PRESCAN = new RegExp(
@@ -3400,10 +3418,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // it as a project file. Builds leave it to Rolldown's CommonJS interop,
       // and the dev module runner converts it for server environments.
       const looseNodeModulesFile =
-        isDev &&
-        !isServer &&
-        !bundledDependency &&
-        isLooseCommonJsNodeModulesFile(normalizedId, code);
+        !bundledDependency && convertsLooseCommonJsNodeModulesFile(this.environment, id, code);
       const userCondition =
         looseNodeModulesFile ||
         commonjsTransformFilter(
@@ -3771,9 +3786,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // outside the root).
     createRequireConditionResolutionPlugin(
       createIdResolver,
-      (id, environment) => {
+      (id, environment, code) => {
         if (convertsCommonJsOnModuleRunner(environment, id)) return true;
         if (ownsRequireTarget(environment, id)) return false;
+        if (convertsLooseCommonJsNodeModulesFile(environment, id, code)) return true;
         return commonjsTransformFilter(id, false, false);
       },
       conditionalRequireTargets,

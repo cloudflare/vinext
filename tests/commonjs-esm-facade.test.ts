@@ -315,6 +315,7 @@ describe("addModuleExportsObjectKeys", () => {
     [`[module.exports] = [new Proxy({}, {})];`],
     [`Object.assign(module, { exports: new Proxy({}, {}) });`],
     [`const m = module; m.exports = new Proxy({}, {});`],
+    [`eval("module.exports = new Proxy({}, {})");`],
   ])(
     "leaves every key alone when module.exports may end up something else: %s",
     async (replacement) => {
