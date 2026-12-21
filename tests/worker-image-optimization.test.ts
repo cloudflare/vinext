@@ -335,6 +335,41 @@ describe("resolvePipelineImageSource", () => {
     expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
+  // Next.js' MockedResponse keeps every chunk written, a zero-length one too,
+  // and refuses the source as an invalid internal response only when it holds
+  // none (`mocked.res.buffers.length === 0`). A route that emits an empty chunk
+  // reaches image-type validation instead.
+  it("tells a route's emitted empty chunk from a body that emits nothing", async () => {
+    const optimize = async (chunks: Uint8Array[]) =>
+      handleImageOptimization(
+        new Request("https://example.com/_next/image?url=%2Fempty&w=64&q=75"),
+        {
+          fetchAsset: async () =>
+            routeResponseImageSource(
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    for (const chunk of chunks) controller.enqueue(chunk);
+                    controller.close();
+                  },
+                }),
+              ),
+            ),
+        },
+        [64],
+      );
+
+    const nothing = await optimize([]);
+    expect(nothing.status).toBe(400);
+    expect(await nothing.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    for (const chunks of [[new Uint8Array(0)], [new Uint8Array(0), new Uint8Array(0)]]) {
+      const emptyChunk = await optimize(chunks);
+      expect(emptyChunk.status).toBe(400);
+      expect(await emptyChunk.text()).toBe(INVALID_IMAGE);
+    }
+  });
+
   // Next.js' fetchInternalImage optimizes the body any route sends for a local
   // source (test/e2e/og-api/index.test.ts, a Route Handler's PNG).
   it("keeps the body, Cache-Control and ETag of a 2xx response a route sent", async () => {

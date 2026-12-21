@@ -355,18 +355,21 @@ async function bufferRouteImageSource(
 ): Promise<Response> {
   // Like Next.js, a route that sends no body is an invalid internal response.
   if (!source.body) return invalidInternalResponse(400);
-  let bytes: Uint8Array<ArrayBuffer> | null;
+  let read: StreamRead | null;
   try {
-    bytes = await readStreamWhole(source.body, signal, limit);
+    read = await readStreamWhole(source.body, signal, limit);
   } catch (error) {
     console.error("[vinext] Image source response failed:", error);
     return upstreamImageSourceFailedResponse();
   }
   // Nobody receives the response to an aborted request.
   if (signal.aborted) return upstreamImageSourceFailedResponse();
-  if (bytes === null) return sourceTooLargeResponse();
+  if (read === null) return sourceTooLargeResponse();
+  // Like Next.js' check of `mocked.res.buffers.length`, only a body that emits
+  // no chunk is empty: an emitted zero-length chunk goes on to type checking.
+  if (read.chunkCount === 0) return invalidInternalResponse(400);
+  const { bytes } = read;
   const length = bytes.byteLength;
-  if (length === 0) return invalidInternalResponse(400);
   const type = sniffImageContentType(bytes) ?? detectSvgContentType(bytes);
   // Like Next.js' imageOptimizerTransform, a source whose bytes are not one
   // image type, such as a page's HTML or a PDF, is not a valid image.
@@ -394,17 +397,20 @@ function detectSvgContentType(bytes: Uint8Array): string | null {
     : null;
 }
 
+type StreamRead = { bytes: Uint8Array<ArrayBuffer>; chunkCount: number };
+
 /**
- * Read a stream whole. An abort of `signal` cancels it, and a pending read then
- * settles as done, so a stalled stream stops: null is returned without copying
- * what was read, and callers check `signal.aborted`. Past `limit` bytes the
- * stream is cancelled and null returned.
+ * Read a stream whole, with the number of chunks it emitted, zero-length ones
+ * included. An abort of `signal` cancels it, and a pending read then settles
+ * as done, so a stalled stream stops: null is returned without copying what
+ * was read, and callers check `signal.aborted`. Past `limit` bytes the stream
+ * is cancelled and null returned.
  */
 async function readStreamWhole(
   stream: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   limit = Infinity,
-): Promise<Uint8Array<ArrayBuffer> | null> {
+): Promise<StreamRead | null> {
   const reader = stream.getReader();
   const cancel = (reason?: unknown) => {
     reader.cancel(reason).catch(() => {
@@ -437,7 +443,7 @@ async function readStreamWhole(
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return bytes;
+  return { bytes, chunkCount: chunks.length };
 }
 
 function upstreamImageSourceFailedResponse(): Response {
@@ -1117,7 +1123,7 @@ async function optimizeImageRequest(
       // conditional request can be answered with a 304. An abort of the image
       // request cancels the optimized image while it is read.
       const bytes = transformed.body
-        ? await readStreamWhole(transformed.body, request.signal)
+        ? ((await readStreamWhole(transformed.body, request.signal))?.bytes ?? null)
         : new Uint8Array(0);
       // Nobody receives the response to an aborted request.
       if (request.signal.aborted || bytes === null) return upstreamImageSourceFailedResponse();
