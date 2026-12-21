@@ -77,12 +77,21 @@ export function isFreshForEtag(
     const matched = ifNoneMatch
       .split(",")
       // fresh's token list trims spaces only.
-      .map((member) => member.replace(/^ +| +$/g, ""))
+      .map(trimSpaces)
       .some((tag) => tag === etag || tag === `W/${etag}` || `W/${tag}` === etag);
     if (!matched) return false;
   }
   // Without Last-Modified, If-Modified-Since never matches.
   return !ifModifiedSince;
+}
+
+/** Trim leading and trailing U+0020 only, in linear time, without a backtracking regex. */
+function trimSpaces(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 0x20) start++;
+  while (end > start && value.charCodeAt(end - 1) === 0x20) end--;
+  return value.slice(start, end);
 }
 
 /** Test an If-Match field using Next.js's weak/strong-equivalent comparison. */
