@@ -85,6 +85,21 @@ describe("CSS Import from node_modules", () => {
       60_000,
     );
 
+    it("keeps a PostCSS plugin's own ENOENT as it is", async () => {
+      const { server, baseUrl } = await startDevServer();
+      const send = vi.spyOn(server.environments.client.hot, "send");
+
+      const res = await fetch(`${baseUrl}/styles/plugin-read.css`);
+      expect(res.status).toBe(500);
+
+      const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+      const overlay = payloads.find(isErrorPayload);
+      expect(overlay?.err.message).toContain(
+        "ENOENT: no such file or directory, open 'plugin-input.txt'",
+      );
+      expect(overlay?.err.message).not.toContain("Module not found");
+    }, 60_000);
+
     it("logs Next's message when the page's stylesheet fails to load", async () => {
       const { baseUrl } = await startDevServer();
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
