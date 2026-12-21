@@ -706,6 +706,54 @@ const loose = import.meta.env.DEV == "false" ? require("coerced") : null`;
     expect(result?.code).toContain('require("coerced")');
   });
 
+  // Turbopack's `is_truthy` (analyzer/jsvalue/predicates.rs) makes an `&&`
+  // falsy when any operand is, and an `||` truthy when any operand is.
+  it("folds import.meta.env on either side of && and || in tests", () => {
+    const source = `if (enabled && import.meta.env.DEV) require("reversed-and")
+if (track() && !import.meta.env.SSR) { require("effectful-and") }
+const tools = enabled && import.meta.env.DEV ? require("reversed-ternary") : null
+if (enabled || import.meta.env.PROD) server(); else require("reversed-or")
+if (track() || import.meta.env.SSR) server(); else require("effectful-or")`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      pruneUnreachableTests: true,
+    });
+    for (const dep of [
+      "reversed-and",
+      "effectful-and",
+      "reversed-ternary",
+      "reversed-or",
+      "effectful-or",
+    ]) {
+      expect(result?.code).not.toContain(dep);
+    }
+    // The unknown left operands still run.
+    expect(result?.code).toContain("{ (enabled); }");
+    expect(result?.code).toContain("{ (track()); }");
+    expect(result?.code).toContain("const tools = ((enabled), (null))");
+    expect(result?.code).toContain("{ (enabled); server(); }");
+    expect(result?.code).toContain("{ (track()); server(); }");
+
+    // Without the option, only a known left operand decides.
+    const unpruned = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(unpruned?.code ?? source).toContain('require("reversed-and")');
+  });
+
+  it("keeps the value of && and || outside tests, and ?? with a kept operand", () => {
+    const source = `const value = enabled && import.meta.env.DEV
+const other = enabled || import.meta.env.PROD
+if ((enabled && import.meta.env.DEV) ?? fallback) require("nullish-dep")`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      pruneUnreachableTests: true,
+    });
+    // `enabled && false` is `enabled` when it is falsy, so the value stays, and
+    // `(enabled && false) ?? fallback` is `fallback` when `enabled` is nullish.
+    expect(result?.code ?? source).toBe(source);
+  });
+
   it("leaves import.meta.env keys out of the replacement unfolded", () => {
     const source = `if (!import.meta.env.SSR) require("client-only-dep")`;
     const result = replaceConsumerEnvironmentConditions(source, {
@@ -738,7 +786,8 @@ const loose = import.meta.env.DEV == "false" ? require("coerced") : null`;
       filter: { code: RegExp };
       handler: (this: unknown, code: string, id: string) => { code: string } | null;
     };
-    const source = `if (!import.meta.env.SSR) require("client-only-dep")`;
+    const source = `if (!import.meta.env.SSR) require("client-only-dep")
+if (enabled && import.meta.env.DEV) require("dev-only-dep")`;
     expect(transform.filter.code.test(source)).toBe(true);
     const env = { BASE_URL: "/", MODE: "production", DEV: false, PROD: true };
     const run = (consumer: "client" | "server") =>
@@ -755,6 +804,9 @@ const loose = import.meta.env.DEV == "false" ? require("coerced") : null`;
 
     expect(run("server")?.code).not.toContain("client-only-dep");
     expect(run("client")?.code).toContain("client-only-dep");
+    // Production: DEV is false on both sides, whichever operand it is.
+    expect(run("server")?.code).not.toContain("dev-only-dep");
+    expect(run("client")?.code).not.toContain("dev-only-dep");
   });
 
   it("removes nested dead branches in the selected branch", () => {

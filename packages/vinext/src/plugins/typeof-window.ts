@@ -66,6 +66,13 @@ export type ConsumerEnvironmentReplacements = {
   importMetaEnv?: Readonly<Record<string, string | boolean>>;
   pruneUnreachableImports?: boolean;
   /**
+   * Like `pruneUnreachableImports`, but only in `if` and ternary tests, where
+   * just the truthiness is observed: `x && <false>` is falsy and `x || <true>`
+   * truthy whichever side the environment value is on, as in Turbopack's
+   * analyzer. `x` is kept for its side effects.
+   */
+  pruneUnreachableTests?: boolean;
+  /**
    * Return null without walking the AST when folding cannot change the module's
    * scanned imports. Only valid for import-scan builds.
    */
@@ -357,6 +364,8 @@ function evaluateConsumerCondition(
   isTest: boolean,
 ): EvaluatedCondition | null {
   if (node.type === "LogicalExpression") {
+    const pruneUnknownLeft =
+      replacements.pruneUnreachableImports || (isTest && replacements.pruneUnreachableTests);
     const left = evaluateConsumerCondition(node.left, replacements, scope, isTest);
     if (node.operator === "&&") {
       if (left?.value === false) return left;
@@ -366,7 +375,7 @@ function evaluateConsumerCondition(
       }
       const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
       if (
-        replacements.pruneUnreachableImports &&
+        pruneUnknownLeft &&
         right?.value === false &&
         right.environment &&
         right.effects.length === 0
@@ -381,14 +390,16 @@ function evaluateConsumerCondition(
       }
       const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
       if (
-        replacements.pruneUnreachableImports &&
+        pruneUnknownLeft &&
         right?.value === true &&
         right.environment &&
         right.effects.length === 0
       ) {
         return { value: true, effects: [node.left], environment: true };
       }
-    } else if (node.operator === "??" && left !== null) {
+    } else if (node.operator === "??" && left !== null && left.effects.length === 0) {
+      // A left side that keeps an operand, such as `x && false`, is nullish
+      // when `x` is, so `??` may still select its right side.
       return left;
     }
     return null;

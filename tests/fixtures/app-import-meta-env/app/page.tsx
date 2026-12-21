@@ -15,6 +15,12 @@ if (import.meta.env.DEV && import.meta.env.PROD) {
   require("this-impossible-package-does-not-exist");
 }
 
+// Not in the Next.js fixture: Turbopack folds an `&&` with any known-false
+// operand, so the unknown operand may come first.
+if (Boolean(env) && import.meta.env.DEV && import.meta.env.PROD) {
+  require("this-reversed-impossible-package-does-not-exist");
+}
+
 export default function Page() {
   return (
     <main>

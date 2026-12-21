@@ -3634,6 +3634,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               ...(IMPORT_META_ENV_RE.test(code)
                 ? { importMetaEnv: getImportMetaEnvReplacement(this.environment) }
                 : {}),
+              // `if (enabled && import.meta.env.DEV)` is as dead as
+              // `if (import.meta.env.DEV && enabled)`.
+              pruneUnreachableTests: true,
             },
             id,
           );
