@@ -505,6 +505,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       });
       return (
         <UnpicImage
+          // Forward unconsumed props (`id`, `title`, `data-*`, `aria-*`, ...)
+          // first, as Next.js does in get-img-props.ts, so the explicit props
+          // below still win.
+          {...rest}
           src={src}
           alt={alt}
           width={imgWidth}
