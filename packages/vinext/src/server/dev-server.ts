@@ -1156,26 +1156,21 @@ export function createSSRHandler(
           return;
         }
 
-        // Next.js answers 405 only for a getStaticProps page (base-server.ts
-        // `isSSG`), so a page without one throws its usage error first, for
-        // any method (render.tsx). A getStaticProps page is checked below.
-        if (!pageModule.getStaticProps) {
-          assertPagesStaticPathsUsage(
-            pageModule,
-            patternToNextFormat(route.pattern),
-            route.isDynamic,
-          );
-        }
-
         // Refs #1463: reject non-GET/HEAD methods on static (no
         // getServerSideProps) Pages routes with 405 + Allow: GET, HEAD.
         // Skip for error/status pages (/_error, /404, /500), data requests
         // (those go through the JSON envelope path), and renders that are
         // already a status-override (e.g. middleware-set 404). Mirrors
         // Next.js's base-server.ts L2277 carve-outs.
+        //
+        // A page with getStaticPaths but no getStaticProps never gets that
+        // 405: Next.js answers it only for a getStaticProps page (base-server.ts
+        // `isSSG`), so the request reaches getStaticPaths below and then the
+        // render's usage error (render.tsx), for any method.
         {
           const routePattern = patternToNextFormat(route.pattern);
           if (
+            !(pageModule.getStaticPaths && !pageModule.getStaticProps) &&
             !isDataReq &&
             routePattern !== "/_error" &&
             routePattern !== "/404" &&
@@ -1196,12 +1191,6 @@ export function createSSRHandler(
             }
           }
         }
-
-        assertPagesStaticPathsUsage(
-          pageModule,
-          patternToNextFormat(route.pattern),
-          route.isDynamic,
-        );
 
         // Collect page props via data fetching methods
         let pageProps: Record<string, unknown> = {};
@@ -1312,6 +1301,16 @@ export function createSSRHandler(
             }
           }
         }
+
+        // The render's data-method checks (render.tsx). Next.js dev calls a
+        // dynamic page's getStaticPaths before rendering, even without
+        // getStaticProps, so an unlisted `fallback: false` path 404s above
+        // first (base-server.ts, pages-handler.ts `NoFallbackError`).
+        assertPagesStaticPathsUsage(
+          pageModule,
+          patternToNextFormat(route.pattern),
+          route.isDynamic,
+        );
 
         // Headers set by getServerSideProps for explicit forwarding to
         // streamPageToResponse. Without this, they survive only through

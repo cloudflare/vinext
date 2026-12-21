@@ -3146,35 +3146,6 @@ describe("fallback: false resumption", () => {
     }
   });
 
-  // Only the server marks a prerender render error; a copy would fail the
-  // build for a valid page.
-  it("drops a prerender render-error marker middleware or config headers stage", async () => {
-    const renderPage = vi.fn(async () => new Response("user page"));
-    const result = await runPagesRequest(
-      makeRequest("/listed"),
-      baseDeps({
-        hasMiddleware: true,
-        runMiddleware: makeMiddleware({
-          continue: true,
-          responseHeaders: new Headers({ "x-vinext-prerender-render-error": "pages-data-methods" }),
-        }),
-        configHeaders: [
-          {
-            source: "/:path*",
-            headers: [{ key: "X-Vinext-Prerender-Render-Error", value: "pages-data-methods" }],
-          },
-        ],
-        matchPageRoute: () => SLUG,
-        renderPage,
-      }),
-    );
-
-    expect(result.type).toBe("response");
-    if (result.type !== "response") return;
-    await expect(result.response.text()).resolves.toBe("user page");
-    expect(result.response.headers.has("x-vinext-prerender-render-error")).toBe(false);
-  });
-
   it("does not reroute a successful page that sets the marker to its own pattern", async () => {
     const renderPage = vi.fn(
       async () =>

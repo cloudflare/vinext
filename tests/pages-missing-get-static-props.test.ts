@@ -27,11 +27,8 @@ const NON_DYNAMIC_ERROR =
 const MISSING_PATHS_ERROR =
   "getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.";
 
-async function prerenderFixture(
-  fixtureDir: string,
-  nextConfig?: Parameters<typeof buildPagesFixture>[1],
-): Promise<PrerenderRouteResult[]> {
-  const pagesBundlePath = await buildPagesFixture(fixtureDir, nextConfig);
+async function prerenderFixture(fixtureDir: string): Promise<PrerenderRouteResult[]> {
+  const pagesBundlePath = await buildPagesFixture(fixtureDir);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-missing-gsp-"));
   try {
     const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
@@ -111,6 +108,18 @@ describe("getStaticPaths usage checks next to it in render.tsx", () => {
       const missingPaths = await fetch(`${baseUrl}/ssg/1`);
       expect(missingPaths.status).toBe(500);
       expect(await missingPaths.text()).toContain(MISSING_PATHS_ERROR);
+
+      // Next.js dev calls getStaticPaths first, so an unlisted
+      // `fallback: false` path 404s, for any method, and a listed one throws.
+      const unlisted = await fetch(`${baseUrl}/no-props/unlisted`);
+      expect(unlisted.status).toBe(404);
+      expect(await unlisted.text()).not.toMatch(ERROR_REGEX);
+      const unlistedPost = await fetch(`${baseUrl}/no-props/unlisted`, { method: "POST" });
+      expect(unlistedPost.status).toBe(404);
+      await unlistedPost.body?.cancel();
+      const listed = await fetch(`${baseUrl}/no-props/listed`);
+      expect(listed.status).toBe(500);
+      expect(await listed.text()).toMatch(ERROR_REGEX);
     } finally {
       await server.close();
     }
@@ -134,6 +143,14 @@ describe("getStaticPaths usage checks next to it in render.tsx", () => {
         error: expect.stringContaining(MISSING_PATHS_ERROR),
       }),
     ]);
+
+    expect(routeErrors(routes, "/no-props/:slug")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringMatching(ERROR_REGEX),
+      }),
+    ]);
   }, 120_000);
 });
 
@@ -143,14 +160,7 @@ describe("getStaticPaths usage checks next to it in render.tsx", () => {
 describe("getStaticPaths usage errors that fail next build", () => {
   it("fails the build only for the pages next build rejects", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const routes = await prerenderFixture(BUILD_FIXTURE_DIR, {
-      headers: async () => [
-        {
-          source: "/config-marked",
-          headers: [{ key: "x-vinext-prerender-render-error", value: "pages-data-methods" }],
-        },
-      ],
-    });
+    const routes = await prerenderFixture(BUILD_FIXTURE_DIR);
 
     // A custom `_app` inheriting App.getInitialProps keeps its pages static.
     expect(routeErrors(routes, "/non-dynamic")).toEqual([
@@ -171,9 +181,5 @@ describe("getStaticPaths usage errors that fail next build", () => {
     // Next.js never prerenders these, nor calls their getStaticPaths.
     expect(routeErrors(routes, "/edge/:slug")).toEqual([]);
     expect(routeErrors(routes, "/initial-props/:slug")).toEqual([]);
-    // Only the server marks a render error: a copy of its marker from
-    // next.config headers or a custom `_document` leaves a valid page rendered.
-    expect(routeErrors(routes, "/config-marked")).toEqual([{ status: "rendered" }]);
-    expect(routeErrors(routes, "/document-marked")).toEqual([{ status: "rendered" }]);
   }, 120_000);
 });

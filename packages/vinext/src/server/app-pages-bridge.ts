@@ -11,11 +11,7 @@ import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
-import {
-  VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PRERENDER_NOT_FOUND_HEADER,
-  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
-} from "./headers.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
@@ -153,13 +149,8 @@ function applyPagesMiddlewareContext(
     for (const [key, value] of middlewareContext.headers) {
       // Only the page handler's own `fallback: false` rejection carries this
       // internal marker; a copy middleware staged must not turn an ordinary
-      // 404 into one, as the Pages request pipeline also ensures. Nor may a
-      // copy of the prerender's render-error marker fail a valid page.
-      if (
-        key !== "set-cookie" &&
-        key !== VINEXT_PAGES_NO_FALLBACK_HEADER &&
-        key !== VINEXT_PRERENDER_RENDER_ERROR_HEADER
-      ) {
+      // 404 into one, as the Pages request pipeline also ensures.
+      if (key !== "set-cookie" && key !== VINEXT_PAGES_NO_FALLBACK_HEADER) {
         middlewareHeaders[key] = value;
       }
     }

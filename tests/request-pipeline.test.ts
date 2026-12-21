@@ -704,43 +704,6 @@ describe("applyConfigHeadersToHeaderRecord", () => {
   });
 });
 
-// Only the server marks a prerender render error; a config copy would fail
-// the build for a valid page.
-describe("config headers and the prerender render-error marker", () => {
-  const options = {
-    configHeaders: [
-      {
-        source: "/page",
-        headers: [
-          { key: "X-Vinext-Prerender-Render-Error", value: "pages-data-methods" },
-          { key: "x-added", value: "config" },
-        ],
-      },
-    ],
-    pathname: "/page",
-    requestContext: {
-      headers: new Headers(),
-      cookies: {},
-      query: new URLSearchParams(),
-      host: "example.com",
-    },
-  };
-
-  it("keeps it off a response", () => {
-    const headers = new Headers();
-    applyConfigHeadersToResponse(headers, options);
-    expect(headers.get("x-added")).toBe("config");
-    expect(headers.has("x-vinext-prerender-render-error")).toBe(false);
-  });
-
-  it("keeps it off an early response header record", () => {
-    const headers: Record<string, string | string[]> = {};
-    applyConfigHeadersToHeaderRecord(headers, options);
-    expect(headers["x-added"]).toBe("config");
-    expect(headers["x-vinext-prerender-render-error"]).toBeUndefined();
-  });
-});
-
 // ── public file routing ─────────────────────────────────────────────────
 
 describe("resolvePublicFileRoute", () => {
