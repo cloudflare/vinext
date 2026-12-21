@@ -321,7 +321,9 @@ import {
   isScriptEntry,
   SEGMENT_CONFIG_CANDIDATE_RE,
   SEGMENT_CONFIG_SOURCE_CANDIDATE_RE,
+  segmentConfigErrorModulePath,
   type SegmentConfigCheckMode,
+  type SegmentConfigErrorLocation,
   validateCacheComponentsCompiledEntry,
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
@@ -2337,6 +2339,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let pagesDir: string;
   let canonicalPagesDir: string;
   let canonicalAppDir: string;
+  let canonicalRoot: string;
   let appDir: string;
   let hasAppDir = false;
   let hasPagesDir = false;
@@ -2784,6 +2787,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
+  // Where a route segment config error names an App Router entry: by
+  // `./app/route.ts`, as in Next.js, or the absolute path for an `appDir`
+  // outside the root.
+  const segmentConfigErrorLocation = (
+    modulePath: string,
+    environment: { mode: string },
+  ): SegmentConfigErrorLocation => ({
+    filePath: segmentConfigErrorModulePath(
+      canonicalRoot,
+      canonicalizePageTransformPath(modulePath),
+    ),
+    build: environment.mode === "build",
+  });
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
@@ -3980,6 +3996,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         canonicalPagesDir = canonicalize(pagesDir);
         appDir = path.join(baseDir, "app");
         canonicalAppDir = canonicalize(appDir);
+        canonicalRoot = canonicalize(root);
         hasPagesDir = fs.existsSync(pagesDir);
         hasAppDir = !options.disableAppRouter && fs.existsSync(appDir);
 
@@ -9402,7 +9419,12 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (!isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsSourceEntry(code, modulePath, segmentConfigCheckMode());
+          validateCacheComponentsSourceEntry(
+            code,
+            modulePath,
+            segmentConfigCheckMode(),
+            segmentConfigErrorLocation(modulePath, this.environment),
+          );
           return null;
         },
       },
@@ -9425,7 +9447,11 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsCompiledEntry(code, segmentConfigCheckMode());
+          validateCacheComponentsCompiledEntry(
+            code,
+            segmentConfigCheckMode(),
+            segmentConfigErrorLocation(modulePath, this.environment),
+          );
           return null;
         },
       },
