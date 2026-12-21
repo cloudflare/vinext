@@ -201,10 +201,12 @@ export type ValidateAppSegmentConfigOptions = {
    */
   cacheComponents: boolean;
   /**
-   * Whether `cacheComponents` is enabled in the app's next.config. When it
-   * is off, the RSC transform rejects an `instant` export itself.
+   * Whether the RSC transform's segment config check rejects an `instant`
+   * export in this module itself: the app's cacheComponents is off, and the
+   * module is one of the App entries that check covers (not the root
+   * not-found).
    */
-  appCacheComponents: boolean;
+  instantRejectedByRscTransform: boolean;
   /** The module's path, as named in the "use client" diagnostic. */
   filePath: string;
   /** The module id, used to choose the parser language. */
@@ -304,9 +306,10 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
 
     if (!options.cacheComponents) {
       // A Server Component exporting only `instant` is left to the RSC
-      // transform's "requires `nextConfig.cacheComponents`" check, which
-      // runs only while the app's cacheComponents is off.
-      if (exported.size === 1 && exportName === "instant" && !options.appCacheComponents) return;
+      // transform's "requires `nextConfig.cacheComponents`" check, where
+      // that check covers the module.
+      if (exported.size === 1 && exportName === "instant" && options.instantRejectedByRscTransform)
+        return;
       throw new Error(
         `Route "${page}" cannot use \`export const ${exportName} = ...\` without enabling \`cacheComponents\`.`,
       );

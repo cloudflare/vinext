@@ -2766,7 +2766,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
         validateAppSegmentConfig(code, {
           cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
-          appCacheComponents: nextConfig?.cacheComponents === true,
+          instantRejectedByRscTransform:
+            segmentConfigCheckMode() !== "cacheComponents" && isAppEntryModule(modulePath),
           filePath: modulePath,
           id: modulePath,
           page: segmentFile.page,

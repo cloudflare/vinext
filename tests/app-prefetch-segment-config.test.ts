@@ -45,6 +45,11 @@ const INSTANT_METADATA_FIXTURE_DIR = path.resolve(
   "fixtures/app-instant-segment-config-metadata",
 );
 
+const INSTANT_NOT_FOUND_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-instant-segment-config-not-found",
+);
+
 const BUILD_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/app-prefetch-segment-config-build",
@@ -425,6 +430,22 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(
       escaped(
         'Route "/sitemap" cannot use `export const prefetch = ...` without enabling `cacheComponents`.',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // The RSC transform's segment config check doesn't cover the root
+  // not-found, so the static check reports `instant` alone there.
+  it("rejects instant in the root not-found without cacheComponents", async () => {
+    const baseUrl = await start(INSTANT_NOT_FOUND_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/does-not-exist`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route "/_not-found/page" cannot use `export const instant = ...` without enabling `cacheComponents`.',
       ),
     );
     expect(body).toContain(PLUGIN_MARKER);
