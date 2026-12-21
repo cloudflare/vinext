@@ -14,6 +14,7 @@ import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-scss-npm-import-bad");
+const APP_FIXTURE = path.resolve(import.meta.dirname, "fixtures/app-css-import-bad");
 const tempDirs: string[] = [];
 const servers: ViteDevServer[] = [];
 
@@ -23,8 +24,8 @@ afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map(removeIsolatedFixture));
 });
 
-async function isolatedFixture(): Promise<string> {
-  const root = await createIsolatedFixture(FIXTURE, "vinext-scss-npm-import-bad-");
+async function isolatedFixture(fixture = FIXTURE): Promise<string> {
+  const root = await createIsolatedFixture(fixture, "vinext-scss-npm-import-bad-");
   tempDirs.push(root);
   return root;
 }
@@ -115,6 +116,48 @@ describe("CSS Import from node_modules", () => {
       expect(logged.map((error) => error.message).join("\n")).not.toContain("ENOENT");
     }, 60_000);
   });
+});
+
+describe("CSS Import from node_modules (App Router)", () => {
+  it("should fail the build", async () => {
+    const root = await isolatedFixture(APP_FIXTURE);
+
+    let error: unknown;
+    try {
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [vinext({ appDir: root })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(Error);
+    const message = String((error as Error).message);
+    expect(message).toContain("Module not found: Can't resolve 'nprogress/nprogress.css'");
+    expect(message).not.toContain("ENOENT");
+  }, 120_000);
+
+  it("sends Next's message to the error overlay for a page request", async () => {
+    const root = await isolatedFixture(APP_FIXTURE);
+    const { server, baseUrl } = await startFixtureServer(root, { appRouter: true });
+    servers.push(server);
+    const send = vi.spyOn(server.environments.client.hot, "send");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(500);
+
+    const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+    const overlay = payloads.find(isErrorPayload);
+    expect(overlay?.err.message).toBe(
+      "Module not found: Can't resolve 'nprogress/nprogress.css'\n\n" +
+        "https://nextjs.org/docs/messages/module-not-found",
+    );
+  }, 60_000);
 });
 
 function isErrorPayload(

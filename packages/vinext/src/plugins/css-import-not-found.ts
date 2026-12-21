@@ -20,17 +20,22 @@ export function createCssImportNotFoundPlugin(): Plugin {
         rewriteUnresolvedCssImportError(item);
       }
     },
-    configureServer(server) {
+    configureServer: {
       // A post middleware sits after Vite's transform middleware and before
       // its error middleware, which logs the error and sends it to the
-      // browser's error overlay.
-      const rewriteError: Connect.ErrorHandleFunction = (error, _req, _res, next) => {
-        rewriteUnresolvedCssImportError(error);
-        next(error);
-      };
-      return () => {
-        server.middlewares.use(rewriteError);
-      };
+      // browser's error overlay. `order: "post"` installs it after the post
+      // middlewares of the other plugins too, such as @vitejs/plugin-rsc's
+      // App Router request handler: Connect only passes an error forward.
+      order: "post",
+      handler(server) {
+        const rewriteError: Connect.ErrorHandleFunction = (error, _req, _res, next) => {
+          rewriteUnresolvedCssImportError(error);
+          next(error);
+        };
+        return () => {
+          server.middlewares.use(rewriteError);
+        };
+      },
     },
   };
 }

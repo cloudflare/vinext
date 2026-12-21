@@ -11,9 +11,10 @@
  * specifier Vite resolved is an absolute path, so the unresolved `@import` is
  * a relative `path` on that error. A user PostCSS plugin's own failed read
  * reaches us looking the same, so the stylesheet must also `@import` exactly
- * that `path`. Vite puts the stylesheet's code on the error: `runPostCSS` sets
- * `code` to the CSS postcss processed, which Rolldown moves to `pluginCode` in
- * a build, and Vite's dev plugin container sets `pluginCode` to the source.
+ * that `path`. Vite's `runPostCSS` puts the CSS postcss processed (a
+ * preprocessor's output, not its source) on the error as `code`. A build's
+ * Rolldown error moves it to `pluginCode` and sets `code` to `PLUGIN_ERROR`;
+ * in dev, `pluginCode` is the stylesheet's source instead.
  *
  * Kept free of Node imports: the request error log, which also runs on
  * Workers, calls it.
@@ -21,13 +22,18 @@
 import { isUnknownRecord } from "./record.js";
 
 const ABSOLUTE_PATH_RE = /^(?:[A-Za-z]:)?[\\/]/;
-// `@import "x"`, `@import 'x'` and `@import url(x)`, quoted or not.
+const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+// An `@import "x"`, `@import 'x'` or `@import url(x)` statement, quoted or not.
 const CSS_IMPORT_RE =
-  /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)|"([^"]*)"|'([^']*)')/g;
+  /(?:^|[;{}])\s*@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)|"([^"]*)"|'([^']*)')/g;
 
-function importsSpecifier(code: unknown, specifier: string): boolean {
-  if (typeof code !== "string" || !code.includes(specifier)) return false;
-  for (const match of code.matchAll(CSS_IMPORT_RE)) {
+function postcssInput(error: Record<string, unknown>): unknown {
+  return error.code === "PLUGIN_ERROR" ? error.pluginCode : error.code;
+}
+
+function importsSpecifier(css: unknown, specifier: string): boolean {
+  if (typeof css !== "string" || !css.includes(specifier)) return false;
+  for (const match of css.replace(CSS_COMMENT_RE, "").matchAll(CSS_IMPORT_RE)) {
     if (match.slice(1).includes(specifier)) return true;
   }
   return false;
@@ -56,7 +62,7 @@ export function rewriteUnresolvedCssImportError(error: unknown): boolean {
     ABSOLUTE_PATH_RE.test(path) ||
     typeof message !== "string" ||
     !message.includes("ENOENT") ||
-    !(importsSpecifier(error.code, path) || importsSpecifier(error.pluginCode, path))
+    !importsSpecifier(postcssInput(error), path)
   ) {
     return false;
   }
