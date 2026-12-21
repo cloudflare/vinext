@@ -1,0 +1,61 @@
+// `compiler.relay`: Next.js's Relay transform replaces every `graphql` tagged
+// template with an import of the Relay compiler's generated artifact
+// (`__generated__/<OperationName>.graphql.ts`), so relay-runtime's `graphql`
+// tag, which throws by design, never runs.
+//
+// Ported from Next.js: test/e2e/relay-graphql-swc-single-project/relay-graphql-swc-single-project.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/relay-graphql-swc-single-project/relay-graphql-swc-single-project.test.ts
+//
+// relay-runtime is not installed in this repository. The fixture's
+// `lib/graphql.js` stands in for its `graphql` tag and throws the same way
+// when the transform did not run, and `lib/execute-query.js` stands in for
+// the test's mock GraphQL endpoint.
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { ViteDevServer } from "vite-plus";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { buildPagesFixture, startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-relay-compiler");
+// `params.cacheID` of queries/__generated__/pagesQuery.graphql.ts.
+const ARTIFACT_CACHE_ID = "167b6de16340efeb876a7787c90e7cec";
+const RUNTIME_TAG_ERROR = "graphql: Unexpected invocation at runtime";
+
+describe("compiler.relay (Pages Router)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("should resolve index page correctly", async () => {
+    const res = await fetch(`${baseUrl}/`);
+    const html = await res.text();
+    expect(html).not.toContain(RUNTIME_TAG_ERROR);
+    expect(res.status).toBe(200);
+    expect(html).toContain("Hello, World!");
+  });
+
+  it("build: the server bundle imports the artifact instead of calling the tag", async () => {
+    const entry = await buildPagesFixture(FIXTURE_DIR);
+    try {
+      const files = await fs.readdir(path.dirname(entry), { recursive: true });
+      let bundle = "";
+      for (const file of files) {
+        if (!file.endsWith(".js")) continue;
+        bundle += await fs.readFile(path.join(path.dirname(entry), file), "utf8");
+      }
+      // Booleans keep a failure from printing the whole bundle.
+      expect(bundle.includes(ARTIFACT_CACHE_ID)).toBe(true);
+      // With the tag replaced, the stand-in runtime tag is no longer referenced.
+      expect(bundle.includes(RUNTIME_TAG_ERROR)).toBe(false);
+    } finally {
+      await fs.rm(path.dirname(path.dirname(entry)), { recursive: true, force: true });
+    }
+  }, 120_000);
+});

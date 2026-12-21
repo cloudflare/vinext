@@ -22,6 +22,7 @@ import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
+import type { RelayLanguage, ResolvedRelayConfig } from "../plugins/relay.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
 type ResolveFilename = (
@@ -490,6 +491,17 @@ export type NextConfig = {
      * Mirrors Next.js `compiler.defineServer`.
      */
     defineServer?: Record<string, string | number | boolean>;
+    /**
+     * Replace Relay `graphql` tagged templates with imports of the Relay
+     * compiler's generated artifacts. Mirrors Next.js `compiler.relay`.
+     * @see https://nextjs.org/docs/architecture/nextjs-compiler#relay
+     */
+    relay?: {
+      src: string;
+      artifactDirectory?: string;
+      language?: "typescript" | "javascript" | "flow";
+      eagerEsModules?: boolean;
+    };
   };
   experimental?: {
     /** Enables hard-navigation recovery when App Router navigation rendering fails. */
@@ -792,6 +804,13 @@ export type ResolvedNextConfig = {
    * identifier (typically resolving to `undefined`).
    */
   compilerDefineServer: Record<string, string>;
+  /**
+   * Resolved `compiler.relay`, or `null` when it is not set. When set,
+   * `vinext:relay` replaces Relay `graphql` tagged templates with imports of
+   * their generated artifacts. `language` defaults to `"typescript"`, as in
+   * Turbopack (`turbopack-ecmascript-plugins/src/transform/relay.rs`).
+   */
+  relay: ResolvedRelayConfig | null;
   /**
    * Allow-list of keys, sourced from `experimental.clientTraceMetadata`,
    * to forward from the active OpenTelemetry context into the SSR HTML head
@@ -1778,6 +1797,27 @@ function serializeCompilerDefine(value: unknown): Record<string, string> {
   return out;
 }
 
+const RELAY_LANGUAGES = new Set<unknown>(["typescript", "javascript", "flow"]);
+
+/**
+ * Resolve `compiler.relay`. Turbopack's `RelayTransformer` reads only
+ * `artifactDirectory` and `language` (defaulting to `"typescript"`); `src` is
+ * the Relay compiler's own input, and `eagerEsModules` only switches
+ * `require` to an import, which vinext always emits.
+ */
+function resolveRelayConfig(value: unknown): ResolvedRelayConfig | null {
+  if (!isUnknownRecord(value)) return null;
+  return {
+    artifactDirectory:
+      typeof value.artifactDirectory === "string" && value.artifactDirectory !== ""
+        ? value.artifactDirectory
+        : null,
+    language: RELAY_LANGUAGES.has(value.language)
+      ? (value.language as RelayLanguage)
+      : "typescript",
+  };
+}
+
 /**
  * Defaults for `experimental.staleTimes` (in seconds), matching Next.js'
  * `config-shared.ts` defaults.
@@ -2192,6 +2232,7 @@ export async function resolveNextConfig(
       scrollRestoration: false,
       compilerDefine: {},
       compilerDefineServer: {},
+      relay: null,
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},
@@ -2678,6 +2719,7 @@ export async function resolveNextConfig(
     scrollRestoration: experimental?.scrollRestoration === true,
     compilerDefine: serializeCompilerDefine(config.compiler?.define),
     compilerDefineServer: serializeCompilerDefine(config.compiler?.defineServer),
+    relay: resolveRelayConfig(config.compiler?.relay),
     clientTraceMetadata: Array.isArray(experimental?.clientTraceMetadata)
       ? (experimental.clientTraceMetadata as unknown[]).filter(
           (value): value is string => typeof value === "string",

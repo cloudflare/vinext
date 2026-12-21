@@ -438,6 +438,7 @@ import {
   validatePageExports,
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
+import { createRelayPlugin } from "./plugins/relay.js";
 import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
@@ -9558,6 +9559,9 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // compiler.relay: replace Relay `graphql` tagged templates with imports of
+    // their generated artifacts, in every environment, in dev and build.
+    createRelayPlugin({ getConfig: () => nextConfig?.relay ?? null, getRoot: () => root }),
     // Strip console.* calls from the client bundle when compiler.removeConsole
     // is enabled in next.config. Inspired by Next.js's SWC remove_console transform.
     // NOTE: Next.js applies this to both client and server (set in
