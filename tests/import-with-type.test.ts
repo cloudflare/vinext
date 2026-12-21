@@ -56,15 +56,17 @@ const expected = {
   },
 };
 
-// Not in the Next.js test: re-exports and dynamic import() with the attribute.
+// Not in the Next.js test: re-exports, an extensionless importer, attribute
+// clauses with comments, escapes or a string attribute before `type`, and a
+// dynamic import() with the attribute, which Turbopack ignores.
 const expectedForms = {
   reexportedText: "hello world\n",
   reexportedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
-  dynamicText: jsContent,
-  // An extensionless importer, and an attribute clause with comments in it.
   extensionlessText: "hello world\n",
   commentedText: "hello world\n",
-  dynamicBytes: { instanceofUint8Array: true, content: "this is some data\n" },
+  escapedText: "hello world\n",
+  afterStringAttributeText: "hello world\n",
+  dynamicText: "executed as JavaScript",
 };
 
 // Not in the Next.js test: a client component, rendered in the SSR
@@ -118,7 +120,7 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       expect(JSON.parse(body)).toEqual(expected);
     }, 60_000);
 
-    it("supports re-exports and dynamic import() with type: text and type: bytes", async () => {
+    it("supports re-exports and attribute clause variants, and ignores the attribute on import()", async () => {
       await expectForms(baseUrl);
     }, 60_000);
 
@@ -203,7 +205,7 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       expect(JSON.parse(body)).toEqual(expected);
     }, 60_000);
 
-    it("supports re-exports and dynamic import() with type: text and type: bytes", async () => {
+    it("supports re-exports and attribute clause variants, and ignores the attribute on import()", async () => {
       await expectForms(baseUrl);
     }, 60_000);
 
@@ -212,11 +214,15 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
     }, 60_000);
   });
 
-  describe("experimental.turbopackImportTypeBytes", () => {
+  describe("transform", () => {
+    // Runs the hook as Vite does: only when its native code filter matches.
     function transform(code: string, bytesEnabled: boolean) {
       const plugin = createImportTypeAttributesPlugin(() => bytesEnabled);
       const hook = plugin.transform;
       if (!hook || typeof hook !== "object") throw new Error("Expected an object transform hook");
+      const codeFilter = hook.filter?.code;
+      if (!(codeFilter instanceof RegExp)) throw new Error("Expected a code filter");
+      if (!codeFilter.test(code)) return null;
       const result = hook.handler.call({} as never, code, "/app/page.js", {} as never);
       return result && typeof result === "object" && "code" in result ? result.code : null;
     }
@@ -237,6 +243,32 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       const code = `import t from "./data.txt" with { type: "text" };\nexport default t;\n`;
       expect(transform(code, false)).toBe(
         `import t from "./data.txt?vinext-import-type=text";\nexport default t;\n`,
+      );
+    });
+
+    it("handles escapes and string attributes before type", () => {
+      for (const clause of [
+        String.raw`{ "ty\u0070e": "text" }`,
+        String.raw`{ ty\u0070e: "text" }`,
+        String.raw`{ type: "te\x78t" }`,
+        String.raw`{ type: "\u{74}ext" }`,
+        `{ note: "}", type: "text" }`,
+        `{ note: '"', /* } */ type: 'text' }`,
+      ]) {
+        const code = `import t from "./data.txt" with ${clause};\nexport default t;\n`;
+        expect(transform(code, false), clause).toBe(
+          `import t from "./data.txt?vinext-import-type=text";\nexport default t;\n`,
+        );
+      }
+    });
+
+    it("leaves dynamic import() alone, as Turbopack does", () => {
+      const dynamic = `export const later = import("./data.txt", { with: { type: "text" } });\n`;
+      expect(transform(dynamic, true)).toBeNull();
+      // Next to a static import, only the static one is rewritten.
+      const mixed = `import t from "./data.txt" with { type: "text" };\n${dynamic}`;
+      expect(transform(mixed, true)).toBe(
+        `import t from "./data.txt?vinext-import-type=text";\n${dynamic}`,
       );
     });
   });

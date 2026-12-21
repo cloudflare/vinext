@@ -7,9 +7,6 @@ import {
   parseProgram,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
-  staticStringValue,
-  unwrapExpression,
-  walkAst,
 } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
@@ -23,15 +20,22 @@ const VIRTUAL_PREFIX = "\0vinext-import-type:";
 // by extension-based plugins (Vite's JSON plugin for `data.json` as text).
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const VIRTUAL_ID_RE = /^\u0000vinext-import-type:(.+):(text|bytes)$/;
+// A comment, written so that each comment matches one way only (no
+// backtracking): `/* ... */` up to its first `*/`, or `//` up to the line end.
+const COMMENT = String.raw`/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*\n`;
 // Whitespace and comments, which may sit between any two tokens.
-const TRIVIA = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*`;
+const TRIVIA = String.raw`(?:\s|${COMMENT})*`;
+// A whole string literal, so a `}` inside one doesn't end the clause.
+const STRING = String.raw`"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*'`;
 // Cheap gate, so only modules that match are parsed: a `with { ... }` clause
-// (or a dynamic import's `with: { ... }` option) holding `type: "text"` or
-// `type: "bytes"`. A bare `type: "text"` isn't enough: React DOM's server
-// renderers have such object literals, and parsing them costs build time.
-// The gate errs on the side of matching: the parser decides.
+// holding a string literal that spells `text` or `bytes`, or holds an escape
+// (`"te\u0078t"`, `"ty\u0070e"`), after any other attributes and comments. A
+// bare `type: "text"` isn't enough: React DOM's server renderers have such
+// object literals, and parsing them costs build time. The gate errs on the
+// side of matching (it ignores which key a string belongs to): the parser,
+// which cooks escapes, decides.
 const IMPORT_TYPE_PRESCAN = new RegExp(
-  String.raw`\bwith["']?${TRIVIA}:?${TRIVIA}\{(?:[^}/]|/\*[\s\S]*?\*/|//[^\n]*|/)*\btype["']?${TRIVIA}:${TRIVIA}["'\`](?:text|bytes)["'\`]`,
+  String.raw`\bwith${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?["'](?:text|bytes|[^"'\r\n]*\\)`,
 );
 // Vite and Turbopack treat a module whose file name has no extension as
 // JavaScript.
@@ -79,44 +83,30 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           type === "text" || (type === "bytes" && bytesEnabled);
         let output: MagicString | null = null;
 
-        walkAst(program, (node) => {
+        // Import attributes only apply to static imports and re-exports, which
+        // sit at the top level. Turbopack ignores them on dynamic `import()`
+        // (`EsmAsyncAssetReference` resolves it as a plain `DynamicImport`).
+        for (const node of program.body) {
           if (
-            (node.type === "ImportDeclaration" ||
-              node.type === "ExportNamedDeclaration" ||
-              node.type === "ExportAllDeclaration") &&
-            node.source
+            node.type !== "ImportDeclaration" &&
+            node.type !== "ExportNamedDeclaration" &&
+            node.type !== "ExportAllDeclaration"
           ) {
-            if (node.type === "ImportDeclaration" && node.importKind === "type") return false;
-            if (node.type !== "ImportDeclaration" && node.exportKind === "type") return false;
-            const type = staticAttributeType(node.attributes);
-            if (!supported(type)) return false;
-            // Only the attribute clause (and a semicolon) follows the source.
-            output ??= new MagicString(code);
-            output.overwrite(
-              node.source.start,
-              node.end,
-              `${JSON.stringify(withImportTypeParam(node.source.value, type))};`,
-            );
-            return false;
+            continue;
           }
-
-          if (node.type === "ImportExpression") {
-            const specifier = staticStringValue(unwrapExpression(node.source));
-            if (specifier === null || !node.options) return;
-            const type = dynamicImportType(node.options);
-            if (!supported(type)) return;
-            output ??= new MagicString(code);
-            output.overwrite(
-              node.source.start,
-              node.source.end,
-              JSON.stringify(withImportTypeParam(specifier, type)),
-            );
-            // Drop the options argument: a runtime that sees an unknown
-            // `type` attribute rejects the import.
-            output.remove(node.source.end, node.end - 1);
-            return false;
-          }
-        });
+          if (!node.source) continue;
+          if (node.type === "ImportDeclaration" && node.importKind === "type") continue;
+          if (node.type !== "ImportDeclaration" && node.exportKind === "type") continue;
+          const type = staticAttributeType(node.attributes);
+          if (!supported(type)) continue;
+          // Only the attribute clause (and a semicolon) follows the source.
+          output ??= new MagicString(code);
+          output.overwrite(
+            node.source.start,
+            node.end,
+            `${JSON.stringify(withImportTypeParam(node.source.value, type))};`,
+          );
+        }
 
         return output ? magicStringTransformResult(output) : null;
       },
@@ -188,23 +178,6 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
 function staticAttributeType(attributes: readonly ESTree.ImportAttribute[]): string | null {
   for (const attribute of attributes) {
     if (getAstName(attribute.key) === "type") return attribute.value.value;
-  }
-  return null;
-}
-
-/** The `type` of `import(specifier, { with: { type: "..." } })`, when static. */
-function dynamicImportType(options: ESTree.Expression): string | null {
-  const optionsObject = unwrapExpression(options);
-  if (optionsObject?.type !== "ObjectExpression") return null;
-  const withObject = unwrapExpression(staticPropertyValue(optionsObject, "with"));
-  if (withObject?.type !== "ObjectExpression") return null;
-  return staticStringValue(unwrapExpression(staticPropertyValue(withObject, "type")));
-}
-
-function staticPropertyValue(object: ESTree.ObjectExpression, name: string): ESTree.Node | null {
-  for (const property of object.properties) {
-    if (property.type !== "Property" || property.computed) continue;
-    if (getAstName(property.key) === name) return property.value;
   }
   return null;
 }
