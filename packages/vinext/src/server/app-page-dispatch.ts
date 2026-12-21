@@ -84,7 +84,13 @@ import {
   resolveAppPageInterceptionSourceRootParams,
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
-import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
+import {
+  applyIneligibleRouteCachePolicy,
+  renderAppPageLifecycle,
+  resolveConfiguredDynamicStaleTimeSeconds,
+} from "./app-page-render.js";
+import { appendRscCompletionMetadata } from "./rsc-completion-metadata.js";
+import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import {
   consumeAppPageRenderObservationState,
   discardAppPageRenderState,
@@ -114,6 +120,7 @@ import {
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  VINEXT_RSC_COMPLETION_METADATA_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
@@ -1722,6 +1729,31 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       mergeMiddlewareResponseHeaders(interceptHeaders, options.middlewareContext.headers);
       applyRscCompatibilityIdHeader(interceptHeaders);
       applyRscDeploymentIdHeader(interceptHeaders);
+      // The client keeps a head prefetch for the render's cacheLife stale time
+      // when it has one, which only resolves once the stream completes. As
+      // renderAppPageLifecycle does for a page's own head, the footer carries
+      // it on a dynamic render that isn't force-static.
+      const isHeadOnlyIntercept =
+        options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_HEAD &&
+        interceptConfig?.dynamicConfig !== "force-static";
+      if (isHeadOnlyIntercept) {
+        const requestCacheLife = _captureRequestScopedCacheLifeAccessors();
+        const dynamicStaleTimeSeconds =
+          options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();
+        interceptHeaders.set(VINEXT_RSC_COMPLETION_METADATA_HEADER, "1");
+        return new Response(
+          appendRscCompletionMetadata(interceptStream, () => {
+            if (!consumeDynamicUsage()) return undefined;
+            const serverStaleTimeSeconds = resolveClientStaleTimeSeconds(requestCacheLife.peek());
+            return {
+              dynamicStaleTimeSeconds,
+              serverStaleTimeSeconds:
+                serverStaleTimeSeconds === undefined ? null : Math.floor(serverStaleTimeSeconds),
+            };
+          }),
+          { status: options.middlewareContext.status ?? 200, headers: interceptHeaders },
+        );
+      }
       return new Response(interceptStream, {
         status: options.middlewareContext.status ?? 200,
         headers: interceptHeaders,

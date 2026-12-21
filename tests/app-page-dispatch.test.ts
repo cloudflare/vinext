@@ -4554,6 +4554,66 @@ describe("app page dispatch", () => {
     ).resolves.toBe("private, no-cache, no-store, max-age=0, must-revalidate");
   });
 
+  it("sends a head-only prefetch of an interception the cacheLife stale time its render resolves", async () => {
+    // The client keeps a head prefetch for that stale time, which resolves
+    // only once the stream completes, so it travels in the completion footer
+    // as for a page's own head-only render.
+    const sourceRoute = createRoute({
+      layouts: [{ default: () => null }],
+      page: { default: () => null },
+      params: [],
+      pattern: "/feed",
+      routeSegments: ["feed"],
+    });
+    const { options } = createDispatchOptions({
+      async buildPageElement(route) {
+        return route.pattern;
+      },
+      cleanPathname: "/photos/123",
+      findIntercept: () => ({
+        matchedParams: { id: "123" },
+        page: { default: "modal-page" },
+        slotKey: "modal@app/feed/@modal",
+        sourceRouteIndex: 1,
+      }),
+      getSourceRoute(sourceRouteIndex) {
+        return sourceRouteIndex === 1 ? sourceRoute : undefined;
+      },
+      isProduction: true,
+      isRscRequest: true,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_HEAD,
+      // generateMetadata() reads the request and a "use cache" scope with a
+      // short cacheLife while the head streams.
+      renderToReadableStream(element) {
+        return new ReadableStream({
+          async start(controller) {
+            await Promise.resolve();
+            markDynamicUsage();
+            cacheLife({ stale: 5, revalidate: 60, expire: 300 });
+            controller.enqueue(
+              new TextEncoder().encode(
+                typeof element === "string" ? element : "unexpected-element",
+              ),
+            );
+            controller.close();
+          },
+        });
+      },
+      route: createRoute({
+        isDynamic: true,
+        params: ["id"],
+        pattern: "/photos/[id]",
+        routeSegments: ["photos", "[id]"],
+      }),
+    });
+    const response = await dispatchAppPage(options);
+
+    expect(response.headers.get("x-vinext-rsc-completion-metadata")).toBe("1");
+    const completed = extractRscCompletionMetadata(await response.arrayBuffer());
+    expect(new TextDecoder().decode(completed.buffer)).toBe("/feed");
+    expect(completed.metadata).toEqual({ dynamicStaleTimeSeconds: 0, serverStaleTimeSeconds: 5 });
+  });
+
   // A source without the slot renders the whole intercepting route: the
   // owner's default in its children and the other slots' defaults, whatever
   // the owner's own pathname matches there. Their segment config is the
