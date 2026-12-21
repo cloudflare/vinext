@@ -453,6 +453,73 @@ describe("route-served image sources", () => {
     expect(untyped.headers.get("content-type")).toBe("image/png");
   });
 
+  it("serves a JP2 source, which Next.js accepts", async () => {
+    const jp2 = Uint8Array.from([
+      0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20, 0x0d, 0x0a, 0x87, 0x0a, 0, 0, 0, 0,
+    ]);
+    const response = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(jp2) },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/jp2");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(jp2);
+  });
+
+  it("revalidates a transformed source after the route's max-age, not a year", async () => {
+    // Next.js: max(images.minimumCacheTTL, upstream max-age), must-revalidate
+    // (image-optimizer/transform.ts, setResponseHeaders in image-optimizer.ts).
+    const transformImage = async () =>
+      new Response(PNG, { headers: { "Content-Type": "image/webp" } });
+    const routeMaxAge = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () => routeSource(PNG, { "Cache-Control": "public, max-age=86400" }),
+        transformImage,
+      },
+      [64],
+    );
+    expect(routeMaxAge.status).toBe(200);
+    expect(routeMaxAge.headers.get("cache-control")).toBe("public, max-age=86400, must-revalidate");
+    const minimumTtl = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { "Cache-Control": "no-store" }), transformImage },
+      [64],
+      { minimumCacheTTL: 60 },
+    );
+    expect(minimumTtl.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+  });
+
+  it("answers 304 when If-None-Match holds the image's ETag", async () => {
+    // Next.js' sendEtagResponse, which every optimized image goes through.
+    const first = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG) },
+      [64],
+    );
+    const etag = first.headers.get("etag")!;
+    await first.arrayBuffer();
+    for (const ifNoneMatch of [etag, `W/${etag}`, `"other", ${etag}`]) {
+      const response = await handleImageOptimization(
+        new Request(imageRequest(), { headers: { "If-None-Match": ifNoneMatch } }),
+        { fetchAsset: async () => routeSource(PNG) },
+        [64],
+      );
+      expect(response.status, ifNoneMatch).toBe(304);
+      expect(response.body).toBeNull();
+      expect([...response.headers.keys()].sort()).toEqual(["cache-control", "etag", "vary"]);
+      expect(response.headers.get("etag")).toBe(etag);
+    }
+    const stale = await handleImageOptimization(
+      new Request(imageRequest(), { headers: { "If-None-Match": '"other"' } }),
+      { fetchAsset: async () => routeSource(PNG) },
+      [64],
+    );
+    expect(stale.status).toBe(200);
+    await stale.arrayBuffer();
+  });
+
   it("replays the source instead of fetching it again after a failed transform", async () => {
     const fetchAsset = vi.fn(async () => routeSource(PNG));
     const response = await handleImageOptimization(

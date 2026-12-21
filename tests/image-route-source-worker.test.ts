@@ -12,6 +12,7 @@
  * The worker bundles vinext's `dist`, so rebuild it after changing the source.
  */
 import { randomUUID } from "node:crypto";
+import http, { type IncomingHttpHeaders } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
@@ -71,14 +72,39 @@ describe("/_next/image with a route-served source on the Cloudflare Workers runt
   });
 
   it("serves a source an App Router Route Handler sends", async () => {
-    const res = await fetch(
-      `${baseUrl}/_next/image?url=${encodeURIComponent(`/pixel/${randomUUID()}`)}&w=640&q=75`,
-    );
+    const imageUrl = `${baseUrl}/_next/image?url=${encodeURIComponent(`/pixel/${randomUUID()}`)}&w=640&q=75`;
+    const res = await fetch(imageUrl);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/png");
     expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
     const body = Buffer.from(await res.arrayBuffer());
     expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    // Next.js' sendEtagResponse answers the image's ETag with a 304. fetch()
+    // adds `Cache-Control: no-cache` to a conditional request, which forces a
+    // full response, so revalidate over raw HTTP like a browser does.
+    const etag = res.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const revalidated = await new Promise<{
+      status?: number;
+      headers: IncomingHttpHeaders;
+      body: string;
+    }>((resolve, reject) => {
+      http
+        .get(imageUrl, { headers: { "If-None-Match": etag! } }, (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk: string) => (body += chunk));
+          response.on("end", () =>
+            resolve({ status: response.statusCode, headers: response.headers, body }),
+          );
+        })
+        .on("error", reject);
+    });
+    expect(revalidated.status).toBe(304);
+    expect(revalidated.headers.etag).toBe(etag);
+    expect(revalidated.headers["x-nextjs-cache"]).toBeUndefined();
+    expect(revalidated.body).toBe("");
   });
 
   it("refuses a Route Handler's SVG and a page's HTML", async () => {

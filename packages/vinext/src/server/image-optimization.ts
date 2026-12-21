@@ -26,6 +26,7 @@ import { hasLocalMatch, type LocalPattern } from "./image-local-patterns.js";
 import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import { badRequestResponse } from "./http-error-responses.js";
+import { isFreshForEtag } from "./http-conditional.js";
 
 /** The pathname that triggers image optimization (matches Next.js). */
 export const IMAGE_OPTIMIZATION_PATH = "/_next/image";
@@ -573,6 +574,7 @@ const SAFE_IMAGE_CONTENT_TYPES = new Set([
   "image/tiff",
   "image/jxl",
   "image/heic",
+  "image/jp2",
 ]);
 
 /**
@@ -874,13 +876,57 @@ export type ImageHandlers = {
  *
  * Parses and validates the request, fetches the source image via the provided
  * handlers, optionally transforms it, and returns the response with appropriate
- * cache headers.
+ * cache headers. Like Next.js's sendEtagResponse, an image made from a route's
+ * source answers a request whose If-None-Match holds its ETag with a 304.
  */
 export async function handleImageOptimization(
   request: Request,
   handlers: ImageHandlers,
   allowedWidths?: number[],
   imageConfig?: ImageConfig,
+): Promise<Response> {
+  const state = { routeSource: false };
+  const response = await optimizeImageRequest(request, handlers, allowedWidths, imageConfig, state);
+  return state.routeSource ? notModifiedImageResponse(request, response) : response;
+}
+
+/**
+ * Next.js's sendEtagResponse: a 304 for a request the image's ETag keeps
+ * fresh, with only the Vary, Cache-Control and ETag Next.js sets before it.
+ */
+function notModifiedImageResponse(request: Request, response: Response): Response {
+  const etag = response.headers.get("ETag");
+  if (
+    response.status !== 200 ||
+    etag === null ||
+    !isFreshForEtag(
+      {
+        cacheControl: request.headers.get("Cache-Control") ?? undefined,
+        ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
+        ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
+      },
+      etag,
+    )
+  ) {
+    return response;
+  }
+  response.body?.cancel().catch(() => {
+    /* nobody reads a 304's body */
+  });
+  const headers = new Headers();
+  for (const name of ["Cache-Control", "ETag", "Vary"]) {
+    const value = response.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  return new Response(null, { status: 304, headers });
+}
+
+async function optimizeImageRequest(
+  request: Request,
+  handlers: ImageHandlers,
+  allowedWidths: number[] | undefined,
+  imageConfig: ImageConfig | undefined,
+  state: { routeSource: boolean },
 ): Promise<Response> {
   const url = new URL(request.url);
   const params = parseImageParams(url, allowedWidths, imageConfig?.qualities, {
@@ -897,6 +943,7 @@ export async function handleImageOptimization(
   const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   let fetchedSource = await handlers.fetchAsset(imageUrl, request);
   if (Reflect.get(fetchedSource, ROUTE_IMAGE_SOURCE) === true) {
+    state.routeSource = true;
     fetchedSource = await bufferRouteImageSource(fetchedSource, limit, request.signal);
     if (!fetchedSource.ok) return fetchedSource;
   }
@@ -985,7 +1032,13 @@ export async function handleImageOptimization(
         quality,
       });
       const headers = new Headers(transformed.headers);
-      setImageResponseHeaders(headers, IMAGE_CACHE_CONTROL, imageConfig);
+      // Like Next.js, a route's transformed source is revalidated after the
+      // larger of images.minimumCacheTTL and the route's max-age.
+      setImageResponseHeaders(
+        headers,
+        state.routeSource ? sourceCacheControl : IMAGE_CACHE_CONTROL,
+        imageConfig,
+      );
 
       // Verify the transformed response also has a safe Content-Type.
       // A malicious or buggy transform handler could return HTML.
