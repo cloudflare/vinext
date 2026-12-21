@@ -32,12 +32,19 @@ function isStylesheet(file: string): boolean {
  *   the JS chunks to modulepreload, as it does for Vite's preload helper. Its
  *   `resolveDependencies` sees the chunk that dynamically imports each
  *   registering module as the host, as Vite passes it.
+ * @param stylesheetCarriers The keys of references without rendered exports,
+ *   with the keys of the references whose chunks link their stylesheets too
+ *   (see plugins/rsc-client-reference-loaders.ts). No Flight row names a
+ *   reference without rendered exports, so its stylesheets load, ahead of the
+ *   carrier's own, whenever a carrier's row does, a client navigation's
+ *   included, while its code never runs.
  */
 export function collectClientReferenceChunks(
   bundle: Rollup.OutputBundle,
   moduleKeys: ReadonlyMap<string, readonly string[]>,
   appBrowserEntry: Rollup.OutputChunk | undefined,
   modulePreload?: ResolvedConfig["build"]["modulePreload"],
+  stylesheetCarriers?: ReadonlyMap<string, readonly string[]>,
 ): ClientReferenceChunks | undefined {
   const chunks = new Map<string, Rollup.OutputChunk>();
   let host: Rollup.OutputChunk | undefined;
@@ -156,6 +163,23 @@ export function collectClientReferenceChunks(
       for (const key of hostedKeys) result.references[key] = index;
     }
   }
+  // Each carrier's module, with the stylesheets it links for references
+  // without rendered exports, in the order of `stylesheetCarriers`.
+  const borrowed = new Map<ClientReferenceChunks["modules"][number], string[]>();
+  for (const [key, carriers] of stylesheetCarriers ?? []) {
+    const index = result.references[key];
+    const css = index === undefined ? [] : result.modules[index]!.css;
+    if (css.length === 0) continue;
+    for (const carrier of carriers) {
+      const carrierIndex = result.references[carrier];
+      if (carrierIndex === undefined) continue;
+      const module = result.modules[carrierIndex]!;
+      let list = borrowed.get(module);
+      if (!list) borrowed.set(module, (list = []));
+      list.push(...css);
+    }
+  }
+  for (const [module, css] of borrowed) module.css = [...new Set([...css, ...module.css])];
   return result.modules.length > 0 ? result : undefined;
 }
 

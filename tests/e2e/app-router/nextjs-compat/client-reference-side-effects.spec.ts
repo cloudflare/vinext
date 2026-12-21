@@ -65,3 +65,30 @@ for (const route of ["imported", "rendered"]) {
     await expect(page.locator(".client-sideeffect-styled")).toHaveCSS("color", "rgb(1, 2, 3)");
   });
 }
+
+test("a client navigation runs only the rendered modules and applies the stylesheet", async ({
+  page,
+}, testInfo) => {
+  await page.goto("/");
+  await waitForAppRouterHydration(page);
+  await page.evaluate(() => {
+    (window as unknown as Record<string, unknown>).__softNavMarker = true;
+    void window.next?.router?.push("/client-reference-side-effects/rendered");
+  });
+  await expect(page.locator("body")).toContainText("client component");
+  expect(
+    await page.evaluate(() => (window as unknown as Record<string, unknown>).__softNavMarker),
+  ).toBe(true);
+
+  expect(await readGlobals(page)).toEqual({
+    client: true,
+    client_sideeffect_reexport: true,
+    client_sideeffect_only: undefined,
+    client_sideeffect_styles: undefined,
+  });
+  test.fixme(
+    testInfo.project.name === "app-router",
+    "vinext dev links a client module's stylesheets only once it renders",
+  );
+  await expect(page.locator(".client-sideeffect-styled")).toHaveCSS("color", "rgb(1, 2, 3)");
+});

@@ -76,6 +76,40 @@ describe("collectClientReferenceChunks", () => {
     });
   });
 
+  it("links the stylesheets of references without rendered exports with their carriers", () => {
+    const entry = chunk("entry.js");
+    const bundle = bundleOf(
+      entry,
+      chunk("group.js", { moduleIds: ["\0group-module"], css: ["group.css"] }),
+      chunk("solo.js", { moduleIds: ["\0solo-module"] }),
+      chunk("side.js", { moduleIds: ["\0side-module"], css: ["shared.css", "side.css"] }),
+      chunk("other.js", { moduleIds: ["\0other-module"], css: ["other.css"] }),
+      chunk("plain.js", { moduleIds: ["\0plain-module"] }),
+    );
+    const modules = new Map([
+      ["\0group-module", ["aaa", "bbb"]],
+      ["\0solo-module", ["ccc"]],
+      ["\0side-module", ["side"]],
+      ["\0other-module", ["other"]],
+      ["\0plain-module", ["plain"]],
+    ]);
+    const carriers = new Map([
+      ["side", ["aaa", "bbb", "ccc"]],
+      ["other", ["ccc", "missing"]],
+      ["plain", ["aaa"]],
+    ]);
+
+    const result = collectClientReferenceChunks(bundle, modules, entry, undefined, carriers)!;
+    const cssOf = (key: string) => result.modules[result.references[key]!]!.css;
+    // Each carrier's row links them ahead of its own, in the carriers' order.
+    expect(cssOf("aaa")).toEqual(["shared.css", "side.css", "group.css"]);
+    expect(cssOf("bbb")).toEqual(cssOf("aaa"));
+    expect(cssOf("ccc")).toEqual(["shared.css", "side.css", "other.css"]);
+    // The references without rendered exports keep their own.
+    expect(cssOf("side")).toEqual(["shared.css", "side.css"]);
+    expect(cssOf("plain")).toEqual([]);
+  });
+
   it("honors build.modulePreload", () => {
     const entry = chunk("entry.js", { imports: ["framework.js"] });
     const host = {

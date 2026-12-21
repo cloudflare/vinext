@@ -2553,8 +2553,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let rscActionOwnerRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
   let rscActionOwnerSharedRoots: string[] = [];
   let clientReferenceRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
-  // The client build's client reference modules, with the keys each registers.
+  // The client build's client reference modules, with the keys each registers,
+  // and the references that link the stylesheets of those without exports.
   let clientReferenceModules: ReadonlyMap<string, readonly string[]> | null = null;
+  let clientReferenceStylesheetCarriers: ReadonlyMap<string, readonly string[]> | null = null;
   let clientReferenceAlwaysRenderedFiles: string[] = [];
   let clientReferenceRoutelessFiles: string[] = [];
   // App routes whose fonts the route font manifest scopes, in dev and build,
@@ -7380,6 +7382,7 @@ export const loadServerActionClient = ${
               clientReferenceModules,
               appBrowserEntry?.type === "chunk" ? appBrowserEntry : undefined,
               this.environment.config.build.modulePreload,
+              clientReferenceStylesheetCarriers ?? undefined,
             );
             const sources = collectClientReferenceSources(
               bundle,
@@ -10917,8 +10920,9 @@ export const loadServerActionClient = ${
     plugins.push(createRscReferenceValidationNormalizerPlugin());
     plugins.push(
       createRscClientReferenceLoadersPlugin({
-        onClientReferenceModules(modules) {
+        onClientReferenceModules(modules, stylesheetCarriers) {
           clientReferenceModules = modules;
+          clientReferenceStylesheetCarriers = stylesheetCarriers;
         },
         routes: {
           canonicalizeModuleId: canonicalize,

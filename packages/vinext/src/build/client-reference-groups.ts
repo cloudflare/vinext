@@ -905,8 +905,9 @@ export type ClientReferenceGroup = {
  * server component imports only for its side effects, is one no Flight row can
  * name. Next.js' Turbopack build never evaluates it in the browser, so it keeps
  * its own lazy chunk, which nothing loads, rather than run whenever its group
- * loads. Its stylesheets still link with the route's (see
- * server/app-streamed-client-references.ts).
+ * loads. Its stylesheets still link with the route's document (see
+ * server/app-streamed-client-references.ts), and with the Flight rows of the
+ * references that share its signature (see build/client-reference-chunks.ts).
  */
 export function planClientReferenceGroups(options: {
   referenceIds: ReadonlySet<string>;

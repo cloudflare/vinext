@@ -298,9 +298,15 @@ export function createRscClientReferenceLoadersPlugin(
     grouping?: RscClientReferenceGroupingOptions;
     /**
      * Receives the client build's client reference modules: each resolved
-     * module id with the keys of the references it registers.
+     * module id with the keys of the references it registers. Also receives
+     * the keys of references without rendered exports, each with the keys of
+     * the references whose chunks link its stylesheets too (see
+     * build/client-reference-chunks.ts).
      */
-    onClientReferenceModules?: (modules: ReadonlyMap<string, readonly string[]>) => void;
+    onClientReferenceModules?: (
+      modules: ReadonlyMap<string, readonly string[]>,
+      stylesheetCarriers: ReadonlyMap<string, readonly string[]>,
+    ) => void;
   } = {},
 ): Plugin {
   const { routes: routeOptions } = options;
@@ -359,7 +365,7 @@ export function createRscClientReferenceLoadersPlugin(
       }
       if (this.environment.name === "client") {
         referenceModules.clear();
-        options.onClientReferenceModules?.(new Map());
+        options.onClientReferenceModules?.(new Map(), new Map());
       }
     },
     buildEnd(error) {
@@ -613,6 +619,24 @@ export function createRscClientReferenceLoadersPlugin(
           }
         }
 
+        // Route groups leave out references without rendered exports, so their
+        // code never runs, but their stylesheets still load with the
+        // references they would have joined: those reached by the same routes.
+        const stylesheetCarriers = new Map<string, string[]>();
+        if (grouping && groupingEnabled && isClientBuild && exportless.size > 0) {
+          const carriersBySignature = new Map<string, string[]>();
+          for (const [referenceId, signature] of routeSignatures) {
+            if (!referenceIds.has(referenceId) || exportless.has(referenceId)) continue;
+            let carriers = carriersBySignature.get(signature);
+            if (!carriers) carriersBySignature.set(signature, (carriers = []));
+            carriers.push(referenceKeys.get(referenceId)!);
+          }
+          for (const [referenceId, signature] of routeSignatures) {
+            const carriers = exportless.has(referenceId) && carriersBySignature.get(signature);
+            if (carriers) stylesheetCarriers.set(referenceKeys.get(referenceId)!, carriers);
+          }
+        }
+
         if (isClientBuild) {
           // With vinext's own chunk groups, references whose modules are in
           // chunks every page loads, such as vinext's own client components,
@@ -649,7 +673,7 @@ export function createRscClientReferenceLoadersPlugin(
             id: CLIENT_REFERENCE_CHUNKS_ID,
             preserveSignature: "strict",
           });
-          options.onClientReferenceModules?.(moduleKeys);
+          options.onClientReferenceModules?.(moduleKeys, stylesheetCarriers);
           return {
             code: generateBrowserClientReferencesModule(loaderPath, eager.length > 0),
             map: null,
