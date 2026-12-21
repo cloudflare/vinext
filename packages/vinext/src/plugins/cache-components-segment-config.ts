@@ -1,3 +1,4 @@
+import path from "pathslash";
 import { escapeRegExp } from "../utils/regex.js";
 import { getAstName, parseProgram, scriptParserLanguage } from "./ast-utils.js";
 
@@ -138,6 +139,28 @@ function findIncompatibleSegmentConfigExports(
   }
 
   return [...found];
+}
+
+/**
+ * The path a route segment config error names its module by. Like both Next.js
+ * bundlers, that is the `./`-prefixed path relative to the project directory
+ * (`./app/blog/route.ts`). A vinext `appDir` option may point outside the root,
+ * where Next.js has no equivalent: there the relative path would climb out of
+ * the root (`../routes/app/page.tsx`), or, on Windows across drives, not be
+ * relative at all (`D:/routes/app/page.tsx`), so the module's canonical
+ * absolute path is named instead. `pathImpl` is the platform's `pathslash`, and
+ * is a parameter only so both platforms can be tested.
+ */
+export function segmentConfigErrorModulePath(
+  canonicalRoot: string,
+  canonicalModulePath: string,
+  pathImpl: Pick<typeof path, "relative" | "isAbsolute"> = path,
+): string {
+  const relative = pathImpl.relative(canonicalRoot, canonicalModulePath);
+  if (pathImpl.isAbsolute(relative) || relative === ".." || relative.startsWith("../")) {
+    return canonicalModulePath;
+  }
+  return `./${relative}`;
 }
 
 /**

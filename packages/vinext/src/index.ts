@@ -321,6 +321,7 @@ import {
   isScriptEntry,
   SEGMENT_CONFIG_CANDIDATE_RE,
   SEGMENT_CONFIG_SOURCE_CANDIDATE_RE,
+  segmentConfigErrorModulePath,
   type SegmentConfigCheckMode,
   validateCacheComponentsCompiledEntry,
   validateCacheComponentsSourceEntry,
@@ -2785,11 +2786,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
-  // Next.js names an App Router entry in a build or dev error by its
-  // `./`-prefixed path relative to the project directory (`./app/route.ts`).
-  // Only called for entries under the app directory, which is inside the root.
+  // The path a route segment config error names an App Router entry by:
+  // `./app/route.ts`, as in Next.js, or the absolute path for an `appDir`
+  // outside the root.
   const projectRelativeModulePath = (modulePath: string): string =>
-    `./${path.relative(canonicalRoot, canonicalizePageTransformPath(modulePath))}`;
+    segmentConfigErrorModulePath(canonicalRoot, canonicalizePageTransformPath(modulePath));
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
