@@ -55,12 +55,12 @@ test("refreshes the page's slots at the URL of a shallow history write", async (
   await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=new`);
 });
 
-// A refresh at /two leaves the /three entry stale, so going back to it
-// refetches its retained slot from the URL that entry kept it from, and that
-// render fills only the slot: the entry's own page stays in children.
-test("refetches a retained slot on a cache-miss traversal without replacing the page", async ({
-  page,
-}) => {
+// A refresh at /two leaves the /three entry stale. Going back to it shows the
+// retained slot as it was rendered at the URL that entry kept it from, and the
+// entry's own page stays in children. Next.js shows the slot's render from the
+// refresh, read from its BFCache; vinext refetches it from that URL, so this
+// asserts only what both show.
+test("keeps a retained slot's URL and the page on a cache-miss traversal", async ({ page }) => {
   await page.goto(`${BASE}${PREFIX}/one?value=first`);
   await waitForAppRouterHydration(page);
   const originalRender = await page.locator("#retained-render").textContent();
@@ -75,11 +75,9 @@ test("refetches a retained slot on a cache-miss traversal without replacing the 
   }
   await page.locator("#refresh-button").click();
   await expect(page.locator("#retained-render")).not.toHaveText(originalRender!);
-  const refreshedRender = await page.locator("#retained-render").textContent();
 
   await page.goBack();
   await expect(page).toHaveURL(`${BASE}${PREFIX}/three?value=third`);
-  await expect(page.locator("#retained-render")).not.toHaveText(refreshedRender!);
   await expect(page.locator("#retained-render")).not.toHaveText(originalRender!);
   await expect(page.locator("#retained-value")).toHaveText("first");
   await expect(page.locator("#active-page")).toHaveText("three");
