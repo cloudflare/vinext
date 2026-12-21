@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import path from "node:path";
 import os from "node:os";
 import { createIsolatedFixture, removeIsolatedFixture, testCacheDir } from "./helpers.js";
@@ -565,24 +565,60 @@ describe("PostCSS config requiring a local CommonJS plugin under type: module", 
     }
   });
 
-  it("doesn't load the PostCSS config when lightningcss is the CSS transformer", async () => {
+  it.each([
+    ["the user's css.transformer", { css: { transformer: "lightningcss" as const } }, []],
+    [
+      "a later plugin's css.transformer",
+      {},
+      [{ name: "later", config: () => ({ css: { transformer: "lightningcss" as const } }) }],
+    ],
+  ])(
+    "doesn't load the PostCSS config when lightningcss is the CSS transformer (%s)",
+    async (_name, userConfig, laterPlugins) => {
+      const { createServer } = await import("vite");
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const dir = await createIsolatedFixture(FIXTURE, "vinext-postcss-lightningcss-");
+      const lightningServer = await createServer({
+        root: dir,
+        cacheDir: testCacheDir(dir),
+        configFile: false,
+        logLevel: "silent",
+        ...userConfig,
+        server: { port: 0, ws: false },
+        plugins: [vinext({ appDir: dir }), ...laterPlugins],
+      });
+      try {
+        // Vite never uses PostCSS then, so vinext hands it no config.
+        expect(lightningServer.config.css.transformer).toBe("lightningcss");
+        expect(lightningServer.config.css.postcss).toBeUndefined();
+      } finally {
+        await lightningServer.close();
+        await removeIsolatedFixture(dir);
+      }
+    },
+    60_000,
+  );
+
+  it("leaves an inline css.postcss object a later plugin sets alone", async () => {
     const { createServer } = await import("vite");
     const vinext = (await import("../packages/vinext/src/index.js")).default;
-    const dir = await createIsolatedFixture(FIXTURE, "vinext-postcss-lightningcss-");
-    const lightningServer = await createServer({
+    const dir = await createIsolatedFixture(FIXTURE, "vinext-postcss-later-inline-");
+    const inlineServer = await createServer({
       root: dir,
       cacheDir: testCacheDir(dir),
       configFile: false,
       logLevel: "silent",
-      css: { transformer: "lightningcss" },
       server: { port: 0, ws: false },
-      plugins: [vinext({ appDir: dir })],
+      plugins: [
+        vinext({ appDir: dir }),
+        { name: "later", config: () => ({ css: { postcss: { plugins: [] } } }) },
+      ],
     });
     try {
-      // Vite never uses PostCSS then, so vinext hands it no config.
-      expect(lightningServer.config.css.postcss).toBeUndefined();
+      // Vite uses the inline config as it is, so vinext adds nothing to it.
+      expect(inlineServer.config.css.postcss).toEqual({ plugins: [] });
     } finally {
-      await lightningServer.close();
+      await inlineServer.close();
       await removeIsolatedFixture(dir);
     }
   }, 60_000);
@@ -604,6 +640,66 @@ describe("PostCSS config requiring a local CommonJS plugin under type: module", 
     expect(
       await resolvePostcssStringPlugins(FIXTURE, path.join(FIXTURE, "postcssrc-priority")),
     ).toBeUndefined();
+  });
+
+  it("searches from the working directory when css.postcss is an empty string", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    // postcss-load-config resolves an empty search path to the working
+    // directory: Vite loads the config there, not the project root's
+    // .postcssrc.json.
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(FIXTURE);
+    try {
+      const result = await resolvePostcssStringPlugins(
+        path.join(FIXTURE, "postcssrc-priority"),
+        "",
+      );
+      expect(result?.plugins).toHaveLength(1);
+      expect(result!.plugins[0]).toHaveProperty("postcss", true);
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it("processes a config only the fallback loads with each run's context", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const dir = path.join(FIXTURE, "function-config");
+    try {
+      vi.stubEnv("NODE_ENV", "development");
+      const dev = await resolvePostcssStringPlugins(dir);
+      vi.stubEnv("NODE_ENV", "production");
+      const prod = await resolvePostcssStringPlugins(dir);
+      expect(dev).toMatchObject({ env: "development", plugins: [expect.any(Function)] });
+      // The config is in Node's require cache now: it still goes to Vite
+      // processed, with this run's env.
+      expect(prod).toMatchObject({ env: "production", plugins: [expect.any(Function)] });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("reads a fixed config again after the fallback failed to process it", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const dir = await createIsolatedFixture(FIXTURE, "vinext-postcss-retry-");
+    const configPath = path.join(dir, "missing-plugin", "postcss.config.cjs");
+    try {
+      await expect(resolvePostcssStringPlugins(path.dirname(configPath))).rejects.toThrow(
+        "Cannot find module './does-not-exist.js'",
+      );
+      const fsp = await import("node:fs/promises");
+      const config = await fsp.readFile(configPath, "utf8");
+      await fsp.writeFile(
+        configPath,
+        config.replace("./does-not-exist.js", "../postcss-plugin.js"),
+      );
+      const result = await resolvePostcssStringPlugins(path.dirname(configPath));
+      expect(result?.plugins).toHaveLength(1);
+      expect(result!.plugins[0]).toHaveProperty("postcss", true);
+    } finally {
+      await removeIsolatedFixture(dir);
+    }
   });
 
   it("reports an error the config throws when only the fallback can evaluate it", async () => {

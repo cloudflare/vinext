@@ -3400,6 +3400,41 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const plugins: PluginOption[] = [
     buildLifecyclePlugins[0],
     {
+      // Resolve PostCSS string plugin names that Vite can't handle.
+      // Next.js projects commonly use array-form plugins like
+      // `plugins: ["@tailwindcss/postcss"]` which postcss-load-config
+      // doesn't resolve (only object-form keys are resolved). We detect
+      // this and resolve the strings to actual plugin functions, then
+      // inject via css.postcss so Vite uses the resolved plugins. The same
+      // goes for configs only vinext's CommonJS fallback can load (a
+      // CommonJS file that "type": "module" makes Node load as ESM).
+      //
+      // Vite decides from the final merged config whether it loads the
+      // PostCSS config and from where, so this runs after every other config
+      // hook: it skips an inline css.postcss object, searches from a string
+      // css.postcss, and skips lightningcss as the CSS transformer
+      // (vinext's `experimental.useLightningcss`, the user's or another
+      // plugin's), since Vite never loads the PostCSS config then.
+      name: "vinext:postcss-config",
+      enforce: "post",
+      config: {
+        order: "post",
+        async handler(config) {
+          if (config.css?.transformer === "lightningcss") return;
+          const userPostcss = config.css?.postcss;
+          // Like Vite, any string is a search path, even an empty one.
+          const searchPath = typeof userPostcss === "string" ? userPostcss : undefined;
+          if (userPostcss != null && searchPath === undefined) return;
+          // oxlint-disable-next-line typescript/no-explicit-any
+          const postcssOverride: { plugins: any[] } | undefined = await resolvePostcssStringPlugins(
+            root,
+            searchPath,
+          );
+          return postcssOverride ? { css: { postcss: postcssOverride } } : undefined;
+        },
+      },
+    },
+    {
       // The main config hook runs early (enforce: "pre") and derives the
       // default output directories from the `build.outDir` it sees then. A
       // later plugin may still set `build.outDir`, so move the defaults to
@@ -4633,27 +4668,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             (p.name === "nitro" || p.name.startsWith("nitro:")),
         );
 
-        // Resolve PostCSS string plugin names that Vite can't handle.
-        // Next.js projects commonly use array-form plugins like
-        // `plugins: ["@tailwindcss/postcss"]` which postcss-load-config
-        // doesn't resolve (only object-form keys are resolved). We detect
-        // this and resolve the strings to actual plugin functions, then
-        // inject via css.postcss so Vite uses the resolved plugins. The same
-        // goes for configs only vinext's CommonJS fallback can load (a
-        // CommonJS file that "type": "module" makes Node load as ESM).
-        // Only do this if the user hasn't already set css.postcss inline. A
-        // string css.postcss is where Vite searches for the config file. Like
-        // Vite, skip it when lightningcss is the CSS transformer: Vite never
-        // loads the PostCSS config then.
-        // oxlint-disable-next-line typescript/no-explicit-any
-        let postcssOverride: { plugins: any[] } | undefined;
-        const userPostcss = config.css?.postcss;
-        const usesLightningcss =
-          nextConfig.useLightningcss || config.css?.transformer === "lightningcss";
-        if (!usesLightningcss && (!userPostcss || typeof userPostcss === "string")) {
-          postcssOverride = await resolvePostcssStringPlugins(root, userPostcss || undefined);
-        }
-
         // Translate `sassOptions` from next.config into Vite's
         // `css.preprocessorOptions.scss` / `.sass` shape so SCSS variables
         // defined via `additionalData` / `prependData`, partials resolved
@@ -5200,7 +5214,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                   },
                 }
               : {}),
-            ...(postcssOverride ? { postcss: postcssOverride } : {}),
             preprocessorOptions: (() => {
               // Tilde importer: strip the leading ~ and resolve the rest
               // either from node_modules (~pkg/...) or project root (~/).
