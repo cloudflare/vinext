@@ -488,15 +488,19 @@ function evaluate(schema: Schema, value: unknown, configPath: ConfigPath): Resul
       );
     case "union": {
       // ZodUnion: the first valid option wins, else the first dirty one with
-      // its issues. When every option fails, zod reports `invalid_union`, a
-      // type issue this check doesn't port.
+      // its issues. When every option fails, zod reports `invalid_union` with
+      // each option's issues as `unionErrors`, which normalizeZodErrors
+      // flattens in order: their unrecognized keys are printed too, while the
+      // type issues aren't ported.
       let dirty: Result | undefined;
+      const results: Result[] = [];
       for (const option of schema.options) {
         const result = evaluate(option, value, configPath);
         if (result.status === "valid") return result;
         if (result.status === "dirty") dirty ??= result;
+        results.push(result);
       }
-      return dirty ?? ABORTED;
+      return dirty ?? { status: "aborted", issues: results.flatMap((result) => result.issues) };
     }
     case "strictObject": {
       if (!isZodObject(value)) return ABORTED;

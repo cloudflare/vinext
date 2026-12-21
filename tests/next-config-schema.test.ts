@@ -238,20 +238,36 @@ describe("formatUnrecognizedNextConfigKeysWarning", () => {
     );
   });
 
-  it("names nothing for a union no option of which parses", () => {
-    // zod reports `invalid_union`, a type issue this check doesn't port.
+  it("names the unrecognized keys of every option of a union none of which parses", () => {
+    // zod reports `invalid_union`, whose unionErrors normalizeZodErrors
+    // flattens in option order: their type issues aren't ported, their
+    // unrecognized keys are printed.
     expect(
       formatUnrecognizedNextConfigKeysWarning(
         {
           experimental: {
-            cssChunking: { type: "nope", typo: true },
-            turbopackGc: { minProgressMs: "1", typo: true },
+            imgOptSafeMode: { nextImage: "wrong", typo1: true },
+            cssChunking: { type: "nope", typo2: true },
+            turbopackGc: "fast",
           },
-          turbopack: { rules: { "*.svg": { condition: { path: 1, typo: true } } } },
+          turbopack: { rules: { "*.svg": { condition: { path: 1, typo3: true } } } },
         },
         "next.config.js",
       ),
-    ).toBeNull();
+    ).toBe(
+      expectedWarning([
+        `Unrecognized key(s) in object: 'typo1' at "experimental.imgOptSafeMode"`,
+        // One for each of cssChunking's three object options.
+        `Unrecognized key(s) in object: 'typo2' at "experimental.cssChunking"`,
+        `Unrecognized key(s) in object: 'typo2' at "experimental.cssChunking"`,
+        `Unrecognized key(s) in object: 'typo2' at "experimental.cssChunking"`,
+        // The `all`, `any` and `not` options don't know `path` either.
+        `Unrecognized key(s) in object: 'path', 'typo3' at "turbopack.rules.*.svg.condition"`,
+        `Unrecognized key(s) in object: 'path', 'typo3' at "turbopack.rules.*.svg.condition"`,
+        `Unrecognized key(s) in object: 'path', 'typo3' at "turbopack.rules.*.svg.condition"`,
+        `Unrecognized key(s) in object: 'typo3' at "turbopack.rules.*.svg.condition"`,
+      ]),
+    );
   });
 
   it("counts inherited enumerable keys, as zod's for...in does", () => {
