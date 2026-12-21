@@ -62,8 +62,10 @@ const BABEL_CONFIG_FILES = [
 const BABEL_SOURCE_RE = /^[^?#]*\.(?:[cm]?[jt]s|[jt]sx)(?:[?#]|$)/;
 
 // `?raw`, `?url` and worker imports load as wrappers Vite generates: leave
-// them to Vite, as vite:json does.
-const SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|raw|url)\b/;
+// them to Vite. Only the bare flags, as vite:asset (`rawRE`, `urlRE`) and
+// vite:worker (`workerOrSharedWorkerRE`) match them: `?raw=false` loads the
+// module itself.
+const SPECIAL_QUERY_RE = /[?&](?:worker|sharedworker|raw|url)(?:&|$)/;
 
 // get-config.ts: the config files Next's loader can read, and how. `.cjs` is
 // read too, since `vinext init` renames a CommonJS `.js` config to it when it
@@ -364,7 +366,7 @@ export function createBabelConfigPlugin(
       throw new Error(
         `[vinext] Found a Babel config at ${path.basename(found)}, but @babel/core is not installed.\n` +
           `Next.js runs this config over your app's files. To do the same, run: ` +
-          `${detectPackageManager(root)} "@babel/core@^7.11.0"\n` +
+          `${detectPackageManager(root)} "@babel/core@^7.22.0"\n` +
           "To build without it, set `experimental.turbopackUseBuiltinBabel: false` in your next.config.",
       );
     }

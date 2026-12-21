@@ -1653,7 +1653,7 @@ export function checkConventions(root: string): CheckItem[] {
       name: `Babel config (${path.basename(babelConfigFile)})`,
       status: "supported",
       detail:
-        "runs over your app's own files before Vite's transforms, as with Turbopack; install @babel/core 7 (@babel/core@^7.11.0), or set experimental.turbopackUseBuiltinBabel: false to ignore it",
+        "runs over your app's own files before Vite's transforms, as with Turbopack; install @babel/core 7 (@babel/core@^7.22.0), or set experimental.turbopackUseBuiltinBabel: false to ignore it",
     });
   }
 

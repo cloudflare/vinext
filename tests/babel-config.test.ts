@@ -289,6 +289,13 @@ describe("project Babel config", () => {
       // ...but ?raw stays the file's own text.
       const raw = await client.transformRequest("/src/target.js?raw");
       expect(raw?.code).toContain("__BABEL_TARGET__");
+      // Only the bare flags are special, as Vite's asset and worker plugins
+      // read them: `?raw=false` and `?worker=1` load the module itself.
+      for (const query of ["?raw=false", "?url=1", "?worker=1"]) {
+        expect((await client.transformRequest(`/src/target.js${query}`))?.code).toContain(
+          'const target = "web"',
+        );
+      }
       // A query value ending in a script extension doesn't make a stylesheet a
       // script: the extension is the pathname's, before the query.
       const css = await client.transformRequest("/src/style.css?tag=.js");
@@ -689,7 +696,7 @@ describe("project Babel config", () => {
     });
     const configResolved = plugin.configResolved as (config: ResolvedConfig) => void;
     expect(() => configResolved({ root: FIXTURE } as ResolvedConfig)).toThrow(
-      /Found a Babel config at \.babelrc, but @babel\/core is not installed\.[\s\S]*add -D "@babel\/core@\^7\.11\.0"[\s\S]*experimental\.turbopackUseBuiltinBabel: false/,
+      /Found a Babel config at \.babelrc, but @babel\/core is not installed\.[\s\S]*add -D "@babel\/core@\^7\.22\.0"[\s\S]*experimental\.turbopackUseBuiltinBabel: false/,
     );
   });
 
