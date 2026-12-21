@@ -86,6 +86,7 @@ import {
 import {
   APP_PAGE_SEGMENT_KEY,
   resolveAppPageChildSegments,
+  resolveAppPageRouteStateKey,
   resolveAppPageSegmentStateKey,
   resolveAppPageTemplateStateKey,
   type AppPageSemanticSegment,
@@ -197,23 +198,33 @@ export type AppPageRouteWiringNestedSlot<TModule extends AppPageModule = AppPage
 };
 
 /**
- * A nested slot page's params: the enclosing branch's, plus its own read from
- * the URL below its owner when its pattern differs (e.g. a `[...slug]` page
- * for `specific`), as the slot's params are from `slotPatternParts`.
+ * A nested slot page's params: those above its owner (`ownerParams`), plus
+ * its own. Next.js's createComponentTree gives each segment its parent's
+ * params and its own, never those of a sibling branch. A page whose pattern
+ * differs from the URL below its owner (e.g. a `[...slug]` page for
+ * `specific`) reads its own from that URL, as the slot's are read from
+ * `slotPatternParts`; otherwise its folders bind the enclosing branch's.
  */
 function resolveNestedSlotParams(
   nestedSlot: Pick<AppPageRouteWiringNestedSlot, "ownerUrlParts" | "patternParts">,
-  params: AppPageParams,
+  nestedSegments: readonly string[],
+  ownerParams: AppPageParams,
+  branchParams: AppPageParams,
 ): AppPageParams {
-  if (!nestedSlot.patternParts || !nestedSlot.ownerUrlParts) return params;
+  if (!nestedSlot.patternParts || !nestedSlot.ownerUrlParts) {
+    return {
+      ...ownerParams,
+      ...resolveAppPageSegmentParams(nestedSegments, nestedSegments.length, branchParams),
+    };
+  }
   const urlParts = nestedSlot.ownerUrlParts.flatMap((part) => {
     if (!part.startsWith(":")) return [part];
     const isCatchAll = part.endsWith("+") || part.endsWith("*");
-    const value = params[isCatchAll ? part.slice(1, -1) : part.slice(1)];
+    const value = branchParams[isCatchAll ? part.slice(1, -1) : part.slice(1)];
     return Array.isArray(value) ? value : value === undefined ? [] : [value];
   });
   const matched = matchRoutePatternRaw(urlParts, nestedSlot.patternParts);
-  return matched ? { ...params, ...matched } : params;
+  return matched ? { ...ownerParams, ...matched } : ownerParams;
 }
 
 type NestedSlotLayoutProps = {
@@ -235,6 +246,9 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
   ownerTreePosition: number;
   /** Segments from the enclosing slot's root down to the owning layout's folder. */
   ownerSegments: readonly string[];
+  /** Segments from the enclosing slot's root down to the enclosing branch's page. */
+  branchSegments: readonly string[];
+  /** The enclosing branch's params, including those below the owner. */
   params: AppPageParams;
   providerId: string;
   makeThenableParams: MakeThenableParams;
@@ -246,20 +260,36 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
   searchParams: unknown;
 }): NestedSlotLayoutProps | null {
   const result: NestedSlotLayoutProps = { props: {}, segmentMap: {} };
+  // Only the params above the owner reach its slots: those the enclosing
+  // branch binds below it belong to the owner's `children`.
+  const ownerParams = resolveAppPageBranchParams(
+    input.branchSegments,
+    input.ownerSegments.length,
+    input.params,
+  );
   for (const nestedSlot of input.nestedSlots ?? []) {
     if (nestedSlot.ownerTreePosition !== input.ownerTreePosition) continue;
     const pageComponent = getDefaultExport(nestedSlot.page);
     const component = pageComponent ?? getDefaultExport(nestedSlot.default);
     if (!component) continue;
-    const params = pageComponent ? resolveNestedSlotParams(nestedSlot, input.params) : input.params;
+    const nestedSegments = pageComponent ? (nestedSlot.routeSegments ?? []) : [];
+    const params = pageComponent
+      ? resolveNestedSlotParams(nestedSlot, nestedSegments, ownerParams, input.params)
+      : ownerParams;
     const pageProps: Record<string, unknown> = {
       params: input.makeThenableParams(params),
     };
     if (input.searchParams !== undefined) pageProps.searchParams = input.searchParams;
-    const nestedSegments = pageComponent ? (nestedSlot.routeSegments ?? []) : [];
     const providerId = `${input.providerId}@${nestedSlot.name}`;
     const branchSegments = [...input.ownerSegments, ...nestedSegments];
-    let element = input.renderPage(component, pageProps);
+    // Each page and layout is keyed by the segments above it, so a changed
+    // dynamic segment remounts what sits below it and keeps what is above, as
+    // Next.js's router caches each segment under its own key.
+    let element: ReactNode = (
+      <Fragment key={resolveAppPageRouteStateKey(nestedSegments, params)}>
+        {input.renderPage(component, pageProps)}
+      </Fragment>
+    );
     // A default renders inside the slot's root layout only when one of that
     // layout's own slots matches (see findNestedParallelSlots).
     const layouts = (nestedSlot.layouts ?? []).flatMap((layoutModule, index) => {
@@ -277,6 +307,7 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
         nestedSlots: nestedSlot.nestedSlots,
         ownerTreePosition: treePosition,
         ownerSegments: [...input.ownerSegments, ...nestedSegments.slice(0, treePosition)],
+        branchSegments,
         params,
         providerId: layoutProviderId,
       });
@@ -295,6 +326,7 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
       // slots' segments, with useSelectedLayoutSegment(s).
       element = (
         <LayoutSegmentProvider
+          key={resolveAppPageRouteStateKey(nestedSegments.slice(0, treePosition), params)}
           providerId={layoutProviderId}
           segmentMap={{
             children: resolveAppPageLayoutSegmentProviderSegments(
@@ -2261,6 +2293,7 @@ export function buildAppPageElements<
               nestedSlots: slot.nestedSlots,
               ownerTreePosition: treePosition,
               ownerSegments: (slotRouteSegments ?? []).slice(0, treePosition),
+              branchSegments: slotRouteSegments ?? [],
               params: slotParams,
               providerId: slotSegmentElementKey(slotId, treePosition),
               makeThenableParams: options.makeThenableParams,
