@@ -660,9 +660,9 @@ const __routeMatcher = __createAppRscRouteMatcher(__routes, ${JSON.stringify(bui
 const __metadataRouteMatchers = ${JSON.stringify(metadataRouteMatchers)};
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(pathname) { return __routeMatcher.matchRoute(pathname); }
-function matchRequestRoute(pathname) { return __routeMatcher.matchRequestRoute(pathname); }
-function matchRawRequestRoute(pathname) { return __routeMatcher.matchRawRequestRoute(pathname); }
+function matchRoute(pathname, excludedPatterns) { return __routeMatcher.matchRoute(pathname, excludedPatterns); }
+function matchRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRequestRoute(pathname, excludedPatterns); }
+function matchRawRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRawRequestRoute(pathname, excludedPatterns); }
 function hasInterceptionId(interceptionId) { return __routeMatcher.hasInterceptionId(interceptionId); }
 function __isMetadataPath(pathname) {
   const parts = pathname.split("/").filter(Boolean);
@@ -1489,16 +1489,16 @@ ${
 
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(url) {
-  return __routeMatcher.matchRoute(url);
+function matchRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRoute(url, excludedPatterns);
 }
 
-function matchRequestRoute(url) {
-  return __routeMatcher.matchRequestRoute(url);
+function matchRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRequestRoute(url, excludedPatterns);
 }
 
-function matchRawRequestRoute(url) {
-  return __routeMatcher.matchRawRequestRoute(url);
+function matchRawRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRawRequestRoute(url, excludedPatterns);
 }
 
 /**

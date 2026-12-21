@@ -894,10 +894,23 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
     interceptionId?: string | null,
     acceptsSourceWithoutSlot?: boolean,
   ) => AppRscRouteMatch<TRoute> | null;
-  matchRoute: (pathname: string) => AppRscRouteMatch<TRoute> | null;
-  matchRequestRoute?: (pathname: string) => AppRscRouteMatch<TRoute> | null;
+  /**
+   * `excludedPatterns` names routes that already rejected the request
+   * (dynamicParams = false), which matching skips.
+   */
+  matchRoute: (
+    pathname: string,
+    excludedPatterns?: ReadonlySet<string>,
+  ) => AppRscRouteMatch<TRoute> | null;
+  matchRequestRoute?: (
+    pathname: string,
+    excludedPatterns?: ReadonlySet<string>,
+  ) => AppRscRouteMatch<TRoute> | null;
   /** `matchRequestRoute` without its decoded static page substitution. */
-  matchRawRequestRoute?: (pathname: string) => AppRscRouteMatch<TRoute> | null;
+  matchRawRequestRoute?: (
+    pathname: string,
+    excludedPatterns?: ReadonlySet<string>,
+  ) => AppRscRouteMatch<TRoute> | null;
   /**
    * The Pages route `renderPagesFallback` renders for a raw route pathname,
    * matched without rendering it, or `"indeterminate"` when only rendering a
@@ -1278,12 +1291,30 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     isPrerenderNotFoundRequest(request) &&
     isPrerenderNotFoundPathname(pathname) &&
     isPrerenderNotFoundPathname(cleanPathname);
-  const matchCleanPathname = () =>
+  // Next.js skips a route it already tried, whatever the params: a
+  // dynamicParams = false route that rejected the request.
+  const rejectedRoutePatterns = new Set<string>();
+  // Matchers only see the routes to skip once a route has rejected the request.
+  const matchWithout = <TMatch extends AppRscRouteMatch<TRoute> | null>(
+    matcher: (pathname: string, excludedPatterns?: ReadonlySet<string>) => TMatch,
+    pathname: string,
+    excludedPatterns: ReadonlySet<string> = rejectedRoutePatterns,
+  ): TMatch =>
+    excludedPatterns.size > 0 ? matcher(pathname, excludedPatterns) : matcher(pathname);
+  const withoutRejectedRoute = <TMatch extends AppRscRouteMatch<TRoute> | null>(
+    routeMatch: TMatch,
+    excludedPatterns: ReadonlySet<string> = rejectedRoutePatterns,
+  ): TMatch | null =>
+    routeMatch !== null && excludedPatterns.has(routeMatch.route.pattern) ? null : routeMatch;
+  const matchCleanPathname = (excludedPatterns: ReadonlySet<string> = rejectedRoutePatterns) =>
     isUnrewrittenPrerenderNotFound()
       ? null
-      : cleanPathnameIsRequestPathname && options.matchRequestRoute
-        ? options.matchRequestRoute(requestPathname)
-        : options.matchRoute(cleanPathname);
+      : withoutRejectedRoute(
+          cleanPathnameIsRequestPathname && options.matchRequestRoute
+            ? matchWithout(options.matchRequestRoute, requestPathname, excludedPatterns)
+            : matchWithout(options.matchRoute, cleanPathname, excludedPatterns),
+          excludedPatterns,
+        );
 
   if (
     interceptionIdHeader !== null &&
@@ -2608,7 +2639,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     routeMatch: TMatch,
   ): TMatch =>
     routeMatch !== null && usesRawRequestMatch()
-      ? ((options.matchRawRequestRoute!(requestPathname) as TMatch | null) ?? routeMatch)
+      ? (withoutRejectedRoute(
+          matchWithout(options.matchRawRequestRoute!, requestPathname) as TMatch | null,
+        ) ?? routeMatch)
       : routeMatch;
   const renderedPreActionMatch = renderedRouteMatch(preActionMatch);
   if (renderedPreActionMatch) {
@@ -3048,18 +3081,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     return dynamicPagesFallbackResponse;
   }
 
-  // Next.js rejects a dynamicParams = false miss while routing and resumes with
-  // the fallback rewrites after the one that reached the rejected route, so a
-  // later one can still claim the URL. vinext finds the miss where the
-  // dispatch checks the params, after the cache answers what it can, and
-  // resumes routing from there.
-  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/lib/router-server.ts
+  // Next.js rejects a dynamicParams = false miss while routing and resumes
+  // without the rejected route: the next dynamic route that matches the same
+  // pathname, then the fallback rewrites after the one that reached the
+  // rejected route, so a later one can still claim the URL. vinext finds the
+  // miss where the dispatch checks the params, after the cache answers what it
+  // can, and resumes routing from there.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-server.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
   let nextFallbackRewriteIndex = 0;
-  // Next.js skips a route it already tried, whatever the params.
-  const rejectedRoutes = new Set<TRoute>();
   let shouldResumeRoutingAfterMiss = false;
   const canResumeRoutingAfterMiss = (): boolean =>
-    nextFallbackRewriteIndex < options.configRewrites.fallback.length;
+    nextFallbackRewriteIndex < options.configRewrites.fallback.length ||
+    (match !== null &&
+      matchCleanPathname(new Set([...rejectedRoutePatterns, match.route.pattern])) !== null);
   const resumeRoutingAfterMiss = (): boolean => {
     if (!canResumeRoutingAfterMiss()) return false;
     shouldResumeRoutingAfterMiss = true;
@@ -3070,6 +3105,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   let interceptionResponseUncacheableBeforeMatch = interceptionResponseUncacheable;
 
   const finishRouting = async (): Promise<Response> => {
+    if (!match && rejectedRoutePatterns.size > 0) {
+      // The next dynamic route that matches the pathname the rejected route
+      // matched, before any fallback rewrite.
+      match = matchCleanPathname();
+    }
     if (!match) {
       for (
         let rewriteIndex = nextFallbackRewriteIndex;
@@ -3122,7 +3162,6 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         const rewrittenPublicFileResponse = servePublicFileIfMatched();
         if (rewrittenPublicFileResponse) return rewrittenPublicFileResponse;
         match = matchCleanPathname();
-        if (match && rejectedRoutes.has(match.route)) match = null;
         const rewrittenStaticPagesResponse = await renderPagesForMatchKind("static");
         if (rewrittenStaticPagesResponse) {
           options.clearRequestContext();
@@ -3375,7 +3414,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       (!isInterceptionMatch || requestPathnameDiffersFromCachePath) &&
       options.matchRequestRoute
     ) {
-      const cachePathMatch = options.matchRoute(cleanPathname);
+      const cachePathMatch = matchWithout(options.matchRoute, cleanPathname);
       if (
         (requestPathnameDiffersFromCachePath && rawRequestPathnameIsObservable) ||
         !cachePathMatch ||
@@ -3410,24 +3449,27 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     const resolvedSearchParams = getResolvedSearchParams();
     const isRouteTreePrefetch = isRouteTreePrefetchRequest(request) && !route.routeHandler;
     // Next.js rejects a dynamicParams = false miss while routing, outside draft
-    // mode, so a fallback rewrite can claim the URL's route tree. Without one
-    // that could, vinext doesn't run the route's generators for each prefetched
-    // link: the tree holds only the route's segments, and the prefetch of its
-    // content gets the 404, where Next.js 404s the tree too.
+    // mode, so the next matching route or a fallback rewrite can claim the
+    // URL's route tree. Without one that could, vinext doesn't run the route's
+    // generators for each prefetched link: the tree holds only the route's
+    // segments, and the prefetch of its content gets the 404, where Next.js
+    // 404s the tree too.
     if (
       isRouteTreePrefetch &&
       !isFinalRouteMatch &&
-      canResumeRoutingAfterMiss() &&
+      route.isDynamic &&
       !isActiveDraftMode() &&
       options.isDynamicParamsMiss &&
+      canResumeRoutingAfterMiss() &&
       (await runStaticParamsCheckDetached(() =>
         options.isDynamicParamsMiss!(route, params, cleanPathname),
       ))
     ) {
       // The rejected match seeded its root params before routing finished.
       setRootParams(null);
-      // A fallback rewrite that claims the URL answers with its own route's
-      // tree; otherwise the URL gets the unmatched route's 404.
+      // The next matching route or a fallback rewrite that claims the URL
+      // answers with its own route's tree; otherwise the URL gets the unmatched
+      // route's 404.
       resumeRoutingAfterMiss();
       return new Response(null, { status: 404 });
     }
@@ -3719,7 +3761,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   };
 
   let response = await finishRouting();
-  // Each resume starts at a later fallback rewrite, so this ends.
+  // Each resume skips one more route or starts at a later fallback rewrite, so
+  // this ends.
   while (shouldResumeRoutingAfterMiss) {
     await response.body?.cancel();
     shouldResumeRoutingAfterMiss = false;
@@ -3734,7 +3777,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     setRootParams(null);
     bypassInterceptionContextCache = bypassInterceptionContextCacheBeforeMatch;
     setInterceptionResponseUncacheable(interceptionResponseUncacheableBeforeMatch);
-    if (match) rejectedRoutes.add(match.route);
+    if (match) rejectedRoutePatterns.add(match.route.pattern);
     match = null;
     response = await finishRouting();
   }
