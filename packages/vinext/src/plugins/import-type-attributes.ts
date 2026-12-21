@@ -23,9 +23,11 @@ const VIRTUAL_PREFIX = "\0vinext-import-type:";
 // by extension-based plugins (Vite's JSON plugin for `data.json` as text).
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const VIRTUAL_ID_RE = /^\u0000vinext-import-type:(.+):(text|bytes)$/;
-// Cheap, deliberately over-inclusive gate: a `type` key with a `"text"` or
-// `"bytes"` value. Only modules that match are parsed.
-const IMPORT_TYPE_PRESCAN = /\btype["']?\s*:\s*["'`](?:text|bytes)["'`]/;
+// Cheap gate, so only modules that match are parsed: a `with { ... }` clause
+// (or a dynamic import's `with: { ... }` option) holding `type: "text"` or
+// `type: "bytes"`. A bare `type: "text"` isn't enough: React DOM's server
+// renderers have such object literals, and parsing them costs build time.
+const IMPORT_TYPE_PRESCAN = /\bwith["']?\s*:?\s*\{[^}]*\btype["']?\s*:\s*["'`](?:text|bytes)["'`]/;
 
 /**
  * vinext:import-type-attributes — `with { type: "text" }` and

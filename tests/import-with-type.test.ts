@@ -211,6 +211,10 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       );
     });
 
+    it("leaves code without an import attribute alone", () => {
+      expect(transform(`export const node = { type: "text", value: "hi" };\n`, true)).toBeNull();
+    });
+
     it("always handles type: text imports", () => {
       const code = `import t from "./data.txt" with { type: "text" };\nexport default t;\n`;
       expect(transform(code, false)).toBe(
