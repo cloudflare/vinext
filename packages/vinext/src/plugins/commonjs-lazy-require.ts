@@ -1,13 +1,12 @@
 import type { ESTree } from "vite";
 import {
-  forEachAstChild,
   isIdentifierNamed,
   parseProgram,
   scriptParserLanguage,
   staticStringValue,
   unwrapExpression,
 } from "./ast-utils.js";
-import { isFunctionNode } from "./ast-scope.js";
+import { hasAstBinding, isFunctionNode, walkAstScopes } from "./ast-scope.js";
 import { mayContainRequireCall } from "./commonjs-syntax.js";
 
 // Placeholders are `__vn` and three base-36 digits: the length of `require`,
@@ -19,7 +18,8 @@ import { mayContainRequireCall } from "./commonjs-syntax.js";
 const PLACEHOLDER_PREFIX = "__vn";
 const PLACEHOLDER_COUNT = 36 ** 3;
 
-// A `require` callee, and for an optional call the offset of its `?.`.
+// A `require` callee, and for an optional call of the unbound `require` the
+// offset of its `?.`.
 type Callee = { start: number; end: number; optionalToken?: number };
 
 function parse(code: string, id: string): ESTree.Program | null {
@@ -97,19 +97,34 @@ export function functionScopedRequireCallees(code: string, id: string): Callee[]
   if (!program) return [];
 
   const callees: Callee[] = [];
-  function visit(node: ESTree.Node, inFunction: boolean): void {
-    const nested = inFunction || isFunctionNode(node);
-    if (nested && node.type === "CallExpression" && isLazyRequireCall(node)) {
+  // The ends of the functions around the node being visited, innermost last:
+  // the walk is pre-order, so a function ending before a node no longer
+  // encloses it.
+  const enclosingFunctionEnds: number[] = [];
+  walkAstScopes(program, (node, scope) => {
+    while (enclosingFunctionEnds.length > 0 && enclosingFunctionEnds.at(-1)! <= node.start) {
+      enclosingFunctionEnds.pop();
+    }
+    if (
+      enclosingFunctionEnds.length > 0 &&
+      node.type === "CallExpression" &&
+      isLazyRequireCall(node)
+    ) {
       const callee = unwrapExpression(node.callee)!;
       callees.push({
         start: callee.start,
         end: callee.end,
-        optionalToken: node.optional ? optionalCallToken(code, callee.end) : undefined,
+        // Only the bundler's `require` is always defined. A local binding
+        // (a parameter, a `createRequire` result) keeps its optional call,
+        // as webpack keeps it.
+        optionalToken:
+          node.optional && !hasAstBinding(scope, "require")
+            ? optionalCallToken(code, callee.end)
+            : undefined,
       });
     }
-    forEachAstChild(node, (child) => visit(child, nested));
-  }
-  visit(program, false);
+    if (isFunctionNode(node)) enclosingFunctionEnds.push(node.end);
+  });
   return callees.sort((a, b) => a.start - b.start);
 }
 
@@ -144,10 +159,11 @@ export function hideFunctionScopedRequires(
     hidden += code.slice(last, start) + placeholder.padEnd(end - start, "_");
     last = end;
     if (optionalToken !== undefined) {
-      // `require?.("x")` becomes `require  ("x")`: Rolldown keeps an optional
-      // call a runtime call, which fails without a global `require`, and
-      // bundles a plain one. In the bundle `require` is always defined, as
-      // `__webpack_require__` is in webpack's output of the optional call.
+      // An unbound `require?.("x")` becomes `require  ("x")`: Rolldown keeps
+      // an optional call a runtime call, which fails without a global
+      // `require`, and bundles a plain one. In the bundle `require` is always
+      // defined, as `__webpack_require__` is in webpack's output of the
+      // optional call. An optional call of a local `require` keeps its `?.`.
       hidden += code.slice(last, optionalToken) + "  ";
       last = optionalToken + 2;
     }

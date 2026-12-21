@@ -122,6 +122,40 @@ describe("hideFunctionScopedRequires", () => {
     );
   });
 
+  it("hides an optional call of a local require but keeps it optional", () => {
+    // webpack (Next.js 16.2.7) keeps `require?.("x")` when `require` is a
+    // parameter or a local: calling it with no function returns undefined.
+    const code = [
+      `function load(require) { return require?.("parameter"); }`,
+      `function local() { const require = get(); return () => require?.("local"); }`,
+      `function global() { return require?.("global"); }`,
+    ].join("\n");
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+
+    expect(hidden).not.toBeNull();
+    expect(hidden!.code).toHaveLength(code.length);
+    expect(hidden!.code).not.toMatch(/\brequire\??\.?\("/);
+    expect(hidden!.restore(hidden!.code)).toBe(
+      [
+        `function load(require) { return require?.("parameter"); }`,
+        `function local() { const require = get(); return () => require?.("local"); }`,
+        `function global() { return require  ("global"); }`,
+      ].join("\n"),
+    );
+  });
+
+  it("keeps optional calls when the module binds require at its top level", () => {
+    const code = [
+      `import { createRequire } from "node:module";`,
+      `const require = createRequire(import.meta.url);`,
+      `export function load() { return require?.("x"); }`,
+    ].join("\n");
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+
+    expect(hidden).not.toBeNull();
+    expect(hidden!.restore(hidden!.code)).toBe(code);
+  });
+
   it("picks a placeholder the module doesn't contain, and leaves its own text alone", () => {
     const code = `const __vn000 = "__vn001";\nfunction load() { return require("lazy"); }`;
     expect(requirePlaceholder(code)).toBe("__vn002");
