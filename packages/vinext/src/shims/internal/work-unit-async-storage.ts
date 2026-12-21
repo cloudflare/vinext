@@ -18,6 +18,13 @@ export type RequestStore = {
   readonly type: "request";
   /** Optional route identifier for error messages, resolved when read. */
   readonly route?: string | (() => string);
+  /**
+   * Set for a dev page render, like the `cacheSignal` Next.js puts on the
+   * request store of its staged dev render. Only such a render arms the
+   * `"use cache"` fill timeout: route handlers, Server Actions and the render
+   * after an action don't.
+   */
+  readonly cacheFillsCanTimeOut?: boolean;
 };
 
 export type PrerenderStore = {

@@ -66,6 +66,7 @@ import {
 } from "./app-page-execution.js";
 import { buildRscRedirectFlightStream } from "./app-rsc-redirect-flight.js";
 import { resolveAppPageMethodResponse } from "./app-page-method.js";
+import { runAsDevPageRender } from "./prerender-work-unit-setup.js";
 import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
   resolveAppPageInterceptSegmentConfig,
@@ -769,8 +770,13 @@ function hasNoManifestAdmissionState(routePattern: string): boolean {
 export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
-  const dispatch = () =>
+  const dispatchPage = () =>
     runWithFetchDedupe(async () => dispatchAppPageInner(await withResolvedIntercept(options)));
+  // Like Next.js, the render after a Server Action arms no `"use cache"` fill
+  // timeout in dev.
+  const dispatch = options.isProgressiveActionRender
+    ? dispatchPage
+    : () => runAsDevPageRender(dispatchPage);
   let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
     response = await dispatch();

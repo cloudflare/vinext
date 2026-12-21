@@ -158,7 +158,7 @@ import {
   resolveDevImageRedirect,
   type ImageConfig,
 } from "./image-optimization.js";
-import { runWithPrerenderWorkUnit } from "./prerender-work-unit-setup.js";
+import { runAsDevPageRender, runWithPrerenderWorkUnit } from "./prerender-work-unit-setup.js";
 import { buildPostMwRequestContext } from "./app-post-middleware-context.js";
 import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
@@ -3309,14 +3309,17 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         return withUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
       }
 
+      // Next.js renders an unmatched route's 404 as a page, with its dev fill timeout.
       const renderedNotFoundResponse = await traceAppPageRender("/404", "render", () =>
-        options.renderNotFound({
-          isRscRequest,
-          middlewareContext,
-          request,
-          route: null,
-          scriptNonce,
-        }),
+        runAsDevPageRender(() =>
+          options.renderNotFound({
+            isRscRequest,
+            middlewareContext,
+            request,
+            route: null,
+            scriptNonce,
+          }),
+        ),
       );
       if (renderedNotFoundResponse) {
         // The root layout can redirect() during this render.

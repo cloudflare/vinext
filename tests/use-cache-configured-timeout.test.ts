@@ -68,9 +68,43 @@ describe("use-cache-configured-timeout (dev)", () => {
         .map((value) => (value instanceof Error ? value.message : String(value)))
         .join("\n");
       expect(logged).toContain(expectedTimeoutErrorMessage("/above-dev-timeout"));
+      // Like Next.js's `createErrorAtCacheCallSite`, the stack starts at the
+      // cached function's caller, not at the runtime's lookup or fill.
+      const timeoutError = consoleError.mock.calls
+        .flat()
+        .find(
+          (value): value is Error =>
+            value instanceof Error &&
+            value.message.startsWith(expectedTimeoutErrorMessage("/above-dev-timeout")),
+        );
+      const firstFrame = timeoutError?.stack?.split("\n").find((line) => line.includes(" at "));
+      expect(firstFrame).toMatch(/at Cached \(.*above-dev-timeout\/page\.tsx:/);
     } finally {
       consoleError.mockRestore();
     }
+  }, 60_000);
+
+  // Next.js arms the dev timeout only for a page render's request store
+  // (`canCacheFillTimeOut` requires its `cacheSignal`), which route handlers,
+  // Server Actions and renders that bypass caches don't have.
+  it("doesn't time out a route handler's fill", async () => {
+    const response = await fetch(`${baseUrl}/api/above-dev-timeout`, {
+      method: "POST",
+      signal: AbortSignal.timeout(20_000),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ result: "cached" });
+  }, 60_000);
+
+  it("doesn't time out a page's fill when the request bypasses caches", async () => {
+    const response = await fetch(`${baseUrl}/above-dev-timeout`, {
+      headers: { "cache-control": "no-cache" },
+      signal: AbortSignal.timeout(20_000),
+    });
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(body).toContain('<p id="result">cached</p>');
+    expect(body).not.toContain("took too long");
   }, 60_000);
 });
 

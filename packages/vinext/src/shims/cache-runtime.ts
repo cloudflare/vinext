@@ -346,39 +346,43 @@ function startsInDevDynamicStage(): boolean {
 }
 
 /**
- * Whether a dev request's `"use cache"` call started in the Dynamic stage.
- * Like Next.js's `stageAtReadStart`, it is taken when the call starts, before
- * the key and lookup work the fill waits on: an `io()` that resolves while
- * that work runs doesn't exempt the fill.
+ * The fill timeout a `"use cache"` call can hit, decided when the call starts:
+ * the error it fails with, and where that error is recorded.
  */
-const devReadStartedInDynamicStageStorage = getOrCreateAls<boolean>(
-  "vinext.cacheRuntime.devReadStartedInDynamicStage",
-);
-
-function runWithDevReadStartStage<T>(fn: () => T): T {
-  if (!isDevelopment() || workUnitAsyncStorage.getStore()?.type !== "request") return fn();
-  return devReadStartedInDynamicStageStorage.run(startsInDevDynamicStage(), fn);
-}
-
-type UseCacheFillTimeout = {
-  promise: Promise<never>;
-  clear: () => void;
+type UseCacheFillTimeoutCall = {
+  error: UseCacheTimeoutError;
+  kind: "prerender" | "request";
+  record: (error: Error) => void;
+  /** Set once the call's fill arms it: a nested fill doesn't arm it again. */
+  armed: boolean;
 };
 
 /**
- * Arms the fill timeout where Next.js does (`canCacheFillTimeOut` in
- * use-cache-wrapper.ts): a fill started directly by a prerender, or by a dev
- * Cache Components request. A nested fill runs inside its parent's, whose
- * timer covers it. Production requests have none.
- *
- * Like Next.js, the error is created before the fill starts so its stack
- * leads to the cached function's caller, and recorded where user code that
- * catches it can't hide it: on the prerender, which then fails, or on the dev
- * request.
+ * The fill timeout of the `"use cache"` call whose lookup and fill run here.
+ * A nested call made inside its fill sees it armed, and arms none of its own:
+ * the parent's timer covers it.
  */
-function startUseCacheFillTimeout(
+const useCacheFillTimeoutStorage = getOrCreateAls<UseCacheFillTimeoutCall>(
+  "vinext.cacheRuntime.useCacheFillTimeout",
+);
+
+/**
+ * Decides, when a `"use cache"` function is called, whether its fill can time
+ * out, where Next.js does (`canCacheFillTimeOut` in use-cache-wrapper.ts): a
+ * call made directly by a prerender, or by a dev page render (the request store
+ * Next.js gives a `cacheSignal`). Production requests, route handlers, Server
+ * Actions and nested calls have none.
+ *
+ * Like Next.js's `createErrorAtCacheCallSite`, the error is created here, while
+ * the call is still on the synchronous stack, so its stack starts at the
+ * caller of the cached function, not at the lookup that later finds a miss.
+ * Like Next.js's `stageAtReadStart`, a dev call's stage is taken here too,
+ * before the key and lookup work the fill waits on: an `io()` that resolves
+ * while that work runs doesn't exempt the fill.
+ */
+function prepareUseCacheFillTimeout(
   caller: (...args: never[]) => unknown,
-): UseCacheFillTimeout | undefined {
+): UseCacheFillTimeoutCall | undefined {
   const workUnit = workUnitAsyncStorage.getStore();
   let kind: "prerender" | "request";
   let route: string | undefined;
@@ -397,10 +401,8 @@ function startUseCacheFillTimeout(
       break;
     }
     case "request": {
-      if (!isDevelopment()) return undefined;
-      if (devReadStartedInDynamicStageStorage.getStore() ?? startsInDevDynamicStage()) {
-        return undefined;
-      }
+      if (!isDevelopment() || workUnit.cacheFillsCanTimeOut !== true) return undefined;
+      if (startsInDevDynamicStage()) return undefined;
       kind = "request";
       route = typeof workUnit.route === "function" ? workUnit.route() : workUnit.route;
       const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
@@ -422,10 +424,49 @@ function startUseCacheFillTimeout(
       return undefined;
   }
 
-  const error = new UseCacheTimeoutError(route ?? "unknown route");
+  // Capturing the stack is the costly part of creating an error, and the one
+  // the constructor captures would be replaced at once: capture only the one
+  // that starts at the caller.
+  let error: UseCacheTimeoutError;
   if (typeof Error.captureStackTrace === "function") {
+    const stackTraceLimit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 0;
+    try {
+      error = new UseCacheTimeoutError(route ?? "unknown route");
+    } finally {
+      Error.stackTraceLimit = stackTraceLimit;
+    }
     Error.captureStackTrace(error, caller);
+  } else {
+    error = new UseCacheTimeoutError(route ?? "unknown route");
   }
+  return { error, kind, record, armed: false };
+}
+
+/** Runs a call's lookup and fill with the fill timeout decided at its start. */
+function runWithUseCacheFillTimeout<T>(
+  timeout: UseCacheFillTimeoutCall | undefined,
+  fn: () => T,
+): T {
+  return timeout ? useCacheFillTimeoutStorage.run(timeout, fn) : fn();
+}
+
+type UseCacheFillTimeout = {
+  promise: Promise<never>;
+  clear: () => void;
+};
+
+/**
+ * Arms the timer of the fill timeout its call decided on, when the call's fill
+ * starts. When it fires, the call's error is recorded where user code that
+ * catches it can't hide it (the prerender, which then fails, or the dev
+ * request), and the fill rejects with it.
+ */
+function startUseCacheFillTimeout(): UseCacheFillTimeout | undefined {
+  const timeout = useCacheFillTimeoutStorage.getStore();
+  if (!timeout || timeout.armed) return undefined;
+  timeout.armed = true;
+  const { error, kind, record } = timeout;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const promise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -1233,7 +1274,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
   const isDevPrivate = isDev && cacheVariant === "private";
   const devRegistrationKey = isDevPrivate ? `:dev-registration:${nextDevRegistrationId()}` : "";
 
-  const invoke = (args: TArgs, replay?: CacheFlightArguments): Promise<TResult> => {
+  const invoke = (
+    args: TArgs,
+    // The function the call came through, where the timeout error's stack starts.
+    caller: (...args: never[]) => unknown,
+    replay?: CacheFlightArguments,
+  ): Promise<TResult> => {
     if (cacheVariant === "private") {
       const parentCtx = cacheContextStorage.getStore();
       if (parentCtx && parentCtx.variant !== "private") {
@@ -1278,6 +1324,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         return new Promise<TResult>(() => {});
       }
     }
+
+    // Decided while the caller is still on the synchronous stack.
+    const fillTimeout = prepareUseCacheFillTimeout(caller);
 
     // The fill this call leads, once it registers one: whatever fails the call
     // before the fill settles must still settle it, or later requests for the
@@ -2042,7 +2091,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       return generation;
     };
-    return runWithDevReadStartStage(() =>
+    return runWithUseCacheFillTimeout(fillTimeout, () =>
       trackPprFallbackShellCacheTask(() => {
         const lookup = lookupAndFill();
         // A failed function has already failed the fill (only the first
@@ -2053,8 +2102,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     );
   };
 
-  const cachedFn = memoizeInCacheScope((...args: TArgs) => invoke(args));
-  replayableFunctions.set(cachedFn, (data) => invoke([] as unknown as TArgs, data));
+  // The caller's call to `cachedFn` reaches `invoke` synchronously, so a stack
+  // captured from `cachedFn` starts at the caller.
+  const cachedFn: (...args: TArgs) => Promise<TResult> = memoizeInCacheScope((...args: TArgs) =>
+    invoke(args, cachedFn),
+  );
+  const replayFn = (data: CacheFlightArguments) => invoke([] as unknown as TArgs, replayFn, data);
+  replayableFunctions.set(cachedFn, replayFn);
 
   // Preserve the original function's arity on the wrapper. The wrapper is
   // declared as `(...args)` (arity 0), which hides the original signature.
@@ -2365,8 +2419,7 @@ async function runCachedFunctionWithContext<
   let result: Awaited<ReturnType<T>>;
   let effectiveLife: CacheLifeConfig;
   let rejected = false;
-  // Read before the cache's own work unit replaces the caller's.
-  const fillTimeout = startUseCacheFillTimeout(runCachedFunctionWithContext);
+  const fillTimeout = startUseCacheFillTimeout();
   try {
     const execution = workUnitAsyncStorage.run({ type: workUnitType }, () =>
       cacheContextStorage.run(ctx, async () => {
