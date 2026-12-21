@@ -6773,6 +6773,35 @@ describe("next/cache shim", () => {
     setCacheHandler(new MemoryCacheHandler());
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-invalid-revalidate/app-invalid-revalidate.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-invalid-revalidate/app-invalid-revalidate.test.ts
+  // Next.js validates `revalidate` with validateRevalidate when the wrapper is
+  // created, naming the callback by its name or source.
+  it("unstable_cache rejects an invalid revalidate value when the wrapper is created", async () => {
+    const { unstable_cache } = await import("../packages/vinext/src/shims/cache.js");
+
+    async function getPosts() {
+      return [];
+    }
+    expect(() => unstable_cache(getPosts, [], { revalidate: "1" as unknown as number })).toThrow(
+      'Invalid revalidate value "1" on "unstable_cache getPosts", must be a non-negative number or false',
+    );
+    for (const [revalidate, shown] of [
+      [-1, "-1"],
+      [Number.NaN, "NaN"],
+      [null, "null"],
+    ] as const) {
+      expect(() =>
+        unstable_cache(async () => Date.now(), [], {
+          revalidate: revalidate as unknown as number,
+        }),
+      ).toThrow(`Invalid revalidate value "${shown}" on "unstable_cache async () => Date.now()"`);
+    }
+    for (const revalidate of [undefined, false, 0.5, 60, Infinity] as const) {
+      expect(() => unstable_cache(getPosts, [], { revalidate })).not.toThrow();
+    }
+  });
+
   // Next.js keys unstable_cache by `${cb.toString()}-${keyParts.join(",")}`,
   // so the callback identity survives explicit keyParts.
   // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts

@@ -32,6 +32,12 @@ export type FetchCacheState = {
   currentFetchRevalidate: number | null;
   currentForceDynamicFetchDefault: boolean;
   /**
+   * The App Router route the current work renders, as Next.js's work store
+   * names it (`/blog/[slug]`), for the errors a fetch reports. Null outside
+   * one.
+   */
+  currentFetchRoute: string | null;
+  /**
    * Pages Router preview/draft render. App Router draft state is read from the
    * headers context instead; Pages renders don't have one.
    */
@@ -67,6 +73,7 @@ function createFetchCacheState(): FetchCacheState {
     currentFetchCacheMode: null,
     currentFetchRevalidate: null,
     currentForceDynamicFetchDefault: false,
+    currentFetchRoute: null,
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
     uncachedFetchUrls: new Set<string>(),

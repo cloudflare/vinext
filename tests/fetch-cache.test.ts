@@ -48,6 +48,7 @@ const {
   setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
   setCurrentFetchDraftMode,
+  setCurrentFetchRoute,
   setCurrentFetchSoftTags,
   setRefreshStaleFetchesInForeground,
   runWithFetchDedupe,
@@ -73,8 +74,16 @@ beforeAll(() => {
     else process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
   }
 });
-const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
-  await import("../packages/vinext/src/shims/cache.js");
+const {
+  getCacheHandler,
+  revalidatePath,
+  revalidateTag,
+  MemoryCacheHandler,
+  setCacheHandler,
+  unstable_cache,
+} = await import("../packages/vinext/src/shims/cache.js");
+const { runInWorkStoreScope } =
+  await import("../packages/vinext/src/shims/internal/work-store-scope.js");
 const { consumeDynamicUsage, setHeadersContext } =
   await import("../packages/vinext/src/shims/headers.js");
 const { runWithExecutionContext } = await import("../packages/vinext/src/shims/request-context.js");
@@ -3146,44 +3155,97 @@ describe("fetch cache shim", () => {
       expect((outcome as TypeError).message).toMatch(/cycle/i);
     });
 
-    it("records a fetch whose next.revalidate Next.js rejects as uncached", async () => {
-      // Next.js's `validateRevalidate` throws "Invalid revalidate value" for
-      // these, so none of them is a cache config that lets the page be stored.
-      for (const revalidate of [-1, Number.NaN, "60", null]) {
-        await fetch("https://api.example.com/invalid-revalidate", {
-          next: { revalidate: revalidate as number },
-        });
-        expect(peekUncachedFetchObservation()).toBe(true);
-        consumeDynamicFetchObservations();
-      }
+    it("rejects a next.revalidate value Next.js rejects, naming the route", async () => {
+      // Ported from Next.js: test/e2e/app-dir/app-invalid-revalidate/app-invalid-revalidate.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-invalid-revalidate/app-invalid-revalidate.test.ts
+      // Rule: validateRevalidate in packages/next/src/server/lib/patch-fetch.ts.
+      setCurrentFetchRoute("/blog/[slug]");
+      await runInWorkStoreScope(async () => {
+        for (const [revalidate, shown] of [
+          ["1", "1"],
+          [-1, "-1"],
+          [Number.NaN, "NaN"],
+          [null, "null"],
+        ] as const) {
+          await expect(
+            fetch("https://api.example.com/invalid-revalidate", {
+              next: { revalidate: revalidate as unknown as number },
+            }),
+          ).rejects.toThrow(
+            `Invalid revalidate value "${shown}" on "/blog/[slug]", must be a non-negative number or false`,
+          );
+        }
+        // Validated on its own, whatever the call's cache mode.
+        await expect(
+          fetch("https://api.example.com/invalid-revalidate-force-cache", {
+            cache: "force-cache",
+            next: { revalidate: -1 },
+          }),
+        ).rejects.toThrow('Invalid revalidate value "-1" on "/blog/[slug]"');
+        expect(fetchMock).not.toHaveBeenCalled();
 
-      // Values it accepts still count as a cache config.
-      await fetch("https://api.example.com/valid-revalidate-false", {
-        next: { revalidate: false },
+        // Values it accepts still fetch.
+        for (const revalidate of [false, 0, 60, Infinity] as const) {
+          const response = await fetch(`https://api.example.com/valid-${String(revalidate)}`, {
+            next: { revalidate },
+          });
+          expect(response.ok).toBe(true);
+        }
       });
-      await fetch("https://api.example.com/valid-revalidate-60", { next: { revalidate: 60 } });
-      expect(peekUncachedFetchObservation()).toBe(false);
     });
 
-    it("records a fetch with an invalid next.revalidate as uncached alongside another cache config", async () => {
-      // Next.js validates `next.revalidate` on its own, so it throws for these
-      // too, whatever the call's cache mode or the route's fetchCache.
-      await fetch("https://api.example.com/invalid-revalidate-force-cache", {
-        cache: "force-cache",
-        next: { revalidate: -1 },
-      });
-      expect(peekUncachedFetchObservation()).toBe(true);
-      consumeDynamicFetchObservations();
-
-      setCurrentFetchCacheMode("auto");
-      try {
-        await fetch("https://api.example.com/invalid-revalidate-route-auto", {
-          next: { revalidate: Number.NaN },
+    it("accepts an invalid next.revalidate where Next.js validates 0 in its place", async () => {
+      // Next.js replaces the value with 0 before validating it when the fetch
+      // opts out of caching, or under force-dynamic for a falsy value.
+      await runInWorkStoreScope(async () => {
+        for (const cache of ["no-store", "no-cache"] as const) {
+          const response = await fetch(`https://api.example.com/opt-out-${cache}`, {
+            cache,
+            next: { revalidate: "1" as unknown as number },
+          });
+          expect(response.ok).toBe(true);
+        }
+        for (const mode of ["force-no-store", "only-no-store"] as const) {
+          setCurrentFetchCacheMode(mode);
+          try {
+            const response = await fetch(`https://api.example.com/opt-out-${mode}`, {
+              next: { revalidate: -1 },
+            });
+            expect(response.ok).toBe(true);
+          } finally {
+            setCurrentFetchCacheMode(null);
+          }
+        }
+        setCurrentForceDynamicFetchDefault(true);
+        try {
+          const response = await fetch("https://api.example.com/force-dynamic-nan", {
+            next: { revalidate: Number.NaN },
+          });
+          expect(response.ok).toBe(true);
+          // A truthy value isn't replaced, so it is still rejected.
+          await expect(
+            fetch("https://api.example.com/force-dynamic-negative", { next: { revalidate: -1 } }),
+          ).rejects.toThrow('Invalid revalidate value "-1"');
+        } finally {
+          setCurrentForceDynamicFetchDefault(false);
+        }
+        // Inside unstable_cache, Next.js treats the fetch as force-no-store.
+        const cached = unstable_cache(async () => {
+          const response = await fetch("https://api.example.com/inside-unstable-cache", {
+            next: { revalidate: -1 },
+          });
+          return response.ok;
         });
-        expect(peekUncachedFetchObservation()).toBe(true);
-      } finally {
-        setCurrentFetchCacheMode(null);
-      }
+        expect(await cached()).toBe(true);
+      });
+    });
+
+    it("doesn't validate next.revalidate outside a work store, like a Pages Router fetch", async () => {
+      // Next.js's patched fetch passes the call through without a work store.
+      const response = await fetch("https://api.example.com/pages-invalid-revalidate", {
+        next: { revalidate: "1" as unknown as number },
+      });
+      expect(response.ok).toBe(true);
     });
 
     it("records an explicit cache: default fetch as uncached", async () => {

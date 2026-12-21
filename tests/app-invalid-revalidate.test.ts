@@ -1,0 +1,89 @@
+/**
+ * Next.js rejects a `revalidate` value that isn't `false` or a number greater
+ * than -1 on `fetch(url, { next: { revalidate } })` and on
+ * `unstable_cache(fn, keys, { revalidate })`, with
+ *
+ *   Invalid revalidate value "<value>" on "<route>", must be a non-negative number or false
+ *
+ * The render fails, so `next dev` errors the request and `next build` fails.
+ *
+ * Ported from Next.js: test/e2e/app-dir/app-invalid-revalidate/app-invalid-revalidate.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-invalid-revalidate/app-invalid-revalidate.test.ts
+ * Next.js source: validateRevalidate in packages/next/src/server/lib/patch-fetch.ts
+ */
+import path from "node:path";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import { startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-invalid-revalidate");
+
+describe("invalid revalidate values", () => {
+  let server: Awaited<ReturnType<typeof startFixtureServer>>["server"];
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function request(pathname: string) {
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errors.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(" "));
+    });
+    const response = await fetch(`${baseUrl}${pathname}`);
+    const body = await response.text();
+    return { status: response.status, body, errors: errors.join("\n") };
+  }
+
+  it("rejects an invalid fetch revalidate value on the route", async () => {
+    const { status, errors } = await request("/");
+    expect(status).toBe(500);
+    expect(errors).toContain(
+      'Invalid revalidate value "1" on "/", must be a non-negative number or false',
+    );
+  });
+
+  it("rejects an invalid unstable_cache revalidate value", async () => {
+    const { status, errors } = await request("/unstable-cache");
+    expect(status).toBe(500);
+    expect(errors).toContain(
+      'Invalid revalidate value "1" on "unstable_cache async () => Date.now()", must be a non-negative number or false',
+    );
+  });
+
+  it("names a dynamic route by its pattern", async () => {
+    const { status, errors } = await request("/blog/hello");
+    expect(status).toBe(500);
+    expect(errors).toContain(
+      'Invalid revalidate value "1" on "/blog/[slug]", must be a non-negative number or false',
+    );
+  });
+
+  it("rejects an invalid fetch revalidate value in a route handler", async () => {
+    const { status, errors } = await request("/api/fetch");
+    expect(status).toBe(500);
+    expect(errors).toContain(
+      'Invalid revalidate value "1" on "/api/fetch", must be a non-negative number or false',
+    );
+  });
+
+  it("accepts the value on a no-store fetch, which Next.js validates as 0", async () => {
+    const { status, body } = await request("/no-store");
+    expect(status).toBe(200);
+    expect(body).toContain("no-store-value");
+  });
+
+  it("doesn't validate a Pages Router fetch, which runs without a work store", async () => {
+    const { status, body } = await request("/pages-fetch");
+    expect(status).toBe(200);
+    expect(body).toContain("pages-value");
+  });
+});

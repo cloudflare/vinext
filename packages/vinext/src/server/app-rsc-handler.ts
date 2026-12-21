@@ -11,6 +11,7 @@ import {
   normalizePathnameForRouteMatchStrict,
 } from "../routing/utils.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { traceFindPageComponents } from "./pages-execution-tracing.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import {
@@ -3559,10 +3560,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           request.method,
         );
       }
-      const { setCurrentFetchSoftTags } = await import("vinext/shims/fetch-cache");
+      const { setCurrentFetchRoute, setCurrentFetchSoftTags } =
+        await import("vinext/shims/fetch-cache");
       setCurrentFetchSoftTags(
         buildPageCacheTags(cleanPathname, [], [...route.routeSegments], "route"),
       );
+      setCurrentFetchRoute(patternToNextRoute(route.pattern));
       const routeHandlerResponse = settleRouteHandlerCachePolicy(
         await options.dispatchMatchedRouteHandler({
           bypassInterceptionContextCache,

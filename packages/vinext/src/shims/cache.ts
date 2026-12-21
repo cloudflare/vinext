@@ -768,6 +768,22 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
   const fixedKey = JSON.stringify([fn.toString(), keyParts ?? null]);
   const tags = encodeCacheTags(options?.tags ?? []);
   const revalidateSeconds = options?.revalidate;
+  // Like Next.js's `validateRevalidate`, reject anything but `false` or a
+  // number that isn't NaN and is greater than -1, when the wrapper is created.
+  // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+  if (
+    revalidateSeconds !== undefined &&
+    revalidateSeconds !== false &&
+    !(
+      typeof revalidateSeconds === "number" &&
+      !Number.isNaN(revalidateSeconds) &&
+      revalidateSeconds > -1
+    )
+  ) {
+    throw new Error(
+      `Invalid revalidate value "${String(revalidateSeconds)}" on "unstable_cache ${fn.name || fn.toString()}", must be a non-negative number or false`,
+    );
+  }
 
   const cachedFn = async (...args: Parameters<T>) => {
     const keyedArgs = JSON.stringify(args);

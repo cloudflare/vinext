@@ -12,6 +12,7 @@ import {
   type FetchCacheMode,
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
+  setCurrentFetchRoute,
   setCurrentFetchSoftTags,
   setCurrentForceDynamicFetchDefault,
 } from "vinext/shims/fetch-cache";
@@ -24,6 +25,7 @@ import {
   setRootParams,
 } from "vinext/shims/root-params";
 import { isExternalUrl } from "../utils/external-url.js";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
 import { applyCdnResponseHeaders, SERVER_ACTION_CACHE_CONTROL } from "./cache-control.js";
 import {
@@ -1423,6 +1425,7 @@ export async function handleProgressiveServerActionRequest(
       setCurrentFetchSoftTags(
         buildServerActionPageTags(options.currentRoute, options.cleanPathname),
       );
+      setCurrentFetchRoute(patternToNextRoute(options.currentRoute.pattern));
     }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {
@@ -1799,6 +1802,7 @@ export async function handleServerActionRscRequest<
       setCurrentFetchSoftTags(
         buildServerActionPageTags(options.currentRouteMatch.route, options.cleanPathname),
       );
+      setCurrentFetchRoute(patternToNextRoute(options.currentRouteMatch.route.pattern));
     }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {
@@ -2083,6 +2087,7 @@ export async function handleServerActionRscRequest<
       setCurrentFetchSoftTags(
         buildServerActionPageTags(actionRerenderTarget.route, options.cleanPathname),
       );
+      setCurrentFetchRoute(patternToNextRoute(actionRerenderTarget.route.pattern));
       const buildActionRerenderElement = () =>
         options.buildPageElement({
           cleanPathname: options.cleanPathname,

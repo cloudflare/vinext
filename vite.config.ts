@@ -234,6 +234,7 @@ export default defineConfig({
             // move it here.
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-invalid-revalidate.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
             "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",
@@ -378,6 +379,7 @@ export default defineConfig({
           include: [
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
+            "tests/app-invalid-revalidate.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
             "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",

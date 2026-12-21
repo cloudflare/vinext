@@ -44,6 +44,7 @@ import {
 import {
   ensureFetchPatch,
   getCollectedFetchTags,
+  setCurrentFetchRoute,
   setCurrentFetchSoftTags,
 } from "vinext/shims/fetch-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -61,7 +62,7 @@ import {
 } from "./cache-control.js";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import { buildPageCacheTags } from "./implicit-tags.js";
-import { interceptionMarkerPatternParam } from "../routing/route-pattern.js";
+import { interceptionMarkerPatternParam, patternToNextRoute } from "../routing/route-pattern.js";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { VINEXT_METADATA_ROUTE_CACHE_HEADER } from "./headers.js";
 import {
@@ -712,6 +713,7 @@ async function runMetadataRouteRegeneration(
         ensureFetchPatch();
         beginMetadataRouteCacheability(route);
         setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
+        setCurrentFetchRoute(patternToNextRoute(route.servedUrl));
         const rendered = await render();
         if (rendered) {
           try {
@@ -1271,6 +1273,7 @@ async function renderMetadataRouteRequest(
           beginMetadataRouteCacheability(route);
           const render = async (): Promise<RenderedMetadataRoute | null> => {
             setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
+            setCurrentFetchRoute(patternToNextRoute(route.servedUrl));
             const response = await handleGeneratedSitemap(route, options.cleanPathname, functions);
             return response
               ? captureRenderedMetadataRoute(response, route, options.cleanPathname)
@@ -1316,6 +1319,7 @@ async function renderMetadataRouteRequest(
 
     const render = async (): Promise<RenderedMetadataRoute> => {
       setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
+      setCurrentFetchRoute(patternToNextRoute(route.servedUrl));
       const response = route.isDynamic
         ? await callDynamicMetadataRoute(route, match, options.makeThenableParams, functions)
         : serveStaticMetadataRoute(route);

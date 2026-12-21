@@ -40,6 +40,7 @@ import {
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
+  setCurrentFetchRoute,
   setCurrentFetchSoftTags,
   setRefreshStaleFetchesInForeground,
 } from "vinext/shims/fetch-cache";
@@ -53,7 +54,10 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
-import { routePattern as filesystemRoutePattern } from "../routing/route-pattern.js";
+import {
+  patternToNextRoute,
+  routePattern as filesystemRoutePattern,
+} from "../routing/route-pattern.js";
 import { isInvisibleSegment } from "../routing/utils.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
@@ -668,6 +672,7 @@ async function runAppPageRevalidationContext<
       ensureFetchPatch();
       setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
       setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
+      setCurrentFetchRoute(patternToNextRoute(options.routePattern));
       options.setNavigationContext({
         pathname: options.displayPathname ?? options.cleanPathname,
         searchParams: new URLSearchParams(),
@@ -993,6 +998,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     : options.searchParams;
 
   setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], route.routeSegments));
+  setCurrentFetchRoute(patternToNextRoute(route.pattern));
   setCurrentFetchCacheMode(options.fetchCache ?? null);
   setCurrentFetchRevalidate(currentRevalidateSeconds);
   setCurrentForceDynamicFetchDefault(isForceDynamic);
@@ -1501,6 +1507,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       setRootParams(null);
       setHeadersContext(requestHeadersContext);
       setCurrentFetchSoftTags([]);
+      setCurrentFetchRoute(null);
       setCurrentFetchCacheMode(null);
       setCurrentFetchRevalidate(null);
       setCurrentForceDynamicFetchDefault(false);
