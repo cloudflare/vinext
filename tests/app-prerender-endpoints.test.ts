@@ -5,6 +5,7 @@ import {
 } from "../packages/vinext/src/build/prerender.js";
 import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-prerender-endpoints.js";
 import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/server/app-prerender-static-params.js";
+import { PrerenderPageDataError } from "../packages/vinext/src/server/prerender-error-log.js";
 import {
   paramsToJson,
   staticParamsFromJson,
@@ -275,6 +276,53 @@ describe("App prerender endpoint helpers", () => {
     await expect((await request("?warm=1&dynamicPaths=0"))?.json()).resolves.toEqual([
       { enumerateDynamicPaths: false, warm: true },
     ]);
+  });
+
+  it("answers with the error envelope when a thrown value's coercion throws", async () => {
+    // String(error) runs user code; its failure must not escape the endpoint.
+    const unprintable = {
+      toString() {
+        throw new Error("toString failed");
+      },
+    };
+    const staticParamsResponse = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/static-params?pattern=/blog/:slug"),
+      {
+        isPrerenderEnabled: () => true,
+        pathname: "/__vinext/prerender/static-params",
+        staticParamsMap: {
+          "/blog/:slug": () => {
+            throw unprintable;
+          },
+        },
+      },
+    );
+    expect(staticParamsResponse?.status).toBe(500);
+    await expect(staticParamsResponse?.json()).resolves.toEqual({ error: "[object Object]" });
+
+    // A metadata route's page is kept, even when its generator's error has a
+    // `message` getter that throws.
+    const badMessage = Object.defineProperty(new Error("boom"), "message", {
+      get() {
+        throw new Error("message getter failed");
+      },
+    });
+    const metadataResponse = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/metadata-routes"),
+      {
+        getMetadataRoutePaths: async () => {
+          throw new PrerenderPageDataError("/[slug]/icon", badMessage);
+        },
+        isPrerenderEnabled: () => true,
+        pathname: "/__vinext/prerender/metadata-routes",
+        staticParamsMap: {},
+      },
+    );
+    expect(metadataResponse?.status).toBe(500);
+    await expect(metadataResponse?.json()).resolves.toEqual({
+      error: "[object Object]",
+      page: "/[slug]/icon",
+    });
   });
 
   it("lists no metadata routes for a build without any", async () => {

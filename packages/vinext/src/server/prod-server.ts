@@ -2839,8 +2839,10 @@ async function createPagesRouterRequestHandler(
         res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
         // The build prints the error with its stack, as `next build` does.
+        // Build the body before the head, so nothing can fail in between.
+        const body = JSON.stringify(prerenderEndpointErrorBody(e));
         res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(prerenderEndpointErrorBody(e)));
+        res.end(body);
       }
       return;
     }

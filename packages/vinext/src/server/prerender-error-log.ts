@@ -58,14 +58,42 @@ export function logPrerenderPageError(requestPath: string, error: unknown): void
 
 /**
  * Log a page whose generateStaticParams / getStaticPaths failed: the error,
- * then Next.js's page-data line for the page (`/blog/[slug]`).
+ * then Next.js's page-data error for the page (`/blog/[slug]`). Next.js throws
+ * that one as an Error, and `next build` prints it with its `Error:` prefix and
+ * stack, so it is logged as an Error here too.
  *
  * Ported from Next.js: packages/next/src/build/utils.ts (isPageStatic)
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/utils.ts
  */
 export function logCollectPageDataError(page: string, error: unknown): void {
   console.error(error);
-  console.error(`Failed to collect page data for ${page}`);
+  console.error(new Error(`Failed to collect page data for ${page}`));
+}
+
+/**
+ * A thrown value as text, as `String(error)` gives it (`Error: boom`). That
+ * runs user code (`toString`, `Symbol.toPrimitive`, a `message` getter), which
+ * can throw too; then it falls back to text that runs none.
+ */
+function thrownValueText(error: unknown): string {
+  try {
+    return String(error);
+  } catch {
+    return typeof error === "object" && error !== null ? "[object Object]" : typeof error;
+  }
+}
+
+/**
+ * A thrown value's message: an Error's `message`, or the value as text. Never
+ * throws, whatever user code the value runs.
+ */
+function thrownValueMessage(error: unknown): string {
+  try {
+    if (error instanceof Error && typeof error.message === "string") return error.message;
+  } catch {
+    // A Proxy's prototype trap or a `message` getter threw: use the text.
+  }
+  return thrownValueText(error);
 }
 
 /**
@@ -85,7 +113,7 @@ export function prerenderEndpointErrorBody(
   page?: string,
 ): PrerenderEndpointErrorBody {
   return {
-    error: String(error),
+    error: thrownValueText(error),
     ...readStack(error),
     ...(page ? { page } : {}),
   };
@@ -99,6 +127,7 @@ function readStack(error: unknown): { stack?: string } {
   if (typeof error !== "object" || error === null) return {};
   let stack: unknown;
   try {
+    // A Proxy's `get` trap or a user's `stack` getter can throw.
     stack = Reflect.get(error, "stack");
   } catch {
     return {};
@@ -117,7 +146,7 @@ export class PrerenderPageDataError extends Error {
   readonly error: unknown;
 
   constructor(page: string, error: unknown) {
-    super(error instanceof Error ? error.message : String(error), { cause: error });
+    super(thrownValueMessage(error), { cause: error });
     this.name = "PrerenderPageDataError";
     this.page = page;
     this.error = error;

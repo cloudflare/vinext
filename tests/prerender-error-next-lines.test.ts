@@ -98,7 +98,8 @@ it("prints Next.js's prerender-error and page-data lines when the build fails", 
   expectLinesInOrder(output, [
     "Error: boom from generateStaticParams",
     STACK_FRAME,
-    "Failed to collect page data for /callback/[myParam]",
+    "Error: Failed to collect page data for /callback/[myParam]",
+    STACK_FRAME,
   ]);
   // Pages Router: the same two lines.
   expectLinesInOrder(output, [
@@ -109,7 +110,8 @@ it("prints Next.js's prerender-error and page-data lines when the build fails", 
   expectLinesInOrder(output, [
     "Error: boom from getStaticPaths",
     STACK_FRAME,
-    "Failed to collect page data for /paths/[slug]",
+    "Error: Failed to collect page data for /paths/[slug]",
+    STACK_FRAME,
   ]);
   expect(output).not.toContain('prerendering page "/page-throws/"');
   expect(output).not.toContain("[vinext] Error prerendering route");
@@ -120,7 +122,8 @@ it("prints Next.js's page-data line when a metadata route's generateStaticParams
   expectLinesInOrder(output, [
     "Error: boom from metadata generateStaticParams",
     STACK_FRAME,
-    "Failed to collect page data for /[slug]/icon",
+    "Error: Failed to collect page data for /[slug]/icon",
+    STACK_FRAME,
   ]);
 }, 120_000);
 
@@ -131,6 +134,7 @@ it("prints a Pages-only build's getStaticPaths error with its stack", async () =
   expectLinesInOrder(output, [
     "Error: boom from getStaticPaths",
     STACK_FRAME,
-    "Failed to collect page data for /paths/[slug]",
+    "Error: Failed to collect page data for /paths/[slug]",
+    STACK_FRAME,
   ]);
 }, 120_000);
