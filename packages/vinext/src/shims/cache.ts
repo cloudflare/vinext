@@ -322,12 +322,12 @@ export function io(): Promise<void> {
         // Next.js resolves a dev render's `io()` in its Dynamic stage, where a
         // `"use cache"` fill arms no timeout. The stage moves when the promise
         // resolves, not when `io()` is called: code that runs before it settles
-        // (after an unawaited `io()`) is still in the earlier stage. The
-        // microtask runs before the continuation of an `await io()`, which
-        // therefore sees it.
+        // (after an unawaited `io()`) is still in the earlier stage. So a dev
+        // page render gets a pending promise of its own, which `use()` can't
+        // unwrap before it settles, and whose continuations see the stage.
         const stage = workUnitStore.devRenderStage;
         if (stage) {
-          queueMicrotask(() => {
+          return Promise.resolve().then(() => {
             stage.dynamic = true;
           });
         }

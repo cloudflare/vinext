@@ -76,13 +76,20 @@ export const workUnitAsyncStorage: WorkUnitAsyncStorage = new AsyncLocalStorage(
 // for scope exit explicitly instead of creating it via `getOrCreateAls`.
 registerAlsForScopeExit(workUnitAsyncStorage as unknown as AsyncLocalStorage<never>);
 
+/** The stage of the dev page render running here, if any. */
+export function getDevRenderStage(): { dynamic: boolean } | undefined {
+  const store = workUnitAsyncStorage.getStore();
+  return store?.type === "request" ? store.devRenderStage : undefined;
+}
+
 /**
  * Moves the dev page render running here, if any, into the Dynamic stage:
- * what `connection()` or a fetch with no cache config does in Next.js.
+ * what the resolution of `connection()` or of an uncached fetch means in
+ * Next.js.
  */
 export function enterDevDynamicRenderStage(): void {
-  const store = workUnitAsyncStorage.getStore();
-  if (store?.type === "request" && store.devRenderStage) store.devRenderStage.dynamic = true;
+  const stage = getDevRenderStage();
+  if (stage) stage.dynamic = true;
 }
 
 // Legacy name (Next 13.x–14.x)

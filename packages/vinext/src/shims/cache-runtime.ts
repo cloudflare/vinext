@@ -280,8 +280,9 @@ export class UseCacheTimeoutError extends Error {
 // `"Infinity"`: like Next.js, any configured number is used as is.
 function readSecondsDefine(value: string | undefined): number | undefined {
   if (value === undefined || value === "") return undefined;
-  const seconds = Number(value);
-  return Number.isNaN(seconds) ? undefined : seconds;
+  // The plugin writes the resolved config value, which may be NaN, as
+  // Next.js keeps a configured NaN.
+  return Number(value);
 }
 
 function getStaticPageGenerationTimeoutSeconds(): number {

@@ -3056,13 +3056,18 @@ describe("resolveNextConfig use cache timeouts", () => {
     expect(explicit.useCacheTimeout).toBe(Infinity);
   });
 
-  it("falls back to the defaults for NaN, which Next.js's schema rejects", async () => {
+  // Next.js's schema only warns about NaN, and server/config.ts derives
+  // `useCacheTimeout` only when it is unset, so NaN reaches the timer.
+  it("keeps a configured NaN, which Next.js's schema only warns about", async () => {
     const resolved = await resolveNextConfig({
       staticPageGenerationTimeout: NaN,
       experimental: { useCacheTimeout: NaN },
     });
-    expect(resolved.staticPageGenerationTimeout).toBe(60);
-    expect(resolved.useCacheTimeout).toBe(54);
+    expect(resolved.staticPageGenerationTimeout).toBeNaN();
+    expect(resolved.useCacheTimeout).toBeNaN();
+
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: NaN });
+    expect(derived.useCacheTimeout).toBeNaN();
   });
 
   // Next.js's `defaultConfig` (config-shared.ts) has

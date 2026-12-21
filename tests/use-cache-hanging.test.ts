@@ -19,6 +19,8 @@ const NOT_FOUND_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/app-use-cache-hanging-not-found",
 );
+// Pages the build test leaves out.
+const DEV_ONLY_PAGES = ["io", "connection-unawaited", "no-store-fetch", "fetch-then-unawaited"];
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
 const TIMEOUT_MESSAGE =
   'A `"use cache"` function took too long during prerendering. The most common cause is passing unresolved request-specific arguments, such as `params` or `searchParams`, into the cached function. Resolve the data before calling the function and pass only the values you need.';
@@ -90,6 +92,32 @@ describe("use-cache-hanging (dev, useCacheTimeout: 2)", () => {
   it("errors a fill that starts before an unawaited io() resolves", async () => {
     const body = await fetchPage("/io-unawaited");
     expect(body).toContain(`Error: <!-- -->${expectedTimeoutErrorMessage("/io-unawaited")}`);
+  }, 60_000);
+
+  it("doesn't time out a fill after use(io()), which resolves in the dynamic stage", async () => {
+    const body = await fetchPage("/io-use");
+    expect(body).toContain('<p id="cached">cached</p>');
+    expect(body).not.toContain(TIMEOUT_MESSAGE);
+  }, 60_000);
+
+  it("errors a fill that starts before an unawaited connection() resolves", async () => {
+    const body = await fetchPage("/connection-unawaited");
+    expect(body).toContain(
+      `Error: <!-- -->${expectedTimeoutErrorMessage("/connection-unawaited")}`,
+    );
+  }, 60_000);
+
+  it("doesn't time out a fill after a no-store fetch, which runs in the dynamic stage", async () => {
+    const body = await fetchPage("/no-store-fetch");
+    expect(body).toContain('<p id="cached">cached</p>');
+    expect(body).not.toContain(TIMEOUT_MESSAGE);
+  }, 60_000);
+
+  it("errors a fill that starts before an uncached fetch with a detached then() resolves", async () => {
+    const body = await fetchPage("/fetch-then-unawaited");
+    expect(body).toContain(
+      `Error: <!-- -->${expectedTimeoutErrorMessage("/fetch-then-unawaited")}`,
+    );
   }, 60_000);
 });
 
@@ -163,12 +191,13 @@ async function buildFixture(
 
 describe("use-cache-hanging (build)", () => {
   it("fails the build with a timeout error when a fill hangs during prerendering", async () => {
-    // `/io` and `/io-unawaited` are dev-only cases: vinext's prerender doesn't
-    // settle a render suspended on `io()` yet, whether or not it fills a cache.
+    // The `/io*` pages are dev-only cases: vinext's prerender doesn't settle a
+    // render suspended on `io()` yet, whether or not it fills a cache. The
+    // other dev-only pages check the dev render stage.
     const { failed, output } = await buildFixture(
       FIXTURE_DIR,
       "vinext-use-cache-hanging-",
-      (src) => !src.includes(`${path.sep}app${path.sep}io`),
+      (src) => !DEV_ONLY_PAGES.some((page) => src.includes(`${path.sep}app${path.sep}${page}`)),
     );
     expect(failed, "the build should fail").toBe(true);
     // A build that logs the error and then hangs until it is killed fails too.

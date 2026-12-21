@@ -1487,11 +1487,15 @@ export async function connection(): Promise<void> {
   markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");
   markDynamicUsage();
-  enterDevDynamicRenderStage();
   const pendingProbe = suspendConnectionProbe();
   if (pendingProbe) {
     await pendingProbe;
   }
+  // Next.js's dev `connection()` resolves in the Dynamic stage, where a
+  // `"use cache"` fill arms no timeout. The stage moves as the promise
+  // resolves, after the `await` above (the dynamic import yields first), so a
+  // fill started right after an unawaited call is still timed.
+  enterDevDynamicRenderStage();
 }
 
 /**
