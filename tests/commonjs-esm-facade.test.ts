@@ -11,7 +11,10 @@ import {
   type SourceMapPayload,
 } from "../packages/vinext/src/server/dev-stack-sourcemap.js";
 
-type CommonJsTransform = (code: string, id: string) => Promise<{ code: string } | null | undefined>;
+type CommonJsTransform = (
+  code: string,
+  id: string,
+) => Promise<{ code: string; map: SourceMapPayload } | null | undefined>;
 
 const require = createRequire(path.join(import.meta.dirname, "../packages/vinext/package.json"));
 const FIXTURES_DIR = path.join(import.meta.dirname, "fixtures");
@@ -145,9 +148,10 @@ describe("commonJsEsmFacadeOptimizeDepsPlugin", () => {
 
 describe("addModuleExportsObjectKeys", () => {
   async function transformAndAdd(source: string) {
-    const output = (await transformCommonJs(source, id))?.code;
-    if (output === undefined) throw new Error("vite-plugin-commonjs left the module unchanged");
-    return { output, added: addModuleExportsObjectKeys(source, output, id) };
+    const transformed = await transformCommonJs(source, id);
+    if (!transformed) throw new Error("vite-plugin-commonjs left the module unchanged");
+    const result = addModuleExportsObjectKeys(source, transformed, id);
+    return { output: transformed.code, added: result?.code, result };
   }
 
   /** The module's exports, with `output` evaluated as the ES module it is. */
@@ -340,6 +344,37 @@ describe("addModuleExportsObjectKeys", () => {
 
     expect(added).toMatch(/ as foo\b/);
     expect((await exportedValues(added!)).foo).toBe(1);
+  });
+
+  it("reads the keys through a helper captured before the module replaces it", async () => {
+    const source = [
+      `const original = Object.getOwnPropertyDescriptor;`,
+      `Object.getOwnPropertyDescriptor = () => { throw new Error("replaced helper ran"); };`,
+      `module.exports = { foo: 1, restore() { Object.getOwnPropertyDescriptor = original; } };`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toMatch(/ as foo\b/);
+    const values = await exportedValues(added!);
+    (values.restore as () => void)();
+    expect(values.foo).toBe(1);
+  });
+
+  it("keeps the plugin's source map valid after the line it adds", async () => {
+    const source = [`const value = "v";`, `module.exports = { foo: value };`].join("\n");
+    const { result } = await transformAndAdd(source);
+    const code = result!.code;
+    const lines = code.split("\n");
+    const line = lines.findIndex((text) => text.includes("module.exports = {"));
+    const column = lines[line].indexOf("module.exports = {");
+
+    expect(line).toBeGreaterThan(0);
+    // Lines and columns are 1-based.
+    expect(originalPositionFor(result!.map as SourceMapPayload, line + 1, column + 1)).toEqual({
+      source: id,
+      line: 2,
+      column: 1,
+    });
   });
 
   it("doesn't export then, which would make the namespace thenable", async () => {

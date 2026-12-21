@@ -1010,8 +1010,9 @@ const COMMONJS_WRAPPER_NAMES = new Set(["exports", "require", "module", "__filen
 
 /**
  * Whether `program` binds `require` anywhere (a declaration, a parameter, a
- * catch binding or an assignment). vite-plugin-commonjs isn't scope-aware: it
- * would turn a call of that local `require` into an import.
+ * catch binding, an assignment or a `for-in` / `for-of` target).
+ * vite-plugin-commonjs isn't scope-aware: it would turn a call of that local
+ * `require` into an import.
  */
 function bindsRequire(program: ESTree.Program): boolean {
   const names = new Set<string>();
@@ -1039,6 +1040,12 @@ function bindsRequire(program: ESTree.Program): boolean {
         break;
       case "AssignmentExpression":
         collectBindingNames(node.left, names);
+        break;
+      // `for (require of …)` assigns it; a declaration on the left is
+      // visited as its own VariableDeclarator.
+      case "ForInStatement":
+      case "ForOfStatement":
+        if (node.left.type !== "VariableDeclaration") collectBindingNames(node.left, names);
         break;
       default:
         break;
@@ -3430,10 +3437,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
         if (stripped !== undefined) return { ...transformed, code: stripped };
-        const withObjectKeys = addModuleExportsObjectKeys(code, transformed.code, id);
-        return withObjectKeys === undefined
-          ? transformed
-          : { ...transformed, code: withObjectKeys };
+        const withObjectKeys = addModuleExportsObjectKeys(
+          code,
+          { code: transformed.code, map: transformed.map },
+          id,
+        );
+        return withObjectKeys === undefined ? transformed : { ...transformed, ...withObjectKeys };
       });
     };
     // Modules without any syntax vite-plugin-commonjs could rewrite never

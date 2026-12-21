@@ -66,13 +66,15 @@ describe.each([
       // A loose `.mjs` file, or a loose `.js` file with ESM syntax (including
       // a top-level `const require` or `for await`), is ESM, so its
       // `require` stays a call. So does a local `require` that CommonJS
-      // declares itself, which the conversion would turn into an import.
+      // declares or assigns itself, which the conversion would turn into an
+      // import.
       for (const file of [
         "loose-esm.mjs",
         "loose-esm-syntax.js",
         "loose-esm-lexical.js",
         "loose-esm-for-await.js",
         "loose-commonjs-local-require.js",
+        "loose-commonjs-for-of-require.js",
       ]) {
         const looseEsmClient = await server.environments.client.transformRequest(
           path.join(fixtureDir, "node_modules", file),

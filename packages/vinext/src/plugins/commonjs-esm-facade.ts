@@ -1,5 +1,5 @@
 import MagicString from "magic-string";
-import type { ESTree, Plugin } from "vite";
+import type { ESTree, Plugin, Rollup } from "vite";
 import {
   forEachAstChild,
   parseProgram,
@@ -361,14 +361,17 @@ function decodeUnicodeEscapes(source: string): string {
  * make the import resolve to whatever `then` gives (as in
  * `commonjs-module-runner.ts`).
  *
- * The additions go at the end of the facade, after the module's code, so the
- * plugin's source map stays valid.
+ * The exports go at the end of the facade, after the module's code. The
+ * descriptor helper they read through is captured on a new first line, before
+ * the module's code runs, so the module can't replace it; `map` (the plugin's
+ * source map) is shifted down by that line.
  */
 export function addModuleExportsObjectKeys(
   source: string,
-  output: string,
+  transformed: { code: string; map?: Rollup.SourceMapInput },
   id: string,
-): string | undefined {
+): { code: string; map?: Rollup.SourceMapInput } | undefined {
+  const output = transformed.code;
   const start = output.lastIndexOf(EXPORT_FACADE_START);
   if (start === -1) return undefined;
   const end = output.indexOf(EXPORT_FACADE_END, start);
@@ -397,17 +400,43 @@ export function addModuleExportsObjectKeys(
   while (decodedSource.includes(prefix)) prefix += "$";
   // Reads only an own data property, so no getter (inherited, or one the
   // static checks above can't see, such as one defined through an alias of
-  // `module.exports`) runs while the module initializes. It reaches
-  // `Object.getOwnPropertyDescriptor` through an object literal, which a
-  // binding named `Object` in the module can't shadow. Every key binding ends
-  // in `__`, so none can be named like this helper.
+  // `module.exports`) runs while the module initializes. The first line
+  // captures `Object.getOwnPropertyDescriptor` before the module's code runs,
+  // so the module can't replace it, and reaches it through an object literal,
+  // which a binding named `Object` in the module can't shadow. Every key
+  // binding ends in `__`, so none can be named like these helpers.
+  const descriptorOf = `${prefix}descriptor`;
   const read = `${prefix}read`;
+  const capture = `const ${descriptorOf} = ({}).constructor.getOwnPropertyDescriptor;\n`;
   const declarations = [
-    `function ${read}(key) { const exports = module.exports; const descriptor = exports == null ? undefined : ({}).constructor.getOwnPropertyDescriptor(exports, key); return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined; }`,
+    `function ${read}(key) { const exports = module.exports; const descriptor = exports == null ? undefined : ${descriptorOf}(exports, key); return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined; }`,
     ...names.map((name) => `const ${prefix}${name}__ = ${read}(${JSON.stringify(name)});`),
   ];
   const exports = names.map((name) => `${prefix}${name}__ as ${name}`);
-  return `${output.slice(0, end)}${declarations.join("\n")}\nexport { ${exports.join(", ")} };\n${output.slice(end)}`;
+  return {
+    code: `${capture}${output.slice(0, end)}${declarations.join("\n")}\nexport { ${exports.join(", ")} };\n${output.slice(end)}`,
+    map: shiftSourceMapOneLine(transformed.map),
+  };
+}
+
+/**
+ * `map` for code that gained one line at its start: an empty first line of
+ * mappings. A map without mappings is returned as it is.
+ */
+function shiftSourceMapOneLine(
+  map: Rollup.SourceMapInput | undefined,
+): Rollup.SourceMapInput | undefined {
+  const parsed = typeof map === "string" ? (JSON.parse(map) as unknown) : map;
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    !("mappings" in parsed) ||
+    typeof parsed.mappings !== "string" ||
+    parsed.mappings === ""
+  ) {
+    return map;
+  }
+  return { ...(parsed as Rollup.ExistingRawSourceMap), mappings: `;${parsed.mappings}` };
 }
 
 /**
