@@ -22,6 +22,7 @@ import { createBuilder, createServer, type BuildOptions, type PluginOption } fro
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { pagesRouter } from "../packages/vinext/src/routing/pages-router.js";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
 
 const FIXTURES = [
@@ -569,14 +570,16 @@ describe("Invalid Global CSS imported from a module a page imports (dev)", () =>
       { timeout: 10_000, interval: 100 },
     );
 
-    // Recreated without the import, and not transformed yet: once the route
-    // is back (the page renders again), it is a root again.
+    // Recreated without the import: once the route scanner (whose cached
+    // routes the plugin reads) lists it, it is a root again, though nothing
+    // has transformed it yet. Rendering the page would transform its client
+    // module, which drops its old edges anyway.
     await fs.writeFile(pagePath, PAGE_WITHOUT_THEME);
+    const pagesDir = path.join(await fs.realpath(fixtureRoot), "pages");
     await vi.waitFor(
       async () => {
-        const res = await fetch(`${baseUrl}/`);
-        expect(res.status).toBe(200);
-        expect(await res.text()).toContain("No theme.");
+        const routes = await pagesRouter(pagesDir);
+        expect(routes.map((route) => route.pattern)).toContain("/");
       },
       { timeout: 10_000, interval: 100 },
     );

@@ -79,16 +79,10 @@ function isInsideDir(filePath: string, dir: string): boolean {
  * Whether a specifier is the absolute file-system path of a file inside the
  * project root, rather than a root-relative URL such as `/styles/global.css`.
  */
-function isFileSystemPathInRoot(
-  source: string,
-  root: string,
-  options: PagesGlobalCssImportsOptions,
-): boolean {
+function isFileSystemPathInRoot(source: string, rootDirs: readonly string[]): boolean {
   const filePath = path.normalize(stripQuery(source));
   if (!path.isAbsolute(filePath)) return false;
-  return [path.normalize(root), options.canonicalize(root)].some((dir) =>
-    isInsideDir(filePath, dir),
-  );
+  return rootDirs.some((dir) => isInsideDir(filePath, dir));
 }
 
 /**
@@ -193,9 +187,14 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
   // clear it.
   const reachableModules = new Set<string>();
   // Dev: the paths (as given and canonical) of the modules that start the
-  // Pages client graph, for the route set they were computed from.
+  // Pages client graph, for the route set they were computed from, or
+  // undefined until the next import computes them (after a file is added or
+  // deleted).
   let pagesRootsRoutes: readonly { filePath: string }[] | undefined;
-  let pagesRoots = new Set<string>();
+  let pagesRoots: Set<string> | undefined;
+  // Dev: the project root, as given and canonical, so imports don't read the
+  // file system for it.
+  let rootDirs: { root: string; dirs: string[] } | undefined;
 
   function resetDevState(): void {
     hotAcceptImporters.clear();
@@ -203,18 +202,26 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
     pagesGraphImports.clear();
     reachableModules.clear();
     pagesRootsRoutes = undefined;
-    pagesRoots = new Set();
+    pagesRoots = undefined;
+    rootDirs = undefined;
+  }
+
+  function getRootDirs(root: string): string[] {
+    if (rootDirs?.root !== root) {
+      rootDirs = { root, dirs: [path.normalize(root), options.canonicalize(root)] };
+    }
+    return rootDirs.dirs;
   }
 
   // The modules the Pages client entry imports, which start the Pages client
   // graph: the page routes the scanner found (so a file it leaves out, such as
   // `pages/_app/index.js`, an API route or `_document`, is not one, and a
   // deleted page stops being one), the custom `_app` and `_error`, and the
-  // instrumentation-client file. Recomputed when the route set changes: adding
+  // instrumentation-client file. Rebuilt when the route set changes: adding
   // or removing a page file, `_app` and `_error` included, invalidates it.
   async function getPagesRoots(): Promise<Set<string>> {
     const routes = await options.getPageRoutes();
-    if (routes !== pagesRootsRoutes) {
+    if (routes !== pagesRootsRoutes || pagesRoots === undefined) {
       const files = routes.map((route) => route.filePath);
       for (const file of [
         options.getAppFile(),
@@ -290,18 +297,25 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
       // `server.restart()`, so each server starts with no dev graph.
       configureServer(server) {
         resetDevState();
-        // A deleted module is not transformed again, so its imports would
-        // stay in the graph, and lead to it again once a file is recreated
-        // at the same path (a page, or an editor that saves by unlink and
-        // add) until that file is transformed.
+        // Whether a file added or deleted changed the routes is read from the
+        // route scanner on the next import, once its own watcher listener has
+        // invalidated it.
+        server.watcher.on("add", () => {
+          pagesRoots = undefined;
+        });
         server.watcher.on("unlink", (file) => {
-          // The file is gone, so only its directory has a canonical path.
+          pagesRoots = undefined;
+          // A deleted module is not transformed again, so its imports would
+          // stay in the graph, and lead to it again once a file is recreated
+          // at the same path (a page, or an editor that saves by unlink and
+          // add) until that file is transformed. The file is gone, so only
+          // its directory has a canonical path.
           const deleted = path.normalize(file);
           const candidates = [
             deleted,
             path.join(options.canonicalize(path.dirname(deleted)), path.basename(deleted)),
           ];
-          for (const importer of [...pagesGraphImports.keys()]) {
+          for (const importer of pagesGraphImports.keys()) {
             if (candidates.includes(stripQuery(importer))) dropPagesGraphEdgesFrom(importer);
           }
         });
@@ -330,7 +344,7 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // Only modules of the Pages graph: a module of the same environment
           // that no Pages module imports (a plugin's own entry) is not part of
           // the app Next.js checks.
-          if (!isInPagesGraph(importer, await getPagesRoots())) return null;
+          if (!isInPagesGraph(importer, pagesRoots ?? (await getPagesRoots()))) return null;
           // A file another plugin passed to `this.addWatchFile()` while
           // transforming the importer, which Vite's dev import analysis
           // resolves as an added import by its absolute path: such as the
@@ -338,7 +352,9 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // a URL asset that adds no CSS to the page. Source code imports a
           // project file by a relative, root-relative (`/styles/…`) or bare
           // specifier, not by its absolute file-system path.
-          if (isFileSystemPathInRoot(source, this.environment.config.root, options)) return null;
+          if (isFileSystemPathInRoot(source, getRootDirs(this.environment.config.root))) {
+            return null;
+          }
           // Vite resolves a dependency of `import.meta.hot.accept()` exactly
           // like an import, so imports from such a module can't be told
           // apart from it here, and are left to the build. Neither kind of

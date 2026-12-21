@@ -2341,6 +2341,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let appDir: string;
   let hasAppDir = false;
   let hasPagesDir = false;
+  // A Pages Router project with no `app/` directory on disk, where Next.js
+  // checks Pages global CSS imports. See plugins/pages-global-css-imports.ts.
+  let checksPagesGlobalCssImports = false;
   let nextConfig: ResolvedNextConfig;
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
@@ -3817,7 +3820,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createPagesGlobalCssImportsPlugin({
       // Turbopack skips the check when an `app/` directory exists, even when
       // vinext's App Router is disabled.
-      isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
+      isEnabled: () => checksPagesGlobalCssImports,
       pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
       getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
       getErrorFile: () => findRouteFileWithExts(pagesDir, "_error", fileMatcher),
@@ -3996,6 +3999,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         canonicalAppDir = canonicalize(appDir);
         hasPagesDir = fs.existsSync(pagesDir);
         hasAppDir = !options.disableAppRouter && fs.existsSync(appDir);
+        checksPagesGlobalCssImports = hasPagesDir && !fs.existsSync(appDir);
 
         // Route scans are cached at module scope so the generated entries and
         // request handlers can share them. A Vite restart can create a new
