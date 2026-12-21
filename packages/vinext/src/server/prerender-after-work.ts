@@ -5,6 +5,11 @@ import { VINEXT_PRERENDER_AFTER_ERROR_HEADER } from "./headers.js";
 // Installed on a build prerender's request context before the route renders.
 export { installAfterTaskRunner } from "./after-task-runner.js";
 
+/** Longest task error message, in UTF-16 code units, the header carries. */
+const MAX_AFTER_ERROR_MESSAGE_LENGTH = 500;
+const FALLBACK_AFTER_ERROR_MESSAGE = "An after() task failed";
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
 /**
  * Like Next.js' export of a page or route handler
  * (export/routes/app-page.ts, export/routes/app-route.ts), reads the whole
@@ -12,16 +17,31 @@ export { installAfterTaskRunner } from "./after-task-runner.js";
  * it. A failed task marks the response with
  * {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER}.
  *
- * Every completed render is drained, whatever its Cache-Control: a no-store
- * response can still be stored (the 404 page, a metadata route). The build
- * decides, from what it stores, whether the error fails the route; it ignores
- * it on a render it leaves dynamic, whose `after()` work Next.js' prerender
- * never reaches.
+ * A no-store response is a render the build leaves dynamic: Next.js' prerender
+ * of such a route stops at its dynamic API, before `executeAfter()`, so its
+ * `after()` work is dropped, never awaited. The 404 page is the exception
+ * (`storesNoStoreResponse`): the build stores it whatever its Cache-Control.
  */
 export async function finishBuildPrerenderResponse(
   response: Response,
   runner: AfterTaskRunner,
+  storesNoStoreResponse: boolean,
 ): Promise<Response> {
+  if (
+    !storesNoStoreResponse &&
+    (response.headers.get("cache-control") ?? "").includes("no-store")
+  ) {
+    runner.cancel();
+    if (!response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER)) return response;
+    const headers = new Headers(response.headers);
+    headers.delete(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
+    return new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    });
+  }
+
   // Reading the body to its end closes the response, which starts the
   // route's after() callbacks.
   const body = response.body ? await response.arrayBuffer() : null;
@@ -36,9 +56,7 @@ export async function finishBuildPrerenderResponse(
   // or middleware put on the response.
   headers.delete(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
   if (taskError) {
-    const { error } = taskError;
-    const message = error instanceof Error ? error.message : String(error);
-    headers.set(VINEXT_PRERENDER_AFTER_ERROR_HEADER, encodeURIComponent(message));
+    headers.set(VINEXT_PRERENDER_AFTER_ERROR_HEADER, encodeAfterErrorMessage(taskError.error));
   }
   return markFullyBufferedBody(
     new Response(body, {
@@ -47,4 +65,24 @@ export async function finishBuildPrerenderResponse(
       statusText: response.statusText,
     }),
   );
+}
+
+/**
+ * The task error's message as a header value the build can always read: cut
+ * to a bounded length, with lone surrogates (which `encodeURIComponent`
+ * rejects) replaced, and never empty, since the header itself marks the
+ * failure.
+ */
+function encodeAfterErrorMessage(error: unknown): string {
+  let message: string;
+  try {
+    message = error instanceof Error ? String(error.message) : String(error);
+  } catch {
+    message = "";
+  }
+  if (message.length > MAX_AFTER_ERROR_MESSAGE_LENGTH) {
+    message = `${message.slice(0, MAX_AFTER_ERROR_MESSAGE_LENGTH)}…`;
+  }
+  message = message.replace(LONE_SURROGATE, String.fromCodePoint(0xfffd));
+  return encodeURIComponent(message || FALLBACK_AFTER_ERROR_MESSAGE);
 }

@@ -4031,6 +4031,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       return buildPrerenderAfterWork.finishBuildPrerenderResponse(
         closedResponse,
         buildPrerenderAfterTasks,
+        isPrerenderNotFoundRequest(request),
       );
     }
     // A forwarded action's streamed redirect is read back through this wrapper.

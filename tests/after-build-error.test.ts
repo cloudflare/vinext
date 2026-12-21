@@ -82,6 +82,8 @@ describe("after() errors at build time fail the build", () => {
   for (const route of [
     "/page-throws-in-after/callback",
     "/page-throws-in-after/promise",
+    "/page-throws-in-after/long-message",
+    "/page-throws-in-after/lone-surrogate",
     "/callback/:myParam",
     "/robots.txt",
   ]) {
@@ -97,6 +99,19 @@ describe("after() errors at build time fail the build", () => {
     });
   }
 
+  it("reports a long task error message cut short, and a lone surrogate replaced", () => {
+    const long = result.routes.find((r) => r.route === "/page-throws-in-after/long-message");
+    if (long?.status !== "error") throw new Error(JSON.stringify(long));
+    expect(long.error.length).toBeLessThan(1_000);
+    expect(long.error.endsWith("…")).toBe(true);
+
+    const surrogate = result.routes.find((r) => r.route === "/page-throws-in-after/lone-surrogate");
+    if (surrogate?.status !== "error") throw new Error(JSON.stringify(surrogate));
+    expect(surrogate.error).toBe(
+      `My cool error thrown inside after on route "/page-throws-in-after/lone-surrogate" ${String.fromCodePoint(0xfffd)}`,
+    );
+  });
+
   it("prerenders a page whose after() work succeeds, even with a spoofed after-error header", () => {
     const entry = result.routes.find((r) => r.route === "/page-after-succeeds");
     expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
@@ -104,6 +119,14 @@ describe("after() errors at build time fail the build", () => {
 
   it("leaves a dynamic page whose after() work throws dynamic", () => {
     expect(result.routes.find((r) => r.route === "/dynamic-page-throws-in-after")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
+
+  it("leaves a dynamic page whose after() work never settles dynamic, without waiting for it", () => {
+    // beforeAll would time out if the build waited for this page's after() work.
+    expect(result.routes.find((r) => r.route === "/dynamic-page-hangs-in-after")).toMatchObject({
       status: "skipped",
       reason: "dynamic",
     });
