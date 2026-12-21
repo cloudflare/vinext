@@ -1,5 +1,5 @@
-// 'some-lib' is aliased to `false` in next.config.mjs. An escape in the
-// specifier spells the same module.
+// The package next.config.mjs aliases to `false`, imported with an escape in
+// its specifier. node_modules/optional-dep-user does the same in a dependency.
 import * as namespaceImport from "some\u002dlib";
 import defaultImport, { someExport as namedImport } from "some\x2dlib";
 
