@@ -2405,7 +2405,18 @@ export async function prerenderApp({
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      if (notFoundRes.status === 404) {
+      if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+        // Same rule as the route renders: a render error the page can't hide
+        // (a timed-out "use cache" fill) fails the build, as Next.js fails its
+        // `/_not-found` prerender.
+        await notFoundRes.body?.cancel();
+        results.push({
+          route: "/404",
+          status: "error",
+          error: `RSC handler returned ${notFoundRes.status}`,
+          fatal: true,
+        });
+      } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
           route: "/404",

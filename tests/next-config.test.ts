@@ -3027,6 +3027,21 @@ describe("resolveNextConfig use cache timeouts", () => {
     expect(resolved.staticPageGenerationTimeout).toBe(10);
     expect(resolved.useCacheTimeout).toBe(60);
   });
+
+  // Next.js's config schema only warns about these, and server/config.ts
+  // derives useCacheTimeout only when it is undefined.
+  it("keeps zero and negative configured values as is", async () => {
+    const zero = await resolveNextConfig({ staticPageGenerationTimeout: 0 });
+    expect(zero.staticPageGenerationTimeout).toBe(0);
+    expect(zero.useCacheTimeout).toBe(0);
+
+    const negative = await resolveNextConfig({
+      staticPageGenerationTimeout: 10,
+      experimental: { useCacheTimeout: -1 },
+    });
+    expect(negative.staticPageGenerationTimeout).toBe(10);
+    expect(negative.useCacheTimeout).toBe(-1);
+  });
 });
 
 describe("resolveNextConfig reactMaxHeadersLength", () => {

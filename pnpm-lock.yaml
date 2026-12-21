@@ -1640,6 +1640,8 @@ importers:
 
   tests/fixtures/app-use-cache-hanging: {}
 
+  tests/fixtures/app-use-cache-hanging-not-found: {}
+
   tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:

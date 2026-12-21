@@ -41,6 +41,12 @@ export type VinextHeadersShimState = {
   connectionProbe: ConnectionProbeState | null;
   /** Error recorded by throwIfInsideCacheScope for dev diagnostics, persists even if caught by user code. */
   invalidDynamicUsageError: unknown;
+  /**
+   * Set once a dev request calls `io()`, which Next.js resolves in its
+   * Dynamic render stage. A `"use cache"` fill started after it arms no
+   * timeout.
+   */
+  devDynamicStageEntered?: boolean;
   pendingSetCookies: string[];
   draftModeCookieHeader: string | null;
   phase: HeadersAccessPhase;
@@ -188,6 +194,16 @@ export function recordInvalidDynamicUsageError(
 ): void {
   state.invalidDynamicUsageError ??= error;
   propagateInvalidDynamicUsageError(state, error);
+}
+
+export function markDevDynamicStageEntered(): void {
+  const state = getHeadersShimState();
+  // Outside a request the state is shared: leave it alone.
+  if (state !== _fallbackState) state.devDynamicStageEntered = true;
+}
+
+export function isDevDynamicStageEntered(): boolean {
+  return getHeadersShimState().devDynamicStageEntered === true;
 }
 
 export function markRenderRequestApiUsage(kind: RenderRequestApiKind): void {

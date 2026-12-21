@@ -320,9 +320,15 @@ describe("compiler.define forwarding to Vite", () => {
       import.meta.dirname,
       "fixtures/compiler-define-build-value-collisions",
     );
-    for (const [option, key] of [
-      ["define", "process.env.__VINEXT_DRAFT_MODE_SECRET"],
-      ["defineServer", "process.env.__VINEXT_PRERENDER_SECRET"],
+    for (const [fixture, option, key] of [
+      ["define", "define", "process.env.__VINEXT_DRAFT_MODE_SECRET"],
+      ["define-server", "defineServer", "process.env.__VINEXT_PRERENDER_SECRET"],
+      [
+        "define-static-page-generation-timeout",
+        "define",
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT",
+      ],
+      ["define-server-use-cache-timeout", "defineServer", "process.env.__VINEXT_USE_CACHE_TIMEOUT"],
     ] as const) {
       const plugins = vinext() as VinextPlugin[];
       const mainPlugin = plugins.find(
@@ -331,7 +337,7 @@ describe("compiler.define forwarding to Vite", () => {
       await expect(
         mainPlugin!.config!(
           {
-            root: path.join(fixtureDir, option === "define" ? "define" : "define-server"),
+            root: path.join(fixtureDir, fixture),
             build: {},
             plugins: [],
             optimizeDeps: {},

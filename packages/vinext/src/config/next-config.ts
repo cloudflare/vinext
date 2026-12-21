@@ -879,10 +879,10 @@ function resolveUseCacheTimeouts(
     Number.isFinite(staticPageGenerationTimeoutConfig)
       ? staticPageGenerationTimeoutConfig
       : DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
+  // Like Next.js, a configured number is kept as is, even zero or negative:
+  // its config schema only warns about those.
   const useCacheTimeout =
-    typeof useCacheTimeoutConfig === "number" &&
-    Number.isFinite(useCacheTimeoutConfig) &&
-    useCacheTimeoutConfig > 0
+    typeof useCacheTimeoutConfig === "number" && Number.isFinite(useCacheTimeoutConfig)
       ? useCacheTimeoutConfig
       : staticPageGenerationTimeout * 0.9;
   return { staticPageGenerationTimeout, useCacheTimeout };

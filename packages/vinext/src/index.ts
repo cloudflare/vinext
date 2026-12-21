@@ -686,6 +686,11 @@ const CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
   "vinext > web-vitals",
 ]);
 
+// Server-only defines the `"use cache"` runtime reads its fill timeout from.
+const USE_CACHE_TIMEOUT_REFERENCE = "process.env.__VINEXT_USE_CACHE_TIMEOUT";
+const STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE =
+  "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT";
+
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const RSC_ENVIRONMENTS = new Set(["rsc", "ssr", "client"]);
 const VINEXT_GENERATED_DIR_RE = /(?:^|[/\\])\.vinext(?:[/\\]|$)/;
@@ -4448,6 +4453,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         const serverOnlyDefines = new Set([
           DRAFT_MODE_SECRET_REFERENCE,
           PRERENDER_SECRET_REFERENCE,
+          USE_CACHE_TIMEOUT_REFERENCE,
+          STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE,
         ]);
         for (const [key, value] of Object.entries(nextConfig.compilerDefine)) {
           if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
@@ -9714,10 +9721,10 @@ export const loadServerActionClient = ${
         // The `"use cache"` fill timeout's inputs, in seconds, which Next.js
         // carries on its work store (`useCacheTimeout`,
         // `staticPageGenerationTimeout`). The cache runtime reads them.
-        serverDefines["process.env.__VINEXT_USE_CACHE_TIMEOUT"] = JSON.stringify(
+        serverDefines[USE_CACHE_TIMEOUT_REFERENCE] = JSON.stringify(
           String(nextConfig.useCacheTimeout),
         );
-        serverDefines["process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT"] = JSON.stringify(
+        serverDefines[STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE] = JSON.stringify(
           String(nextConfig.staticPageGenerationTimeout),
         );
 

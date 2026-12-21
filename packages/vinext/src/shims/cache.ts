@@ -24,6 +24,7 @@ import {
   markDynamicUsage as _markDynamic,
 } from "./headers.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
+import { markDevDynamicStageEntered } from "./internal/headers-state.js";
 import { sha256Hex } from "../utils/hash.js";
 import { isInsideUnifiedScope, getRequestContext } from "./unified-request-context.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
@@ -319,6 +320,9 @@ export function io(): Promise<void> {
   if (workUnitStore) {
     switch (workUnitStore.type) {
       case "request":
+        // Next.js resolves a dev request's `io()` in its Dynamic render stage,
+        // where a `"use cache"` fill arms no timeout.
+        if (process.env.NODE_ENV === "development") markDevDynamicStageEntered();
         return _resolvedIOPromise;
       case "prerender":
       case "prerender-client":

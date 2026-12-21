@@ -55,6 +55,7 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
+  isDevDynamicStageEntered,
   isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
@@ -285,7 +286,7 @@ export class UseCacheTimeoutError extends Error {
 function readSecondsDefine(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const seconds = Number(value);
-  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+  return value !== "" && Number.isFinite(seconds) ? seconds : undefined;
 }
 
 function getStaticPageGenerationTimeoutSeconds(): number {
@@ -332,10 +333,14 @@ function getUseCacheFillTimeoutMs(kind: "prerender" | "request"): number {
  * Whether a dev fill starts in what Next.js calls the Dynamic stage, where it
  * arms no timeout (prerendering never runs such a fill). vinext's dev render
  * has no stages, so this approximates the stage with what moves Next.js into
- * it: `connection()`, or a fetch with no cache config.
+ * it: `connection()`, `io()`, or a fetch with no cache config.
  */
 function startsInDevDynamicStage(): boolean {
-  return peekRenderRequestApiUsage().includes("connection") || peekUncachedFetchObservation();
+  return (
+    peekRenderRequestApiUsage().includes("connection") ||
+    isDevDynamicStageEntered() ||
+    peekUncachedFetchObservation()
+  );
 }
 
 type UseCacheFillTimeout = {

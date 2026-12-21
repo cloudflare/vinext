@@ -15,6 +15,10 @@ import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-use-cache-hanging");
+const NOT_FOUND_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-use-cache-hanging-not-found",
+);
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
 const TIMEOUT_MESSAGE =
   'A `"use cache"` function took too long during prerendering. The most common cause is passing unresolved request-specific arguments, such as `params` or `searchParams`, into the cached function. Resolve the data before calling the function and pass only the values you need.';
@@ -76,39 +80,66 @@ describe("use-cache-hanging (dev, useCacheTimeout: 2)", () => {
     expect(body).toContain('<p id="cached">cached</p>');
     expect(body).not.toContain(TIMEOUT_MESSAGE);
   }, 60_000);
+
+  it("doesn't time out a fill after io(), which resolves in the dynamic stage", async () => {
+    const body = await fetchPage("/io");
+    expect(body).toContain('<p id="cached">cached</p>');
+    expect(body).not.toContain(TIMEOUT_MESSAGE);
+  }, 60_000);
 });
+
+async function buildFixture(
+  fixtureDir: string,
+  prefix: string,
+  filter?: (src: string) => boolean,
+): Promise<{ failed: boolean; output: string }> {
+  const root = await createIsolatedFixture(fixtureDir, prefix, filter, NODE_MODULES_DIR);
+  try {
+    await execFileAsync(process.execPath, [CLI_PATH, "build"], {
+      cwd: root,
+      env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
+      // useCacheTimeout is 2s; a build still running after 90s is hung.
+      timeout: 90_000,
+      killSignal: "SIGKILL",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return { failed: false, output: "" };
+  } catch (error) {
+    const e = error as { stdout?: string; stderr?: string; killed?: boolean };
+    return {
+      failed: true,
+      output: `${e.stdout ?? ""}\n${e.stderr ?? ""}${e.killed ? "\n[build killed: hung]" : ""}`,
+    };
+  } finally {
+    removeIsolatedFixtureSync(root);
+  }
+}
 
 describe("use-cache-hanging (build)", () => {
   it("fails the build with a timeout error when a fill hangs during prerendering", async () => {
-    const root = await createIsolatedFixture(
+    // `/io` is a dev-only case: vinext's prerender doesn't settle a render
+    // suspended on `io()` yet, whether or not it fills a cache.
+    const { failed, output } = await buildFixture(
       FIXTURE_DIR,
       "vinext-use-cache-hanging-",
-      undefined,
-      NODE_MODULES_DIR,
+      (src) => !src.includes(`${path.sep}app${path.sep}io`),
     );
-    let output = "";
-    let failed = false;
-    try {
-      await execFileAsync(process.execPath, [CLI_PATH, "build"], {
-        cwd: root,
-        env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
-        // useCacheTimeout is 2s; a build still running after 90s is hung.
-        timeout: 90_000,
-        killSignal: "SIGKILL",
-        maxBuffer: 16 * 1024 * 1024,
-      });
-    } catch (error) {
-      failed = true;
-      const e = error as { stdout?: string; stderr?: string; killed?: boolean };
-      output = `${e.stdout ?? ""}\n${e.stderr ?? ""}${e.killed ? "\n[build killed: hung]" : ""}`;
-    } finally {
-      removeIsolatedFixtureSync(root);
-    }
     expect(failed, "the build should fail").toBe(true);
     expect(output).toContain(expectedTimeoutErrorMessage("/static"));
     expect(output).toContain("Prerender failed");
     // The runtime and dynamic pages are dynamic holes the prerender never fills.
     expect(output).not.toContain(expectedTimeoutErrorMessage("/runtime"));
     expect(output).not.toContain(expectedTimeoutErrorMessage("/dynamic"));
+  }, 150_000);
+
+  it("fails the build when the not-found page's fill hangs, even if it catches the error", async () => {
+    const { failed, output } = await buildFixture(
+      NOT_FOUND_FIXTURE_DIR,
+      "vinext-use-cache-hanging-not-found-",
+    );
+    expect(failed, "the build should fail").toBe(true);
+    expect(output).toContain(TIMEOUT_MESSAGE);
+    expect(output).toContain("Prerender failed");
+    expect(output).not.toContain("[build killed: hung]");
   }, 150_000);
 });
