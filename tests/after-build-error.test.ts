@@ -34,6 +34,10 @@ const NOT_FOUND_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found",
 );
+const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-error-not-found-redirect",
+);
 
 async function prerenderFixture(
   fixture: string,
@@ -193,6 +197,37 @@ describe("after() errors in the 404 page at build time fail the build", () => {
     });
     if (entry?.status === "error") {
       expect(entry.error).toBe('My cool error thrown inside after on route "/_not-found"');
+    }
+    expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
+  });
+});
+
+// Next.js' exportAppPage awaits afterRunner.executeAfter() right after it
+// buffers the render, before it reads the status, so a 404 page that
+// redirects still fails the build on a failed after() task.
+describe("after() errors in a redirecting 404 page at build time fail the build", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-error-not-found-redirect-"));
+    result = await prerenderFixture(NOT_FOUND_REDIRECT_FIXTURE, outDir);
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails /404 as fatal", () => {
+    const entry = result.routes.find((r) => r.route === "/404");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
+    if (entry?.status === "error") {
+      expect(entry.error).toBe(
+        'My cool error thrown inside after on route "/_not-found" before a redirect',
+      );
     }
     expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
   });

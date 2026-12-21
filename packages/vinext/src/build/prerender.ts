@@ -2442,9 +2442,11 @@ export async function prerenderApp({
         () => rscHandler(notFoundRequest),
       );
       // Next.js exports the 404 page as a page (export/routes/app-page.ts),
-      // so a failed after() task in its render fails the build.
+      // so a failed after() task in its render fails the build. It awaits
+      // executeAfter() before it reads the status, so this holds for any
+      // status the render answers with (a redirect too).
       const notFoundAfterError = readPrerenderAfterErrorHeader(notFoundRes.headers);
-      if (notFoundRes.status === 404 && notFoundAfterError !== null) {
+      if (notFoundAfterError !== null) {
         await notFoundRes.body?.cancel();
         results.push({ route: "/404", status: "error", error: notFoundAfterError, fatal: true });
       } else if (notFoundRes.status === 404) {
