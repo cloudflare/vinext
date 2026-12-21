@@ -74,6 +74,12 @@ type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> =
   globalErrorModule?: TModule | null;
   /** Whether experimental.globalNotFound is enabled for route-miss 404s. */
   globalNotFoundEnabled?: boolean;
+  /**
+   * next.config `experimental.authInterrupts`. Next.js loads the root
+   * forbidden and unauthorized files, and so checks their default exports,
+   * only when on.
+   */
+  authInterrupts?: boolean;
   /** Whether the app has a root `app/layout`, rather than only route-group root layouts. */
   hasAppRootLayout?: boolean;
   /** `app/not-found` in an app without `app/layout`, which renders in a default layout. */
@@ -198,6 +204,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
     getNavigationContext,
     globalErrorModule,
     globalNotFoundEnabled = false,
+    authInterrupts = false,
     appNotFoundModule = null,
     hasAppRootLayout = true,
     loadGlobalNotFoundModule,
@@ -337,8 +344,12 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             ...(hasAppRootLayout
               ? [
                   ...rootSegment([rootNotFoundModule], "not-found"),
-                  ...rootSegment([rootForbiddenModule], "forbidden"),
-                  ...rootSegment([rootUnauthorizedModule], "unauthorized"),
+                  ...(authInterrupts
+                    ? [
+                        ...rootSegment([rootForbiddenModule], "forbidden"),
+                        ...rootSegment([rootUnauthorizedModule], "unauthorized"),
+                      ]
+                    : []),
                 ]
               : rootSegment([appNotFoundModule], "not-found")),
           ]);

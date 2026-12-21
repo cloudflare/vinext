@@ -667,6 +667,11 @@ export type ResolvedNextConfig = {
   nextScriptWorkers: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound: boolean;
+  /**
+   * `experimental.authInterrupts`. Next.js loads forbidden and unauthorized
+   * files only when it is on, so only then are their default exports checked.
+   */
+  authInterrupts: boolean;
   /** Parsed body size limit for server actions in bytes (from experimental.serverActions.bodySizeLimit). Defaults to 1MB. */
   serverActionsBodySizeLimit: number;
   /** Verbatim body size limit config value (e.g. "2mb") for the "Body exceeded {limit} limit" error. Defaults to "1 MB". */
@@ -2169,6 +2174,7 @@ export async function resolveNextConfig(
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
+      authInterrupts: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       expireTime: DEFAULT_EXPIRE_TIME,
@@ -2390,6 +2396,7 @@ export async function resolveNextConfig(
   const inlineCss = experimental?.inlineCss === true;
   const nextScriptWorkers = Boolean(experimental?.nextScriptWorkers);
   const globalNotFound = experimental?.globalNotFound === true;
+  const authInterrupts = experimental?.authInterrupts === true;
   const prefetchInlining = normalizePrefetchInliningConfig(experimental?.prefetchInlining);
 
   // Validate experimental.appShells co-flags. Next.js requires all of the
@@ -2640,6 +2647,7 @@ export async function resolveNextConfig(
     inlineCss,
     nextScriptWorkers,
     globalNotFound,
+    authInterrupts,
     serverActionsBodySizeLimit,
     serverActionsBodySizeLimitLabel,
     expireTime,

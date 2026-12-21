@@ -219,6 +219,8 @@ type AppRouterConfig = {
   inlineCss?: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound?: boolean;
+  /** Load forbidden and unauthorized files (from experimental.authInterrupts). */
+  authInterrupts?: boolean;
   /** Enables Next.js Cache Components semantics for App Router document HTML. */
   cacheComponents?: boolean;
   /** Reads an MDX source's ESM exports, as the prerender listing does. */
@@ -1454,6 +1456,7 @@ function __createFallbackRenderer() {
   globalErrorModule: ${globalErrorVar ? globalErrorVar : "null"},
   loadGlobalNotFoundModule: __loadGlobalNotFoundModule,
   globalNotFoundEnabled: ${config?.globalNotFound === true},
+  authInterrupts: ${config?.authInterrupts === true},
   hasAppRootLayout: ${hasAppRootLayout},
   appNotFoundModule: ${appNotFoundVar ?? "null"},
   metadataRoutes,
@@ -1533,6 +1536,7 @@ async function buildPageElements(route, params, routePath, pageRequest, displayP
     rootNotFoundModule: ${rootNotFoundVar ? rootNotFoundVar : "null"},
     rootForbiddenModule: ${rootForbiddenVar ? rootForbiddenVar : "null"},
     rootUnauthorizedModule: ${rootUnauthorizedVar ? rootUnauthorizedVar : "null"},
+    authInterrupts: ${config?.authInterrupts === true},
     metadataRoutes,
     basePath: __basePath,
     trailingSlash: __trailingSlash,

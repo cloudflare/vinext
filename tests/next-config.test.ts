@@ -3112,6 +3112,7 @@ describe("detectNextIntlConfig", () => {
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
+      authInterrupts: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,

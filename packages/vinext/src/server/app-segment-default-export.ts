@@ -297,6 +297,12 @@ export function collectAppPageSegmentFiles(options: {
   rootNotFound?: SegmentModule;
   rootForbidden?: SegmentModule;
   rootUnauthorized?: SegmentModule;
+  /**
+   * next.config `experimental.authInterrupts`. Next.js loads forbidden and
+   * unauthorized files only when it is on (createComponentTreeInternal), so
+   * without it none of them is checked, an interception's included.
+   */
+  authInterrupts?: boolean;
   intercept?: AppPageSegmentIntercept | null;
   /**
    * The render is a slot interception beneath its source route, which the
@@ -310,6 +316,10 @@ export function collectAppPageSegmentFiles(options: {
 }): { pagePath: string; files: AppPageSegmentFile[] } {
   const { route, intercept } = options;
   let files: AppPageSegmentFile[] = [];
+  const withoutAuthInterrupts = (all: AppPageSegmentFile[]) =>
+    options.authInterrupts === true
+      ? all
+      : all.filter((file) => file.convention !== "forbidden" && file.convention !== "unauthorized");
   const add = (module: SegmentModule, convention: SegmentConvention, depth: number): void => {
     if (module) files.push({ module, convention, depth });
   };
@@ -452,7 +462,10 @@ export function collectAppPageSegmentFiles(options: {
   }
 
   if (!isIntercepting) {
-    return { pagePath: createAppPageSegmentPagePath(routeSegments), files };
+    return {
+      pagePath: createAppPageSegmentPagePath(routeSegments),
+      files: withoutAuthInterrupts(files),
+    };
   }
 
   // An interception's tree positions count from the directory that owns its
@@ -494,6 +507,6 @@ export function collectAppPageSegmentFiles(options: {
   // render by that route's App path.
   return {
     pagePath: createAppPageSegmentPagePath(sourcePageSegments ?? routeSegments),
-    files,
+    files: withoutAuthInterrupts(files),
   };
 }

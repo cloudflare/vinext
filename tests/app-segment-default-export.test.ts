@@ -190,9 +190,9 @@ describe("collectAppPageSegmentFiles", () => {
 
   it("checks the root boundaries, and a slot's page, or its default when it has no page", () => {
     const route = { layouts: [valid], layoutTreePositions: [0], routeSegments: ["blog"] };
-    expect(assertRender({ route, page: valid, rootForbidden: invalid() })).toContain(
-      '"/blog/forbidden"',
-    );
+    expect(
+      assertRender({ route, page: valid, rootForbidden: invalid(), authInterrupts: true }),
+    ).toContain('"/blog/forbidden"');
     for (const slot of [{ page: invalid() }, { default: invalid() }]) {
       expect(
         assertRender({
@@ -228,6 +228,7 @@ describe("collectAppPageSegmentFiles", () => {
         rootNotFound: invalid(),
         rootForbidden: invalid(),
         rootUnauthorized: invalid(),
+        authInterrupts: true,
       }),
     ).toBeNull();
     const { segmentNotFoundTreePositions: _, ...withoutSegmentData } = route;
@@ -265,6 +266,41 @@ describe("collectAppPageSegmentFiles", () => {
         page: valid,
       }),
     ).toContain('"/blog/layout"');
+  });
+
+  // Next.js loads forbidden and unauthorized files only with
+  // `experimental.authInterrupts` (createComponentTreeInternal).
+  it("checks the forbidden and unauthorized files only with authInterrupts", () => {
+    const options = {
+      route: {
+        layouts: [valid, valid],
+        layoutTreePositions: [0, 1],
+        routeSegments: ["feed"],
+        forbiddens: [null, invalid()],
+        segmentUnauthorizeds: [invalid()],
+        segmentUnauthorizedTreePositions: [1],
+        slots: {
+          "modal@app/feed/@modal": { name: "modal", layoutIndex: 1, page: valid },
+        },
+      },
+      page: valid,
+      rootForbidden: invalid(),
+      rootUnauthorized: invalid(),
+      intercept: {
+        interceptSlotKey: "modal@app/feed/@modal",
+        interceptPage: valid,
+        interceptSourcePageSegments: ["feed", "@modal", "(.)photo", "[id]"],
+        interceptBranchSegments: ["(.)photo", "[id]"],
+        interceptForbiddens: [invalid()],
+        interceptForbiddenTreePositions: [1],
+        interceptUnauthorizeds: [invalid()],
+        interceptUnauthorizedTreePositions: [2],
+      },
+    };
+    expect(assertRender(options)).toBeNull();
+    expect(assertRender({ ...options, authInterrupts: true })).toBe(
+      'The default export is not a React Component in "/feed/(.)photo/[id]/forbidden"',
+    );
   });
 
   // A synthetic slot-only route has no per-segment error files, and the route

@@ -344,6 +344,11 @@ export type BuildPageElementsOptions<
   rootForbiddenModule?: TModule | null;
   /** Root-level unauthorized.tsx module. Present when the app defines this file. */
   rootUnauthorizedModule?: TModule | null;
+  /**
+   * next.config `experimental.authInterrupts`. Next.js loads forbidden and
+   * unauthorized files, and so checks their default exports, only when on.
+   */
+  authInterrupts?: boolean;
   /** File-based metadata routes (favicon, manifest, sitemap, etc.). */
   metadataRoutes: readonly MetadataFileRoute[];
   /**
@@ -465,6 +470,7 @@ export async function buildPageElements<
       rootNotFound: rootNotFoundModule,
       rootForbidden: rootForbiddenModule,
       rootUnauthorized: rootUnauthorizedModule,
+      authInterrupts: options.authInterrupts === true,
       intercept: opts,
       // Beneath its source, the client keeps the source's segments below the
       // intercepted slot's owner (see `retainedSourceHead` below).

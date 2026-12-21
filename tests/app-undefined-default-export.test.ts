@@ -62,6 +62,16 @@ describe("App Router segment file without a default export (dev)", () => {
     expect(await res.text()).toContain("hello world");
   });
 
+  // Without `experimental.authInterrupts`, Next.js never loads forbidden.js or
+  // unauthorized.js, so their invalid default exports (in this fixture's root)
+  // fail neither a route nor the /_not-found page.
+  it("leaves the forbidden and unauthorized files alone without authInterrupts", async () => {
+    const res = await fetch(`${baseUrl}/does-not-exist`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 300)).toBe(404);
+    expect(body).not.toContain("The default export is not a React Component");
+  });
+
   it.each(FAILING_PATHS)(
     "errors for %s with Next.js' message",
     async (pathname, segment) => {
