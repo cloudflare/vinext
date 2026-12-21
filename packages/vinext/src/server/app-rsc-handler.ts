@@ -3134,7 +3134,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       return canClaim;
     });
   };
-  // The App route that dispatched past a rejection, under its own cache entry.
+  // The App route that dispatched past a rejection, under its own cache entry,
+  // when the build can seed that entry (the path was not rewritten).
   let resumedRoutePattern: string | null = null;
   // The cache bypass a match adds, restored when routing resumes past it.
   let bypassInterceptionContextCacheBeforeMatch = bypassInterceptionContextCache;
@@ -3492,7 +3493,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       rejectedRoutePatterns.size > 0
         ? resumedRouteCachePathname(resolvedCachePathname, route.pattern)
         : resolvedCachePathname;
-    resumedRoutePattern = rejectedRoutePatterns.size > 0 ? route.pattern : null;
+    // The build can seed only a key it rebuilds from the prerendered path and
+    // route: a rewritten render's key also holds the rewritten path, so it is
+    // left to runtime.
+    resumedRoutePattern =
+      rejectedRoutePatterns.size > 0 && cleanPathnameIsRequestPathname ? route.pattern : null;
     // Hydrate lazy page/route-handler modules before the page-vs-handler dispatch
     // branch and any downstream synchronous module reads.
     if (options.ensureRouteLoaded) {
@@ -3841,9 +3846,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   ) {
     // A rejecting route reads the entry stored under the path before it checks
     // its params, so the build seeds an App route reached past a rejection
-    // under that route's own entry, as runtime stores it. Anything else that
-    // answers is left to runtime, as the Pages pipeline leaves a page reached
-    // past `fallback: false`.
+    // under that route's own entry, as runtime stores it. A rewritten App
+    // render, or anything else that answers, is left to runtime, as the Pages
+    // pipeline leaves a page reached past `fallback: false`.
     const headers = new Headers(response.headers);
     if (resumedRoutePattern !== null) {
       headers.set(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, resumedRoutePattern);

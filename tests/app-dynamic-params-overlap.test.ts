@@ -162,7 +162,7 @@ describe.each(targets)("dynamicParams = false overlap (%s)", (_name, start) => {
     const isrRoutes = target.prerenderRoutes.filter((route) =>
       route.route.startsWith("/isr-overlap/"),
     );
-    expect(isrRoutes).toHaveLength(2);
+    expect(isrRoutes).toHaveLength(3);
     expect(isrRoutes).toContainEqual(
       expect.objectContaining({
         route: "/isr-overlap/:slug",
@@ -183,6 +183,28 @@ describe.each(targets)("dynamicParams = false overlap (%s)", (_name, start) => {
         resumed: true,
       }),
     );
+    // A rewrite sends `aliased` to a path the closed route rejects. Runtime
+    // keys that render by the rewritten path too, which the manifest does not
+    // record, so the build leaves it to runtime rather than seed a key no
+    // request reads.
+    expect(isrRoutes).toContainEqual(
+      expect.objectContaining({ route: "/isr-overlap/:rest+", status: "skipped" }),
+    );
+    expect(isrRoutes).not.toContainEqual(expect.objectContaining({ path: "/isr-overlap/aliased" }));
+  });
+
+  it("caches a rewritten catch-all render past the closed route at runtime", async () => {
+    const cacheStates: Array<string | null> = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await fetch(`${target.baseUrl}/isr-overlap/aliased`);
+      cacheStates.push(response.headers.get("x-nextjs-cache"));
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain('<p id="catch-all">rewrite-target</p>');
+      expect(html).not.toContain("Specific route");
+    }
+    // Rendered on the first request, then read back from its runtime entry.
+    if (_name === "production") expect(cacheStates).toEqual(["MISS", "HIT"]);
   });
 
   it("answers an unlisted route-tree prefetch with the less specific catch-all's tree", async () => {
