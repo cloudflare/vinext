@@ -549,6 +549,34 @@ describe("PostCSS config requiring a local CommonJS plugin under type: module", 
     },
   );
 
+  it("finds a config in a parent directory, as Vite searches up to the workspace root", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    // `app/` has no config of its own: the fixture root's postcss.config.cjs applies.
+    const result = await resolvePostcssStringPlugins(path.join(FIXTURE, "app"));
+    expect(result?.plugins).toHaveLength(1);
+    expect(result!.plugins[0]).toHaveProperty("postcss", true);
+  });
+
+  it("searches from a string css.postcss instead of the project root", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    // The project root's config needs the fallback, but Vite would load the
+    // .postcssrc.json the explicit search path selects.
+    expect(
+      await resolvePostcssStringPlugins(FIXTURE, path.join(FIXTURE, "postcssrc-priority")),
+    ).toBeUndefined();
+  });
+
+  it("reports an error the config throws when only the fallback can evaluate it", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const configPath = path.join(FIXTURE, "fallback-error", "postcss.config.cjs");
+    await expect(resolvePostcssStringPlugins(path.dirname(configPath))).rejects.toThrow(
+      `Failed to load PostCSS config (${configPath}): config failed after loading its options`,
+    );
+  });
+
   it("reports a plugin that fails to load from a config only the fallback loads", async () => {
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");

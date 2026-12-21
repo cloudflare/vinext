@@ -4641,11 +4641,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // inject via css.postcss so Vite uses the resolved plugins. The same
         // goes for configs only vinext's CommonJS fallback can load (a
         // CommonJS file that "type": "module" makes Node load as ESM).
-        // Only do this if the user hasn't already set css.postcss inline.
+        // Only do this if the user hasn't already set css.postcss inline. A
+        // string css.postcss is where Vite searches for the config file.
         // oxlint-disable-next-line typescript/no-explicit-any
         let postcssOverride: { plugins: any[] } | undefined;
-        if (!config.css?.postcss || typeof config.css.postcss === "string") {
-          postcssOverride = await resolvePostcssStringPlugins(root);
+        const userPostcss = config.css?.postcss;
+        if (!userPostcss || typeof userPostcss === "string") {
+          postcssOverride = await resolvePostcssStringPlugins(root, userPostcss || undefined);
         }
 
         // Translate `sassOptions` from next.config into Vite's
