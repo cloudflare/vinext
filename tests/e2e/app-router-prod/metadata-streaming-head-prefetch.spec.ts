@@ -46,8 +46,19 @@ test("shows a settled head prefetch on navigation while the page's own metadata 
   const headResponse = await headPrefetch;
   await waitForResponseEnd(page, headResponse);
   // The head alone: no prefetch renders the page of a route that renders
-  // dynamically and has no loading boundary.
-  const headPayload = await headResponse.text();
+  // dynamically and has no loading boundary. Chromium can report a streamed
+  // response the page read whole as aborted, and Playwright then keeps only
+  // part of its body (see waitForResponseEnd), so the payload is checked
+  // with the same request sent again.
+  const headRequestHeaders = Object.fromEntries(
+    Object.entries(await headResponse.request().allHeaders()).filter(
+      // The browser accepts encodings the API client doesn't decode.
+      ([name]) => !name.startsWith(":") && name !== "accept-encoding",
+    ),
+  );
+  const headPayload = await (
+    await page.request.get(headResponse.url(), { headers: headRequestHeaders })
+  ).text();
   expect(headPayload).toContain("<title>slow page</title>");
   expect(headPayload).not.toContain('"id":"slow"');
 
