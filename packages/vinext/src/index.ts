@@ -29,6 +29,7 @@ import {
   parseModuleRecord,
   parseProgram,
   TRIVIA_PATTERN,
+  walkAst,
   type ModuleRecord,
 } from "./plugins/ast-utils.js";
 import {
@@ -1008,41 +1009,77 @@ const LOOSE_COMMONJS_EXTENSION_RE = /\.c?js$/i;
 const COMMONJS_WRAPPER_NAMES = new Set(["exports", "require", "module", "__filename", "__dirname"]);
 
 /**
- * Whether `code` has the syntax Node's module syntax detection reads as ESM:
- * `import` / `export`, `import.meta` or top-level `await` (oxc's
- * `hasModuleSyntax`), or a top-level lexical declaration of a CommonJS wrapper
- * parameter (`const require = …`), which can't compile inside the wrapper.
- * Code that the script parse rejects but that parses as a module (such as a
- * top-level `for await`, which `hasModuleSyntax` doesn't report) can only be
- * ESM, as Node retries it; code that doesn't parse as a module can't be.
+ * Whether `program` binds `require` anywhere (a declaration, a parameter, a
+ * catch binding or an assignment). vite-plugin-commonjs isn't scope-aware: it
+ * would turn a call of that local `require` into an import.
  */
-function hasNodeModuleSyntax(code: string): boolean {
-  const record = parseModuleRecord(code, "js");
-  if (record === null) {
-    try {
-      parseProgram(code, { sourceType: "module" });
-      return true;
-    } catch {
-      return false;
+function bindsRequire(program: ESTree.Program): boolean {
+  const names = new Set<string>();
+  walkAst(program, (node) => {
+    // Only a few node types matter here.
+    // oxlint-disable-next-line typescript/switch-exhaustiveness-check
+    switch (node.type) {
+      case "VariableDeclarator":
+        collectBindingNames(node.id, names);
+        break;
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+        collectBindingNames(node.id, names);
+        for (const param of node.params) collectBindingNames(param, names);
+        break;
+      case "ArrowFunctionExpression":
+        for (const param of node.params) collectBindingNames(param, names);
+        break;
+      case "ClassDeclaration":
+      case "ClassExpression":
+        collectBindingNames(node.id, names);
+        break;
+      case "CatchClause":
+        collectBindingNames(node.param, names);
+        break;
+      case "AssignmentExpression":
+        collectBindingNames(node.left, names);
+        break;
+      default:
+        break;
     }
-  }
-  if (record.hasModuleSyntax) return true;
+  });
+  return names.has("require");
+}
+
+/**
+ * Whether the browser should get loose `node_modules` file `code` converted
+ * from CommonJS. A `.js` file isn't CommonJS when it has the syntax Node's
+ * module syntax detection reads as ESM: `import` / `export`, `import.meta` or
+ * top-level `await` (oxc's `hasModuleSyntax`), or a top-level lexical
+ * declaration of a CommonJS wrapper parameter (`const require = …`), which
+ * can't compile inside the wrapper. Code that the script parse rejects is
+ * left as it is: if it parses as a module (such as a top-level `for await`,
+ * which `hasModuleSyntax` doesn't report) it is ESM, as Node retries it, and
+ * otherwise it isn't valid CommonJS either. CommonJS that binds `require`
+ * itself ({@link bindsRequire}) is left as it is too.
+ */
+function shouldConvertLooseCommonJs(code: string, isCjsExtension: boolean): boolean {
+  const record = parseModuleRecord(code, "js");
+  if (record === null || (!isCjsExtension && record.hasModuleSyntax)) return false;
   let program: ESTree.Program;
   try {
     program = parseProgram(code);
   } catch {
     return false;
   }
-  const names = new Set<string>();
-  for (const statement of program.body) {
-    if (statement.type === "ClassDeclaration") {
-      collectBindingNames(statement.id, names);
-    } else if (statement.type === "VariableDeclaration" && statement.kind !== "var") {
-      for (const declarator of statement.declarations) collectBindingNames(declarator.id, names);
+  if (!isCjsExtension) {
+    const names = new Set<string>();
+    for (const statement of program.body) {
+      if (statement.type === "ClassDeclaration") {
+        collectBindingNames(statement.id, names);
+      } else if (statement.type === "VariableDeclaration" && statement.kind !== "var") {
+        for (const declarator of statement.declarations) collectBindingNames(declarator.id, names);
+      }
     }
+    for (const name of names) if (COMMONJS_WRAPPER_NAMES.has(name)) return false;
   }
-  for (const name of names) if (COMMONJS_WRAPPER_NAMES.has(name)) return true;
-  return false;
+  return !bindsRequire(program);
 }
 
 /**
@@ -1052,7 +1089,7 @@ function hasNodeModuleSyntax(code: string): boolean {
  * `node_modules/external-module-with-long-name.js`. Node's package scope
  * lookup stops at a `node_modules` directory, so such a `.cjs` file is
  * CommonJS, and so is a `.js` one unless its syntax makes it ESM
- * ({@link hasNodeModuleSyntax}); an `.mjs` one stays ESM. No
+ * ({@link shouldConvertLooseCommonJs}); an `.mjs` one stays ESM. No
  * dependency pre-bundle covers it: the browser would get its `module.exports`
  * as is.
  */
@@ -1065,7 +1102,7 @@ function isLooseCommonJsNodeModulesFile(file: string, code: string): boolean {
     if (parent === directory) return false;
     directory = parent;
   }
-  return /\.cjs$/i.test(file) || !hasNodeModuleSyntax(code);
+  return shouldConvertLooseCommonJs(code, /\.cjs$/i.test(file));
 }
 
 // Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's

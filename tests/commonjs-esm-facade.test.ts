@@ -284,33 +284,62 @@ describe("addModuleExportsObjectKeys", () => {
     expect(await exportedValues(added!)).toMatchObject({ foo: 1 });
   });
 
-  it.each([
-    [
-      "an alias of module.exports",
-      [
-        `module.exports = { foo: 1, bar: 2 };`,
-        `const alias = module.exports;`,
-        `Object.defineProperty(alias, "foo", { get() { throw new Error("getter ran"); } });`,
-      ],
-    ],
-    [
-      "a later object that isn't a literal",
-      [
-        `module.exports = { foo: 1, bar: 2 };`,
-        `module.exports = Object.create(null, {`,
-        `  foo: { enumerable: true, get() { throw new Error("getter ran"); } },`,
-        `  bar: { enumerable: true, value: 2 },`,
-        `});`,
-      ],
-    ],
-  ])("reads only own data properties, so a getter from %s never runs", async (_name, lines) => {
-    const { added } = await transformAndAdd(lines.join("\n"));
+  it("reads only own data properties, so a getter defined through an alias never runs", async () => {
+    const source = [
+      `module.exports = { foo: 1, bar: 2 };`,
+      `const alias = module.exports;`,
+      `Object.defineProperty(alias, "foo", { get() { throw new Error("getter ran"); } });`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
 
     expect(added).toMatch(/ as foo\b/);
     // Evaluating the module doesn't call the getter. (The test runner's
     // interop reads a missing `foo` from the default export, so `foo` itself
     // isn't read here.)
     expect((await exportedValues(added!)).bar).toBe(2);
+  });
+
+  it.each([
+    [
+      `module.exports = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("trap ran"); } });`,
+    ],
+    [
+      `module.exports = Object.create(null, { foo: { enumerable: true, get() { throw new Error("getter ran"); } } });`,
+    ],
+    [`(() => { module.exports = new Proxy({}, {}); })();`],
+    [`module["exports"] ||= new Proxy({}, {});`],
+    [`[module.exports] = [new Proxy({}, {})];`],
+    [`Object.assign(module, { exports: new Proxy({}, {}) });`],
+    [`const m = module; m.exports = new Proxy({}, {});`],
+  ])(
+    "leaves every key alone when module.exports may end up something else: %s",
+    async (replacement) => {
+      const source = [`module.exports = { foo: 1, bar: 2 };`, replacement].join("\n");
+      const { added } = await transformAndAdd(source);
+
+      expect(added).toBeUndefined();
+    },
+  );
+
+  it("still exports the keys when module.exports is only read, extended or checked", async () => {
+    const source = [
+      `module.exports = { foo: 1 };`,
+      `module.exports.bar = 2;`,
+      `const api = module.exports;`,
+      `globalThis.hasModule = typeof module === "object" && api === module["exports"];`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toMatch(/ as foo\b/);
+    expect((await exportedValues(added!)).foo).toBe(1);
+  });
+
+  it("reads the keys even when the module binds Object itself", async () => {
+    const source = [`module.exports = { foo: 1 };`, `const Object = null;`].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toMatch(/ as foo\b/);
+    expect((await exportedValues(added!)).foo).toBe(1);
   });
 
   it("doesn't export then, which would make the namespace thenable", async () => {

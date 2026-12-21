@@ -1,6 +1,12 @@
 import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
-import { parseProgram, scriptParserLanguage, staticStringValue, walkAst } from "./ast-utils.js";
+import {
+  forEachAstChild,
+  parseProgram,
+  scriptParserLanguage,
+  staticStringValue,
+  walkAst,
+} from "./ast-utils.js";
 import {
   commonJsPrependedBlocksEnd,
   EXPORT_FACADE_END,
@@ -91,18 +97,21 @@ function isModuleExports(node: ESTree.Node): boolean {
 
 /**
  * The object literal `expression` assigns to `module.exports`, directly or
- * through a chain such as `exports = module.exports = { … }`, or `undefined`.
+ * through a chain such as `exports = module.exports = { … }`, with the
+ * assignments to `module.exports` in it, or `undefined`.
  */
 function moduleExportsObjectLiteral(
   expression: ESTree.Expression | null | undefined,
-): ESTree.ObjectExpression | undefined {
-  let assignsModuleExports = false;
+): { literal: ESTree.ObjectExpression; assignments: ESTree.AssignmentExpression[] } | undefined {
+  const assignments: ESTree.AssignmentExpression[] = [];
   let value = expression;
   while (value?.type === "AssignmentExpression" && value.operator === "=") {
-    if (isModuleExports(value.left)) assignsModuleExports = true;
+    if (isModuleExports(value.left)) assignments.push(value);
     value = value.right;
   }
-  return assignsModuleExports && value?.type === "ObjectExpression" ? value : undefined;
+  return assignments.length > 0 && value?.type === "ObjectExpression"
+    ? { literal: value, assignments }
+    : undefined;
 }
 
 /**
@@ -181,6 +190,77 @@ function redefinedExportKeys(program: ESTree.Program): Set<string> | undefined {
   return unknownKey ? undefined : keys;
 }
 
+// Where a `module.exports` (or a bare `module`) can be given a new value, or
+// handed out so it can be: as an assignment, destructuring or loop target, or
+// the operand of `++` / `--` or `delete`.
+function isWriteTarget(node: ESTree.Node, parents: ReadonlyMap<ESTree.Node, ESTree.Node>): boolean {
+  const parent = parents.get(node);
+  if (parent === undefined) return false;
+  // Only a few node types matter here.
+  // oxlint-disable-next-line typescript/switch-exhaustiveness-check
+  switch (parent.type) {
+    case "AssignmentExpression":
+    case "AssignmentPattern":
+    case "ForInStatement":
+    case "ForOfStatement":
+      return parent.left === node;
+    case "UpdateExpression":
+    case "RestElement":
+    case "ArrayPattern":
+      return true;
+    case "UnaryExpression":
+      return parent.operator === "delete";
+    case "Property":
+      return parent.value === node && parents.get(parent)?.type === "ObjectPattern";
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether `module.exports` can only hold one of the object literals of
+ * `allowed`, the top-level assignments the facade reads keys from (or the
+ * plugin's initial `{}`), once the module has run: `module` is only ever used
+ * as `module.exports` (however its member is spelled), and `module.exports` is
+ * never given a value anywhere else. The facade then reads an ordinary object,
+ * never a `Proxy` whose traps would run code the module never runs itself.
+ */
+function moduleExportsIsOnlyLiterals(
+  program: ESTree.Program,
+  allowed: ReadonlySet<ESTree.Node>,
+): boolean {
+  const parents = new Map<ESTree.Node, ESTree.Node>();
+  let safe = true;
+  walkAst(program, (node) => {
+    if (!safe) return false;
+    forEachAstChild(node, (child) => parents.set(child, node));
+    if (node.type !== "Identifier" || node.name !== "module") return;
+    const parent = parents.get(node);
+    // A property name or a label, not a reference, or a `typeof module` check.
+    if (
+      (parent?.type === "UnaryExpression" && parent.operator === "typeof") ||
+      (parent?.type === "MemberExpression" && parent.property === node && !parent.computed) ||
+      ((parent?.type === "Property" ||
+        parent?.type === "MethodDefinition" ||
+        parent?.type === "PropertyDefinition") &&
+        parent.key === node &&
+        !parent.computed) ||
+      ((parent?.type === "LabeledStatement" ||
+        parent?.type === "BreakStatement" ||
+        parent?.type === "ContinueStatement") &&
+        parent.label === node)
+    ) {
+      return;
+    }
+    if (parent === undefined || !isStaticMember(parent, "module", "exports")) {
+      safe = false;
+      return;
+    }
+    if (isWriteTarget(parent, parents) && !allowed.has(parents.get(parent)!)) safe = false;
+  });
+  return safe;
+}
+
 /**
  * Whether `property` is a `__proto__: value` (or `"__proto__": value`)
  * prototype setter.
@@ -209,6 +289,7 @@ function isPrototypeSetter(property: ESTree.ObjectProperty | ESTree.ObjectMethod
 function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
   const keys = new Set<string>();
   const literals: ESTree.ObjectExpression[] = [];
+  const assignments = new Set<ESTree.Node>();
   for (const statement of program.body) {
     const candidates =
       statement.type === "ExpressionStatement"
@@ -217,8 +298,10 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
           ? statement.declarations.map((declarator) => declarator.init)
           : [];
     for (const candidate of candidates) {
-      const literal = moduleExportsObjectLiteral(candidate);
-      if (literal) literals.push(literal);
+      const found = moduleExportsObjectLiteral(candidate);
+      if (!found) continue;
+      literals.push(found.literal);
+      for (const assignment of found.assignments) assignments.add(assignment);
     }
   }
   const accessorKeys = new Set<string>();
@@ -239,6 +322,7 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
   // so may a key the module redefines.
   for (const key of accessorKeys) keys.delete(key);
   if (keys.size === 0) return keys;
+  if (!moduleExportsIsOnlyLiterals(program, assignments)) return new Set();
   const redefined = redefinedExportKeys(program);
   if (redefined === undefined) return new Set();
   for (const key of redefined) keys.delete(key);
@@ -313,11 +397,13 @@ export function addModuleExportsObjectKeys(
   while (decodedSource.includes(prefix)) prefix += "$";
   // Reads only an own data property, so no getter (inherited, or one the
   // static checks above can't see, such as one defined through an alias of
-  // `module.exports`) runs while the module initializes. Every key binding
-  // ends in `__`, so none can be named like this helper.
+  // `module.exports`) runs while the module initializes. It reaches
+  // `Object.getOwnPropertyDescriptor` through an object literal, which a
+  // binding named `Object` in the module can't shadow. Every key binding ends
+  // in `__`, so none can be named like this helper.
   const read = `${prefix}read`;
   const declarations = [
-    `function ${read}(key) { const exports = module.exports; const descriptor = exports == null ? undefined : Object.getOwnPropertyDescriptor(exports, key); return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined; }`,
+    `function ${read}(key) { const exports = module.exports; const descriptor = exports == null ? undefined : ({}).constructor.getOwnPropertyDescriptor(exports, key); return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined; }`,
     ...names.map((name) => `const ${prefix}${name}__ = ${read}(${JSON.stringify(name)});`),
   ];
   const exports = names.map((name) => `${prefix}${name}__ as ${name}`);
