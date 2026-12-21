@@ -702,6 +702,9 @@ describe("App prerender endpoint helpers", () => {
       static override getInitialProps = () => ({ pageProps: {} });
     }
     const Page = Object.assign(() => null, { getInitialProps: () => ({}) });
+    // `next build` tests these exports for truthiness (build/utils.ts).
+    const PageWithValue = Object.assign(() => null, { getInitialProps: {} });
+    const AppWithValue = Object.assign(() => null, { getInitialProps: {} });
     const request = (pattern: string, appComponent: unknown = null) =>
       handleAppPrerenderEndpoint(
         new Request(`http://localhost/__vinext/prerender/pages-static-paths?pattern=${pattern}`),
@@ -727,6 +730,16 @@ describe("App prerender endpoint helpers", () => {
             },
             {
               isDynamic: true,
+              module: { getServerSideProps: {}, getStaticPaths },
+              pattern: "/server-value/:slug",
+            },
+            {
+              isDynamic: true,
+              module: { default: PageWithValue, getStaticPaths },
+              pattern: "/initial-props-value/:slug",
+            },
+            {
+              isDynamic: true,
               // Next.js counts any truthy export (build/utils.ts `!!getStaticProps`).
               module: { config: { runtime: "experimental-edge" }, getStaticProps: {} },
               pattern: "/edge-ssg-value/:id",
@@ -741,6 +754,9 @@ describe("App prerender endpoint helpers", () => {
       ["/edge/:slug", null],
       ["/initial-props/:slug", null],
       ["/:slug", CustomApp],
+      ["/server-value/:slug", null],
+      ["/initial-props-value/:slug", null],
+      ["/:slug", AppWithValue],
     ] as const) {
       const response = await request(pattern, appComponent);
       expect(response?.status).toBe(204);

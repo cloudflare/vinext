@@ -1,4 +1,3 @@
-import { getRuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { isEdgeApiRuntime } from "./edge-api-runtime.js";
 
 /**
@@ -69,15 +68,16 @@ export function pagesStaticPathsUsageFailsBuild(
   appComponent: unknown,
   isEdgeRuntime: boolean,
 ): boolean {
-  // Any truthy export, as in the assertion and `next build`
-  // (build/utils.ts `hasStaticProps = !!getStaticProps`).
+  // The build's own predicates, which test exports for truthiness
+  // (build/utils.ts `isPageStatic`: `hasStaticProps = !!getStaticProps`,
+  // `!!getServerSideProps`, `!!Comp?.getInitialProps`; `hasCustomGetInitialProps`
+  // compares a custom `_app`'s `getInitialProps` with `origGetInitialProps`).
   if (pageModule.getStaticProps) return true;
-  type DataKindArgs = Parameters<typeof getRuntimePagesDataKind>;
-  const dataKind = getRuntimePagesDataKind(
-    pageModule as DataKindArgs[0],
-    (appComponent ?? null) as DataKindArgs[1],
-  );
-  return dataKind === "none" && !isEdgeRuntime;
+  if (isEdgeRuntime || pageModule.getServerSideProps) return false;
+  const page = pageModule.default as { getInitialProps?: unknown } | null | undefined;
+  if (page?.getInitialProps) return false;
+  const app = appComponent as { getInitialProps?: unknown; origGetInitialProps?: unknown } | null;
+  return !app || app.getInitialProps === app.origGetInitialProps;
 }
 
 // The page's `runtime` (or `config.runtime`) export. Read here rather than
