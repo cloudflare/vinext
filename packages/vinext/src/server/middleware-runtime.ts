@@ -12,7 +12,7 @@ import {
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
 import { NextFetchEvent, NextRequest } from "vinext/shims/server";
-import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { runInMiddlewareWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { runWithMiddlewareRequestHeaders } from "vinext/shims/internal/middleware-request-headers-scope";
 import { normalizePath } from "./normalize-path.js";
 import {
@@ -436,7 +436,7 @@ function releaseMiddlewareRequestBody(
 
 export function executeMiddleware(options: ExecuteMiddlewareOptions): Promise<MiddlewareResult> {
   // Next.js runs middleware with a work store, in Pages Router apps too.
-  return runInWorkStoreScope(() => executeMiddlewareModule(options));
+  return runInMiddlewareWorkStoreScope(() => executeMiddlewareModule(options));
 }
 
 async function executeMiddlewareModule(

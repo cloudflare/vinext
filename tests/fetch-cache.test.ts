@@ -3285,6 +3285,59 @@ describe("fetch cache shim", () => {
       expect(response.ok).toBe(true);
     });
 
+    it("validates a middleware waitUntil fetch with middleware's route and settings", async () => {
+      // Next.js's adapter runs middleware with a work store of its own (page
+      // "/", no fetchCache), which its waitUntil work keeps after the request
+      // moves on: packages/next/src/server/web/adapter.ts.
+      const { executeMiddleware } =
+        await import("../packages/vinext/src/server/middleware-runtime.js");
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      const firstGate = new Promise<void>((resolve) => (releaseFirst = resolve));
+      const secondGate = new Promise<void>((resolve) => (releaseSecond = resolve));
+      const outcomes: unknown[] = [];
+      const record = (promise: Promise<Response>) =>
+        promise.then(
+          () => outcomes.push("fetched"),
+          (error: unknown) => outcomes.push((error as Error).message),
+        );
+
+      await runWithRequestContext(createRequestContext(), async () => {
+        const result = await executeMiddleware({
+          isProxy: false,
+          module: {
+            default(_request: unknown, event: { waitUntil(promise: Promise<unknown>): void }) {
+              const invalid = { next: { revalidate: "1" as unknown as number } };
+              event.waitUntil(
+                firstGate.then(() =>
+                  record(fetch("https://api.example.com/middleware-late-1", invalid)),
+                ),
+              );
+              event.waitUntil(
+                secondGate.then(() =>
+                  record(fetch("https://api.example.com/middleware-late-2", invalid)),
+                ),
+              );
+            },
+          },
+          request: new Request("http://localhost:3000/blog/hello"),
+        });
+
+        // The page the request routes to sets its own fetch settings.
+        setCurrentFetchRoute("/blog/[slug]");
+        releaseFirst();
+        await firstGate;
+        setCurrentFetchCacheMode("force-no-store");
+        setCurrentForceDynamicFetchDefault(true);
+        releaseSecond();
+        await Promise.all(result.waitUntilPromises ?? []);
+      });
+
+      const message = 'Invalid revalidate value "1" on "/", must be a non-negative number or false';
+      expect(outcomes).toEqual([message, message]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
     it("records an explicit cache: default fetch as uncached", async () => {
       await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
 

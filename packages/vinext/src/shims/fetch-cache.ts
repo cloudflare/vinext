@@ -53,7 +53,10 @@ import {
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
-import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
+import {
+  isInsideMiddlewareWorkStoreScope,
+  isInsideWorkStoreScope,
+} from "./internal/work-store-scope.js";
 import { isValidRevalidateValue, validateRevalidate } from "./internal/validate-revalidate.js";
 import {
   getRequestContext,
@@ -1191,10 +1194,15 @@ function throwIfInvalidFetchRevalidate(
   state: FetchCacheState,
 ): void {
   if (isValidRevalidateValue(revalidate) || !isInsideWorkStoreScope()) return;
+  // Middleware's work store is its own in Next.js: route "/", with no
+  // `fetchCache` or force-dynamic default. Its `waitUntil` work shares the
+  // request's fetch state with the page rendered after it, so it reads none
+  // of that page's settings.
+  const inMiddleware = isInsideMiddlewareWorkStoreScope();
   // Next.js's `getRequestMeta('cache')`: the call's mode, else the Request's,
   // which is "default" when it set none.
   const cacheConfig = init?.cache || (input instanceof Request ? input.cache : undefined);
-  const mode = state.currentFetchCacheMode;
+  const mode = inMiddleware ? null : state.currentFetchCacheMode;
   const optsOut =
     cacheConfig === "no-cache" ||
     cacheConfig === "no-store" ||
@@ -1202,10 +1210,14 @@ function throwIfInvalidFetchRevalidate(
     mode === "only-no-store" ||
     isInsideUnstableCacheCallback();
   const forceDynamicDefault =
-    state.currentForceDynamicFetchDefault && mode === null && !cacheConfig && !revalidate;
+    !inMiddleware &&
+    state.currentForceDynamicFetchDefault &&
+    mode === null &&
+    !cacheConfig &&
+    !revalidate;
   if (optsOut || forceDynamicDefault) return;
   // Middleware's work store names the route "/" in Next.js.
-  validateRevalidate(revalidate, state.currentFetchRoute ?? "/");
+  validateRevalidate(revalidate, inMiddleware ? "/" : (state.currentFetchRoute ?? "/"));
 }
 
 // Returns true when the fetch call carries any defined `next.revalidate` value.
