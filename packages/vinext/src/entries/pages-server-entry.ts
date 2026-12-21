@@ -9,11 +9,13 @@
  */
 import { readFile } from "node:fs/promises";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { pagesRouter, apiRouter, type Route } from "../routing/pages-router.js";
 import { createValidFileMatcher } from "../routing/file-matcher.js";
 import { type ResolvedNextConfig } from "../config/next-config.js";
 import { isProxyFile } from "../server/middleware.js";
 import { findRouteFileWithExts } from "./pages-entry-helpers.js";
+import { BUILD_ID_REFERENCE, PRERENDER_SECRET_REFERENCE } from "../build/build-values-module.js";
 import { hasExportedName } from "../build/report.js";
 import {
   DEV_PAGES_FONT_OWNERS_ID,
@@ -92,7 +94,6 @@ type GeneratePagesServerEntryOptions = {
   devFontOwners?: boolean;
   includeMiddlewareRuntime?: boolean;
   nodeOpenTelemetryLoader?: boolean;
-  prerenderSecret?: string;
 };
 
 /**
@@ -106,7 +107,6 @@ export async function generatePagesRequestEntry(
   middlewarePath: string | null,
   instrumentationPath: string | null,
   publicFiles: string[] = [],
-  prerenderSecret?: string,
 ): Promise<string> {
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
@@ -214,6 +214,8 @@ export function __ensureInstrumentation(ctx) {
 
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before middleware or instrumentation evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import { runGeneratedMiddleware as __runGeneratedMiddleware } from ${JSON.stringify(_middlewareRuntimePath)};
 import { buildRouteTrie as _buildRouteTrie, buildRouteTrieExcluding as _buildRouteTrieExcluding, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
 import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
@@ -226,8 +228,8 @@ ${instrumentationInitCode}
 ${middlewareImportCode}
 
 export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
-export const buildId = ${JSON.stringify(nextConfig?.buildId ?? null)};
-export const prerenderSecret = ${JSON.stringify(prerenderSecret ?? null)};
+export const buildId = ${BUILD_ID_REFERENCE} ?? null;
+export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
 const i18nConfig = ${i18nConfigJson};
 export const hasMiddleware = ${JSON.stringify(Boolean(middlewarePath))};
 export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)};
@@ -306,7 +308,6 @@ export function generatePagesResponseEntry(
   fileMatcher: ReturnType<typeof createValidFileMatcher>,
   middlewarePath: string | null,
   instrumentationPath: string | null,
-  prerenderSecret?: string,
   devFontOwners = false,
 ): Promise<string> {
   return generateServerEntry(
@@ -319,7 +320,6 @@ export function generatePagesResponseEntry(
     {
       devFontOwners,
       includeMiddlewareRuntime: false,
-      prerenderSecret,
     },
   );
 }
@@ -335,7 +335,6 @@ export async function generateServerEntry(
 ): Promise<string> {
   const includeMiddlewareRuntime = options.includeMiddlewareRuntime !== false;
   const devFontOwners = options.devFontOwners === true;
-  const prerenderSecret = options.prerenderSecret;
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
 
@@ -421,9 +420,6 @@ export async function generateServerEntry(
         domains: nextConfig.i18n.domains,
       })
     : "null";
-
-  // Embed the resolved build ID at build time
-  const buildIdJson = JSON.stringify(nextConfig?.buildId ?? null);
 
   // Serialize the full resolved config for the production server.
   // This embeds redirects, rewrites, headers, basePath, trailingSlash
@@ -561,11 +557,15 @@ export async function runMiddleware(request, ctx) {
   // (Request/Response, renderToReadableStream) so it runs on Cloudflare Workers.
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before any user module evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";
 import { flushPreloads } from "next/dynamic";
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
+import __DefaultPagesApp from "next/app";
+import { StyledJsxCollectorContext as __StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -623,13 +623,13 @@ export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
 // i18n config (embedded at build time)
 const i18nConfig = ${i18nConfigJson};
 
-// Build ID (embedded at build time). Exported so the production server can
-// match _next/data requests against the embedded buildId without needing
-// to load next.config.js at runtime.
-export const buildId = ${buildIdJson};
+// Build ID (read from the build's server define). Exported so the production
+// server can match _next/data requests against the embedded buildId without
+// needing to load next.config.js at runtime.
+export const buildId = ${BUILD_ID_REFERENCE} ?? null;
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
-export const prerenderSecret = ${JSON.stringify(prerenderSecret ?? null)};
+export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
 // The Worker request stage strips basePath before calling this, so the data
 // path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
 // is the page path "/docs/_next/data/...", not a data request.
@@ -824,7 +824,9 @@ function __createRenderPage() {
       : {};
     let FinalApp = AppComponent;
     let FinalComp = PageComponent;
-    if (opts && typeof opts.enhanceApp === "function" && FinalApp) FinalApp = opts.enhanceApp(FinalApp);
+    // Next.js always hands enhanceApp an App: the built-in next/app default
+    // when the app has no custom pages/_app.
+    if (opts && typeof opts.enhanceApp === "function") FinalApp = opts.enhanceApp(FinalApp ?? __DefaultPagesApp);
     if (opts && typeof opts.enhanceComponent === "function") FinalComp = opts.enhanceComponent(FinalComp);
     return FinalApp
       ? React.createElement(FinalApp, {
@@ -836,6 +838,7 @@ function __createRenderPage() {
   },
   AppComponent,
   DocumentComponent,
+  styledJsx: __StyledJsxCollectorContext,
   });
 }
 ${instrumentationPath ? "let _renderPage;" : "const _renderPage = __createRenderPage();"}

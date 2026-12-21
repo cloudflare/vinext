@@ -5,7 +5,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createBuilder } from "vite";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import {
   getPagesClientAssets,
@@ -31,6 +31,7 @@ import {
   rscRequestPath,
   startGzipUpstream,
   testCacheDir,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 
 const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
@@ -335,6 +336,162 @@ async function waitForCondition(
   }
 }
 
+// Building a fixture takes about 30 s on CI and close to a minute on a slower
+// machine, so every hook that builds one gets this timeout: the shared
+// app-basic build, and each test that needs its own build, which makes it with
+// useFixtureBuild. The test's own timeout covers only its server and its
+// requests.
+const FIXTURE_BUILD_TIMEOUT_MS = 180_000;
+
+type CopiedFixture = { root: string; remove: () => void };
+
+async function copyIsolatedFixture(fixtureDir: string, prefix: string): Promise<CopiedFixture> {
+  const root = await createIsolatedFixture(fixtureDir, prefix);
+  return { root, remove: () => removeIsolatedFixtureSync(root) };
+}
+
+/** Copies app-basic, without its build output, to `<tmp>/fixture`. */
+function copyAppBasicFixture(prefix: string, filter?: (src: string) => boolean): CopiedFixture {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = path.join(tmpDir, "fixture");
+  const remove = () => fs.rmSync(tmpDir, { recursive: true, force: true });
+  try {
+    fs.cpSync(APP_FIXTURE_DIR, root, { recursive: true, filter });
+    fs.rmSync(path.join(root, "dist"), { recursive: true, force: true });
+    const fixtureNodeModules = path.join(root, "node_modules");
+    if (!fs.existsSync(fixtureNodeModules)) {
+      fs.symlinkSync(path.resolve(__dirname, "..", "node_modules"), fixtureNodeModules, "junction");
+    }
+  } catch (error) {
+    remove();
+    throw error;
+  }
+  return { root, remove };
+}
+
+/** Adds options at the top of a copied app-basic's `next.config.ts`. */
+function addAppBasicNextConfigOptions(root: string, options: string): void {
+  const nextConfigPath = path.join(root, "next.config.ts");
+  const nextConfig = fs.readFileSync(nextConfigPath, "utf-8");
+  fs.writeFileSync(
+    nextConfigPath,
+    nextConfig.replace(
+      "const nextConfig: NextConfig = {",
+      `const nextConfig: NextConfig = {${options}`,
+    ),
+  );
+}
+
+/**
+ * Copies a fixture, lets `prepare` edit the copy, and builds it in a
+ * `beforeAll` of the enclosing `describe`, then removes it in its `afterAll`.
+ * Returns the root of the built copy.
+ *
+ * A build inside a test body could run past the test's timeout. Vitest then
+ * moved on while the body kept building, and the server it started next
+ * replaced the shared server's globals under the tests that ran after it.
+ */
+function useFixtureBuild(
+  copy: () => CopiedFixture | Promise<CopiedFixture>,
+  prepare?: (root: string) => void,
+): () => string {
+  let fixture: CopiedFixture | undefined;
+  beforeAll(async () => {
+    fixture = await copy();
+    prepare?.(fixture.root);
+    const builder = await createBuilder({
+      root: fixture.root,
+      configFile: false,
+      plugins: [vinext({ appDir: fixture.root })],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+  }, FIXTURE_BUILD_TIMEOUT_MS);
+  afterAll(() => {
+    fixture?.remove();
+    fixture = undefined;
+  });
+  return () => {
+    if (!fixture) throw new Error("The fixture was not built");
+    return fixture.root;
+  };
+}
+
+// The globals startProdServer installs process-wide for the build it serves.
+const PROD_SERVER_GLOBAL_KEYS = [
+  "__vite_rsc_client_require__",
+  "__vite_rsc_require__",
+  "__vite_rsc_server_require__",
+  "__webpack_chunk_load__",
+  "__webpack_require__",
+  "__VINEXT_onRequestErrorHandler__",
+];
+
+// How long a finished test waits for its fixture server to finish starting,
+// then to close, before the shared server's globals go back.
+const FIXTURE_SERVER_STOP_TIMEOUT_MS = 60_000;
+
+/**
+ * Starts a production server for a fixture's own build, in the current test,
+ * and returns its base URL. startProdServer installs that build's globals
+ * process-wide, over the shared server's. When the test finishes, timed out
+ * or not, a hook registered before the server starts waits for it to finish
+ * starting, closes it, and puts the globals that were there before back, so
+ * the next test runs only after that.
+ */
+async function startFixtureProdServer(
+  outDir: string,
+  options: { noCompression: boolean },
+): Promise<string> {
+  const previousPagesClientAssets = getPagesClientAssets();
+  const previousGlobals = PROD_SERVER_GLOBAL_KEYS.map((key) => ({
+    key,
+    exists: Reflect.has(globalThis, key),
+    value: Reflect.get(globalThis, key),
+  }));
+  const restoreGlobals = () => {
+    setPagesClientAssets(previousPagesClientAssets);
+    for (const { key, exists, value } of previousGlobals) {
+      if (exists) {
+        Reflect.set(globalThis, key, value);
+      } else {
+        Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  };
+
+  const started = (async () => {
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const { server } = await startProdServer({
+      port: 0,
+      outDir,
+      noCompression: options.noCompression,
+    });
+    return server;
+  })();
+  onTestFinished(async () => {
+    try {
+      const server = await started.catch(() => undefined);
+      if (!server) return;
+      await new Promise<void>((resolve, reject) => {
+        // close() before closeAllConnections(), as Node's docs say, so no
+        // connection opens between the two.
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeAllConnections();
+      });
+    } finally {
+      restoreGlobals();
+    }
+  }, FIXTURE_SERVER_STOP_TIMEOUT_MS);
+
+  const server = await started;
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error(`The production server for ${outDir} did not bind to a TCP port`);
+  }
+  return `http://127.0.0.1:${address.port}`;
+}
+
 describe("App Router Production server (startProdServer)", () => {
   const outDir = path.resolve(APP_FIXTURE_DIR, "dist");
   let server: import("node:http").Server | undefined;
@@ -459,7 +616,7 @@ describe("App Router Production server (startProdServer)", () => {
       }
       throw error;
     }
-  }, 60000);
+  }, FIXTURE_BUILD_TIMEOUT_MS);
 
   afterAll(async () => {
     server?.close();
@@ -1375,71 +1532,16 @@ describe("App Router Production server (startProdServer)", () => {
     expect(dynamicScriptPreloads).toEqual([]);
   });
 
-  it("preloads rendered next/dynamic chunks with assetPrefix and the CSP nonce", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-app-dynamic-asset-prefix-"));
-    const fixtureRoot = path.join(tmpDir, "fixture");
-    const prefixedOutDir = path.join(fixtureRoot, "dist");
-    let assetPrefixServer: import("node:http").Server | undefined;
-    const previousPagesClientAssets = getPagesClientAssets();
-    const prodGlobalKeys = [
-      "__vite_rsc_client_require__",
-      "__vite_rsc_require__",
-      "__vite_rsc_server_require__",
-      "__webpack_chunk_load__",
-      "__webpack_require__",
-    ];
-    // startProdServer installs build/runtime globals process-wide. This test
-    // starts a second prod server while the shared server is still alive, so
-    // restore the shared server's globals before later tests run.
-    const previousGlobals = new Map(
-      prodGlobalKeys.map((key) => [
-        key,
-        {
-          exists: Reflect.has(globalThis, key),
-          value: Reflect.get(globalThis, key),
-        },
-      ]),
+  describe("with assetPrefix /cdn", () => {
+    const fixtureRoot = useFixtureBuild(
+      () => copyAppBasicFixture("vinext-app-dynamic-asset-prefix-"),
+      (root) => addAppBasicNextConfigOptions(root, '\n  assetPrefix: "/cdn",'),
     );
 
-    try {
-      fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, { recursive: true });
-      fs.rmSync(prefixedOutDir, { recursive: true, force: true });
-      const fixtureNodeModules = path.join(fixtureRoot, "node_modules");
-      if (!fs.existsSync(fixtureNodeModules)) {
-        fs.symlinkSync(
-          path.resolve(__dirname, "..", "node_modules"),
-          fixtureNodeModules,
-          "junction",
-        );
-      }
-
-      const nextConfigPath = path.join(fixtureRoot, "next.config.ts");
-      const nextConfig = fs.readFileSync(nextConfigPath, "utf-8");
-      fs.writeFileSync(
-        nextConfigPath,
-        nextConfig.replace(
-          "const nextConfig: NextConfig = {",
-          'const nextConfig: NextConfig = {\n  assetPrefix: "/cdn",',
-        ),
-      );
-
-      const builder = await createBuilder({
-        root: fixtureRoot,
-        configFile: false,
-        plugins: [vinext({ appDir: fixtureRoot })],
-        logLevel: "silent",
-      });
-      await builder.buildApp();
-
-      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-      ({ server: assetPrefixServer } = await startProdServer({
-        port: 0,
-        outDir: prefixedOutDir,
+    it("preloads rendered next/dynamic chunks with assetPrefix and the CSP nonce", async () => {
+      const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
         noCompression: true,
-      }));
-      const addr = assetPrefixServer.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      const tmpBaseUrl = `http://localhost:${port}`;
+      });
 
       const res = await fetch(`${tmpBaseUrl}/nextjs-compat/dynamic?csp-nonce=1`);
       expect(res.status).toBe(200);
@@ -1462,21 +1564,10 @@ describe("App Router Production server (startProdServer)", () => {
         expect(tag).toMatch(/\bhref="\/cdn\/_next\/static\/chunks\/[^"]+\.js"/);
         expect(tag).toMatch(/\bcrossorigin/i);
       }
-    } finally {
-      assetPrefixServer?.close();
-      setPagesClientAssets(previousPagesClientAssets);
-      for (const [key, previous] of previousGlobals) {
-        if (previous.exists) {
-          Reflect.set(globalThis, key, previous.value);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  }, 60000);
+    });
+  });
 
-  it.each([
+  describe.each([
     { label: "anonymous fallback", configuredCrossOrigin: undefined, expectedCrossOrigin: "" },
     {
       label: "configured credentials",
@@ -1484,74 +1575,24 @@ describe("App Router Production server (startProdServer)", () => {
       expectedCrossOrigin: "use-credentials",
     },
   ])(
-    "applies $label to vinext-managed App Router assets with absolute assetPrefix",
-    async ({ configuredCrossOrigin, expectedCrossOrigin }) => {
-      // Ported from Next.js: test/e2e/app-dir/app-config-crossorigin/index.test.ts
-      // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-config-crossorigin/index.test.ts
-      const tmpDir = fs.mkdtempSync(
-        path.join(os.tmpdir(), "vinext-app-dynamic-absolute-asset-prefix-"),
-      );
-      const fixtureRoot = path.join(tmpDir, "fixture");
-      const prefixedOutDir = path.join(fixtureRoot, "dist");
-      let assetPrefixServer: import("node:http").Server | undefined;
-      const previousPagesClientAssets = getPagesClientAssets();
-      const prodGlobalKeys = [
-        "__vite_rsc_client_require__",
-        "__vite_rsc_require__",
-        "__vite_rsc_server_require__",
-        "__webpack_chunk_load__",
-        "__webpack_require__",
-      ];
-      const previousGlobals = new Map(
-        prodGlobalKeys.map((key) => [
-          key,
-          {
-            exists: Reflect.has(globalThis, key),
-            value: Reflect.get(globalThis, key),
-          },
-        ]),
-      );
-
-      try {
-        fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, { recursive: true });
-        fs.rmSync(prefixedOutDir, { recursive: true, force: true });
-        const fixtureNodeModules = path.join(fixtureRoot, "node_modules");
-        if (!fs.existsSync(fixtureNodeModules)) {
-          fs.symlinkSync(
-            path.resolve(__dirname, "..", "node_modules"),
-            fixtureNodeModules,
-            "junction",
-          );
-        }
-
-        const nextConfigPath = path.join(fixtureRoot, "next.config.ts");
-        const nextConfig = fs.readFileSync(nextConfigPath, "utf-8");
-        fs.writeFileSync(
-          nextConfigPath,
-          nextConfig.replace(
-            "const nextConfig: NextConfig = {",
-            'const nextConfig: NextConfig = {\n  assetPrefix: "https://cdn.example.com",' +
+    "with absolute assetPrefix ($label)",
+    ({ label, configuredCrossOrigin, expectedCrossOrigin }) => {
+      const fixtureRoot = useFixtureBuild(
+        () => copyAppBasicFixture("vinext-app-dynamic-absolute-asset-prefix-"),
+        (root) =>
+          addAppBasicNextConfigOptions(
+            root,
+            '\n  assetPrefix: "https://cdn.example.com",' +
               (configuredCrossOrigin ? `\n  crossOrigin: "${configuredCrossOrigin}",` : ""),
           ),
-        );
+      );
 
-        const builder = await createBuilder({
-          root: fixtureRoot,
-          configFile: false,
-          plugins: [vinext({ appDir: fixtureRoot })],
-          logLevel: "silent",
-        });
-        await builder.buildApp();
-
-        const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-        ({ server: assetPrefixServer } = await startProdServer({
-          port: 0,
-          outDir: prefixedOutDir,
+      it(`applies ${label} to vinext-managed App Router assets with absolute assetPrefix`, async () => {
+        // Ported from Next.js: test/e2e/app-dir/app-config-crossorigin/index.test.ts
+        // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-config-crossorigin/index.test.ts
+        const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
           noCompression: true,
-        }));
-        const addr = assetPrefixServer.address();
-        const port = typeof addr === "object" && addr ? addr.port : 0;
-        const tmpBaseUrl = `http://localhost:${port}`;
+        });
 
         const res = await fetch(`${tmpBaseUrl}/nextjs-compat/dynamic?csp-nonce=1`);
         expect(res.status).toBe(200);
@@ -1654,20 +1695,8 @@ describe("App Router Production server (startProdServer)", () => {
         for (const tag of clientStylesheets) {
           expect(tag).toContain(`crossorigin="${expectedCrossOrigin}"`);
         }
-      } finally {
-        assetPrefixServer?.close();
-        setPagesClientAssets(previousPagesClientAssets);
-        for (const [key, previous] of previousGlobals) {
-          if (previous.exists) {
-            Reflect.set(globalThis, key, previous.value);
-          } else {
-            Reflect.deleteProperty(globalThis, key);
-          }
-        }
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      }
+      });
     },
-    60000,
   );
 
   it("does not collapse encoded slashes onto nested routes in production", async () => {
@@ -2035,7 +2064,7 @@ describe("App Router Production server (startProdServer)", () => {
     const cases: Array<[string, Promise<Response>, number]> = [
       ["fetch action", fetchAction("/action-cache-control", actionId("setTheme")), 200],
       ["failed fetch action", fetchAction("/action-cache-control", actionId("failAction")), 500],
-      ["unknown action", fetchAction("/action-cache-control", "0000#missing"), 404],
+      ["unknown action", fetchAction("/action-cache-control", "0123456789ab#missing"), 409],
       // A next.config rule or middleware policy for the page doesn't replace it.
       [
         "fetch action on a config policy path",
@@ -2083,7 +2112,7 @@ describe("App Router Production server (startProdServer)", () => {
       "/action-cache-control",
       actionId("redirectToConfigPolicy"),
     );
-    expect(redirected.status).toBe(303);
+    expect(redirected.status).toBe(200);
     expect(redirected.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(redirected.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await redirected.text()).toContain("action-cache-control-config-policy");
@@ -2096,6 +2125,50 @@ describe("App Router Production server (startProdServer)", () => {
     expect(forwarded.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(forwarded.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await forwarded.text()).toContain("action-cache-control-config-policy");
+  });
+
+  it("sends a config cookie once on a fetch action redirect without a Flight body", async () => {
+    const ownerPathname = "/action-cache-control/config-cookie";
+    const html = await (await fetch(`${baseUrl}${ownerPathname}`)).text();
+    const actionIds = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)].map((match) => match[1]);
+    const targets: Array<[string, string]> = [
+      ["redirectExternally", "https://example.com/action-redirect"],
+      ["redirectToRouteHandler", "/api/hello"],
+    ];
+    // The no-actions child page forwards the action to its owner. One config
+    // rule matches both paths, so neither may add the cookie a second time.
+    for (const pathname of [ownerPathname, `${ownerPathname}/no-actions`]) {
+      for (const [name, target] of targets) {
+        const id = actionIds.find((candidate) => candidate.endsWith(`#${name}`));
+        expect(id, name).toBeDefined();
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method: "POST",
+          headers: {
+            Accept: "text/x-component",
+            "Content-Type": "text/plain;charset=UTF-8",
+            "Next-Action": id!,
+            Origin: baseUrl,
+          },
+          body: "[]",
+          redirect: "manual",
+        });
+        expect({
+          pathname,
+          name,
+          status: res.status,
+          redirect: res.headers.get("x-action-redirect"),
+          cookies: res.headers.getSetCookie(),
+          body: await res.text(),
+        }).toEqual({
+          pathname,
+          name,
+          status: 200,
+          redirect: target,
+          cookies: ["config-cookie=1; Path=/"],
+          body: "",
+        });
+      }
+    }
   });
 
   it("redirects header-only RSC requests at canonical page URLs to cache-separated Flight URLs", async () => {
@@ -2251,52 +2324,95 @@ describe("App Router Production server (startProdServer)", () => {
     expect(res.status).toBe(404);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    const overridden = await fetch(`${baseUrl}/subresource-404/mw-status.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(overridden.status).toBe(404);
+    expect(overridden.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(overridden.headers.get("x-subresource-mw")).toBe("1");
+    expect(await overridden.text()).toBe("Not Found");
+
+    // Next.js routes a dynamicParams = false rejection on to the same 404
+    // case (NoFallbackError). Here fallback rewrites remain, so routing
+    // resumes past the rejected page and route handler before the miss.
+    for (const pathname of [
+      "/encoded-parity/static/unlisted",
+      "/metadata-static-params/unlisted-draft/data",
+    ]) {
+      const rejected = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(rejected.status, pathname).toBe(404);
+      expect(rejected.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(await rejected.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/encoded-parity/static/unlisted`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Next.js skips the compression middleware entirely for `compress: false`
   // (server/lib/router-server.ts).
-  it("does not compress responses when next.config sets compress: false", async () => {
-    const fixtureRoot = await createIsolatedFixture(
-      ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR,
-      "vinext-compress-false-",
-    );
-    fs.writeFileSync(
-      path.join(fixtureRoot, "next.config.mjs"),
-      "export default { compress: false };\n",
-    );
-    let compressServer: http.Server | undefined;
-    const previousPagesClientAssets = getPagesClientAssets();
-    const prodGlobalKeys = [
-      "__vite_rsc_client_require__",
-      "__vite_rsc_require__",
-      "__vite_rsc_server_require__",
-      "__webpack_chunk_load__",
-      "__webpack_require__",
-    ];
-    const previousGlobals = new Map(
-      prodGlobalKeys.map((key) => [
-        key,
-        { exists: Reflect.has(globalThis, key), value: Reflect.get(globalThis, key) },
-      ]),
+  describe("with compress: false", () => {
+    const fixtureRoot = useFixtureBuild(
+      () =>
+        copyIsolatedFixture(ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR, "vinext-compress-false-"),
+      (root) =>
+        fs.writeFileSync(
+          path.join(root, "next.config.mjs"),
+          "export default { compress: false };\n",
+        ),
     );
 
-    try {
-      const builder = await createBuilder({
-        root: fixtureRoot,
-        configFile: false,
-        plugins: [vinext({ appDir: fixtureRoot })],
-        logLevel: "silent",
-      });
-      await builder.buildApp();
-      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-      ({ server: compressServer } = await startProdServer({
-        port: 0,
-        outDir: path.join(fixtureRoot, "dist"),
+    it("does not compress responses when next.config sets compress: false", async () => {
+      const compressBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
         noCompression: false,
-      }));
-      const address = compressServer.address();
-      if (!address || typeof address === "string") {
-        throw new Error("compress: false fixture did not bind to a TCP port");
-      }
-      const compressBaseUrl = `http://127.0.0.1:${address.port}`;
+      });
 
       for (const [pathname, headers] of [
         ["/", {}],
@@ -2310,24 +2426,7 @@ describe("App Router Production server (startProdServer)", () => {
         expect(res.headers.vary ?? "").not.toContain("Accept-Encoding");
         expect(res.body.byteLength).toBeGreaterThan(0);
       }
-    } finally {
-      await new Promise<void>((resolve, reject) => {
-        if (!compressServer) {
-          resolve();
-          return;
-        }
-        compressServer.close((error) => (error ? reject(error) : resolve()));
-      });
-      setPagesClientAssets(previousPagesClientAssets);
-      for (const [key, previous] of previousGlobals) {
-        if (previous.exists) {
-          Reflect.set(globalThis, key, previous.value);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
-    }
+    });
   });
 
   // Faithfully combines two Next.js contracts:
@@ -2335,52 +2434,18 @@ describe("App Router Production server (startProdServer)", () => {
   //   https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/not-found/basic/index.test.ts
   // - redirect() thrown during an RSC document request becomes a 307 response:
   //   https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/rsc-redirect/rsc-redirect.test.ts
-  it("handles route-miss root layout redirects in production", async () => {
-    const fixtureRoot = await createIsolatedFixture(
-      ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR,
-      "vinext-root-layout-not-found-redirect-",
-    );
-    const redirectOutDir = path.join(fixtureRoot, "dist");
-    let redirectServer: http.Server | undefined;
-    const previousPagesClientAssets = getPagesClientAssets();
-    const prodGlobalKeys = [
-      "__vite_rsc_client_require__",
-      "__vite_rsc_require__",
-      "__vite_rsc_server_require__",
-      "__webpack_chunk_load__",
-      "__webpack_require__",
-    ];
-    const previousGlobals = new Map(
-      prodGlobalKeys.map((key) => [
-        key,
-        {
-          exists: Reflect.has(globalThis, key),
-          value: Reflect.get(globalThis, key),
-        },
-      ]),
+  describe("with a root layout that redirects", () => {
+    const fixtureRoot = useFixtureBuild(() =>
+      copyIsolatedFixture(
+        ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR,
+        "vinext-root-layout-not-found-redirect-",
+      ),
     );
 
-    try {
-      const builder = await createBuilder({
-        root: fixtureRoot,
-        configFile: false,
-        plugins: [vinext({ appDir: fixtureRoot })],
-        logLevel: "silent",
-      });
-      await builder.buildApp();
-      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-      const started = await startProdServer({
-        port: 0,
-        outDir: redirectOutDir,
+    it("handles route-miss root layout redirects in production", async () => {
+      const redirectBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
         noCompression: true,
       });
-      redirectServer = started.server;
-
-      const address = redirectServer.address();
-      if (!address || typeof address === "string") {
-        throw new Error("Production redirect fixture did not bind to a TCP port");
-      }
-      const redirectBaseUrl = `http://127.0.0.1:${address.port}`;
 
       const notFoundRes = await fetch(`${redirectBaseUrl}/random-content`);
       expect(notFoundRes.status).toBe(404);
@@ -2446,24 +2511,7 @@ describe("App Router Production server (startProdServer)", () => {
       const matchedNotFoundBody = await matchedNotFoundRes.text();
       expect(matchedNotFoundBody).toContain("NEXT_HTTP_ERROR_FALLBACK;404");
       expect(matchedNotFoundBody).toContain("Gated Not Found");
-    } finally {
-      await new Promise<void>((resolve, reject) => {
-        if (!redirectServer) {
-          resolve();
-          return;
-        }
-        redirectServer.close((error) => (error ? reject(error) : resolve()));
-      });
-      setPagesClientAssets(previousPagesClientAssets);
-      for (const [key, previous] of previousGlobals) {
-        if (previous.exists) {
-          Reflect.set(globalThis, key, previous.value);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
-    }
+    });
   });
 
   // Ported from Next.js: test/e2e/app-dir/global-error/layout-error/index.test.ts
@@ -2473,127 +2521,78 @@ describe("App Router Production server (startProdServer)", () => {
   // the boundary above it: global-error for the root layout. The browser
   // renders it from the error document's payload, so nothing renders again on
   // the server, and the error is reported and logged once.
-  it("answers a server component error in the shell with the error document and reports it once", async () => {
-    const fixtureRoot = await createIsolatedFixture(
-      APP_LAYOUT_ERROR_FIXTURE_DIR,
-      "vinext-app-layout-error-",
+  describe("with an error in the shell", () => {
+    const fixtureRoot = useFixtureBuild(() =>
+      copyIsolatedFixture(APP_LAYOUT_ERROR_FIXTURE_DIR, "vinext-app-layout-error-"),
     );
-    let server: http.Server | undefined;
-    const previousPagesClientAssets = getPagesClientAssets();
-    const prodGlobalKeys = [
-      "__vite_rsc_client_require__",
-      "__vite_rsc_require__",
-      "__vite_rsc_server_require__",
-      "__webpack_chunk_load__",
-      "__webpack_require__",
-      "__VINEXT_onRequestErrorHandler__",
-    ];
-    const previousGlobals = new Map(
-      prodGlobalKeys.map((key) => [
-        key,
-        {
-          exists: Reflect.has(globalThis, key),
-          value: Reflect.get(globalThis, key),
-        },
-      ]),
-    );
-    const previousQuiet = process.env.VINEXT_QUIET;
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    type RequestErrorReport = { message: string; digest: string | undefined; path: string };
-    const reports = (): RequestErrorReport[] =>
-      ((
-        globalThis as { __vinextLayoutErrorReports?: RequestErrorReport[] }
-      ).__vinextLayoutErrorReports ??= []);
-    const renderErrorLogs = () =>
-      consoleError.mock.calls.filter(([label]) => label === "[vinext] Server render error:");
-    const reset = () => {
-      reports().length = 0;
-      consoleError.mockClear();
-    };
 
-    try {
-      const builder = await createBuilder({
-        root: fixtureRoot,
-        configFile: false,
-        plugins: [vinext({ appDir: fixtureRoot })],
-        logLevel: "silent",
-      });
-      await builder.buildApp();
-      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-      const started = await startProdServer({
-        port: 0,
-        outDir: path.join(fixtureRoot, "dist"),
-        noCompression: true,
-      });
-      server = started.server;
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        throw new Error("Production layout error fixture did not bind to a TCP port");
-      }
-      const baseUrl = `http://127.0.0.1:${address.port}`;
+    it("answers a server component error in the shell with the error document and reports it once", async () => {
+      const previousQuiet = process.env.VINEXT_QUIET;
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      type RequestErrorReport = { message: string; digest: string | undefined; path: string };
+      const reports = (): RequestErrorReport[] =>
+        ((
+          globalThis as { __vinextLayoutErrorReports?: RequestErrorReport[] }
+        ).__vinextLayoutErrorReports ??= []);
+      const renderErrorLogs = () =>
+        consoleError.mock.calls.filter(([label]) => label === "[vinext] Server render error:");
+      const reset = () => {
+        reports().length = 0;
+        consoleError.mockClear();
+      };
 
-      // Like Next.js, an error that rejects the document's shell answers with
-      // the error document, carrying the payload of the render that failed:
-      // the browser renders its error boundary, and no server component runs
-      // again.
-      const cases = [
-        { header: "x-vinext-throw-root-layout", path: "/", message: "root layout failed" },
-        // A server component the root layout renders, outside its children.
-        { header: "x-vinext-throw-root-header", path: "/nested", message: "root header failed" },
-        {
-          header: "x-vinext-throw-nested-layout",
-          path: "/nested",
-          message: "nested layout failed",
-        },
-        { header: "x-vinext-throw-nested-page", path: "/nested", message: "nested page failed" },
-      ];
-      for (const { header, path: pathname, message } of cases) {
+      try {
+        const baseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
+          noCompression: true,
+        });
+
+        // Like Next.js, an error that rejects the document's shell answers with
+        // the error document, carrying the payload of the render that failed:
+        // the browser renders its error boundary, and no server component runs
+        // again.
+        const cases = [
+          { header: "x-vinext-throw-root-layout", path: "/", message: "root layout failed" },
+          // A server component the root layout renders, outside its children.
+          { header: "x-vinext-throw-root-header", path: "/nested", message: "root header failed" },
+          {
+            header: "x-vinext-throw-nested-layout",
+            path: "/nested",
+            message: "nested layout failed",
+          },
+          { header: "x-vinext-throw-nested-page", path: "/nested", message: "nested page failed" },
+        ];
+        for (const { header, path: pathname, message } of cases) {
+          reset();
+          const res = await fetch(`${baseUrl}${pathname}`, { headers: { [header]: "1" } });
+          const html = await res.text();
+          expect(reports(), header).toEqual([
+            { message, digest: expect.any(String), path: pathname },
+          ]);
+          expect(renderErrorLogs(), header).toHaveLength(1);
+          expect(res.status, header).toBe(500);
+          expect(res.headers.get("cache-control"), header).toContain("no-store");
+          expect(html, header).toContain('<html id="__next_error__"');
+          expect(html, header).toContain('<meta name="robots" content="noindex"/>');
+          expect(html, header).not.toContain('id="root-layout"');
+          // The payload the browser renders carries the error, by its digest.
+          expect(html, header).toContain(reports()[0]!.digest!);
+        }
+
+        // VINEXT_QUIET leaves the error to onRequestError, which may redact it.
+        process.env.VINEXT_QUIET = "1";
         reset();
-        const res = await fetch(`${baseUrl}${pathname}`, { headers: { [header]: "1" } });
-        const html = await res.text();
-        expect(reports(), header).toEqual([
-          { message, digest: expect.any(String), path: pathname },
-        ]);
-        expect(renderErrorLogs(), header).toHaveLength(1);
-        expect(res.status, header).toBe(500);
-        expect(res.headers.get("cache-control"), header).toContain("no-store");
-        expect(html, header).toContain('<html id="__next_error__"');
-        expect(html, header).toContain('<meta name="robots" content="noindex"/>');
-        expect(html, header).not.toContain('id="root-layout"');
-        // The payload the browser renders carries the error, by its digest.
-        expect(html, header).toContain(reports()[0]!.digest!);
+        const quietRes = await fetch(baseUrl, { headers: { "x-vinext-throw-root-layout": "1" } });
+        expect(quietRes.status).toBe(500);
+        await quietRes.text();
+        expect(reports()).toHaveLength(1);
+        expect(renderErrorLogs()).toHaveLength(0);
+      } finally {
+        if (previousQuiet === undefined) delete process.env.VINEXT_QUIET;
+        else process.env.VINEXT_QUIET = previousQuiet;
+        consoleError.mockRestore();
+        Reflect.deleteProperty(globalThis, "__vinextLayoutErrorReports");
       }
-
-      // VINEXT_QUIET leaves the error to onRequestError, which may redact it.
-      process.env.VINEXT_QUIET = "1";
-      reset();
-      const quietRes = await fetch(baseUrl, { headers: { "x-vinext-throw-root-layout": "1" } });
-      expect(quietRes.status).toBe(500);
-      await quietRes.text();
-      expect(reports()).toHaveLength(1);
-      expect(renderErrorLogs()).toHaveLength(0);
-    } finally {
-      if (previousQuiet === undefined) delete process.env.VINEXT_QUIET;
-      else process.env.VINEXT_QUIET = previousQuiet;
-      consoleError.mockRestore();
-      Reflect.deleteProperty(globalThis, "__vinextLayoutErrorReports");
-      await new Promise<void>((resolve, reject) => {
-        if (!server) {
-          resolve();
-          return;
-        }
-        server.close((error) => (error ? reject(error) : resolve()));
-      });
-      setPagesClientAssets(previousPagesClientAssets);
-      for (const [key, previous] of previousGlobals) {
-        if (previous.exists) {
-          Reflect.set(globalThis, key, previous.value);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
-    }
+    });
   });
 
   // Ported from Next.js: test/e2e/app-dir/rsc-redirect/rsc-redirect.test.ts
@@ -2721,6 +2720,21 @@ describe("App Router Production server (startProdServer)", () => {
     // recomputing the cache-busting `_rsc` param from the request headers
     // (rather than echoing the literal client value), so assert presence.
     expect(location).toContain("_rsc");
+  });
+
+  // Issue #5186: the RSC navigation keeps the original request query on the
+  // config-redirect Location, as a document request does, so `<Link>` and a
+  // full page load to the same URL land on the same destination.
+  it("preserves the original request query on config-redirect Location for RSC navigations (#5186)", async () => {
+    const res = await fetch(`${baseUrl}/old-about?x=1&_rsc=abc123`, {
+      redirect: "manual",
+      headers: { Accept: "text/x-component", RSC: "1" },
+    });
+    expect(res.status).toBe(308);
+    const location = new URL(res.headers.get("location") ?? "", baseUrl);
+    expect(location.pathname).toBe("/about");
+    expect(location.searchParams.get("x")).toBe("1");
+    expect(location.searchParams.has("_rsc")).toBe(true);
   });
 
   it("serves static assets with cache headers", async () => {
@@ -2890,33 +2904,17 @@ describe("App Router Production server (startProdServer)", () => {
     }
   });
 
-  it("serves public files under basePath, 404s without it, and gates its image endpoint", async () => {
-    // Ported from Next.js: test/e2e/basepath/basepath.test.ts
-    // https://github.com/vercel/next.js/blob/canary/test/e2e/basepath/basepath.test.ts
-    const fixtureRoot = await createIsolatedFixture(
-      APP_PUBLIC_BASEPATH_FIXTURE_DIR,
-      "vinext-app-public-basepath-",
+  describe("with basePath", () => {
+    const fixtureRoot = useFixtureBuild(() =>
+      copyIsolatedFixture(APP_PUBLIC_BASEPATH_FIXTURE_DIR, "vinext-app-public-basepath-"),
     );
-    let basePathServer: import("node:http").Server | undefined;
 
-    try {
-      const builder = await createBuilder({
-        root: fixtureRoot,
-        configFile: false,
-        plugins: [vinext({ appDir: fixtureRoot })],
-        logLevel: "silent",
-      });
-      await builder.buildApp();
-
-      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-      ({ server: basePathServer } = await startProdServer({
-        port: 0,
-        outDir: path.join(fixtureRoot, "dist"),
+    it("serves public files under basePath, 404s without it, and gates its image endpoint", async () => {
+      // Ported from Next.js: test/e2e/basepath/basepath.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/basepath/basepath.test.ts
+      const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
         noCompression: true,
-      }));
-      const addr = basePathServer.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      const tmpBaseUrl = `http://localhost:${port}`;
+      });
 
       const withBasePathRes = await fetch(`${tmpBaseUrl}/app/logo/logo.svg`);
       expect(withBasePathRes.status).toBe(200);
@@ -2924,6 +2922,21 @@ describe("App Router Production server (startProdServer)", () => {
 
       const withoutBasePathRes = await fetch(`${tmpBaseUrl}/logo/logo.svg`);
       expect(withoutBasePathRes.status).toBe(404);
+
+      // Next.js applies its `isNonHtmlSecFetchDest()` 404 outside the
+      // basePath too (router-server.ts).
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${tmpBaseUrl}/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, method).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
 
       // Next.js serves the image endpoint only under basePath, and middleware
       // runs before it reads a source, which must carry the basePath itself.
@@ -2948,10 +2961,7 @@ describe("App Router Production server (startProdServer)", () => {
       );
       expect(protectedImageRes.status).toBe(400);
       expect(await protectedImageRes.text()).toBe("The requested resource isn't a valid image.");
-    } finally {
-      basePathServer?.close();
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
-    }
+    });
   });
 
   it("supports gzip compression for HTML", async () => {
@@ -3293,96 +3303,53 @@ describe("App Router Production server (startProdServer)", () => {
     // the default disabled case. The define contract must stay consistent between the
     // config-load-time environment (used by next.config rewrites) and the bundled
     // boolean expression (used by the route handler).
-    it("static page should revalidate a rewritten page with cacheComponents enabled", async () => {
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-app-cache-components-rewrite-"));
-      const fixtureRoot = path.join(tmpDir, "fixture");
-      const ccOutDir = path.join(fixtureRoot, "dist");
-      let ccServer: import("node:http").Server | undefined;
-      const previousPagesClientAssets = getPagesClientAssets();
-      const prodGlobalKeys = [
-        "__vite_rsc_client_require__",
-        "__vite_rsc_require__",
-        "__vite_rsc_server_require__",
-        "__webpack_chunk_load__",
-        "__webpack_require__",
-      ];
-      const previousGlobals = new Map(
-        prodGlobalKeys.map((key) => [
-          key,
-          {
-            exists: Reflect.has(globalThis, key),
-            value: Reflect.get(globalThis, key),
-          },
-        ]),
-      );
-
-      try {
-        fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, {
-          recursive: true,
-          filter: (src) => {
+    describe("with cacheComponents enabled", () => {
+      // As Next.js builds this case with `--debug-build-paths '!app/legacy/**/*'`,
+      // copy only the App Router routes it requests: the rest of app-basic
+      // exports route segment config that cacheComponents rejects.
+      const cacheComponentsAppDirs = new Set([
+        "api",
+        "api/revalidate",
+        "cache-components",
+        "components",
+      ]);
+      const fixtureRoot = useFixtureBuild(
+        () =>
+          copyAppBasicFixture("vinext-app-cache-components-rewrite-", (src) => {
             const rel = path.relative(APP_FIXTURE_DIR, src);
-            return rel !== "dist" && !rel.startsWith(`dist${path.sep}`);
-          },
-        });
-        fs.rmSync(ccOutDir, { recursive: true, force: true });
-        const fixtureNodeModules = path.join(fixtureRoot, "node_modules");
-        if (!fs.existsSync(fixtureNodeModules)) {
-          fs.symlinkSync(
-            path.resolve(__dirname, "..", "node_modules"),
-            fixtureNodeModules,
-            "junction",
-          );
-        }
+            if (rel === "dist" || rel.startsWith(`dist${path.sep}`)) return false;
+            const parts = rel.split(path.sep);
+            if (parts[0] !== "app" || parts.length < 2) return true;
+            if (parts.length === 2 && fs.statSync(src).isFile()) return true;
+            const appRel = parts.slice(1).join("/");
+            return (
+              cacheComponentsAppDirs.has(appRel) ||
+              appRel.startsWith("api/revalidate/") ||
+              appRel.startsWith("cache-components/") ||
+              appRel.startsWith("components/")
+            );
+          }),
+        (root) => {
+          addAppBasicNextConfigOptions(root, "\n  cacheComponents: true,");
+          // Set the env var so next.config.ts rewrites resolve to the cache-components
+          // prefix (the config is evaluated at load time, before the Vite define replaces
+          // process.env.__NEXT_CACHE_COMPONENTS with the bundled boolean).
+          process.env.__NEXT_CACHE_COMPONENTS = "true";
+        },
+      );
+      afterAll(() => {
+        delete process.env.__NEXT_CACHE_COMPONENTS;
+      });
 
-        const nextConfigPath = path.join(fixtureRoot, "next.config.ts");
-        const nextConfig = fs.readFileSync(nextConfigPath, "utf-8");
-        fs.writeFileSync(
-          nextConfigPath,
-          nextConfig.replace(
-            "const nextConfig: NextConfig = {",
-            "const nextConfig: NextConfig = {\n  cacheComponents: true,",
-          ),
-        );
-
-        // Set the env var so next.config.ts rewrites resolve to the cache-components
-        // prefix (the config is evaluated at load time, before the Vite define replaces
-        // process.env.__NEXT_CACHE_COMPONENTS with the bundled boolean).
-        process.env.__NEXT_CACHE_COMPONENTS = "true";
-
-        const builder = await createBuilder({
-          root: fixtureRoot,
-          configFile: false,
-          plugins: [vinext({ appDir: fixtureRoot })],
-          logLevel: "silent",
-        });
-        await builder.buildApp();
-
-        const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-        ({ server: ccServer } = await startProdServer({
-          port: 0,
-          outDir: ccOutDir,
+      it("static page should revalidate a rewritten page with cacheComponents enabled", async () => {
+        const tmpBaseUrl = await startFixtureProdServer(path.join(fixtureRoot(), "dist"), {
           noCompression: true,
-        }));
-        const addr = ccServer.address();
-        const port = typeof addr === "object" && addr ? addr.port : 0;
-        const tmpBaseUrl = `http://localhost:${port}`;
+        });
 
         await expectRewrittenPathRevalidates("/static", tmpBaseUrl);
         await expectRewrittenPathRevalidates("/dynamic", tmpBaseUrl);
-      } finally {
-        delete process.env.__NEXT_CACHE_COMPONENTS;
-        ccServer?.close();
-        setPagesClientAssets(previousPagesClientAssets);
-        for (const [key, previous] of previousGlobals) {
-          if (previous.exists) {
-            Reflect.set(globalThis, key, previous.value);
-          } else {
-            Reflect.deleteProperty(globalThis, key);
-          }
-        }
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      }
-    }, 60000);
+      });
+    });
   });
 
   it("dedupes identical no-store fetches across metadata and page render during ISR background regeneration", async () => {
@@ -3899,9 +3866,119 @@ describe("App Router Production server (startProdServer)", () => {
     });
     const payload = await response.text();
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(payload).not.toContain("VICTIM_PRIVATE_RECORD");
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // Production ids are `<12-hex reference key>#<export>`: a malformed id is a
+  // 400, a well-formed id that isn't in this build is a 409.
+  it.each([
+    { idType: "malformed", actionId: "123", status: 400, body: "Invalid Server Action request." },
+    {
+      idType: "well-formed but unavailable",
+      actionId: "0123456789ab#missingAction",
+      status: 409,
+      body: "Server Action unavailable.",
+    },
+  ])("rejects fetch and MPA actions with a $idType id", async ({ actionId, status, body }) => {
+    const fetchAction = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", "Next-Action": actionId },
+      body: "[]",
+    });
+    expect(fetchAction.status).toBe(status);
+    expect(fetchAction.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(fetchAction.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await fetchAction.text()).toBe(body);
+
+    const form = new FormData();
+    form.append(`$ACTION_ID_${actionId}`, "");
+    const formAction = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { Origin: baseUrl },
+      body: form,
+    });
+    expect(formAction.status).toBe(status);
+    expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(formAction.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await formAction.text()).toBe(body);
+  });
+
+  // Next.js' getActionModIdOrError() runs before a non-multipart fetch body is
+  // read, so a stale action answers 409 rather than the body-size error. In a
+  // build, the action-owner manifest settles that before the body limit.
+  it("rejects a stale non-multipart fetch action with 409 before its body limit", async () => {
+    // The server answers without reading the body, then drops the connection,
+    // so this request gets a socket of its own rather than one fetch() could
+    // hand to the next test.
+    const res = await rawHttpRequest(new URL("/about", baseUrl), {
+      method: "POST",
+      agent: false,
+      headers: {
+        connection: "close",
+        "content-type": "text/plain;charset=UTF-8",
+        "next-action": "0123456789ab#missingAction",
+      },
+      body: `"${"x".repeat(2 * 1024 * 1024)}"`,
+    });
+    expect(res.status).toBe(409);
+    expect(res.headers["x-nextjs-action-not-found"]).toBe("1");
+    expect(res.body.toString()).toBe("Server Action unavailable.");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // Next.js answers a URL-encoded fetch action with the not-found page before
+  // it classifies the action id, ahead of action forwarding.
+  it.each(["/non-existent-route", "/about"])(
+    "answers a URL-encoded fetch action to %s with the not-found page",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          "next-action": "0123456789ab#missingAction",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "foo=bar",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+      await res.text();
+    },
+  );
+
+  // Next.js answers an RSC request before it calls the action handler, so a
+  // URL-encoded fetch action with `RSC: 1` gets its page's Flight response.
+  it("answers a URL-encoded RSC fetch action with the page's Flight response", async () => {
+    const res = await fetchRsc(baseUrl, "/about", {
+      method: "POST",
+      headers: {
+        "next-action": "0123456789ab#missingAction",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: "foo=bar",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+    expect(res.headers.get("content-type")).toMatch(/^text\/x-component/);
+    await res.text();
+  });
+
+  it("rejects an MPA form POST that carries no Server Action with 400", async () => {
+    const form = new FormData();
+    form.append("test", "value");
+    const res = await fetch(`${baseUrl}/about`, {
+      method: "POST",
+      headers: { Origin: baseUrl },
+      body: form,
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(await res.text()).toBe("Invalid Server Action request.");
   });
 
   it("middleware request header overrides still apply after middleware calls headers() first", async () => {
@@ -4020,6 +4097,8 @@ describe("App Router Production server (startProdServer)", () => {
 });
 
 describe("App Router production server entry module identity", () => {
+  const fixtureRoot = useFixtureBuild(() => copyAppBasicFixture("vinext-prod-entry-identity-"));
+
   // Regression test for cloudflare/vinext#1923.
   //
   // Chunks emitted by default Vite/Rolldown builds import the server entry
@@ -4041,49 +4120,10 @@ describe("App Router production server entry module identity", () => {
   // the back-import. Recreate the default-Vite layout by prepending a bare
   // entry import to the lazy route chunk before starting the server.
   it("evaluates the server bundle once even when a chunk imports the entry back by bare path", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prod-entry-identity-"));
-    const fixtureRoot = path.join(tmpDir, "fixture");
-    const outDir = path.join(fixtureRoot, "dist");
-    let server: import("node:http").Server | undefined;
+    const outDir = path.join(fixtureRoot(), "dist");
     const EVAL_COUNT_KEY = "__vinext_test_entry_evaluations__";
-    const previousPagesClientAssets = getPagesClientAssets();
-    const prodGlobalKeys = [
-      "__vite_rsc_client_require__",
-      "__vite_rsc_require__",
-      "__vite_rsc_server_require__",
-      "__webpack_chunk_load__",
-      "__webpack_require__",
-    ];
-    const previousGlobals = new Map(
-      prodGlobalKeys.map((key) => [
-        key,
-        {
-          exists: Reflect.has(globalThis, key),
-          value: Reflect.get(globalThis, key),
-        },
-      ]),
-    );
 
     try {
-      fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, { recursive: true });
-      fs.rmSync(outDir, { recursive: true, force: true });
-      const fixtureNodeModules = path.join(fixtureRoot, "node_modules");
-      if (!fs.existsSync(fixtureNodeModules)) {
-        fs.symlinkSync(
-          path.resolve(__dirname, "..", "node_modules"),
-          fixtureNodeModules,
-          "junction",
-        );
-      }
-
-      const builder = await createBuilder({
-        root: fixtureRoot,
-        configFile: false,
-        plugins: [vinext({ appDir: fixtureRoot })],
-        logLevel: "silent",
-      });
-      await builder.buildApp();
-
       const serverDir = path.join(outDir, "server");
       const entryPath = path.join(serverDir, "index.js");
 
@@ -4115,14 +4155,11 @@ describe("App Router production server entry module identity", () => {
         `import "../../index.js";\n` + fs.readFileSync(routeChunkPath, "utf-8"),
       );
 
-      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-      ({ server } = await startProdServer({ port: 0, outDir, noCompression: true }));
-      const addr = server.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const baseUrl = await startFixtureProdServer(outDir, { noCompression: true });
 
       expect(Reflect.get(globalThis, EVAL_COUNT_KEY)).toHaveLength(1);
 
-      const res = await fetch(`http://localhost:${port}/api/prod-singleton`);
+      const res = await fetch(`${baseUrl}/api/prod-singleton`);
       expect(res.status).toBe(200);
       expect(res.headers.get("x-vinext-prod-singleton")).toBe("1");
       const body = await res.json();
@@ -4138,17 +4175,7 @@ describe("App Router production server entry module identity", () => {
       // bundle instance would report null.
       expect(body).toEqual({ initializedBy: "instrumentation-register" });
     } finally {
-      server?.close();
       Reflect.deleteProperty(globalThis, EVAL_COUNT_KEY);
-      setPagesClientAssets(previousPagesClientAssets);
-      for (const [key, previous] of previousGlobals) {
-        if (previous.exists) {
-          Reflect.set(globalThis, key, previous.value);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
-      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  }, 120000);
+  });
 });

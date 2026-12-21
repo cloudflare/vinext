@@ -35,6 +35,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 
 type VinextPlugin = {
   name: string;
@@ -133,6 +134,7 @@ async function expectDevScanAllowsJsxInJs(tmpDir: string, expectedTexts: string[
   try {
     server = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       customLogger: logger,
       plugins: [vinext({ appDir: tmpDir })],

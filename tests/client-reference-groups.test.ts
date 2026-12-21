@@ -412,9 +412,10 @@ describe("collectClientReferencePreloadPlan", () => {
       feedDefault: "/app/dash/@feed/default.tsx",
       feedLayout: "/app/dash/@feed/layout.tsx",
       feedLoading: "/app/dash/@feed/loading.tsx",
-      teamPage: "/app/dash/@team/page.tsx",
+      teamPage: "/app/dash/@team/inner/page.tsx",
       teamDefault: "/app/dash/@team/default.tsx",
       teamLayout: "/app/dash/@team/layout.tsx",
+      teamInnerLayout: "/app/dash/@team/inner/layout.tsx",
     };
     // Each file imports a client reference of its own, named after it.
     const plan = collectClientReferencePreloadPlan({
@@ -428,12 +429,17 @@ describe("collectClientReferencePreloadPlan", () => {
       routes: [
         {
           ...route("/dash", files.page, [files.layout]),
+          routeSegments: ["dash"],
+          layoutTreePositions: [0],
           templates: [files.template],
+          templateTreePositions: [1],
           loadingPath: files.loading,
           errorPath: files.error,
           notFoundPath: files.notFound,
           parallelSlots: [
             {
+              name: "feed",
+              layoutIndex: -1,
               pagePath: null,
               defaultPath: files.feedDefault,
               layoutPath: files.feedLayout,
@@ -442,9 +448,13 @@ describe("collectClientReferencePreloadPlan", () => {
               interceptingRoutes: [],
             },
             {
+              name: "team",
+              layoutIndex: 0,
               pagePath: files.teamPage,
               defaultPath: files.teamDefault,
               layoutPath: files.teamLayout,
+              configLayoutPaths: [files.teamInnerLayout],
+              configLayoutTreePositions: [1],
               loadingPath: null,
               errorPath: null,
               interceptingRoutes: [],
@@ -464,7 +474,20 @@ describe("collectClientReferencePreloadPlan", () => {
       "/page-ref.tsx",
       "/teamLayout-ref.tsx",
       "/feedDefault-ref.tsx",
+      "/teamInnerLayout-ref.tsx",
       "/teamPage-ref.tsx",
+    ]);
+    // The element rendering each, as the App Router keys them: the page's id
+    // names the request's path, and a slot's files render in the slot's
+    // element, those below its outermost layout beside markers of their own.
+    expect(plan.renderedElements.get("/dash")).toEqual([
+      "layout:/",
+      "template:/dash",
+      "page:",
+      "slot:team:/",
+      "slot:feed:/",
+      "slot-segment:1:slot:team:/",
+      "slot-segment:page:slot:team:/",
     ]);
   });
 
@@ -785,6 +808,44 @@ describe("measureClientReferenceGroupCosts with module bindings", () => {
       { id: "/a.js", exportName: "A", importName: "default" },
       { id: "/a.js", exportName: "c", importName: "b" },
     ]);
+  });
+
+  it("counts export-like text in literals and comments around indirect exports", async () => {
+    const before = 'const marker = "export {}"; // export { };';
+    const after = "export const label = `export { }`; /* export {}; */";
+    const bindings = await readClientModuleBindings({
+      code: [
+        'import a, { b } from "./a.js";',
+        before,
+        "export { a };",
+        "export { b as B };",
+        after,
+      ].join("\n"),
+      importedIds: ["/a.js"],
+      resolve: async () => "/a.js",
+    });
+
+    expect(bindings?.bytes).toBe(Buffer.byteLength(`\n${before}\n\n\n${after}`));
+  });
+
+  it("distinguishes namespace re-exports from each other and from a default import", async () => {
+    const bindings = await readClientModuleBindings({
+      code: [
+        'import logo, * as icons from "./icons.js";',
+        'import * as fonts from "./fonts.js";',
+        "export { icons as Icons, fonts as Fonts };",
+        "export const Logo = logo;",
+      ].join("\n"),
+      importedIds: ["/icons.js", "/fonts.js"],
+      resolve: async (specifier) => specifier.slice(1),
+    });
+
+    expect(bindings?.imports).toContainEqual({ id: "/icons.js", names: new Set(["default"]) });
+    expect(bindings?.reexports).toEqual([
+      { id: "/icons.js", exportName: "Icons", importName: "*" },
+      { id: "/fonts.js", exportName: "Fonts", importName: "*" },
+    ]);
+    expect(bindings?.bytes).toBe(Buffer.byteLength("\n\n\nexport const Logo = logo;"));
   });
 
   it("keeps imported bindings that the module also uses as plain imports", async () => {

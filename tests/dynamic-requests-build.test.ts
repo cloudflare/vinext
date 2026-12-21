@@ -11,6 +11,7 @@ import {
   _transformVeryDynamicRequests,
   createIgnoreDynamicRequestsPlugin,
 } from "../packages/vinext/src/plugins/ignore-dynamic-requests.js";
+import { testCacheDir } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -287,7 +288,11 @@ describe("App Router dynamic requests", () => {
       throw new Error("dynamic request transform hook not found");
     }
     const runTransform = (consumer: "client" | "server", id: string, code = "import(request)") =>
-      transform.handler.call({ environment: { config: { consumer } } } as never, code, id);
+      transform.handler.call({ environment: { config: { consumer } } } as never, code, id, {
+        moduleType: id.endsWith(".tsx") ? "tsx" : "js",
+        rawId: id,
+        attributes: {},
+      });
 
     const cachedServerResult = runTransform("server", "/app/page.tsx");
     expect(cachedServerResult).toBeTruthy();
@@ -333,6 +338,7 @@ describe("App Router dynamic requests", () => {
         { environment: { mode, config: { consumer: "server", build: { sourcemap } } } } as never,
         "import(request)",
         "/app/page.tsx",
+        { moduleType: "tsx", rawId: "/app/page.tsx", attributes: {} },
       ) as never;
 
     const withoutMap = runTransform("build");
@@ -977,6 +983,7 @@ require(String.fromCharCode(...codeUnits));`,
       writeAppFixture(root);
       const server = await createServer({
         root,
+        cacheDir: testCacheDir(root),
         configFile: false,
         logLevel: "silent",
         plugins: [vinext({ appDir: root })],

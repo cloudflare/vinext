@@ -176,9 +176,10 @@ let DynamicErrorBoundary: ComponentType<DynamicErrorBoundaryProps> | null | unde
 function getDynamicErrorBoundary() {
   if (DynamicErrorBoundary) return DynamicErrorBoundary;
   if (!React.Component) return null;
-  DynamicErrorBoundary = class extends (
-    (React.Component<DynamicErrorBoundaryProps, DynamicErrorBoundaryState>)
-  ) {
+  DynamicErrorBoundary = class extends (React.Component<
+    DynamicErrorBoundaryProps,
+    DynamicErrorBoundaryState
+  >) {
     constructor(props: DynamicErrorBoundaryProps) {
       super(props);
       this.state = { error: null, resetKey: props.resetKey };
@@ -493,5 +494,10 @@ export function noSSR<P = {}>(
   NoSSR.displayName = "NoSSR";
   return NoSSR;
 }
+
+// `next/dynamic` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/shared/lib/dynamic.js), so a CommonJS dependency's
+// `__importDefault(require("next/dynamic")).default` is `dynamic`.
+export const __esModule = true;
 
 export default dynamic;

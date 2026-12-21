@@ -63,12 +63,15 @@ function parseSentryEnvelopeEvents(envelope: unknown): SentryEnvelopeEvent[] {
   return events;
 }
 
-function getTransformHandler(
+function runTransform(
   plugin: ReturnType<typeof createInstrumentationClientTransformPlugin>,
+  code: string,
+  id: string,
 ) {
-  if (typeof plugin.transform === "function") return plugin.transform;
-  if (plugin.transform?.handler) return plugin.transform.handler;
-  throw new Error("transform hook missing");
+  const hook =
+    typeof plugin.transform === "function" ? plugin.transform : plugin.transform?.handler;
+  if (!hook) throw new Error("transform hook missing");
+  return hook.call({} as never, code, id, { moduleType: "ts", rawId: id, attributes: {} });
 }
 
 function setupInjectProject(options: {
@@ -123,6 +126,7 @@ async function withInjectClientServer(
   const tmpDir = setupInjectProject(options);
   const testServer = await createServer({
     root: tmpDir,
+    cacheDir: path.join(tmpDir, ".vite-cache"),
     configFile: false,
     plugins: [vinext({ appDir: tmpDir })],
     server: { port: 0 },
@@ -202,8 +206,7 @@ describe("instrumentation-client transform", () => {
       () => path,
       () => manifest,
     );
-    const transform = getTransformHandler(plugin);
-    const result = await transform.call({} as never, source, path);
+    const result = await runTransform(plugin, source, path);
     const code = getLoadedCode(result);
 
     expect(code).toContain(`globalThis["_sentryRouteManifest"] = ${JSON.stringify(manifest)};`);
@@ -223,7 +226,7 @@ describe("instrumentation-client transform", () => {
         : plugin.configResolved?.handler;
     await configResolved?.call({} as never, { command: "serve" } as never);
 
-    const code = getLoadedCode(await getTransformHandler(plugin).call({} as never, source, path));
+    const code = getLoadedCode(await runTransform(plugin, source, path));
     expect(code).toContain(`globalThis["_sentryRouteManifest"] = ${JSON.stringify(manifest)};`);
     expect(code).toContain("__vinextInstrumentationClientStart");
   });
@@ -234,9 +237,7 @@ describe("instrumentation-client transform", () => {
       () => "manifest",
     );
     const sourceWithLateImport = '"use strict";\ninitialize();\nimport "./setup.js";\n';
-    const code = getLoadedCode(
-      await getTransformHandler(plugin).call({} as never, sourceWithLateImport, path),
-    );
+    const code = getLoadedCode(await runTransform(plugin, sourceWithLateImport, path));
 
     expect(parseAst(code).body[0]).toMatchObject({ directive: "use strict" });
     expect(code.indexOf('globalThis["_sentryRouteManifest"]')).toBeGreaterThan(
@@ -252,8 +253,7 @@ describe("instrumentation-client transform", () => {
       () => path,
       () => undefined,
     );
-    const transform = getTransformHandler(plugin);
-    expect(await transform.call({} as never, source, path)).toBeNull();
+    expect(await runTransform(plugin, source, path)).toBeNull();
   });
 });
 
@@ -266,7 +266,7 @@ describe("server instrumentation value transform", () => {
       () => path,
       () => ({ objectValue: { enabled: true }, stringValue: "value", unsetValue: undefined }),
     );
-    const code = getLoadedCode(await getTransformHandler(plugin).call({} as never, source, path));
+    const code = getLoadedCode(await runTransform(plugin, source, path));
 
     expect(code).toContain('globalThis["objectValue"] = {"enabled":true};');
     expect(code).toContain('globalThis["stringValue"] = "value";');
@@ -282,10 +282,9 @@ describe("server instrumentation value transform", () => {
       () => path,
       () => values,
     );
-    const transform = getTransformHandler(plugin);
 
-    expect(await transform.call({} as never, source, "/project/other.ts")).toBeNull();
-    expect(await transform.call({} as never, source, path)).toBeNull();
+    expect(await runTransform(plugin, source, "/project/other.ts")).toBeNull();
+    expect(await runTransform(plugin, source, path)).toBeNull();
   });
 
   it("does not apply server value injection to the client environment", () => {

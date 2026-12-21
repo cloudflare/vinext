@@ -164,6 +164,31 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite.spec.ts
   if (pathname.startsWith("/nextjs-compat/optimistic-rewrite/")) {
     const rest = pathname.slice("/nextjs-compat/optimistic-rewrite".length);
+    // A moved dataset redirects to the account of the same id.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    const moved = /^\/en\/datasets\/moved-([^/]+)$/.exec(rest);
+    if (moved) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/nextjs-compat/optimistic-rewrite/en/accounts/${moved[1]}`;
+      target.search = "";
+      return NextResponse.redirect(target);
+    }
+    // An alias serves the dataset of another id: the same route, other params.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    const alias = /^\/en\/datasets\/alias-([^/]+)$/.exec(rest);
+    if (alias) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/nextjs-compat/optimistic-rewrite/en/datasets/${alias[1]}`;
+      return NextResponse.rewrite(target);
+    }
+    // The guides index serves the home guide: the optional catch-all the URL
+    // leaves empty gets a value.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    if (rest === "/en/guides") {
+      const target = request.nextUrl.clone();
+      target.pathname = "/nextjs-compat/optimistic-rewrite/en/guides/home";
+      return NextResponse.rewrite(target);
+    }
     if (!rest.startsWith("/en/") && !rest.startsWith("/ja/")) {
       const target = request.nextUrl.clone();
       target.pathname = `/nextjs-compat/optimistic-rewrite/ja${rest}`;
@@ -533,6 +558,26 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     return res;
   }
 
+  // Used by Vitest: a 404's subresource check reads the request headers as
+  // middleware left them.
+  if (pathname === "/subresource-404/mw-add-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.set("sec-fetch-dest", "image");
+    return NextResponse.next({ request: { headers } });
+  }
+  if (pathname === "/subresource-404/mw-delete-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.delete("sec-fetch-dest");
+    return NextResponse.next({ request: { headers } });
+  }
+  // The plain-text 404 keeps its status and content type over these.
+  if (pathname === "/subresource-404/mw-status.png") {
+    return NextResponse.next({
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+
   if (pathname === "/header-override-delete" || pathname === "/api/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");
@@ -766,6 +811,7 @@ export const config = {
     "/headers/override-from-middleware",
     "/header-override-delete",
     "/api/header-override-delete",
+    "/subresource-404/:path*",
     "/api/session-refresh",
     "/api/auth-challenge",
     "/api/pages-auth-challenge",

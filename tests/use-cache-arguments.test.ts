@@ -1,12 +1,25 @@
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
 import { createElement, type ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { MemoryCacheHandler, setCacheHandler } from "../packages/vinext/src/shims/cache.js";
+import {
+  MemoryCacheHandler,
+  setCacheHandler as setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache.js";
+
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import {
   snapshotFlightReply,
   flightArgumentsKey,
 } from "../packages/vinext/src/shims/cache-flight-arguments.js";
+// These tests read plain "use cache" entries from the handler they set, so it
+// is plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
+function setCacheHandler(handler: Parameters<typeof setDataCacheHandler>[0]): void {
+  setDataCacheHandler(handler);
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
+}
+
 const replyToCacheKey = async (reply: string | FormData) =>
   flightArgumentsKey(await snapshotFlightReply(reply));
 

@@ -9,6 +9,7 @@ import {
 } from "../packages/vinext/src/server/app-page-head.js";
 import type { AppPageParams } from "../packages/vinext/src/server/app-page-boundary.js";
 import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
+import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 
 describe("app page head resolution", () => {
   it("prepares viewport independently while generated metadata is pending", async () => {
@@ -1061,9 +1062,11 @@ describe("app page head resolution", () => {
     ).toEqual([
       {
         head: {
+          layoutDirectories: [],
           layoutModules: [],
           layoutParams: [],
           layoutTreePositions: [],
+          pageDirectory: ["@sidebar", "[member]"],
           pageModule: slotPage,
           params: { member: "alice" },
           routeSegments: ["[member]"],
@@ -1257,10 +1260,17 @@ describe("app page head resolution", () => {
     ).toEqual([
       {
         head: {
+          // The intercepting page's folders, as deep below the slot as each
+          // one's branch segments reach.
+          layoutDirectories: [
+            ["[locale]", "@modal"],
+            ["[locale]", "@modal", "(.)photos"],
+          ],
           layoutModules: [slotLayout, interceptLayout],
           layoutParams: [{ locale: "en" }, { locale: "en", photo: "42" }],
           layoutsBesidePage: [false, false],
           layoutTreePositions: [0, 2],
+          pageDirectory: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],
           pageModule: interceptPage,
           params: { locale: "en", photo: "42", comment: "7" },
           routeSegments: ["[locale]", "@modal", "(.)photos", "[photo]", "[comment]"],
@@ -2989,5 +2999,548 @@ describe("app page head resolution", () => {
         routeSegments: ["dashboard"],
       }),
     ).rejects.toThrow("slot metadata failed");
+  });
+
+  // Next.js's resolveMetadataItems resolves every segment's image files before
+  // accumulateMetadata calls any generateMetadata, for an error convention's
+  // head too (next/dist/lib/metadata/resolve-metadata.js, 16.2.7).
+  it("fails an HTTP-access fallback head with a branch file's error before any generateMetadata runs", async () => {
+    const generateMetadata = vi.fn(async () => {
+      throw new Error("layout generateMetadata failed");
+    });
+    const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: { metadata: { title: "Not found" } },
+      boundaryParams: {},
+      errorConvention: "not-found",
+      layoutModules: [{ generateMetadata }],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/opengraph-image.tsx",
+          routePrefix: "",
+          routeSegments: [],
+          servedUrl: "/opengraph-image",
+          contentType: "image/png",
+          module: {
+            generateImageMetadata: () =>
+              new Promise((_, reject) => setTimeout(() => reject(new Error("file failed")), 10)),
+          },
+        },
+      ],
+      params: {},
+      routePath: "/missing",
+      routeSegments: ["missing"],
+    });
+
+    await expect(metadata).rejects.toThrow("file failed");
+    expect(generateMetadata).not.toHaveBeenCalled();
+  });
+
+  // resolveMetadataItems awaits each loader-tree node's resolveStaticMetadata
+  // before it descends, so a deeper file never runs after an ancestor's
+  // rejects (next/dist/lib/metadata/resolve-metadata.js, 16.2.7).
+  it("never runs a nested route group's image file after an ancestor's rejects", async () => {
+    const groupImageMetadata = vi.fn(() => [{ id: "group" }]);
+    const imageFile = (routeSegments: string[], generateImageMetadata: () => unknown) => ({
+      type: "opengraph-image" as const,
+      isDynamic: true,
+      filePath: `/tmp/app/${routeSegments.map((segment) => `${segment}/`).join("")}opengraph-image.tsx`,
+      routePrefix: routeSegments.length > 0 ? `/${routeSegments.join("/")}` : "",
+      routeSegments,
+      servedUrl: `${routeSegments.length > 0 ? `/${routeSegments.join("/")}` : ""}/opengraph-image`,
+      contentType: "image/png",
+      module: { generateImageMetadata },
+    });
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      // The first layout is app/(a)/(b)/layout.tsx, so the root's and (a)'s
+      // files both merge before it.
+      layoutModules: [{ generateMetadata: async () => ({ title: "layout" }) }],
+      layoutTreePositions: [2],
+      metadataRoutes: [
+        imageFile(
+          [],
+          () => new Promise((_, reject) => setTimeout(() => reject(new Error("root failed")), 10)),
+        ),
+        imageFile(["(a)"], groupImageMetadata),
+      ],
+      pageModule: { metadata: { title: "page" } },
+      params: {},
+      routePath: "/page",
+      routeSegments: ["(a)", "(b)", "page"],
+    });
+
+    await expect(prepared.metadata).rejects.toThrow("root failed");
+    expect(groupImageMetadata).not.toHaveBeenCalled();
+  });
+
+  // resolveMetadataItemsImpl awaits collectMetadata for every parallelRoutes
+  // key, depth first, before accumulateMetadata calls any generateMetadata,
+  // and next-app-loader gives an active slot's nodes their folders' files
+  // (resolve-metadata.ts, next-app-loader/index.ts, canary 988c816).
+  describe("an active parallel slot's image files", () => {
+    const imageFile = (routeSegments: string[], generateImageMetadata: () => unknown) => ({
+      type: "opengraph-image" as const,
+      isDynamic: true,
+      filePath: `/tmp/app/${routeSegments.map((segment) => `${segment}/`).join("")}opengraph-image.tsx`,
+      routePrefix: `/${routeSegments.join("/")}`,
+      routeSegments,
+      servedUrl: `/${routeSegments.join("/")}/opengraph-image`,
+      contentType: "image/png",
+      module: { generateImageMetadata },
+    });
+    const rejectAfter = (ms: number, message: string) => () =>
+      new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms));
+    // The root layout's @modal slot as the route manifest gives it:
+    // `pageDirectorySegments` are its page's folders on disk, which a root page's
+    // `routeSegments` leave route groups out of.
+    const modalSlotInputs = (
+      routeSegments: string[],
+      pageSegments: string[],
+      slotRouteSegments: string[] = pageSegments,
+    ) =>
+      resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+        layoutTreePositions: [0],
+        params: {},
+        routeSegments,
+        slots: {
+          "modal@@modal": {
+            layoutIndex: 0,
+            name: "modal",
+            page: { metadata: { title: "modal" } },
+            pageDirectorySegments: pageSegments,
+            pageTreePosition: pageSegments.length,
+            routeSegments: slotRouteSegments,
+          },
+        },
+      });
+    const prepare = (
+      metadataRoutes: ReturnType<typeof imageFile>[],
+      generateMetadata: () => Promise<unknown>,
+      // app/@modal/dashboard/page.tsx renders in the root layout's slot.
+      slotPageSegments: string[] = ["dashboard"],
+      slotRouteSegments: string[] = slotPageSegments,
+      routeSegments: string[] = ["dashboard"],
+    ) =>
+      prepareAppPageHead<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        layoutModules: [{ metadata: { title: "root" } }],
+        layoutTreePositions: [0],
+        metadataRoutes,
+        pageModule: { generateMetadata },
+        parallelRoutes: modalSlotInputs(routeSegments, slotPageSegments, slotRouteSegments).map(
+          (input) => input.head,
+        ),
+        params: {},
+        routePath: `/${routeSegments.join("/")}`,
+        routeSegments,
+      });
+
+    it("fails the head with a slot file's error before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      // app/@sidebar isn't rendered here, so its files never run.
+      const inactiveSlotImageMetadata = vi.fn(() => [{ id: "sidebar" }]);
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "dashboard"], rejectAfter(10, "slot file failed")),
+          imageFile(["@sidebar", "dashboard"], inactiveSlotImageMetadata),
+        ],
+        generateMetadata,
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(inactiveSlotImageMetadata).not.toHaveBeenCalled();
+    });
+
+    it("never runs a slot file after a children branch file rejects", async () => {
+      const generateMetadata = vi.fn(async () => ({ title: "page" }));
+      const slotImageMetadata = vi.fn(rejectAfter(0, "slot file failed"));
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "dashboard"], slotImageMetadata),
+          imageFile(["dashboard"], rejectAfter(10, "page file failed")),
+        ],
+        generateMetadata,
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("page file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(slotImageMetadata).not.toHaveBeenCalled();
+    });
+
+    // The slot's own folders, route groups included, lead to its page, not
+    // the route's: app/@modal/(overlay)/dashboard/page.tsx.
+    it("resolves a grouped slot branch's files before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      // app/@modal/other isn't on the slot's branch.
+      const siblingImageMetadata = vi.fn(() => [{ id: "other" }]);
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "(overlay)", "dashboard"], rejectAfter(10, "slot file failed")),
+          imageFile(["@modal", "other"], siblingImageMetadata),
+        ],
+        generateMetadata,
+        ["(overlay)", "dashboard"],
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(siblingImageMetadata).not.toHaveBeenCalled();
+    });
+
+    // A slot's root page, app/@modal/(g)/page.tsx, has no folders in its
+    // `routeSegments`, but its page's folders keep the route group above it.
+    it("resolves the route group folder above a slot's root page first", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      const prepared = prepare(
+        [imageFile(["@modal", "(g)"], rejectAfter(10, "slot file failed"))],
+        generateMetadata,
+        ["(g)"],
+        [],
+        [],
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
+    // With app/@modal/(a)/page.tsx and app/@modal/(b)/page.tsx at the slot's
+    // root, the route manifest selects (a), and next-app-loader never reads (b).
+    it("doesn't resolve a sibling route group's files at a slot's root first", async () => {
+      const calls: string[] = [];
+      const generateMetadata = vi.fn(async () => {
+        calls.push("generateMetadata");
+        return { title: "page" };
+      });
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "(b)"], () => {
+            calls.push("(b) file");
+            return [{ id: "b" }];
+          }),
+        ],
+        generateMetadata,
+        ["(a)"],
+        [],
+        [],
+      );
+
+      await prepared.metadata;
+      expect(calls[0]).toBe("generateMetadata");
+    });
+
+    // With app/@modal/page.tsx, the slot's page fills its `children`, and
+    // next-app-loader never reads a page-less app/@modal/@children folder.
+    it("doesn't resolve a page-less @children folder's files inside an active slot first", async () => {
+      const calls: string[] = [];
+      const generateMetadata = vi.fn(async () => {
+        calls.push("generateMetadata");
+        return { title: "page" };
+      });
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "@children"], () => {
+            calls.push("@children file");
+            return [{ id: "children" }];
+          }),
+        ],
+        generateMetadata,
+        [],
+        [],
+        [],
+      );
+
+      await prepared.metadata;
+      // The final step's own selection still reads the file (main's
+      // behaviour), but only after every generateMetadata.
+      expect(calls[0]).toBe("generateMetadata");
+    });
+
+    it("fails an HTTP-access fallback head with a slot file's error before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("layout generateMetadata failed");
+      });
+      const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: { metadata: { title: "Not found" } },
+        boundaryParams: {},
+        errorConvention: "not-found",
+        layoutModules: [{ generateMetadata }],
+        layoutTreePositions: [0],
+        metadataRoutes: [imageFile(["@modal", "missing"], rejectAfter(10, "slot file failed"))],
+        parallelBranches: [
+          {
+            head: {
+              pageModule: { metadata: { title: "modal" } },
+              routeSegments: ["missing"],
+              slotSegments: ["@modal"],
+              slotTreePositions: [1],
+            },
+            ownerTreePosition: 0,
+          },
+        ],
+        params: {},
+        routePath: "/missing",
+        routeSegments: ["missing"],
+      });
+
+      await expect(metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
+    // Without a convention, the leaf closing app/@modal/photo/page.tsx still
+    // carries the page's folders, so their files resolve first.
+    it("fails a fallback head with no convention with a nested slot page folder's file error first", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("layout generateMetadata failed");
+      });
+      const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: null,
+        boundaryParams: {},
+        errorConvention: "not-found",
+        layoutModules: [{ generateMetadata }],
+        layoutTreePositions: [0],
+        metadataRoutes: [imageFile(["@modal", "photo"], rejectAfter(10, "slot file failed"))],
+        parallelBranches: modalSlotInputs(["photo"], ["photo"]),
+        params: {},
+        routePath: "/photo",
+        routeSegments: ["photo"],
+      });
+
+      await expect(metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
+    // An intercept's segments are its folders as named on disk, so a route
+    // group really named (__SLOT__) is that folder, not an @children one:
+    // app/@modal/(__SLOT__)/(.)photo/[id]/page.tsx.
+    it("resolves an intercept's (__SLOT__) route group folder before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      // app/@modal/@children isn't on the intercept's branch.
+      const childrenImageMetadata = vi.fn(() => [{ id: "children" }]);
+      const parallelRoutes = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+        interceptPage: { metadata: { title: "intercept" } },
+        interceptSlotKey: "modal@@modal",
+        interceptSourcePageSegments: ["@modal", "(__SLOT__)", "(.)photo", "[id]"],
+        layoutTreePositions: [0],
+        params: { id: "1" },
+        routeSegments: ["photo", "[id]"],
+        slots: { "modal@@modal": { layoutIndex: 0, name: "modal" } },
+      }).map((input) => input.head);
+      const prepared = prepareAppPageHead<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        layoutModules: [{ metadata: { title: "root" } }],
+        layoutTreePositions: [0],
+        metadataRoutes: [
+          imageFile(["@modal", "(__SLOT__)"], rejectAfter(10, "intercept file failed")),
+          imageFile(["@modal", "@children"], childrenImageMetadata),
+        ],
+        pageModule: { generateMetadata },
+        parallelRoutes,
+        params: { id: "1" },
+        routePath: "/photo/1",
+        routeSegments: ["photo", "[id]"],
+      });
+
+      await expect(prepared.metadata).rejects.toThrow("intercept file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(childrenImageMetadata).not.toHaveBeenCalled();
+    });
+
+    // When app/feed/page.tsx keeps the head, the intercept beside it,
+    // app/feed/@modal/(.)photo/[id]/page.tsx, is still part of the tree
+    // Next.js resolves, so its files run first, with the intercept's params.
+    describe("a hidden intercept branch", () => {
+      // The shown slot page is app/feed/@modal/page.tsx, or with
+      // `shownPageSegments` one in a route group, such as (shown)/page.tsx.
+      // With `slotLayout`, app/feed/@modal/layout.tsx is shared by both.
+      const prepareFeed = (
+        metadataRoutes: ReturnType<typeof imageFile>[],
+        generateMetadata: () => Promise<unknown>,
+        { shownPageSegments = [] as string[], slotLayout = false } = {},
+      ) => {
+        const layout = slotLayout ? { metadata: { description: "modal layout" } } : null;
+        const inputs = {
+          layoutTreePositions: [0, 1],
+          params: {},
+          routeSegments: ["feed"],
+          slots: {
+            "modal@feed/@modal": {
+              layout,
+              layoutIndex: 1,
+              name: "modal",
+              page: { metadata: { title: "modal" } },
+              pageDirectorySegments: shownPageSegments,
+              pageTreePosition: shownPageSegments.length,
+              routeSegments: [],
+            },
+          },
+        };
+        const shown = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>(inputs);
+        const intercept = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+          ...inputs,
+          interceptPage: { metadata: { title: "photo" } },
+          interceptParams: { id: "1" },
+          interceptSlotKey: "modal@feed/@modal",
+          interceptSourcePageSegments: ["feed", "@modal", "(.)photo", "[id]"],
+        });
+        return prepareAppPageHead<Record<string, unknown>>({
+          applyFileBasedMetadata,
+          hiddenParallelRoutes: [
+            {
+              parallelRouteIndex: 0,
+              route: intercept[0].head,
+              sharedLayoutCount: slotLayout ? 1 : 0,
+            },
+          ],
+          layoutModules: [{ metadata: { title: "root" } }, { metadata: { title: "feed" } }],
+          layoutTreePositions: [0, 1],
+          metadataRoutes,
+          pageModule: { generateMetadata },
+          parallelRoutes: shown.map((input) => input.head),
+          params: {},
+          routePath: "/feed",
+          routeSegments: ["feed"],
+        });
+      };
+
+      it("fails the head with its file's error before any generateMetadata runs", async () => {
+        const generateMetadata = vi.fn(async () => {
+          throw new Error("page generateMetadata failed");
+        });
+        const seenParams: unknown[] = [];
+        const interceptImageMetadata = vi.fn(async (props?: { params: Promise<unknown> }) => {
+          seenParams.push(await props?.params);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("intercept file failed");
+        });
+        // app/feed/@modal/other is on neither branch.
+        const siblingImageMetadata = vi.fn(() => [{ id: "other" }]);
+        const prepared = prepareFeed(
+          [
+            imageFile(["feed", "@modal", "(.)photo", "[id]"], interceptImageMetadata),
+            imageFile(["feed", "@modal", "other"], siblingImageMetadata),
+          ],
+          generateMetadata,
+        );
+
+        await expect(prepared.metadata).rejects.toThrow("intercept file failed");
+        expect(generateMetadata).not.toHaveBeenCalled();
+        expect(siblingImageMetadata).not.toHaveBeenCalled();
+        expect(interceptImageMetadata).toHaveBeenCalledTimes(1);
+        expect(seenParams).toEqual([{ id: "1" }]);
+      });
+
+      it("runs its files after the shown branch's, then the head renders", async () => {
+        const calls: string[] = [];
+        const generateMetadata = vi.fn(async () => {
+          calls.push("generateMetadata");
+          return { title: "page" };
+        });
+        const prepared = prepareFeed(
+          [
+            imageFile(["feed", "@modal", "(.)photo", "[id]"], () => {
+              calls.push("intercept file");
+              return [{ id: "photo" }];
+            }),
+            imageFile(["feed"], () => {
+              calls.push("feed file");
+              return [{ id: "feed" }];
+            }),
+          ],
+          generateMetadata,
+        );
+
+        // The shown slot's page is the last item, so its title wins.
+        await expect(prepared.metadata).resolves.toEqual(
+          expect.objectContaining({ title: "modal" }),
+        );
+        expect(calls).toEqual(["feed file", "intercept file", "generateMetadata"]);
+      });
+
+      // walkAppPageHead visits the hidden branch where it leaves the shown one,
+      // after the layouts they share and before the shown branch's own items.
+      it("runs its files before the shown branch's own, after the folders they share", async () => {
+        const calls: string[] = [];
+        const generateMetadata = vi.fn(async () => {
+          calls.push("generateMetadata");
+          return { title: "page" };
+        });
+        const file = (segments: string[], name: string) =>
+          imageFile(segments, () => {
+            calls.push(name);
+            return [{ id: name }];
+          });
+        const prepared = prepareFeed(
+          [
+            file(["feed", "@modal", "(shown)"], "shown file"),
+            file(["feed", "@modal", "(.)photo", "[id]"], "intercept file"),
+            file(["feed", "@modal"], "slot file"),
+          ],
+          generateMetadata,
+          { shownPageSegments: ["(shown)"], slotLayout: true },
+        );
+
+        await prepared.metadata;
+        expect(calls).toEqual(["slot file", "intercept file", "shown file", "generateMetadata"]);
+      });
+
+      it("fails with its file's error over a shallower shown file's", async () => {
+        const generateMetadata = vi.fn(async () => ({ title: "page" }));
+        const shownImageMetadata = vi.fn(rejectAfter(0, "shown file failed"));
+        const prepared = prepareFeed(
+          [
+            imageFile(["feed", "@modal", "(shown)"], shownImageMetadata),
+            imageFile(
+              ["feed", "@modal", "(.)photo", "[id]"],
+              rejectAfter(10, "intercept file failed"),
+            ),
+          ],
+          generateMetadata,
+          { shownPageSegments: ["(shown)"] },
+        );
+
+        await expect(prepared.metadata).rejects.toThrow("intercept file failed");
+        expect(shownImageMetadata).not.toHaveBeenCalled();
+        expect(generateMetadata).not.toHaveBeenCalled();
+      });
+    });
+
+    // The fallback leaf closing the slot keeps its page's folders, so the
+    // route group above app/@modal/(g)/page.tsx stays on its branch.
+    it("fails an HTTP-access fallback head with a slot root page's group file before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("layout generateMetadata failed");
+      });
+      const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: { metadata: { title: "Not found" } },
+        boundaryParams: {},
+        errorConvention: "not-found",
+        layoutModules: [{ generateMetadata }],
+        layoutTreePositions: [0],
+        metadataRoutes: [imageFile(["@modal", "(g)"], rejectAfter(10, "slot file failed"))],
+        parallelBranches: modalSlotInputs(["missing"], ["(g)"], []),
+        params: {},
+        routePath: "/missing",
+        routeSegments: ["missing"],
+      });
+
+      await expect(metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
   });
 });

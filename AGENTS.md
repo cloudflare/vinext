@@ -191,6 +191,22 @@ The App Router production server delegates to the built RSC entry, so it inherit
 
 When fixing a bug in any of these files, check whether the same bug exists in the others. Do not leave known bugs as "follow-ups" — fix them in the same PR.
 
+### Parity Target, Scope and Accepted Deviations
+
+These are the rules the merge judge (`.alcora/merge-judge`) applies. They are also the rules for anyone writing a fix.
+
+- **Next.js canary is the parity target, in every area.** Check behaviour against `.nextjs-ref` (canary), not against the `next` version the workspace pins or the latest stable release. When canary and stable differ, follow canary. The pinned `next` is a build input (types, test tooling), not a behaviour reference.
+- **A fix's scope** is the bug the issue reports, plus the same mistake at every other site: dev and production, the Node and Workers servers, the other adapters, and an untaken branch of the same logic. A case the issue names is in scope whatever the pull request says about it. A different bug, even a closely related one (another field, option, header or behaviour), is out of scope: list it as a follow-up and don't fix it in the same pull request. A small extra fix that came naturally with the in-scope one (in the code the fix touches, a few lines) can stay; one that grows the pull request goes in its own.
+- **A parity gap left** is an in-scope case the fix leaves broken: where vinext, after the fix, still behaves differently from canary, or, for vinext's own behaviour (its build, CLI or Cloudflare adapter), still has the bug. Leaving one on purpose doesn't make it out of scope: fix it, or, for a case with a Next.js counterpart, decline it with canary evidence that it matches one of the accepted deviations below.
+- **Every changed or removed test assertion must follow from the behaviour change**, shown against canary when the behaviour has a Next.js counterpart. Loosening, skipping or deleting a test to make it pass is never acceptable. A test marked "Ported from Next.js" keeps the upstream assertion unless canary changed it.
+
+**Accepted deviations.** A gap that matches one of these, with the evidence it names, can be left:
+
+- **Vite answers the dev request first.** In `vp dev`, Vite's own middleware (its transform middleware, its `base` handling) answers some requests before vinext sees them. Acceptable when a checked-in test shows the response is still the same kind of answer (for example a 404 that renders nothing), only not vinext's exact body. A probe described in the pull request isn't evidence: the judge can't run it.
+- **Documented differences.** The maintainers signed off on a gap that `docs/` (for example `docs/reference/differences.mdx`) already documented on the default branch before the pull request. The evidence is the doc's path and the passage. A pull request can't add its own gap to the docs to make it acceptable.
+- **Edge cases vinext can't read reliably.** A static-analysis or emulation edge case (an unusual config or code shape, a parser disagreement) where vinext, after the fix, does what it did before, listed under the pull request's Known limitations. Never the case the issue names, never the same bug on another path, and never anything the change makes worse.
+- **Platform limits.** A runtime vinext supports can't do what Next.js does there (for example, Workers can't send a body with a 205, a null-body status in the Fetch spec), and the change keeps one behaviour on every runtime. The evidence is the spec or the platform's docs.
+
 ### Debugging
 
 - **Dev server logs**: Run `npx vite dev` in a fixture directory
@@ -330,6 +346,15 @@ One deliberate exception to the rule above: **source files under `packages/vinex
 - A few files legitimately stay on `node:path` with an inline `oxlint-disable` and a reason: `build/standalone.ts` (native-space tree copier), `utils/commonjs-loader.ts` (Node's CJS machinery is native-keyed). Follow that pattern if you find another genuine native-space need.
 
 **Tests are the opposite:** keep building fixture **inputs** with native `node:path` (`mkdtemp`, `path.join`, `path.resolve`) so a Windows run feeds real backslash paths into the source and actually exercises the conversion. Only the **expectations** that compare against source output move to canonical form — wrap them with `toSlash(path.join(...))` (many test files define a local `canonical()` helper for this). Switching test inputs to pathslash would make Windows runs vacuous: both sides would be forward-slash by construction and a source regression that stops normalizing would pass silently.
+
+### Repository Lint Rules (`vinext/*`)
+
+`oxlint-plugins/vinext.ts` holds lint rules that keep known-bad patterns out of the codebase. `vite.config.ts` decides which files each one covers. When one fires, fix the code. If the pattern is genuinely needed, disable the rule on that line with `oxlint-disable-next-line` and a comment giving the reason.
+
+- `vinext/no-shell-true` (whole repository): no `shell: true` in `child_process` options. Pass the executable and an argument array.
+- `vinext/no-client-hooks-in-server-runtime` (`packages/vinext/src/server`, except the browser-only modules exempted in `vite.config.ts`: the `app-browser-*` modules and the helpers only they import): no client-only React hooks (`useState`, `useEffect`, `useRef`, `useTransition` and the like) in server runtime modules.
+- `vinext/no-json-parse-assertion` (`packages/*/src`): don't assert a type on `JSON.parse` output (`JSON.parse(text) as T`, `const value: T = JSON.parse(text)`). Parse into `unknown` and narrow it with type guards (`isUnknownRecord` from `utils/record.ts`, `typeof`, `Array.isArray`).
+- `vinext/no-silent-catch` (`packages/*/src`): a `catch` block that is empty, or holds only `return;`, needs a comment inside it saying why ignoring the error is safe. Otherwise handle, rethrow or log the error.
 
 ### Never Install With `--no-frozen-lockfile`
 

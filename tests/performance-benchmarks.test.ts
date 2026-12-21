@@ -18,6 +18,7 @@ import {
   nextjsBenchmarkInputTreeJq,
   nextjsInputFingerprint,
 } from "../benchmarks/perf/nextjs-input-fingerprint.mts";
+import { benchmarkUserEnvironment } from "../benchmarks/perf/benchmark-user.mts";
 import { DEFAULT_PAIRED_ROUNDS, pairedRevisionOrder } from "../benchmarks/perf/pairing.mts";
 
 // Windows can't spawn the mock `gh`, an extensionless Node script. The
@@ -168,6 +169,13 @@ describe("paired performance benchmarks", () => {
       "await runUntrusted(command[0], command.slice(1), timingEnv, root, root)",
     );
     expect(runner).toContain("await runUntrusted(\n    profiler[0]");
+    // GitHub's /etc/environment points XDG_CONFIG_HOME at the runner's private ~/.config.
+    expect(benchmarkUserEnvironment).toEqual(["env", "-u", "XDG_CONFIG_HOME"]);
+    expect(runner).toContain(
+      '["sudo", "-E", "-H", "-u", user, "--", ...benchmarkUserEnvironment, ...command]',
+    );
+    expect(coldStart).toContain("...benchmarkUserEnvironment,\n          command.command");
+    expect(buildTime).toContain("...benchmarkUserEnvironment,\n          command.command");
     expect(coldStart).toContain('name.startsWith("VINEXT_PERF_")');
     expect(coldStart).toContain('const profiling = process.env.VINEXT_PERF_PROFILE === "true"');
     expect(coldStart).toContain('join(projectDir, "node_modules/vite-plus/dist/bin.js")');

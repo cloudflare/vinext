@@ -42,6 +42,7 @@ import {
 import type { CloudflareInitOptions, InitPlatform } from "./init-platform.js";
 import { getPluginReactUpgradeDeps } from "./utils/plugin-react-version.js";
 import { findPackageVersion, getReactUpgradeDeps } from "./utils/react-version.js";
+import { isUnknownRecord } from "./utils/record.js";
 
 export { getReactUpgradeDeps } from "./utils/react-version.js";
 
@@ -418,7 +419,7 @@ export function getInitDependencyGroups(
   tailwindPostcss = false,
 ): InitDependencyGroups {
   const dependencies = ["vinext"];
-  const devDependencies = ["vite", "@vitejs/plugin-react"];
+  const devDependencies = ["vite@^8", "@vitejs/plugin-react"];
   if (isAppRouter) {
     dependencies.push("react-server-dom-webpack");
     devDependencies.push("@vitejs/plugin-rsc");
@@ -432,9 +433,7 @@ export function getInitDependencyGroups(
       dependencies.push("@cloudflare/workers-response-store");
     }
     if (!cloudflare?.legacyWrangler) {
-      devDependencies[0] = "vite@8.3.0";
-      // The v2 release candidates are chronological semver, so a range follows them and 2.x stable.
-      devDependencies.push("@cloudflare/vite-plugin@^2.0.0-rc.0", "cf@latest");
+      devDependencies.push("@cloudflare/vite-plugin@^2", "cf@latest");
     } else {
       devDependencies.push("@cloudflare/vite-plugin@1", "wrangler");
     }
@@ -465,10 +464,36 @@ export function isDepInstalled(root: string, dep: string): boolean {
       ...pkg.peerDependencies,
     };
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
-    return name in allDeps && (!hasExplicitVersion || allDeps[name] === version);
+    if (!(name in allDeps)) return false;
+    if (!hasExplicitVersion || allDeps[name] === version) return true;
+    return satisfiesCaretMajor(allDeps[name], version);
   } catch {
     return false;
   }
+}
+
+const CARET_MAJOR_RE = /^\^(\d+)$/;
+// `catalog:`, `workspace:`, `npm:` aliases, `file:`, `git+https:` and so on.
+const PROTOCOL_SPEC_RE = /^[a-z][a-z0-9+.-]*:/i;
+// One stable version or range that stays within a single major: `^8.4.0`,
+// `~8.3.2`, `8.3.0`, `8.x`. No `>=`, prereleases or comparator sets.
+const STABLE_MAJOR_RANGE_RE = /^(?:\^|~|=)?v?(\d+)(?:\.(?:\d+|x|\*)){0,2}$/;
+
+/**
+ * Whether a declared spec meets a caret-major request like `vite@^8`, so a
+ * project on `^8.4.0` keeps its spec while one on `^7.0.0` is upgraded.
+ * Protocol and alias specs are the project's own choice and count as met.
+ * Any other spec this can't confirm stays within the major (`>=8.1`, `<8`,
+ * `>=7 <8`, `||` ranges, prereleases such as `2.0.0-rc.9`, dist-tags) is
+ * upgraded.
+ */
+function satisfiesCaretMajor(declared: unknown, requested: string): boolean {
+  const required = CARET_MAJOR_RE.exec(requested);
+  if (!required || typeof declared !== "string") return false;
+  const spec = declared.trim();
+  if (PROTOCOL_SPEC_RE.test(spec)) return true;
+  const match = STABLE_MAJOR_RANGE_RE.exec(spec);
+  return match !== null && Number(match[1]) === Number(required[1]);
 }
 
 function parseDependencySpecifier(specifier: string): {
@@ -499,27 +524,42 @@ function parseDependencySpecifier(specifier: string): {
   return { name: specifier, version: "latest", hasExplicitVersion: false };
 }
 
+function dependencyMap(
+  pkg: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const dependencies = pkg[key];
+  return isUnknownRecord(dependencies) ? dependencies : undefined;
+}
+
 function addDependencyEntries(root: string, deps: string[], { dev }: { dev: boolean }): string[] {
   if (deps.length === 0) return [];
 
   const pkgPath = path.join(root, "package.json");
   if (!fs.existsSync(pkgPath)) return [];
 
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
-    dependencies?: Record<string, string>;
-    devDependencies?: Record<string, string>;
-  };
+  const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+  if (!isUnknownRecord(pkg)) {
+    throw new Error("Cannot add dependencies: package.json must contain a JSON object.");
+  }
   const targetKey = dev ? "devDependencies" : "dependencies";
-  const target = (pkg[targetKey] ??= {});
+  // Fail visibly rather than overwrite a malformed field or skip required entries.
+  if (pkg[targetKey] != null && !isUnknownRecord(pkg[targetKey])) {
+    throw new Error(`Cannot add dependencies: "${targetKey}" in package.json must be an object.`);
+  }
+  const target = dependencyMap(pkg, targetKey) ?? {};
+  pkg[targetKey] = target;
+  const dependencies = dependencyMap(pkg, "dependencies");
+  const devDependencies = dependencyMap(pkg, "devDependencies");
   const added: string[] = [];
 
   for (const dep of deps) {
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
     const existingTarget =
-      pkg.dependencies?.[name] !== undefined
-        ? pkg.dependencies
-        : pkg.devDependencies?.[name] !== undefined
-          ? pkg.devDependencies
+      dependencies?.[name] !== undefined
+        ? dependencies
+        : devDependencies?.[name] !== undefined
+          ? devDependencies
           : undefined;
 
     if (existingTarget) {
@@ -543,12 +583,13 @@ function addDependencyEntries(root: string, deps: string[], { dev }: { dev: bool
 /** The spec in the manifest sections `isDepInstalled` reads. */
 function readDeclaredDependency(root: string, name: string): string | undefined {
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8")) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-      peerDependencies?: Record<string, string>;
-    };
-    return pkg.dependencies?.[name] ?? pkg.devDependencies?.[name] ?? pkg.peerDependencies?.[name];
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
+    if (!isUnknownRecord(pkg)) return undefined;
+    const declared =
+      dependencyMap(pkg, "dependencies")?.[name] ??
+      dependencyMap(pkg, "devDependencies")?.[name] ??
+      dependencyMap(pkg, "peerDependencies")?.[name];
+    return typeof declared === "string" ? declared : undefined;
   } catch {
     return undefined;
   }
@@ -831,6 +872,11 @@ export async function init(options: InitOptions): Promise<InitResult> {
       new Promise<string>((resolve, reject) => {
         const child = spawn(cmd, {
           cwd: opts.cwd,
+          // `exec` takes the install command as one string (the detected
+          // package manager plus JSON-quoted dependency specs), and on Windows
+          // package managers are `.cmd` shims, which Node only spawns through
+          // a shell.
+          // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
           stdio: ["inherit", "pipe", "pipe"],
         });

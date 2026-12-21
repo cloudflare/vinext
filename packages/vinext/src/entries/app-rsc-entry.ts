@@ -7,12 +7,16 @@
  *
  * Previously housed in server/app-dev-server.ts.
  */
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { toSlash } from "pathslash";
 import { classifyAppPageRouteStaticEligibility } from "../build/app-page-static-eligibility.js";
+import {
+  DRAFT_MODE_SECRET_REFERENCE,
+  PRERENDER_SECRET_REFERENCE,
+} from "../build/build-values-module.js";
 import { extractExportConstString, getAppRouteRenderEntryPath } from "../build/report.js";
 import type {
   NextHeader,
@@ -248,10 +252,6 @@ type AppRouterConfig = {
   hasPagesDir?: boolean;
   /** Exact public/ file routes, using normalized leading-slash pathnames. */
   publicFiles?: string[];
-  /** Server-only token used to validate the draft-mode bypass cookie. */
-  draftModeSecret?: string;
-  /** Server-only token used to authorize build-time prerender endpoints. */
-  prerenderSecret?: string;
   /** next.config `skipProxyUrlNormalize`. */
   skipProxyUrlNormalize?: boolean;
   /** next.config `skipTrailingSlashRedirect`. */
@@ -552,7 +552,7 @@ __registerCdnPurgeRoutes(${JSON.stringify(purgeRoutes)});`;
 
 /** Generate the module-free App request stage used by multi-stage Worker outputs. */
 export function generateAppRequestRscEntry(
-  appDir: string,
+  _appDir: string,
   routes: AppRoute[],
   middlewarePath?: string | null,
   metadataRoutes?: MetadataFileRoute[],
@@ -562,7 +562,6 @@ export function generateAppRequestRscEntry(
   config?: AppRouterConfig,
   instrumentationPath?: string | null,
 ): string {
-  void appDir;
   const bp = basePath ?? "";
   const ts = trailingSlash ?? false;
   const hasPagesDir = config?.hasPagesDir ?? false;
@@ -578,6 +577,8 @@ export function generateAppRequestRscEntry(
 
   return `
 import ${JSON.stringify(serverGlobalsPath)};
+// Sizes plain "use cache" memory before middleware or instrumentation evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler";
 import __cacheabilityRequestProjection from "virtual:vinext-cacheability-request-projection";
 import { createAppRscRouteMatcher as __createAppRscRouteMatcher } from ${JSON.stringify(appRscRouteMatchingPath)};
@@ -631,8 +632,8 @@ ${
 
 const __basePath = ${JSON.stringify(bp)};
 const __trailingSlash = ${JSON.stringify(ts)};
-const __draftModeSecret = ${JSON.stringify(config?.draftModeSecret ?? "")};
-export const __prerenderSecret = ${JSON.stringify(config?.prerenderSecret ?? "")};
+const __draftModeSecret = ${DRAFT_MODE_SECRET_REFERENCE} ?? "";
+export const __prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? "";
 export const __assetPrefix = ${JSON.stringify(config?.assetPrefix ?? "")};
 export const __crossOrigin = ${JSON.stringify(config?.crossOrigin ?? "")};
 export { __basePath };
@@ -877,8 +878,6 @@ export function generateRscEntry(
   const i18nConfig = config?.i18n ?? null;
   const hasPagesDir = config?.hasPagesDir ?? false;
   const publicFiles = config?.publicFiles ?? [];
-  const draftModeSecret = config?.draftModeSecret ?? randomUUID();
-  const prerenderSecret = config?.prerenderSecret ?? randomUUID();
   const imageAllowedWidths = [
     ...(config?.imageConfig?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
     ...(config?.imageConfig?.imageSizes ?? DEFAULT_IMAGE_SIZES),
@@ -963,6 +962,8 @@ import ${JSON.stringify(appRouteRequestBuiltInsPath)};`
     : ""
 }
 import ${JSON.stringify(serverGlobalsPath)};
+// Sizes plain "use cache" memory before any user module evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
 export { __cacheabilityManifest };
 ${
@@ -1213,7 +1214,7 @@ import {
 } from ${JSON.stringify(pregeneratedConcretePathsPath)};
 import "virtual:vinext-pregenerated-concrete-paths";
 
-const __draftModeSecret = ${JSON.stringify(draftModeSecret)};
+const __draftModeSecret = ${DRAFT_MODE_SECRET_REFERENCE} ?? "";
 
 __initPregeneratedPathsFromGlobals();
 
@@ -1397,7 +1398,7 @@ ${metaRouteEntries.join(",\n")}
 export const __basePath = ${JSON.stringify(bp)};
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
-export const __prerenderSecret = ${JSON.stringify(prerenderSecret)};
+export const __prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? "";
 
 // Hoisted alongside __basePath so __fallbackRenderer / buildPageElements can
 // thread the configured trailingSlash flag through canonical URL rendering.
@@ -1981,6 +1982,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       decodeFormState: _decodeFormState,
       getAndClearPendingCookies,
       getDraftModeCookieHeader,
+      // Without an action-owner manifest (dev), the action the form runs is
+      // checked by loading it before the form is decoded.
+      loadServerAction: __VINEXT_ACTION_OWNERS() ? undefined : loadServerAction,
       forwardAction(__progressiveActionId) {
         return __forwardServerActionIfNeeded({
           actionId: __progressiveActionId,
@@ -2149,11 +2153,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           __actionMatch?.route.pattern ?? null,
         );
       },
-      // Redirect targets are rendered as if the client had navigated to them,
-      // so they must route on the raw pathname a real request would use.
-      matchRoute(pathnameToMatch) {
-        return matchRequestRoute(pathnameToMatch);
-      },
       maxActionBodySize: __MAX_ACTION_BODY_SIZE,
       maxActionBodySizeLabel: __MAX_ACTION_BODY_SIZE_LABEL,
       middlewareHeaders: middlewareContext.headers,
@@ -2173,7 +2172,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resolveRouteDynamicConfig(targetRoute) {
         return __resolveRouteDynamicConfig(targetRoute);
       },
-      resolveRouteRuntime: __resolveRouteRuntime,
       request,
       dispatchRedirectTargetRequest,
       sourceConfigHeaders,
@@ -2385,7 +2383,14 @@ export default {
 export default __appRscHandler;`
 }
 
+import { trackDevHmrGeneration as __trackDevHmrGeneration } from "vinext/shims/internal/dev-hmr-generation";
+
 if (import.meta.hot) {
+  // Dev "use cache: private" keys carry this count, like Next.js's HMR refresh
+  // hash, so no persisted entry outlives a server edit. It advances when this
+  // entry is evaluated, and before and after every update the RSC runner
+  // applies, wherever its HMR boundary is.
+  __trackDevHmrGeneration(import.meta.hot);
   import.meta.hot.accept();
 }
 `;

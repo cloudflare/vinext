@@ -285,6 +285,7 @@ function generateRouteClientReferencesExport(
     files,
     routes: Object.fromEntries(plan.preloads.routes),
     rendered: Object.fromEntries(plan.preloads.rendered),
+    renderedElements: Object.fromEntries(plan.preloads.renderedElements),
     staticFiles: plan.preloads.staticFiles.map(toIndices),
     routeless: plan.preloads.routeless,
   };

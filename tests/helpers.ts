@@ -51,6 +51,61 @@ export const RSC_ENTRIES = {
   client: "virtual:vinext-app-browser-entry",
 } as const;
 
+type DefineResult = { define?: Record<string, string> } | null | void;
+type ServerDefinePlugin = {
+  name: string;
+  configEnvironment?: (name: string, config: unknown, env: { command: string }) => DefineResult;
+};
+
+/**
+ * vinext's server-define plugin, with each define that a build points at the
+ * per-build values module (`__vinext_build_values.js`) resolved to the literal
+ * that module holds, the way dev inlines it.
+ */
+export function serverDefinesWithBuildValues(plugins: readonly unknown[]): ServerDefinePlugin {
+  const byName = (name: string) =>
+    plugins.find((plugin) => (plugin as { name?: string } | null)?.name === name) as
+      | Record<string, unknown>
+      | undefined;
+  const definePlugin = byName("vinext:compiler-define-server") as ServerDefinePlugin;
+  const valuesPlugin = byName("vinext:build-values-module") as {
+    renderChunk: (this: unknown, code: string, chunk: { fileName: string }) => unknown;
+    generateBundle: (this: unknown) => void;
+  };
+  const readValues = (): Record<string, string> => {
+    let source = "";
+    // The leaf module is emitted for an environment whose chunks read it.
+    const context = {
+      environment: { name: "rsc", config: { consumer: "server" } },
+      emitFile: (file: { source: string }) => {
+        source = file.source;
+      },
+    };
+    valuesPlugin.renderChunk.call(
+      context,
+      "export const id = import.meta.__vinextBuildValues.__VINEXT_BUILD_ID;",
+      { fileName: "index.js" },
+    );
+    valuesPlugin.generateBundle.call(context);
+    return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
+  };
+  return {
+    name: definePlugin.name,
+    configEnvironment(name, config, env) {
+      const result = definePlugin.configEnvironment!(name, config, env);
+      if (!result?.define) return result;
+      const values = readValues();
+      const define = Object.fromEntries(
+        Object.entries(result.define).map(([key, value]) => {
+          const name = /^import\.meta\.__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
+          return [key, name === undefined ? value : JSON.stringify(values[name])];
+        }),
+      );
+      return { ...result, define };
+    },
+  };
+}
+
 const testCacheDirs = new Map<string, string>();
 let testCacheRoot: string | undefined;
 
@@ -62,10 +117,15 @@ if (process.env.VINEXT_PARALLEL_INTEGRATION === "true") {
   });
 }
 
-export function testCacheDir(fixtureDir: string): string | undefined {
+/**
+ * A Vite cacheDir of this worker's own for a fixture root. Pass a `name` for a
+ * server that runs while another server on the same root is live, so their
+ * optimizers don't share one cache.
+ */
+export function testCacheDir(fixtureDir: string, name?: string): string | undefined {
   if (process.env.VINEXT_PARALLEL_INTEGRATION !== "true") return undefined;
 
-  const fixture = path.resolve(fixtureDir);
+  const fixture = name ? `${path.resolve(fixtureDir)}\0${name}` : path.resolve(fixtureDir);
   let cacheDir = testCacheDirs.get(fixture);
   if (!cacheDir) {
     if (!testCacheRoot) {
@@ -284,6 +344,38 @@ export async function createIsolatedFixture(
 }
 
 /**
+ * Removal options for an isolated fixture's temp directory. `force` ignores a
+ * directory that is already gone; `maxRetries` retries a removal that fails
+ * with ENOTEMPTY, EBUSY or EPERM, as when a file lands in the directory while
+ * it is being removed.
+ */
+const ISOLATED_FIXTURE_RM_OPTIONS = {
+  recursive: true,
+  force: true,
+  maxRetries: 3,
+  retryDelay: 100,
+} as const;
+
+/**
+ * Remove a temp directory made by {@link createIsolatedFixture}, retrying a
+ * removal that races a late write, so cleanup can't fail a test whose
+ * assertions passed.
+ *
+ * A server's `close()` is expected to wait for its own writers (as dev route
+ * type generation does), so cleanup isn't the place to catch one that
+ * doesn't: give that writer a targeted test with a strict `rm`, like the
+ * route type generation test in tests/typegen.test.ts.
+ */
+export async function removeIsolatedFixture(dir: string): Promise<void> {
+  await fs.rm(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+}
+
+/** Synchronous {@link removeIsolatedFixture}, for cleanups that run synchronously. */
+export function removeIsolatedFixtureSync(dir: string): void {
+  fsSync.rmSync(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+}
+
+/**
  * The bare imports of vinext's Worker runtime that only exist when vinext runs
  * from source, as every test here does. The published `dist` inlines these
  * packages (`bundledDependencies` in packages/vinext/vite.config.ts), so an
@@ -306,6 +398,15 @@ export const SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
 export function sourceVinextWorkerDeps(): Plugin {
   return {
     name: "test:source-vinext-worker-deps",
+    config() {
+      // These temporary apps link to vinext outside their root. Vite 8.4 checks
+      // file access separately when SSR loads client references from source.
+      return {
+        server: {
+          fs: { allow: [".", path.resolve(import.meta.dirname, "../packages/vinext/src")] },
+        },
+      };
+    },
     configEnvironment(name, config) {
       if ((config.consumer ?? name) === "client") return;
       return { optimizeDeps: { include: [...SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE] } };
@@ -618,9 +719,15 @@ export async function buildAppFixture(
  * for both routers goes through a locally-spawned prod server over HTTP, the
  * same path used for plain Node builds.
  *
+ * Pass `cache` to build with an adapter config, such as the Workers Cache CDN
+ * adapter's staged gateway.
+ *
  * Returns `{ root, rscBundlePath }`.
  */
-export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
+export async function buildCloudflareAppFixture(
+  fixtureDir: string,
+  { cache }: { cache?: VinextCacheConfig } = {},
+): Promise<{
   root: string;
   rscBundlePath: string;
 }> {
@@ -630,25 +737,32 @@ export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
     undefined,
     path.join(fixtureDir, "node_modules"),
   );
-  const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
-  const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
-    cloudflare: (opts?: {
-      viteEnvironment?: { name: string; childEnvironments?: string[] };
-    }) => import("vite").Plugin;
-  };
+  // The caller owns `tmpDir` only once it is returned, so remove it here when
+  // the build fails.
+  try {
+    const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
+    const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
+      cloudflare: (opts?: {
+        viteEnvironment?: { name: string; childEnvironments?: string[] };
+      }) => import("vite").Plugin;
+    };
 
-  const { createBuilder } = await import("vite");
-  const builder = await createBuilder({
-    root: tmpDir,
-    cacheDir: testCacheDir(tmpDir),
-    configFile: false,
-    plugins: [
-      vinext({ appDir: tmpDir }),
-      cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
-    ],
-    logLevel: "silent",
-  });
-  await builder.buildApp();
+    const { createBuilder } = await import("vite");
+    const builder = await createBuilder({
+      root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
+      configFile: false,
+      plugins: [
+        vinext({ appDir: tmpDir, ...(cache ? { cache } : {}) }),
+        cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+      ],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+  } catch (error) {
+    await removeIsolatedFixture(tmpDir);
+    throw error;
+  }
 
   return {
     root: tmpDir,

@@ -185,7 +185,7 @@ test.describe("Server Actions", () => {
 
     await expect(page).toHaveURL(`${BASE}/about`);
     await expect(page.locator("h1")).toHaveText("About");
-    expect(actionResponses).toEqual([303]);
+    expect(actionResponses).toEqual([200]);
   });
 
   // Ported from Next.js: test/e2e/app-dir/actions/app-action-node-middleware.test.ts
@@ -220,7 +220,7 @@ test.describe("Server Actions", () => {
     await expect(page.locator("#target-theme")).toHaveText("dark");
     await expect(page.locator("#target-stale")).toHaveText("missing");
     await expect(page.locator("#target-baz")).toHaveText("1");
-    expect(actionResponses).toEqual([303]);
+    expect(actionResponses).toEqual([200]);
   });
 
   // Ported from Next.js: test/e2e/app-dir/actions/app-action.test.ts
@@ -471,7 +471,7 @@ test.describe("Server action forwarding loop guard", () => {
   // This tests the pre-existing "unknown action ID" path, not the new
   // x-action-forwarded guard. In vinext's single-worker model the action is
   // found locally, so the guard cannot be triggered organically via E2E.
-  test("stale action ID returns 404 with x-nextjs-action-not-found header", async ({ page }) => {
+  test("stale action ID returns 409 with x-nextjs-action-not-found header", async ({ page }) => {
     await page.goto(`${BASE}/nextjs-compat/action-forward-loop`);
     await waitForAppRouterHydration(page);
 
@@ -479,7 +479,7 @@ test.describe("Server action forwarding loop guard", () => {
       const res = await fetch(`${base}/nextjs-compat/action-forward-loop`, {
         method: "POST",
         headers: {
-          "x-rsc-action": "stale-action-id",
+          "x-rsc-action": "0123456789ab#staleAction",
           "content-type": "text/plain;charset=UTF-8",
           origin: base,
         },
@@ -491,7 +491,7 @@ test.describe("Server action forwarding loop guard", () => {
       };
     }, BASE);
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.hasNotFoundHeader).toBe(true);
   });
 });

@@ -1,5 +1,6 @@
 import type { RenderObservation } from "../server/cache-proof.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
+import { peekDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
 import {
   readCacheControlNumberField,
   readCacheControlRevalidateField,
@@ -43,6 +44,13 @@ export type CachedFetchValue = {
   };
   tags?: string[];
   revalidate: number | false;
+  /**
+   * A `"use cache"` entry's resolved `cacheLife` expire and stale, stored in
+   * the value beside `revalidate` (like Next.js's `CacheEntry`) so a warm hit
+   * replays them even from a handler that doesn't return `cacheControl`.
+   */
+  expire?: number;
+  stale?: number;
 };
 
 export type CachedAppPageValue = {
@@ -109,7 +117,26 @@ export type CacheHandler = {
   resetRequestCache?(): void;
 };
 
+/**
+ * Marks a handler whose entries stay in this isolate (or that keeps none). A
+ * `Symbol.for` brand rather than `instanceof`, because duplicated stage modules
+ * (and the prerender process's own copy) each have their own copy of a class.
+ * The value says whether it keeps entries in memory or keeps none.
+ */
+const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
+type IsolateLocalStorage = "memory" | "none";
+
+/**
+ * Marks the no-op handler prerendering installs, which turns plain "use cache"
+ * off. A `Symbol.for` brand for the same reason as the one above; a memory
+ * handler sized zero keeps nothing either, but an app's is an adapter.
+ */
+const NO_OP_HANDLER = Symbol.for("vinext.noOpCacheHandler");
+
 export class NoOpCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "none";
+  readonly [NO_OP_HANDLER] = true;
+
   async get(_key: string, _ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     return null;
   }
@@ -130,6 +157,8 @@ type MemoryEntry = {
   revalidateAt: number | null;
   expireAt: number | null;
   cacheControl?: CacheControlMetadata;
+  /** A copy of a prerendered build artifact, read on a miss. */
+  prerendered?: true;
 };
 
 const DEFAULT_MEMORY_CACHE_MAX_SIZE = 50 * 1024 * 1024;
@@ -212,7 +241,91 @@ type TagManifestEntry = {
   expired?: number;
 };
 
+/** A prerendered build artifact the memory cache stores on a miss. */
+export type PrerenderedCacheEntry = {
+  value: IncrementalCacheValue | null;
+  cacheControl?: CacheControlMetadata;
+  /** When the artifact was rendered: its file's mtime, as Next.js dates it. */
+  lastModified: number;
+  /** An automatically static page (no data function), not getStaticProps output. */
+  autoExport: boolean;
+};
+
+export type PrerenderedPagesReader = {
+  /** Returns `null`, without a promise, when `key` has no prerendered artifact. */
+  read(key: string): Promise<PrerenderedCacheEntry | null> | null;
+  /** Whether `key` still has a prerendered artifact to serve. */
+  has(key: string): boolean;
+  /**
+   * A newer value was written for `key`: never serve its build artifact again,
+   * under any of its keys (a localized page has one per `i18n.domains` host),
+   * even when memory keeps none of the newer value. Next.js rewrites the file
+   * instead; vinext leaves the build output alone.
+   *
+   * @returns Every key the artifact was served under, `key` among them.
+   */
+  supersede(key: string): readonly string[];
+};
+
+// Shared across module instances: the Node production server installs the
+// reader, and the server entry's copy of this module reads it.
+const PRERENDERED_PAGES_READER_KEY = Symbol.for("vinext.prerenderedPagesReader");
+const MEMORY_CACHE_HANDLER_BRAND = Symbol.for("vinext.memoryCacheHandler");
+
+/**
+ * Install (or with `undefined`, remove) the reader the built-in memory cache
+ * falls back to on a miss, as Next.js's FileSystemCache reads the build output
+ * when its memory cache misses. As in Next.js, a custom cache handler replaces
+ * it for getStaticProps output; automatically static pages are still read
+ * (`readPrerenderedStaticPage`).
+ */
+export function setPrerenderedPagesReader(reader: PrerenderedPagesReader | undefined): void {
+  const g = globalThis as unknown as Record<PropertyKey, unknown>;
+  if (reader) g[PRERENDERED_PAGES_READER_KEY] = reader;
+  else delete g[PRERENDERED_PAGES_READER_KEY];
+}
+
+function getPrerenderedPagesReader(): PrerenderedPagesReader | undefined {
+  return (globalThis as unknown as Record<PropertyKey, PrerenderedPagesReader | undefined>)[
+    PRERENDERED_PAGES_READER_KEY
+  ];
+}
+
+/** Whether prerendered Pages Router output can be served. */
+export function hasPrerenderedPagesReader(): boolean {
+  return getPrerenderedPagesReader() !== undefined;
+}
+
+/** Whether `handler` is the built-in memory handler, from any module instance. */
+export function isBuiltInMemoryCacheHandler(handler: CacheHandler): boolean {
+  return (handler as unknown as Record<PropertyKey, unknown>)[MEMORY_CACHE_HANDLER_BRAND] === true;
+}
+
+/**
+ * An automatically static page's prerendered HTML, for a data cache other than
+ * the built-in memory handler (which reads it on a miss itself). Next.js serves
+ * a static page's `.html` whatever the cache handler (`requirePage` in
+ * server/require.ts, then the `typeof components.Component === "string"`
+ * branch in server/base-server.ts); a custom handler only replaces the
+ * FileSystemCache read of getStaticProps output.
+ */
+export async function readPrerenderedStaticPage(key: string): Promise<CacheHandlerValue | null> {
+  const reader = getPrerenderedPagesReader();
+  if (!reader) return null;
+  const pending = reader.read(key);
+  const entry = pending ? await pending : null;
+  if (!entry?.autoExport) return null;
+  return {
+    lastModified: entry.lastModified || Date.now(),
+    value: entry.value,
+    ...(entry.cacheControl ? { cacheControl: entry.cacheControl } : {}),
+  };
+}
+
 export class MemoryCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage;
+  // Identifies the built-in handler across duplicated module instances.
+  readonly [MEMORY_CACHE_HANDLER_BRAND] = true;
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
@@ -220,20 +333,44 @@ export class MemoryCacheHandler implements CacheHandler {
 
   constructor(options?: number | MemoryCacheHandlerOptions) {
     this.maxMemoryCacheSize = resolveMemoryCacheMaxSize(options);
+    // At size zero nothing is stored, so it is a no-op store, as Next.js's
+    // `createDefaultCacheHandler(0)` is.
+    this[ISOLATE_LOCAL_HANDLER] = this.maxMemoryCacheSize === 0 ? "none" : "memory";
   }
 
-  private estimateEntrySize(entry: MemoryEntry): number {
+  // Like Next.js's memory caches, the key counts too: "use cache" keys carry the
+  // serialized arguments. A "use cache" value already holds its key as
+  // `data.url`, so it is counted once, as Next's `entry.size + cacheKey.length`.
+  private estimateEntrySize(key: string, entry: MemoryEntry): number {
+    const keyInValue = entry.value?.kind === "FETCH" && entry.value.data?.url === key;
     return (
+      (keyInValue ? 0 : key.length) +
       estimateIncrementalCacheValueSize(entry.value) +
       entry.tags.reduce((sum, tag) => sum + tag.length, 0) +
       64
     );
   }
 
+  /**
+   * Whether a "use cache" call gets Next.js's default handler semantics here:
+   * plain "use cache" passes `missPastRevalidate` to whichever memory store it
+   * uses; "use cache: remote" (and other named kinds) pass
+   * `builtInMissPastRevalidate`, which applies only in vinext's own memory
+   * handler, as Next's `remote` falls back to its default handler when no
+   * handler is configured. Deciding here rather than in cache-runtime covers a
+   * call that reaches this handler through a lazy adapter proxy that fell back.
+   */
+  private missesPastRevalidate(ctx: Record<string, unknown> | undefined): boolean {
+    return (
+      ctx?.missPastRevalidate === true ||
+      (ctx?.builtInMissPastRevalidate === true && isFrameworkMemoryHandler(this))
+    );
+  }
+
   private deleteEntry(key: string): void {
     const existing = this.store.get(key);
     if (!existing) return;
-    this.currentMemoryCacheSize -= this.estimateEntrySize(existing);
+    this.currentMemoryCacheSize -= this.estimateEntrySize(key, existing);
     this.store.delete(key);
   }
 
@@ -251,14 +388,42 @@ export class MemoryCacheHandler implements CacheHandler {
   }
 
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
-    const entry = this.store.get(key);
-    if (!entry) return null;
+    let entry = this.store.get(key);
+    if (!entry) {
+      const reader = getPrerenderedPagesReader();
+      const pending = reader?.read(key);
+      const prerendered = pending ? await pending : null;
+      // A write while the artifact was read supersedes it.
+      entry = this.store.get(key);
+      if (!entry && prerendered && reader?.has(key)) {
+        // Dated with the file's mtime, even one ahead of this clock; an epoch
+        // mtime counts from now. Next.js's IncrementalCache.get uses
+        // `lastModified || now` (server/lib/incremental-cache/index.ts).
+        entry = this.createEntry(
+          prerendered.value,
+          { cacheControl: prerendered.cacheControl },
+          prerendered.lastModified || Date.now(),
+        );
+        if (entry) entry.prerendered = true;
+        // Like Next.js's FileSystemCache, serve what was read even when the
+        // memory limit keeps none of it; the next miss reads it again.
+        this.storeEntry(key, entry);
+      }
+    }
+    return entry ? this.readEntry(key, entry, ctx) : null;
+  }
 
+  private readEntry(
+    key: string,
+    entry: MemoryEntry,
+    ctx?: Record<string, unknown>,
+  ): CacheHandlerValue | null {
+    const isStored = this.store.get(key) === entry;
     const now = Date.now();
     let hasStaleTag = false;
     for (const tag of entry.tags) {
       if (this.isTagExpired(tag, entry.lastModified, now)) {
-        this.deleteEntry(key);
+        if (isStored) this.deleteEntry(key);
         return null;
       }
       hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
@@ -269,7 +434,24 @@ export class MemoryCacheHandler implements CacheHandler {
       hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
     }
 
-    this.touchEntry(key, entry);
+    const requestedRevalidate = readPositiveNumberField(ctx, "revalidate");
+    const requestedRevalidateAt =
+      requestedRevalidate === undefined ? null : entry.lastModified + requestedRevalidate * 1000;
+    const isPastRevalidate =
+      (entry.revalidateAt !== null && now > entry.revalidateAt) ||
+      (requestedRevalidateAt !== null && now > requestedRevalidateAt) ||
+      (entry.expireAt !== null && now > entry.expireAt);
+    // Like Next.js's default "use cache" handler in production, an entry past its
+    // time-based revalidate (or expire) is a miss for "use cache" reads instead
+    // of a stale hit, while a tag-stale entry is still served stale. Other reads
+    // keep stale-while-revalidate.
+    if (this.missesPastRevalidate(ctx) && isPastRevalidate) {
+      // Not worth serving stale and warming in a store likely to evict it.
+      if (isStored) this.deleteEntry(key);
+      return null;
+    }
+
+    if (isStored) this.touchEntry(key, entry);
 
     if (entry.expireAt !== null && now > entry.expireAt) {
       return {
@@ -280,9 +462,6 @@ export class MemoryCacheHandler implements CacheHandler {
       };
     }
 
-    const requestedRevalidate = readPositiveNumberField(ctx, "revalidate");
-    const requestedRevalidateAt =
-      requestedRevalidate === undefined ? null : entry.lastModified + requestedRevalidate * 1000;
     const isStale =
       hasStaleTag ||
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
@@ -304,11 +483,12 @@ export class MemoryCacheHandler implements CacheHandler {
     };
   }
 
-  async set(
-    key: string,
+  /** The entry `set()` stores, or `undefined` when its policy stores nothing. */
+  private createEntry(
     data: IncrementalCacheValue | null,
     ctx?: Record<string, unknown>,
-  ): Promise<void> {
+    lastModified?: number,
+  ): MemoryEntry | undefined {
     const tagSet = new Set<string>();
     if (data && "tags" in data && Array.isArray(data.tags)) {
       for (const tag of data.tags) tagSet.add(tag);
@@ -328,9 +508,12 @@ export class MemoryCacheHandler implements CacheHandler {
       // but never let it override an explicit `ctx.revalidate: 0` no-store.
       effectiveRevalidate ??= false;
     }
-    if (effectiveRevalidate === 0) return;
+    if (effectiveRevalidate === 0) return undefined;
+    // Like Next.js's default "use cache" handler in production, a "use cache"
+    // `expire: 0` entry is regenerated on every read, so it isn't stored.
+    if (this.missesPastRevalidate(ctx) && effectiveExpire === 0) return undefined;
 
-    const now = readCacheTimestamp(ctx, Date.now());
+    const now = lastModified ?? readCacheTimestamp(ctx, Date.now());
     const revalidateAt =
       typeof effectiveRevalidate === "number" && effectiveRevalidate > 0
         ? now + effectiveRevalidate * 1000
@@ -351,9 +534,7 @@ export class MemoryCacheHandler implements CacheHandler {
           }
         : undefined;
 
-    if (this.maxMemoryCacheSize === 0) return;
-
-    const entry = {
+    return {
       value: data,
       tags,
       lastModified: now,
@@ -361,7 +542,25 @@ export class MemoryCacheHandler implements CacheHandler {
       expireAt,
       cacheControl,
     };
-    const entrySize = this.estimateEntrySize(entry);
+  }
+
+  async set(
+    key: string,
+    data: IncrementalCacheValue | null,
+    ctx?: Record<string, unknown>,
+  ): Promise<void> {
+    // Next.js rewrites the one page file every domain reads; drop the copies
+    // of the build artifact memory holds under its other keys too.
+    for (const alias of getPrerenderedPagesReader()?.supersede(key) ?? []) {
+      if (alias !== key && this.store.get(alias)?.prerendered) this.deleteEntry(alias);
+    }
+    this.storeEntry(key, this.createEntry(data, ctx));
+  }
+
+  private storeEntry(key: string, entry: MemoryEntry | undefined): void {
+    if (!entry || this.maxMemoryCacheSize === 0) return;
+
+    const entrySize = this.estimateEntrySize(key, entry);
     if (entrySize > this.maxMemoryCacheSize) {
       this.deleteEntry(key);
       return;
@@ -413,6 +612,44 @@ const CONFIGURED_HANDLER_KEY = Symbol.for("vinext.configuredCacheHandler");
 const EXPLICIT_HANDLER_KEY = Symbol.for("vinext.explicitCacheHandler");
 const LAZY_HANDLER_KEY = Symbol.for("vinext.lazyCacheHandler");
 const globalHandlers = globalThis as unknown as Record<PropertyKey, CacheHandler>;
+// `cacheMaxMemorySize`, as the entries configured it at load.
+const DEFAULT_KIND_MAX_SIZE_KEY = Symbol.for("vinext.useCacheDefaultHandlerMaxSize");
+const globalSizes = globalThis as unknown as Record<PropertyKey, number | undefined>;
+
+/**
+ * The memory handler used when no data cache adapter is registered, sized from
+ * `cacheMaxMemorySize` even in a stage that never calls
+ * `configureMemoryCacheHandler` (the request-only stages).
+ */
+function createFallbackMemoryHandler(): MemoryCacheHandler {
+  return markFrameworkMemoryHandler(new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]));
+}
+
+/**
+ * Marks a memory handler vinext made itself (the fallback, or the one
+ * `configureMemoryCacheHandler` installs), as Next.js tells its built-in
+ * handlers apart by identity. Plain "use cache" shares only these; a memory
+ * handler an app registers or sets is a data cache adapter like any other. A
+ * `Symbol.for` brand, so duplicated stage modules recognise each other's.
+ */
+const FRAMEWORK_MEMORY_HANDLER = Symbol.for("vinext.frameworkMemoryCacheHandler");
+
+function markFrameworkMemoryHandler(handler: MemoryCacheHandler): MemoryCacheHandler {
+  Object.defineProperty(handler, FRAMEWORK_MEMORY_HANDLER, { value: true });
+  return handler;
+}
+
+function isFrameworkMemoryHandler(handler: CacheHandler): boolean {
+  return (
+    (handler as Partial<Record<typeof FRAMEWORK_MEMORY_HANDLER, unknown>>)[
+      FRAMEWORK_MEMORY_HANDLER
+    ] === true
+  );
+}
+
+function isNoOpHandler(handler: CacheHandler): boolean {
+  return (handler as Partial<Record<typeof NO_OP_HANDLER, unknown>>)[NO_OP_HANDLER] === true;
+}
 
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
@@ -429,7 +666,7 @@ class LazyDataCacheHandler implements CacheHandler {
           return registered;
         }
 
-        const fallback = new MemoryCacheHandler();
+        const fallback = createFallbackMemoryHandler();
         globalHandlers[HANDLER_KEY] = fallback;
         globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
         delete globalHandlers[LAZY_HANDLER_KEY];
@@ -461,13 +698,127 @@ class LazyDataCacheHandler implements CacheHandler {
 }
 
 function getActiveHandler(): CacheHandler {
-  return globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = new MemoryCacheHandler());
+  return (globalHandlers[HANDLER_KEY] ??= createFallbackMemoryHandler());
+}
+
+// Plain "use cache" (Next's `cacheHandlers.default`) keeps its entries in this
+// isolate's memory, sized by `cacheMaxMemorySize`, whatever data cache adapter is
+// configured. Stored on globalThis so duplicated stage modules share it. It is
+// the shared memory data handler once plain "use cache" has used that one.
+const DEFAULT_KIND_HANDLER_KEY = Symbol.for("vinext.useCacheDefaultHandler");
+
+/**
+ * Whether a handler already keeps its entries in this isolate (or keeps none),
+ * so plain "use cache" can share it instead of a memory handler of its own.
+ */
+function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undefined {
+  const storage = (handler as Partial<Record<typeof ISOLATE_LOCAL_HANDLER, unknown>>)[
+    ISOLATE_LOCAL_HANDLER
+  ];
+  return storage === "memory" || storage === "none" ? storage : undefined;
+}
+
+/**
+ * The default kind's own memory store, used when the data handler isn't
+ * isolate-local. Like Next.js's default "use cache" handler
+ * (server/lib/cache-handlers/default.ts), plain "use cache" reads miss past
+ * revalidate in it (`missPastRevalidate`, passed by cache-runtime). Sized zero,
+ * it is a no-op handler that keeps no entries and no tag markers, as Next's
+ * `createDefaultCacheHandler(0)` is.
+ */
+function getDefaultKindMemoryHandler(): CacheHandler {
+  const maxSize = globalSizes[DEFAULT_KIND_MAX_SIZE_KEY];
+  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??=
+    maxSize === 0 ? new NoOpCacheHandler() : new MemoryCacheHandler(maxSize));
+}
+
+/**
+ * The handler for a `"use cache"` kind, as Next.js's `getCacheHandler(kind)`
+ * (server/use-cache/handlers.ts) picks it:
+ *
+ * - plain `"use cache"` (kind `""`) and `"use cache: default"` are in-memory
+ *   per isolate. They share the data handler when it is vinext's own memory
+ *   handler, are off while prerendering's no-op handler is installed, and
+ *   otherwise (an adapter, a memory handler an app registered or set included)
+ *   use a memory handler of their own. Once they have a memory
+ *   store, it stays theirs when another handler, an in-memory one included,
+ *   becomes the data handler; only the no-op handler turns them off.
+ * - `"use cache: remote"` and other named kinds use the configured data cache
+ *   adapter, which without one is the same memory handler, as Next's `remote`
+ *   falls back to `default`. There they miss past revalidate as plain "use
+ *   cache" does (`builtInMissPastRevalidate`, passed by cache-runtime).
+ */
+export function getUseCacheHandler(kind: string): CacheHandler {
+  const dataHandler = getActiveHandler();
+  const isDefaultKind = kind === "" || kind === "default";
+  if (!isDefaultKind) return dataHandler;
+  const storage = isolateLocalStorage(dataHandler);
+  // The no-op handler (prerendering) turns the default kind off, and vinext's own
+  // memory handler sized zero keeps nothing, like Next's
+  // `createDefaultCacheHandler(0)`. A zero-sized memory handler an app registers
+  // or sets is an adapter: plain "use cache" gets a store of its own below.
+  if (isNoOpHandler(dataHandler) || (storage === "none" && isFrameworkMemoryHandler(dataHandler))) {
+    return dataHandler;
+  }
+  // A data handler registered later, an in-memory one included, doesn't take the
+  // store plain "use cache" already has (instrumentation and middleware can run
+  // first, or a lazy adapter can fall back to memory): its entries and tag
+  // markers stay.
+  const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  if (defaultKind) return defaultKind;
+  // Vinext's own memory data handler becomes the default kind's store. Any other
+  // handler, a memory one an app registered or set included, is an adapter: the
+  // default kind gets a memory store of its own.
+  if (storage === "memory" && isFrameworkMemoryHandler(dataHandler)) {
+    globalHandlers[DEFAULT_KIND_HANDLER_KEY] = dataHandler;
+    return dataHandler;
+  }
+  return getDefaultKindMemoryHandler();
+}
+
+/**
+ * Every distinct handler `"use cache"` entries may be stored in, for tag
+ * invalidation, as Next.js's `getCacheHandlers()` revalidates each of them.
+ */
+export function getUseCacheHandlers(): CacheHandler[] {
+  const handlers = [getActiveHandler()];
+  const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  if (defaultKind && defaultKind !== handlers[0]) handlers.push(defaultKind);
+  // Development's "use cache: private" store, as Next.js's `getCacheHandlers()`
+  // includes its private handler.
+  const devPrivate = peekDevPrivateCacheHandler();
+  if (devPrivate) handlers.push(devPrivate);
+  return handlers;
+}
+
+/**
+ * Size plain `"use cache"`'s memory store from `cacheMaxMemorySize`, leaving the
+ * data cache handler alone. Every generated server entry runs it, through
+ * `virtual:vinext-use-cache-memory-size`, before its user modules evaluate, the
+ * request-only stages (middleware, instrumentation) too. Returns whether the
+ * size changed.
+ */
+export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions): boolean {
+  const maxSize = resolveMemoryCacheMaxSize(options);
+  // Keep the default kind's entries unless the size changes.
+  if (globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] === maxSize) return false;
+  globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] = maxSize;
+  delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  return true;
 }
 
 export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
+  const resized = configureUseCacheMemorySize(options);
   const current = globalHandlers[HANDLER_KEY];
-  if (current && !(current instanceof MemoryCacheHandler)) return;
-  globalHandlers[HANDLER_KEY] = new MemoryCacheHandler(options);
+  // Only vinext's own memory handler is replaced. A handler an app registered or
+  // set, a memory one included, is its data cache adapter: instrumentation and
+  // page modules evaluate before the entry's body calls this.
+  if (current && !isFrameworkMemoryHandler(current)) return;
+  // The entry's prelude sized memory before any user module evaluated, so a
+  // fallback a top-level "use cache" call made since is already at this size:
+  // keep it, with its entries and tag markers.
+  if (current && !resized) return;
+  globalHandlers[HANDLER_KEY] = markFrameworkMemoryHandler(new MemoryCacheHandler(options));
 }
 
 export function setDataCacheHandler(handler: CacheHandler): void {

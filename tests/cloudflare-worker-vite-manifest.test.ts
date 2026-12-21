@@ -3,11 +3,11 @@
  * manifest at `<serverDir>/.vite/manifest.json` to check that the Worker graph
  * statically imports the cacheability manifest. @cloudflare/vite-plugin 1.x
  * and the 2.0 betas enabled `build.manifest` for the entry Worker, but
- * 2.0.0-rc.9 (what `vinext init` and `create-vinext-app` install for the `cf`
- * toolchain) no longer does, so vinext has to enable it itself.
+ * 2.0 (since rc.9; what `vinext init` and `create-vinext-app` install for the
+ * `cf` toolchain) no longer does, so vinext has to enable it itself.
  *
  * The workspace pins @cloudflare/vite-plugin 1.x, so these builds model the
- * rc.9 Worker environment config by stripping the plugin's own
+ * 2.0 Worker environment config by stripping the plugin's own
  * `build.manifest`, then run the same artifact step the warm deploy runs.
  */
 import fs from "node:fs";
@@ -18,7 +18,7 @@ import { afterAll, describe, expect, it } from "vite-plus/test";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
 import { writeCacheabilityManifestArtifact } from "../packages/cloudflare/src/cacheability-artifact.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CF_PAGES_FIXTURE_DIR = path.resolve(
@@ -36,7 +36,7 @@ type ConfigResult = { environments?: Record<string, { build?: { manifest?: unkno
 
 /**
  * Drop only the `build.manifest` the Cloudflare plugin sets on its Worker
- * environments, as @cloudflare/vite-plugin 2.0.0-rc.9 does, so whatever vinext
+ * environments, as @cloudflare/vite-plugin 2.0 does, so whatever vinext
  * configures still applies.
  */
 function withoutPluginWorkerManifest(plugins: Plugin | Plugin[]): Plugin[] {
@@ -90,7 +90,7 @@ async function buildCloudflareFixture(
 describe("Cloudflare Worker Vite manifest", () => {
   const roots: string[] = [];
   afterAll(() => {
-    for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
+    for (const root of roots) removeIsolatedFixtureSync(root);
   });
 
   it("is emitted for the App Router Worker when the Cloudflare plugin does not enable it", async () => {

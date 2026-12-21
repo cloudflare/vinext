@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "pathslash";
+import { isUnknownRecord } from "../utils/record.js";
 
 // Keep in sync with Next.js 16.2.6:
 // packages/next/src/lib/server-external-packages.jsonc
@@ -98,13 +99,14 @@ const DEFAULT_SERVER_EXTERNAL_PACKAGES = [
  */
 export function findOpenTelemetryPackages(root: string): string[] {
   const packageJsonPath = path.join(root, "package.json");
-  let packageJson: Record<string, unknown>;
+  let packageJson: unknown;
 
   try {
-    packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8")) as Record<string, unknown>;
+    packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
   } catch {
     return [];
   }
+  if (!isUnknownRecord(packageJson)) return [];
 
   const packageNames = new Set<string>();
   for (const field of [

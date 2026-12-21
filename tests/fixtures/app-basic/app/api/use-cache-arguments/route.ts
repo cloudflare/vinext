@@ -46,14 +46,17 @@ async function describe(value: unknown): Promise<unknown> {
   return value;
 }
 
+// "use cache: remote", so the data cache handler stores these entries and can
+// replay them (the Response Store in Workers): plain "use cache" stays in each
+// isolate's memory, as in Next.js.
 async function inspect(input: unknown, _partition: string) {
-  "use cache";
+  "use cache: remote";
   return { execution: ++executions, value: await describe(input) };
 }
 
 async function inspectCaptured(input: unknown, partition: string) {
   async function captured() {
-    "use cache";
+    "use cache: remote";
     return { execution: ++executions, value: await describe(input), partition };
   }
   return captured();
@@ -63,7 +66,7 @@ async function inspectRichCaptures(input: unknown, partition: string) {
   const child = createElement("strong", null, "captured child");
   const token = Symbol.for("vinext:captured-token");
   async function captured() {
-    "use cache";
+    "use cache: remote";
     return { execution: ++executions, value: await describe(input), child, token, partition };
   }
   const result = await captured();
