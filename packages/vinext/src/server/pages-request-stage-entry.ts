@@ -878,7 +878,9 @@ async function handleRequestImpl(
         localeRootTrailingSlashConfig,
       );
       const pipelineSourceRequest = attachRequestCfMetadata(
+        // fetchWorkerImageSource gave it the image request's method.
         new Request(new URL(sourcePathname + sourceUrl.search, sourceUrl), {
+          method: sourceRequest.method,
           signal: sourceRequest.signal,
         }),
         sourceRequest,

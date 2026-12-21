@@ -8426,6 +8426,22 @@ describe("Production server middleware (Pages Router)", () => {
     expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   });
 
+  // Next.js' fetchInternalImage runs the source with the image request's
+  // method, and HEAD as GET.
+  it("runs an API route /_next/image source with the image request's method", async () => {
+    const imageUrl = `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fmethod&w=64&q=75`;
+    const post = await fetch(imageUrl, { method: "POST" });
+    expect(post.status).toBe(200);
+    expect(post.headers.get("content-type")).toBe("image/png");
+    await post.arrayBuffer();
+
+    for (const method of ["GET", "HEAD"]) {
+      const res = await fetch(imageUrl, { method });
+      expect(res.status, method).toBe(400);
+      await res.arrayBuffer();
+    }
+  });
+
   it("refuses an API route's SVG and a page's HTML as a /_next/image source", async () => {
     const svg = await fetch(
       `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fsvg&w=64&q=75`,

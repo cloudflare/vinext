@@ -3143,7 +3143,9 @@ async function createPagesRouterRequestHandler(
         if (isNextDataPathname(strippedSourcePathname)) return null;
         let source: { kind: "file"; path: string; cacheControl: string | null } | null = null;
         const result = await runPagesRequest(
+          // Next.js keeps the image request's method, but runs HEAD as GET.
           new Request(new URL(strippedSourcePathname + sourceUrl.search, sourceUrl), {
+            method: imageSourceMethod(webRequest),
             signal: webRequest.signal,
           }),
           {

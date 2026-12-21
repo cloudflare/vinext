@@ -127,6 +127,19 @@ describe("/_next/image with a route-served source on the Workers runtime (Pages 
     await expectPng(res);
   });
 
+  // Next.js' fetchInternalImage runs the source with the image request's
+  // method, and HEAD as GET.
+  it("runs an API route source with the image request's method", async () => {
+    const url = imageUrl(baseUrl(), "/api/image-route-source/method");
+    const post = await fetch(url, { method: "POST" });
+    await expectPng(post);
+    for (const method of ["GET", "HEAD"]) {
+      const res = await fetch(url, { method });
+      expect(res.status, method).toBe(400);
+      await res.arrayBuffer();
+    }
+  });
+
   it("refuses an API route's SVG and a page's HTML", async () => {
     await expectRefused(baseUrl(), "/api/image-route-source/svg", "/");
   });
