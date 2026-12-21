@@ -896,22 +896,31 @@ export type ClientReferenceGroup = {
 
 /**
  * Group client references that share a route signature. References without a
- * signature, references whose cost is unknown or above `maxCostBytes`, and
- * signatures with a single member stay ungrouped. Group keys derive from the
- * members' `referenceKeys`, so a group keeps its chunk name when routes change
- * but its members do not.
+ * signature, references without rendered exports, references whose cost is
+ * unknown or above `maxCostBytes`, and signatures with a single member stay
+ * ungrouped. Group keys derive from the members' `referenceKeys`, so a group
+ * keeps its chunk name when routes change but its members do not.
+ *
+ * A reference without rendered exports, such as a `"use client"` module a
+ * server component imports only for its side effects, is one no Flight row can
+ * name. Next.js' Turbopack build never evaluates it in the browser, so it keeps
+ * its own lazy chunk, which nothing loads, rather than run whenever its group
+ * loads. Its stylesheets still link with the route's (see
+ * server/app-streamed-client-references.ts).
  */
 export function planClientReferenceGroups(options: {
   referenceIds: ReadonlySet<string>;
   /** Stable, machine-independent key of each client reference. */
   referenceKeys: ReadonlyMap<string, string>;
+  /** References with no rendered exports. */
+  exportless: ReadonlySet<string>;
   signatures: ReadonlyMap<string, string>;
   costs: ReadonlyMap<string, number | null>;
   maxCostBytes: number;
 }): ClientReferenceGroup[] {
   const membersBySignature = new Map<string, string[]>();
   for (const [referenceId, signature] of options.signatures) {
-    if (!options.referenceIds.has(referenceId)) continue;
+    if (!options.referenceIds.has(referenceId) || options.exportless.has(referenceId)) continue;
     const cost = options.costs.get(referenceId);
     if (cost == null || cost > options.maxCostBytes) continue;
     let members = membersBySignature.get(signature);

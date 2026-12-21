@@ -887,6 +887,7 @@ describe("planClientReferenceGroups", () => {
     const groups = planClientReferenceGroups({
       referenceIds: new Set([...signatures.keys(), "/unsigned.tsx"]),
       referenceKeys,
+      exportless: new Set(),
       signatures,
       costs,
       maxCostBytes: 100,
@@ -900,11 +901,42 @@ describe("planClientReferenceGroups", () => {
     for (const group of groups) expect(group.key).toMatch(/^[0-9a-f]{10}$/);
   });
 
+  // A "use client" module a server component imports only for its side effects
+  // has no rendered exports, so no Flight row names it. Next.js' Turbopack build
+  // never evaluates it, so it must not run whenever its route's group loads.
+  // See test/e2e/app-dir/client-reference-side-effects in Next.js.
+  it("leaves references without rendered exports out of every group", () => {
+    const groups = planClientReferenceGroups({
+      referenceIds: new Set(signatures.keys()),
+      referenceKeys,
+      exportless: new Set(["/a.tsx", "/y.tsx"]),
+      signatures,
+      costs,
+      maxCostBytes: 100,
+    });
+
+    // "/" keeps "/b.tsx" alone and "/blog" keeps "/x.tsx" alone, so neither
+    // signature has two members left to group.
+    expect(groups).toEqual([]);
+
+    expect(
+      planClientReferenceGroups({
+        referenceIds: new Set(signatures.keys()),
+        referenceKeys,
+        exportless: new Set(["/y.tsx"]),
+        signatures,
+        costs,
+        maxCostBytes: 100,
+      }).map((group) => group.referenceIds),
+    ).toEqual([["/b.tsx", "/a.tsx"]]);
+  });
+
   it("derives stable keys from the members, not the routes that reach them", () => {
     const plan = (routeSignatures: ReadonlyMap<string, string>) =>
       planClientReferenceGroups({
         referenceIds: new Set([...signatures.keys()].reverse()),
         referenceKeys,
+        exportless: new Set(),
         signatures: routeSignatures,
         costs,
         maxCostBytes: 100,

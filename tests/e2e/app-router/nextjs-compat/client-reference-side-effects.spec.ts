@@ -1,0 +1,67 @@
+import { test, expect, type Page } from "@playwright/test";
+import { waitForAppRouterHydration } from "../../helpers";
+
+// Ported from Next.js:
+// test/e2e/app-dir/client-reference-side-effects/client-reference-side-effects.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/client-reference-side-effects/client-reference-side-effects.test.ts
+// The Turbopack branch applies: a "use client" module imported only for its
+// side effects never runs, because no rendered reference requires it. Runs
+// against `vinext dev` and a production build, which groups each route's
+// client references into one chunk.
+
+const readGlobals = (page: Page) =>
+  page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    return {
+      client: w.client,
+      client_sideeffect_reexport: w.client_sideeffect_reexport,
+      client_sideeffect_only: w.client_sideeffect_only,
+      client_sideeffect_styles: w.client_sideeffect_styles,
+    };
+  });
+
+test("side effect behavior when only importing", async ({ page }) => {
+  await page.goto("/client-reference-side-effects/imported");
+  await waitForAppRouterHydration(page);
+  await expect(page.locator("body")).toContainText("Server");
+
+  // No client references are rendered, so nothing is executed.
+  expect(await readGlobals(page)).toEqual({
+    client: undefined,
+    client_sideeffect_reexport: undefined,
+    client_sideeffect_only: undefined,
+    client_sideeffect_styles: undefined,
+  });
+});
+
+test("side effect behavior when rendering", async ({ page }) => {
+  await page.goto("/client-reference-side-effects/rendered");
+  await waitForAppRouterHydration(page);
+  await expect(page.locator("body")).toContainText("Server");
+  await expect(page.locator("body")).toContainText("client component");
+
+  expect(await readGlobals(page)).toEqual({
+    client: true,
+    client_sideeffect_reexport: true,
+    client_sideeffect_only: undefined,
+    client_sideeffect_styles: undefined,
+  });
+});
+
+// Not in the Next.js test: Turbopack lists the stylesheets of every client
+// module a segment imports in the segment's entryCSSFiles, so a side-effect-only
+// client module's CSS applies although its code never runs.
+for (const route of ["imported", "rendered"]) {
+  test(`applies a side-effect-only client module's stylesheet when ${route}`, async ({
+    page,
+  }, testInfo) => {
+    test.fixme(
+      testInfo.project.name === "app-router",
+      "vinext dev links a client module's stylesheets only once it renders",
+    );
+    await page.goto(`/client-reference-side-effects/${route}`);
+    await waitForAppRouterHydration(page);
+
+    await expect(page.locator(".client-sideeffect-styled")).toHaveCSS("color", "rgb(1, 2, 3)");
+  });
+}

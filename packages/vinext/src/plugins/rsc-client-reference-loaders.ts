@@ -176,7 +176,8 @@ function generateBrowserClientReferencesModule(loaderPath: string, eager: boolea
  * other reference outside every group. It imports
  * only each member's rendered exports, so unused exports and their
  * dependencies still tree-shake as they do with direct loaders. A member
- * without rendered exports is imported for its side effects. The last member
+ * without rendered exports is imported for its side effects; route groups
+ * leave such references out (see planClientReferenceGroups). The last member
  * is imported last (see build/client-reference-chunks.ts).
  */
 function generateClientReferenceModule(
@@ -456,6 +457,11 @@ export function createRscClientReferenceLoadersPlugin(
         const referenceKeys = new Map(
           metaEntries.map(([referenceId, meta]) => [referenceId, meta.referenceKey]),
         );
+        const exportless = new Set(
+          metaEntries
+            .filter(([, meta]) => meta.renderedExports.length === 0)
+            .map(([referenceId]) => referenceId),
+        );
         if (
           grouping &&
           groupingEnabled &&
@@ -464,6 +470,7 @@ export function createRscClientReferenceLoadersPlugin(
           planClientReferenceGroups({
             referenceIds,
             referenceKeys,
+            exportless,
             signatures: routeSignatures,
             costs: new Map([...referenceIds].map((referenceId) => [referenceId, 0])),
             maxCostBytes: 0,
@@ -581,6 +588,7 @@ export function createRscClientReferenceLoadersPlugin(
           const groups = planClientReferenceGroups({
             referenceIds,
             referenceKeys,
+            exportless,
             signatures: routeSignatures,
             costs,
             maxCostBytes: CLIENT_REFERENCE_GROUP_MAX_COST_BYTES,
