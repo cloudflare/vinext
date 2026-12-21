@@ -13,6 +13,7 @@
  * The worker bundles vinext's `dist`, so rebuild it after changing the source.
  */
 import { randomUUID } from "node:crypto";
+import http, { type IncomingHttpHeaders } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
@@ -103,6 +104,33 @@ async function expectRefused(baseUrl: string, svgSource: string, htmlSource: str
   await html.arrayBuffer();
 }
 
+// Next.js' sendEtagResponse answers the image's ETag with a 304. fetch() adds
+// `Cache-Control: no-cache` to a conditional request, which forces a full
+// response, so revalidate over raw HTTP like a browser does.
+async function expectNotModified(url: string, etag: string | null): Promise<void> {
+  expect(etag).toBeTruthy();
+  const revalidated = await new Promise<{
+    status?: number;
+    headers: IncomingHttpHeaders;
+    body: string;
+  }>((resolve, reject) => {
+    http
+      .get(url, { headers: { "If-None-Match": etag! } }, (response) => {
+        let body = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => (body += chunk));
+        response.on("end", () =>
+          resolve({ status: response.statusCode, headers: response.headers, body }),
+        );
+      })
+      .on("error", reject);
+  });
+  expect(revalidated.status).toBe(304);
+  expect(revalidated.headers.etag).toBe(etag);
+  expect(revalidated.headers["x-nextjs-cache"]).toBeUndefined();
+  expect(revalidated.body).toBe("");
+}
+
 describe("/_next/image with a route-served source on the Workers runtime (App Router)", () => {
   const baseUrl = useWorkerdFixture(CF_APP_FIXTURE_DIR, {
     name: "rsc",
@@ -110,7 +138,11 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
   });
 
   it("serves a source an App Router Route Handler sends", async () => {
-    await expectPng(await fetch(imageUrl(baseUrl(), `/pixel/${randomUUID()}`, 640)));
+    const url = imageUrl(baseUrl(), `/pixel/${randomUUID()}`, 640);
+    const res = await fetch(url);
+    const etag = res.headers.get("etag");
+    await expectPng(res);
+    await expectNotModified(url, etag);
   });
 
   it("refuses a Route Handler's SVG and a page's HTML", async () => {
@@ -122,9 +154,12 @@ describe("/_next/image with a route-served source on the Workers runtime (Pages 
   const baseUrl = useWorkerdFixture(CF_PAGES_FIXTURE_DIR, { name: "ssr" });
 
   it("serves a source an API route sends, without the route's cookie", async () => {
-    const res = await fetch(imageUrl(baseUrl(), `/api/pixel/${randomUUID()}`, 640));
+    const url = imageUrl(baseUrl(), `/api/pixel/${randomUUID()}`, 640);
+    const res = await fetch(url);
     expect(res.headers.get("set-cookie")).toBeNull();
+    const etag = res.headers.get("etag");
     await expectPng(res);
+    await expectNotModified(url, etag);
   });
 
   // Next.js' fetchInternalImage runs the source with the image request's

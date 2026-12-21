@@ -135,7 +135,7 @@ import {
   resolveResponseCompression,
 } from "./response-compression.js";
 import { ifRangeAllowsRange, parseByteRange, type ByteRange } from "./http-range.js";
-import { evaluateStaticPreconditions, isFreshForEtag } from "./http-conditional.js";
+import { evaluateStaticPreconditions } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
@@ -911,9 +911,16 @@ async function serveRouteImageSource(
   sendError: (status: number, body: string) => void,
 ): Promise<void> {
   const source = routeResponseImageSource(sourceResponse);
+  // Only the headers Next.js' ETag check reads, so the response is the one a
+  // Worker without an optimizer sends.
+  const conditionalHeaders = new Headers();
+  for (const name of ["cache-control", "if-modified-since", "if-none-match"]) {
+    const value = readNodeHeader(req.headers[name]);
+    if (value !== undefined) conditionalHeaders.set(name, value);
+  }
   // The client's disconnect cancels the source while it is read.
   const response = await handleImageOptimization(
-    new Request(imageRequestUrl, { signal }),
+    new Request(imageRequestUrl, { headers: conditionalHeaders, signal }),
     { fetchAsset: async () => source },
     allowedWidths,
     imageConfig,
@@ -924,30 +931,13 @@ async function serveRouteImageSource(
     cancelResponseBody(response);
     return;
   }
-  if (response.status !== 200) {
-    sendError(response.status, await response.text());
+  if (response.status === 304) {
+    res.writeHead(304, Object.fromEntries(response.headers));
+    res.end();
     return;
   }
-  const etag = response.headers.get("ETag");
-  if (
-    etag !== null &&
-    isFreshForEtag(
-      {
-        cacheControl: readNodeHeader(req.headers["cache-control"]),
-        ifModifiedSince: readNodeHeader(req.headers["if-modified-since"]),
-        ifNoneMatch: readNodeHeader(req.headers["if-none-match"]),
-      },
-      etag,
-    )
-  ) {
-    cancelResponseBody(response);
-    // Next.js sets only Vary, Cache-Control and the ETag before its 304.
-    res.writeHead(304, {
-      "Cache-Control": response.headers.get("Cache-Control") ?? "",
-      ETag: etag,
-      Vary: response.headers.get("Vary") ?? "Accept",
-    });
-    res.end();
+  if (response.status !== 200) {
+    sendError(response.status, await response.text());
     return;
   }
   await sendWebResponse(response, req, res, false);
