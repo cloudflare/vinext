@@ -1,3 +1,3 @@
-export const nope = "nope";
+export const nope = 'nope'
 
-throw new Error("please dont execute me");
+throw new Error('please dont execute me')
