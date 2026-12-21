@@ -1,7 +1,13 @@
 import MagicString from "magic-string";
-import type { Plugin } from "vite";
+import type { ESTree, Plugin } from "vite";
 import { escapeRegExp } from "../utils/regex.js";
-import { parseModuleRecord, scriptParserLanguage, type ScriptParserLanguage } from "./ast-utils.js";
+import {
+  forEachAstChild,
+  parseModuleRecord,
+  parseProgram,
+  scriptParserLanguage,
+  type ScriptParserLanguage,
+} from "./ast-utils.js";
 import { magicStringTransformResult, type MagicStringTransformResult } from "./transform-result.js";
 
 /**
@@ -69,8 +75,12 @@ function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
 
 function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
   const specifierPattern = `(?:${specifiers.map(escapeRegExp).join("|")})`;
-  // A quoted aliased specifier, or one of its subpaths.
-  const specifierHint = new RegExp(`["'\`]${specifierPattern}["'\`/]`);
+  // A quoted aliased specifier, or one of its subpaths. A static import or
+  // re-export source with an escape (`from "some\u002dlib"`) may spell one
+  // differently, so modules with one are parsed too.
+  const specifierHint = new RegExp(
+    `["'\`]${specifierPattern}["'\`/]|\\bfrom\\s*["'][^"'\\r\\n]*\\\\`,
+  );
 
   return {
     name: "vinext:resolve-alias-false",
@@ -123,12 +133,13 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
  * take from the empty alias module with `undefined` constants. Returns `null`
  * when nothing changes.
  *
- * `import d, { a as b } from "x"` becomes
- * `import "x";const d = void 0, b = void 0;`, and `import d, * as ns from "x"`
- * becomes `import * as ns from "x";const d = void 0;`.
+ * `import d, { a as b } from "x"` becomes `import "x";`, and
+ * `import d, * as ns from "x"` becomes `import * as ns from "x";`, with
+ * `const d = void 0, b = void 0;` at the start of the module body.
  * `export { a as b, default as c } from "x"` becomes
- * `const _e = void 0;export { _e as b, _e as c };`. The import that stays keeps the module
- * in the graph, and import attributes stay where they were.
+ * `export { _e as b, _e as c };`, with one `const _e = void 0;` there too. The
+ * import that stays keeps the module in the graph, and import attributes stay
+ * where they were.
  */
 async function rewriteEmptyAliasImports(
   code: string,
@@ -146,8 +157,8 @@ async function rewriteEmptyAliasImports(
       (specifier) => request.value === specifier || request.value.startsWith(`${specifier}/`),
     );
 
-  let output: MagicString | null = null;
-
+  const importRewrites: { start: number; requestStart: number; replacement: string }[] = [];
+  const undefinedBindings: string[] = [];
   for (const statement of record.staticImports) {
     const request = statement.moduleRequest;
     const entries = statement.entries.filter((entry) => !entry.isType);
@@ -156,44 +167,80 @@ async function rewriteEmptyAliasImports(
     if (!(await isEmptyAliasModule(request.value))) continue;
 
     const namespace = entries.find((entry) => entry.importName.kind === "NamespaceObject");
-    output ??= new MagicString(code);
-    output.overwrite(
-      statement.start,
-      request.start,
-      namespace ? `import * as ${namespace.localName.value} from ` : "import ",
-    );
-    // `const` keeps imported bindings read-only: assigning to one throws.
-    output.appendLeft(
-      statement.end,
-      `${code[statement.end - 1] === ";" ? "" : ";"}const ${bindings
-        .map((entry) => `${entry.localName.value} = void 0`)
-        .join(", ")};`,
-    );
+    importRewrites.push({
+      start: statement.start,
+      requestStart: request.start,
+      replacement: namespace ? `import * as ${namespace.localName.value} from ` : "import ",
+    });
+    undefinedBindings.push(...bindings.map((entry) => entry.localName.value));
   }
 
-  let emptyBinding: string | null = null;
+  const reexports: { start: number; end: number; exportNames: string[] }[] = [];
   for (const statement of record.staticExports) {
     const entries = statement.entries.filter((entry) => !entry.isType);
     const request = entries[0]?.moduleRequest;
     if (!request || !entries.every((entry) => entry.importName.kind === "Name")) continue;
     if (!mayBeAliased(request) || !(await isEmptyAliasModule(request.value))) continue;
-
-    if (!emptyBinding) {
-      emptyBinding = "__vinext_empty_alias_export";
-      while (code.includes(emptyBinding)) emptyBinding = `_${emptyBinding}`;
-    }
-    const binding = emptyBinding;
-    output ??= new MagicString(code);
-    output.overwrite(
-      statement.start,
-      statement.end,
-      `const ${binding} = void 0;export { ${entries
-        .map((entry) => `${binding} as ${exportNameSource(entry.exportName.name ?? "")}`)
-        .join(", ")} };`,
-    );
+    reexports.push({
+      start: statement.start,
+      end: statement.end,
+      exportNames: entries.map((entry) => entry.exportName.name ?? ""),
+    });
   }
 
-  return output ? magicStringTransformResult(output, { hires: true }) : null;
+  if (importRewrites.length === 0 && reexports.length === 0) return null;
+
+  // The module parsed for its record, so it parses again.
+  const program = parseProgram(code, { lang });
+  const output = new MagicString(code);
+
+  for (const { start, requestStart, replacement } of importRewrites) {
+    output.overwrite(start, requestStart, replacement);
+  }
+
+  if (reexports.length > 0) {
+    // One binding for every re-export, named unlike any identifier in the
+    // module, as parsed (escapes cooked) or as written.
+    const identifiers = collectIdentifierNames(program);
+    let binding = "__vinext_empty_alias_export";
+    while (identifiers.has(binding) || code.includes(binding)) binding = `_${binding}`;
+    undefinedBindings.push(binding);
+    for (const { start, end, exportNames } of reexports) {
+      output.overwrite(
+        start,
+        end,
+        `export { ${exportNames.map((name) => `${binding} as ${exportNameSource(name)}`).join(", ")} };`,
+      );
+    }
+  }
+
+  // Imported bindings are initialized before the module body runs, wherever
+  // the import is, so the constants come first in the body, after its
+  // directives. `const` keeps them read-only: assigning to one throws.
+  const declaration = `const ${undefinedBindings.map((name) => `${name} = void 0`).join(", ")};`;
+  let lastDirective: ESTree.Node | undefined;
+  for (const statement of program.body) {
+    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") break;
+    lastDirective = statement;
+  }
+  if (lastDirective) {
+    output.appendLeft(lastDirective.end, `;${declaration}`);
+  } else {
+    output.appendLeft(program.body[0]?.start ?? 0, declaration);
+  }
+
+  return magicStringTransformResult(output, { hires: true });
+}
+
+/** Every identifier name in `program`, with escapes cooked. */
+function collectIdentifierNames(program: ESTree.Program): Set<string> {
+  const names = new Set<string>();
+  const visit = (node: ESTree.Node): void => {
+    if (node.type === "Identifier") names.add(node.name);
+    forEachAstChild(node, visit);
+  };
+  visit(program);
+  return names;
 }
 
 /** An export name as source: an identifier, or a string literal otherwise. */

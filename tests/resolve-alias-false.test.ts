@@ -6,7 +6,8 @@
 // aliases `some-lib`, which is not installed, to `false`. Expectations follow
 // Turbopack (the parity target): namespace `{}`, named `undefined`, default
 // `undefined`, dynamic `import()` `{}`, `require()` `{}`. The upstream test
-// covers route handlers; `/api/reexport` adds re-exports, `/client` the same
+// covers route handlers; `/api/reexport` adds re-exports, `/api/hoisting` reads
+// before the import declarations, `/api/escaped` an escaped specifier, `/client` the same
 // imports in a client component, a dependency pre-bundled for the browser and
 // a worker, and `lib/assignment.js` assignments to the imported bindings.
 
@@ -28,7 +29,15 @@ const CLIENT_VALUES = {
 const REEXPORT_VALUES = {
   namespaceExport: {},
   namedExportIsUndefined: true,
+  otherExportIsUndefined: true,
   defaultExportIsUndefined: true,
+  escapedModuleExportIsUndefined: true,
+  localBinding: "local",
+};
+
+const HOISTING_VALUES = {
+  namedImportIsUndefined: true,
+  defaultImportIsUndefined: true,
 };
 
 async function getJson(baseUrl: string, pathname: string): Promise<Record<string, unknown>> {
@@ -100,6 +109,18 @@ describe("resolve-alias-false (dev)", () => {
   describe("re-exports", () => {
     it("re-exports named bindings as undefined and the namespace as {}", async () => {
       expect(await getJson(baseUrl, "/api/reexport")).toEqual(REEXPORT_VALUES);
+    });
+  });
+
+  describe("hoisting", () => {
+    it("reads imported bindings as undefined above their import declarations", async () => {
+      expect(await getJson(baseUrl, "/api/hoisting")).toEqual(HOISTING_VALUES);
+    });
+  });
+
+  describe("escaped specifier", () => {
+    it("resolves a specifier spelled with an escape to the empty module", async () => {
+      expect(await getJson(baseUrl, "/api/escaped")).toEqual(CLIENT_VALUES);
     });
   });
 
@@ -211,6 +232,14 @@ describe("resolve-alias-false (production)", () => {
 
   it("re-exports named bindings as undefined and the namespace as {}", async () => {
     expect(await getJson(baseUrl, "/api/reexport")).toEqual(REEXPORT_VALUES);
+  });
+
+  it("reads imported bindings as undefined above their import declarations", async () => {
+    expect(await getJson(baseUrl, "/api/hoisting")).toEqual(HOISTING_VALUES);
+  });
+
+  it("resolves a specifier spelled with an escape to the empty module", async () => {
+    expect(await getJson(baseUrl, "/api/escaped")).toEqual(CLIENT_VALUES);
   });
 
   it("server-renders the empty module's values in a client component", async () => {
