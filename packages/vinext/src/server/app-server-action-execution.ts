@@ -50,7 +50,6 @@ import {
 import { applyEdgeRuntimeHeader } from "./app-page-response.js";
 import {
   resolveAppPageActionRerenderTarget,
-  resolveAppPageInterceptState,
   resolveAppPageInterceptionSourceRootParams,
 } from "./app-page-request.js";
 import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
@@ -211,6 +210,8 @@ type AppServerActionIntercept<TPage = unknown> = {
   page: TPage;
   slotId?: string | null;
   slotKey: string;
+  /** The intercepting page's directory segments, which name its work store route. */
+  sourcePageSegments?: readonly string[] | null;
   sourceRouteIndex: number;
 };
 
@@ -1804,28 +1805,22 @@ export async function handleServerActionRscRequest<
     // Like Next.js, the action runs with its page's implicit tags, so cache
     // reads inside it observe path invalidations, including its own
     // revalidatePath().
-    // Next.js runs an intercepted action, as it renders after it, in the
-    // interception page's work store, so the interception is resolved first
-    // and its re-render reuses it.
-    const actionInterceptState = options.currentRouteMatch
-      ? await resolveAppPageInterceptState({
-          cleanPathname: options.currentRoutePathname,
-          currentRoute: options.currentRouteMatch.route,
-          findIntercept: options.findIntercept,
-          getSourceRoute: options.getSourceRoute,
-          isRscRequest: true,
-        })
-      : undefined;
     if (options.currentRouteMatch) {
       setCurrentFetchSoftTags(
         buildServerActionPageTags(options.currentRouteMatch.route, options.cleanPathname),
       );
-      setCurrentFetchRoute(
-        (actionInterceptState && actionInterceptState.kind !== "none"
+      // Next.js runs an intercepted action, as it renders after it, in the
+      // interception page's work store. The route comes from the intercept's
+      // metadata alone: its modules load only if the re-render needs them.
+      const intercept = options.findIntercept(options.currentRoutePathname);
+      const interceptRoute =
+        intercept && options.getSourceRoute(intercept.sourceRouteIndex)
           ? interceptionWorkStoreRoute({
-              interceptSourcePageSegments: actionInterceptState.intercept.sourcePageSegments,
+              interceptSourcePageSegments: intercept.sourcePageSegments,
             })
-          : null) ?? patternToNextRoute(options.currentRouteMatch.route.pattern),
+          : null;
+      setCurrentFetchRoute(
+        interceptRoute ?? patternToNextRoute(options.currentRouteMatch.route.pattern),
       );
     } else {
       // A route miss runs the action, and renders its not-found page after it,
@@ -2046,7 +2041,6 @@ export async function handleServerActionRscRequest<
         findIntercept: options.findIntercept,
         getRouteParamNames: options.getRouteParamNames,
         getSourceRoute: options.getSourceRoute,
-        interceptState: actionInterceptState,
         isRscRequest: actionRerenderIsRscRequest,
         toInterceptOpts: options.toInterceptOpts,
       });

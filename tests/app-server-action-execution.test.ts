@@ -4127,6 +4127,51 @@ describe("app server action execution helpers", () => {
     forceDynamicSpy.mockRestore();
   });
 
+  // Next.js runs an action posted from an interception in the interception
+  // page's work store, whose route is normalizeAppPath of its directory.
+  it("runs an action from an interception under its route without loading its modules", async () => {
+    const { getCurrentFetchRoute, runWithFetchCache } =
+      await import("../packages/vinext/src/shims/fetch-cache.js");
+    const sourceRoute: TestRoute = { id: "feed", page: {}, params: [], pattern: "/feed" };
+    const pageLoader = vi.fn(() => Promise.reject(new Error("interception page loaded")));
+    const layoutsLoader = vi.fn(() => Promise.reject(new Error("interception layouts loaded")));
+    const intercept = {
+      matchedParams: { id: "42" },
+      page: null,
+      slotKey: "modal",
+      sourcePageSegments: ["feed", "@modal", "(.)photos", "[id]"],
+      sourceRouteIndex: 0,
+      __pageLoader: pageLoader,
+      __loadInterceptLayouts: [layoutsLoader],
+    };
+    let actionRoute: string | null | undefined;
+
+    const response = await runWithFetchCache(() =>
+      handleServerActionRscRequest(
+        createRscOptions({
+          cleanPathname: "/photos/42",
+          currentRouteMatch: { params: {}, route: sourceRoute },
+          currentRoutePathname: "/photos/42",
+          findIntercept: () => intercept,
+          getSourceRoute: () => sourceRoute,
+          loadServerAction() {
+            return Promise.resolve(() => {
+              actionRoute = getCurrentFetchRoute();
+              return "done";
+            });
+          },
+        }),
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(actionRoute).toBe("/feed/(.)photos/[id]");
+    // An action that doesn't revalidate renders nothing, so it loads none of
+    // the interception's modules.
+    expect(pageLoader).not.toHaveBeenCalled();
+    expect(layoutsLoader).not.toHaveBeenCalled();
+  });
+
   it("takes an intercepted re-render's fetch defaults from the interception, not its source route", async () => {
     const fetchCacheShims = await import("../packages/vinext/src/shims/fetch-cache.js");
     const modeSpy = vi.spyOn(fetchCacheShims, "setCurrentFetchCacheMode");
