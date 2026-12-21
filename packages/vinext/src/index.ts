@@ -2745,6 +2745,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     routes: Awaited<ReturnType<typeof pagesRouter>>;
     files: ReadonlySet<string>;
   } | null = null;
+  // A route file's logical path can point at another real file once the
+  // route tree changes in dev (a route symlink retargeted), so the dev
+  // watcher forgets the memoized real paths, and the route identities built
+  // from them, whenever it invalidates the route scans.
+  const invalidateRouteFileIdentities = (): void => {
+    pageTransformCanonicalPaths.clear();
+    babelPageRouteFilesCache = null;
+    appSegmentConfigFilesCache = undefined;
+  };
   const babelConfigPlugin = createBabelConfigPlugin({
     getNextConfig: () => nextConfig,
     vinextRuntimeDir: __dirname,
@@ -7884,6 +7893,7 @@ export const loadServerActionClient = ${
 
         function invalidateAppRoutingModules() {
           invalidateAppRouteCache();
+          invalidateRouteFileIdentities();
           invalidateMetadataFileCache();
           invalidateRscEntryModule();
           invalidateRootParamsModule();
@@ -8096,6 +8106,7 @@ export const loadServerActionClient = ${
           ) {
             devPageRouteDataKinds.delete(toSlash(filePath));
             invalidateRouteCache(pagesDir);
+            invalidateRouteFileIdentities();
             // Typed links include Pages Router routes.
             if (nextConfig.typedRoutes) regenerateAppRouteTypes();
             routeChanged = true;
@@ -8162,6 +8173,7 @@ export const loadServerActionClient = ${
           ) {
             devPageRouteDataKinds.delete(toSlash(filePath));
             invalidateRouteCache(pagesDir);
+            invalidateRouteFileIdentities();
             // Typed links include Pages Router routes.
             if (nextConfig.typedRoutes) regenerateAppRouteTypes();
             routeChanged = true;

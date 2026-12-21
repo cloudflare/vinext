@@ -152,6 +152,30 @@ describe("project Babel config", () => {
     );
   }, 120_000);
 
+  it("checks the route a page symlink links to after it is retargeted in dev", async () => {
+    // pages/index.js links to real/index.js. Retargeted to real/retargeted.js,
+    // it is that file Vite transforms, and vinext reads the exports of.
+    const link = path.join(LINKED_FLOW_FILE_FIXTURE, "pages/index.js");
+    const { server } = await startFixtureServer(LINKED_FLOW_FILE_FIXTURE);
+    try {
+      const ssr = server.environments.ssr;
+      await expect(ssr.transformRequest("/real/index.js")).rejects.toThrow(
+        /Can't read the exports of real\/index\.js/,
+      );
+      fs.unlinkSync(link);
+      fs.symlinkSync("../real/retargeted.js", link);
+      server.watcher.emit("unlink", link);
+      server.watcher.emit("add", link);
+      await expect(ssr.transformRequest("/real/retargeted.js")).rejects.toThrow(
+        /Can't read the exports of real\/retargeted\.js/,
+      );
+    } finally {
+      await server.close();
+      fs.rmSync(link, { force: true });
+      fs.symlinkSync("../real/index.js", link);
+    }
+  }, 60_000);
+
   /**
    * A copy of a fixture in a temporary directory beside a link to
    * babel-config-options, whose preset the configs list, so a test can delete

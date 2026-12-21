@@ -51,6 +51,7 @@ export default defineConfig({
       "tests/fixtures/pages-babel-flow-route/pages/index.js",
       "tests/fixtures/pages-babel-flow-linked-route/real-pages/index.js",
       "tests/fixtures/pages-babel-flow-linked-file/real/index.js",
+      "tests/fixtures/pages-babel-flow-linked-file/real/retargeted.js",
       // Keep escaped identifiers that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
       "tests/fixtures/app-prefetch-segment-config-invalid/app/escaped-identifier/**",
