@@ -93,10 +93,13 @@ export async function fetchWorkerImageSource(
     return invalidImageSourceResponse();
   }
 
+  // Next.js keeps the image request's method for every local source, but runs
+  // HEAD as GET.
+  const method = imageSourceMethod(request);
   const nextStaticFile = resolveNextStaticFile(decodedPathname, options);
   if (nextStaticFile !== null) {
     return markImageBuildAsset(
-      await options.assets.fetch(new Request(new URL(nextStaticFile, request.url))),
+      await options.assets.fetch(new Request(new URL(nextStaticFile, request.url), { method })),
     );
   }
   const clientBuildFile = resolveClientBuildFile(
@@ -105,17 +108,13 @@ export async function fetchWorkerImageSource(
     options.clientBuildFiles,
   );
   if (clientBuildFile !== null) {
-    return options.assets.fetch(new Request(new URL(clientBuildFile, request.url)));
+    return options.assets.fetch(new Request(new URL(clientBuildFile, request.url), { method }));
   }
 
   // Without the caller's headers, but with the connection's Cloudflare
-  // metadata, as Next.js keeps the caller's socket, and with the image
-  // request's method.
+  // metadata, as Next.js keeps the caller's socket.
   const sourceResponse = await options.fetchPipelineSource(
-    attachRequestCfMetadata(
-      new Request(sourceUrl, { method: imageSourceMethod(request), signal: request.signal }),
-      request,
-    ),
+    attachRequestCfMetadata(new Request(sourceUrl, { method, signal: request.signal }), request),
   );
   if (sourceResponse && isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
   if (sourceResponse) cancelResponseBody(sourceResponse);

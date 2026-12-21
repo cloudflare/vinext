@@ -2941,16 +2941,21 @@ describe("App Router Production server (startProdServer)", () => {
     const first = await fetch(imageUrl);
     expect(first.status).toBe(200);
     const etag = first.headers.get("etag");
-    expect(etag).toMatch(/^"[\w-]+"$/);
+    // extractEtag's bare base64url value, sent unquoted, as Next.js sends it.
+    expect(etag).toMatch(/^[\w-]+$/);
     await first.arrayBuffer();
 
     // fetch() adds `Cache-Control: no-cache` to conditional requests, which
     // forces a full response, so revalidate over raw HTTP like a browser does.
-    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
-    expect(notModified.status).toBe(304);
-    expect(notModified.headers.etag).toBe(etag);
-    expect(notModified.headers["x-nextjs-cache"]).toBeUndefined();
-    expect(notModified.body.byteLength).toBe(0);
+    for (const ifNoneMatch of [etag!, `W/${etag}`, `other, ${etag}`]) {
+      const notModified = await rawHttpRequest(imageUrl, {
+        headers: { "If-None-Match": ifNoneMatch },
+      });
+      expect(notModified.status, ifNoneMatch).toBe(304);
+      expect(notModified.headers.etag).toBe(etag);
+      expect(notModified.headers["x-nextjs-cache"]).toBeUndefined();
+      expect(notModified.body.byteLength).toBe(0);
+    }
   });
 
   // Next.js types a source by its bytes (detectContentType), whatever its

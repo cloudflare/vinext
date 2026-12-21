@@ -135,7 +135,7 @@ import {
   resolveResponseCompression,
 } from "./response-compression.js";
 import { ifRangeAllowsRange, parseByteRange, type ByteRange } from "./http-range.js";
-import { evaluateStaticPreconditions, isPageNotModified } from "./http-conditional.js";
+import { evaluateStaticPreconditions, isFreshForEtag } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
@@ -907,17 +907,23 @@ async function serveRouteImageSource(
   imageRequestUrl: URL,
   allowedWidths: number[],
   imageConfig: ImageConfig | undefined,
+  signal: AbortSignal,
   sendError: (status: number, body: string) => void,
 ): Promise<void> {
   const source = routeResponseImageSource(sourceResponse);
+  // The client's disconnect cancels the source while it is read.
   const response = await handleImageOptimization(
-    new Request(imageRequestUrl),
+    new Request(imageRequestUrl, { signal }),
     { fetchAsset: async () => source },
     allowedWidths,
     imageConfig,
   );
   // handleImageOptimization reads the source unless it rejects the query.
-  cancelResponseBody(source);
+  cancelResponseBody(source, signal.reason);
+  if (signal.aborted) {
+    cancelResponseBody(response);
+    return;
+  }
   if (response.status !== 200) {
     sendError(response.status, await response.text());
     return;
@@ -925,7 +931,7 @@ async function serveRouteImageSource(
   const etag = response.headers.get("ETag");
   if (
     etag !== null &&
-    isPageNotModified(
+    isFreshForEtag(
       {
         cacheControl: readNodeHeader(req.headers["cache-control"]),
         ifModifiedSince: readNodeHeader(req.headers["if-modified-since"]),
@@ -2332,6 +2338,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           new URL(`${IMAGE_OPTIMIZATION_PATH}${signal.search}`, request.url),
           appImageAllowedWidths,
           imageConfig,
+          request.signal,
           sendImageError,
         );
         return;
