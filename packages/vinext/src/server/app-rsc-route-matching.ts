@@ -13,6 +13,7 @@ import {
   splitPathSegments,
 } from "../routing/utils.js";
 import { ROUTE_MISS_INTERCEPTION_CONTEXT } from "./app-interception-context-header.js";
+import type { AppPageInterceptBranchSlots } from "./app-page-route-wiring.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
 
@@ -54,6 +55,7 @@ type AppRscInterceptForMatching = {
   sourcePageSegments?: readonly string[];
   interceptLayouts: readonly unknown[];
   interceptLayoutSegments?: readonly (readonly string[])[];
+  interceptBranchSlots?: AppPageInterceptBranchSlots | null;
   interceptBranchSegments?: readonly string[];
   interceptLoadings?: readonly unknown[];
   interceptLoadingTreePositions?: readonly number[];
@@ -103,6 +105,7 @@ type AppRscSiblingInterceptForMatching = {
   slotId: string | null;
   interceptLayouts: readonly unknown[];
   interceptLayoutSegments?: readonly (readonly string[])[];
+  interceptBranchSlots?: AppPageInterceptBranchSlots | null;
   interceptBranchSegments?: readonly string[];
   interceptLoadings?: readonly unknown[];
   interceptLoadingTreePositions?: readonly number[];
@@ -229,6 +232,7 @@ type AppRscInterceptLookupEntry = {
   sourcePageSegments: readonly string[] | null;
   interceptLayouts: readonly unknown[];
   interceptLayoutSegments?: readonly (readonly string[])[];
+  interceptBranchSlots?: AppPageInterceptBranchSlots | null;
   interceptBranchSegments?: readonly string[];
   interceptLoadings?: readonly unknown[];
   interceptLoadingTreePositions?: readonly number[];
@@ -953,6 +957,7 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
             sourcePageSegments: intercept.sourcePageSegments ?? null,
             interceptLayouts: intercept.interceptLayouts,
             interceptLayoutSegments: intercept.interceptLayoutSegments,
+            interceptBranchSlots: intercept.interceptBranchSlots ?? null,
             interceptBranchSegments: intercept.interceptBranchSegments,
             interceptLoadings: intercept.interceptLoadings,
             interceptLoadingTreePositions: intercept.interceptLoadingTreePositions,
@@ -1018,6 +1023,7 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
           sourcePageSegments: intercept.sourcePageSegments ?? null,
           interceptLayouts: intercept.interceptLayouts,
           interceptLayoutSegments: intercept.interceptLayoutSegments,
+          interceptBranchSlots: intercept.interceptBranchSlots ?? null,
           interceptBranchSegments: intercept.interceptBranchSegments,
           interceptLoadings: intercept.interceptLoadings,
           interceptLoadingTreePositions: intercept.interceptLoadingTreePositions,

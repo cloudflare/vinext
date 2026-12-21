@@ -145,6 +145,7 @@ import { getFrameworkLinkHeader } from "./app-response-header-provenance.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
+import type { AppPageInterceptBranchSlots } from "./app-page-route-wiring.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type AppPageElement = ReactNode | Readonly<Record<string, ReactNode>>;
@@ -177,6 +178,7 @@ type AppPageDispatchIntercept<TPage = unknown> = {
   // intercept match flows through `toInterceptOptions` in both directions.
   interceptLayouts?: readonly unknown[] | null;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
+  interceptBranchSlots?: AppPageInterceptBranchSlots | null;
   interceptBranchSegments?: readonly string[] | null;
   interceptLoadings?: readonly unknown[] | null;
   interceptLoadingTreePositions?: readonly number[] | null;
@@ -210,6 +212,7 @@ type AppPageDispatchInterceptOptions<TPage = unknown> = {
   interceptionContext: string | null;
   interceptLayouts?: readonly unknown[] | null;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
+  interceptBranchSlots?: AppPageInterceptBranchSlots | null;
   interceptBranchSegments?: readonly string[] | null;
   interceptLoadings?: readonly unknown[] | null;
   interceptLoadingTreePositions?: readonly number[] | null;
@@ -694,6 +697,7 @@ function toInterceptOptions(
     interceptLayouts: intercept.interceptLayouts,
     interceptLayoutSegments: intercept.interceptLayoutSegments,
     interceptBranchSegments: intercept.interceptBranchSegments,
+    interceptBranchSlots: intercept.interceptBranchSlots ?? null,
     interceptLoadings: intercept.interceptLoadings,
     interceptLoadingTreePositions: intercept.interceptLoadingTreePositions,
     interceptNotFoundBranchSegments: intercept.interceptNotFoundBranchSegments,

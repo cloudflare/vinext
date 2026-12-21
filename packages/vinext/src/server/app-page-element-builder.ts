@@ -5,6 +5,7 @@ import {
   withUseCacheLayoutMarker,
 } from "vinext/shims/internal/app-page-props-cache-key";
 import { ClientPageRoot } from "vinext/shims/client-page-root";
+import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import {
   ErrorBoundary,
   ForbiddenBoundary,
@@ -36,8 +37,11 @@ import {
   buildAppPageElements,
   createAppPageSourcePage,
   createAppPageTreePath,
+  createNestedSlotLayoutProps,
+  resolveAppPageLayoutSegmentProviderSegments,
   resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
+  type AppPageInterceptBranchSlots,
   type AppPageModule,
   type AppPageRouteHead,
   type AppPageRouteWiringRoute,
@@ -238,6 +242,7 @@ export type AppPageInterceptOptions<TModule extends AppPageModule = AppPageModul
   interceptLayouts?: readonly (TModule | null | undefined)[] | null;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
   interceptBranchSegments?: readonly string[] | null;
+  interceptBranchSlots?: AppPageInterceptBranchSlots<TModule> | null;
   interceptLoadings?: readonly (TModule | null | undefined)[] | null;
   interceptLoadingTreePositions?: readonly number[] | null;
   interceptNotFoundBranchSegments?: readonly string[] | null;
@@ -1127,13 +1132,67 @@ export async function buildPageElements<
           interceptLayoutSegments,
           effectiveParams,
         );
+        // The intercepting route's layouts get its own slots as props, and the
+        // intercepting page fills the slot it lives in (see
+        // app-page-route-wiring.tsx).
+        const ownsBranchSlots = layoutOffset === 0;
+        const branchSegments = opts?.interceptBranchSegments ?? interceptLayoutSegments;
+        const branchPageSlotName = ownsBranchSlots
+          ? opts?.interceptBranchSlots?.pageSlots.find(
+              (branchPageSlot) => branchPageSlot.ownerTreePosition === treePosition,
+            )?.name
+          : undefined;
+        const nestedSlotLayoutProps = ownsBranchSlots
+          ? createNestedSlotLayoutProps({
+              nestedSlots: opts?.interceptBranchSlots?.nestedSlots,
+              ownerTreePosition: treePosition,
+              ownerSegments: branchSegments.slice(0, treePosition),
+              params: effectiveParams,
+              providerId: `${SIBLING_PAGE_INTERCEPT_SLOT_KEY}:${treePosition}`,
+              makeThenableParams,
+              renderPage: (component, props) => createPageElement(component, props, null),
+              renderLayout: (component, props) =>
+                createElement(component, withUseCacheLayoutMarker(component, props)),
+              searchParams: pageProps.searchParams,
+            })
+          : null;
         element = createElement(
           LayoutComponent,
           withUseCacheLayoutMarker(LayoutComponent, {
+            ...nestedSlotLayoutProps?.props,
+            ...(branchPageSlotName ? { [branchPageSlotName]: element } : null),
             params: makeThenableParams(interceptLayoutParams),
           }),
-          element,
+          // With no ordinary children, Next.js renders an interception
+          // route's children as its built-in default, which renders nothing.
+          branchPageSlotName ? null : element,
         );
+        if (nestedSlotLayoutProps || branchPageSlotName) {
+          element = createElement(LayoutSegmentProvider, {
+            providerId: `${SIBLING_PAGE_INTERCEPT_SLOT_KEY}:${treePosition}`,
+            segmentMap: {
+              children: branchPageSlotName
+                ? []
+                : resolveAppPageLayoutSegmentProviderSegments(
+                    branchSegments,
+                    treePosition,
+                    effectiveParams,
+                  ),
+              ...(branchPageSlotName
+                ? {
+                    [branchPageSlotName]: resolveAppPageLayoutSegmentProviderSegments(
+                      branchSegments,
+                      treePosition + 1,
+                      effectiveParams,
+                    ),
+                  }
+                : null),
+              ...nestedSlotLayoutProps?.segmentMap,
+            },
+            // oxlint-disable-next-line react/no-children-prop
+            children: element,
+          });
+        }
       }
     }
     return pageSlot
@@ -1281,6 +1340,7 @@ function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends 
   ) {
     overrides[opts.interceptSlotKey] = {
       branchSegments: opts.interceptBranchSegments ?? null,
+      branchSlots: opts.interceptBranchSlots ?? null,
       identitySegments: resolveInterceptedSlotIdentitySegments(
         opts.interceptSourcePageSegments,
         opts.interceptSlotKey,

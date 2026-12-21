@@ -2189,6 +2189,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           interceptLayouts: intercept.interceptLayouts,
           interceptLayoutSegments: intercept.interceptLayoutSegments,
           interceptBranchSegments: intercept.interceptBranchSegments,
+          interceptBranchSlots: intercept.interceptBranchSlots ?? null,
           interceptNotFoundBranchSegments: intercept.interceptNotFoundBranchSegments,
           interceptNotFound: intercept.notFound,
           interceptNotFoundTreePosition: intercept.notFoundTreePosition,

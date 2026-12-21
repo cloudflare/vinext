@@ -61,6 +61,56 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     // @outer/layout reads its own `inner` slot's segment.
     expect(html).toMatch(/inner segment: (?:<!-- -->)?specific/);
   });
+
+  // A soft navigation from / to /test-nested is intercepted by
+  // @modal/(.)test-nested, whose layout renders only its `sidebar` and `panel`
+  // props. The browser sends the source route as the interception context.
+  it("passes an intercepting layout's @sidebar page and @panel default as props", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/test-nested", {
+      headers: { "X-Vinext-Interception-Context": "/" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-layout");
+    expect(payload).not.toContain("Actual test-nested page");
+    expect(payload).toContain("Intercepted test-nested sidebar");
+    expect(payload).toContain("Intercepted panel default");
+  });
+
+  it("matches each of an intercepting layout's slots for a deeper URL", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/test-nested/deeper", {
+      headers: { "X-Vinext-Interception-Context": "/" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-layout");
+    expect(payload).not.toContain("Actual test-nested deeper page");
+    expect(payload).toContain("Intercepted test-nested sidebar/deeper");
+    expect(payload).toContain("Panel at deeper level (deeper than marker)");
+  });
+
+  it("passes a sibling intercepting layout's own slots as props", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/photo", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-photo-layout");
+    expect(payload).not.toContain("Actual photo page");
+    expect(payload).toContain("Intercepted photo info");
+    expect(payload).toContain("Intercepted photo extra default");
+  });
+
+  it("still renders the intercepted routes themselves on a document request", async () => {
+    const testNested = await fetchHtml(getBaseUrl(), "/test-nested");
+    expect(testNested.res.status).toBe(200);
+    expect(testNested.html).toContain("Actual test-nested page");
+    expect(testNested.html).toContain("Actual test-nested sidebar");
+    expect(testNested.html).not.toContain("intercepting-layout");
+    const photo = await fetchHtml(getBaseUrl(), "/photo");
+    expect(photo.res.status).toBe(200);
+    expect(photo.html).toContain("Actual photo page");
+  });
 }
 
 describe("nested parallel slots below a slot: route graph", () => {
@@ -86,6 +136,34 @@ describe("nested parallel slots below a slot: route graph", () => {
       .find((route) => route.pattern === "/parallel")
       ?.parallelSlots.find((slot) => slot.name === "foo");
     expect(parallelFooSlot?.nestedSlots).toEqual([]);
+  });
+
+  it("gives an intercepting layout its own slots, and its page the slot it lives in", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const intercept = routes
+      .find((route) => route.pattern === "/")
+      ?.parallelSlots.find((slot) => slot.name === "modal")
+      ?.interceptingRoutes.find((entry) => entry.targetPattern === "/test-nested");
+    expect(intercept && path.relative(FIXTURE_DIR, intercept.pagePath)).toBe(
+      "app/@modal/(.)test-nested/@sidebar/page.tsx",
+    );
+    expect(intercept?.branchSlots?.pageSlots).toEqual([{ name: "sidebar", ownerTreePosition: 1 }]);
+    expect(
+      intercept?.branchSlots?.nestedSlots.map((nested) => ({
+        name: nested.name,
+        ownerTreePosition: nested.ownerTreePosition,
+        page: nested.pagePath,
+        default: nested.defaultPath && path.relative(FIXTURE_DIR, nested.defaultPath),
+      })),
+    ).toEqual([
+      {
+        name: "panel",
+        ownerTreePosition: 1,
+        page: null,
+        default: "app/@modal/(.)test-nested/@panel/default.tsx",
+      },
+    ]);
   });
 });
 

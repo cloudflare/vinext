@@ -98,6 +98,27 @@ type InterceptingRoute = {
    * Set only when the marker has no `@slot` wrapper; undefined for slot intercepts.
    */
   slotId?: string;
+  /**
+   * The `@slot`s of the layouts inside the interception branch. Unset when
+   * none of its layouts has any.
+   */
+  branchSlots?: InterceptBranchSlots;
+};
+
+/**
+ * The parallel slots of an interception branch's own layouts, such as
+ * `@modal/(.)photo/layout.tsx` with `@sidebar` and `@panel`. Tree positions
+ * are in the branch's coordinates (`layoutSegments[i].length`).
+ */
+type InterceptBranchSlots = {
+  /**
+   * The slots the intercepting page itself fills, outermost first: its folder
+   * is inside each one's `@slot` folder, so it renders in that layout's prop,
+   * and the layout's `children` render nothing.
+   */
+  pageSlots: { name: string; ownerTreePosition: number }[];
+  /** The layouts' other slots, each matching the page's URL or showing its default. */
+  nestedSlots: NestedParallelSlot[];
 };
 
 type ParallelSlot = {
@@ -3207,6 +3228,67 @@ function matchInterceptConvention(name: string): { prefix: string; convention: s
 }
 
 /**
+ * The `@slot`s of an interception branch's layouts, for its page. Next.js
+ * builds the intercepting route's loader tree like any other: each layout in
+ * it gets its own parallel routes as props (`createComponentTree`). A page
+ * inside one of a layout's `@slot` folders fills that slot, and the layout's
+ * other slots match the same URL or show their `default`. With no ordinary
+ * children, next-app-loader gives an interception route's `children` the
+ * built-in default that renders nothing.
+ */
+function findInterceptBranchSlots(
+  interceptRoot: string,
+  pagePath: string,
+  layoutPaths: readonly string[],
+  layoutSegments: readonly (readonly string[])[],
+  matcher: ValidFileMatcher,
+): InterceptBranchSlots | null {
+  const pageSlots: InterceptBranchSlots["pageSlots"] = [];
+  const nestedSlots: NestedParallelSlot[] = [];
+  for (const [index, layoutPath] of layoutPaths.entries()) {
+    const layoutDir = path.dirname(layoutPath);
+    if (layoutDir !== interceptRoot && !layoutDir.startsWith(`${interceptRoot}${path.sep}`)) {
+      continue;
+    }
+    const ownerTreePosition = layoutSegments[index]?.length ?? 0;
+    const segmentsBelow = path
+      .relative(layoutDir, path.dirname(pagePath))
+      .split(path.sep)
+      .filter(Boolean);
+    const pageSlotFolder =
+      segmentsBelow[0]?.startsWith("@") && segmentsBelow[0] !== "@children"
+        ? segmentsBelow[0]
+        : null;
+    if (pageSlotFolder) pageSlots.push({ name: pageSlotFolder.slice(1), ownerTreePosition });
+    // Each other slot matches the URL below the layout, which no `@slot`
+    // folder is part of.
+    const urlSegmentsBelow = segmentsBelow.filter(
+      (segment) => !segment.startsWith("@") || segment === "@children",
+    );
+    for (const entry of readDirEntriesCached(layoutDir, matcher)
+      .filter(
+        (entry) =>
+          entry.isDirectory() &&
+          entry.name.startsWith("@") &&
+          entry.name !== "@children" &&
+          entry.name !== pageSlotFolder,
+      )
+      .map((entry) => entry.name)
+      .sort(compareFolderNames)) {
+      const nestedSlot = resolveNestedParallelSlot(
+        path.join(layoutDir, entry),
+        entry.slice(1),
+        ownerTreePosition,
+        urlSegmentsBelow,
+        matcher,
+      );
+      if (nestedSlot) nestedSlots.push(nestedSlot);
+    }
+  }
+  return pageSlots.length > 0 || nestedSlots.length > 0 ? { pageSlots, nestedSlots } : null;
+}
+
+/**
  * Collect page.tsx files inside an intercepting route directory tree
  * and compute their target URL patterns.
  */
@@ -3285,26 +3367,35 @@ function collectInterceptingPages(
         interceptSegment,
         ...path.relative(interceptRoot, path.dirname(page)).split(path.sep).filter(Boolean),
       ];
+      const layoutSegments = layoutPaths.map((layoutPath) => {
+        const layoutDir = path.dirname(layoutPath);
+        if (
+          slotRootDir &&
+          layoutDir !== interceptRoot &&
+          !layoutDir.startsWith(`${interceptRoot}${path.sep}`)
+        ) {
+          return path.relative(slotRootDir, layoutDir).split(path.sep).filter(Boolean);
+        }
+        const relativeDir = path.relative(interceptRoot, layoutDir);
+        return [
+          ...slotParentSegments,
+          interceptSegment,
+          ...relativeDir.split(path.sep).filter(Boolean),
+        ];
+      });
+      const branchSlots = findInterceptBranchSlots(
+        interceptRoot,
+        page,
+        layoutPaths,
+        layoutSegments,
+        matcher,
+      );
       results.push({
+        ...(branchSlots ? { branchSlots } : {}),
         branchSegments,
         convention,
         layoutPaths: [...layoutPaths],
-        layoutSegments: layoutPaths.map((layoutPath) => {
-          const layoutDir = path.dirname(layoutPath);
-          if (
-            slotRootDir &&
-            layoutDir !== interceptRoot &&
-            !layoutDir.startsWith(`${interceptRoot}${path.sep}`)
-          ) {
-            return path.relative(slotRootDir, layoutDir).split(path.sep).filter(Boolean);
-          }
-          const relativeDir = path.relative(interceptRoot, layoutDir);
-          return [
-            ...slotParentSegments,
-            interceptSegment,
-            ...relativeDir.split(path.sep).filter(Boolean),
-          ];
-        }),
+        layoutSegments,
         loadingPaths: loadingEntries.map((loading) => loading.path),
         loadingTreePositions: loadingEntries.map((loading) => loading.treePosition),
         notFoundBranchSegments: branchSegments,

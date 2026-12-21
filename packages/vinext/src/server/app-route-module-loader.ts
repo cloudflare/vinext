@@ -53,6 +53,7 @@ type LazyLoadableIntercept = {
   __loadOwnerDefault?: LazyModuleThunk | null;
   interceptLayouts?: readonly unknown[] | null;
   __loadInterceptLayouts?: LazyModuleLoaderArray | null;
+  interceptBranchSlots?: { nestedSlots?: readonly LazyLoadableNestedSlot[] | null } | null;
   interceptLoadings?: readonly unknown[] | null;
   __loadInterceptLoadings?: LazyModuleLoaderArray | null;
   interceptNotFounds?: readonly unknown[] | null;
@@ -304,6 +305,7 @@ export function loadAppInterceptLayouts(
   pushArrayLoads(loads, intercept.interceptForbiddens, intercept.__loadInterceptForbiddens);
   pushArrayLoads(loads, intercept.interceptUnauthorizeds, intercept.__loadInterceptUnauthorizeds);
   pushArrayLoads(loads, intercept.interceptErrors, intercept.__loadInterceptErrors);
+  pushNestedSlotLoads(loads, intercept.interceptBranchSlots?.nestedSlots);
   if (loads.length === 0) return Promise.resolve(intercept.interceptLayouts ?? []);
 
   const loading = shareIsolatePromise(
