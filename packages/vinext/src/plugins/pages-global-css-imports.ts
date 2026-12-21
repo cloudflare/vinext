@@ -1,5 +1,6 @@
 import path from "pathslash";
 import type { Plugin } from "vite";
+import { skipsDeclarationFiles, type ValidFileMatcher } from "../routing/file-matcher.js";
 
 // Case-sensitive, like Vite's CSS_LANGS_RE and cssModuleRE and Next's
 // webpack and Turbopack rules: Vite compiles `global.MODULE.css` as global CSS.
@@ -48,8 +49,8 @@ type PagesGlobalCssImportsOptions = {
   getAppFile: () => string | null;
   /** The Pages Router's `pages/` directory. */
   getPagesDir: () => string;
-  /** Whether a path has one of the configured `pageExtensions`. */
-  isPageFile: (filePath: string) => boolean;
+  /** The matcher for the configured `pageExtensions`. */
+  getFileMatcher: () => ValidFileMatcher;
   /**
    * The resolved `instrumentation-client.*` file, or null when there is none.
    * The Pages client entry imports it, so the dev graph starts there too.
@@ -165,7 +166,8 @@ function checkGlobalCssImport(
  * failing the importer's request. Dev leaves out require() calls (and what only they reach), imports
  * by an absolute file-system path (how Vite resolves files other plugins add
  * with `this.addWatchFile()`, such as a `new URL()` asset), imports from a
- * module that lists a dependency in `import.meta.hot.accept()`, imports from a
+ * module that lists a dependency in `import.meta.hot.accept()` (and what only
+ * they reach), imports from a
  * module transformed before any Pages module imported it, and imports that
  * another plugin's `pre` resolver, ordered ahead of this one, resolves first:
  * the build checks all of them.
@@ -220,8 +222,13 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
     );
     if (pagesDir === undefined) return false;
     const pagePath = path.relative(pagesDir, modulePath);
-    if (!options.isPageFile(pagePath)) return false;
-    return !pagePath.startsWith("api/") && !/^_document\.[^/]+$/.test(pagePath);
+    const matcher = options.getFileMatcher();
+    if (!matcher.isPageFile(pagePath)) return false;
+    // Not a route candidate, like the route scanners.
+    if (skipsDeclarationFiles(matcher.extensions) && pagePath.endsWith(".d.ts")) return false;
+    // By its route, as Next.js matches `/_document` and `/api` (isAPIRoute).
+    const route = matcher.stripExtension(pagePath);
+    return route !== "_document" && route !== "api" && !route.startsWith("api/");
   }
 
   // Whether a dev module is reachable from a Pages root through the import
@@ -294,13 +301,6 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // that no Pages module imports (a plugin's own entry) is not part of
           // the app Next.js checks.
           if (!isInPagesGraph(importer)) return null;
-
-          const resolved = await this.resolve(source, importer, {
-            ...resolveOptions,
-            skipSelf: true,
-          });
-          if (!resolved || resolved.external) return resolved;
-          addPagesGraphEdge(importer, resolved.id);
           // A file another plugin passed to `this.addWatchFile()` while
           // transforming the importer, which Vite's dev import analysis
           // resolves as an added import by its absolute path: such as the
@@ -308,13 +308,19 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           // a URL asset that adds no CSS to the page. Source code imports a
           // project file by a relative, root-relative (`/styles/…`) or bare
           // specifier, not by its absolute file-system path.
-          if (isFileSystemPathInRoot(source, this.environment.config.root, options)) {
-            return resolved;
-          }
+          if (isFileSystemPathInRoot(source, this.environment.config.root, options)) return null;
           // Vite resolves a dependency of `import.meta.hot.accept()` exactly
           // like an import, so imports from such a module can't be told
-          // apart from it here, and are left to the build.
-          if (hotAcceptImporters.has(importer)) return resolved;
+          // apart from it here, and are left to the build. Neither kind of
+          // reference adds a module to the Pages graph.
+          if (hotAcceptImporters.has(importer)) return null;
+
+          const resolved = await this.resolve(source, importer, {
+            ...resolveOptions,
+            skipSelf: true,
+          });
+          if (!resolved || resolved.external) return resolved;
+          addPagesGraphEdge(importer, resolved.id);
 
           const error = checkGlobalCssImport(
             options,

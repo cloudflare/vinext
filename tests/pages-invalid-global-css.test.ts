@@ -440,6 +440,14 @@ describe("A stylesheet listed only in import.meta.hot.accept() (dev)", () => {
     expect(body).toContain('import.meta.hot?.accept("/styles/global.css"');
     expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
   });
+
+  it("leaves a module listed only in import.meta.hot.accept() out of the Pages graph", async () => {
+    const page = await fetch(`${baseUrl}/pages/accept-module.js`);
+    expect(page.status, await page.text()).toBe(200);
+
+    const result = await server.environments.client.transformRequest("/lib/accepted.js");
+    expect(result?.code).toContain("/styles/global.css");
+  });
 });
 
 describe("Invalid Global CSS imported from a module a page imports (dev)", () => {
@@ -493,6 +501,12 @@ describe("Invalid Global CSS imported from a module a page imports (dev)", () =>
     await retransform("/pages/index.js");
   }
 
+  it("transforms a declaration file in pages/ without a css-global error", async () => {
+    const result = await server.environments.client.transformRequest("/pages/env.d.ts");
+
+    expect(result?.code).toContain("/styles/global.css");
+  });
+
   it("drops a module from the Pages graph once the page no longer imports it", async () => {
     await expect(retransform("/components/theme.js")).rejects.toThrow(
       /Global CSS cannot be imported from files other than your Custom <App>/,
@@ -543,6 +557,12 @@ describe("Global CSS imported from a file in pages/ without a page extension (de
     const result = await server.environments.client.transformRequest("/pages/helper.js");
 
     expect(result?.code).toContain("/styles/global.css");
+  });
+
+  it("rejects a page whose name starts with _document but whose route is not /_document", async () => {
+    await expect(
+      server.environments.client.transformRequest("/pages/_document.theme.page.js"),
+    ).rejects.toThrow(/Location:.*pages[\\/]_document\.theme\.page\.js/);
   });
 
   it("still rejects the page", async () => {
