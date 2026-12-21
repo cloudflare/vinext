@@ -48,6 +48,7 @@ import {
   INVALID_IMAGE_SOURCE_MESSAGE,
   parseImageParams,
   isImageSourceBodyStatus,
+  isRouteImageSourceStatus,
   IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
   isSafeImageContentType,
   sourceImageCacheControl,
@@ -2316,9 +2317,11 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
         }),
       );
-      const isSourceBody = isImageSourceBodyStatus(sourceResponse.status);
-      const sourceSignal = isSourceBody ? readStaticFileSignal(sourceResponse) : null;
-      if (isSourceBody && sourceSignal === null && !request.signal.aborted) {
+      const isSourceSuccess = isRouteImageSourceStatus(sourceResponse.status);
+      const sourceSignal = isSourceSuccess ? readStaticFileSignal(sourceResponse) : null;
+      // A route's 2xx response is the source, and an empty one is refused as
+      // an invalid internal response, as Next.js does.
+      if (isSourceSuccess && sourceSignal === null && !request.signal.aborted) {
         await serveRouteImageSource(
           req,
           res,
@@ -2335,7 +2338,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       }
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
-      if (sourceSignal !== null) {
+      if (sourceSignal !== null && isImageSourceBodyStatus(sourceResponse.status)) {
         // Middleware can rewrite the source to a file of another type.
         if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
           sendUnsafeContentType();

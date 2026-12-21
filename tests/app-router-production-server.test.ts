@@ -3005,6 +3005,20 @@ describe("App Router Production server (startProdServer)", () => {
     }
   });
 
+  // Next.js' fetchInternalImage reads any 2xx source, and refuses one with no
+  // body as an invalid internal response.
+  it("refuses a Route Handler's empty success as an invalid internal /_next/image source", async () => {
+    for (const status of [200, 204, 205]) {
+      const res = await fetch(
+        `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fempty%2F${status}&w=64&q=75`,
+      );
+      expect(res.status, String(status)).toBe(400);
+      expect(await res.text(), String(status)).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
+  });
+
   it("refuses a Route Handler's SVG and a page's HTML as a /_next/image source", async () => {
     const svg = await fetch(`${baseUrl}/_next/image?url=%2Fimage-route-source%2Fsvg&w=64&q=75`);
     expect(svg.status).toBe(400);
