@@ -3399,6 +3399,7 @@ async function createPagesRouterRequestHandler(
                 parsedUrl,
                 allowedImageWidths,
                 pagesImageConfig,
+                webRequest.signal,
                 (status, body) => {
                   res.writeHead(status);
                   res.end(body);
