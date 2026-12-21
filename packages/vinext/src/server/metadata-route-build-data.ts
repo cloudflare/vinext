@@ -104,6 +104,14 @@ function readMetadataImageDimensions(
   route: MetadataFileRoute,
   projectRoot: string | undefined,
 ): ImageDimensions {
+  const issueTitle = `${metadataIssueFilePath(route.filePath, projectRoot)}\nProcessing image failed`;
+  // Turbopack's `get_meta_data` reads an SVG's source as UTF-8 before it
+  // parses the SVG for its dimensions, and decodes every other image
+  // (`load_image_internal`).
+  const isSvg = isSvgMetadataRoute(route);
+  if (isSvg && !isUtf8(buffer)) {
+    throw new Error(`${issueTitle}\nInput image is not valid utf-8`);
+  }
   try {
     const dimensions = imageSize(buffer);
     return {
@@ -111,18 +119,10 @@ function readMetadataImageDimensions(
       height: dimensions.height,
     };
   } catch (error) {
-    // Turbopack's `get_meta_data` reads an SVG's source as UTF-8, then parses
-    // it for its dimensions, and decodes every other image
-    // (`load_image_internal`).
-    const description = !isSvgMetadataRoute(route)
-      ? "unable to decode image data"
-      : isUtf8(buffer)
-        ? "Failed to parse svg source code for image dimensions"
-        : "Input image is not valid utf-8";
-    throw new Error(
-      `${metadataIssueFilePath(route.filePath, projectRoot)}\nProcessing image failed\n${description}`,
-      { cause: error },
-    );
+    const description = isSvg
+      ? "Failed to parse svg source code for image dimensions"
+      : "unable to decode image data";
+    throw new Error(`${issueTitle}\n${description}`, { cause: error });
   }
 }
 

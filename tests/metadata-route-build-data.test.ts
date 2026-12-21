@@ -209,7 +209,9 @@ describe("metadata route build data", () => {
     );
   });
 
-  // Turbopack's `get_meta_data` reads an SVG as UTF-8 before parsing it.
+  // Turbopack's `get_meta_data` reads an SVG as UTF-8 before parsing it. The
+  // fixture's markup has dimensions image-size reads (10x20) and one 0xff
+  // byte, so the UTF-8 check has to run before image-size.
   it("fails with Turbopack's utf-8 issue when an svg icon is not valid utf-8", () => {
     const projectRoot = path.resolve("tests/fixtures");
 
