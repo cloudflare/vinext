@@ -512,6 +512,152 @@ describe("prefetch cache eviction", () => {
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
+  it("automatic router.prefetch ends a prefetch whose head a visited response covers when that response goes stale", async () => {
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const isHeadRequest = (init?: RequestInit) =>
+      new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head";
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (isHeadRequest(init)) throw new TypeError("network error");
+      return new Response("flight", { headers: { "content-type": "text/x-component" } });
+    });
+    (globalThis as any).fetch = fetch;
+    let navigationFreshUntil: number | null = null;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: {
+        navigate: vi.fn(),
+        readVisitedResponseForFullPrefetch: () => ({
+          navigatedAt: Date.now(),
+          navigationFreshUntil,
+          response: {
+            buffer: new TextEncoder().encode("visited").buffer,
+            contentType: "text/x-component",
+            paramsHeader: null,
+            renderedPathAndSearch: null,
+            url: "/dashboard",
+          },
+        }),
+      },
+    };
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    await Promise.all(
+      [...navigation.getPrefetchCache().values()].map((entry) =>
+        (entry.pending ?? Promise.resolve()).catch(() => {}),
+      ),
+    );
+
+    // The learning shell stays fresh far longer than the visited response,
+    // which stands in for the head.
+    navigationFreshUntil = Date.now() + 50;
+    const onInvalidate = vi.fn();
+    navigation.appRouterInstance.prefetch("/dashboard", { onInvalidate });
+    await vi.waitFor(() => expect(onInvalidate).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+
+    navigation.invalidatePrefetchCache();
+    expect(onInvalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("findPrefetchedHead passes over a stale head to a fresh one for another URL of the target", async () => {
+    // A navigation to a rewritten URL accepts the head of the source or of its
+    // destination; a stale one can sit before the fresh one.
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("head", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+    for (const fullHref of ["/source", "/destination"]) {
+      await navigation.prefetchAppRouteHead({
+        fetchHead: (rscUrl, headers) => fetch(rscUrl, { headers }),
+        fullHref,
+        interceptionContext: null,
+        mountedSlotsHeader: null,
+        shellHeaders: new Headers(),
+      });
+    }
+    const [sourceHead, destinationHead] = [...navigation.getPrefetchCache().values()].filter(
+      (entry) => entry.prefetchKind === "head",
+    );
+    await Promise.all([sourceHead.pending, destinationHead.pending]);
+    expect(destinationHead.snapshot).toBeDefined();
+    sourceHead.expiresAt = Date.now() - 1;
+
+    const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
+    const destinationRscUrl = await createRscRequestUrl("/destination", new Headers());
+    expect(navigation.findPrefetchedHead(sourceRscUrl, null, null, [destinationRscUrl])).toBe(
+      destinationHead,
+    );
+    expect([...navigation.getPrefetchCache().values()]).not.toContain(sourceHead);
+  });
+
+  it("a navigation waiting on a queued head prefetch starts it and claims it", async () => {
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const queue = await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+    const deferredResponses: Array<(response: Response) => void> = [];
+    const fetch = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Promise<Response>((resolve) => deferredResponses.push(resolve)),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+    // Every low-priority slot is busy.
+    for (let index = 0; index < 4; index++) {
+      void queue.scheduleAppPrefetchFetch(() => fetch(`/occupy-${index}.rsc`), "low");
+    }
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 4);
+
+    // The head's owner (a Link that left) no longer wants it once a slot frees.
+    let headRequest: Promise<Response> | undefined;
+    await navigation.prefetchAppRouteHead({
+      fetchHead: (rscUrl, headers) =>
+        (headRequest = queue.scheduleAppPrefetchFetch(
+          (signal) => fetch(rscUrl, { headers, signal }),
+          "low",
+          () => false,
+        )),
+      fullHref: "/dashboard",
+      interceptionContext: null,
+      mountedSlotsHeader: null,
+      shellHeaders: new Headers(),
+    });
+    const navigationRscUrl = await createRscRequestUrl("/dashboard", new Headers());
+    const entry = navigation.findPrefetchedHead(navigationRscUrl, null, null);
+    expect(entry?.pending).toBeDefined();
+    expect(fetch).toHaveBeenCalledTimes(4);
+
+    const waiting = navigation.waitForPrefetchedHead(entry!, () => true);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(queue.isAppPrefetchFetchClaimed(headRequest)).toBe(true);
+
+    deferredResponses[4](new Response("head", { headers: { "content-type": "text/x-component" } }));
+    await waiting;
+    expect(entry?.snapshot).toBeDefined();
+    expect(queue.isAppPrefetchFetchClaimed(headRequest)).toBe(false);
+    for (const resolve of deferredResponses.slice(0, 4)) {
+      resolve(new Response("flight", { headers: { "content-type": "text/x-component" } }));
+    }
+  });
+
   it("automatic router.prefetch keeps a head fresh from when it arrived", async () => {
     // generateMetadata() can take longer than the stale window. Next.js dates a
     // fulfilled entry from the response (resolveStaleAt(now, ...) in

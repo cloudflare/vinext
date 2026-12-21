@@ -48,6 +48,7 @@ import {
   DYNAMIC_NAVIGATION_CACHE_TTL,
   PREFETCH_CACHE_TTL,
   findPrefetchedHead,
+  waitForPrefetchedHead,
   getMountedSlotsHeader,
   getPrefetchCache,
   hasPrefetchCacheEntryForNavigation,
@@ -831,8 +832,11 @@ async function learnOptimisticRouteTemplateFromPrefetch(options: {
  * its response has arrived, or null when it failed or came from another
  * deployment.
  */
-async function decodePrefetchedHead(entry: PrefetchCacheEntry): Promise<AppElements | null> {
-  await entry.pending;
+async function decodePrefetchedHead(
+  entry: PrefetchCacheEntry,
+  isCurrentNavigation: () => boolean,
+): Promise<AppElements | null> {
+  await waitForPrefetchedHead(entry, isCurrentNavigation);
   const snapshot = entry.snapshot;
   if (snapshot === undefined || !isRscResponseCompatible(snapshot.compatibilityIdHeader)) {
     return null;
@@ -3306,7 +3310,9 @@ function bootstrapHydration(
           payload: Promise<AppElements> | AppElements,
         ): Promise<AppElements> | AppElements => {
           if (prefetchedHeadEntry === null) return payload;
-          const prefetchedHead = decodePrefetchedHead(prefetchedHeadEntry);
+          const prefetchedHead = decodePrefetchedHead(prefetchedHeadEntry, () =>
+            browserNavigationController.isCurrentNavigation(navId),
+          );
           // The payload's own metadata replaces it.
           void prefetchedHead.catch(() => {});
           return Promise.resolve(payload).then((elements) =>

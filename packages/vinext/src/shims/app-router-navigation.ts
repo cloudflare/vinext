@@ -1595,10 +1595,30 @@ function findPrefetchedHeadMatch(
       touchPrefetchCacheEntry(cache, cacheKey, entry);
       return { cacheKey, entry };
     }
+    // A stale source head can sit before a fresh one for the rewritten
+    // destination, which the navigation also accepts.
     deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, entry, true);
-    return null;
   }
   return null;
+}
+
+/**
+ * Wait for a head prefetch a navigation shows (`findPrefetchedHead`). Like
+ * `consumePrefetchResponseForNavigation`, it claims the request while the
+ * navigation waits, starting it now when it is still queued, so a Link that
+ * owns it can't cancel it on leaving.
+ */
+export async function waitForPrefetchedHead(
+  entry: PrefetchCacheEntry,
+  isCurrent: () => boolean,
+): Promise<void> {
+  if (entry.pending === undefined) return;
+  const releaseClaim = promoteAppPrefetchFetch(entry.fetchPromise, isCurrent);
+  try {
+    await entry.pending;
+  } finally {
+    releaseClaim();
+  }
 }
 
 /**
@@ -2839,13 +2859,15 @@ const _appRouter: AppRouterInstance = {
       ) {
         attachPrefetchInvalidationCallback(cacheKey, options?.onInvalidate);
         // A learning shell can outlive a visited response's arrival. A
-        // navigation that would reuse that response has its head already.
+        // navigation that would reuse that response has its head already, and
+        // the prefetch ends when that reuse does.
         if (
           !hasNavigationFreshVisitedResponse(
             rscUrl,
             interceptionContext,
             mountedSlotsHeader,
             additionalRscUrls,
+            options?.onInvalidate,
           )
         ) {
           prefetchHead();
