@@ -20,6 +20,11 @@ const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-relay-comp
 // `params.cacheID` of queries/__generated__/pagesQuery.graphql.ts.
 const ARTIFACT_CACHE_ID = "167b6de16340efeb876a7787c90e7cec";
 const RUNTIME_TAG_ERROR = "graphql: Unexpected invocation at runtime";
+// `params.cacheID` of the stand-in artifacts for the tag in the
+// `transpilePackages` package (node_modules/relay-transpiled-lib) and the one
+// in an MDX module (queries/mdxQuery.mdx).
+const TRANSPILED_ARTIFACT_CACHE_ID = "relay-transpiled-lib-libQuery-artifact";
+const MDX_ARTIFACT_CACHE_ID = "pages-relay-compiler-mdxQuery-artifact";
 
 describe("compiler.relay (Pages Router)", () => {
   let server: ViteDevServer;
@@ -41,6 +46,27 @@ describe("compiler.relay (Pages Router)", () => {
     expect(html).toContain("Hello, World!");
   });
 
+  it("dev: transforms a transpilePackages package and an MDX module", async () => {
+    const res = await fetch(`${baseUrl}/sources`);
+    const html = await res.text();
+    expect(html).not.toContain(RUNTIME_TAG_ERROR);
+    expect(res.status).toBe(200);
+    expect(html).toContain('<li id="transpiled">libQuery</li>');
+    expect(html).toContain('<li id="mdx">mdxQuery</li>');
+  });
+
+  it("dev: transforms a transpilePackages package in the client pre-bundle", async () => {
+    // The browser loads the page module with its bare import rewritten to the
+    // dependency optimizer's bundle, which Rolldown builds outside Vite's
+    // plugin pipeline.
+    const page = await (await fetch(`${baseUrl}/pages/sources.jsx`)).text();
+    const depUrl = /["']([^"']*\/deps\/relay-transpiled-lib\.js[^"']*)["']/.exec(page)?.[1];
+    expect(depUrl).toBeTruthy();
+    const dep = await (await fetch(new URL(depUrl!, baseUrl))).text();
+    expect(dep.includes(RUNTIME_TAG_ERROR)).toBe(false);
+    expect(dep.includes(TRANSPILED_ARTIFACT_CACHE_ID)).toBe(true);
+  });
+
   it("build: the server bundle imports the artifact instead of calling the tag", async () => {
     const entry = await buildPagesFixture(FIXTURE_DIR);
     try {
@@ -54,6 +80,9 @@ describe("compiler.relay (Pages Router)", () => {
       expect(bundle.includes(ARTIFACT_CACHE_ID)).toBe(true);
       // With the tag replaced, the stand-in runtime tag is no longer referenced.
       expect(bundle.includes(RUNTIME_TAG_ERROR)).toBe(false);
+      // So are the tags in the transpilePackages package and the MDX module.
+      expect(bundle.includes(TRANSPILED_ARTIFACT_CACHE_ID)).toBe(true);
+      expect(bundle.includes(MDX_ARTIFACT_CACHE_ID)).toBe(true);
     } finally {
       await fs.rm(path.dirname(path.dirname(entry)), { recursive: true, force: true });
     }

@@ -4,4 +4,5 @@ module.exports = {
   compiler: {
     relay,
   },
+  transpilePackages: ["relay-transpiled-lib"],
 };

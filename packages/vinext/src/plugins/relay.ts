@@ -21,12 +21,21 @@
  * Vite serves ES modules, where `require` does not exist, so vinext always
  * emits the default import, `import __<name> from "<artifact>"`, and replaces
  * the template with `__<name>`. relay-runtime reads either form the same way:
- * its `getNode` unwraps a module's `default` export.
+ * its `getNode` unwraps a module's `default` export. SWC gives that binding a
+ * syntax context of its own, and its hygiene pass renames it when the module
+ * already uses the name; vinext picks `__<name>`, `__<name>1`, `__<name>2`…,
+ * the first that no identifier of the module uses.
+ *
+ * Next.js runs the transform on what it treats as app code: modules outside
+ * `node_modules`, and modules of the packages in `transpilePackages`
+ * (Turbopack's `foreign_code_context_condition`), MDX included, as `@next/mdx`
+ * passes compiled MDX through the same SWC pass.
  */
 import path, { toSlash } from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import MagicString from "magic-string";
-import { parseProgram, SCRIPT_MODULE_ID_RE, scriptParserLanguage, walkAst } from "./ast-utils.js";
+import { isForeignNodeModule } from "../utils/package-name.js";
+import { parseProgram, scriptParserLanguage, walkAst } from "./ast-utils.js";
 import { magicStringTransformResult, type MagicStringTransformResult } from "./transform-result.js";
 
 export type RelayLanguage = "typescript" | "javascript" | "flow";
@@ -45,6 +54,15 @@ const OPERATION_RE = /(fragment|mutation|query|subscription) (\w+)/;
 // Cheap gate ahead of a parse. Every tag the transform rewrites in practice is
 // `graphql`, so modules that never mention it are skipped.
 const RELAY_CODE_RE = /\bgraphql\b/;
+
+// Script modules, and MDX, which `vinext:mdx` (an earlier `pre` plugin) has
+// compiled to JavaScript by the time this plugin sees it.
+const RELAY_MODULE_ID_RE = /\.(?:[cm]?[jt]s|[jt]sx|mdx)(?:[?#].*)?$/i;
+
+function relayParserLanguage(id: string) {
+  const cleanId = id.split(/[?#]/, 1)[0]!;
+  return /\.mdx$/i.test(cleanId) ? "jsx" : scriptParserLanguage(cleanId);
+}
 
 /** `swc_relay`'s `strip_comments`: a `#` starts a comment that runs to the end of the line. */
 function stripComments(raw: string): string {
@@ -86,7 +104,7 @@ export function transformRelayGraphql(
   root: string,
 ): MagicStringTransformResult | null {
   if (!RELAY_CODE_RE.test(code)) return null;
-  const lang = scriptParserLanguage(id);
+  const lang = relayParserLanguage(id);
   if (!lang) return null;
 
   let program: ESTree.Program;
@@ -104,35 +122,51 @@ export function transformRelayGraphql(
       ? path.join(fileDir, "__generated__")
       : path.resolve(root, config.artifactDirectory);
 
-  const s = new MagicString(code);
-  const imports = new Map<string, string>();
-  const replaced: Array<{ start: number; end: number }> = [];
-
+  // Every identifier name in the module, so the generated bindings can't
+  // capture, or be captured by, one of its own.
+  const usedNames = new Set<string>();
+  const templates: Array<{ node: ESTree.TaggedTemplateExpression; definitionName: string }> = [];
   walkAst(program, (node) => {
+    if (node.type === "Identifier" || node.type === "JSXIdentifier") {
+      usedNames.add(node.name);
+      return;
+    }
     if (node.type !== "TaggedTemplateExpression") return;
     if (node.tag.type === "Identifier" && node.tag.name !== "graphql") return;
-
     const definitionName = firstDefinitionName(node);
-    if (!definitionName) return;
+    if (definitionName) templates.push({ node, definitionName });
+  });
+  if (templates.length === 0) return null;
 
-    const local = `__${definitionName}`;
-    if (!imports.has(local)) {
+  const s = new MagicString(code);
+  // Definition name -> its local binding and the artifact's specifier.
+  const imports = new Map<string, { local: string; specifier: string }>();
+  const replaced: Array<{ start: number; end: number }> = [];
+
+  for (const { node, definitionName } of templates) {
+    let entry = imports.get(definitionName);
+    if (!entry) {
+      let local = `__${definitionName}`;
+      for (let suffix = 1; usedNames.has(local); suffix++) {
+        local = `__${definitionName}${suffix}`;
+      }
+      usedNames.add(local);
       const artifact = path.join(artifactDir, artifactFileName(definitionName, config.language));
-      imports.set(local, importSpecifier(fileDir, artifact));
+      entry = { local, specifier: importSpecifier(fileDir, artifact) };
+      imports.set(definitionName, entry);
     }
 
     // `swc_relay` rewrites nested templates first, then the template holding
     // them. Here the outer replacement covers the inner ones, which only
     // contribute their imports, as their rewrites are dropped with it.
+    // Templates arrive in walk order, so an outer one comes before its inner ones.
     const insideReplaced = replaced.some(
       (range) => node.start >= range.start && node.end <= range.end,
     );
-    if (insideReplaced) return;
-    s.overwrite(node.start, node.end, local);
+    if (insideReplaced) continue;
+    s.overwrite(node.start, node.end, entry.local);
     replaced.push({ start: node.start, end: node.end });
-  });
-
-  if (imports.size === 0) return null;
+  }
 
   // `swc_relay` prepends its imports with `prepend_stmts`, which keeps them
   // after the directive prologue ("use client", "use server", "use strict").
@@ -141,8 +175,8 @@ export function transformRelayGraphql(
     if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") break;
     insertAt = statement.end;
   }
-  const declarations = [...imports]
-    .map(([local, specifier]) => `import ${local} from ${JSON.stringify(specifier)};`)
+  const declarations = [...imports.values()]
+    .map(({ local, specifier }) => `import ${local} from ${JSON.stringify(specifier)};`)
     .join("\n");
   s.appendLeft(insertAt, insertAt === 0 ? `${declarations}\n` : `\n${declarations}\n`);
 
@@ -150,30 +184,63 @@ export function transformRelayGraphql(
 }
 
 /**
+ * Whether Next.js treats `id` as app code for `compiler.relay`: anything
+ * outside `node_modules`, and the modules of `transpilePackages`.
+ */
+function isRelaySourceModule(id: string, transpiledPackages: readonly string[]): boolean {
+  return !id.startsWith("\0") && !isForeignNodeModule(id, transpiledPackages);
+}
+
+/**
  * The `vinext:relay` plugin. It runs before other transforms, on the module's
  * source, as `swc_relay` runs in Next.js's first SWC pass, and in every
  * environment (RSC, SSR, client), in dev and build.
+ *
+ * Dev pre-bundles dependencies in a Rolldown build of its own, outside Vite's
+ * plugin pipeline, so the same transform is registered there too, for the
+ * `transpilePackages` that get pre-bundled.
  */
 export function createRelayPlugin(options: {
   getConfig: () => ResolvedRelayConfig | null;
   getRoot: () => string;
+  getTranspiledPackages: () => readonly string[];
 }): Plugin {
+  const filter = { id: RELAY_MODULE_ID_RE, code: RELAY_CODE_RE };
+  const transform = (code: string, id: string) => {
+    const config = options.getConfig();
+    if (!config || !isRelaySourceModule(id, options.getTranspiledPackages())) return null;
+    return transformRelayGraphql(code, id, config, options.getRoot());
+  };
+
   return {
     name: "vinext:relay",
     enforce: "pre",
-    transform: {
-      filter: {
-        id: {
-          include: SCRIPT_MODULE_ID_RE,
-          exclude: [/\/node_modules\//, /^\0/],
+    configEnvironment(_name, config) {
+      // Only apps with `compiler.relay` and `transpilePackages` need it.
+      if (!options.getConfig()) return;
+      const transpiledPackages = options.getTranspiledPackages();
+      if (transpiledPackages.length === 0) return;
+      config.optimizeDeps ??= {};
+      config.optimizeDeps.rolldownOptions ??= {};
+      const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
+      config.optimizeDeps.rolldownOptions.plugins = [
+        ...(Array.isArray(configuredPlugins)
+          ? configuredPlugins
+          : configuredPlugins
+            ? [configuredPlugins]
+            : []),
+        {
+          name: "vinext:relay:optimize-deps",
+          transform: {
+            filter,
+            handler: (code, id) => transform(code, id),
+          },
         },
-        code: RELAY_CODE_RE,
-      },
-      handler(code, id) {
-        const config = options.getConfig();
-        if (!config) return null;
-        return transformRelayGraphql(code, id, config, options.getRoot());
-      },
+      ];
+    },
+    transform: {
+      filter,
+      handler: (code, id) => transform(code, id),
     },
   };
 }

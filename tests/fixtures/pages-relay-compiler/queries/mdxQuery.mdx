@@ -1,0 +1,9 @@
+import { graphql } from "../lib/graphql.js";
+
+export const mdxQuery = graphql`
+  query mdxQuery {
+    greeting
+  }
+`;
+
+{mdxQuery.params.name}

@@ -165,6 +165,52 @@ describe("transformRelayGraphql", () => {
     ).toContain('import __Foo from "./__generated__/Foo.graphql.ts";');
   });
 
+  it("names the binding so it neither collides with nor is shadowed by the module's own", () => {
+    // A top-level `__Foo` would make the import a duplicate declaration.
+    expect(transform("const __Foo = 1;\nexport const q = graphql`query Foo { foo }`;")).toBe(
+      [
+        'import __Foo1 from "./__generated__/Foo.graphql.ts";',
+        "const __Foo = 1;",
+        "export const q = __Foo1;",
+      ].join("\n"),
+    );
+    // A parameter named `__Foo` would capture the reference.
+    expect(transform("function f(__Foo) {\n  return graphql`query Foo { foo }`;\n}")).toBe(
+      [
+        'import __Foo1 from "./__generated__/Foo.graphql.ts";',
+        "function f(__Foo) {",
+        "  return __Foo1;",
+        "}",
+      ].join("\n"),
+    );
+    // Generated names avoid each other too.
+    expect(
+      transform(
+        "const __Foo = 1;\na(graphql`query Foo { foo }`);\nb(graphql`query Foo1 { foo }`);",
+      ),
+    ).toBe(
+      [
+        'import __Foo1 from "./__generated__/Foo.graphql.ts";',
+        'import __Foo11 from "./__generated__/Foo1.graphql.ts";',
+        "const __Foo = 1;",
+        "a(__Foo1);",
+        "b(__Foo11);",
+      ].join("\n"),
+    );
+  });
+
+  it("parses MDX modules, compiled to JSX by vinext:mdx", () => {
+    const compiledMdx = [
+      'import { graphql } from "../lib/graphql.js";',
+      "export const query = graphql`query MdxQuery { foo }`;",
+      "function _createMdxContent() { return <p>{query.params.name}</p>; }",
+      "export default function MDXContent() { return <_createMdxContent />; }",
+    ].join("\n");
+    expect(transform(compiledMdx, { id: `${ROOT}/content/page.mdx` })).toContain(
+      "export const query = __MdxQuery;",
+    );
+  });
+
   it("returns a sourcemap", () => {
     const result = transformRelayGraphql(
       "graphql`query Foo { foo }`;",
