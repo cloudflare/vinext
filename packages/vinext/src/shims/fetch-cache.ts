@@ -1542,10 +1542,12 @@ function createPatchedFetch(): typeof globalThis.fetch {
       input,
       init,
       // Next.js's `getNextField('revalidate')`: the call's value, else one an
-      // augmented Request input carries.
+      // augmented Request input carries. With an `init`, Next.js first merges
+      // it into `new Request(input, overrides)`, which drops the input's own
+      // `next`, so the Request's value only counts for a call without one.
       nextOpts?.revalidate !== undefined
         ? nextOpts.revalidate
-        : input instanceof Request
+        : !init && input instanceof Request
           ? (input as Request & { next?: NextFetchOptions }).next?.revalidate
           : undefined,
       state,

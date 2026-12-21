@@ -3182,8 +3182,16 @@ describe("fetch cache shim", () => {
             next: { revalidate: -1 },
           }),
         ).rejects.toThrow('Invalid revalidate value "-1" on "/blog/[slug]"');
+        // Next.js's cache/revalidate conflict check only clears force-cache
+        // with exactly 0, so a string is still validated, and rejected.
+        await expect(
+          fetch("https://api.example.com/invalid-revalidate-force-cache-string", {
+            cache: "force-cache",
+            next: { revalidate: "1" as unknown as number },
+          }),
+        ).rejects.toThrow('Invalid revalidate value "1" on "/blog/[slug]"');
         // Like Next.js's getNextField, a Request input's own `next` counts when
-        // the call passes none.
+        // the call passes no init.
         const augmented = Object.assign(new Request("https://api.example.com/augmented"), {
           next: { revalidate: "1" },
         });
@@ -3191,6 +3199,11 @@ describe("fetch cache shim", () => {
           'Invalid revalidate value "1" on "/blog/[slug]"',
         );
         expect(fetchMock).not.toHaveBeenCalled();
+        // With an init, Next.js merges it into `new Request(input, init)`,
+        // which drops the input's own `next`, so nothing is validated.
+        const response = await fetch(augmented, {});
+        expect(response.ok).toBe(true);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
 
         // Values it accepts still fetch.
         for (const revalidate of [false, 0, 60, Infinity] as const) {
