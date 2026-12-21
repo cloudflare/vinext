@@ -102,6 +102,26 @@ describe("use-cache-default-profile-expire-zero", () => {
     );
   });
 
+  it("leaves a zero-revalidate cache with a long expire out of the prerender and the page cache", async () => {
+    // Like Next.js (use-cache-wrapper.ts, `revalidate === 0 || expire <
+    // MIN_PRERENDERABLE_EXPIRE`), `revalidate: 0` alone makes the entry a
+    // dynamic hole, whatever its `expire`.
+    expect(routes.find((route) => route.route === "/revalidate-zero")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+    // The page renders dynamically: it is no ISR candidate (not even a MISS),
+    // and the client router doesn't treat it as static.
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(`${baseUrl}/revalidate-zero`);
+      const body = await response.text();
+      expect(body).toMatch(/<p id="value">\d{4}-/);
+      expect(body).toContain('"initialCacheKind":"dynamic"');
+      expect(response.headers.get("x-vinext-cache")).toBeNull();
+      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    }
+  });
+
   it("does not error when a short-lived cache is nested under a dynamic default profile", async () => {
     // The outer cache takes the inner one's short `expire`, so it is a dynamic
     // hole too.
