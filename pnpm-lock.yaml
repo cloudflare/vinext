@@ -1515,6 +1515,8 @@ importers:
 
   tests/fixtures/app-cache-components-static: {}
 
+  tests/fixtures/app-cache-stages: {}
+
   tests/fixtures/app-cjs-esmodule-default: {}
 
   tests/fixtures/app-cjs-mjs-pages: {}
