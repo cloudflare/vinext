@@ -1,0 +1,7 @@
+/* 'some-lib' is aliased to `false` in next.config.mjs. A stylesheet's import
+   of it resolves to an empty stylesheet. */
+@import "some-lib";
+
+.alias-css-marker {
+  color: rebeccapurple;
+}

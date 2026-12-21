@@ -1,23 +1,42 @@
+import { fileURLToPath } from "node:url";
 import MagicString from "magic-string";
+import { toSlash } from "pathslash";
 import type { Plugin } from "vite";
 import { escapeRegExp } from "../utils/regex.js";
-import { parseModuleRecord, scriptParserLanguage, type ScriptParserLanguage } from "./ast-utils.js";
+import {
+  parseModuleRecord,
+  scriptParserLanguage,
+  TRIVIA_PATTERN,
+  type ScriptParserLanguage,
+} from "./ast-utils.js";
 import { magicStringTransformResult, type MagicStringTransformResult } from "./transform-result.js";
 
 /**
- * The module a `false` entry of `turbopack.resolveAlias`,
- * `experimental.turbo.resolveAlias` or webpack `resolve.alias` resolves to.
- * Vite's string aliases also redirect subpaths, so `<id>/sub` is the same
- * module.
+ * The alias target of a `false` entry of `turbopack.resolveAlias`,
+ * `experimental.turbo.resolveAlias` or webpack `resolve.alias`: an empty
+ * stylesheet. Vite resolves a stylesheet's `@import` with only its alias and
+ * file resolvers, then reads the file, so a stylesheet imports this file.
+ * Everywhere else the plugin resolves it to `EMPTY_ALIAS_MODULE_ID`. Vite's
+ * string aliases also redirect subpaths, so `<target>/sub` is the same module.
  */
-export const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
+export const EMPTY_ALIAS_TARGET = toSlash(
+  fileURLToPath(new URL("./empty-alias-module.css", import.meta.url)),
+);
+
+/** The empty ES module a script's import of `EMPTY_ALIAS_TARGET` loads. */
+const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
 
 const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_ID)}(?:/.*)?$`);
+const EMPTY_ALIAS_TARGET_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_TARGET)}(?:/.*)?$`);
+
+const isEmptyAliasId = (id: string): boolean =>
+  EMPTY_ALIAS_MODULE_ID_RE.test(id) || EMPTY_ALIAS_TARGET_RE.test(id);
 
 /**
  * The specifier of an empty module that exports the names after the colon
- * (URI-encoded, comma-separated) as `undefined`. Rewritten named and default
- * imports of the empty module point at one of these.
+ * (each base64url-encoded, which a dev URL's decoding leaves as it is, and
+ * comma-separated) as `undefined`. Rewritten named and default imports of the
+ * empty module point at one of these.
  */
 const EMPTY_EXPORTS_SPECIFIER_PREFIX = "vinext:empty-alias-exports:";
 const EMPTY_EXPORTS_ID_PREFIX = `\0${EMPTY_EXPORTS_SPECIFIER_PREFIX}`;
@@ -75,7 +94,7 @@ export function createResolveAliasFalseWorkerPlugins(aliases: Record<string, str
 
 function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
   return Object.entries(aliases)
-    .filter(([, target]) => target === EMPTY_ALIAS_MODULE_ID)
+    .filter(([, target]) => target === EMPTY_ALIAS_TARGET)
     .map(([specifier]) => specifier);
 }
 
@@ -86,32 +105,33 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
   // re-export source with an escape (`from "some\u002dlib"`) may spell one
   // differently, so modules with one are parsed too.
   const specifierHint = new RegExp(
-    `["'\`]${specifierPattern}["'\`/]|\\bfrom\\s*["'][^"'\\r\\n]*\\\\`,
+    `["'\`]${specifierPattern}["'\`/]|\\bfrom${TRIVIA_PATTERN}*["'][^"'\\r\\n]*\\\\`,
   );
 
   return {
     name: "vinext:resolve-alias-false",
     resolveId: {
+      // Ahead of Vite's resolver, which would resolve the alias target to the
+      // stylesheet on disk.
+      order: "pre",
       filter: {
         id: {
           include: [
             EMPTY_ALIAS_MODULE_ID_RE,
+            EMPTY_ALIAS_TARGET_RE,
             new RegExp(`^${escapeRegExp(EMPTY_EXPORTS_SPECIFIER_PREFIX)}`),
             specifierRe,
           ],
         },
       },
       async handler(id, importer) {
-        if (EMPTY_ALIAS_MODULE_ID_RE.test(id)) return EMPTY_ALIAS_MODULE_ID;
+        if (isEmptyAliasId(id)) return EMPTY_ALIAS_MODULE_ID;
         if (id.startsWith(EMPTY_EXPORTS_SPECIFIER_PREFIX)) return `\0${id}`;
-        // Vite's alias plugin runs first and hands over the empty module's id,
-        // so only the dependency optimizer's plugins, which run before its
-        // alias-aware resolver, see the aliased specifier itself. Resolve it
-        // as Vite would, so an explicit user alias for it still wins, and
-        // claim it only when it reaches the empty module (the optimizer roots
-        // that id under the working directory).
+        // The aliased specifier itself reaches this hook ahead of the alias
+        // resolver. Resolve it as Vite would, so an explicit user alias for it
+        // still wins, and claim it only when it reaches the alias target.
         const resolution = await this.resolve(id, importer, { skipSelf: true });
-        if (resolution && !resolution.id.includes(EMPTY_ALIAS_MODULE_ID)) return resolution;
+        if (resolution && !isEmptyAliasId(resolution.id)) return resolution;
         return EMPTY_ALIAS_MODULE_ID;
       },
     },
@@ -138,9 +158,9 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
         const isEmptyAliasModule = (specifier: string): Promise<boolean> => {
           let result = resolved.get(specifier);
           if (!result) {
-            // `this.resolve` skips the calling plugin by default. The dependency
-            // optimizer's own resolver then returns the id rooted at the
-            // working directory, so let this plugin answer with its own id.
+            // `this.resolve` skips the calling plugin by default, and the alias
+            // target would then resolve to the stylesheet on disk, so let this
+            // plugin answer with its own id.
             result = this.resolve(specifier, id, { skipSelf: false }).then(
               (resolution) => resolution?.id === EMPTY_ALIAS_MODULE_ID,
             );
@@ -161,7 +181,7 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
 
 /** The code of the module that exports `encodedNames` as `undefined`. */
 function emptyExportsModule(encodedNames: string): string {
-  const names = encodedNames.split(",").map((name) => decodeURIComponent(name));
+  const names = encodedNames.split(",").map((name) => Buffer.from(name, "base64url").toString());
   const locals = names.map((_, index) => `_${index}`);
   return `var ${locals.join(", ")};export { ${names
     .map((name, index) => `${locals[index]} as ${moduleExportNameSource(name)}`)
@@ -172,7 +192,7 @@ function emptyExportsModule(encodedNames: string): string {
 function emptyExportsSpecifier(names: Iterable<string>): string {
   const sorted = [...new Set(names)].sort();
   return JSON.stringify(
-    `${EMPTY_EXPORTS_SPECIFIER_PREFIX}${sorted.map((name) => encodeURIComponent(name)).join(",")}`,
+    `${EMPTY_EXPORTS_SPECIFIER_PREFIX}${sorted.map((name) => Buffer.from(name).toString("base64url")).join(",")}`,
   );
 }
 
@@ -182,11 +202,11 @@ function emptyExportsSpecifier(names: Iterable<string>): string {
  * `undefined`. Returns `null` when nothing changes.
  *
  * `import d, { a as b } from "x"` becomes
- * `import d, { a as b } from "vinext:empty-alias-exports:a,default"`, and
- * `import d, * as ns from "x"` becomes
- * `import * as ns from "x";import d from "vinext:empty-alias-exports:default"`.
+ * `import d, { a as b } from "vinext:empty-alias-exports:YQ,ZGVmYXVsdA"`
+ * (`a` and `default`), and `import d, * as ns from "x"` becomes
+ * `import * as ns from "x";import d from "vinext:empty-alias-exports:ZGVmYXVsdA"`.
  * `export { a as b } from "x"` becomes
- * `export { a as b } from "vinext:empty-alias-exports:a"`. Import attributes
+ * `export { a as b } from "vinext:empty-alias-exports:YQ"`. Import attributes
  * stay where they were.
  */
 async function rewriteEmptyAliasImports(

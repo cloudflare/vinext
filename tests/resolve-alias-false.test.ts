@@ -10,9 +10,10 @@
 // - `/api/reexport`: re-exports, including a local export of an import;
 // - `/api/hoisting` and `/api/cycle`: reads before the importing module's body
 //   runs, above the import declarations and from a module cycle;
-// - `/api/escaped`: an escaped specifier;
+// - `/api/escaped`: an escaped specifier, also after a comment;
 // - `/client`: the same imports in a client component, a dependency
 //   pre-bundled for the browser and a worker;
+// - `app/alias.css`: a stylesheet's `@import` of the aliased module;
 // - `lib/assignment.js`: assignments to the imported bindings;
 // - `overridden-lib`: a `false` alias a user Vite alias overrides.
 
@@ -176,17 +177,34 @@ describe("resolve-alias-false (dev)", () => {
           /^import \* as namespaceImport from "[^"]*vinext:empty-alias-module";/,
         ),
         expect.stringMatching(
-          /^import \{ someExport as namedImport \} from "[^"]*vinext:empty-alias-exports:someExport";/,
+          /^import \{ someExport as namedImport \} from "[^"]*vinext:empty-alias-exports:[\w,-]+";/,
         ),
         expect.stringMatching(
-          /^import defaultImport from "[^"]*vinext:empty-alias-exports:default";/,
+          /^import defaultImport from "[^"]*vinext:empty-alias-exports:[\w,-]+";/,
+        ),
+        expect.stringMatching(
+          /^import \{ "a%b" as percentImport \} from "[^"]*vinext:empty-alias-exports:[\w,-]+";/,
         ),
       ]);
-      for (const line of emptyModuleImports) {
+      // Each module exports exactly the imported name, through the dev
+      // server's URL decoding too.
+      const exportedNames = ["someExport", "default", '"a%b"'];
+      for (const [index, line] of emptyModuleImports.slice(1).entries()) {
         const url = /from "([^"]+)"/.exec(line)?.[1] ?? "";
         const res = await fetch(`${baseUrl}${url}`);
-        expect(res.status, url).toBe(200);
+        const code = await res.text();
+        expect(res.status, code.slice(0, 500)).toBe(200);
+        expect(code).toMatch(new RegExp(`export \\{ _0 as ${exportedNames[index]} \\}`));
       }
+    });
+  });
+
+  describe("stylesheets", () => {
+    it("resolves a CSS @import of the aliased module to an empty stylesheet", async () => {
+      const result = await server.environments.client.transformRequest("/app/alias.css");
+      const code = result?.code ?? "";
+      expect(code).toContain(".alias-css-marker");
+      expect(code).not.toContain("@import");
     });
   });
 
@@ -311,6 +329,18 @@ describe("resolve-alias-false (production)", () => {
   it("server-renders the empty module's values in a client component", async () => {
     expect(await getClientValues(baseUrl)).toEqual(CLIENT_VALUES);
     expect(await getClientValues(baseUrl, "dependency-values")).toEqual(CLIENT_VALUES);
+  });
+
+  it("bundles a stylesheet that imports the aliased module", async () => {
+    const clientDir = path.join(outDir ?? "", "client");
+    const stylesheets = (await fs.readdir(clientDir, { recursive: true })).filter((file) =>
+      file.endsWith(".css"),
+    );
+    const css = (
+      await Promise.all(stylesheets.map((file) => fs.readFile(path.join(clientDir, file), "utf8")))
+    ).join("\n");
+    expect(css).toContain(".alias-css-marker");
+    expect(css).not.toContain("@import");
   });
 
   it("bundles a worker that imports the aliased module", async () => {

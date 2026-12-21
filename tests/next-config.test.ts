@@ -15,7 +15,7 @@ import {
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
-import { EMPTY_ALIAS_MODULE_ID } from "../packages/vinext/src/plugins/resolve-alias-false.js";
+import { EMPTY_ALIAS_TARGET } from "../packages/vinext/src/plugins/resolve-alias-false.js";
 import {
   PHASE_PRODUCTION_BUILD,
   PHASE_DEVELOPMENT_SERVER,
@@ -1946,8 +1946,8 @@ module.exports = function withManifest(config = {}) {
     const rawConfig = await loadNextConfig(tmpDir);
     const config = await resolveNextConfig(rawConfig, tmpDir);
 
-    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_MODULE_ID);
-    expect(config.aliases["legacy-lib"]).toBe(EMPTY_ALIAS_MODULE_ID);
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    expect(config.aliases["legacy-lib"]).toBe(EMPTY_ALIAS_TARGET);
     expect(config.aliases["other-lib"]).toBe(canonical(tmpDir, "other.ts"));
   });
 
@@ -1968,7 +1968,7 @@ module.exports = function withManifest(config = {}) {
     const rawConfig = await loadNextConfig(tmpDir);
     const config = await resolveNextConfig(rawConfig, tmpDir);
 
-    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_MODULE_ID);
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
   });
 
   it("does not attribute turbopack aliases to webpack support warnings", async () => {

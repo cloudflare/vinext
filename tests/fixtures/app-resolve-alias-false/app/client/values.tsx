@@ -6,6 +6,8 @@ import { useEffect } from "react";
 import * as namespaceImport from "some-lib";
 import { someExport as namedImport } from "some-lib";
 import defaultImport from "some-lib";
+// An export name that is a string, with a `%` in it.
+import { "a%b" as percentImport } from "some-lib";
 import { dependencyValues } from "optional-dep-user";
 import { dependencyOverriddenValue } from "override-dep-user";
 
@@ -24,7 +26,7 @@ export function ClientValues() {
       <pre id="client-values">
         {JSON.stringify({
           namespaceImport,
-          namedImportIsUndefined: namedImport === undefined,
+          namedImportIsUndefined: namedImport === undefined && percentImport === undefined,
           defaultImportIsUndefined: defaultImport === undefined,
         })}
       </pre>

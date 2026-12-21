@@ -119,6 +119,11 @@ export default defineConfig({
         to: "dist/shims",
         flatten: true,
       },
+      {
+        from: "src/plugins/empty-alias-module.css",
+        to: "dist/plugins",
+        flatten: true,
+      },
     ],
     fixedExtension: false,
     format: "esm",
