@@ -897,14 +897,16 @@ function withImageSourceCacheControl(
  * reads the body once, within `images.maximumResponseBody`, and passes it
  * through, typed by its bytes, with the checks and headers a Worker without an
  * optimizer applies. Like Next.js' sendEtagResponse, a request whose
- * If-None-Match holds the image's ETag gets a 304. Anything else it answers
- * goes to `sendError`.
+ * If-None-Match holds the image's ETag gets a 304. `requestHeaders` are the
+ * image request's headers after middleware's overrides, which Next.js' image
+ * handler reads. Anything else it answers goes to `sendError`.
  */
 async function serveRouteImageSource(
   req: IncomingMessage,
   res: ServerResponse,
   sourceResponse: Response,
   imageRequestUrl: URL,
+  requestHeaders: Headers,
   allowedWidths: number[],
   imageConfig: ImageConfig | undefined,
   signal: AbortSignal,
@@ -915,8 +917,8 @@ async function serveRouteImageSource(
   // Worker without an optimizer sends.
   const conditionalHeaders = new Headers();
   for (const name of ["cache-control", "if-modified-since", "if-none-match"]) {
-    const value = readNodeHeader(req.headers[name]);
-    if (value !== undefined) conditionalHeaders.set(name, value);
+    const value = requestHeaders.get(name);
+    if (value !== null) conditionalHeaders.set(name, value);
   }
   // The client's disconnect cancels the source while it is read.
   const response = await handleImageOptimization(
@@ -941,10 +943,6 @@ async function serveRouteImageSource(
     return;
   }
   await sendWebResponse(response, req, res, false);
-}
-
-function readNodeHeader(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value.join(", ") : value;
 }
 
 /**
@@ -2326,6 +2324,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           res,
           sourceResponse,
           new URL(`${IMAGE_OPTIMIZATION_PATH}${signal.search}`, request.url),
+          // Middleware's request header overrides, as the Worker host applies them.
+          signal.requestHeaders ?? request.headers,
           appImageAllowedWidths,
           imageConfig,
           request.signal,
