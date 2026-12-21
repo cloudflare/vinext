@@ -97,8 +97,19 @@ describe.each(FIXTURES)("%s", (_name, fixtureName) => {
   }, 120_000);
 });
 
+describe("Invalid Global CSS imported with a query", () => {
+  it("should fail to build", async () => {
+    const { error, output } = await buildFixture("pages-invalid-global-css-query");
+
+    expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
+    expect(output).toContain("Import path: ../styles/global.scss");
+    expect(output).toMatch(/Please move all first-party global CSS imports.*?pages(\/|\\)_app/);
+    expect(output).toMatch(/Location:.*pages[\\/]index\.js/);
+  }, 120_000);
+});
+
 describe("Pages Router global CSS imports that Next.js accepts", () => {
-  it("builds global CSS from pages/_app, from node_modules, and @imported by a CSS Module", async () => {
+  it("builds global CSS from pages/_app, from node_modules, @imported by a CSS Module, and ?inline", async () => {
     // Built in place: the fixture's own node_modules holds the stylesheet
     // package, and output and caches go to a temporary directory.
     const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-valid-global-css-"));

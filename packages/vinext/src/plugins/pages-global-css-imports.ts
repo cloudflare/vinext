@@ -2,10 +2,16 @@ import path from "pathslash";
 import type { Plugin } from "vite";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
 
-// Specifiers that may name a global stylesheet. `.module.*` files are CSS
-// Modules and are checked in the handler; specifiers with a query (`?raw`,
-// `?url`, `?inline`) don't add a global stylesheet and are left alone.
-const STYLESHEET_SPECIFIER_RE = /\.(?:css|scss|sass)$/i;
+// Specifiers that may name a global stylesheet, with or without a query: Vite
+// compiles `global.css?theme=dark` as CSS like `global.css`. `.module.*` files
+// are CSS Modules and are checked in the handler.
+const STYLESHEET_SPECIFIER_RE = /\.(?:css|scss|sass)(?:$|[?#])/i;
+const STYLESHEET_PATH_RE = /\.(?:css|scss|sass)$/i;
+// Vite query modes that turn a stylesheet import into something other than a
+// stylesheet added to the page (a string, a URL, a worker), so the import adds
+// no global CSS. The same set as NON_INJECTING_STYLESHEET_QUERY_RE in
+// server/pages-dev-stylesheets.ts.
+const NON_STYLESHEET_QUERY_RE = /[?&](?:raw|url|worker|sharedworker|inline|direct)\b/;
 const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/i;
 const MDX_RE = /\.mdx(?:[?#].*)?$/i;
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
@@ -65,7 +71,8 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
       async handler(source, importer, resolveOptions) {
         if (!importer) return null;
         if (this.environment.config.consumer !== "client") return null;
-        if (CSS_MODULE_RE.test(source) || source.startsWith("data:")) return null;
+        if (source.startsWith("data:") || NON_STYLESHEET_QUERY_RE.test(source)) return null;
+        if (CSS_MODULE_RE.test(stripQuery(source))) return null;
         // Stylesheets may import other stylesheets (`@import`, `composes`):
         // only script modules are checked, like Turbopack's CSS-parent rule.
         if (!SCRIPT_MODULE_ID_RE.test(importer) && !MDX_RE.test(importer)) return null;
@@ -77,9 +84,10 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         });
         if (!resolved || resolved.external) return resolved;
 
+        if (NON_STYLESHEET_QUERY_RE.test(resolved.id)) return resolved;
         const resolvedPath = stripQuery(resolved.id);
         if (!path.isAbsolute(resolvedPath)) return resolved;
-        if (CSS_MODULE_RE.test(resolvedPath) || !STYLESHEET_SPECIFIER_RE.test(resolvedPath)) {
+        if (CSS_MODULE_RE.test(resolvedPath) || !STYLESHEET_PATH_RE.test(resolvedPath)) {
           return resolved;
         }
 
