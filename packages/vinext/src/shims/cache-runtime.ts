@@ -283,10 +283,12 @@ export class UseCacheTimeoutError extends Error {
   }
 }
 
+// The define holds the resolved config value as a string, which may be
+// `"Infinity"`: like Next.js, any configured number is used as is.
 function readSecondsDefine(value: string | undefined): number | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === "") return undefined;
   const seconds = Number(value);
-  return value !== "" && Number.isFinite(seconds) ? seconds : undefined;
+  return Number.isNaN(seconds) ? undefined : seconds;
 }
 
 function getStaticPageGenerationTimeoutSeconds(): number {
@@ -343,6 +345,21 @@ function startsInDevDynamicStage(): boolean {
   );
 }
 
+/**
+ * Whether a dev request's `"use cache"` call started in the Dynamic stage.
+ * Like Next.js's `stageAtReadStart`, it is taken when the call starts, before
+ * the key and lookup work the fill waits on: an `io()` that resolves while
+ * that work runs doesn't exempt the fill.
+ */
+const devReadStartedInDynamicStageStorage = getOrCreateAls<boolean>(
+  "vinext.cacheRuntime.devReadStartedInDynamicStage",
+);
+
+function runWithDevReadStartStage<T>(fn: () => T): T {
+  if (!isDevelopment() || workUnitAsyncStorage.getStore()?.type !== "request") return fn();
+  return devReadStartedInDynamicStageStorage.run(startsInDevDynamicStage(), fn);
+}
+
 type UseCacheFillTimeout = {
   promise: Promise<never>;
   clear: () => void;
@@ -380,7 +397,10 @@ function startUseCacheFillTimeout(
       break;
     }
     case "request": {
-      if (!isDevelopment() || startsInDevDynamicStage()) return undefined;
+      if (!isDevelopment()) return undefined;
+      if (devReadStartedInDynamicStageStorage.getStore() ?? startsInDevDynamicStage()) {
+        return undefined;
+      }
       kind = "request";
       route = typeof workUnit.route === "function" ? workUnit.route() : workUnit.route;
       const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
@@ -2022,13 +2042,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       return generation;
     };
-    return trackPprFallbackShellCacheTask(() => {
-      const lookup = lookupAndFill();
-      // A failed function has already failed the fill (only the first
-      // settlement counts); any other failure lets joiners run their own lookup.
-      lookup.catch(() => registeredFillLeader?.settle(null));
-      return lookup;
-    }, cacheVariant);
+    return runWithDevReadStartStage(() =>
+      trackPprFallbackShellCacheTask(() => {
+        const lookup = lookupAndFill();
+        // A failed function has already failed the fill (only the first
+        // settlement counts); any other failure lets joiners run their own lookup.
+        lookup.catch(() => registeredFillLeader?.settle(null));
+        return lookup;
+      }, cacheVariant),
+    );
   };
 
   const cachedFn = memoizeInCacheScope((...args: TArgs) => invoke(args));

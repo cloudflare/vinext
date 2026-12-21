@@ -86,6 +86,11 @@ describe("use-cache-hanging (dev, useCacheTimeout: 2)", () => {
     expect(body).toContain('<p id="cached">cached</p>');
     expect(body).not.toContain(TIMEOUT_MESSAGE);
   }, 60_000);
+
+  it("errors a fill that starts before an unawaited io() resolves", async () => {
+    const body = await fetchPage("/io-unawaited");
+    expect(body).toContain(`Error: <!-- -->${expectedTimeoutErrorMessage("/io-unawaited")}`);
+  }, 60_000);
 });
 
 async function buildFixture(
@@ -117,14 +122,16 @@ async function buildFixture(
 
 describe("use-cache-hanging (build)", () => {
   it("fails the build with a timeout error when a fill hangs during prerendering", async () => {
-    // `/io` is a dev-only case: vinext's prerender doesn't settle a render
-    // suspended on `io()` yet, whether or not it fills a cache.
+    // `/io` and `/io-unawaited` are dev-only cases: vinext's prerender doesn't
+    // settle a render suspended on `io()` yet, whether or not it fills a cache.
     const { failed, output } = await buildFixture(
       FIXTURE_DIR,
       "vinext-use-cache-hanging-",
       (src) => !src.includes(`${path.sep}app${path.sep}io`),
     );
     expect(failed, "the build should fail").toBe(true);
+    // A build that logs the error and then hangs until it is killed fails too.
+    expect(output).not.toContain("[build killed: hung]");
     expect(output).toContain(expectedTimeoutErrorMessage("/static"));
     expect(output).toContain("Prerender failed");
     // The runtime and dynamic pages are dynamic holes the prerender never fills.

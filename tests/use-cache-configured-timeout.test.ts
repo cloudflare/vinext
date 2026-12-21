@@ -100,6 +100,8 @@ describe("use-cache-configured-timeout (build)", () => {
       removeIsolatedFixtureSync(root);
     }
     expect(failed, "the build should fail").toBe(true);
+    // A build that logs the errors and then hangs until it is killed fails too.
+    expect(output).not.toContain("[build killed: hung]");
     expect(output).toContain(expectedTimeoutErrorMessage("/below-dev-timeout"));
     expect(output).toContain(expectedTimeoutErrorMessage("/above-dev-timeout"));
   }, 150_000);

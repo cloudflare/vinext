@@ -865,6 +865,10 @@ const DEFAULT_EXPIRE_TIME = 31_536_000;
 const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
 
+function isConfiguredNumber(value: unknown): value is number {
+  return typeof value === "number" && !Number.isNaN(value);
+}
+
 /**
  * Resolve `staticPageGenerationTimeout` and `experimental.useCacheTimeout`,
  * in seconds. Like Next.js (server/config.ts), an unset `useCacheTimeout`
@@ -874,17 +878,15 @@ function resolveUseCacheTimeouts(
   staticPageGenerationTimeoutConfig: unknown,
   useCacheTimeoutConfig: unknown,
 ): { staticPageGenerationTimeout: number; useCacheTimeout: number } {
-  const staticPageGenerationTimeout =
-    typeof staticPageGenerationTimeoutConfig === "number" &&
-    Number.isFinite(staticPageGenerationTimeoutConfig)
-      ? staticPageGenerationTimeoutConfig
-      : DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
-  // Like Next.js, a configured number is kept as is, even zero or negative:
-  // its config schema only warns about those.
-  const useCacheTimeout =
-    typeof useCacheTimeoutConfig === "number" && Number.isFinite(useCacheTimeoutConfig)
-      ? useCacheTimeoutConfig
-      : staticPageGenerationTimeout * 0.9;
+  // Like Next.js, a configured number is kept as is, even zero, negative or
+  // `Infinity`: its config schema (`z.number()`) only warns about those, and
+  // rejects only NaN.
+  const staticPageGenerationTimeout = isConfiguredNumber(staticPageGenerationTimeoutConfig)
+    ? staticPageGenerationTimeoutConfig
+    : DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
+  const useCacheTimeout = isConfiguredNumber(useCacheTimeoutConfig)
+    ? useCacheTimeoutConfig
+    : staticPageGenerationTimeout * 0.9;
   return { staticPageGenerationTimeout, useCacheTimeout };
 }
 

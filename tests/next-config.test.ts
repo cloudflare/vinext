@@ -3042,6 +3042,26 @@ describe("resolveNextConfig use cache timeouts", () => {
     expect(negative.staticPageGenerationTimeout).toBe(10);
     expect(negative.useCacheTimeout).toBe(-1);
   });
+
+  // `z.number()` and `z.number().positive()` accept `Infinity`.
+  it("keeps Infinity as is", async () => {
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: Infinity });
+    expect(derived.staticPageGenerationTimeout).toBe(Infinity);
+    expect(derived.useCacheTimeout).toBe(Infinity);
+
+    const explicit = await resolveNextConfig({ experimental: { useCacheTimeout: Infinity } });
+    expect(explicit.staticPageGenerationTimeout).toBe(60);
+    expect(explicit.useCacheTimeout).toBe(Infinity);
+  });
+
+  it("falls back to the defaults for NaN, which Next.js's schema rejects", async () => {
+    const resolved = await resolveNextConfig({
+      staticPageGenerationTimeout: NaN,
+      experimental: { useCacheTimeout: NaN },
+    });
+    expect(resolved.staticPageGenerationTimeout).toBe(60);
+    expect(resolved.useCacheTimeout).toBe(54);
+  });
 });
 
 describe("resolveNextConfig reactMaxHeadersLength", () => {
