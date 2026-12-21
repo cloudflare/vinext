@@ -1,7 +1,12 @@
 import path from "pathslash";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import { importExportWithCommonJsFallback } from "../utils/commonjs-loader.js";
+import { pathToFileURL } from "node:url";
+import {
+  importExportWithCommonJsFallback,
+  loadCommonJsModule,
+  shouldRetryAsCommonJs,
+} from "../utils/commonjs-loader.js";
 
 async function loadPluginExport(resolvedPath: string): Promise<unknown> {
   return importExportWithCommonJsFallback(resolvedPath);
@@ -31,27 +36,41 @@ export const POSTCSS_CONFIG_FILES = [
 ];
 
 /**
+ * A PostCSS config in the shape Vite takes inline as `css.postcss`: the
+ * plugins, plus any process options (`parser`, `syntax`, `map`, ...).
+ */
+export type PostcssConfigOverride = { plugins: unknown[]; [option: string]: unknown };
+
+/**
  * Module-level cache for resolvePostcssStringPlugins — avoids re-scanning per Vite environment.
  * Stores the Promise itself so concurrent calls (RSC/SSR/Client config() hooks firing in
  * parallel) all await the same in-flight scan rather than each starting their own.
  */
-export const postcssCache = new Map<string, Promise<{ plugins: unknown[] } | undefined>>();
+export const postcssCache = new Map<string, Promise<PostcssConfigOverride | undefined>>();
 
 /**
- * Resolve PostCSS string plugin names in a project's PostCSS config.
+ * Resolve a project's PostCSS config for Vite when Vite can't load it itself.
  *
- * Next.js (via postcss-load-config) resolves string plugin names in the
- * object form `{ plugins: { "pkg-name": opts } }` but NOT in the array form
- * `{ plugins: ["pkg-name"] }`. Since many Next.js projects use the array
- * form (particularly with Tailwind CSS v4), we detect this case and resolve
- * the string names to actual plugin functions so Vite can use them.
+ * Two cases need this:
  *
- * Returns the resolved PostCSS config object to inject into Vite's
- * `css.postcss`, or `undefined` if no resolution is needed.
+ * - String plugin names in the array form. Next.js (via postcss-load-config)
+ *   resolves string plugin names in the object form
+ *   `{ plugins: { "pkg-name": opts } }` but NOT in the array form
+ *   `{ plugins: ["pkg-name"] }`. Since many Next.js projects use the array
+ *   form (particularly with Tailwind CSS v4), we resolve the string names to
+ *   actual plugin functions so Vite can use them.
+ * - CommonJS that `"type": "module"` (as `vinext init` sets it) makes Node
+ *   load as ESM: a CommonJS `postcss.config.js`, or a `postcss.config.cjs`
+ *   that `require()`s a local CommonJS `.js` file. Vite's postcss-load-config
+ *   loads the file with Node's native loader and fails, so vinext loads it
+ *   with its CommonJS fallback and hands Vite the whole loaded config.
+ *
+ * Returns the PostCSS config object to inject into Vite's `css.postcss`, or
+ * `undefined` if Vite can load the config file itself.
  */
 export function resolvePostcssStringPlugins(
   projectRoot: string,
-): Promise<{ plugins: unknown[] } | undefined> {
+): Promise<PostcssConfigOverride | undefined> {
   if (postcssCache.has(projectRoot)) return postcssCache.get(projectRoot)!;
 
   const promise = resolvePostcssStringPluginsUncached(projectRoot);
@@ -61,7 +80,7 @@ export function resolvePostcssStringPlugins(
 
 async function resolvePostcssStringPluginsUncached(
   projectRoot: string,
-): Promise<{ plugins: unknown[] } | undefined> {
+): Promise<PostcssConfigOverride | undefined> {
   // Find the PostCSS config file
   let configPath: string | null = null;
   for (const name of POSTCSS_CONFIG_FILES) {
@@ -78,6 +97,7 @@ async function resolvePostcssStringPluginsUncached(
   // Load the config file
   // oxlint-disable-next-line typescript/no-explicit-any
   let config: any;
+  let loadedAsCommonJs = false;
   try {
     if (
       configPath.endsWith(".json") ||
@@ -95,47 +115,44 @@ async function resolvePostcssStringPluginsUncached(
         return undefined;
       }
     }
-    config = await importExportWithCommonJsFallback(configPath);
+    try {
+      const mod = await import(pathToFileURL(configPath).href);
+      config = mod.default ?? mod;
+    } catch (error) {
+      // A `.cjs` config is CommonJS itself, but a local `.js` file it
+      // `require()`s is loaded as ESM under `"type": "module"`. The error
+      // comes from that nested file, so retry any `.cjs` failure: the
+      // CommonJS loader only changes how misclassified `.js` files load.
+      if (!configPath.endsWith(".cjs") && !shouldRetryAsCommonJs(error, configPath)) throw error;
+      config = loadCommonJsModule(configPath);
+      loadedAsCommonJs = true;
+    }
   } catch {
     // If we can't load the config, let Vite/postcss-load-config handle it
     return undefined;
   }
 
+  if (loadedAsCommonJs) {
+    // Vite's postcss-load-config would load the file natively and fail the
+    // same way, so give Vite the whole config.
+    try {
+      return await processPostcssConfig(config, configPath, projectRoot);
+    } catch {
+      // A plugin, parser or syntax failed to resolve or load. Let Vite's
+      // postcss-load-config report it rather than abort the config hook.
+      return undefined;
+    }
+  }
+
   // Only process array-form plugins that contain string entries
   // (either bare strings or tuple form ["plugin-name", { options }])
-  if (!config || !Array.isArray(config.plugins)) {
-    return undefined;
-  }
-  const hasStringPlugins = config.plugins.some(
-    (p: unknown) => typeof p === "string" || (Array.isArray(p) && typeof p[0] === "string"),
-  );
-  if (!hasStringPlugins) {
+  if (!config || !Array.isArray(config.plugins) || !hasStringPlugins(config.plugins)) {
     return undefined;
   }
 
   // Resolve string plugin names to actual plugin functions
-  const req = createRequire(path.join(projectRoot, "package.json"));
   try {
-    const resolved = await Promise.all(
-      config.plugins.filter(Boolean).map(async (plugin: unknown) => {
-        if (typeof plugin === "string") {
-          const resolved = req.resolve(plugin);
-          const fn = await loadPluginExport(resolved);
-          // If the export is a function, call it to get the plugin instance
-          return typeof fn === "function" ? fn() : fn;
-        }
-        // Array tuple form: ["plugin-name", { options }]
-        if (Array.isArray(plugin) && typeof plugin[0] === "string") {
-          const [name, options] = plugin;
-          const resolved = req.resolve(name);
-          const fn = await loadPluginExport(resolved);
-          return typeof fn === "function" ? fn(options) : fn;
-        }
-        // Already a function or plugin object — pass through
-        return plugin;
-      }),
-    );
-    return { plugins: resolved };
+    return { plugins: await resolveArrayPlugins(config.plugins, projectRoot) };
   } catch {
     // A plugin name failed to resolve or load (e.g. it isn't installed at
     // `projectRoot`, or resolves differently than postcss-load-config would).
@@ -151,4 +168,86 @@ async function resolvePostcssStringPluginsUncached(
     // re-surfaces it with a clearer message than this opaque build abort.
     return undefined;
   }
+}
+
+function hasStringPlugins(plugins: unknown[]): boolean {
+  return plugins.some(
+    (p: unknown) => typeof p === "string" || (Array.isArray(p) && typeof p[0] === "string"),
+  );
+}
+
+/** Resolve string entries of an array-form `plugins` list to plugin instances. */
+async function resolveArrayPlugins(plugins: unknown[], projectRoot: string): Promise<unknown[]> {
+  const req = createRequire(path.join(projectRoot, "package.json"));
+  return Promise.all(
+    plugins.filter(Boolean).map(async (plugin: unknown) => {
+      if (typeof plugin === "string") {
+        const resolved = req.resolve(plugin);
+        const fn = await loadPluginExport(resolved);
+        // If the export is a function, call it to get the plugin instance
+        return typeof fn === "function" ? fn() : fn;
+      }
+      // Array tuple form: ["plugin-name", { options }]
+      if (Array.isArray(plugin) && typeof plugin[0] === "string") {
+        const [name, options] = plugin;
+        const resolved = req.resolve(name);
+        const fn = await loadPluginExport(resolved);
+        return typeof fn === "function" ? fn(options) : fn;
+      }
+      // Already a function or plugin object — pass through
+      return plugin;
+    }),
+  );
+}
+
+/**
+ * Turn a loaded config module into Vite's inline `css.postcss` shape, as
+ * postcss-load-config 6 (`processResult`, `options`, `plugins`) does when Vite
+ * loads the file itself: a function config is called with the context Vite
+ * passes, an object config gets that context merged in, string `parser`,
+ * `syntax` and `stringifier` options and object-form plugin names load
+ * relative to the config file. Array-form string plugins resolve as
+ * `resolveArrayPlugins` does for configs Vite loads.
+ */
+async function processPostcssConfig(
+  loaded: unknown,
+  configPath: string,
+  projectRoot: string,
+): Promise<PostcssConfigOverride> {
+  // Vite calls postcss-load-config with an empty context.
+  const ctx = { cwd: process.cwd(), env: process.env.NODE_ENV };
+  // oxlint-disable-next-line typescript/no-explicit-any
+  const mod = loaded as any;
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let config: any = (mod && mod.__esModule ? mod.default : mod) || {};
+  config = typeof config === "function" ? config(ctx) : { ...config, ...ctx };
+  if (!config.plugins) config.plugins = [];
+
+  const requireFromConfig = createRequire(configPath);
+  // oxlint-disable-next-line typescript/no-explicit-any
+  const req = (name: string): Promise<any> => loadPluginExport(requireFromConfig.resolve(name));
+
+  const { plugins, ...options } = config;
+  for (const key of ["parser", "syntax", "stringifier"]) {
+    if (options[key] && typeof options[key] === "string") options[key] = await req(options[key]);
+  }
+
+  let resolvedPlugins: unknown[];
+  if (Array.isArray(plugins)) {
+    resolvedPlugins = await resolveArrayPlugins(plugins, projectRoot);
+  } else {
+    resolvedPlugins = await Promise.all(
+      Object.entries(plugins)
+        .filter(([, pluginOptions]) => pluginOptions !== false)
+        .map(async ([name, pluginOptions]) => {
+          const plugin = await req(name);
+          return pluginOptions === null ||
+            pluginOptions === undefined ||
+            Object.keys(pluginOptions).length === 0
+            ? plugin
+            : plugin(pluginOptions);
+        }),
+    );
+  }
+  return { ...options, plugins: resolvedPlugins };
 }

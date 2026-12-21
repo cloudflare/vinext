@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import path from "node:path";
 import os from "node:os";
-import { testCacheDir } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture, testCacheDir } from "./helpers.js";
 
 describe("resolvePostcssStringPlugins", () => {
   let resolvePostcssStringPlugins: (typeof import("../packages/vinext/src/plugins/postcss.js"))["resolvePostcssStringPlugins"];
@@ -468,4 +468,60 @@ console.log(styles.main, other.other);`,
       await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }, 30000);
+});
+
+// ---------------------------------------------------------------------------
+// `vinext init` adds "type": "module" and renames postcss.config.js to
+// postcss.config.cjs. A config that require()s a local CommonJS .js plugin
+// must still load, as it does in Next.js:
+// test/e2e/app-dir/turbopack-postcss-multiple-configs
+// ---------------------------------------------------------------------------
+
+describe("PostCSS config requiring a local CommonJS plugin under type: module", () => {
+  const FIXTURE = path.resolve(import.meta.dirname, "./fixtures/postcss-cjs-local-plugin");
+  let tmpDir: string;
+  let server: import("vite").ViteDevServer;
+
+  beforeAll(async () => {
+    const { createServer } = await import("vite");
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    tmpDir = await createIsolatedFixture(FIXTURE, "vinext-postcss-cjs-local-");
+    server = await createServer({
+      root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
+      configFile: false,
+      logLevel: "silent",
+      server: { port: 0, ws: false },
+      plugins: [vinext({ appDir: tmpDir })],
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (tmpDir) await removeIsolatedFixture(tmpDir);
+  });
+
+  it("loads the config and applies the plugin's transform to CSS", async () => {
+    const result = await server.environments.client.transformRequest("/app/page.module.css?direct");
+    expect(result?.code).toContain("color: green");
+    expect(result?.code).not.toContain("color: red");
+  }, 60_000);
+
+  it("hands the loaded plugin to Vite as css.postcss", () => {
+    const postcssConfig = server.config.css?.postcss as { plugins: unknown[] };
+    expect(postcssConfig.plugins).toHaveLength(1);
+    expect(postcssConfig.plugins[0]).toHaveProperty("postcss", true);
+  });
+
+  it("calls a function config with the context and loads object-form plugins by path", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const result = await resolvePostcssStringPlugins(path.join(FIXTURE, "function-config"));
+    expect(result).toEqual({
+      map: { inline: false },
+      env: process.env.NODE_ENV,
+      plugins: [expect.any(Function)],
+    });
+    expect(result!.plugins[0]).toHaveProperty("postcss", true);
+  });
 });

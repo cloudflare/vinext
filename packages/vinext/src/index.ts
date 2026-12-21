@@ -4638,7 +4638,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // `plugins: ["@tailwindcss/postcss"]` which postcss-load-config
         // doesn't resolve (only object-form keys are resolved). We detect
         // this and resolve the strings to actual plugin functions, then
-        // inject via css.postcss so Vite uses the resolved plugins.
+        // inject via css.postcss so Vite uses the resolved plugins. The same
+        // goes for configs only vinext's CommonJS fallback can load (a
+        // CommonJS file that "type": "module" makes Node load as ESM).
         // Only do this if the user hasn't already set css.postcss inline.
         // oxlint-disable-next-line typescript/no-explicit-any
         let postcssOverride: { plugins: any[] } | undefined;
