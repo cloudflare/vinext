@@ -365,13 +365,11 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     // handles the request again, and resolve-routes.ts skips every route it
     // already invoked (`invokedOutputs`), so the next matching route answers.
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
-    const result = trieMatchRaw(
-      routeTrie,
-      rawParts,
+    const isExcluded =
       excludedPatterns !== undefined && excludedPatterns.size > 0
-        ? (route) => excludedPatterns.has(route.pattern)
-        : undefined,
-    );
+        ? (route: Route) => excludedPatterns.has(route.pattern)
+        : undefined;
+    const result = trieMatchRaw(routeTrie, rawParts, isExcluded);
     if (result) normalizeMatchedParamsForRoute(result);
     return result;
   }
