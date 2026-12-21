@@ -145,6 +145,13 @@ export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 
 /**
+ * Set by the App Router handler on a build prerender's response when one of
+ * its `after()` tasks failed, with the error's message, URI-encoded. The build
+ * fails the route, as Next.js' export does when `executeAfter()` rejects.
+ */
+export const VINEXT_PRERENDER_AFTER_ERROR_HEADER = "x-vinext-prerender-after-error";
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.

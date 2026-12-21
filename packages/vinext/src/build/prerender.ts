@@ -58,6 +58,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -2055,6 +2056,11 @@ export async function prerenderApp({
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
+          const afterError = readPrerenderAfterErrorHeader(response.headers);
+          if (afterError !== null) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "error", error: afterError, fatal: true };
+          }
           if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await response.body?.cancel();
             return {
@@ -2151,6 +2157,7 @@ export async function prerenderApp({
           headersContextFromRequest(htmlRequest),
           async () => {
             const response = await rscHandler(htmlRequest);
+            const afterError = readPrerenderAfterErrorHeader(response.headers);
             const cacheControl = response.headers.get("cache-control") ?? "";
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
@@ -2162,9 +2169,10 @@ export async function prerenderApp({
               mode === "export" ? null : readPrerenderSpecialErrorHeader(response.headers);
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
-            if (!ok || cacheControl.includes("no-store")) {
+            if (afterError !== null || !ok || cacheControl.includes("no-store")) {
               await response.body?.cancel();
               return {
+                afterError,
                 cacheControl,
                 linkHeader,
                 html: null,
@@ -2184,6 +2192,7 @@ export async function prerenderApp({
             // process-local value to drain/fallback when no header exists.
             const processCacheLife = _consumeRequestScopedCacheLife();
             return {
+              afterError: null,
               cacheControl,
               linkHeader,
               html,
@@ -2198,6 +2207,16 @@ export async function prerenderApp({
           },
         );
         const htmlCacheControl = htmlRender.cacheControl;
+        // Like Next.js' export (export/routes/app-page.ts), a failed after()
+        // task fails the page, speculative or not.
+        if (htmlRender.afterError !== null) {
+          return {
+            route: routePattern,
+            status: "error",
+            error: htmlRender.afterError,
+            fatal: true,
+          };
+        }
         if (!htmlRender.ok) {
           if (isSpeculative && !htmlRender.fatal) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
@@ -2498,6 +2517,22 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
       : cacheLife;
   } catch {
     return null;
+  }
+}
+
+/**
+ * The error the route's `after()` work failed with, as the prerender
+ * response's VINEXT_PRERENDER_AFTER_ERROR_HEADER reports it
+ * (server/prerender-after-work.ts), or null.
+ */
+function readPrerenderAfterErrorHeader(headers: Headers): string | null {
+  const value = headers.get(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
+  if (value === null) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // Not encoded by the prerender server: report the value as it came.
+    return value;
   }
 }
 

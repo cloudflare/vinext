@@ -1,10 +1,6 @@
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { runWithGenerateStaticParamsRootParams } from "vinext/shims/root-params";
-import {
-  closeAfterResponse,
-  runWithUnifiedStateMutation,
-  type UnifiedRequestContext,
-} from "vinext/shims/unified-request-context";
+import { runWithOwnAfterWork } from "./after-task-runner.js";
 import { resolveAppRouteHandlerFetchCacheMode } from "./app-segment-config.js";
 import { buildAppStaticParamsTags } from "./implicit-tags.js";
 import { patternToNextRoute } from "../routing/route-pattern.js";
@@ -29,58 +25,16 @@ export function runStaticParamsGeneration<T>(
   rootParamsRoutePattern: string = pattern,
 ): Promise<T> {
   // Like Next.js' AfterRunner, the generator's after() work finishes before
-  // its params are used, and a failed task fails the generation.
-  const afterPromises: Promise<unknown>[] = [];
-  let afterTaskError: { error: unknown } | null = null;
-  let generatorContext: UnifiedRequestContext | undefined;
-  const generate = async () => {
-    let result: T;
-    try {
-      // Next.js' generate-static-params work unit, where io() resolves and
-      // a root param getter fails: these generators have no parent params.
-      result = await workUnitAsyncStorage.run({ type: "generate-static-params" }, () =>
-        runWithGenerateStaticParamsRootParams(
-          patternToNextRoute(rootParamsRoutePattern),
-          {},
-          [],
-          fn,
-        ),
-      );
-    } catch (error) {
-      // Next.js never runs a failed generator's after() callbacks, also those
-      // its after() promises register later. Drop them, so the request's
-      // waitUntil doesn't wait on them.
-      if (generatorContext) {
-        generatorContext.afterContext.cancelled = true;
-        generatorContext.afterContext.callbacks.length = 0;
-        void closeAfterResponse(generatorContext);
-      }
-      throw error;
-    }
-    if (generatorContext) {
-      await closeAfterResponse(generatorContext);
-      while (afterPromises.length > 0) {
-        await Promise.all(afterPromises.splice(0));
-        await closeAfterResponse(generatorContext);
-      }
-    }
-    if (afterTaskError) throw afterTaskError.error;
-    return result;
-  };
-  return runWithUnifiedStateMutation((ctx) => {
-    generatorContext = ctx;
-    ctx.afterContext = {
-      callbacks: [],
-      responseClosed: false,
-      pendingCallbacks: 0,
-      pendingPromises: 0,
-      completion: null,
-      resolveCompletion: null,
-      waitUntil: (promise) => afterPromises.push(promise),
-      onTaskError: (error) => {
-        afterTaskError ??= { error };
-      },
-    };
+  // its params are used, a failed task fails the generation, and a failed
+  // generator's after() callbacks never run, so the request's waitUntil
+  // doesn't wait on them.
+  const generate = () =>
+    // Next.js' generate-static-params work unit, where io() resolves and
+    // a root param getter fails: these generators have no parent params.
+    workUnitAsyncStorage.run({ type: "generate-static-params" }, () =>
+      runWithGenerateStaticParamsRootParams(patternToNextRoute(rootParamsRoutePattern), {}, [], fn),
+    );
+  return runWithOwnAfterWork((ctx) => {
     ctx.rootParams = {};
     ctx.currentRequestTags = [];
     // Next.js' implicit tags name the route handler, not the request's pathname.

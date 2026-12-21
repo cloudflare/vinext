@@ -3921,6 +3921,11 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     const headersContext = headersContextFromRequest(request, {
       draftModeSecret: options.draftModeSecret,
     });
+    // The build waits for its prerender's after() work, as Next.js' export does.
+    const buildPrerenderAfterWork =
+      executionContext?.isBuildPrerender === true
+        ? await import("./prerender-after-work.js")
+        : null;
     const requestContext = createRequestContext({
       headersContext,
       executionContext,
@@ -3934,6 +3939,8 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
       unstableCacheRevalidation: "background",
     });
+    const buildPrerenderAfterTasks =
+      buildPrerenderAfterWork?.installAfterTaskRunner(requestContext) ?? null;
     let interceptionResponseUncacheable = false;
 
     const responsePromise = runWithRequestContext(requestContext, () =>
@@ -4020,6 +4027,12 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       throw error;
     }
     const closedResponse = closeAfterResponseWithBody(response, requestContext);
+    if (buildPrerenderAfterWork && buildPrerenderAfterTasks) {
+      return buildPrerenderAfterWork.finishBuildPrerenderResponse(
+        closedResponse,
+        buildPrerenderAfterTasks,
+      );
+    }
     // A forwarded action's streamed redirect is read back through this wrapper.
     return isStreamedActionRedirectResponse(response)
       ? markStreamedActionRedirectResponse(closedResponse)
