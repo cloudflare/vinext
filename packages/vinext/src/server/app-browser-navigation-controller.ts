@@ -1308,18 +1308,29 @@ export function createAppBrowserNavigationController(
         const approvedRevalidationCommit = latestApproval.approvedCommit;
         // The entry records the slots the action's render makes visible, as a
         // navigation commit does, so a later traversal refetches each from the
-        // URL it now shows.
+        // URL it now shows. Like a navigation's history write, that runs when
+        // React starts committing this render: a render that suspends or is
+        // superseded never shows, so it never describes the entry.
         const approvedVisibleState = applyApprovedVisibleCommit(
           getBrowserRouterState(),
           approvedRevalidationCommit,
         );
+        pendingNavigationPrePaintEffects.set(approvedVisibleState.renderId, {
+          writeHistory: () => {
+            syncHistoryStatePreviousNextUrl(
+              approvedRevalidationCommit.previousNextUrl,
+              approvedRevalidationCommit.action.bfcacheIds,
+              approvedVisibleState,
+            );
+          },
+          publish: () => {},
+        });
         startTransition(() => {
           dispatchVisibleCommit(approvedRevalidationCommit);
         });
         syncHistoryStatePreviousNextUrl(
           approvedRevalidationCommit.previousNextUrl,
           approvedRevalidationCommit.action.bfcacheIds,
-          approvedVisibleState,
         );
       } else {
         notifyDiscardedServerActionRevalidation(lifecycleOptions);

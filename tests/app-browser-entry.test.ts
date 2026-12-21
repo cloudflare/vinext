@@ -5337,9 +5337,17 @@ describe("app browser navigation controller", () => {
       expect(stateRef.current.routeId).toBe("route:/photos/42");
       expect(stateRef.current.previousNextUrl).toBeNull();
       expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledTimes(1);
-      // The entry also records the slots the action's render made visible, as
-      // a navigation commit does.
       expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledWith(
+        null,
+        stateRef.current.bfcacheIds,
+      );
+
+      // The entry also records the slots the action's render made visible, as
+      // a navigation commit does, once React commits that render.
+      controller.beginNavigationRenderCommit(stateRef.current.renderId);
+      controller.commitNavigationRender(stateRef.current.renderId);
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledTimes(2);
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenLastCalledWith(
         null,
         stateRef.current.bfcacheIds,
         expect.objectContaining({
@@ -5347,6 +5355,53 @@ describe("app browser navigation controller", () => {
           slotBindings: stateRef.current.slotBindings,
         }),
       );
+    } finally {
+      detach();
+    }
+  });
+
+  it("records only the slots of a same-URL server action render that commits", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const syncHistoryStatePreviousNextUrl = vi.fn();
+    const { controller, detach, stateRef } = createControllerHarness(initialState, {
+      syncHistoryStatePreviousNextUrl,
+    });
+    stubWindow("https://example.com/settings");
+    const commitAction = async (routeId: string) => {
+      await controller.commitSameUrlNavigatePayload(
+        Promise.resolve(
+          createResolvedElements(routeId, "/", null, {
+            [`page:${routeId.slice("route:".length)}`]: React.createElement("main", null, routeId),
+          }),
+        ),
+        stateRef.current.navigationSnapshot,
+        { data: routeId, ok: true },
+      );
+      return stateRef.current;
+    };
+    const recordedVisibleStates = () =>
+      syncHistoryStatePreviousNextUrl.mock.calls
+        .map((call: unknown[]) => call[2])
+        .filter((visibleState: unknown) => visibleState !== undefined);
+
+    try {
+      // React never commits the first action's render: it suspends, then the
+      // second action's render supersedes it.
+      const interrupted = await commitAction("route:/settings/interrupted");
+      expect(recordedVisibleStates()).toEqual([]);
+
+      const committed = await commitAction("route:/settings/committed");
+      expect(committed.renderId).toBeGreaterThan(interrupted.renderId);
+      controller.beginNavigationRenderCommit(committed.renderId);
+      controller.commitNavigationRender(committed.renderId);
+
+      expect(recordedVisibleStates()).toEqual([
+        expect.objectContaining({ renderId: committed.renderId, routeId: committed.routeId }),
+      ]);
     } finally {
       detach();
     }
