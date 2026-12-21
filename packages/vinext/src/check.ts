@@ -1646,7 +1646,7 @@ export function checkConventions(root: string): CheckItem[] {
       name: `Babel config (${path.basename(babelConfigFile)})`,
       status: "unsupported",
       detail:
-        "the Next.js Babel loader does not support .mjs config files; rename it to .babelrc.js, babel.config.js or a JSON config, or set experimental.turbopackUseBuiltinBabel: false to ignore it",
+        "the Next.js Babel loader does not support .mjs config files; move it to a JSON config (.babelrc or babel.config.json), or rewrite it as CommonJS (module.exports) in .babelrc.cjs or babel.config.cjs, or set experimental.turbopackUseBuiltinBabel: false to ignore it",
     });
   } else if (babelConfigFile) {
     items.push({

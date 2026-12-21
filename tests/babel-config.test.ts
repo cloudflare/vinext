@@ -780,6 +780,14 @@ describe("project Babel config", () => {
         detail: expect.stringContaining("experimental.turbopackUseBuiltinBabel: false"),
       }),
     );
+    // An ESM config renamed to .js is read as `{ default }` in a
+    // "type": "module" package, so the advice names .cjs and JSON instead.
+    const item = checkConventions(MJS_FIXTURE).find(
+      (entry) => entry.name === "Babel config (babel.config.mjs)",
+    );
+    expect(item?.detail).toContain("babel.config.cjs");
+    expect(item?.detail).toContain("babel.config.json");
+    expect(item?.detail).not.toMatch(/(?:\.babelrc|babel\.config)\.js\b/);
   });
 
   it("stops dev and build with Next's loader error for an .mjs config", () => {
