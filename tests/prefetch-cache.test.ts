@@ -608,6 +608,45 @@ describe("prefetch cache eviction", () => {
     expect([...navigation.getPrefetchCache().values()]).not.toContain(sourceHead);
   });
 
+  it("findPrefetchedHead prefers the requested URL's fresh head over an older one for its rewrite destination", async () => {
+    // As the navigation payload lookup does, the requested URL comes before the
+    // destinations a rewrite maps it onto, whatever their cache order: the two
+    // heads can differ (middleware can set a header generateMetadata() reads).
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("head", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+    for (const fullHref of ["/destination", "/source"]) {
+      await navigation.prefetchAppRouteHead({
+        fetchHead: (rscUrl, headers) => fetch(rscUrl, { headers }),
+        fullHref,
+        interceptionContext: null,
+        mountedSlotsHeader: null,
+        shellHeaders: new Headers(),
+      });
+    }
+    const [destinationHead, sourceHead] = [...navigation.getPrefetchCache().values()].filter(
+      (entry) => entry.prefetchKind === "head",
+    );
+    await Promise.all([destinationHead.pending, sourceHead.pending]);
+
+    const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
+    const destinationRscUrl = await createRscRequestUrl("/destination", new Headers());
+    expect(navigation.findPrefetchedHead(sourceRscUrl, null, null, [destinationRscUrl])).toBe(
+      sourceHead,
+    );
+    expect(navigation.findPrefetchedHead(destinationRscUrl, null, null, [sourceRscUrl])).toBe(
+      destinationHead,
+    );
+  });
+
   it("a head prefetch whose stale-entry lookup refreshes the router registers nothing", async () => {
     // Dropping a stale head runs its onInvalidate callbacks synchronously. A
     // callback that refreshes the router voids the cache generation, so the

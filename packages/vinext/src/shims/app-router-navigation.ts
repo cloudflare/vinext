@@ -1615,31 +1615,46 @@ function findPrefetchedHeadMatch(
   mountedSlotsHeader: string | null,
   additionalRscUrls: readonly string[] = [],
 ): { cacheKey: string; entry: PrefetchCacheEntry } | null {
-  const normalizedTargets = new Set(
-    [rscUrl, ...additionalRscUrls]
-      .map((lookupRscUrl) => normalizeRscCacheLookupUrl(lookupRscUrl))
-      .filter((lookupRscUrl): lookupRscUrl is string => lookupRscUrl !== null),
-  );
-  if (normalizedTargets.size === 0) return null;
+  // The requested URL comes first, then the destinations a rewrite maps it
+  // onto, as in `findPrefetchCacheEntryForNavigation`: a fresh head for an
+  // earlier target wins over one for a later target, whatever their cache
+  // order. Their responses can differ (middleware may set a pathname-dependent
+  // request header that generateMetadata() reads).
+  const targetPriority = new Map<string, number>();
+  for (const lookupRscUrl of [rscUrl, ...additionalRscUrls]) {
+    const normalized = normalizeRscCacheLookupUrl(lookupRscUrl);
+    if (normalized !== null && !targetPriority.has(normalized)) {
+      targetPriority.set(normalized, targetPriority.size);
+    }
+  }
+  if (targetPriority.size === 0) return null;
   const cache = getPrefetchCache();
+  let best: { cacheKey: string; entry: PrefetchCacheEntry; priority: number } | null = null;
   for (const [cacheKey, entry] of cache) {
     if (entry.prefetchKind !== "head") continue;
     const source = AppElementsWire.decodeCacheKey(cacheKey);
     if (source.interceptionContext !== interceptionContext) continue;
     const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
-    if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
+    const priority = normalizedSource === null ? undefined : targetPriority.get(normalizedSource);
+    if (priority === undefined) continue;
     if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
     if (
       entry.pending !== undefined ||
       (entry.snapshot !== undefined && resolvePrefetchCacheEntryExpiresAt(entry) > Date.now())
     ) {
-      // A reused head is recently used, for the byte budget's LRU eviction.
-      touchPrefetchCacheEntry(cache, cacheKey, entry);
-      return { cacheKey, entry };
+      if (best === null || priority < best.priority) best = { cacheKey, entry, priority };
+      if (priority === 0) break;
+      continue;
     }
-    // A stale source head can sit before a fresh one for the rewritten
-    // destination, which the navigation also accepts.
+    // A stale head can sit before a fresh one for another target, which the
+    // navigation also accepts.
     deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, entry, true);
+  }
+  // A stale head's onInvalidate callback may have cleared the cache meanwhile.
+  if (best !== null && cache.get(best.cacheKey) === best.entry) {
+    // A reused head is recently used, for the byte budget's LRU eviction.
+    touchPrefetchCacheEntry(cache, best.cacheKey, best.entry);
+    return { cacheKey: best.cacheKey, entry: best.entry };
   }
   return null;
 }
