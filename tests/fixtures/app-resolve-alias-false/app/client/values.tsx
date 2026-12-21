@@ -7,6 +7,7 @@ import * as namespaceImport from "some-lib";
 import { someExport as namedImport } from "some-lib";
 import defaultImport from "some-lib";
 import { dependencyValues } from "optional-dep-user";
+import { dependencyOverriddenValue } from "override-dep-user";
 
 export function ClientValues() {
   useEffect(() => {
@@ -28,6 +29,7 @@ export function ClientValues() {
         })}
       </pre>
       <pre id="dependency-values">{JSON.stringify(dependencyValues)}</pre>
+      <pre id="override-values">{JSON.stringify({ value: dependencyOverriddenValue })}</pre>
       <pre id="worker-values" />
     </>
   );

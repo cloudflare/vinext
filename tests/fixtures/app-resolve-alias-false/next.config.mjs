@@ -3,6 +3,8 @@
 // Alias a non-existent module to `false` to resolve it as an empty module.
 const aliases = {
   "some-lib": false,
+  // Also aliased by a user Vite `resolve.alias` in one test, which wins.
+  "overridden-lib": false,
 };
 
 export default {

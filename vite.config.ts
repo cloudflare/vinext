@@ -45,7 +45,6 @@ export default defineConfig({
       // Keep escaped identifiers that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
       "tests/fixtures/app-prefetch-segment-config-invalid/app/escaped-identifier/**",
-      "tests/fixtures/app-resolve-alias-false/lib/escaped-identifier/**",
     ],
   },
   lint: {

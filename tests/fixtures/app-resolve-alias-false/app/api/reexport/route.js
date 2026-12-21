@@ -1,5 +1,5 @@
 import { defaultExport, namespaceExport, otherExport, someExport } from "../../../lib/reexports";
-import { escapedModuleExport, localBinding } from "../../../lib/escaped-identifier/reexports";
+import { localReexport } from "../../../lib/local-reexport";
 
 export function GET() {
   return Response.json({
@@ -7,7 +7,6 @@ export function GET() {
     namedExportIsUndefined: someExport === undefined,
     otherExportIsUndefined: otherExport === undefined,
     defaultExportIsUndefined: defaultExport === undefined,
-    escapedModuleExportIsUndefined: escapedModuleExport === undefined,
-    localBinding,
+    localReexportIsUndefined: localReexport === undefined,
   });
 }

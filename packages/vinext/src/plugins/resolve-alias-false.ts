@@ -1,13 +1,7 @@
 import MagicString from "magic-string";
-import type { ESTree, Plugin } from "vite";
+import type { Plugin } from "vite";
 import { escapeRegExp } from "../utils/regex.js";
-import {
-  forEachAstChild,
-  parseModuleRecord,
-  parseProgram,
-  scriptParserLanguage,
-  type ScriptParserLanguage,
-} from "./ast-utils.js";
+import { parseModuleRecord, scriptParserLanguage, type ScriptParserLanguage } from "./ast-utils.js";
 import { magicStringTransformResult, type MagicStringTransformResult } from "./transform-result.js";
 
 /**
@@ -21,6 +15,14 @@ export const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
 const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_ID)}(?:/.*)?$`);
 
 /**
+ * The specifier of an empty module that exports the names after the colon
+ * (URI-encoded, comma-separated) as `undefined`. Rewritten named and default
+ * imports of the empty module point at one of these.
+ */
+const EMPTY_EXPORTS_SPECIFIER_PREFIX = "vinext:empty-alias-exports:";
+const EMPTY_EXPORTS_ID_PREFIX = `\0${EMPTY_EXPORTS_SPECIFIER_PREFIX}`;
+
+/**
  * Resolves imports of a module aliased to `false` to an empty module, as
  * Turbopack resolves `ImportMapping::Empty` to `ResolveResultItem::Empty`:
  * a namespace import and dynamic `import()` give `{}`, `require()` gives `{}`,
@@ -28,9 +30,13 @@ const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_
  *
  * The module is an ES module without exports. Rolldown rejects named and
  * default imports of an export it lacks (`MISSING_EXPORT`), and so does the
- * browser in dev, so modules that import the aliased specifier get those
- * bindings as `undefined` constants instead. Namespace imports, `export *`,
- * dynamic `import()` and `require()` need no rewrite.
+ * browser in dev, so a module's named and default imports of it, and its
+ * `export { … } from` re-exports, are pointed at a module that exports exactly
+ * those names as `var`s left `undefined`. A `var` export is initialized when
+ * modules are linked, so it reads as `undefined` before any module body runs,
+ * module cycles included, and the importer's binding stays a read-only import.
+ * Namespace imports, `export *`, dynamic `import()` and `require()` keep the
+ * empty module itself.
  *
  * Apps without a `false` alias don't get the plugin in any environment.
  */
@@ -75,6 +81,7 @@ function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
 
 function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
   const specifierPattern = `(?:${specifiers.map(escapeRegExp).join("|")})`;
+  const specifierRe = new RegExp(`^${specifierPattern}(?:/.*)?$`);
   // A quoted aliased specifier, or one of its subpaths. A static import or
   // re-export source with an escape (`from "some\u002dlib"`) may spell one
   // differently, so modules with one are parsed too.
@@ -85,19 +92,43 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
   return {
     name: "vinext:resolve-alias-false",
     resolveId: {
-      // Vite's alias plugin runs first and hands over the empty module's id.
-      // The dependency optimizer's plugins see the aliased specifier itself.
       filter: {
-        id: { include: [EMPTY_ALIAS_MODULE_ID_RE, new RegExp(`^${specifierPattern}(?:/.*)?$`)] },
+        id: {
+          include: [
+            EMPTY_ALIAS_MODULE_ID_RE,
+            new RegExp(`^${escapeRegExp(EMPTY_EXPORTS_SPECIFIER_PREFIX)}`),
+            specifierRe,
+          ],
+        },
       },
-      handler() {
+      async handler(id, importer) {
+        if (EMPTY_ALIAS_MODULE_ID_RE.test(id)) return EMPTY_ALIAS_MODULE_ID;
+        if (id.startsWith(EMPTY_EXPORTS_SPECIFIER_PREFIX)) return `\0${id}`;
+        // Vite's alias plugin runs first and hands over the empty module's id,
+        // so only the dependency optimizer's plugins, which run before its
+        // alias-aware resolver, see the aliased specifier itself. Resolve it
+        // as Vite would, so an explicit user alias for it still wins, and
+        // claim it only when it reaches the empty module (the optimizer roots
+        // that id under the working directory).
+        const resolution = await this.resolve(id, importer, { skipSelf: true });
+        if (resolution && !resolution.id.includes(EMPTY_ALIAS_MODULE_ID)) return resolution;
         return EMPTY_ALIAS_MODULE_ID;
       },
     },
     load: {
-      filter: { id: EMPTY_ALIAS_MODULE_ID_RE },
-      handler() {
-        return { code: "export {};", moduleSideEffects: false };
+      filter: {
+        id: {
+          include: [
+            EMPTY_ALIAS_MODULE_ID_RE,
+            new RegExp(`^${escapeRegExp(EMPTY_EXPORTS_ID_PREFIX)}`),
+          ],
+        },
+      },
+      handler(id) {
+        const code = id.startsWith(EMPTY_EXPORTS_ID_PREFIX)
+          ? emptyExportsModule(id.slice(EMPTY_EXPORTS_ID_PREFIX.length))
+          : "export {};";
+        return { code, moduleSideEffects: false };
       },
     },
     transform: {
@@ -128,18 +159,35 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
   };
 }
 
+/** The code of the module that exports `encodedNames` as `undefined`. */
+function emptyExportsModule(encodedNames: string): string {
+  const names = encodedNames.split(",").map((name) => decodeURIComponent(name));
+  const locals = names.map((_, index) => `_${index}`);
+  return `var ${locals.join(", ")};export { ${names
+    .map((name, index) => `${locals[index]} as ${moduleExportNameSource(name)}`)
+    .join(", ")} };`;
+}
+
+/** The specifier of the module that exports `names` as `undefined`. */
+function emptyExportsSpecifier(names: Iterable<string>): string {
+  const sorted = [...new Set(names)].sort();
+  return JSON.stringify(
+    `${EMPTY_EXPORTS_SPECIFIER_PREFIX}${sorted.map((name) => encodeURIComponent(name)).join(",")}`,
+  );
+}
+
 /**
- * Replaces the named and default bindings that static imports and re-exports
- * take from the empty alias module with `undefined` constants. Returns `null`
- * when nothing changes.
+ * Points the named and default imports and the `export { … } from` re-exports
+ * of the empty alias module at a module that exports those names as
+ * `undefined`. Returns `null` when nothing changes.
  *
- * `import d, { a as b } from "x"` becomes `import "x";`, and
- * `import d, * as ns from "x"` becomes `import * as ns from "x";`, with
- * `const d = void 0, b = void 0;` at the start of the module body.
- * `export { a as b, default as c } from "x"` becomes
- * `export { _e as b, _e as c };`, with one `const _e = void 0;` there too. The
- * import that stays keeps the module in the graph, and import attributes stay
- * where they were.
+ * `import d, { a as b } from "x"` becomes
+ * `import d, { a as b } from "vinext:empty-alias-exports:a,default"`, and
+ * `import d, * as ns from "x"` becomes
+ * `import * as ns from "x";import d from "vinext:empty-alias-exports:default"`.
+ * `export { a as b } from "x"` becomes
+ * `export { a as b } from "vinext:empty-alias-exports:a"`. Import attributes
+ * stay where they were.
  */
 async function rewriteEmptyAliasImports(
   code: string,
@@ -157,8 +205,8 @@ async function rewriteEmptyAliasImports(
       (specifier) => request.value === specifier || request.value.startsWith(`${specifier}/`),
     );
 
-  const importRewrites: { start: number; requestStart: number; replacement: string }[] = [];
-  const undefinedBindings: string[] = [];
+  let output: MagicString | null = null;
+
   for (const statement of record.staticImports) {
     const request = statement.moduleRequest;
     const entries = statement.entries.filter((entry) => !entry.isType);
@@ -166,84 +214,58 @@ async function rewriteEmptyAliasImports(
     if (bindings.length === 0 || !mayBeAliased(request)) continue;
     if (!(await isEmptyAliasModule(request.value))) continue;
 
+    const names = bindings.map((entry) =>
+      entry.importName.kind === "Default" ? "default" : (entry.importName.name ?? ""),
+    );
+    const defaultBinding = bindings.find((entry) => entry.importName.kind === "Default");
+    const namedBindings = bindings.filter((entry) => entry.importName.kind === "Name");
+    const clause = [
+      ...(defaultBinding ? [defaultBinding.localName.value] : []),
+      ...(namedBindings.length > 0
+        ? [
+            `{ ${namedBindings
+              .map(
+                (entry) =>
+                  `${moduleExportNameSource(entry.importName.name ?? "")} as ${entry.localName.value}`,
+              )
+              .join(", ")} }`,
+          ]
+        : []),
+    ].join(", ");
     const namespace = entries.find((entry) => entry.importName.kind === "NamespaceObject");
-    importRewrites.push({
-      start: statement.start,
-      requestStart: request.start,
-      replacement: namespace ? `import * as ${namespace.localName.value} from ` : "import ",
-    });
-    undefinedBindings.push(...bindings.map((entry) => entry.localName.value));
+    output ??= new MagicString(code);
+    output.overwrite(
+      statement.start,
+      request.end,
+      `${
+        namespace
+          ? `import * as ${namespace.localName.value} from ${code.slice(request.start, request.end)};`
+          : ""
+      }import ${clause} from ${emptyExportsSpecifier(names)}`,
+    );
   }
 
-  const reexports: { start: number; end: number; exportNames: string[] }[] = [];
   for (const statement of record.staticExports) {
+    // OXC also records `export { x }` of an imported `x` here, on the span of
+    // the import statement, which the loop above handles.
+    if (!code.startsWith("export", statement.start)) continue;
     const entries = statement.entries.filter((entry) => !entry.isType);
     const request = entries[0]?.moduleRequest;
     if (!request || !entries.every((entry) => entry.importName.kind === "Name")) continue;
     if (!mayBeAliased(request) || !(await isEmptyAliasModule(request.value))) continue;
-    reexports.push({
-      start: statement.start,
-      end: statement.end,
-      exportNames: entries.map((entry) => entry.exportName.name ?? ""),
-    });
+
+    output ??= new MagicString(code);
+    output.overwrite(
+      request.start,
+      request.end,
+      emptyExportsSpecifier(entries.map((entry) => entry.importName.name ?? "")),
+    );
   }
 
-  if (importRewrites.length === 0 && reexports.length === 0) return null;
-
-  // The module parsed for its record, so it parses again.
-  const program = parseProgram(code, { lang });
-  const output = new MagicString(code);
-
-  for (const { start, requestStart, replacement } of importRewrites) {
-    output.overwrite(start, requestStart, replacement);
-  }
-
-  if (reexports.length > 0) {
-    // One binding for every re-export, named unlike any identifier in the
-    // module, as parsed (escapes cooked) or as written.
-    const identifiers = collectIdentifierNames(program);
-    let binding = "__vinext_empty_alias_export";
-    while (identifiers.has(binding) || code.includes(binding)) binding = `_${binding}`;
-    undefinedBindings.push(binding);
-    for (const { start, end, exportNames } of reexports) {
-      output.overwrite(
-        start,
-        end,
-        `export { ${exportNames.map((name) => `${binding} as ${exportNameSource(name)}`).join(", ")} };`,
-      );
-    }
-  }
-
-  // Imported bindings are initialized before the module body runs, wherever
-  // the import is, so the constants come first in the body, after its
-  // directives. `const` keeps them read-only: assigning to one throws.
-  const declaration = `const ${undefinedBindings.map((name) => `${name} = void 0`).join(", ")};`;
-  let lastDirective: ESTree.Node | undefined;
-  for (const statement of program.body) {
-    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") break;
-    lastDirective = statement;
-  }
-  if (lastDirective) {
-    output.appendLeft(lastDirective.end, `;${declaration}`);
-  } else {
-    output.appendLeft(program.body[0]?.start ?? 0, declaration);
-  }
-
-  return magicStringTransformResult(output, { hires: true });
+  return output ? magicStringTransformResult(output, { hires: true }) : null;
 }
 
-/** Every identifier name in `program`, with escapes cooked. */
-function collectIdentifierNames(program: ESTree.Program): Set<string> {
-  const names = new Set<string>();
-  const visit = (node: ESTree.Node): void => {
-    if (node.type === "Identifier") names.add(node.name);
-    forEachAstChild(node, visit);
-  };
-  visit(program);
-  return names;
-}
-
-/** An export name as source: an identifier, or a string literal otherwise. */
-function exportNameSource(name: string): string {
+/** A module export name as source: an identifier, or a string literal otherwise. */
+function moduleExportNameSource(name: string): string {
   return /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(name) ? name : JSON.stringify(name);
 }

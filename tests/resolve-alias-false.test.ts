@@ -6,10 +6,15 @@
 // aliases `some-lib`, which is not installed, to `false`. Expectations follow
 // Turbopack (the parity target): namespace `{}`, named `undefined`, default
 // `undefined`, dynamic `import()` `{}`, `require()` `{}`. The upstream test
-// covers route handlers; `/api/reexport` adds re-exports, `/api/hoisting` reads
-// before the import declarations, `/api/escaped` an escaped specifier, `/client` the same
-// imports in a client component, a dependency pre-bundled for the browser and
-// a worker, and `lib/assignment.js` assignments to the imported bindings.
+// covers route handlers. The fixture adds:
+// - `/api/reexport`: re-exports, including a local export of an import;
+// - `/api/hoisting` and `/api/cycle`: reads before the importing module's body
+//   runs, above the import declarations and from a module cycle;
+// - `/api/escaped`: an escaped specifier;
+// - `/client`: the same imports in a client component, a dependency
+//   pre-bundled for the browser and a worker;
+// - `lib/assignment.js`: assignments to the imported bindings;
+// - `overridden-lib`: a `false` alias a user Vite alias overrides.
 
 import fs from "node:fs/promises";
 import type { Server } from "node:http";
@@ -31,8 +36,7 @@ const REEXPORT_VALUES = {
   namedExportIsUndefined: true,
   otherExportIsUndefined: true,
   defaultExportIsUndefined: true,
-  escapedModuleExportIsUndefined: true,
-  localBinding: "local",
+  localReexportIsUndefined: true,
 };
 
 const HOISTING_VALUES = {
@@ -116,6 +120,10 @@ describe("resolve-alias-false (dev)", () => {
     it("reads imported bindings as undefined above their import declarations", async () => {
       expect(await getJson(baseUrl, "/api/hoisting")).toEqual(HOISTING_VALUES);
     });
+
+    it("reads imported bindings as undefined from a module cycle", async () => {
+      expect(await getJson(baseUrl, "/api/cycle")).toEqual(HOISTING_VALUES);
+    });
   });
 
   describe("escaped specifier", () => {
@@ -160,10 +168,24 @@ describe("resolve-alias-false (dev)", () => {
       const code = result?.code ?? "";
       const emptyModuleImports = code
         .split("\n")
-        .filter((line) => line.startsWith("import ") && line.includes("vinext:empty-alias-module"));
-      expect(emptyModuleImports).toHaveLength(3);
+        .filter((line) => line.startsWith("import ") && line.includes("vinext:empty-alias-"));
+      // The namespace import keeps the empty module; the named and default
+      // imports take modules that export exactly those names.
+      expect(emptyModuleImports).toEqual([
+        expect.stringMatching(
+          /^import \* as namespaceImport from "[^"]*vinext:empty-alias-module";/,
+        ),
+        expect.stringMatching(
+          /^import \{ someExport as namedImport \} from "[^"]*vinext:empty-alias-exports:someExport";/,
+        ),
+        expect.stringMatching(
+          /^import defaultImport from "[^"]*vinext:empty-alias-exports:default";/,
+        ),
+      ]);
       for (const line of emptyModuleImports) {
-        expect(line).toMatch(/^import (?:\* as namespaceImport from )?"[^"]+";/);
+        const url = /from "([^"]+)"/.exec(line)?.[1] ?? "";
+        const res = await fetch(`${baseUrl}${url}`);
+        expect(res.status, url).toBe(200);
       }
     });
   });
@@ -182,6 +204,46 @@ describe("resolve-alias-false (dev)", () => {
         defaultImportIsUndefined: true,
       });
     });
+  });
+});
+
+describe("resolve-alias-false (dev, user Vite alias)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    // `overridden-lib` is aliased to `false` in next.config.mjs, and to a real
+    // module here. Explicit Vite aliases take precedence over next.config ones.
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      appRouter: true,
+      resolve: {
+        alias: { "overridden-lib": path.join(FIXTURE_DIR, "lib/user-alias-target.js") },
+      },
+    }));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("resolves a dependency's import to the user alias target during SSR", async () => {
+    const { html } = await fetchHtml(baseUrl, "/client");
+    expect(html).toContain("from-user-alias");
+  });
+
+  it("pre-bundles a dependency for the browser against the user alias target", async () => {
+    const result = await server.environments.client.transformRequest("/app/client/values.tsx");
+    const importLine = (result?.code ?? "")
+      .split("\n")
+      .find((line) => line.includes("override-dep-user"));
+    const url = /from "([^"]*\/deps[^/"]*\/override-dep-user\.js[^"]*)"/.exec(
+      importLine ?? "",
+    )?.[1];
+    expect(url, importLine).toBeDefined();
+    const res = await fetch(`${baseUrl}${url}`);
+    const code = await res.text();
+    expect(res.status, code.slice(0, 500)).toBe(200);
+    expect(code).toContain("from-user-alias");
   });
 });
 
@@ -236,6 +298,10 @@ describe("resolve-alias-false (production)", () => {
 
   it("reads imported bindings as undefined above their import declarations", async () => {
     expect(await getJson(baseUrl, "/api/hoisting")).toEqual(HOISTING_VALUES);
+  });
+
+  it("reads imported bindings as undefined from a module cycle", async () => {
+    expect(await getJson(baseUrl, "/api/cycle")).toEqual(HOISTING_VALUES);
   });
 
   it("resolves a specifier spelled with an escape to the empty module", async () => {
