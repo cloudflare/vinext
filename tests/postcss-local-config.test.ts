@@ -59,7 +59,8 @@ async function startServer(fixture: string, nextConfig?: NextConfigInput) {
 
 /** The declarations of the first rule with this selector. */
 function ruleBody(css: string, selector: string): string {
-  const start = css.search(new RegExp(`${selector.replace(/[.]/g, "\\.")}\\s*\\{`));
+  const escaped = selector.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  const start = css.search(new RegExp(`${escaped}\\s*\\{`));
   expect(start, `${selector} in ${css}`).toBeGreaterThanOrEqual(0);
   return css.slice(start, css.indexOf("}", start));
 }
