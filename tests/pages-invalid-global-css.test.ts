@@ -550,17 +550,17 @@ describe("Invalid Global CSS imported from a module a page imports (dev)", () =>
     expect(result?.code).toContain("/styles/global.css");
   });
 
-  // A deleted page is no longer a route, so the imports it had no longer lead
-  // to the Pages graph, though nothing transforms it again to drop them.
-  it("drops a deleted page's imports from the Pages graph", async () => {
+  // Nothing transforms a deleted page again, so the imports it had are
+  // dropped when the watcher reports the deletion: neither its route nor a
+  // file recreated at the same path brings them back.
+  it("drops a deleted page's imports from the Pages graph, also when the page is recreated", async () => {
+    const pagePath = path.join(fixtureRoot, "pages", "index.js");
     await editPage(PAGE_WITH_THEME);
     await expect(retransform("/components/theme.js")).rejects.toThrow(
       /Location:.*components[\\/]theme\.js/,
     );
 
-    await fs.rm(path.join(fixtureRoot, "pages", "index.js"));
-
-    // The watcher invalidates the route set once it sees the deletion.
+    await fs.rm(pagePath);
     await vi.waitFor(
       async () => {
         const result = await retransform("/components/theme.js");
@@ -568,6 +568,20 @@ describe("Invalid Global CSS imported from a module a page imports (dev)", () =>
       },
       { timeout: 10_000, interval: 100 },
     );
+
+    // Recreated without the import, and not transformed yet: once the route
+    // is back (the page renders again), it is a root again.
+    await fs.writeFile(pagePath, PAGE_WITHOUT_THEME);
+    await vi.waitFor(
+      async () => {
+        const res = await fetch(`${baseUrl}/`);
+        expect(res.status).toBe(200);
+        expect(await res.text()).toContain("No theme.");
+      },
+      { timeout: 10_000, interval: 100 },
+    );
+    const result = await retransform("/components/theme.js");
+    expect(result?.code).toContain("/styles/global.css");
   });
 });
 

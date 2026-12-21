@@ -184,9 +184,14 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
   // Dev: the import edges of the Pages client graph, from each module the dev
   // hook resolved an import to, to the Pages graph modules that import it, and
   // back. An importer's edges are dropped when it is transformed again, as its
-  // imports are then resolved again.
+  // imports are then resolved again, and when its file is deleted.
   const pagesGraphImporters = new Map<string, Set<string>>();
   const pagesGraphImports = new Map<string, Set<string>>();
+  // Dev: modules known to be reachable from a Pages root. Each edge the dev
+  // hook adds comes from a reachable importer, so its target is reachable too;
+  // the set only goes stale when edges are dropped or the roots change, which
+  // clear it.
+  const reachableModules = new Set<string>();
   // Dev: the paths (as given and canonical) of the modules that start the
   // Pages client graph, for the route set they were computed from.
   let pagesRootsRoutes: readonly { filePath: string }[] | undefined;
@@ -196,6 +201,7 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
     hotAcceptImporters.clear();
     pagesGraphImporters.clear();
     pagesGraphImports.clear();
+    reachableModules.clear();
     pagesRootsRoutes = undefined;
     pagesRoots = new Set();
   }
@@ -224,19 +230,27 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         }),
       );
       pagesRootsRoutes = routes;
+      reachableModules.clear();
     }
     return pagesRoots;
   }
 
   // Whether a dev module is reachable from a Pages root through the import
-  // edges of the Pages graph as they stand.
+  // edges of the Pages graph as they stand. A module the dev hook reached
+  // through an import is answered from `reachableModules`; the walk up the
+  // importers only runs for a module outside the graph (which has none) and
+  // after an edit or a route change cleared the set.
   function isInPagesGraph(id: string, roots: Set<string>): boolean {
+    if (reachableModules.has(id)) return true;
     const visited = new Set<string>();
     const pending = [id];
     for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
       if (visited.has(current)) continue;
       visited.add(current);
-      if (roots.has(stripQuery(current))) return true;
+      if (reachableModules.has(current) || roots.has(stripQuery(current))) {
+        reachableModules.add(id);
+        return true;
+      }
       const importers = pagesGraphImporters.get(current);
       if (importers) pending.push(...importers);
     }
@@ -250,12 +264,16 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
     let imports = pagesGraphImports.get(importer);
     if (!imports) pagesGraphImports.set(importer, (imports = new Set()));
     imports.add(id);
+    // Only called for an importer of the Pages graph.
+    reachableModules.add(id);
   }
 
   function dropPagesGraphEdgesFrom(importer: string): void {
     const imports = pagesGraphImports.get(importer);
     if (!imports) return;
     pagesGraphImports.delete(importer);
+    // What only these edges reached may have left the graph.
+    reachableModules.clear();
     for (const id of imports) {
       const importers = pagesGraphImporters.get(id);
       importers?.delete(importer);
@@ -270,8 +288,23 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
       enforce: "pre",
       // Vite reuses an inline or installed plugin object across
       // `server.restart()`, so each server starts with no dev graph.
-      configureServer() {
+      configureServer(server) {
         resetDevState();
+        // A deleted module is not transformed again, so its imports would
+        // stay in the graph, and lead to it again once a file is recreated
+        // at the same path (a page, or an editor that saves by unlink and
+        // add) until that file is transformed.
+        server.watcher.on("unlink", (file) => {
+          // The file is gone, so only its directory has a canonical path.
+          const deleted = path.normalize(file);
+          const candidates = [
+            deleted,
+            path.join(options.canonicalize(path.dirname(deleted)), path.basename(deleted)),
+          ];
+          for (const importer of [...pagesGraphImports.keys()]) {
+            if (candidates.includes(stripQuery(importer))) dropPagesGraphEdgesFrom(importer);
+          }
+        });
       },
       resolveId: {
         order: "pre",
