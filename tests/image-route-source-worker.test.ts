@@ -108,7 +108,8 @@ describe("/_next/image with a route-served source on the Cloudflare Workers runt
   });
 
   // Next.js' fetchInternalImage runs the source with the image request's
-  // method, and HEAD as GET. The image endpoint never reads a POST's body.
+  // method, HEAD as GET, and without the image request's body. The fixture's
+  // HEAD and bodyless POST answer an image, and its GET does not.
   it("runs the source with the image request's method", async () => {
     const imageUrl = `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fmethod&w=64&q=75`;
     const post = await fetch(imageUrl, { method: "POST", body: "ignored" });
