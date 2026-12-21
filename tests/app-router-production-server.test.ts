@@ -2989,10 +2989,11 @@ describe("App Router Production server (startProdServer)", () => {
   });
 
   // Next.js' fetchInternalImage runs the source with the image request's
-  // method, and HEAD as GET.
+  // method, HEAD as GET, and without the image request's body. The fixture's
+  // HEAD and bodyless POST answer an image, and its GET does not.
   it("runs a Route Handler /_next/image source with the image request's method", async () => {
     const imageUrl = `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fmethod&w=64&q=75`;
-    const post = await fetch(imageUrl, { method: "POST" });
+    const post = await fetch(imageUrl, { method: "POST", body: "ignored" });
     expect(post.status).toBe(200);
     expect(post.headers.get("content-type")).toBe("image/png");
     await post.arrayBuffer();

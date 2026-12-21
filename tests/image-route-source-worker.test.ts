@@ -146,7 +146,8 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
   });
 
   // Next.js' fetchInternalImage runs the source with the image request's
-  // method, and HEAD as GET. The image endpoint never reads a POST's body.
+  // method, HEAD as GET, and without the image request's body. The fixture's
+  // HEAD and bodyless POST answer an image, and its GET does not.
   it("runs the source with the image request's method", async () => {
     const url = imageUrl(baseUrl(), "/image-route-source/method");
     await expectPng(await fetch(url, { method: "POST", body: "ignored" }));
