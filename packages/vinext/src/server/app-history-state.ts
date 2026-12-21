@@ -11,6 +11,8 @@ const VINEXT_EXTERNAL_HISTORY_STATE_KEY = "__vinext_externalHistoryState";
 const VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY = "__vinext_treeSnapshotId";
 const VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY = "__vinext_treeSnapshotClaimed";
 const VINEXT_ACTIVE_SLOT_PATHS_HISTORY_STATE_KEY = "__vinext_activeSlotPaths";
+// Written by earlier versions; read only for traversal source discovery.
+const VINEXT_LEGACY_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY = "__vinext_activeRoutePaths";
 
 type HistoryStateRecord = {
   [key: string]: unknown;
@@ -386,6 +388,32 @@ export function readHistoryStateTreeSnapshotId(state: unknown): string | null {
 
 function isTreeSnapshotId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
+}
+
+/**
+ * The URLs a traversal to an entry refetches the slots it kept from, without
+ * basePath. An entry written before history kept each slot with its URL holds
+ * only their pathnames, under `__vinext_activeRoutePaths`. History state
+ * outlives the document, so a traversal after a reload onto a newer bundle can
+ * start from such an entry: its slots are refetched at those pathnames with the
+ * traversal URL's search, as that bundle refetched them. It names no slot, so
+ * a render of one of its URLs is merged as before, unconstrained.
+ */
+export function readHistoryStateTraversalSourcePaths(
+  state: unknown,
+  traversalSearch: string,
+): readonly Pick<ActiveSlotPath, "pathAndSearch">[] | null {
+  const slotPaths = readHistoryStateActiveSlotPaths(state);
+  if (slotPaths !== null) return slotPaths;
+  const value = readHistoryStateRecord(state)?.[VINEXT_LEGACY_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY];
+  if (!Array.isArray(value)) return null;
+  const sourcePaths = new Set<string>();
+  for (const entry of value) {
+    // Those entries recorded pathnames only, on the current origin.
+    if (!isSameOriginRefreshPathAndSearch(entry) || entry.includes("?")) return null;
+    sourcePaths.add(`${entry}${traversalSearch}`);
+  }
+  return sourcePaths.size > 0 ? [...sourcePaths].map((pathAndSearch) => ({ pathAndSearch })) : null;
 }
 
 export function readHistoryStateActiveSlotPaths(state: unknown): readonly ActiveSlotPath[] | null {

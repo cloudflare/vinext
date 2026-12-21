@@ -757,7 +757,7 @@ function copyRefreshedBranchElements(
 }
 
 export function resolvePersistedSourcePageRefreshes(options: {
-  activeSlotPaths?: readonly ActiveSlotPath[];
+  activeSlotPaths?: readonly Pick<ActiveSlotPath, "pathAndSearch">[];
   basePath: string;
   refreshUrl: URL;
   state: Pick<AppRouterState, "previousNextUrl" | "slotBindings"> &

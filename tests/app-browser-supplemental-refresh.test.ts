@@ -27,6 +27,7 @@ import { holdsInterceptionSourceTree } from "../packages/vinext/src/server/app-r
 import {
   createHistoryStateWithNavigationMetadata,
   readHistoryStateActiveSlotPaths,
+  readHistoryStateTraversalSourcePaths,
   resolveActiveSlotPaths,
   type ActiveSlotPath,
 } from "../packages/vinext/src/server/app-history-state.js";
@@ -1031,6 +1032,52 @@ describe("parallel route supplemental refreshes", () => {
       intercepted: false,
       pathAndSearch: "/retained-search/one?value=first",
     });
+  });
+
+  // History state outlives the document: after a reload onto this bundle, a
+  // traversal can start from an entry an earlier bundle wrote, which kept only
+  // the pathnames of its slots. Those are still refetched, with the traversal
+  // URL's search as that bundle did, and their renders are merged unconstrained,
+  // since the entry names no slot.
+  it("refreshes the retained slots of a history entry that records only their pathnames", () => {
+    const refreshUrl = new URL("https://example.com/docs/retained-search/three?value=third");
+    const legacyState = {
+      __vinext_activeRoutePaths: ["/retained-search/three", "/retained-search/one"],
+    };
+
+    expect(readHistoryStateActiveSlotPaths(legacyState)).toBeNull();
+    expect(resolveHistoryKeptSlots(readHistoryStateActiveSlotPaths(legacyState))).toBeNull();
+    expect(
+      resolvePersistedSourcePageRefreshes({
+        activeSlotPaths: readHistoryStateTraversalSourcePaths(legacyState, refreshUrl.search) ?? [],
+        basePath: "/docs",
+        refreshUrl,
+        state: { previousNextUrl: null, slotBindings: [] },
+      }),
+    ).toEqual(["/docs/retained-search/one?value=third"]);
+
+    // An entry that names its slots is read as such, whatever else it holds.
+    const currentState = {
+      ...legacyState,
+      __vinext_activeSlotPaths: [
+        {
+          intercepted: false,
+          pathAndSearch: "/retained-search/one?value=first",
+          slotId: "slot:side:/retained-search",
+        },
+      ],
+    };
+    expect(readHistoryStateTraversalSourcePaths(currentState, refreshUrl.search)).toEqual(
+      readHistoryStateActiveSlotPaths(currentState),
+    );
+
+    // History state is page-writable: a value an earlier bundle never wrote
+    // names nothing.
+    for (const invalid of [["/one?value=a"], ["//other.example/one"], ["/one#top"], [1], []]) {
+      expect(
+        readHistoryStateTraversalSourcePaths({ __vinext_activeRoutePaths: invalid }, ""),
+      ).toBeNull();
+    }
   });
 
   // The refresh of the retained slot's URL renders that URL's own page in

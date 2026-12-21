@@ -160,6 +160,7 @@ import {
   isExternalHistoryState,
   readHistoryStateActiveSlotPaths,
   readHistoryStatePreviousNextUrl,
+  readHistoryStateTraversalSourcePaths,
   resolveActiveSlotPaths,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
@@ -2566,7 +2567,12 @@ function bootstrapHydration(
         const persistedSourcePageRefreshes = shouldSupplementVisibleBranches
           ? resolvePersistedSourcePageRefreshes({
               activeSlotPaths:
-                navigationKind === "traverse" ? (traversalActiveSlotPaths ?? []) : undefined,
+                navigationKind === "traverse"
+                  ? (readHistoryStateTraversalSourcePaths(
+                      activeTraversalIntent?.historyState,
+                      url.search,
+                    ) ?? [])
+                  : undefined,
               basePath: __basePath,
               refreshUrl: url,
               state:
