@@ -2,6 +2,9 @@
 // rewritten to a path the closed `isr-overlap/[slug]` rejects, so the
 // catch-all answers it past that rejection under the rewritten path.
 export default {
+  // `/path/` and `/path` reach a Route Handler as they are, so a cached one
+  // keeps an entry for each (isr-api-overlap).
+  skipTrailingSlashRedirect: true,
   async rewrites() {
     return {
       beforeFiles: [{ source: "/isr-overlap/aliased", destination: "/isr-overlap/rewrite-target" }],

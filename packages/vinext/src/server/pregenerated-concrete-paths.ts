@@ -18,14 +18,21 @@ export function normalizePregeneratedPathname(pathname: string): string {
  * reads its response cache; vinext reads it first, so the route that answers
  * keeps an entry of its own, at runtime and when the build seeds it.
  */
-export function resumedRouteCachePathname(cachePathname: string, routePattern: string): string {
-  // The ISR key drops a trailing slash only at the end of the whole key, so
-  // drop the path's here: under `trailingSlash: true` runtime handles `/path/`
-  // while the prerender manifest records `/path`, and both name one entry.
+export function resumedRouteCachePathname(
+  cachePathname: string,
+  routePattern: string,
+  options: { keepTrailingSlash?: boolean } = {},
+): string {
+  // The ISR key drops a trailing slash only at the end of the whole key, so a
+  // page's drops the path's here: under `trailingSlash: true` runtime handles
+  // `/path/` while the prerender manifest records `/path`, and both name one
+  // entry. A Route Handler keeps it: its key tells `/path/` from `/path`
+  // (`appIsrRouteKey`), and the build seeds no resumed Route Handler.
   const queryIndex = cachePathname.indexOf("?");
   const path = queryIndex === -1 ? cachePathname : cachePathname.slice(0, queryIndex);
   const query = queryIndex === -1 ? "" : cachePathname.slice(queryIndex);
-  const keyPath = path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+  const keyPath =
+    !options.keepTrailingSlash && path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
   const separator = query ? "&" : "?";
   return `${keyPath}${query}${separator}__vinext_route=${encodeURIComponent(routePattern)}`;
 }

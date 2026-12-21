@@ -210,6 +210,28 @@ describe.each(targets)("dynamicParams = false overlap (%s)", (_name, start) => {
     if (_name === "production") expect(cacheStates).toEqual(["MISS", "HIT"]);
   });
 
+  it("keeps a cached catch-all Route Handler's slashed and unslashed entries apart", async () => {
+    // Under skipTrailingSlashRedirect a Route Handler sees `/path/` and `/path`
+    // as requests of their own, and its cache keeps an entry for each, past a
+    // closed route's rejection too.
+    const read = async (pathname: string) => {
+      const response = await fetch(`${target.baseUrl}${pathname}`);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { route: string; renderId: string };
+      expect(body.route).toBe("catch-all");
+      return { cache: response.headers.get("x-nextjs-cache"), renderId: body.renderId };
+    };
+    const unslashed = await read("/isr-api-overlap/unlisted");
+    const unslashedAgain = await read("/isr-api-overlap/unlisted");
+    const slashed = await read("/isr-api-overlap/unlisted/");
+    const slashedAgain = await read("/isr-api-overlap/unlisted/");
+    if (_name !== "production") return;
+    expect(unslashedAgain).toEqual({ cache: "HIT", renderId: unslashed.renderId });
+    expect(slashed.cache).toBe("MISS");
+    expect(slashed.renderId).not.toBe(unslashed.renderId);
+    expect(slashedAgain).toEqual({ cache: "HIT", renderId: slashed.renderId });
+  });
+
   it("answers an unlisted route-tree prefetch with the less specific catch-all's tree", async () => {
     const headers = {
       RSC: "1",

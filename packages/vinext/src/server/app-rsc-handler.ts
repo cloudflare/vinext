@@ -3491,7 +3491,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // otherwise the rejected route would serve it, and regenerate it as itself.
     const cachePathname =
       rejectedRoutePatterns.size > 0
-        ? resumedRouteCachePathname(resolvedCachePathname, route.pattern)
+        ? resumedRouteCachePathname(resolvedCachePathname, route.pattern, {
+            keepTrailingSlash: isAppRouteHandlerRoute(route),
+          })
         : resolvedCachePathname;
     // The build can seed only a key it rebuilds from the prerendered path and
     // route: a rewritten render's key also holds the rewritten path, so it is
