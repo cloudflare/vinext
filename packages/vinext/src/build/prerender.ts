@@ -1267,9 +1267,11 @@ export async function prerenderPages({
           const response = await renderPage(urlPath);
           // Checked before any status handling: whatever answers a marked
           // render (an error page's 3xx, a `/500` page's 500) fails the build.
+          // Only the page render for this exact URL counts, not a proxied one.
           if (
             response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-            VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+              VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+            response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
           ) {
             await response.body?.cancel();
             throw new PrerenderPagesRenderError(
@@ -1428,7 +1430,8 @@ export async function prerenderPages({
         // whose data methods `next build` rejects) fails the build.
         if (
           notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-          VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+            VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
         ) {
           void notFoundRes.body?.cancel().catch(() => {});
           results.push({

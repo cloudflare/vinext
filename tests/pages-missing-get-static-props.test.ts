@@ -172,7 +172,8 @@ describe("getStaticPaths usage errors that fail next build", () => {
     expect(routeErrors(routes, "/edge/:slug")).toEqual([]);
     expect(routeErrors(routes, "/initial-props/:slug")).toEqual([]);
     // Only the server marks a render error: a copy of its marker from
-    // next.config headers leaves a valid page rendered.
+    // next.config headers or a custom `_document` leaves a valid page rendered.
     expect(routeErrors(routes, "/config-marked")).toEqual([{ status: "rendered" }]);
+    expect(routeErrors(routes, "/document-marked")).toEqual([{ status: "rendered" }]);
   }, 120_000);
 });
