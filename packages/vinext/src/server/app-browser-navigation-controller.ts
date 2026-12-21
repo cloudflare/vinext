@@ -1328,7 +1328,9 @@ export function createAppBrowserNavigationController(
         // navigation commit does, so a later traversal refetches each from the
         // URL it now shows. Like a navigation's history write, that runs when
         // React starts committing this render: a render that suspends or is
-        // superseded never shows, so it never describes the entry.
+        // superseded never shows, so it never describes the entry. Its BFCache
+        // IDs come from the same merged state: the action's own map lacks the
+        // slots the planner preserved, so it would not match those slot paths.
         const approvedVisibleState = applyApprovedVisibleCommit(
           getBrowserRouterState(),
           approvedRevalidationCommit,
@@ -1336,7 +1338,7 @@ export function createAppBrowserNavigationController(
         pendingRenderHistoryMetadataWrites.set(approvedVisibleState.renderId, () => {
           syncHistoryStatePreviousNextUrl(
             approvedRevalidationCommit.previousNextUrl,
-            approvedRevalidationCommit.action.bfcacheIds,
+            approvedVisibleState.bfcacheIds,
             approvedVisibleState,
           );
         });
