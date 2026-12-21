@@ -2401,6 +2401,8 @@ importers:
 
   tests/fixtures/pages-global-css-hybrid: {}
 
+  tests/fixtures/pages-global-css-new-url: {}
+
   tests/fixtures/pages-global-css-require-condition: {}
 
   tests/fixtures/pages-invalid-global-css: {}

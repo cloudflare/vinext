@@ -38,6 +38,22 @@ function isStylesheetModule(id: string): boolean {
 }
 
 /**
+ * Whether a specifier is the absolute file-system path of a file inside the
+ * project root, rather than a root-relative URL such as `/styles/global.css`.
+ */
+function isFileSystemPathInRoot(
+  source: string,
+  root: string,
+  options: PagesGlobalCssImportsOptions,
+): boolean {
+  const filePath = path.normalize(stripQuery(source));
+  if (!path.isAbsolute(filePath)) return false;
+  return [path.normalize(root), options.canonicalize(root)].some((dir) =>
+    filePath.startsWith(dir.endsWith("/") ? dir : `${dir}/`),
+  );
+}
+
+/**
  * Next.js's error for a first-party global stylesheet imported from a module
  * other than the custom `<App>`. Text from Turbopack's `CssGlobalImportIssue`
  * (crates/next-api/src/module_graph.rs) and webpack's `getGlobalImportError()`
@@ -104,8 +120,10 @@ function checkGlobalCssImport(
  * its specifier looks like (an alias, a `package.json#imports` subpath). The
  * build checks the client module graph once it is complete; the dev server
  * checks each import as Vite resolves it, failing the importer's request. Dev
- * leaves out require() calls, and imports that another plugin's `pre`
- * resolver, ordered ahead of this one, resolves first: the build checks both.
+ * leaves out require() calls, imports by an absolute file-system path (how
+ * Vite resolves files other plugins add with `this.addWatchFile()`, such as a
+ * `new URL()` asset), and imports that another plugin's `pre` resolver,
+ * ordered ahead of this one, resolves first: the build checks all of them.
  */
 export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin[] {
   return [
@@ -117,14 +135,29 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         order: "pre",
         async handler(source, importer, resolveOptions) {
           if (!importer || source.startsWith("data:")) return null;
-          // Vite's dev `this.resolve()` drops `options.kind`, so for a
-          // require() call the nested result can be a dependency's `import`
-          // export where the outer pass picks its `require` export. Neither
-          // this check nor the resolution may use it: require() calls are
-          // checked by the build only.
-          if (resolveOptions.kind === "require-call") return null;
+          // Only module imports load a stylesheet (Vite's dev import analysis
+          // passes no kind for them). A resolution a resolver marks as a
+          // `new URL()` or `hot.accept()` reference adds no CSS to the page.
+          // A require() call is left out
+          // too: Vite's dev `this.resolve()` drops `options.kind`, so the
+          // nested result can be a dependency's `import` export where the
+          // outer pass picks its `require` export. Neither this check nor
+          // the resolution may use it: require() calls are checked by the
+          // build only.
+          const kind = resolveOptions.kind;
+          if (kind !== undefined && kind !== "import-statement" && kind !== "dynamic-import") {
+            return null;
+          }
           if (this.environment.config.consumer !== "client") return null;
           if (isStylesheetModule(importer) || !options.isEnabled()) return null;
+          // A file another plugin passed to `this.addWatchFile()` while
+          // transforming the importer, which Vite's dev import analysis
+          // resolves as an added import by its absolute path: such as the
+          // stylesheet of `new URL("../styles/global.css", import.meta.url)`,
+          // a URL asset that adds no CSS to the page. Source code imports a
+          // project file by a relative, root-relative (`/styles/…`) or bare
+          // specifier, not by its absolute file-system path.
+          if (isFileSystemPathInRoot(source, this.environment.config.root, options)) return null;
 
           const resolved = await this.resolve(source, importer, {
             ...resolveOptions,

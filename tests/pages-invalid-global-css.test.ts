@@ -157,6 +157,12 @@ describe("Pages Router global CSS imports that Next.js accepts", () => {
     }
   }, 120_000);
 
+  it("builds a page that references global CSS with new URL(…, import.meta.url)", async () => {
+    const { error, output } = await buildFixture("pages-global-css-new-url");
+
+    expect(error, output).toBeUndefined();
+  }, 120_000);
+
   it("builds a page that imports global CSS when the project has an app/ directory", async () => {
     const { error, output } = await buildFixture("pages-global-css-hybrid");
 
@@ -260,6 +266,40 @@ describe("Invalid Global CSS imported from a custom-extension page (dev)", () =>
     expect(res.status).toBe(500);
     expect(body).toContain("Import path: ../styles/global.scss");
     expect(body).toMatch(/Location:.*pages[\\/]index\.md/);
+  });
+});
+
+// `new URL("…", import.meta.url)` references the stylesheet as a URL asset,
+// not as CSS: Turbopack only flags graph targets that are CSS modules, so
+// Next.js accepts it, and Vite rewrites it to the asset's URL without adding
+// the stylesheet to the page.
+describe("A stylesheet referenced with new URL(…, import.meta.url) (dev)", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      fixturePath("pages-global-css-new-url"),
+      "vinext-pages-global-css-new-url-dev-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it("serves the page with the asset URL, without a css-global error", async () => {
+    const res = await fetch(`${baseUrl}/pages/index.js`);
+    const body = await res.text();
+
+    expect(res.status, body).toBe(200);
+    expect(body).toContain('new URL("/styles/global.css", ');
+    // No stylesheet import is added to the page module.
+    expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
+    expect(body).not.toContain("css-global");
   });
 });
 
