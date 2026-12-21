@@ -102,6 +102,7 @@ import {
 } from "./app-rsc-cache-busting.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
   APP_RSC_RENDER_MODE_NAVIGATION,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -1060,6 +1061,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
 
   const isCacheEligibleRender =
     options.bypassInterceptionContextCache !== true &&
+    // A head-only prefetch is Next.js's `metadata-only` request, a dynamic
+    // request that no cache stores.
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_HEAD &&
     shouldReadAppPageCache({
       isDraftMode,
       isForceDynamic,

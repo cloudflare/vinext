@@ -561,6 +561,23 @@ describe("Link App Router prefetch mode", () => {
           shouldPrefetch: true,
         });
       }
+      // Next.js's legacy prefetch fetches such a route's head with a full
+      // prefetch. A shell without a loading boundary carries only the route,
+      // so the head is prefetched on its own (`metadata-only` in Next.js). A
+      // shell that renders a loading boundary carries the head already.
+      // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/scheduler.ts
+      for (const href of [
+        "/dashboard",
+        "/dashboard?tab=usage",
+        "/products/1",
+        "/products/1?tab=reviews",
+        "/teams/vercel/dashboard?tab=members",
+      ]) {
+        expect(resolveAutoAppRoutePrefetch(href).prefetchesHead).toBe(true);
+      }
+      for (const href of ["/blog/hello", "/blog/hello?ref=home"]) {
+        expect(resolveAutoAppRoutePrefetch(href).prefetchesHead).toBeUndefined();
+      }
       // Routes that may be statically generated keep their full prefetch. If
       // the page turns out dynamic while rendering, the prefetch is kept as
       // learning-only for the static period.
@@ -569,6 +586,7 @@ describe("Link App Router prefetch mode", () => {
         expect(policy.cacheForNavigation).toBe(true);
         expect(policy.dynamicStaleTime).toBe("learning-only");
         expect(policy.rendersDynamically).toBeUndefined();
+        expect(policy.prefetchesHead).toBeUndefined();
       }
     } finally {
       if (originalWindow === undefined) {

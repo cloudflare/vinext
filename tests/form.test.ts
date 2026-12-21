@@ -999,6 +999,79 @@ describe("Form prefetch prop", () => {
     expect(init).toMatchObject({ credentials: "include", priority: "low", purpose: "prefetch" });
   });
 
+  it("viewport-prefetches the head of a dynamically rendered action route without a loading boundary", async () => {
+    // Next.js's Form prefetches through the same shell-stage path as an
+    // automatic Link prefetch, which also fetches the head of a route without
+    // Partial Prefetching, on its own when the shell carries none.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/scheduler.ts
+    vi.stubEnv("NODE_ENV", "production");
+    const effects: Array<() => void | (() => void)> = [];
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Promise.resolve(new Response("prefetched")),
+    );
+    let intersectionCallback: IntersectionObserverCallback | undefined;
+
+    class FakeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        intersectionCallback = callback;
+      }
+
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+    }
+
+    const { window } = createWindowStub();
+    vi.stubGlobal("window", {
+      ...window,
+      navigator: { userAgent: "Mozilla/5.0" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["search"],
+          isDynamic: false,
+          rendersDynamically: true,
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+
+    const { ref } = renderClientForm({ action: "/search" }, { effects });
+    const form = {} as HTMLFormElement;
+    ref(form);
+    for (const effect of effects) effect();
+    intersectionCallback?.(
+      [
+        {
+          intersectionRatio: 1,
+          isIntersecting: true,
+          target: form,
+        } as unknown as IntersectionObserverEntry,
+      ],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+
+    const renderModes = fetch.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get("X-Vinext-Rsc-Render-Mode"),
+    );
+    expect(new Set(renderModes)).toEqual(new Set(["prefetch-head", "prefetch-loading-shell"]));
+    const [headUrl, headInit] = fetch.mock.calls.find(
+      ([, init]) => new Headers(init?.headers).get("X-Vinext-Rsc-Render-Mode") === "prefetch-head",
+    )!;
+    const headRequestUrl =
+      typeof headUrl === "string" ? headUrl : headUrl instanceof URL ? headUrl.href : headUrl.url;
+    expect(new URL(headRequestUrl, "http://localhost").pathname).toBe("/search");
+    expect(new Headers(headInit?.headers).get("Next-Router-Prefetch")).toBeNull();
+    expect(headInit).toMatchObject({
+      credentials: "include",
+      priority: "low",
+      purpose: "prefetch",
+    });
+  });
+
   it("resolves a relative viewport-prefetch action from the URL before the route manifest wait", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const effects: Array<() => void | (() => void)> = [];

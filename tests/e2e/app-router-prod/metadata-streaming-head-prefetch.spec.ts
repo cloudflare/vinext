@@ -1,0 +1,64 @@
+import { expect, test, type Page } from "@playwright/test";
+import { waitForAppRouterHydration, waitForResponseEnd } from "../helpers";
+
+// /metadata-streaming-prefetch links to a force-dynamic page whose
+// generateMetadata() takes 3s and which has no loading boundary. Without
+// Partial Prefetching, Next.js's automatic <Link> prefetch of such a route
+// still fetches its head on its own (a `metadata-only` request), and the
+// navigation shows that head until its own arrives. Next.js 16.2.7 (webpack
+// and Turbopack) shows "slow page" ~2.2s after a click right after load, and
+// ~120ms after a click once the prefetch has settled.
+const ROUTE = "/metadata-streaming-prefetch";
+const TARGET = `${ROUTE}/slow`;
+const GENERATE_METADATA_MS = 3000;
+
+function waitForHeadPrefetch(page: Page) {
+  return page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === TARGET &&
+      response.request().headers()["x-vinext-rsc-render-mode"] === "prefetch-head",
+  );
+}
+
+// Ported from Next.js: test/e2e/app-dir/metadata-streaming/metadata-streaming.test.ts
+// "should load the initial html without slow metadata during navigation"
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-streaming/metadata-streaming.test.ts
+//
+// Upstream's retry() budget (3000ms, 500ms interval) gives up at ~2.5s, before
+// a generateMetadata() started at the click could finish.
+test("should load the initial html without slow metadata during navigation", async ({ page }) => {
+  await page.goto(ROUTE);
+  await waitForAppRouterHydration(page);
+  await page.click("#to-slow");
+  await expect(page).toHaveTitle("slow page", { timeout: 2_500 });
+  await expect(page.locator('meta[name="description"]')).toHaveAttribute(
+    "content",
+    "slow page description",
+  );
+});
+
+test("shows a settled head prefetch on navigation while the page's own metadata streams", async ({
+  page,
+}) => {
+  const headPrefetch = waitForHeadPrefetch(page);
+  await page.goto(ROUTE);
+  await waitForAppRouterHydration(page);
+  const headResponse = await headPrefetch;
+  await waitForResponseEnd(page, headResponse);
+  // The head alone: no prefetch renders the page of a route that renders
+  // dynamically and has no loading boundary.
+  const headPayload = await headResponse.text();
+  expect(headPayload).toContain("<title>slow page</title>");
+  expect(headPayload).not.toContain('"id":"slow"');
+
+  await page.click("#to-slow");
+  // Neither the page nor its title waits for the navigation's own
+  // generateMetadata().
+  await expect(page.locator("#slow")).toHaveText("slow", { timeout: 1_000 });
+  await expect(page).toHaveTitle("slow page", { timeout: 1_000 });
+
+  // The navigation's own metadata replaces the prefetched copy, not adds to it.
+  await page.waitForTimeout(GENERATE_METADATA_MS + 500);
+  await expect(page).toHaveTitle("slow page");
+  await expect(page.locator("title", { hasText: "slow page" })).toHaveCount(1);
+});

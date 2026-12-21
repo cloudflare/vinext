@@ -79,6 +79,7 @@ import { probeReactServerSubtree } from "./app-page-probe.js";
 import {
   APP_RSC_RENDER_MODE_NAVIGATION,
   APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
+  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -1436,6 +1437,32 @@ export function buildAppPageElements<
     slotBindings,
     wholeInterceptionSource: options.wholeInterceptionSource ?? null,
   });
+  // Next.js's `metadata-only` request renders only the head: no layout,
+  // template, slot or page (walkTreeWithFlightRouterState() in
+  // server/app-render/walk-tree-with-flight-router-state.tsx). The client keeps
+  // its streamed tags to show while a navigation's own metadata streams.
+  if (renderMode === APP_RSC_RENDER_MODE_PREFETCH_HEAD) {
+    const headBodyId =
+      headRef && metadataPlacement === "body"
+        ? `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${routeId}`
+        : null;
+    return {
+      ...metadataEntries,
+      ...(headRef && headBodyId
+        ? {
+            [headBodyId]: (
+              <AppPageStreamingMetadata
+                head={headRef}
+                pathname={options.resolvedMetadataPathname ?? options.routePath}
+                scriptNonce={options.scriptNonce}
+              />
+            ),
+          }
+        : {}),
+      [pageElementId]: null,
+      [routeId]: null,
+    };
+  }
   if (isPrefetchEmpty) {
     return {
       ...metadataEntries,

@@ -495,6 +495,7 @@ function prefetchUrl(
           promotePrefetchCacheEntryForNavigation,
           seedFullPrefetchFromVisitedResponse,
           hasNavigationFreshVisitedResponse,
+          prefetchAppRouteHead,
           DYNAMIC_NAVIGATION_CACHE_TTL,
           PREFETCH_CACHE_TTL,
         } = navigation;
@@ -528,6 +529,33 @@ function prefetchUrl(
             ? resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
             : resolveFullAppRoutePrefetch();
         if (!autoPrefetch.shouldPrefetch) return;
+        if (mode === "auto" && autoPrefetch.prefetchesHead === true) {
+          const ownerLeaveCount = owner?.leaveCount;
+          void prefetchAppRouteHead({
+            fetchHead: (headRscUrl, headHeaders) => {
+              // The Link left meanwhile, so this prefetch was dropped.
+              if (owner && owner.leaveCount !== ownerLeaveCount) {
+                return Promise.reject(
+                  new DOMException("Prefetch is no longer wanted", "AbortError"),
+                );
+              }
+              const headOwned = createOwnedLinkPrefetch(owner);
+              const headFetchPromise = scheduleOwnedLinkPrefetch(
+                headOwned,
+                (signal) =>
+                  fetchAppPrefetch(headRscUrl, { headers: headHeaders, priority, signal }),
+                priority,
+              );
+              trackOwnedLinkPrefetch(headOwned, headFetchPromise);
+              return headFetchPromise;
+            },
+            fullHref,
+            interceptionContext,
+            mountedSlotsHeader,
+            onReuse: (entry) => joinOwnedLinkPrefetch(entry.fetchPromise, owner),
+            priority,
+          }).catch(() => {});
+        }
 
         const isOptimisticRouteShellPrefetch = !autoPrefetch.cacheForNavigation;
         const hasSearchParams = new URL(fullHref, window.location.href).search !== "";

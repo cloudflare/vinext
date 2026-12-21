@@ -1,4 +1,4 @@
-import { createElement, isValidElement, Suspense, type ReactNode } from "react";
+import { createElement, isValidElement, lazy, Suspense, type ReactNode } from "react";
 import { isUnknownRecord } from "../utils/record.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { decodeMatchedParams, splitPathnameForRouteMatch } from "../routing/utils.js";
@@ -24,6 +24,7 @@ import {
   APP_BFCACHE_SEGMENT_IDENTITIES_KEY,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
   APP_STREAMING_METADATA_BODY_ID_PREFIX,
+  APP_STREAMING_METADATA_OUTLET_ID_PREFIX,
   setOptimisticStateKeyRebinder,
   type AppElementValue,
   type AppElements,
@@ -531,6 +532,13 @@ export function createOptimisticRouteElements(
   return elements;
 }
 
+function findStreamingMetadataOutlet(elements: AppElements): string | null {
+  for (const id of Object.keys(elements)) {
+    if (id.startsWith(APP_STREAMING_METADATA_OUTLET_ID_PREFIX)) return id;
+  }
+  return null;
+}
+
 function findStreamingMetadataBody(elements: AppElements): string | null {
   for (const id of Object.keys(elements)) {
     if (id.startsWith(APP_STREAMING_METADATA_BODY_ID_PREFIX)) return id;
@@ -570,6 +578,71 @@ export function keepOptimisticStreamingMetadata(
       { fallback: optimisticMetadata as ReactNode, key: navigationKey },
       elements[id] as ReactNode,
     ),
+  };
+}
+
+/**
+ * Like `keepOptimisticStreamingMetadata`, for a head prefetched on its own
+ * (`prefetch-head`): the payload's streamed metadata renders in a new
+ * boundary whose fallback is the prefetched head's, once that arrives, so the
+ * page commits as it streams and the prefetched title shows until the
+ * payload's own arrives. A prefetch still in flight is shown when it lands,
+ * as Next.js's navigation waits on a pending prefetched head rather than
+ * starting over. `prefetchedHead` resolves to null when the prefetch failed.
+ *
+ * The route's metadata outlet, which rethrows a generateMetadata() error
+ * inside the route's boundaries, sits where the current route's revealed one
+ * does, so it would hold the commit back too. Next.js renders it in the page
+ * segment, which mounts afresh for another page, so on a navigation to
+ * another route it gets a new boundary as well. Within the route, as on a
+ * search change, Next.js keys the page segment without its search params and
+ * reconciles the outlet in place, so the navigation still waits for it.
+ */
+export function keepPrefetchedHeadMetadata(
+  elements: AppElements,
+  prefetchedHead: Promise<AppElements | null>,
+  navigationKey: string,
+  currentRouteId: string,
+): AppElements {
+  const id = findStreamingMetadataBody(elements);
+  if (id === null) return elements;
+  const PrefetchedMetadata = lazy(() =>
+    prefetchedHead.then(
+      (headElements) => {
+        // The head of another route, as after a rewrite the prefetch didn't
+        // see, isn't this payload's.
+        const metadata =
+          headElements !== null && Object.hasOwn(headElements, id)
+            ? (headElements[id] as ReactNode)
+            : null;
+        return { default: () => metadata };
+      },
+      () => ({ default: () => null }),
+    ),
+  );
+  const outletId =
+    AppElementsWire.readMetadata(elements).routeId === currentRouteId
+      ? null
+      : findStreamingMetadataOutlet(elements);
+  return {
+    ...elements,
+    [id]: createElement(
+      Suspense,
+      {
+        fallback: createElement(Suspense, { fallback: null }, createElement(PrefetchedMetadata)),
+        key: navigationKey,
+      },
+      elements[id] as ReactNode,
+    ),
+    ...(outletId !== null && elements[outletId] != null
+      ? {
+          [outletId]: createElement(
+            Suspense,
+            { fallback: null, key: navigationKey },
+            elements[outletId] as ReactNode,
+          ),
+        }
+      : {}),
   };
 }
 

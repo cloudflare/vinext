@@ -87,6 +87,7 @@ import { isExternalUrl } from "../utils/external-url.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   type AppRscRenderMode,
 } from "../server/app-rsc-render-mode.js";
@@ -245,7 +246,7 @@ export type PrefetchOptions = {
   onInvalidate?: () => void;
 };
 
-export type PrefetchCacheKind = "loading-shell" | "navigation" | "route-tree";
+export type PrefetchCacheKind = "head" | "loading-shell" | "navigation" | "route-tree";
 
 export type PrefetchCacheEntry = {
   cacheForNavigation?: boolean;
@@ -1082,6 +1083,8 @@ export function invalidateDynamicPrefetchCache(): void {
   for (const [cacheKey, entry] of cache) {
     const keep =
       entry.prefetchKind === "route-tree" ||
+      // A head is a full prefetch, which Next.js keeps too.
+      entry.prefetchKind === "head" ||
       (entry.prefetchKind !== undefined &&
         (entry.dynamicStaleTime === "full-prefetch" ||
           (entry.snapshot !== undefined &&
@@ -1465,6 +1468,107 @@ export async function fetchRouteTreeGatedPrefetch(options: {
     }
   }
   return fetchFullRscPayload();
+}
+
+/**
+ * Prefetch a route's head on its own, for a route whose prefetch carries none
+ * a navigation can show (`prefetchesHead`). Shared by `<Link>`, `<Form>` and
+ * `router.prefetch()`, which schedule the request.
+ *
+ * Next.js prefetches the head of a route without Partial Prefetching with a
+ * legacy full prefetch, and asks for it alone, with a `metadata-only` request
+ * tree, when it is all the prefetch still needs. The request carries no
+ * prefetch header, "essentially just a navigation request that happens ahead
+ * of time". Its entry is kept for as long as the response's stale time,
+ * `staleTimes.static` when it has none (`resolveStaleAt`), and a navigation
+ * shows it until its own head arrives (`Head` in app-router.tsx).
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/cache.ts
+ */
+export async function prefetchAppRouteHead(options: {
+  fetchHead: (rscUrl: string, headers: Headers) => Promise<Response>;
+  fullHref: string;
+  interceptionContext: string | null;
+  mountedSlotsHeader: string | null;
+  /** Called with the entry already prefetching or holding the head. */
+  onReuse?: (entry: PrefetchCacheEntry) => void;
+  priority: "auto" | "high" | "low";
+}): Promise<void> {
+  const { fullHref, interceptionContext, mountedSlotsHeader } = options;
+  const headers = createAppPrefetchRequestHeaders({
+    fetchPriority: options.priority,
+    interceptionContext,
+    mountedSlotsHeader,
+    prefetchKind: "full",
+    renderMode: APP_RSC_RENDER_MODE_PREFETCH_HEAD,
+  });
+  // A cache invalidation while the URL is computed must not let this insert
+  // an entry from the generation it voided.
+  const destination = toAppPrefetchDestination(fullHref);
+  const setup = destination === null ? null : beginPrefetchSetup(destination);
+  let rscUrl: string;
+  try {
+    rscUrl = await createRscRequestUrl(fullHref, headers);
+  } finally {
+    if (setup !== null) endPrefetchSetup(setup);
+  }
+  if (setup?.cancelled) return;
+  const existing = findPrefetchedHead(rscUrl, interceptionContext, mountedSlotsHeader);
+  if (existing !== null) {
+    options.onReuse?.(existing);
+    return;
+  }
+  const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
+  getPrefetchedUrls().add(cacheKey);
+  prefetchRscResponse(
+    rscUrl,
+    options.fetchHead(rscUrl, headers),
+    interceptionContext,
+    mountedSlotsHeader,
+    undefined,
+    {
+      cacheForNavigation: false,
+      dynamicStaleTime: "ignore",
+      fallbackTtlMs: PREFETCH_CACHE_TTL,
+      optimisticRouteShell: false,
+      prefetchKind: "head",
+    },
+  );
+}
+
+/**
+ * The head prefetched for a navigation's target (`prefetchAppRouteHead`), in
+ * flight or settled and still fresh, or null when there is none. The entry
+ * stays for later navigations, as Next.js keeps a head in its segment cache
+ * until it is stale.
+ */
+export function findPrefetchedHead(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  additionalRscUrls: readonly string[] = [],
+): PrefetchCacheEntry | null {
+  const normalizedTargets = new Set(
+    [rscUrl, ...additionalRscUrls]
+      .map((lookupRscUrl) => normalizeRscCacheLookupUrl(lookupRscUrl))
+      .filter((lookupRscUrl): lookupRscUrl is string => lookupRscUrl !== null),
+  );
+  if (normalizedTargets.size === 0) return null;
+  const cache = getPrefetchCache();
+  for (const [cacheKey, entry] of cache) {
+    if (entry.prefetchKind !== "head") continue;
+    const source = AppElementsWire.decodeCacheKey(cacheKey);
+    if (source.interceptionContext !== interceptionContext) continue;
+    const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
+    if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
+    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    if (entry.pending !== undefined) return entry;
+    if (entry.snapshot !== undefined && resolvePrefetchCacheEntryExpiresAt(entry) > Date.now()) {
+      return entry;
+    }
+    deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, entry, true);
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -2607,6 +2711,25 @@ const _appRouter: AppRouterInstance = {
           : resolveAutoAppRoutePrefetch(rewrittenPrefetchHref ?? fullHref, interceptionContext);
       const reusable = policy.shouldPrefetch && policy.cacheForNavigation;
       const requiresRouteTreePrefetch = policy.requiresRouteTreePrefetch === true;
+      if (kind === "auto" && policy.prefetchesHead === true) {
+        void prefetchAppRouteHead({
+          fetchHead: (headRscUrl, headHeaders) =>
+            scheduleAppPrefetchFetch(
+              (signal) =>
+                fetch(headRscUrl, {
+                  headers: headHeaders,
+                  credentials: "include",
+                  priority: "low" as RequestInit["priority"],
+                  signal,
+                }),
+              "low",
+            ),
+          fullHref,
+          interceptionContext,
+          mountedSlotsHeader,
+          priority: "low",
+        }).catch(() => {});
+      }
       // The call-time header snapshot defaults to AUTO/learning semantics.
       // A full reusable prefetch is the one policy that suppresses this header.
       if (reusable && kind === "full") {

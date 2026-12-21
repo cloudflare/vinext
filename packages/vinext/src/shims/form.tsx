@@ -39,6 +39,7 @@ import {
   getPrefetchedUrls,
   hasPrefetchCacheEntryForNavigation,
   navigateClientSide,
+  prefetchAppRouteHead,
   prefetchRscResponse,
 } from "./app-router-navigation.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
@@ -340,6 +341,30 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 prefetchHref,
                 interceptionSource,
               );
+              // Next.js's Form prefetches through the same shell-stage path as
+              // an automatic Link prefetch, which fetches the head of a route
+              // without Partial Prefetching too.
+              const { resolveAutoAppRoutePrefetch } =
+                await import("./internal/app-route-prefetch-policy.js");
+              if (
+                resolveAutoAppRoutePrefetch(prefetchHref, interceptionContext).prefetchesHead ===
+                true
+              ) {
+                void prefetchAppRouteHead({
+                  fetchHead: (headRscUrl, headHeaders) =>
+                    fetch(headRscUrl, {
+                      headers: headHeaders,
+                      credentials: "include",
+                      priority: "low",
+                      // @ts-expect-error — purpose is a valid fetch option in some browsers
+                      purpose: "prefetch",
+                    }),
+                  fullHref: prefetchHref,
+                  interceptionContext,
+                  mountedSlotsHeader,
+                  priority: "low",
+                }).catch(() => {});
+              }
               const headers = createRscRequestHeaders({
                 interceptionContext,
                 renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,

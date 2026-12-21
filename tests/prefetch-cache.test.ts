@@ -319,18 +319,110 @@ describe("prefetch cache eviction", () => {
 
     navigation.appRouterInstance.prefetch("/dashboard");
     navigation.appRouterInstance.prefetch("/dashboard?tab=usage");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 4);
 
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(navigation.getPrefetchCache().size).toBe(2);
-    for (const [, init] of fetch.mock.calls) {
-      const headers = new Headers(init?.headers);
+    // Each href also prefetches its head on its own, as Next.js's legacy
+    // prefetch fetches the head with a full prefetch, without the prefetch
+    // header, which the loading shell without a boundary doesn't carry.
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(navigation.getPrefetchCache().size).toBe(4);
+    const requests = fetch.mock.calls.map(([input, init]) => ({
+      headers: new Headers(init?.headers),
+      url: toRscUrlString(input),
+    }));
+    const shells = requests.filter(
+      ({ headers }) => headers.get("x-vinext-rsc-render-mode") === "prefetch-loading-shell",
+    );
+    const heads = requests.filter(
+      ({ headers }) => headers.get("x-vinext-rsc-render-mode") === "prefetch-head",
+    );
+    expect(shells).toHaveLength(2);
+    expect(heads).toHaveLength(2);
+    for (const { headers } of shells) {
       expect(headers.get("next-router-prefetch")).toBe("1");
-      expect(headers.get("x-vinext-rsc-render-mode")).toBe("prefetch-loading-shell");
     }
+    for (const { headers } of heads) {
+      expect(headers.get("next-router-prefetch")).toBeNull();
+      expect(headers.get("next-router-segment-prefetch")).toBeNull();
+    }
+    expect(
+      heads.map(({ url }) => new URL(url, "http://localhost").search.includes("tab=usage")),
+    ).toEqual(expect.arrayContaining([true, false]));
     for (const entry of navigation.getPrefetchCache().values()) {
       expect(entry.cacheForNavigation).toBe(false);
     }
+    expect(
+      [...navigation.getPrefetchCache().values()].filter((entry) => entry.prefetchKind === "head"),
+    ).toHaveLength(2);
+  });
+
+  it("automatic router.prefetch keeps a head prefetch for navigations and doesn't repeat it", async () => {
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+      {
+        canPrefetchLoadingShell: true,
+        patternParts: ["settings"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate: vi.fn() },
+    };
+
+    navigation.appRouterInstance.prefetch("/dashboard");
+    // A loading shell with a boundary carries the head already.
+    navigation.appRouterInstance.prefetch("/settings");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 3);
+    const headEntries = () =>
+      [...navigation.getPrefetchCache().values()].filter((entry) => entry.prefetchKind === "head");
+    await Promise.all(headEntries().map((entry) => entry.pending ?? Promise.resolve()));
+
+    const navigationRscUrl = await createRscRequestUrl("/dashboard", new Headers());
+    const head = navigation.findPrefetchedHead(navigationRscUrl, null, null);
+    expect(head).not.toBeNull();
+    expect(head?.snapshot).toBeDefined();
+    // It is fresh for the static window, and a navigation doesn't consume it.
+    expect(head!.expiresAt! - head!.timestamp).toBe(
+      Math.max(navigation.PREFETCH_CACHE_TTL, 30_000),
+    );
+    expect(navigation.findPrefetchedHead(navigationRscUrl, null, null)).toBe(head);
+    expect(
+      navigation.findPrefetchedHead(
+        await createRscRequestUrl("/settings", new Headers()),
+        null,
+        null,
+      ),
+    ).toBeNull();
+    // A head prefetch is never a navigation's payload.
+    expect(navigation.hasPrefetchCacheEntryForNavigation(navigationRscUrl, null, null)).toBe(false);
+
+    // A fresh head is not fetched again.
+    navigation.appRouterInstance.prefetch("/dashboard?again=1");
+    navigation.appRouterInstance.prefetch("/dashboard");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 5);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const headRequests = fetch.mock.calls.filter(
+      ([, init]) => new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head",
+    );
+    expect(
+      headRequests.map(([input]) =>
+        new URL(toRscUrlString(input), "http://localhost").searchParams.get("again"),
+      ),
+    ).toEqual([null, "1"]);
   });
 
   it("router.prefetch keeps a full prefetch whose page rendered dynamically for the static window", async () => {
