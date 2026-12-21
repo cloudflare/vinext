@@ -152,6 +152,14 @@ export function getCurrentFetchRoute(): string | null {
 }
 
 /**
+ * Set the App Router route the current work renders, in Next.js's format
+ * (`/blog/[slug]`), which fetch errors name as Next.js's `workStore.route`.
+ */
+export function setCurrentFetchRoute(route: string | null): void {
+  getFetchCacheState().currentFetchRoute = route;
+}
+
+/**
  * Run `fn` with the request's fetch settings but its own record of the tags and
  * URLs its fetches touch, so work done on the request's behalf after the fact
  * (a background regeneration) leaves the request's response untouched.

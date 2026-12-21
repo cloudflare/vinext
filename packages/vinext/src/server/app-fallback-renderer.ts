@@ -22,6 +22,7 @@ import type { AppPageFallbackRouteHead, ApplyAppPageFileBasedMetadata } from "./
 import type { AppPageInterceptOptions } from "./app-page-element-builder.js";
 import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
+import { setCurrentFetchRoute } from "vinext/shims/fetch-cache-state";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 
@@ -287,6 +288,9 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         request.headers.get("user-agent") ?? "",
         htmlLimitedBots,
       );
+      // Next.js renders a route miss's 404 as its own /_not-found/page entry,
+      // whose work store route is /_not-found.
+      if (!route && statusCode === 404) setCurrentFetchRoute("/_not-found");
 
       // global-not-found.tsx replaces the root layout for route-miss 404s.
       // Only applies when:

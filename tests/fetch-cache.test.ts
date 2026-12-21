@@ -3182,6 +3182,14 @@ describe("fetch cache shim", () => {
             next: { revalidate: -1 },
           }),
         ).rejects.toThrow('Invalid revalidate value "-1" on "/blog/[slug]"');
+        // Like Next.js's getNextField, a Request input's own `next` counts when
+        // the call passes none.
+        const augmented = Object.assign(new Request("https://api.example.com/augmented"), {
+          next: { revalidate: "1" },
+        });
+        await expect(fetch(augmented)).rejects.toThrow(
+          'Invalid revalidate value "1" on "/blog/[slug]"',
+        );
         expect(fetchMock).not.toHaveBeenCalled();
 
         // Values it accepts still fetch.

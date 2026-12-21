@@ -1322,13 +1322,12 @@ async function renderMetadataRouteRequest(
       match.params = runtimeParams;
     }
 
+    const workStoreRoute = patternToNextRoute(
+      metadataRouteWorkStorePattern(route, functions.generateImageMetadata !== null),
+    );
     const render = async (): Promise<RenderedMetadataRoute> => {
       setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-      setCurrentFetchRoute(
-        patternToNextRoute(
-          metadataRouteWorkStorePattern(route, functions.generateImageMetadata !== null),
-        ),
-      );
+      setCurrentFetchRoute(workStoreRoute);
       const response = route.isDynamic
         ? await callDynamicMetadataRoute(route, match, options.makeThenableParams, functions)
         : serveStaticMetadataRoute(route);
@@ -1343,6 +1342,8 @@ async function renderMetadataRouteRequest(
     if (route.isDynamic && isImageMetadataRoute(route) && functions.dynamicParams === false) {
       const validationParams = { ...rawParams };
       canonicalizeAppPageParams(validationParams);
+      // The route's generateStaticParams runs with its work store too.
+      setCurrentFetchRoute(workStoreRoute);
       const {
         routePatternOptionalCatchAllParamNames,
         routePatternParamNames,

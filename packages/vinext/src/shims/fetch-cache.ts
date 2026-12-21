@@ -65,6 +65,7 @@ export {
   getCurrentFetchRoute,
   getCurrentFetchSoftTags,
   runWithDetachedFetchObservations,
+  setCurrentFetchRoute,
 } from "./fetch-cache-state.js";
 export type { FetchCacheMode, FetchCacheState } from "./fetch-cache-state.js";
 
@@ -1113,14 +1114,6 @@ export function setCurrentFetchSoftTags(tags: string[]): void {
   _getState().currentFetchSoftTags = [...tags];
 }
 
-/**
- * Set the App Router route the current work renders, in Next.js's format
- * (`/blog/[slug]`), which fetch errors name as Next.js's `workStore.route`.
- */
-export function setCurrentFetchRoute(route: string | null): void {
-  _getState().currentFetchRoute = route;
-}
-
 export function setCurrentFetchCacheMode(mode: FetchCacheMode | null): void {
   _getState().currentFetchCacheMode = mode;
 }
@@ -1545,7 +1538,18 @@ function createPatchedFetch(): typeof globalThis.fetch {
     const nextOpts = (init as ExtendedRequestInit | undefined)?.next as
       | NextFetchOptions
       | undefined;
-    throwIfInvalidFetchRevalidate(input, init, nextOpts?.revalidate, state);
+    throwIfInvalidFetchRevalidate(
+      input,
+      init,
+      // Next.js's `getNextField('revalidate')`: the call's value, else one an
+      // augmented Request input carries.
+      nextOpts?.revalidate !== undefined
+        ? nextOpts.revalidate
+        : input instanceof Request
+          ? (input as Request & { next?: NextFetchOptions }).next?.revalidate
+          : undefined,
+      state,
+    );
     const hasWorkContext =
       isInsideUnifiedScope() || _als.getStore() !== undefined || _fallbackState.isFetchDedupeActive;
     const fetchIdx = hasWorkContext ? (state.nextFetchId ?? 1) + 1 : undefined;

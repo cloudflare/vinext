@@ -85,6 +85,22 @@ describe("invalid revalidate values", () => {
     );
   });
 
+  it("names a route miss's not-found page /_not-found", async () => {
+    const { status, body, errors } = await request("/missing");
+    expect(status).toBe(500);
+    expect(`${errors}\n${body}`).toMatch(
+      /Invalid revalidate value \\?"1\\?" on \\?"\/_not-found\\?", must be a non-negative number or false/,
+    );
+  });
+
+  it("names a metadata route while its dynamicParams check runs generateStaticParams", async () => {
+    const { status, body, errors } = await request("/products/2/opengraph-image");
+    expect(status).toBe(500);
+    expect(`${errors}\n${body}`).toMatch(
+      /Invalid revalidate value \\?"1\\?" on \\?"\/products\/\[id\]\/opengraph-image\\?"/,
+    );
+  });
+
   it("accepts the value on a no-store fetch, which Next.js validates as 0", async () => {
     const { status, body } = await request("/no-store");
     expect(status).toBe(200);

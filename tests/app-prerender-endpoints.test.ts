@@ -318,6 +318,34 @@ describe("App prerender endpoint helpers", () => {
     await expect(response?.json()).resolves.toEqual([{ category: "docs", slug: "hello" }]);
   });
 
+  it("names the route in fetch errors while calling generateStaticParams", async () => {
+    // Next.js runs generateStaticParams with a work store whose route its
+    // fetch errors name ("Invalid revalidate value ... on /blog/[slug]").
+    const { getCurrentFetchRoute } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    let route: string | null | undefined;
+    const generateStaticParams = vi.fn(() => {
+      route = getCurrentFetchRoute();
+      return [{ slug: "hello" }];
+    });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      handleAppPrerenderEndpoint(
+        new Request("http://localhost/__vinext/prerender/static-params?pattern=/blog/:slug"),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/blog/:slug": generateStaticParams },
+        },
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(route).toBe("/blog/[slug]");
+  });
+
   it("seeds root params while calling generateStaticParams", async () => {
     const generateStaticParams = vi.fn(async ({ params }) => [
       { locale: await getRootParam("locale"), slug: params.slug },

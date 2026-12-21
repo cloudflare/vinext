@@ -4,6 +4,7 @@ import {
   runWithRootParamsScope,
   type RootParams,
 } from "vinext/shims/root-params";
+import { setCurrentFetchRoute } from "vinext/shims/fetch-cache-state";
 import { patternToNextRoute } from "../routing/route-pattern.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
@@ -211,6 +212,8 @@ export async function callAppPrerenderStaticParams(
 ): Promise<unknown> {
   const picked = pickRootParams(options.params, options.rootParamNamesByPattern[options.pattern]);
   const route = options.route ?? options.pattern;
+  // Like Next.js's generateStaticParams work store, its fetch errors name the route.
+  setCurrentFetchRoute(patternToNextRoute(route));
   return runWithRootParamsScope(picked, () =>
     options.fn(
       options.rejectEmptyResults

@@ -1077,7 +1077,9 @@ export function checkAppPageRouteDynamicParams(
   // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
   setCurrentFetchCacheMode(options.fetchCache ?? null);
   setCurrentFetchSoftTags(buildAppStaticParamsTags(options.routeSegments ?? []));
-  setCurrentFetchRoute(patternToNextRoute(options.routePattern));
+  setCurrentFetchRoute(
+    patternToNextRoute(options.staticParamsRoutePattern ?? options.routePattern),
+  );
   setCurrentFetchRevalidate(null);
   setCurrentForceDynamicFetchDefault(false);
   return checkAppPageDynamicParams({
