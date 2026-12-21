@@ -107,6 +107,7 @@ import { createRenderStreamCancellation, isAppRenderAbortError } from "./app-ren
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
 import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import { isPrerenderInterruptedError } from "./sync-platform-io.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
 import { setPagesClientAssets, type PagesClientAssets } from "./pages-client-assets.js";
@@ -168,6 +169,14 @@ async function loadStaticPrerender(): Promise<StaticPrerender> {
     return staticRenderer.prerender;
   }
   throw new Error("[vinext] react-dom/static did not expose prerender().");
+}
+
+type ClientPrerenderModule = typeof import("./app-ssr-client-prerender.js");
+let clientPrerenderModule: Promise<ClientPrerenderModule> | undefined;
+
+/** Only Cache Components prerenders load the client prerender. */
+function loadClientPrerender(): Promise<ClientPrerenderModule> {
+  return (clientPrerenderModule ??= import("./app-ssr-client-prerender.js"));
 }
 
 function createUtf8Stream(html: string): ReadableStream<Uint8Array> {
@@ -775,6 +784,20 @@ export async function handleSsr(
         });
 
         const pprFallbackShellSignal = options?.pprFallbackShellSignal;
+        // A Cache Components render that produces a static document no client
+        // waits on (its build prerender, a regeneration, a deployment warm-up
+        // or a PPR fallback shell) is a client prerender, which a Client
+        // Component's synchronous platform I/O read aborts, as in Next.js (see
+        // `app-ssr-client-prerender.ts`).
+        const clientPrerender =
+          String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+          (options?.isStaticGeneration === true ||
+            pprFallbackShellSignal !== undefined ||
+            (options?.isCacheCandidate === true && options.waitForAllReady === true))
+            ? await loadClientPrerender()
+            : null;
+        const clientPrerenderRoute =
+          options?.preloadRoutePattern ?? requiredNavigationContext.pathname;
         const htmlCancellation = createRenderStreamCancellation();
         // React emits a preload `Link` header (capped to `maxHeadersLength`)
         // via `onHeaders`. It fires before the shell resolves, so `linkHeader`
@@ -820,6 +843,11 @@ export async function handleSsr(
           signal: options?.signal,
           onError(error: unknown) {
             if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
+              return undefined;
+            }
+            // A Cache Components prerender a synchronous platform I/O read
+            // aborted leaves what it stopped on its fallback.
+            if (clientPrerender && isPrerenderInterruptedError(error)) {
               return undefined;
             }
             if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
@@ -988,11 +1016,20 @@ export async function handleSsr(
             root: ReactElement,
           ): Promise<ReadableStream<Uint8Array>> => {
             const htmlAbortController = new AbortController();
-            const pendingHtml = runWithStreamedClientReferences(streamedReferences, () =>
+            const renderFallbackShell = () =>
               prerender(root, {
                 ...renderOptions,
                 signal: htmlAbortController.signal,
-              }),
+              });
+            const pendingHtml = runWithStreamedClientReferences(streamedReferences, () =>
+              clientPrerender
+                ? clientPrerender.runInClientPrerender(
+                    htmlAbortController,
+                    htmlAbortController.signal,
+                    clientPrerenderRoute,
+                    renderFallbackShell,
+                  )
+                : renderFallbackShell(),
             );
             // Known limitation: unlike Next.js, nothing waits for modules that
             // are still loading. A next/dynamic() without `loading` whose import
@@ -1023,12 +1060,22 @@ export async function handleSsr(
             }
           }
         } else {
-          let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
+          type HtmlRenderStream = Awaited<ReturnType<typeof renderToReadableStream>>;
+          // A client prerender finishes the whole document before it returns.
+          const renderHtmlStream = async (root: ReactElement): Promise<HtmlRenderStream> => {
+            if (!clientPrerender) return renderToReadableStream(root, renderOptions);
+            const document = await clientPrerender.prerenderClientDocument(
+              await loadStaticPrerender(),
+              root,
+              renderOptions,
+              clientPrerenderRoute,
+            );
+            return Object.assign(document, { allReady: Promise.resolve() });
+          };
+          let streamingHtmlStream: HtmlRenderStream | undefined;
           try {
             streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-              renderToReadableStream(ssrRoot, {
-                ...renderOptions,
-              }),
+              renderHtmlStream(ssrRoot),
             );
             renderComplete = streamingHtmlStream.allReady;
 
@@ -1044,13 +1091,11 @@ export async function handleSsr(
             let caughtRoot = prepareCaughtNotFoundRoot(error);
             if (caughtRoot) {
               for (;;) {
-                let caughtHtmlStream:
-                  | Awaited<ReturnType<typeof renderToReadableStream>>
-                  | undefined;
+                let caughtHtmlStream: HtmlRenderStream | undefined;
                 try {
                   const root = caughtRoot;
                   caughtHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-                    renderToReadableStream(root, renderOptions),
+                    renderHtmlStream(root),
                   );
                   if (options?.waitForAllReady === true) await caughtHtmlStream.allReady;
                   renderComplete = caughtHtmlStream.allReady;

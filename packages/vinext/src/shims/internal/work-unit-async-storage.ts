@@ -26,6 +26,12 @@ export type PrerenderStore = {
   readonly route?: string;
   /** Interrupts the owning prerender without exposing a catchable error to user code. */
   readonly signalPrerenderBailout?: (expression: string) => void;
+  /**
+   * Aborts the React prerender this work unit owns. A `prerender-client`
+   * render aborts it when a Client Component reads synchronous platform I/O,
+   * such as the current time (see `server/sync-platform-io.ts`).
+   */
+  readonly controller?: AbortController;
 };
 
 export type CacheStore = {
