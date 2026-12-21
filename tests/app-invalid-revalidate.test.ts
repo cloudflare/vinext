@@ -149,6 +149,32 @@ describe("invalid revalidate values", () => {
     expect(`${errors}\n${body}`).toMatch(ACTION_ERROR_ON_NOT_FOUND);
   });
 
+  it("names the interception for a fetch Server Action run from it", async () => {
+    // Next.js runs the action in the interception page's work store, so the
+    // action's own fetch (revalidate "2") names it, not the matched route.
+    const actionId = await formActionId();
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errors.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(" "));
+    });
+    // The browser sends an action from an intercepted page as an RSC request
+    // that carries the interception context.
+    const response = await fetchRsc(baseUrl, "/photos/1", {
+      method: "POST",
+      headers: {
+        Origin: baseUrl,
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Next-Action": actionId,
+        "X-Vinext-Interception-Context": "/feed",
+      },
+      body: "[]",
+    });
+    const body = await response.text();
+    expect(`${errors.join("\n")}\n${body}`).toContain(
+      'Invalid revalidate value "2" on "/feed/(..)photos/[id]", must be a non-negative number or false',
+    );
+  });
+
   it("names a metadata route while its dynamicParams check runs generateStaticParams", async () => {
     const { status, body, errors } = await request("/products/2/opengraph-image");
     expect(status).toBe(500);

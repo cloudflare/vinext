@@ -50,6 +50,7 @@ import {
 import { applyEdgeRuntimeHeader } from "./app-page-response.js";
 import {
   resolveAppPageActionRerenderTarget,
+  resolveAppPageInterceptState,
   resolveAppPageInterceptionSourceRootParams,
 } from "./app-page-request.js";
 import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
@@ -1803,11 +1804,29 @@ export async function handleServerActionRscRequest<
     // Like Next.js, the action runs with its page's implicit tags, so cache
     // reads inside it observe path invalidations, including its own
     // revalidatePath().
+    // Next.js runs an intercepted action, as it renders after it, in the
+    // interception page's work store, so the interception is resolved first
+    // and its re-render reuses it.
+    const actionInterceptState = options.currentRouteMatch
+      ? await resolveAppPageInterceptState({
+          cleanPathname: options.currentRoutePathname,
+          currentRoute: options.currentRouteMatch.route,
+          findIntercept: options.findIntercept,
+          getSourceRoute: options.getSourceRoute,
+          isRscRequest: true,
+        })
+      : undefined;
     if (options.currentRouteMatch) {
       setCurrentFetchSoftTags(
         buildServerActionPageTags(options.currentRouteMatch.route, options.cleanPathname),
       );
-      setCurrentFetchRoute(patternToNextRoute(options.currentRouteMatch.route.pattern));
+      setCurrentFetchRoute(
+        (actionInterceptState && actionInterceptState.kind !== "none"
+          ? interceptionWorkStoreRoute({
+              interceptSourcePageSegments: actionInterceptState.intercept.sourcePageSegments,
+            })
+          : null) ?? patternToNextRoute(options.currentRouteMatch.route.pattern),
+      );
     } else {
       // A route miss runs the action, and renders its not-found page after it,
       // in Next.js's /_not-found/page entry, whose work store route is
@@ -2027,6 +2046,7 @@ export async function handleServerActionRscRequest<
         findIntercept: options.findIntercept,
         getRouteParamNames: options.getRouteParamNames,
         getSourceRoute: options.getSourceRoute,
+        interceptState: actionInterceptState,
         isRscRequest: actionRerenderIsRscRequest,
         toInterceptOpts: options.toInterceptOpts,
       });
