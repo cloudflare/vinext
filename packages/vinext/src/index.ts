@@ -4642,11 +4642,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // goes for configs only vinext's CommonJS fallback can load (a
         // CommonJS file that "type": "module" makes Node load as ESM).
         // Only do this if the user hasn't already set css.postcss inline. A
-        // string css.postcss is where Vite searches for the config file.
+        // string css.postcss is where Vite searches for the config file. Like
+        // Vite, skip it when lightningcss is the CSS transformer: Vite never
+        // loads the PostCSS config then.
         // oxlint-disable-next-line typescript/no-explicit-any
         let postcssOverride: { plugins: any[] } | undefined;
         const userPostcss = config.css?.postcss;
-        if (!userPostcss || typeof userPostcss === "string") {
+        const usesLightningcss =
+          nextConfig.useLightningcss || config.css?.transformer === "lightningcss";
+        if (!usesLightningcss && (!userPostcss || typeof userPostcss === "string")) {
           postcssOverride = await resolvePostcssStringPlugins(root, userPostcss || undefined);
         }
 

@@ -549,6 +549,44 @@ describe("PostCSS config requiring a local CommonJS plugin under type: module", 
     },
   );
 
+  it("evaluates a .cjs config only once when it requires a misclassified .js file", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const counter = "__vinextPostcssConfigEvaluations";
+    const globals = globalThis as Record<string, unknown>;
+    delete globals[counter];
+    try {
+      const result = await resolvePostcssStringPlugins(path.join(FIXTURE, "evaluated-once"));
+      expect(result?.plugins).toHaveLength(1);
+      expect(result!.plugins[0]).toHaveProperty("postcss", true);
+      expect(globals[counter]).toBe(1);
+    } finally {
+      delete globals[counter];
+    }
+  });
+
+  it("doesn't load the PostCSS config when lightningcss is the CSS transformer", async () => {
+    const { createServer } = await import("vite");
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const dir = await createIsolatedFixture(FIXTURE, "vinext-postcss-lightningcss-");
+    const lightningServer = await createServer({
+      root: dir,
+      cacheDir: testCacheDir(dir),
+      configFile: false,
+      logLevel: "silent",
+      css: { transformer: "lightningcss" },
+      server: { port: 0, ws: false },
+      plugins: [vinext({ appDir: dir })],
+    });
+    try {
+      // Vite never uses PostCSS then, so vinext hands it no config.
+      expect(lightningServer.config.css.postcss).toBeUndefined();
+    } finally {
+      await lightningServer.close();
+      await removeIsolatedFixture(dir);
+    }
+  }, 60_000);
+
   it("finds a config in a parent directory, as Vite searches up to the workspace root", async () => {
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");

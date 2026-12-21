@@ -5,7 +5,6 @@ import { pathToFileURL } from "node:url";
 import { searchForWorkspaceRoot } from "vite";
 import {
   importExportWithCommonJsFallback,
-  isNestedCommonJsMisclassification,
   loadCommonJsModule,
   shouldRetryAsCommonJs,
 } from "../utils/commonjs-loader.js";
@@ -136,57 +135,61 @@ async function resolvePostcssStringPluginsUncached(
     return undefined;
   }
 
+  if (configPath.endsWith(".json") || configPath.endsWith(".yaml") || configPath.endsWith(".yml")) {
+    // JSON/YAML configs use object form — postcss-load-config handles these fine
+    return undefined;
+  }
+  // For .postcssrc without extension, check if it's JSON
+  if (
+    configPath.endsWith(".postcssrc") &&
+    fs.readFileSync(configPath, "utf-8").trim().startsWith("{")
+  ) {
+    // JSON format — postcss-load-config handles object form
+    return undefined;
+  }
+
   // Load the config file
   // oxlint-disable-next-line typescript/no-explicit-any
   let config: any;
-  let nativeImportError: unknown;
-  let nativeImportFailed = false;
-  try {
-    if (
-      configPath.endsWith(".json") ||
-      configPath.endsWith(".yaml") ||
-      configPath.endsWith(".yml")
-    ) {
-      // JSON/YAML configs use object form — postcss-load-config handles these fine
-      return undefined;
-    }
-    // For .postcssrc without extension, check if it's JSON
-    if (configPath.endsWith(".postcssrc")) {
-      const content = fs.readFileSync(configPath, "utf-8").trim();
-      if (content.startsWith("{")) {
-        // JSON format — postcss-load-config handles object form
-        return undefined;
-      }
-    }
-    const mod = await import(pathToFileURL(configPath).href);
-    config = mod.default ?? mod;
-  } catch (error) {
-    nativeImportError = error;
-    nativeImportFailed = true;
-  }
-
-  if (nativeImportFailed) {
+  if (configPath.endsWith(".cjs")) {
     // A `.cjs` config is CommonJS itself, but a local `.js` file it
-    // `require()`s is loaded as ESM under `"type": "module"`, and the error
-    // comes from that nested file. Retry only that failure: any other error
-    // is the config's own, and running it again would repeat its effects, so
-    // let Vite/postcss-load-config load the config and report it.
-    const retry = configPath.endsWith(".cjs")
-      ? isNestedCommonJsMisclassification(nativeImportError)
-      : shouldRetryAsCommonJs(nativeImportError, configPath);
-    if (!retry) return undefined;
-    // Vite's postcss-load-config would load the file natively and fail the
-    // same way, so give Vite the whole config.
+    // `require()`s is loaded as ESM under `"type": "module"`. vinext's
+    // CommonJS loader requires like Node does and compiles only such a file
+    // as CommonJS, so the config runs once: Vite's own import of a `.cjs`
+    // file reuses the module from Node's require cache.
+    let usedFallback = false;
+    let loadError: unknown;
+    let loadFailed = false;
     try {
-      return await processPostcssConfig(loadCommonJsModule(configPath), configPath, projectRoot);
-    } catch (error) {
-      // The config itself, or a plugin, parser or syntax in it, failed to
-      // evaluate, resolve or load. Vite can't load this config itself, so it
-      // would only report the CommonJS loading error: surface this one instead.
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`Failed to load PostCSS config (${configPath}): ${message}`, {
-        cause: error,
+      config = loadCommonJsModule(configPath, () => {
+        usedFallback = true;
       });
+    } catch (error) {
+      loadError = error;
+      loadFailed = true;
+    }
+    if (usedFallback) {
+      return processFallbackConfig(
+        () => {
+          if (loadFailed) throw loadError;
+          return config;
+        },
+        configPath,
+        projectRoot,
+      );
+    }
+    // The config's own error: let Vite/postcss-load-config load the config
+    // and report it, as it did before.
+    if (loadFailed) return undefined;
+  } else {
+    try {
+      const mod = await import(pathToFileURL(configPath).href);
+      config = mod.default ?? mod;
+    } catch (error) {
+      // A CommonJS `.js` config that `"type": "module"` makes Node load as
+      // ESM. Any other error is the config's own: Vite reports it.
+      if (!shouldRetryAsCommonJs(error, configPath)) return undefined;
+      return processFallbackConfig(() => loadCommonJsModule(configPath), configPath, projectRoot);
     }
   }
 
@@ -213,6 +216,28 @@ async function resolvePostcssStringPluginsUncached(
     // genuine plugin-factory error rather than a resolution miss, Vite's loader
     // re-surfaces it with a clearer message than this opaque build abort.
     return undefined;
+  }
+}
+
+/**
+ * Hand Vite the whole config only vinext's CommonJS fallback can load: Vite's
+ * postcss-load-config would load the file natively and fail.
+ */
+async function processFallbackConfig(
+  load: () => unknown,
+  configPath: string,
+  projectRoot: string,
+): Promise<PostcssConfigOverride> {
+  try {
+    return await processPostcssConfig(load(), configPath, projectRoot);
+  } catch (error) {
+    // The config itself, or a plugin, parser or syntax in it, failed to
+    // evaluate, resolve or load. Vite can't load this config itself, so it
+    // would only report the CommonJS loading error: surface this one instead.
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to load PostCSS config (${configPath}): ${message}`, {
+      cause: error,
+    });
   }
 }
 
