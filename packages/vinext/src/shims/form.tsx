@@ -57,7 +57,11 @@ import { withBasePath } from "./url-utils.js";
 import { createRscRequestHeaders, createRscRequestUrl } from "../server/app-rsc-cache-busting.js";
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../server/app-rsc-render-mode.js";
 import { AppElementsWire } from "../server/app-elements.js";
-import { VINEXT_MOUNTED_SLOTS_HEADER } from "../server/headers.js";
+import {
+  NEXT_ROUTER_PREFETCH_HEADER,
+  NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
+  VINEXT_MOUNTED_SLOTS_HEADER,
+} from "../server/headers.js";
 import { isBotUserAgent } from "../utils/html-limited-bots.js";
 
 // Mirrors `__NEXT_ROUTER_BASEPATH` exposure in `next/link` / `next/router`.
@@ -342,9 +346,15 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
       (entries) => {
         for (const entry of entries) {
           visible = entry.isIntersecting || entry.intersectionRatio > 0;
-          // The Form prefetches once; it keeps observing only to know whether
-          // it is still in view when its head request would go out.
-          if (visible && !prefetchStarted) {
+          // Next.js reschedules the task each time the Form comes back into
+          // view. A run whose head was dropped while the Form was away sends
+          // it on re-entry; the shell and a fresh head are reused, not fetched
+          // again.
+          if (!visible) {
+            prefetchStarted = false;
+            continue;
+          }
+          if (!prefetchStarted) {
             prefetchStarted = true;
             let setup: PendingPrefetchSetup | null = null;
             void (async () => {
@@ -375,6 +385,11 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 interceptionContext,
                 renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
               });
+              // An automatic prefetch's loading shell, as Link sends it: its
+              // head request carries `Next-Router-Prefetch` too, so middleware
+              // that reads it resolves both to the same route.
+              headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+              headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
               if (mountedSlotsHeader) {
                 headers.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
               }

@@ -1003,6 +1003,9 @@ describe("Form prefetch prop", () => {
     const headers = new Headers(init?.headers);
     expect(headers.get("Rsc")).toBe("1");
     expect(headers.get("X-Vinext-Rsc-Render-Mode")).toBe("prefetch-loading-shell");
+    // An automatic prefetch's loading shell, as Link sends it.
+    expect(headers.get("Next-Router-Prefetch")).toBe("1");
+    expect(headers.get("Next-Router-Segment-Prefetch")).toBe("1");
     expect(init).toMatchObject({ credentials: "include", priority: "low", purpose: "prefetch" });
   });
 
@@ -1288,12 +1291,14 @@ describe("Form prefetch prop", () => {
     ["stays mounted and in view", "none", 2],
     ["unmounts", "dispose", 1],
     ["leaves the viewport", "leave", 1],
+    ["leaves the viewport and comes back after it settles", "leave-and-return", 2],
   ] as const)(
     "sends the head of a server-resolved action only if the Form %s while its shell is pending",
     async (_label, drop, expectedFetches) => {
       // Next.js cancels a Form's prefetch task when the Form unmounts, its
-      // action changes or it leaves the viewport (client/components/links.ts).
-      // No manifest route matches the action, so its head waits on the shell.
+      // action changes or it leaves the viewport, and reschedules it when the
+      // Form comes back into view (client/components/links.ts). No manifest
+      // route matches the action, so its head waits on the shell.
       vi.stubEnv("NODE_ENV", "production");
       const effects: Array<() => void | (() => void)> = [];
       let resolveShell: (response: Response) => void = () => {};
@@ -1362,7 +1367,7 @@ describe("Form prefetch prop", () => {
 
       if (drop === "dispose") {
         for (const cleanup of cleanups) cleanup?.();
-      } else if (drop === "leave") {
+      } else if (drop === "leave" || drop === "leave-and-return") {
         intersect(false);
       }
       resolveShell(
@@ -1374,6 +1379,14 @@ describe("Form prefetch prop", () => {
         }),
       );
       await new Promise((resolve) => setTimeout(resolve, 20));
+      if (drop === "leave-and-return") {
+        // The head was dropped while the Form was away.
+        expect(fetch).toHaveBeenCalledOnce();
+        // Back in view, the rescheduled prefetch reuses the settled shell and
+        // sends the head.
+        intersect(true);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
 
       expect(fetch).toHaveBeenCalledTimes(expectedFetches);
       if (expectedFetches === 2) {
