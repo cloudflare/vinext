@@ -1424,6 +1424,21 @@ export async function prerenderPages({
           localizePagesPath(hasCustom404 ? "/404" : PRERENDER_NOT_FOUND_PATH, locale, config.i18n),
           hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
         );
+        // As in the page loop, a marked render (a custom `/404` or `_error`
+        // whose data methods `next build` rejects) fails the build.
+        if (
+          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+        ) {
+          void notFoundRes.body?.cancel().catch(() => {});
+          results.push({
+            route: "/404",
+            status: "error",
+            error: `renderPage returned ${notFoundRes.status} for ${localizePagesPath("/404", locale, config.i18n)}`,
+            fatal: true,
+          });
+          continue;
+        }
         // Same rule as the page loop: a conditional rewrite of the 404 path to
         // another file, API, or page must not become the deployment-wide 404.
         if (

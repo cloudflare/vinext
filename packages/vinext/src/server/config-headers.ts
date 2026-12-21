@@ -14,6 +14,7 @@ import { isCdnResponsePolicyHeader, isNonCacheableCdnResponsePolicy } from "./ca
 import {
   NEXTJS_CACHE_HEADER,
   VINEXT_CACHE_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
@@ -215,7 +216,8 @@ export function applyConfigHeadersToResponse(
     if (
       lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
       lowerName === VINEXT_ROUTE_MISS_HEADER ||
-      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER
+      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER ||
+      lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER
     ) {
       continue;
     }
@@ -313,6 +315,9 @@ export function applyConfigHeadersToHeaderRecord(
     findHeaderRecordKey(headers, "set-cookie") !== undefined;
   for (const header of matched) {
     const lowerName = header.key.toLowerCase();
+    // The prerender's render-error marker, which only the server sets: a
+    // config copy would fail the build for a valid page.
+    if (lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
     if (lowerName === "set-cookie") {
       if (!middlewareSetsCookie) appendHeaderRecord(headers, lowerName, header.value);
     } else if (lowerName === "vary") {

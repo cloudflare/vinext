@@ -1637,6 +1637,49 @@ describe("createPagesPageHandler — 405 method check", () => {
     expect(res.headers.get("Allow")).toBeNull();
   });
 
+  // Next.js answers 405 only for a getStaticProps page (base-server.ts
+  // `isSSG`); render.tsx throws the usage error of any other page first.
+  it("throws the getStaticPaths usage error before the 405 for a page without getStaticProps", async () => {
+    const routes = [
+      makeRoute(
+        "/:slug",
+        makePageModule({ getStaticPaths: async () => ({ paths: [], fallback: false }) }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (_url, r) => ({ route: r[0], params: { slug: "hello" } }),
+      }),
+    );
+    const res = await handler(makeRequest("/hello", "POST"), "/hello", null, null, null);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("Allow")).toBeNull();
+  });
+
+  it("returns 405 before the getStaticPaths usage error for a getStaticProps page", async () => {
+    const routes = [
+      makeRoute(
+        "/about",
+        makePageModule({
+          getStaticPaths: async () => ({ paths: [], fallback: false }),
+          getStaticProps: async () => ({ props: {} }),
+        }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (url, r) => {
+          const route = r.find((rt) => rt.pattern === url.split("?")[0]);
+          return route ? { route, params: {} } : null;
+        },
+      }),
+    );
+    const res = await handler(makeRequest("/about", "POST"), "/about", null, null, null);
+    expect(res.status).toBe(405);
+  });
+
   it("does not 405 on /404 pattern (error pages are exempt)", async () => {
     const routes = [makeRoute("/404", makePageModule())];
     const handler = createPagesPageHandler(

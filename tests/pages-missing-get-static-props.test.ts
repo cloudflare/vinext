@@ -27,8 +27,11 @@ const NON_DYNAMIC_ERROR =
 const MISSING_PATHS_ERROR =
   "getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.";
 
-async function prerenderFixture(fixtureDir: string): Promise<PrerenderRouteResult[]> {
-  const pagesBundlePath = await buildPagesFixture(fixtureDir);
+async function prerenderFixture(
+  fixtureDir: string,
+  nextConfig?: Parameters<typeof buildPagesFixture>[1],
+): Promise<PrerenderRouteResult[]> {
+  const pagesBundlePath = await buildPagesFixture(fixtureDir, nextConfig);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-missing-gsp-"));
   try {
     const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
@@ -68,6 +71,12 @@ describe("Catches Missing getStaticProps", () => {
       const res = await fetch(`${baseUrl}/hello`);
       const html = await res.text();
       expect(html).toMatch(ERROR_REGEX);
+
+      // Next.js answers 405 only for a getStaticProps page, so any other
+      // method still gets the error.
+      const post = await fetch(`${baseUrl}/hello`, { method: "POST" });
+      expect(post.status).toBe(500);
+      expect(await post.text()).toMatch(ERROR_REGEX);
     } finally {
       await server.close();
     }
@@ -134,7 +143,14 @@ describe("getStaticPaths usage checks next to it in render.tsx", () => {
 describe("getStaticPaths usage errors that fail next build", () => {
   it("fails the build only for the pages next build rejects", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const routes = await prerenderFixture(BUILD_FIXTURE_DIR);
+    const routes = await prerenderFixture(BUILD_FIXTURE_DIR, {
+      headers: async () => [
+        {
+          source: "/config-marked",
+          headers: [{ key: "x-vinext-prerender-render-error", value: "pages-data-methods" }],
+        },
+      ],
+    });
 
     // A custom `_app` inheriting App.getInitialProps keeps its pages static.
     expect(routeErrors(routes, "/non-dynamic")).toEqual([
@@ -144,6 +160,10 @@ describe("getStaticPaths usage errors that fail next build", () => {
     expect(routeErrors(routes, "/500")).toEqual([
       expect.objectContaining({ status: "error", fatal: true }),
     ]);
+    // So does a custom `/404`, which is rendered apart from the other pages.
+    expect(routeErrors(routes, "/404")).toEqual([
+      expect.objectContaining({ status: "error", fatal: true }),
+    ]);
     // The edge runtime doesn't exempt a getStaticProps page.
     expect(routeErrors(routes, "/edge-ssg")).toEqual([
       expect.objectContaining({ status: "error", fatal: true }),
@@ -151,5 +171,9 @@ describe("getStaticPaths usage errors that fail next build", () => {
     // Next.js never prerenders these, nor calls their getStaticPaths.
     expect(routeErrors(routes, "/edge/:slug")).toEqual([]);
     expect(routeErrors(routes, "/initial-props/:slug")).toEqual([]);
+    // Only the server marks a render error: a copy of its marker from
+    // next.config headers or middleware leaves a valid page rendered.
+    expect(routeErrors(routes, "/config-marked")).toEqual([{ status: "rendered" }]);
+    expect(routeErrors(routes, "/middleware-marked")).toEqual([{ status: "rendered" }]);
   }, 120_000);
 });

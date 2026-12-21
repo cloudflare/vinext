@@ -35,6 +35,7 @@ import {
 } from "./pages-page-data.js";
 import type { PagesPageModule } from "./pages-page-data.js";
 import {
+  assertPagesStaticPathsUsage,
   PagesStaticPathsUsageError,
   pagesStaticPathsUsageFailsBuild,
 } from "./pages-static-paths-usage.js";
@@ -1012,6 +1013,13 @@ export function createPagesPageHandler(
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
           return renderErrorResponse("Page has no default export");
+        }
+
+        // Next.js answers 405 only for a getStaticProps page (base-server.ts
+        // `isSSG`), so a page without one throws its usage error first, for
+        // any method (render.tsx).
+        if (!pageModule.getStaticProps) {
+          assertPagesStaticPathsUsage(pageModule, routePattern, route.isDynamic);
         }
 
         // Reject non-GET/HEAD on static (no getServerSideProps) routes with

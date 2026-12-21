@@ -1156,6 +1156,17 @@ export function createSSRHandler(
           return;
         }
 
+        // Next.js answers 405 only for a getStaticProps page (base-server.ts
+        // `isSSG`), so a page without one throws its usage error first, for
+        // any method (render.tsx). A getStaticProps page is checked below.
+        if (!pageModule.getStaticProps) {
+          assertPagesStaticPathsUsage(
+            pageModule,
+            patternToNextFormat(route.pattern),
+            route.isDynamic,
+          );
+        }
+
         // Refs #1463: reject non-GET/HEAD methods on static (no
         // getServerSideProps) Pages routes with 405 + Allow: GET, HEAD.
         // Skip for error/status pages (/_error, /404, /500), data requests

@@ -86,6 +86,7 @@ import {
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
@@ -898,6 +899,9 @@ export async function runPagesRequest(
   // here, so it never reaches the page render or any response produced after
   // this point (middleware's own terminal responses returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
+  // Likewise only the server marks a prerender render error; a copy would fail
+  // the build for a valid page.
+  delete middlewareHeaders[VINEXT_PRERENDER_RENDER_ERROR_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
   // middleware headers it staged (resolve-routes returns no resHeaders for
