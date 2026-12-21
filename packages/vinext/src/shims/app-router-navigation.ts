@@ -2711,7 +2711,12 @@ const _appRouter: AppRouterInstance = {
           : resolveAutoAppRoutePrefetch(rewrittenPrefetchHref ?? fullHref, interceptionContext);
       const reusable = policy.shouldPrefetch && policy.cacheForNavigation;
       const requiresRouteTreePrefetch = policy.requiresRouteTreePrefetch === true;
-      if (kind === "auto" && policy.prefetchesHead === true) {
+      // The head goes out after the loading shell, as Next.js sends its
+      // `metadata-only` request once the route tree has arrived, and only while
+      // the shell is wanted: a navigation that would reuse a visited response
+      // has its head already.
+      const prefetchHead = () => {
+        if (kind !== "auto" || policy.prefetchesHead !== true) return;
         void prefetchAppRouteHead({
           fetchHead: (headRscUrl, headHeaders) =>
             scheduleAppPrefetchFetch(
@@ -2729,7 +2734,7 @@ const _appRouter: AppRouterInstance = {
           mountedSlotsHeader,
           priority: "low",
         }).catch(() => {});
-      }
+      };
       // The call-time header snapshot defaults to AUTO/learning semantics.
       // A full reusable prefetch is the one policy that suppresses this header.
       if (reusable && kind === "full") {
@@ -2782,6 +2787,7 @@ const _appRouter: AppRouterInstance = {
         hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
       ) {
         attachPrefetchInvalidationCallback(cacheKey, options?.onInvalidate);
+        prefetchHead();
         return;
       }
       if (reusable) {
@@ -2887,6 +2893,7 @@ const _appRouter: AppRouterInstance = {
             }
           : { ...sharedBehavior, cacheForNavigation: false, optimisticRouteShell: true },
       );
+      prefetchHead();
     })()
       .catch((error: unknown) => {
         console.error("[vinext] RSC prefetch setup error:", error);

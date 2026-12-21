@@ -529,7 +529,12 @@ function prefetchUrl(
             ? resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
             : resolveFullAppRoutePrefetch();
         if (!autoPrefetch.shouldPrefetch) return;
-        if (mode === "auto" && autoPrefetch.prefetchesHead === true) {
+        // The head goes out after the loading shell, as Next.js sends its
+        // `metadata-only` request once the route tree has arrived, and only
+        // while the shell is wanted: a navigation that would reuse a visited
+        // response has its head already.
+        const prefetchHead = () => {
+          if (mode !== "auto" || autoPrefetch.prefetchesHead !== true) return;
           const ownerLeaveCount = owner?.leaveCount;
           void prefetchAppRouteHead({
             fetchHead: (headRscUrl, headHeaders) => {
@@ -555,7 +560,7 @@ function prefetchUrl(
             onReuse: (entry) => joinOwnedLinkPrefetch(entry.fetchPromise, owner),
             priority,
           }).catch(() => {});
-        }
+        };
 
         const isOptimisticRouteShellPrefetch = !autoPrefetch.cacheForNavigation;
         const hasSearchParams = new URL(fullHref, window.location.href).search !== "";
@@ -621,6 +626,7 @@ function prefetchUrl(
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
           joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner);
+          prefetchHead();
           return;
         }
         if (autoPrefetch.cacheForNavigation) {
@@ -852,6 +858,7 @@ function prefetchUrl(
             searchAgnosticShell: fetchesDynamicShell,
           },
         );
+        prefetchHead();
       } else if (HAS_PAGES_ROUTER && window.__NEXT_DATA__) {
         // Pages Router prefetch. When a code-split loader is registered for
         // the target route (prod builds expose them on window via the

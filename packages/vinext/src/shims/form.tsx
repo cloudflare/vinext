@@ -343,13 +343,14 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               );
               // Next.js's Form prefetches through the same shell-stage path as
               // an automatic Link prefetch, which fetches the head of a route
-              // without Partial Prefetching too.
+              // without Partial Prefetching too, after the loading shell.
               const { resolveAutoAppRoutePrefetch } =
                 await import("./internal/app-route-prefetch-policy.js");
-              if (
+              const prefetchesHead =
                 resolveAutoAppRoutePrefetch(prefetchHref, interceptionContext).prefetchesHead ===
-                true
-              ) {
+                true;
+              const prefetchHead = () => {
+                if (!prefetchesHead) return;
                 void prefetchAppRouteHead({
                   fetchHead: (headRscUrl, headHeaders) =>
                     fetch(headRscUrl, {
@@ -364,7 +365,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                   mountedSlotsHeader,
                   priority: "low",
                 }).catch(() => {});
-              }
+              };
               const headers = createRscRequestHeaders({
                 interceptionContext,
                 renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
@@ -380,7 +381,10 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               // prefetch is not reused: this Form prefetches only once, and the
               // Link cancels its request if it leaves before the request starts.
               const prefetched = getPrefetchedUrls();
-              if (prefetched.has(cacheKey)) return;
+              if (prefetched.has(cacheKey)) {
+                prefetchHead();
+                return;
+              }
               if (
                 hasPrefetchCacheEntryForNavigation(
                   rscUrl,
@@ -413,6 +417,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                   optimisticRouteShell: true,
                 },
               );
+              prefetchHead();
             })();
             observer.unobserve(node);
           }

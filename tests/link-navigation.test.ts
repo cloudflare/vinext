@@ -11,6 +11,7 @@ import {
 } from "../packages/vinext/src/shims/link-prefetch.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import {
@@ -2156,7 +2157,8 @@ describe("Link prefetch scheduling", () => {
     // Next.js's automatic prefetch of a route it renders dynamically never
     // renders the page, with or without search params. It is kept for the
     // static period, so a hover doesn't fetch again, and a cache invalidation
-    // re-prefetches the same cheap shell.
+    // re-prefetches the same cheap shell. The route has no loading boundary,
+    // so its head follows the shell in a request of its own.
     const renderModeOf = (call: unknown[] | undefined) =>
       new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
         VINEXT_RSC_RENDER_MODE_HEADER,
@@ -2178,19 +2180,22 @@ describe("Link prefetch scheduling", () => {
         expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
           APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
+        await waitForFetchCalls(result.fetch, 2);
+        expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
         const entry = Array.from(getPrefetchCache().values())[0];
         await entry?.pending;
         expect(entry?.cacheForNavigation).toBe(false);
 
         result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
         await flushPrefetchTasks();
-        expect(result.fetch).toHaveBeenCalledTimes(1);
+        expect(result.fetch).toHaveBeenCalledTimes(2);
 
         invalidatePrefetchCache();
-        await waitForFetchCalls(result.fetch, 2);
-        expect(renderModeOf(result.fetch.mock.calls[1])).toBe(
+        await waitForFetchCalls(result.fetch, 4);
+        expect(renderModeOf(result.fetch.mock.calls[2])).toBe(
           APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
+        expect(renderModeOf(result.fetch.mock.calls[3])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
       } finally {
         result.restoreNodeEnv();
       }
@@ -2298,14 +2303,15 @@ describe("Link prefetch scheduling", () => {
 
     try {
       observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 1);
+      await waitForFetchCalls(result.fetch, 2);
       expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
       );
+      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
 
       invalidatePrefetchCache();
-      await waitForFetchCalls(result.fetch, 2);
-      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(
+      await waitForFetchCalls(result.fetch, 3);
+      expect(renderModeOf(result.fetch.mock.calls[2])).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
       );
     } finally {
