@@ -205,7 +205,7 @@ describe("CommonJS repairs of object-literal exports", () => {
   async function convertWithObjectKeys(source: string): Promise<string> {
     const transformed = await transformCommonJs(source, id);
     if (!transformed) throw new Error("vite-plugin-commonjs left the module unchanged");
-    const withKeys = addModuleExportsObjectKeys(source, transformed, id);
+    const withKeys = addModuleExportsObjectKeys(source, { code: transformed.code }, id);
     expect(withKeys?.code).toMatch(/^\/\* \[vinext:commonjs\] helpers-S \*\//);
     return runHandler(commonJsProloguePlugin, withKeys!.code);
   }
