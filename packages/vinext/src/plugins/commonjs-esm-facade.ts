@@ -111,8 +111,9 @@ function moduleExportsObjectLiteral(
  * chain such as `exports = module.exports = { … }` or in a declaration such as
  * `const api = module.exports = { … }`).
  *
- * Accessors are left out: the facade reads each key once the module has run,
- * and calling a getter there would run code the module never runs itself.
+ * Accessors are left out, along with any data property of the same key in
+ * any of the literals: the facade reads each key once the module has run, and
+ * calling a getter there would run code the module never runs itself.
  */
 function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
   const keys = new Set<string>();
@@ -129,17 +130,20 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
       if (literal) literals.push(literal);
     }
   }
+  const accessorKeys = new Set<string>();
   for (const literal of literals) {
     for (const property of literal.properties) {
-      if (property.type !== "Property" || property.kind !== "init") continue;
+      if (property.type !== "Property") continue;
       const key = property.computed
         ? staticStringValue(property.key)
         : property.key.type === "Identifier"
           ? property.key.name
           : staticStringValue(property.key);
-      if (key !== null) keys.add(key);
+      if (key !== null) (property.kind === "init" ? keys : accessorKeys).add(key);
     }
   }
+  // A key that any of the literals defines as an accessor may end up one.
+  for (const key of accessorKeys) keys.delete(key);
   return keys;
 }
 

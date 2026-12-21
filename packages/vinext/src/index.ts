@@ -1001,16 +1001,19 @@ function commonjsTransformFilter(
   return undefined;
 }
 
+// The extensions Node reads as CommonJS outside any package scope.
+const LOOSE_COMMONJS_EXTENSION_RE = /\.c?js$/i;
+
 /**
- * Whether `file` (slash-normalized, without a query) sits in a `node_modules`
- * directory without belonging to a package there, like Next.js's module-ids
- * fixture's `node_modules/external-module-with-long-name.js`. Node's package
- * scope lookup stops at a `node_modules` directory, so such a file is
- * CommonJS, and no dependency pre-bundle covers it: the browser would get its
- * `module.exports` as is.
+ * Whether `file` (slash-normalized, without a query) is a `.js` or `.cjs` file
+ * in a `node_modules` directory that doesn't belong to a package there, like
+ * Next.js's module-ids fixture's `node_modules/external-module-with-long-name.js`.
+ * Node's package scope lookup stops at a `node_modules` directory, so such a
+ * file is CommonJS (an `.mjs` one stays ESM), and no dependency pre-bundle
+ * covers it: the browser would get its `module.exports` as is.
  */
 function isLooseNodeModulesFile(file: string): boolean {
-  if (!file.includes("/node_modules/")) return false;
+  if (!LOOSE_COMMONJS_EXTENSION_RE.test(file) || !file.includes("/node_modules/")) return false;
   let directory = path.dirname(file);
   while (path.basename(directory) !== "node_modules") {
     if (fs.existsSync(path.join(directory, "package.json"))) return false;

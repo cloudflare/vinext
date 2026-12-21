@@ -209,6 +209,26 @@ describe("addModuleExportsObjectKeys", () => {
     expect((await exportedValues(added!)).foo).toBe(1);
   });
 
+  it("leaves a key alone when an accessor in the same literal defines it", async () => {
+    const source = `module.exports = { foo: 1, get foo() { throw new Error("getter ran"); } };`;
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeUndefined();
+  });
+
+  it("leaves a key alone when an accessor in a later literal defines it", async () => {
+    const source = [
+      `module.exports = { foo: 1 };`,
+      `module.exports = { bar: 2, get foo() { throw new Error("getter ran"); } };`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeDefined();
+    expect(added).not.toMatch(/ as foo\b/);
+    // Evaluating the module doesn't call the getter.
+    expect((await exportedValues(added!)).bar).toBe(2);
+  });
+
   it("doesn't export then, which would make the namespace thenable", async () => {
     // A `then` that isn't a function: the test runner's own interop would
     // resolve the import through a callable one on the default export.
