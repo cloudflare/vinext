@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "pathslash";
 import { isUnknownRecord } from "../utils/record.js";
+import { resolvePackageJsonPath } from "../utils/resolve-package-json.js";
 
 // Keep in sync with Next.js 16.2.6:
 // packages/next/src/lib/server-external-packages.jsonc
@@ -108,7 +110,12 @@ export function findOpenTelemetryPackages(root: string): string[] {
  * turbopack/crates/turbopack-ecmascript/src/analyzer/well_known/kinds.rs
  * (`NodeBindings`, `NodeGypBuild`, `NodePreGypFind`) in Next.js.
  */
-const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gyp", "node-pre-gyp"];
+export const NATIVE_ADDON_LOADERS = [
+  "bindings",
+  "node-gyp-build",
+  "@mapbox/node-pre-gyp",
+  "node-pre-gyp",
+];
 
 /**
  * Finds the project's direct dependencies that load a native addon: they ship
@@ -125,9 +132,11 @@ const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gy
  * from the project root at runtime, and a transitive one may not.
  */
 export function findNativeAddonPackages(root: string): string[] {
+  const resolver = createRequire(path.join(root, "package.json"));
   return readDirectDependencyNames(root).filter((name) => {
-    const packageDir = findInstalledPackageDir(root, name);
-    if (!packageDir) return false;
+    const packageJsonPath = resolvePackageJsonPath(name, resolver);
+    if (!packageJsonPath) return false;
+    const packageDir = path.dirname(packageJsonPath);
     if (fs.existsSync(path.join(packageDir, "binding.gyp"))) return true;
     const packageJson = readPackageJson(packageDir);
     if (!packageJson) return false;
@@ -150,18 +159,6 @@ function readPackageJson(dir: string): Record<string, unknown> | null {
     return null;
   }
   return isUnknownRecord(packageJson) ? packageJson : null;
-}
-
-/** Finds `node_modules/<name>` the way Node resolves it from `root`. */
-function findInstalledPackageDir(root: string, name: string): string | null {
-  let dir = root;
-  while (true) {
-    const candidate = path.join(dir, "node_modules", name);
-    if (fs.existsSync(path.join(candidate, "package.json"))) return candidate;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
 }
 
 function readDirectDependencyNames(root: string): string[] {

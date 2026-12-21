@@ -11,12 +11,18 @@
  * (Next.js externalizes Pages Router dependencies with webpack, and Turbopack
  * resolves `bindings` itself in both routers). The fixture's stand-in packages
  * live in `fixtures/prerender-native-module/node_modules`, shared by its
- * Pages Router and App Router apps; the "binary" is a JSON stub.
+ * Pages Router and App Router apps; the "binary" is a JSON stub. As in the
+ * Next.js fixture, `native-addon` requires `bindings` without declaring it:
+ * only the app depends on it, so standalone output must still ship it.
  */
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { createBuilder } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { emitStandaloneOutput } from "../packages/vinext/src/build/standalone.js";
 import vinext from "../packages/vinext/src/index.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/prerender-native-module");
@@ -25,6 +31,20 @@ const expectedUsers = [
   { id: 1, first_name: "john", last_name: "deux" },
   { id: 2, first_name: "zeit", last_name: "geist" },
 ];
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close(() => {
+        if (address && typeof address === "object") resolve(address.port);
+        else reject(new Error("no port"));
+      });
+    });
+  });
+}
 
 function readProps(html: string): unknown {
   const match = html.match(/<p id="props">([^<]*)<\/p>/);
@@ -79,6 +99,50 @@ describe.each([
     expect(html).toContain('<p id="index">index page</p>');
     expect(readProps(html)).toEqual({ index: true });
   });
+
+  it("serves the addon's data from standalone output run outside the project", async () => {
+    // Start the standalone server from a directory outside the fixture, so
+    // nothing resolves from the fixture's node_modules.
+    emitStandaloneOutput({ root, outDir: distDir });
+    const standaloneDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-native-addon-"));
+    await fs.cp(path.join(distDir, "standalone"), standaloneDir, { recursive: true });
+    await fs.copyFile(path.join(root, "users.json"), path.join(standaloneDir, "users.json"));
+    const port = await getFreePort();
+    const child = spawn(process.execPath, ["server.js"], {
+      cwd: standaloneDir,
+      env: { ...process.env, PORT: String(port), HOST: "127.0.0.1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+
+    try {
+      let response: Response | undefined;
+      for (let attempt = 0; attempt < 300 && child.exitCode === null; attempt++) {
+        try {
+          response = await fetch(`http://127.0.0.1:${port}/blog/first`);
+          break;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+      if (!response) throw new Error(`standalone server did not start:\n${output}`);
+      const html = await response.text();
+      expect(response.status, output).toBe(200);
+      expect(readProps(html)).toEqual({
+        params: { slug: "first" },
+        blog: true,
+        contextAware: true,
+        users: expectedUsers,
+      });
+    } finally {
+      child.kill();
+      await exited;
+      await fs.rm(standaloneDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it.each(["first", "second"])("should render /blog/%s correctly", async (slug) => {
     const html = await fs.readFile(path.join(prerenderedDir, "blog", `${slug}.html`), "utf-8");
