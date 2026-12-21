@@ -351,9 +351,12 @@ async function bufferRouteImageSource(
   if (bytes === null) return sourceTooLargeResponse();
   const length = bytes.byteLength;
   if (length === 0) return invalidImageSourceResponse();
-  const headers = new Headers();
   const type = sniffImageContentType(bytes) ?? detectSvgContentType(bytes);
-  if (type !== null) headers.set("Content-Type", type);
+  // Like Next.js' imageOptimizerTransform, a source whose bytes are not one
+  // image type, such as a page's HTML or a PDF, is not a valid image.
+  if (type === null || !type.startsWith("image/")) return invalidImageSourceResponse();
+  const headers = new Headers();
+  headers.set("Content-Type", type);
   headers.set("Content-Length", String(length));
   const cacheControl = source.headers.get("Cache-Control");
   if (cacheControl !== null) headers.set("Cache-Control", cacheControl);

@@ -719,10 +719,11 @@ describe("App Router Production server worker entry compatibility", () => {
 
       // A source a route serves renders in the response stage, like a direct
       // request (Next.js: test/e2e/og-api/index.test.ts). This one's body is
-      // not an image.
+      // not an image, which Next.js' imageOptimizerTransform refuses as no
+      // valid image.
       const page = await requestImage("/page.png");
       expect(page.status).toBe(400);
-      expect(await page.text()).toBe('"url" parameter is valid but image type is not allowed');
+      expect(await page.text()).toBe("The requested resource isn't a valid image.");
       expect(dispatchResponseStage).toHaveBeenCalledOnce();
       const [pageRequest] = dispatchResponseStage.mock.calls[0] as unknown as [Request];
       expect(new URL(pageRequest.url).pathname).toBe("/page.png");
