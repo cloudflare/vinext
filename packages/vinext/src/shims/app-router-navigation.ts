@@ -1523,16 +1523,6 @@ export async function prefetchAppRouteHead(options: {
   shellHeaders: Headers;
 }): Promise<void> {
   const { fullHref, interceptionContext, mountedSlotsHeader } = options;
-  if (options.renderedRoute !== undefined) {
-    const { prefetchesHead, shellRscUrl } = options.renderedRoute;
-    const shell = getPrefetchCache().get(
-      AppElementsWire.encodeCacheKey(shellRscUrl, interceptionContext),
-    );
-    await (shell?.pending ?? Promise.resolve()).catch(() => {});
-    // The server names the path it rendered, after any rewrite.
-    const renderedPathAndSearch = shell?.snapshot?.renderedPathAndSearch;
-    if (!renderedPathAndSearch || !prefetchesHead(renderedPathAndSearch)) return;
-  }
   const headers = new Headers(options.shellHeaders);
   // An automatic prefetch is a shell-stage task, whose legacy request,
   // `metadata-only` included, carries `Next-Router-Prefetch: 1` and no segment
@@ -1541,12 +1531,25 @@ export async function prefetchAppRouteHead(options: {
   headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
   headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
   headers.set(VINEXT_RSC_RENDER_MODE_HEADER, APP_RSC_RENDER_MODE_PREFETCH_HEAD);
-  // A cache invalidation while the URL is computed must not let this insert
-  // an entry from the generation it voided.
+  // The callers don't wait for this, so their own setup may have ended. This
+  // registers its own before the first await: a navigation to the same href
+  // renders the head itself, and a cache invalidation voids the generation,
+  // so neither may let this insert an entry afterwards.
   const destination = toAppPrefetchDestination(fullHref);
   const setup = destination === null ? null : beginPrefetchSetup(destination);
   let rscUrl: string;
   try {
+    if (options.renderedRoute !== undefined) {
+      const { prefetchesHead, shellRscUrl } = options.renderedRoute;
+      const shell = getPrefetchCache().get(
+        AppElementsWire.encodeCacheKey(shellRscUrl, interceptionContext),
+      );
+      await (shell?.pending ?? Promise.resolve()).catch(() => {});
+      if (setup?.cancelled) return;
+      // The server names the path it rendered, after any rewrite.
+      const renderedPathAndSearch = shell?.snapshot?.renderedPathAndSearch;
+      if (!renderedPathAndSearch || !prefetchesHead(renderedPathAndSearch)) return;
+    }
     rscUrl = await createRscRequestUrl(fullHref, headers);
   } finally {
     if (setup !== null) endPrefetchSetup(setup);

@@ -729,6 +729,49 @@ describe("prefetch cache eviction", () => {
     expect(navigation.findPrefetchedHead(sourceRscUrl, null, null)?.snapshot).toBeDefined();
   });
 
+  it("automatic router.prefetch sends no head for a server-resolved href once a navigation to it starts", async () => {
+    // A navigation to the same href renders its own metadata, so a head
+    // prefetch still waiting on the learning shell must not go out after it.
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        patternParts: ["dashboard"],
+        isDynamic: false,
+        rendersDynamically: true,
+      },
+    ];
+    vi.resetModules();
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const shell = createDeferredResponse();
+    const fetch = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => shell.promise);
+    const navigate = vi.fn(async (_href: string) => {});
+    (globalThis as any).fetch = fetch;
+    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: { navigate },
+    };
+
+    navigation.appRouterInstance.prefetch("/source");
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    await settlePrefetchSetup();
+    navigation.appRouterInstance.push("/source");
+    await waitForPrefetchSetup(() => navigate.mock.calls.length === 1);
+
+    shell.resolve(
+      new Response("flight", {
+        headers: {
+          "content-type": "text/x-component",
+          "x-vinext-rendered-path-and-search": encodeURIComponent("/dashboard"),
+        },
+      }),
+    );
+    await settlePrefetchSetup();
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
+    expect(navigation.findPrefetchedHead(sourceRscUrl, null, null)).toBeNull();
+  });
+
   it("automatic router.prefetch keeps a head fresh from when it arrived", async () => {
     // generateMetadata() can take longer than the stale window. Next.js dates a
     // fulfilled entry from the response (resolveStaleAt(now, ...) in
