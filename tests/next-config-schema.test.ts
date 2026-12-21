@@ -126,15 +126,42 @@ describe("formatUnrecognizedNextConfigKeysWarning", () => {
         "next.config.js",
       ),
     ).toBeNull();
-    // loadConfig throws for these moved keys before validating the schema.
+    // loadConfig throws for these moved keys before validating the schema,
+    // unless they are `undefined`, which zod then reports as unrecognized.
     for (const key of ["turbopackGenerateComponentChunks", "turbopackChunkingHeuristics"]) {
       expect(
         formatUnrecognizedNextConfigKeysWarning(
-          { experimental: { [key]: true } },
+          { badKey: true, experimental: { [key]: true } },
           "next.config.js",
         ),
       ).toBeNull();
+      expect(
+        formatUnrecognizedNextConfigKeysWarning(
+          { experimental: { [key]: undefined } },
+          "next.config.js",
+        ),
+      ).toBe(expectedWarning([`Unrecognized key(s) in object: '${key}' at "experimental"`]));
     }
+  });
+
+  it("checks keys only of values zod parses as objects", () => {
+    // zod reports a type issue, not unrecognized keys, for a Date, Map, Set or
+    // promise, and checks the keys of class instances and RegExps.
+    const withTypo = <T extends object>(value: T) => Object.assign(value, { typo: true });
+    for (const compiler of [
+      withTypo(new Date()),
+      withTypo(new Map()),
+      withTypo(new Set()),
+      withTypo(Promise.resolve()),
+    ]) {
+      expect(formatUnrecognizedNextConfigKeysWarning({ compiler }, "next.config.js")).toBeNull();
+    }
+    expect(
+      formatUnrecognizedNextConfigKeysWarning({ compiler: withTypo(/x/) }, "next.config.js"),
+    ).toBe(expectedWarning([`Unrecognized key(s) in object: 'typo' at "compiler"`]));
+    expect(formatUnrecognizedNextConfigKeysWarning(withTypo(new Date()), "next.config.js")).toBe(
+      null,
+    );
   });
 
   it("counts inherited enumerable keys, as zod's for...in does", () => {

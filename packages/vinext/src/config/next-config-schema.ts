@@ -9,8 +9,6 @@
  * the order zod reports them (a strict object's nested issues first, then its
  * own unrecognized keys).
  */
-import { isUnknownRecord } from "../utils/record.js";
-
 type StrictObjectSchema = {
   keys: readonly string[];
   /** Strict objects nested under a key, as the value itself, array items or record values. */
@@ -355,21 +353,21 @@ function collectUnrecognizedKeys(
     const child = value[key];
     if (!nested) continue;
     if (nested.kind === "object") {
-      if (isUnknownRecord(child)) {
+      if (isZodObject(child)) {
         collectUnrecognizedKeys(child, nested.schema, [...configPath, key], issues);
       }
     } else if (nested.kind === "array") {
       if (Array.isArray(child)) {
         child.forEach((item: unknown, index) => {
-          if (isUnknownRecord(item)) {
+          if (isZodObject(item)) {
             collectUnrecognizedKeys(item, nested.schema, [...configPath, key, index], issues);
           }
         });
       }
-    } else if (isUnknownRecord(child)) {
+    } else if (isZodObject(child)) {
       for (const recordKey of enumerableKeys(child)) {
         const item = child[recordKey];
-        if (isUnknownRecord(item)) {
+        if (isZodObject(item)) {
           collectUnrecognizedKeys(item, nested.schema, [...configPath, key, recordKey], issues);
         }
       }
@@ -378,6 +376,19 @@ function collectUnrecognizedKeys(
   const known = new Set(schema.keys);
   const unrecognized = enumerableKeys(value).filter((key) => !known.has(key));
   if (unrecognized.length > 0) issues.push({ path: configPath, keys: unrecognized });
+}
+
+/**
+ * Whether zod parses the value as an object (`getParsedType` in zod v3), so a
+ * strict object or record schema checks its keys. Class instances and RegExps
+ * count; arrays, promises, Maps, Sets and Dates don't, and get a type issue
+ * instead, which this check doesn't port.
+ */
+function isZodObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const thenable = value as { then?: unknown; catch?: unknown };
+  if (typeof thenable.then === "function" && typeof thenable.catch === "function") return false;
+  return !(value instanceof Map || value instanceof Set || value instanceof Date);
 }
 
 /**
@@ -408,19 +419,29 @@ function formatIssuePath(configPath: ConfigPath): string {
 }
 
 /**
- * Port of `normalizeNextConfigZodErrors`'s fatal cases for unrecognized keys,
- * plus the two moved `experimental` keys loadConfig throws for before
- * validating: Next.js exits the build for these instead of warning. vinext
- * doesn't port the fatal errors, so they are left out of the warning.
+ * Port of `normalizeNextConfigZodErrors`'s fatal cases for unrecognized keys:
+ * Next.js exits the build for these instead of warning. vinext doesn't port
+ * the fatal errors, so they are left out of the warning.
  */
 function isFatalIssue(issue: UnrecognizedKeysIssue, message: string): boolean {
   return (
     issue.path[0] === "experimental" &&
-    (message.includes("turbopackPersistentCaching") ||
-      message.includes("dynamicIO") ||
-      // loadConfig throws for these two before it validates the schema.
-      message.includes("turbopackGenerateComponentChunks") ||
-      message.includes("turbopackChunkingHeuristics"))
+    (message.includes("turbopackPersistentCaching") || message.includes("dynamicIO"))
+  );
+}
+
+/**
+ * Next.js's loadConfig throws for these moved `experimental` keys, when set to
+ * anything but `undefined`, before it validates the schema, so it prints no
+ * schema warning at all. vinext doesn't port those errors, so it stays silent.
+ */
+const MOVED_EXPERIMENTAL_KEYS = ["turbopackGenerateComponentChunks", "turbopackChunkingHeuristics"];
+
+function throwsBeforeValidation(config: Record<string, unknown>): boolean {
+  const experimental = config.experimental;
+  if (typeof experimental !== "object" || experimental === null) return false;
+  return MOVED_EXPERIMENTAL_KEYS.some(
+    (key) => (experimental as Record<string, unknown>)[key] !== undefined,
   );
 }
 
@@ -432,7 +453,7 @@ export function formatUnrecognizedNextConfigKeysWarning(
   config: unknown,
   configFileName: string,
 ): string | null {
-  if (!isUnknownRecord(config)) return null;
+  if (!isZodObject(config) || throwsBeforeValidation(config)) return null;
   const issues: UnrecognizedKeysIssue[] = [];
   collectUnrecognizedKeys(config, NEXT_CONFIG_SCHEMA, [], issues);
 
