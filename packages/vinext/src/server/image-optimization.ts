@@ -311,12 +311,14 @@ function base64url(bytes: Uint8Array): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-/** Next.js's `extractEtag`: the upstream ETag, encoded, or a hash of the bytes. */
+/**
+ * Next.js's `extractEtag`: the upstream ETag, base64url-encoded, or a SHA-256
+ * of the bytes. Like Next.js, the value is sent as is, unquoted.
+ */
 async function routeImageSourceEtag(upstreamEtag: string | null, bytes: Uint8Array<ArrayBuffer>) {
-  const tag = upstreamEtag
+  return upstreamEtag
     ? base64url(new TextEncoder().encode(upstreamEtag))
     : base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
-  return `"${tag}"`;
 }
 
 /**
@@ -324,13 +326,27 @@ async function routeImageSourceEtag(upstreamEtag: string | null, bytes: Uint8Arr
  * past `limit` answers 413, as Next.js does. The source is typed by its bytes
  * alone, as Next.js' detectContentType types it, and labelled with the length
  * read. Returns the buffered source, or the error response for the request.
+ * Like Next.js, which destroys its mocked response when the image request is
+ * aborted, an abort cancels the source, so a stalled or endless route stops.
  */
-async function bufferRouteImageSource(source: Response, limit: number): Promise<Response> {
+async function bufferRouteImageSource(
+  source: Response,
+  limit: number,
+  signal: AbortSignal,
+): Promise<Response> {
   if (!source.body) return invalidImageSourceResponse();
   const reader = source.body.getReader();
+  const onAbort = () => {
+    // A pending read settles as done once the source is cancelled.
+    reader.cancel(signal.reason).catch(() => {
+      /* the source is discarded either way */
+    });
+  };
   const chunks: Uint8Array[] = [];
   let length = 0;
   try {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -345,10 +361,12 @@ async function bufferRouteImageSource(source: Response, limit: number): Promise<
     }
   } catch (error) {
     console.error("[vinext] Image source response failed:", error);
-    return new Response('"url" parameter is valid but upstream response is invalid', {
-      status: 500,
-    });
+    return upstreamImageSourceFailedResponse();
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
+  // Nobody receives the response to an aborted request.
+  if (signal.aborted) return upstreamImageSourceFailedResponse();
   if (length === 0) return invalidImageSourceResponse();
   const bytes = new Uint8Array(length);
   let offset = 0;
@@ -357,13 +375,19 @@ async function bufferRouteImageSource(source: Response, limit: number): Promise<
     offset += chunk.byteLength;
   }
   const headers = new Headers();
-  const type = sniffImageContentType(bytes.subarray(0, IMAGE_SIGNATURE_LENGTH));
+  const type = sniffImageContentType(bytes);
   if (type !== null) headers.set("Content-Type", type);
   headers.set("Content-Length", String(length));
   const cacheControl = source.headers.get("Cache-Control");
   if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
   headers.set("ETag", await routeImageSourceEtag(source.headers.get("ETag"), bytes));
   return replayBufferedImageSource({ bytes, headers });
+}
+
+function upstreamImageSourceFailedResponse(): Response {
+  return new Response('"url" parameter is valid but upstream response is invalid', {
+    status: 500,
+  });
 }
 
 type BufferedImageSource = { bytes: Uint8Array<ArrayBuffer>; headers: Headers };
@@ -581,31 +605,65 @@ function imageMediaType(contentType: string | null): string {
 }
 
 /**
- * Next.js's image signatures (`detectContentType` in
- * packages/next/src/server/image-optimizer.ts); a null byte matches any value.
+ * Next.js's image signatures, in the order its `detectContentType`
+ * (packages/next/src/server/image-optimizer/detect-content-type.ts) tests
+ * them; a null byte matches any value. AVIF and HEIC are matched by their
+ * `ftyp` box instead.
  */
-const IMAGE_SIGNATURES: ReadonlyArray<readonly [string, ReadonlyArray<number | null>]> = [
+type ImageSignature = ReadonlyArray<number | null> | { readonly ftypBrand: readonly number[] };
+const IMAGE_SIGNATURES: ReadonlyArray<readonly [string, ImageSignature]> = [
   ["image/jpeg", [0xff, 0xd8, 0xff]],
   ["image/png", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]],
   ["image/gif", [0x47, 0x49, 0x46, 0x38]],
   ["image/webp", [0x52, 0x49, 0x46, 0x46, null, null, null, null, 0x57, 0x45, 0x42, 0x50]],
   ["image/svg+xml", [0x3c, 0x3f, 0x78, 0x6d, 0x6c]],
   ["image/svg+xml", [0x3c, 0x73, 0x76, 0x67]],
-  ["image/avif", [null, null, null, null, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66]],
+  ["image/avif", { ftypBrand: [0x61, 0x76, 0x69, 0x66] }],
   ["image/x-icon", [0x00, 0x00, 0x01, 0x00]],
   ["image/x-icns", [0x69, 0x63, 0x6e, 0x73]],
   ["image/tiff", [0x49, 0x49, 0x2a, 0x00]],
+  ["image/tiff", [0x4d, 0x4d, 0x00, 0x2a]],
+  ["image/tiff", [0x49, 0x49, 0x2b, 0x00]],
+  ["image/tiff", [0x4d, 0x4d, 0x00, 0x2b]],
   ["image/bmp", [0x42, 0x4d]],
   ["image/jxl", [0xff, 0x0a]],
   ["image/jxl", [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]],
-  ["image/heic", [null, null, null, null, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63]],
+  ["image/heic", { ftypBrand: [0x68, 0x65, 0x69, 0x63] }],
+  ["application/pdf", [0x25, 0x50, 0x44, 0x46, 0x2d]],
+  ["image/jp2", [0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20, 0x0d, 0x0a, 0x87, 0x0a]],
 ];
 const IMAGE_SIGNATURE_LENGTH = 12;
 
-/** The image type Next.js detects from a source's first bytes, or null. */
-export function sniffImageContentType(bytes: Uint8Array): string | null {
+/**
+ * Next.js's `hasFtypBox`: a big-endian box size of at least 16 bytes that fits
+ * in the source, the box type `ftyp`, then the brand. The size check keeps a
+ * text document, such as an SVG starting `<!--ftypavif-->`, from matching.
+ */
+function hasFtypBox(bytes: Uint8Array, sourceLength: number, brand: readonly number[]): boolean {
+  if (bytes.byteLength < IMAGE_SIGNATURE_LENGTH) return false;
+  const boxSize = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+  if (boxSize < 16 || boxSize > sourceLength) return false;
+  return (
+    [0x66, 0x74, 0x79, 0x70].every((byte, i) => bytes[i + 4] === byte) &&
+    brand.every((byte, i) => bytes[i + 8] === byte)
+  );
+}
+
+/**
+ * The type Next.js detects from a source's first bytes, or null.
+ * `sourceLength` is the whole source's length, when `bytes` are only its first
+ * bytes; when it is unknown, a box size is checked against the lower bound alone.
+ */
+export function sniffImageContentType(
+  bytes: Uint8Array,
+  sourceLength = bytes.byteLength,
+): string | null {
   for (const [type, signature] of IMAGE_SIGNATURES) {
-    if (signature.every((byte, i) => byte === null || bytes[i] === byte)) return type;
+    const matches =
+      "ftypBrand" in signature
+        ? hasFtypBox(bytes, sourceLength, signature.ftypBrand)
+        : signature.every((byte, i) => byte === null || bytes[i] === byte);
+    if (matches) return type;
   }
   return null;
 }
@@ -649,7 +707,13 @@ async function withSniffedImageContentType(source: Response): Promise<Response> 
     },
   });
   const headers = new Headers(source.headers);
-  const type = sniffImageContentType(signature.subarray(0, length));
+  const declaredLength = Number(source.headers.get("Content-Length"));
+  const type = sniffImageContentType(
+    signature.subarray(0, length),
+    Number.isSafeInteger(declaredLength) && declaredLength >= length
+      ? declaredLength
+      : Number.POSITIVE_INFINITY,
+  );
   if (type !== null) headers.set("Content-Type", type);
   return new Response(body, { status: source.status, statusText: source.statusText, headers });
 }
@@ -833,7 +897,7 @@ export async function handleImageOptimization(
   const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   let fetchedSource = await handlers.fetchAsset(imageUrl, request);
   if (Reflect.get(fetchedSource, ROUTE_IMAGE_SOURCE) === true) {
-    fetchedSource = await bufferRouteImageSource(fetchedSource, limit);
+    fetchedSource = await bufferRouteImageSource(fetchedSource, limit, request.signal);
     if (!fetchedSource.ok) return fetchedSource;
   }
   const bufferedSource = fetchedSource;

@@ -154,6 +154,27 @@ describe("fetchWorkerImageSource", () => {
     }
   });
 
+  it("fetches build output with the image request's method, and HEAD as GET", async () => {
+    for (const [method, sourceMethod] of [
+      ["POST", "POST"],
+      ["HEAD", "GET"],
+      ["GET", "GET"],
+    ]) {
+      for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
+        const { options, assets } = sourceOptions({
+          clientBuildFiles: new Set(["/client-build.png"]),
+        });
+        const request = new Request("https://example.com/_next/image?url=%2Fa&w=64&q=75", {
+          method,
+        });
+
+        await fetchWorkerImageSource(source, request, options);
+
+        expect(assets.fetch.mock.calls[0][0].method, `${method} ${source}`).toBe(sourceMethod);
+      }
+    }
+  });
+
   it("keeps the connection's Cloudflare metadata on the source request", async () => {
     const { options, fetchPipelineSource } = sourceOptions();
     const request = callerRequest();
@@ -341,7 +362,14 @@ describe("route-served image sources", () => {
       [64],
     );
     expect(passthrough.headers.get("content-length")).toBe(String(PNG.byteLength));
-    expect(passthrough.headers.get("etag")).toMatch(/^"[\w-]+"$/);
+    // extractEtag's bare base64url value, unquoted, as Next.js sends it.
+    expect(passthrough.headers.get("etag")).toMatch(/^[\w-]+$/);
+    const upstream = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { ETag: '"v1"' }) },
+      [64],
+    );
+    expect(upstream.headers.get("etag")).toBe(btoa('"v1"').replace(/=+$/, ""));
   });
 
   it("answers 413 for a source past images.maximumResponseBody without an optimizer", async () => {
@@ -360,6 +388,48 @@ describe("route-served image sources", () => {
     );
     expect(response.status).toBe(413);
     expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a stalled source when the image request is aborted", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(PNG);
+        // Never closes.
+      },
+      cancel,
+    });
+    const controller = new AbortController();
+    const request = new Request(imageRequest(), { signal: controller.signal });
+    const pending = handleImageOptimization(
+      request,
+      { fetchAsset: async () => routeSource(body) },
+      [64],
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort(new Error("client disconnected"));
+
+    const response = await pending;
+    expect(response.status).toBe(500);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cancel.mock.calls[0][0]).toEqual(new Error("client disconnected"));
+  });
+
+  it("types big-endian TIFF and BigTIFF sources by their bytes", async () => {
+    for (const signature of [
+      [0x4d, 0x4d, 0x00, 0x2a],
+      [0x49, 0x49, 0x2b, 0x00],
+      [0x4d, 0x4d, 0x00, 0x2b],
+    ]) {
+      const tiff = Uint8Array.from([...signature, 0, 0, 0, 8, 0, 0, 0, 0]);
+      const response = await handleImageOptimization(
+        imageRequest(),
+        { fetchAsset: async () => routeSource(tiff, { "Content-Type": "text/plain" }) },
+        [64],
+      );
+      expect(response.status, String(signature)).toBe(200);
+      expect(response.headers.get("content-type")).toBe("image/tiff");
+    }
   });
 
   it("types the source by its bytes, whatever its Content-Type says", async () => {
