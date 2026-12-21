@@ -3013,7 +3013,7 @@ describe("App Router Production server (startProdServer)", () => {
     const html = await fetch(`${baseUrl}/_next/image?url=%2Fabout&w=64&q=75`);
     expect(html.status).toBe(400);
     expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
-    await html.arrayBuffer();
+    expect(await html.text()).toBe("The requested resource isn't a valid image.");
   });
 
   describe("with basePath", () => {

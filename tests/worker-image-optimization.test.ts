@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   handleImageOptimization,
+  IMAGE_TYPE_NOT_ALLOWED_MESSAGE as IMAGE_TYPE_NOT_ALLOWED,
+  INVALID_IMAGE_SOURCE_MESSAGE as INVALID_IMAGE,
   routeResponseImageSource,
 } from "../packages/vinext/src/server/image-optimization.js";
 import { createStaticFileSignal } from "../packages/vinext/src/server/static-file-signal.js";
@@ -479,16 +481,22 @@ describe("route-served image sources", () => {
   });
 
   it("types the source by its bytes, whatever its Content-Type says", async () => {
-    for (const body of ['<svg xmlns="http://www.w3.org/2000/svg"/>', "not an image"]) {
+    // Next.js' imageOptimizerTransform (image-optimizer/transform.ts) refuses
+    // SVG without dangerouslyAllowSVG as a type not allowed, and bytes it
+    // types as no image, or as a non-image such as a PDF, as no valid image.
+    const cases = [
+      ['<svg xmlns="http://www.w3.org/2000/svg"/>', IMAGE_TYPE_NOT_ALLOWED],
+      ["<!DOCTYPE html><html><body>not an image</body></html>", INVALID_IMAGE],
+      ["%PDF-1.7\n", INVALID_IMAGE],
+    ] as const;
+    for (const [body, message] of cases) {
       const response = await handleImageOptimization(
         imageRequest(),
         { fetchAsset: async () => routeSource(body, { "Content-Type": "image/png" }) },
         [64],
       );
       expect(response.status, body).toBe(400);
-      expect(await response.text(), body).toBe(
-        '"url" parameter is valid but image type is not allowed',
-      );
+      expect(await response.text(), body).toBe(message);
     }
     const untyped = await handleImageOptimization(
       imageRequest(),

@@ -8475,7 +8475,7 @@ describe("Production server middleware (Pages Router)", () => {
     const html = await fetch(`${prodUrl}/_next/image?url=%2Fabout&w=64&q=75`);
     expect(html.status).toBe(400);
     expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
-    await html.arrayBuffer();
+    expect(await html.text()).toBe("The requested resource isn't a valid image.");
   });
 
   it("rejects res.appendHeader after the API route wrote its headers in production", async () => {

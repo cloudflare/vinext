@@ -105,7 +105,7 @@ async function expectRefused(baseUrl: string, svgSource: string, htmlSource: str
   const html = await fetch(imageUrl(baseUrl, htmlSource));
   expect(html.status).toBe(400);
   expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
-  await html.arrayBuffer();
+  expect(await html.text()).toBe("The requested resource isn't a valid image.");
 }
 
 // fetch() adds `Cache-Control: no-cache` to a conditional request, which
