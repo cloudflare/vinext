@@ -375,6 +375,9 @@ export function createAppBrowserNavigationController(
   >();
   const pendingNavigationFailureTargets = new Map<number, URL>();
   const pendingNavigationPrePaintEffects = new Map<number, QueuedNavigationCommitEffect>();
+  // History metadata writes of renders that are not navigations (a same-URL
+  // server action's), run only when React starts committing that render.
+  const pendingRenderHistoryMetadataWrites = new Map<number, () => void>();
   // Renders whose activateNavigationSnapshot() has not been balanced yet.
   const snapshotRenderIds = new Set<number>();
   // The visible URL of the pending user navigation's optimistic shell, once
@@ -700,6 +703,21 @@ export function createAppBrowserNavigationController(
     }
     clearCommittedNavigationFailureTargets(renderId);
     writeNavigationRenderHistory(renderId);
+    writeRenderHistoryMetadata(renderId);
+  }
+
+  /**
+   * Runs the history metadata write of the render React is committing, and
+   * drops those of the older renders it superseded. Unlike a navigation's URL
+   * effect, nothing else runs it: a render the dev recovery boundary replaced
+   * never became visible, so it never describes the entry.
+   */
+  function writeRenderHistoryMetadata(renderId: number): void {
+    for (const [pendingId, writeHistoryMetadata] of pendingRenderHistoryMetadataWrites) {
+      if (pendingId > renderId) continue;
+      pendingRenderHistoryMetadataWrites.delete(pendingId);
+      if (pendingId === renderId) writeHistoryMetadata();
+    }
   }
 
   function commitNavigationRender(renderId: number): void {
@@ -1315,15 +1333,12 @@ export function createAppBrowserNavigationController(
           getBrowserRouterState(),
           approvedRevalidationCommit,
         );
-        pendingNavigationPrePaintEffects.set(approvedVisibleState.renderId, {
-          writeHistory: () => {
-            syncHistoryStatePreviousNextUrl(
-              approvedRevalidationCommit.previousNextUrl,
-              approvedRevalidationCommit.action.bfcacheIds,
-              approvedVisibleState,
-            );
-          },
-          publish: () => {},
+        pendingRenderHistoryMetadataWrites.set(approvedVisibleState.renderId, () => {
+          syncHistoryStatePreviousNextUrl(
+            approvedRevalidationCommit.previousNextUrl,
+            approvedRevalidationCommit.action.bfcacheIds,
+            approvedVisibleState,
+          );
         });
         startTransition(() => {
           dispatchVisibleCommit(approvedRevalidationCommit);

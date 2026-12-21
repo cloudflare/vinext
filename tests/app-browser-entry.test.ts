@@ -5402,6 +5402,21 @@ describe("app browser navigation controller", () => {
       expect(recordedVisibleStates()).toEqual([
         expect.objectContaining({ renderId: committed.renderId, routeId: committed.routeId }),
       ]);
+
+      // In dev, the recovery boundary replaces a render that throws before
+      // React commits it, and drains its queued effects. That action render
+      // never became visible, so it records nothing, nor when a later render
+      // commits.
+      const failed = await commitAction("route:/settings/failed");
+      controller.drainPrePaintEffects(failed.renderId);
+      const recovered = await commitAction("route:/settings/recovered");
+      controller.beginNavigationRenderCommit(recovered.renderId);
+      controller.commitNavigationRender(recovered.renderId);
+
+      expect(recordedVisibleStates()).toEqual([
+        expect.objectContaining({ renderId: committed.renderId, routeId: committed.routeId }),
+        expect.objectContaining({ renderId: recovered.renderId, routeId: recovered.routeId }),
+      ]);
     } finally {
       detach();
     }
