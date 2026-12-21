@@ -74,6 +74,11 @@ describe("after() errors at build time fail the build", () => {
             source: "/page-after-succeeds",
             headers: [{ key: VINEXT_PRERENDER_AFTER_ERROR_HEADER, value: "spoofed" }],
           },
+          // A config no-store doesn't hide a failed after() task.
+          {
+            source: "/page-throws-in-after/no-store",
+            headers: [{ key: "Cache-Control", value: "no-store" }],
+          },
         ];
       },
     });
@@ -88,6 +93,9 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/promise",
     "/page-throws-in-after/long-message",
     "/page-throws-in-after/lone-surrogate",
+    "/page-throws-in-after/no-store",
+    "/page-throws-in-after/redirect",
+    "/page-throws-in-after/not-found",
     "/callback/:myParam",
     "/robots.txt",
     "/no-store-metadata/icon",
