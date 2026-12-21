@@ -1,6 +1,6 @@
 import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
-import { parseProgram } from "./ast-utils.js";
+import { parseProgram, scriptParserLanguage, staticStringValue } from "./ast-utils.js";
 import {
   commonJsPrependedBlocksEnd,
   EXPORT_FACADE_END,
@@ -69,6 +69,112 @@ function findEsmCommonJsExportFacade(output: string): [number, number] | undefin
   )
     ? [start, facadeEnd]
     : undefined;
+}
+
+// Only modules that assign `module.exports` itself can have keys to add.
+const MODULE_EXPORTS_ASSIGNMENT_RE = /\bmodule\s*\.\s*exports\s*=(?!=)/;
+// An export name the facade can declare a `const` for and export by name.
+const IDENTIFIER_NAME_RE = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u;
+// A named export the plugin already put in its facade.
+const FACADE_MEMBER_RE = /^\s*__CJS__export_\S+ as (\S+?),?$/gm;
+const OBJECT_KEY_BINDING = "__vinext_cjs_export_";
+
+/** Whether `node` is the member expression `module.exports`. */
+function isModuleExports(node: ESTree.Node): boolean {
+  return (
+    node.type === "MemberExpression" &&
+    !node.computed &&
+    node.object.type === "Identifier" &&
+    node.object.name === "module" &&
+    node.property.type === "Identifier" &&
+    node.property.name === "exports"
+  );
+}
+
+/**
+ * The keys of the object literals a module assigns to `module.exports` in a
+ * top-level statement (`module.exports = { foo, bar: 1 }`, also through a
+ * chain such as `exports = module.exports = { … }`).
+ */
+function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
+  const keys = new Set<string>();
+  for (const statement of program.body) {
+    if (statement.type !== "ExpressionStatement") continue;
+    let assignsModuleExports = false;
+    let value: ESTree.Node = statement.expression;
+    while (value.type === "AssignmentExpression" && value.operator === "=") {
+      if (isModuleExports(value.left)) assignsModuleExports = true;
+      value = value.right;
+    }
+    if (!assignsModuleExports || value.type !== "ObjectExpression") continue;
+    for (const property of value.properties) {
+      if (property.type !== "Property") continue;
+      const key = property.computed
+        ? staticStringValue(property.key)
+        : property.key.type === "Identifier"
+          ? property.key.name
+          : staticStringValue(property.key);
+      if (key !== null) keys.add(key);
+    }
+  }
+  return keys;
+}
+
+/**
+ * Adds a named export for each key of an object literal that a CommonJS module
+ * assigns to `module.exports`, to the export facade vite-plugin-commonjs
+ * appended to `output` (the plugin's transform of `source`). Returns
+ * `undefined` when there is nothing to add.
+ *
+ * The plugin exports only the names of `exports.x = …` and
+ * `module.exports.x = …` assignments, so `import { foo } from "./cjs"` of a
+ * module written `module.exports = { foo }` finds no `foo`: the build fails
+ * with MISSING_EXPORT and dev gives `undefined`. Next.js's bundlers (webpack
+ * and Turbopack) read any named import of a CommonJS module from its
+ * `module.exports`. Every key of the literal becomes an export that reads
+ * `module.exports` once the module has run, as the plugin's own exports do.
+ * A key that isn't an identifier name, a spread, or a value assigned any other
+ * way is left as before.
+ *
+ * The additions go at the end of the facade, after the module's code, so the
+ * plugin's source map stays valid.
+ */
+export function addModuleExportsObjectKeys(
+  source: string,
+  output: string,
+  id: string,
+): string | undefined {
+  if (!MODULE_EXPORTS_ASSIGNMENT_RE.test(source)) return undefined;
+  const start = output.lastIndexOf(EXPORT_FACADE_START);
+  if (start === -1) return undefined;
+  const end = output.indexOf(EXPORT_FACADE_END, start);
+  if (end === -1) return undefined;
+
+  let program: ESTree.Program;
+  try {
+    program = parseProgram(source, { lang: scriptParserLanguage(id) ?? "js" });
+  } catch {
+    // The plugin parsed this module, so it parses; a module this parser
+    // rejects keeps the plugin's facade as it is.
+    return undefined;
+  }
+  const exported = new Set(
+    Array.from(output.slice(start, end).matchAll(FACADE_MEMBER_RE), (match) => match[1]),
+  );
+  const names = [...moduleExportsObjectKeys(program)].filter(
+    (name) => !exported.has(name) && IDENTIFIER_NAME_RE.test(name),
+  );
+  if (names.length === 0) return undefined;
+
+  // Extended until no identifier in the source can shadow it.
+  let prefix = OBJECT_KEY_BINDING;
+  while (source.includes(prefix)) prefix += "$";
+  const declarations = names.map(
+    (name) =>
+      `const ${prefix}${name}__ = (module.exports == null ? {} : module.exports)[${JSON.stringify(name)}];`,
+  );
+  const exports = names.map((name) => `${prefix}${name}__ as ${name}`);
+  return `${output.slice(0, end)}${declarations.join("\n")}\nexport { ${exports.join(", ")} };\n${output.slice(end)}`;
 }
 
 /**

@@ -450,6 +450,7 @@ import {
 import { createWorkerUseServerPlugins } from "./plugins/worker-use-server.js";
 import { createRequireContextPlugin } from "./plugins/require-context.js";
 import {
+  addModuleExportsObjectKeys,
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
@@ -3309,7 +3310,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           return transformed;
         }
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
-        return stripped === undefined ? transformed : { ...transformed, code: stripped };
+        if (stripped !== undefined) return { ...transformed, code: stripped };
+        const withObjectKeys = addModuleExportsObjectKeys(code, transformed.code, id);
+        return withObjectKeys === undefined
+          ? transformed
+          : { ...transformed, code: withObjectKeys };
       });
     };
     // Modules without any syntax vite-plugin-commonjs could rewrite never

@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  addModuleExportsObjectKeys,
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "../packages/vinext/src/plugins/commonjs-esm-facade.js";
@@ -139,5 +140,76 @@ describe("commonJsEsmFacadeOptimizeDepsPlugin", () => {
     ].join("\n");
 
     expect(transform.handler.call(undefined, loaded, "/project/module.js")).toBeNull();
+  });
+});
+
+describe("addModuleExportsObjectKeys", () => {
+  async function transformAndAdd(source: string) {
+    const output = (await transformCommonJs(source, id))?.code;
+    if (output === undefined) throw new Error("vite-plugin-commonjs left the module unchanged");
+    return { output, added: addModuleExportsObjectKeys(source, output, id) };
+  }
+
+  /** The module's exports, with `output` evaluated as the ES module it is. */
+  async function exportedValues(output: string): Promise<Record<string, unknown>> {
+    return import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
+  }
+
+  it("exports each key of an object literal assigned to module.exports", async () => {
+    const source = [
+      `const shorthand = "shorthand";`,
+      `module.exports = {`,
+      `  foo: "foo",`,
+      `  shorthand,`,
+      `  "quoted": 1,`,
+      `  ["computed"]: 2,`,
+      `  method() { return "method"; },`,
+      `  get getter() { return "getter"; },`,
+      `};`,
+    ].join("\n");
+    const { output, added } = await transformAndAdd(source);
+
+    expect(output).not.toContain(" as foo");
+    expect(added).toBeDefined();
+    const values = await exportedValues(added!);
+    expect(values.foo).toBe("foo");
+    expect(values.shorthand).toBe("shorthand");
+    expect(values.quoted).toBe(1);
+    expect(values.computed).toBe(2);
+    expect((values.method as () => string)()).toBe("method");
+    expect(values.getter).toBe("getter");
+    expect(values.default).toEqual(expect.objectContaining({ foo: "foo" }));
+  });
+
+  it("reads keys through an assignment chain and keeps the plugin's own exports once", async () => {
+    const source = [
+      `exports = module.exports = { foo: 1, member: 2 };`,
+      `module.exports.member = 3;`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeDefined();
+    expect(added!.match(/ as member\b/g)).toHaveLength(1);
+    expect(await exportedValues(added!)).toEqual(expect.objectContaining({ foo: 1, member: 3 }));
+  });
+
+  it("leaves keys that aren't identifier names, spreads and default to the default export", async () => {
+    const source = `module.exports = { "not-an-identifier": 1, ...other, default: 2 };\nvar other = {};`;
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeUndefined();
+  });
+
+  it("leaves module.exports assigned anything but an object literal alone", async () => {
+    const { added } = await transformAndAdd(`module.exports = makeExports();`);
+
+    expect(added).toBeUndefined();
+  });
+
+  it("doesn't let a source identifier shadow the generated bindings", async () => {
+    const source = `const __vinext_cjs_export_foo__ = "local";\nmodule.exports = { foo: "exported" };`;
+    const { added } = await transformAndAdd(source);
+
+    expect((await exportedValues(added!)).foo).toBe("exported");
   });
 });
