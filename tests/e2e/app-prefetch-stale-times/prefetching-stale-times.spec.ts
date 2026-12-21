@@ -11,27 +11,70 @@ import { expect, test, type Page, type Request } from "@playwright/test";
 
 type ActConfig = { includes: string } | "no-requests";
 
+function isRscRequest(request: Request): boolean {
+  return request.headers().rsc === "1" || new URL(request.url()).searchParams.has("_rsc");
+}
+
 /**
  * A small stand-in for Next.js's router-act helper: records the RSC requests
- * started while `scope` runs, waits for them to settle, then checks them.
+ * started while `scope` runs, waits until the page is quiescent, then checks
+ * them.
+ *
+ * Like upstream, quiescence means an idle callback ran with no request in
+ * flight and no new request since the previous idle callback. Every request
+ * counts towards it, not only RSC ones, so a prefetch still loading its
+ * modules keeps the batch open.
  */
 function createRouterAct(page: Page) {
   return async function act<T>(scope: () => Promise<T>, config: ActConfig): Promise<T> {
     const requests: Request[] = [];
+    const pending = new Set<Request>();
+    let started = 0;
+    let onSettled: (() => void) | null = null;
     const onRequest = (request: Request) => {
-      const headers = request.headers();
-      if (headers.rsc === "1" || new URL(request.url()).searchParams.has("_rsc")) {
-        requests.push(request);
+      started++;
+      pending.add(request);
+      if (isRscRequest(request)) requests.push(request);
+    };
+    const onRequestDone = (request: Request) => {
+      pending.delete(request);
+      if (pending.size === 0 && onSettled) {
+        onSettled();
+        onSettled = null;
       }
     };
+    // Upstream passes the same `timeout`: without it, Chromium can leave the
+    // idle callback backgrounded indefinitely. It doesn't delay the callback
+    // when the page is idle.
+    const waitForIdle = () =>
+      page.evaluate(
+        () =>
+          new Promise<void>((resolve) => requestIdleCallback(() => resolve(), { timeout: 100 })),
+      );
+    const waitForPending = () =>
+      pending.size === 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            onSettled = resolve;
+          });
+
     page.on("request", onRequest);
+    page.on("requestfinished", onRequestDone);
+    page.on("requestfailed", onRequestDone);
     let result: T;
     try {
       result = await scope();
-      // Give viewport/mount prefetches time to start and finish.
-      await page.waitForTimeout(1000);
+      let startedAtLastIdle = -1;
+      for (;;) {
+        await waitForPending();
+        await waitForIdle();
+        if (pending.size === 0 && started === startedAtLastIdle) break;
+        startedAtLastIdle = started;
+      }
     } finally {
       page.off("request", onRequest);
+      page.off("requestfinished", onRequestDone);
+      page.off("requestfailed", onRequestDone);
     }
     const bodies = await Promise.all(
       requests.map(async (request) => {
