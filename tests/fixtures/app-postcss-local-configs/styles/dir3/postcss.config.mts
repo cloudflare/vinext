@@ -1,5 +1,5 @@
-// A TypeScript config that imports a TypeScript module without an extension,
-// and through it syntax Node's type stripping rejects (an enum).
+// An ES module TypeScript config. It imports a TypeScript module without an
+// extension, and through it syntax Node's type stripping rejects (an enum).
 import { Color } from "./color";
 
 export default {
