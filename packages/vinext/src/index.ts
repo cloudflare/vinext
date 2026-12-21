@@ -328,7 +328,7 @@ import {
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
 import { patternToNextFormat } from "./routing/route-validation.js";
 import {
-  APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+  APP_SEGMENT_CONFIG_CANDIDATE_RE,
   isAppSegmentScriptSource,
   validateAppSegmentConfig,
 } from "./plugins/app-segment-config-validation.js";
@@ -2729,9 +2729,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
   };
-  // Next.js statically checks the `prefetch` route segment config of App
-  // pages and layouts: its value, that the module is a Server Component,
-  // and that cacheComponents is enabled. Every App segment module reaches
+  // Next.js statically checks the `instant`, `prefetch` and `ensureStatic`
+  // route segment configs of App pages and layouts: the `prefetch` value,
+  // that the module is a Server Component, and that cacheComponents is
+  // enabled. Every App segment module reaches
   // the RSC environment, so checking there reports each module once.
   // Script sources are checked before any transform, as Next reads their
   // source when it discovers routes, before it compiles them; other sources
@@ -2745,7 +2746,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     transform: {
       filter: {
         id: { exclude: VIRTUAL_MODULE_ID_RE },
-        code: APP_SEGMENT_PREFETCH_CANDIDATE_RE,
+        code: APP_SEGMENT_CONFIG_CANDIDATE_RE,
       },
       async handler(code, id) {
         if (!hasAppDir || this.environment?.name !== "rsc") return null;
