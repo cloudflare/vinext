@@ -72,6 +72,7 @@ import { buildRscRedirectFlightStream } from "./app-rsc-redirect-flight.js";
 import { resolveAppPageMethodResponse } from "./app-page-method.js";
 import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
+  interceptionWorkStoreRoute,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfig,
 } from "./app-page-intercept-segment-config.js";
@@ -641,6 +642,8 @@ async function runAppPageRevalidationContext<
     currentFetchRevalidate?: number | null;
     draftModeSecret: string;
     dynamicConfig?: string;
+    /** The route fetch errors name, when not `routePattern`'s: an interception's own. */
+    fetchRoute?: string | null;
     params: AppPageParams;
     rootParams?: RootParams;
     routePattern: string;
@@ -672,7 +675,7 @@ async function runAppPageRevalidationContext<
       ensureFetchPatch();
       setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
       setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
-      setCurrentFetchRoute(patternToNextRoute(options.routePattern));
+      setCurrentFetchRoute(options.fetchRoute ?? patternToNextRoute(options.routePattern));
       options.setNavigationContext({
         pathname: options.displayPathname ?? options.cleanPathname,
         searchParams: new URLSearchParams(),
@@ -790,6 +793,8 @@ type AppPageInterceptStaticParams = {
   dynamicConfig: string | undefined;
   dynamicParamsConfig: boolean | undefined;
   fetchCache: FetchCacheMode | null;
+  /** The interception's work store route, which its fetches' errors name. */
+  fetchRoute: string | undefined;
   generateStaticParams: ValidateAppPageDynamicParamsOptions["generateStaticParams"];
   hasGenerateStaticParams: boolean;
   isDynamicRoute: boolean;
@@ -850,6 +855,7 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
     // Next.js starts the generators without a fetchCache; each source of the
     // interception's breadth-first chain sets its own segment's.
     fetchCache: null,
+    fetchRoute: interceptionWorkStoreRoute(interceptOpts) ?? undefined,
     generateStaticParams: config.generateStaticParams,
     // Next.js prerenders the interception's paths from that tree, on its
     // runtime, whatever the target's.
@@ -998,7 +1004,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     : options.searchParams;
 
   setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], route.routeSegments));
-  setCurrentFetchRoute(patternToNextRoute(route.pattern));
+  // An intercepted render is the interception's own page in Next.js.
+  setCurrentFetchRoute(
+    options.interceptStaticParams?.fetchRoute ?? patternToNextRoute(route.pattern),
+  );
   setCurrentFetchCacheMode(options.fetchCache ?? null);
   setCurrentFetchRevalidate(currentRevalidateSeconds);
   setCurrentForceDynamicFetchDefault(isForceDynamic);
@@ -1272,6 +1281,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             dynamicConfig: revalidationDynamicConfig,
             params: revalidationTarget.navigationParams,
             rootParams: revalidationRootParams,
+            fetchRoute: revalidationTarget.interceptOpts
+              ? interceptionWorkStoreRoute(revalidationTarget.interceptOpts)
+              : null,
             routePattern: revalidationTarget.route.pattern,
             routeSegments: revalidationTarget.route.routeSegments,
             setNavigationContext: options.setNavigationContext,

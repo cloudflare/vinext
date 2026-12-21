@@ -13,7 +13,7 @@
  */
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
-import { startFixtureServer } from "./helpers.js";
+import { fetchRsc, startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-invalid-revalidate");
 
@@ -90,6 +90,25 @@ describe("invalid revalidate values", () => {
     expect(status).toBe(500);
     expect(`${errors}\n${body}`).toMatch(
       /Invalid revalidate value \\?"1\\?" on \\?"\/_not-found\\?", must be a non-negative number or false/,
+    );
+  });
+
+  // Next.js renders an interception as its own page, whose work store route is
+  // normalizeAppPath of its directory: groups and slots dropped, marker kept.
+  it.each([
+    ["/feed", "3", "/feed/(..)photos/[id]"],
+    ["/gallery", "4", "/gallery/(..)photos/[id]"],
+  ])("names an interception from %s by its own page", async (context, value, route) => {
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errors.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(" "));
+    });
+    const response = await fetchRsc(baseUrl, "/photos/1", {
+      headers: { "X-Vinext-Interception-Context": context },
+    });
+    const body = await response.text();
+    expect(`${errors.join("\n")}\n${body}`).toContain(
+      `Invalid revalidate value "${value}" on "${route}", must be a non-negative number or false`,
     );
   });
 

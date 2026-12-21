@@ -54,6 +54,7 @@ import {
 } from "./app-page-request.js";
 import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
 import {
+  interceptionWorkStoreRoute,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfigOptions,
   type AppPageInterceptSegmentConfigRoute,
@@ -2096,7 +2097,14 @@ export async function handleServerActionRscRequest<
       setCurrentFetchSoftTags(
         buildServerActionPageTags(actionRerenderTarget.route, options.cleanPathname),
       );
-      setCurrentFetchRoute(patternToNextRoute(actionRerenderTarget.route.pattern));
+      // An intercepted re-render is the interception's own page in Next.js.
+      setCurrentFetchRoute(
+        (actionRerenderTarget.interceptOpts
+          ? interceptionWorkStoreRoute(
+              actionRerenderTarget.interceptOpts as unknown as AppPageInterceptSegmentConfigOptions,
+            )
+          : null) ?? patternToNextRoute(actionRerenderTarget.route.pattern),
+      );
       const buildActionRerenderElement = () =>
         options.buildPageElement({
           cleanPathname: options.cleanPathname,

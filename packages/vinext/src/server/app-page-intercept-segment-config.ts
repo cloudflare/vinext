@@ -11,6 +11,7 @@ import {
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { withoutInterceptionMarker } from "../routing/route-pattern.js";
+import { isInvisibleSegment } from "../routing/utils.js";
 import { compareFolderNames } from "../utils/compare.js";
 import {
   resolveAppPageGenerateStaticParamsSources,
@@ -81,6 +82,21 @@ export type AppPageInterceptSegmentConfig = {
   /** The `revalidate` of the interception's own tree, which its params check reads. */
   staticParamsRevalidateSeconds: number | null;
 };
+
+/**
+ * The route Next.js's work store gives an interception, which it renders as
+ * its own page: `normalizeAppPath` of the intercepting page's directory, which
+ * drops groups and `@slot` segments and keeps the marker
+ * (`/feed/(..)photos/[id]`). Null without the page's segments.
+ * Ported from Next.js: packages/next/src/shared/lib/router/utils/app-paths.ts
+ */
+export function interceptionWorkStoreRoute(
+  interceptOpts: Pick<AppPageInterceptSegmentConfigOptions, "interceptSourcePageSegments">,
+): string | null {
+  const segments = interceptOpts.interceptSourcePageSegments;
+  if (!segments) return null;
+  return `/${segments.filter((segment) => segment && !isInvisibleSegment(segment)).join("/")}`;
+}
 
 /**
  * Next.js renders an interception as its own route, whose loader tree holds

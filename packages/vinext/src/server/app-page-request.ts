@@ -968,6 +968,8 @@ type ValidateAppPageRouteDynamicParamsOptions = {
   dynamicParamsConfig?: boolean;
   /** The fetchCache the generators start from. */
   fetchCache?: FetchCacheMode | null;
+  /** The work store route the generators' fetch errors name: an interception's own. */
+  fetchRoute?: string;
   generateStaticParams?: ValidateAppPageDynamicParamsOptions["generateStaticParams"];
   /**
    * Whether `generateStaticParams` sits at or below the route's last dynamic
@@ -1078,7 +1080,8 @@ export function checkAppPageRouteDynamicParams(
   setCurrentFetchCacheMode(options.fetchCache ?? null);
   setCurrentFetchSoftTags(buildAppStaticParamsTags(options.routeSegments ?? []));
   setCurrentFetchRoute(
-    patternToNextRoute(options.staticParamsRoutePattern ?? options.routePattern),
+    options.fetchRoute ??
+      patternToNextRoute(options.staticParamsRoutePattern ?? options.routePattern),
   );
   setCurrentFetchRevalidate(null);
   setCurrentForceDynamicFetchDefault(false);
