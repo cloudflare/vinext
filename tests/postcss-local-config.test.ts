@@ -56,7 +56,7 @@ async function startServer(fixture: string, nextConfig?: NextConfigInput) {
 
 /** The declarations of the first rule with this selector. */
 function ruleBody(css: string, selector: string): string {
-  const start = css.indexOf(`${selector} {`);
+  const start = css.search(new RegExp(`${selector.replace(/[.]/g, "\\.")}\\s*\\{`));
   expect(start, `${selector} in ${css}`).toBeGreaterThanOrEqual(0);
   return css.slice(start, css.indexOf("}", start));
 }
@@ -171,6 +171,22 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(ruleBody(css, ".root-conditional-imports")).toMatch(/background-color\s*:\s*green/);
   });
 
+  it("runs the importer's config once when its nodes surround an import", async () => {
+    // styles/dir4/importer.css has a comment and an @layer statement before
+    // its @import of styles/dir1/imported.css, and a rule after it. Turbopack
+    // transforms the importer once, so dir4's plugin appends one rule, at the
+    // end, and the imported file gets dir1's config only.
+    const css = await fetchCss(baseUrl, "styles/dir4/importer.css");
+    expect(countOf(css, ".dir4-appended")).toBe(1);
+    const appended = ruleBody(css, ".dir4-appended");
+    expect(appended).toMatch(/--from:\s*"importer\.css"/);
+    expect(css.indexOf(".dir4-importer")).toBeLessThan(css.indexOf(".dir4-appended"));
+    expect(css.indexOf("@layer base")).toBeLessThan(css.indexOf(".dir1-imported"));
+    expect(css.indexOf(".dir1-imported")).toBeLessThan(css.indexOf(".dir4-importer"));
+    expect(ruleBody(css, ".dir1-imported")).toMatch(/color\s*:\s*(blue|#00f)/);
+    expect(css).not.toContain("vinext:postcss-config");
+  });
+
   it("loads a TypeScript config that Node can't run natively", async () => {
     const css = await fetchCss(baseUrl, "styles/dir3/style01.module.css");
     expect(css).toMatch(/color\s*:\s*orange/);
@@ -236,15 +252,18 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
 
 describe("TypeScript per-directory config, loaded by published vinext", () => {
   // Vitest routes vinext's own `import()` through Vite, which transpiles any
-  // TypeScript. Published vinext imports configs natively, where Node rejects
-  // syntax such as enums, so this runs the dist build in a plain Node process.
+  // TypeScript and would hide a native import Node rejects (enums,
+  // extensionless imports). This runs the dist build in a plain Node process.
   const distPostcss = path.resolve(
     import.meta.dirname,
     "../packages/vinext/dist/plugins/postcss.js",
   );
   const fixture = path.resolve(import.meta.dirname, "fixtures/app-postcss-local-configs");
 
-  it("applies a config Node's type stripping can't run", async () => {
+  it("applies TypeScript configs Node can't run, ES module and CommonJS", async () => {
+    // styles/dir3's config imports `./color` without an extension, and an enum
+    // through it. styles/dir5's `.cts` config uses `require` and
+    // `module.exports`.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
@@ -260,8 +279,9 @@ const config = await resolveConfig(
   },
   "serve",
 );
-const { code } = await preprocessCSS(".x { color: red; }", path.join(root, "styles/dir3/x.css"), config);
-console.log("css:" + JSON.stringify(code));
+const compile = async (dir) =>
+  (await preprocessCSS(".x { color: red; }", path.join(root, "styles", dir, "x.css"), config)).code;
+console.log("css:" + JSON.stringify({ dir3: await compile("dir3"), dir5: await compile("dir5") }));
 `;
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -270,12 +290,14 @@ console.log("css:" + JSON.stringify(code));
     );
     const line = stdout.split("\n").find((candidate) => candidate.startsWith("css:"));
     expect(line, stdout).toBeDefined();
-    expect(JSON.parse(line!.slice("css:".length))).toMatch(/color\s*:\s*orange/);
+    const css = JSON.parse(line!.slice("css:".length));
+    expect(css.dir3).toMatch(/color\s*:\s*orange/);
+    expect(css.dir5).toMatch(/color\s*:\s*teal/);
   }, 60_000);
 
   it("runs a TypeScript config that throws once, and reports its error", async () => {
-    // Node loads this config natively. Only Node's TypeScript load errors fall
-    // back to Vite's module runner, so the config isn't run a second time.
+    // TypeScript configs go through one loader, so a config that fails while
+    // it runs isn't run a second time by another.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
