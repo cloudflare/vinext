@@ -1877,6 +1877,10 @@ importers:
 
   tests/fixtures/cjs-config-require-expression: {}
 
+  tests/fixtures/config-schema-check-default: {}
+
+  tests/fixtures/config-schema-check-invalid: {}
+
   tests/fixtures/css-url-assets-app: {}
 
   tests/fixtures/css-url-assets-pages: {}

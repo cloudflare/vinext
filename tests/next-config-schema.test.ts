@@ -1,0 +1,174 @@
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { formatUnrecognizedNextConfigKeysWarning } from "../packages/vinext/src/config/next-config-schema.js";
+import { PHASE_PRODUCTION_BUILD } from "../packages/vinext/src/shims/constants.js";
+
+const HEADER = "Invalid next.config.js options detected: ";
+const FOOTER = "See more info here: https://nextjs.org/docs/messages/invalid-next-config";
+
+function expectedWarning(lines: string[], configFileName = "next.config.js"): string {
+  return [
+    HEADER.replace("next.config.js", configFileName),
+    ...lines.map((line) => `    ${line}`),
+    FOOTER,
+  ].join("\n");
+}
+
+// Messages and layout ported from Next.js validateConfigSchema
+// (packages/next/src/server/config.ts) and processZodErrorMessage
+// (packages/next/src/shared/lib/zod.ts), against config-schema.ts.
+describe("formatUnrecognizedNextConfigKeysWarning", () => {
+  it("names unrecognized top-level keys", () => {
+    expect(formatUnrecognizedNextConfigKeysWarning({ badKey: "badValue" }, "next.config.js")).toBe(
+      expectedWarning(["Unrecognized key(s) in object: 'badKey'"]),
+    );
+  });
+
+  it("groups several keys of one object into one issue", () => {
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        { basePath: "/docs", badKey: 1, otherKey: undefined },
+        "next.config.js",
+      ),
+    ).toBe(expectedWarning(["Unrecognized key(s) in object: 'badKey', 'otherKey'"]));
+  });
+
+  it("uses the config file's name in the header", () => {
+    expect(formatUnrecognizedNextConfigKeysWarning({ badKey: true }, "next.config.ts")).toBe(
+      expectedWarning(["Unrecognized key(s) in object: 'badKey'"], "next.config.ts"),
+    );
+  });
+
+  it("names unrecognized keys in nested strict objects, nested issues first", () => {
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        {
+          topTypo: true,
+          compiler: { removeConsole: true, styledComponent: true },
+          experimental: {
+            reactCompilr: true,
+            turbopackAdditionalRoots: { shared: { path: "../shared", ignoreMissing: true } },
+          },
+          i18n: {
+            locales: ["en"],
+            defaultLocale: "en",
+            domains: [{ domain: "example.com", defaultLocale: "en", https: true }],
+          },
+          turbopack: { resolveAlias: {}, loaders: {} },
+          typescript: { ignoreBuildErrors: true, strict: true },
+          watchOptions: { pollIntervalMs: 100, poll: true },
+          onDemandEntries: { maxInactiveAge: 1, websocketPort: 3001 },
+          httpAgentOptions: { keepAlive: true, timeout: 1 },
+          deprecated: { looseRouteMatching: true, other: true },
+        },
+        "next.config.mjs",
+      ),
+    ).toBe(
+      expectedWarning(
+        [
+          `Unrecognized key(s) in object: 'styledComponent' at "compiler"`,
+          `Unrecognized key(s) in object: 'other' at "deprecated"`,
+          `Unrecognized key(s) in object: 'ignoreMissing' at "experimental.turbopackAdditionalRoots.shared"`,
+          `Unrecognized key(s) in object: 'reactCompilr' at "experimental"`,
+          `Unrecognized key(s) in object: 'timeout' at "httpAgentOptions"`,
+          `Unrecognized key(s) in object: 'https' at "i18n.domains[0]"`,
+          `Unrecognized key(s) in object: 'websocketPort' at "onDemandEntries"`,
+          `Unrecognized key(s) in object: 'loaders' at "turbopack"`,
+          `Unrecognized key(s) in object: 'strict' at "typescript"`,
+          `Unrecognized key(s) in object: 'poll' at "watchOptions"`,
+          "Unrecognized key(s) in object: 'topTypo'",
+        ],
+        "next.config.mjs",
+      ),
+    );
+  });
+
+  it("returns null for a config with only keys the schema accepts", () => {
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        {
+          basePath: "/docs",
+          pageExtensions: ["tsx", "ts"],
+          compress: true,
+          env: { ANY_NAME: "value" },
+          experimental: { cacheLife: { custom: { revalidate: 1 } }, optimizePackageImports: [] },
+          images: { remotePatterns: [{ hostname: "example.com" }] },
+          i18n: null,
+          turbopack: { rules: { "*.svg": { loaders: ["@svgr/webpack"], as: "*.js" } } },
+          sassOptions: { implementation: "sass", anyOption: true },
+          webpack: (config: unknown) => config,
+        },
+        "next.config.js",
+      ),
+    ).toBeNull();
+    expect(formatUnrecognizedNextConfigKeysWarning({}, "next.config.js")).toBeNull();
+  });
+
+  it("leaves out the issues Next.js exits the build for instead of warning", () => {
+    // normalizeNextConfigZodErrors makes any `images` issue, and unrecognized
+    // `experimental` keys naming the removed turbopackPersistentCaching* or
+    // dynamicIO options, fatal.
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        {
+          images: { unknownImageOption: true },
+          experimental: { dynamicIO: true, otherTypo: true },
+        },
+        "next.config.js",
+      ),
+    ).toBeNull();
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        { experimental: { turbopackPersistentCaching: true } },
+        "next.config.js",
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("loadNextConfig unrecognized key warning", () => {
+  const fixture = (name: string) => path.resolve(import.meta.dirname, "fixtures", name);
+  const warned: string[] = [];
+  // A fresh module per test, so a warning deduplicated in an earlier test
+  // doesn't hide this one.
+  let loadNextConfig: typeof import("../packages/vinext/src/config/next-config.js").loadNextConfig;
+
+  beforeEach(async () => {
+    vi.resetModules();
+    ({ loadNextConfig } = await import("../packages/vinext/src/config/next-config.js"));
+    warned.length = 0;
+    vi.spyOn(console, "warn").mockImplementation((message: unknown) => {
+      warned.push(String(message));
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const warnings = () => warned;
+
+  it("warns once per process, however often the config is loaded", async () => {
+    const root = fixture("config-schema-check-invalid");
+    await expect(loadNextConfig(root, PHASE_PRODUCTION_BUILD)).resolves.toEqual({
+      badKey: "badValue",
+    });
+    await loadNextConfig(root, PHASE_PRODUCTION_BUILD);
+
+    expect(warnings()).toEqual([expectedWarning(["Unrecognized key(s) in object: 'badKey'"])]);
+  });
+
+  it("does not warn for a silent load", async () => {
+    await loadNextConfig(fixture("config-schema-check-invalid"), PHASE_PRODUCTION_BUILD, {
+      silent: true,
+    });
+
+    expect(warnings()).toEqual([]);
+  });
+
+  it("does not warn for a function config returning defaultConfig", async () => {
+    await loadNextConfig(fixture("config-schema-check-default"), PHASE_PRODUCTION_BUILD);
+
+    expect(warnings()).toEqual([]);
+  });
+});

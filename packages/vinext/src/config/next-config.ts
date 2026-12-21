@@ -21,6 +21,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
+import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
@@ -1297,14 +1298,27 @@ async function loadConfigViaRequire(
  * so common CJS plugin wrappers (nextra, @next/mdx, etc.) still work, including
  * `next.config.js` files written in CJS syntax inside a `"type": "module"`
  * package (the common shape after `vinext init`).
+ *
+ * Like Next.js, warns about keys its config schema doesn't know, unless
+ * `silent` is set (for loads that only probe the config).
  */
 export async function loadNextConfig(
   root: string,
   phase: string = DEFAULT_PHASE,
+  options: { silent?: boolean } = {},
 ): Promise<NextConfig | null> {
-  return withConfigRoot(root, () =>
+  const config = await withConfigRoot(root, () =>
     withNextPackageIdentity(() => loadNextConfigWithPackageIdentity(root, phase)),
   );
+  // Like Next.js's loadConfig, validate the loaded config file unless silent.
+  // The build loads it more than once (plugin config hook, prerender), so the
+  // warning prints once per process.
+  const configPath = config && !options.silent ? findNextConfigPath(root) : null;
+  if (configPath) {
+    const warning = formatUnrecognizedNextConfigKeysWarning(config, path.basename(configPath));
+    if (warning) warnConfigOnce(warning);
+  }
+  return config;
 }
 
 async function loadNextConfigWithPackageIdentity(
