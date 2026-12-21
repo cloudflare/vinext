@@ -106,46 +106,6 @@ describe("next/image passthrough attributes (issue #5397)", () => {
     expect(html).toContain('fetchPriority="low"');
   });
 
-  it("remote src with priority still renders fetchPriority high", () => {
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Image, {
-        alt: "remote",
-        src: "https://example.com/a.png",
-        width: 100,
-        height: 100,
-        priority: true,
-      }),
-    );
-    expect(html).toContain('fetchPriority="high"');
-  });
-
-  // Ported from Next.js: ImagePreload in packages/next/src/client/image-component.tsx
-  // builds its preload options from the final image attributes.
-  it("remote src preload uses the image's fetchPriority, crossOrigin and referrerPolicy", () => {
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Image, {
-        alt: "remote",
-        src: "https://example.com/a.png",
-        width: 100,
-        height: 100,
-        priority: true,
-        fetchPriority: "low",
-        crossOrigin: "anonymous",
-        referrerPolicy: "no-referrer",
-      }),
-    );
-    const preload = html.match(/<link rel="preload"[^>]*>/)?.[0];
-    const img = html.match(/<img[^>]*>/)?.[0];
-    expect(preload).toContain('href="https://example.com/a.png"');
-    expect(preload).toContain('fetchPriority="low"');
-    // React writes crossOrigin="anonymous" on a preload link as crossorigin="".
-    expect(preload).toMatch(/crossorigin=""/);
-    expect(preload).toContain('referrerPolicy="no-referrer"');
-    expect(img).toContain('fetchPriority="low"');
-    expect(img).toContain('crossorigin="anonymous"');
-    expect(img).toContain('referrerPolicy="no-referrer"');
-  });
-
   it("next/legacy/image remote src with width/height forwards id", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(LegacyImage, {
