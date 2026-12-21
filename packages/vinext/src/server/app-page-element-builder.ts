@@ -466,6 +466,10 @@ export async function buildPageElements<
       rootForbidden: rootForbiddenModule,
       rootUnauthorized: rootUnauthorizedModule,
       intercept: opts,
+      // Beneath its source, the client keeps the source's segments below the
+      // intercepted slot's owner (see `retainedSourceHead` below).
+      retainsInterceptionSource:
+        opts?.rendersInterceptionSource === true && !rendersWholeInterceptingRoute,
     });
     assertAppPageSegmentDefaultExports(pagePath, files);
   }

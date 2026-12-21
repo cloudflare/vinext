@@ -9340,7 +9340,8 @@ describe("app page dispatch", () => {
         cleanPathname: "/photos/1",
         findIntercept: () => ({
           matchedParams: { id: "1" },
-          page: { default: "photo-modal" },
+          // An edge interception over a target on the Node.js runtime.
+          page: { default: "photo-modal", runtime: "edge" },
           slotKey: "modal@app/feed/@modal",
           sourceRouteIndex: 1,
         }),
@@ -9360,7 +9361,8 @@ describe("app page dispatch", () => {
         undefined,
         {},
         sourceRoute,
-        undefined,
+        // The intercepting tree's runtime, not the matched target's.
+        true,
       );
 
       // The build's prerender fails the page instead.

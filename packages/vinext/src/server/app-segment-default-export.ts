@@ -273,6 +273,17 @@ function findInterceptedSlotKey(
 }
 
 /**
+ * The tree position of the segment that renders a slot: the folder holding the
+ * slot's directory, or else the layout it belongs to (the innermost one when
+ * it names none), as the route wiring places it.
+ */
+function slotOwnerTreePosition(route: AppPageSegmentRoute, slot: AppPageSegmentSlot): number {
+  if (slot.ownerTreePosition != null) return slot.ownerTreePosition;
+  const layoutIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : (route.layouts?.length ?? 0) - 1;
+  return route.layoutTreePositions?.[layoutIndex] ?? Math.max(layoutIndex, 0);
+}
+
+/**
  * The App path and segment files of a matched route's render, as Next.js's
  * createComponentTree reaches them: the route's layouts and boundaries, its
  * page (or the default a layout-only render shows), each parallel slot's, and
@@ -286,9 +297,18 @@ export function collectAppPageSegmentFiles(options: {
   rootForbidden?: SegmentModule;
   rootUnauthorized?: SegmentModule;
   intercept?: AppPageSegmentIntercept | null;
+  /**
+   * The render is a slot interception beneath its source route, which the
+   * client keeps below the intercepted slot's owner: its page, its segments
+   * below the owner and its other slots. As in Next.js, which renders the
+   * intercepting route's tree (the segments down to the slot's owner, the
+   * intercepting branch, and a default in every other slot), none of those is
+   * checked.
+   */
+  retainsInterceptionSource?: boolean;
 }): { pagePath: string; files: AppPageSegmentFile[] } {
   const { route, intercept } = options;
-  const files: AppPageSegmentFile[] = [];
+  let files: AppPageSegmentFile[] = [];
   const add = (module: SegmentModule, convention: SegmentConvention, depth: number): void => {
     if (module) files.push({ module, convention, depth });
   };
@@ -311,6 +331,17 @@ export function collectAppPageSegmentFiles(options: {
   const isIntercepting = !!intercept?.interceptSlotKey && !!intercept.interceptPage;
   const isSiblingIntercept =
     isIntercepting && intercept.interceptSlotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY;
+  const slots = route.slots ?? {};
+  const interceptedSlotKey =
+    isIntercepting && !isSiblingIntercept
+      ? findInterceptedSlotKey(slots, intercept.interceptSlotKey!)
+      : null;
+  const interceptedSlot = interceptedSlotKey === null ? undefined : slots[interceptedSlotKey];
+  // The deepest of the route's own segments the render reaches.
+  const retainedSourceCutoff =
+    options.retainsInterceptionSource === true && interceptedSlot
+      ? slotOwnerTreePosition(route, interceptedSlot)
+      : null;
 
   addAll(
     { modules: route.layouts, positions: route.layoutTreePositions },
@@ -358,35 +389,44 @@ export function collectAppPageSegmentFiles(options: {
       options.rootUnauthorized,
     ],
   ] as const) {
-    add(root, convention, 0);
+    // The route's segment files already hold the root segment's, as the route
+    // wiring reads them; without them, the root file stands in.
+    if (!segmentPositions) add(root, convention, 0);
     // Aligned with the layouts.
     addAll({ modules: perLayout, positions: route.layoutTreePositions }, convention, 0, atLayout);
     addAll({ modules: perSegment, positions: segmentPositions }, convention, 0, atLeaf);
     add(own, convention, ownPosition ?? leafDepth);
   }
 
-  const slots = route.slots ?? {};
-  const interceptedSlotKey =
-    isIntercepting && !isSiblingIntercept
-      ? findInterceptedSlotKey(slots, intercept.interceptSlotKey!)
-      : null;
+  if (retainedSourceCutoff !== null) {
+    files = files.filter((file) => file.depth <= retainedSourceCutoff);
+  }
+
   for (const [slotKey, slot] of Object.entries(slots)) {
+    const isInterceptedSlot = slotKey === interceptedSlotKey;
+    if (retainedSourceCutoff !== null && !isInterceptedSlot) continue;
     // The slot's own directory, one below the segment that renders it.
-    const base = (slot.ownerTreePosition ?? route.layoutTreePositions?.[slot.layoutIndex] ?? 0) + 1;
+    const base = slotOwnerTreePosition(route, slot) + 1;
     const atSlotRoot = () => base;
+    // An unmatched slot renders its default as Next.js's `__DEFAULT__`
+    // segment, which holds only the default, none of the slot directory's
+    // files.
+    if (!isInterceptedSlot && !slot.page) {
+      add(slot.default, "page", base + 1);
+      continue;
+    }
     add(slot.layout, "layout", base);
     add(slot.error, "error", base);
     add(slot.loading, "loading", base);
     // An interception replaces the rest of the slot's branch with its own.
-    if (slotKey === interceptedSlotKey) continue;
+    if (isInterceptedSlot) continue;
     addAll(
       { modules: slot.configLayouts, positions: slot.configLayoutTreePositions },
       "layout",
       base,
       atSlotRoot,
     );
-    // A slot renders its page when it has one, and its default otherwise.
-    add(slot.page ?? slot.default, "page", base + (slot.routeSegments?.length ?? 0) + 1);
+    add(slot.page, "page", base + (slot.routeSegments?.length ?? 0) + 1);
     addAll({ modules: slot.errors, positions: slot.errorTreePositions }, "error", base, atSlotRoot);
     addAll(
       { modules: slot.loadings, positions: slot.loadingTreePositions },

@@ -206,6 +206,67 @@ describe("collectAppPageSegmentFiles", () => {
     }
   });
 
+  // The route wiring reads the root segment's files from the route's segment
+  // data when it has them, and leaves the root module out. Without an
+  // app/layout, the root module can be another route group's.
+  it("leaves out a root file the route's segment data stands in for", () => {
+    const route = {
+      layouts: [valid],
+      layoutTreePositions: [1],
+      routeSegments: ["(shop)", "cart"],
+      segmentNotFounds: [valid],
+      segmentNotFoundTreePositions: [1],
+      segmentForbiddens: [],
+      segmentForbiddenTreePositions: [],
+      segmentUnauthorizeds: [],
+      segmentUnauthorizedTreePositions: [],
+    };
+    expect(
+      assertRender({
+        route,
+        page: valid,
+        rootNotFound: invalid(),
+        rootForbidden: invalid(),
+        rootUnauthorized: invalid(),
+      }),
+    ).toBeNull();
+    const { segmentNotFoundTreePositions: _, ...withoutSegmentData } = route;
+    expect(assertRender({ route: withoutSegmentData, page: valid, rootNotFound: invalid() })).toBe(
+      'The default export is not a React Component in "/cart/not-found"',
+    );
+  });
+
+  // Next.js renders an unmatched slot as a `__DEFAULT__` segment holding only
+  // its default page (next-app-loader's setSyntheticDefault).
+  it("checks only the default of a slot without a page", () => {
+    const route = { layouts: [valid], layoutTreePositions: [0], routeSegments: ["blog"] };
+    const unmatched = {
+      name: "modal",
+      layoutIndex: 0,
+      default: valid,
+      layout: invalid(),
+      configLayouts: [invalid()],
+      configLayoutTreePositions: [1],
+      errors: [invalid()],
+      errorTreePositions: [1],
+      loadings: [invalid()],
+      loadingTreePositions: [1],
+      notFound: invalid(),
+      notFounds: [invalid()],
+      notFoundTreePositions: [1],
+    };
+    expect(
+      assertRender({ route: { ...route, slots: { "modal@app/@modal": unmatched } }, page: valid }),
+    ).toBeNull();
+    // With a page, the slot's branch renders, and its files count.
+    expect(
+      assertRender({
+        route: { ...route, slots: { "modal@app/@modal": { ...unmatched, page: valid } } },
+        page: valid,
+      }),
+    ).toContain('"/blog/layout"');
+  });
+
   describe("an interception", () => {
     const slotRoute = {
       layouts: [valid, valid],
@@ -283,6 +344,57 @@ describe("collectAppPageSegmentFiles", () => {
       expect(assertRender({ route, page: valid, intercept })).toContain(
         '"/feed/(.)photo/[id]/page"',
       );
+    });
+
+    // Beneath its source, the client keeps the source page, its segments below
+    // the slot's owner and its other slots; Next.js renders the intercepting
+    // route's tree, which stops at the owner, with a default in other slots.
+    it("beneath its source, checks only the segments down to the slot's owner and its branch", () => {
+      const route = {
+        layouts: [valid, valid, invalid()],
+        layoutTreePositions: [0, 1, 2],
+        errors: [valid, valid, invalid()],
+        errorTreePositions: [0, 1, 2],
+        routeSegments: ["feed", "list"],
+        slots: {
+          "modal@app/feed/@modal": {
+            name: "modal",
+            layoutIndex: 1,
+            ownerTreePosition: 1,
+            layout: valid,
+            page: invalid(),
+          },
+          "side@app/feed/@side": { name: "side", layoutIndex: 1, page: invalid() },
+        },
+      };
+      const options = { route, page: invalid(), intercept, retainsInterceptionSource: true };
+      expect(assertRender(options)).toBeNull();
+      // The source's own render checks them.
+      expect(assertRender({ ...options, retainsInterceptionSource: false })).toContain(
+        '"/feed/(.)photo/[id]/layout"',
+      );
+      // The owner's files, the slot's own layout and the intercepting branch's.
+      for (const changed of [
+        { route: { ...route, layouts: [valid, invalid(), invalid()] } },
+        { route: { ...route, errors: [valid, invalid(), invalid()] } },
+        {
+          route: {
+            ...route,
+            slots: {
+              ...route.slots,
+              "modal@app/feed/@modal": {
+                ...route.slots["modal@app/feed/@modal"],
+                layout: invalid(),
+              },
+            },
+          },
+        },
+        { intercept: { ...intercept, interceptPage: invalid() } },
+      ]) {
+        expect(assertRender({ ...options, ...changed })).toMatch(
+          /^The default export is not a React Component in "\/feed\/\(\.\)photo\/\[id\]\//,
+        );
+      }
     });
 
     it("checks a sibling interception's page in place of the route's", () => {

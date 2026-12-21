@@ -4707,6 +4707,53 @@ describe("buildPageElements", () => {
         'The default export is not a React Component in "/feed/(.)photo/[id]/page"',
       );
     });
+
+    // The client keeps the source's segments below the slot's owner and its
+    // other slots, which Next.js's intercepting route tree doesn't reach.
+    it("beneath its source, leaves out the segments the client keeps", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildBeneathSource = (rendersInterceptionSource: boolean) =>
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid, valid, createSyntheticPageModuleWithoutDefault()],
+              layoutTreePositions: [0, 1, 2],
+              page: valid,
+              pattern: "/feed/list",
+              routeSegments: ["feed", "list"],
+              slots: {
+                "modal@app/feed/@modal": {
+                  name: "modal",
+                  layoutIndex: 1,
+                  ownerTreePosition: 1,
+                  page: null,
+                },
+                "side@app/feed/@side": {
+                  name: "side",
+                  layoutIndex: 1,
+                  ownerTreePosition: 1,
+                  page: createSyntheticPageModuleWithoutDefault(),
+                },
+              },
+            }),
+            routePath: "/feed/list",
+            opts: {
+              interceptSlotKey: "modal@app/feed/@modal",
+              interceptPage: valid,
+              interceptSourcePageSegments: ["feed", "@modal", "(.)photo", "[id]"],
+              interceptBranchSegments: ["(.)photo", "[id]"],
+              interceptParams: { id: "1" },
+              interceptSlotId: "slot:modal:/feed",
+              interceptSourceMatchedUrl: "/feed/list",
+              rendersInterceptionSource,
+            },
+          }),
+        );
+      await expect(buildBeneathSource(true)).resolves.toBeDefined();
+      await expect(buildBeneathSource(false)).rejects.toThrow(
+        'The default export is not a React Component in "/feed/(.)photo/[id]/layout"',
+      );
+    });
   });
 
   describe("the source route beneath a slot intercept", () => {

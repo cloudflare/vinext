@@ -1608,7 +1608,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const renderMissingDefaultExportError = async (
     buildError: unknown,
     errorRoute: TRoute,
-    errorParams?: AppPageParams,
+    errorParams: AppPageParams | undefined,
+    isEdgeRuntime: boolean | undefined,
   ) => {
     if (isPrerender) {
       const { createMissingDefaultExportPrerenderResponse } =
@@ -1624,7 +1625,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       undefined,
       errorParams,
       errorRoute,
-      options.isEdgeRuntime,
+      isEdgeRuntime,
     );
   };
   let interceptPageHasNoDefaultExport = false;
@@ -1634,6 +1635,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     error: unknown;
     params: AppPageParams;
     route: TRoute;
+    isEdgeRuntime: boolean;
   } | null = null;
   const interceptResult = await resolveAppPageIntercept<
     TRoute,
@@ -1708,6 +1710,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               error: buildError,
               params: interceptParams,
               route: resolveRenderedRoute(interceptRoute, interceptOpts),
+              // The intercepting tree's runtime, which can differ from the
+              // matched target's.
+              isEdgeRuntime: interceptConfig.isEdgeRuntime,
             };
             return null;
           }
@@ -1734,8 +1739,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     async renderInterceptResponse(sourceRoute, interceptElement, navigationParams) {
       if (interceptPageHasNoDefaultExport) return respondWithoutPageDefaultExport();
       if (interceptMissingDefaultExport) {
-        const { error, params, route: errorRoute } = interceptMissingDefaultExport;
-        const response = await renderMissingDefaultExportError(error, errorRoute, params);
+        const { error, params, route: errorRoute, isEdgeRuntime } = interceptMissingDefaultExport;
+        const response = await renderMissingDefaultExportError(
+          error,
+          errorRoute,
+          params,
+          isEdgeRuntime,
+        );
         if (response) return response;
         throw error;
       }
@@ -1855,7 +1865,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         );
       },
       renderErrorBoundaryPage(buildError) {
-        return renderMissingDefaultExportError(buildError, renderedRoute, renderParams);
+        return renderMissingDefaultExportError(
+          buildError,
+          renderedRoute,
+          renderParams,
+          options.isEdgeRuntime,
+        );
       },
       renderSpecialError(specialError) {
         return renderPageSpecialError(
