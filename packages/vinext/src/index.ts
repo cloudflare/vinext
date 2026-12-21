@@ -3818,6 +3818,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // Turbopack skips the check when an `app/` directory exists, even when
       // vinext's App Router is disabled.
       isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
+      pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
       getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
       canonicalize,
     }),

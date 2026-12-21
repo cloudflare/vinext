@@ -18,7 +18,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import mdx from "@mdx-js/rollup";
-import { createBuilder, type PluginOption } from "vite";
+import { createBuilder, type BuildOptions, type PluginOption } from "vite";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -38,6 +38,7 @@ async function buildRoot(
   root: string,
   outDir: string,
   plugins: PluginOption[] = [],
+  build: BuildOptions = {},
 ): Promise<{ error: unknown; output: string }> {
   let error: unknown;
   const logged: string[] = [];
@@ -46,7 +47,7 @@ async function buildRoot(
       root,
       configFile: false,
       cacheDir: path.join(outDir, ".vite"),
-      build: { outDir },
+      build: { ...build, outDir },
       plugins: [...plugins, vinext({ appDir: root })],
       logLevel: "error",
       customLogger: {
@@ -70,13 +71,14 @@ async function buildRoot(
 async function buildFixture(
   fixtureName: string,
   plugins: PluginOption[] = [],
+  build: BuildOptions = {},
 ): Promise<{ error: unknown; output: string }> {
   const fixtureRoot = await createIsolatedFixture(
     fixturePath(fixtureName),
     `vinext-${fixtureName}-`,
   );
   try {
-    return await buildRoot(fixtureRoot, path.join(fixtureRoot, "dist"), plugins);
+    return await buildRoot(fixtureRoot, path.join(fixtureRoot, "dist"), plugins, build);
   } finally {
     await removeIsolatedFixture(fixtureRoot);
   }
@@ -177,6 +179,24 @@ describe("Pages Router global CSS imports that Next.js accepts", () => {
 
   it("builds a page that lists global CSS in import.meta.hot.accept()", async () => {
     const { error, output } = await buildFixture("pages-global-css-hot-accept");
+
+    expect(error, output).toBeUndefined();
+  }, 120_000);
+
+  // Builds with their own input or a library entry leave vinext's Pages client
+  // entry out, so their graph is not the Pages app's: Next.js never sees it.
+  it("builds an explicitly targeted entry that imports global CSS", async () => {
+    const { error, output } = await buildFixture("pages-invalid-global-css", [], {
+      rolldownOptions: { input: "entry.js" },
+    });
+
+    expect(error, output).toBeUndefined();
+  }, 120_000);
+
+  it("builds a library entry that imports global CSS", async () => {
+    const { error, output } = await buildFixture("pages-invalid-global-css", [], {
+      lib: { entry: "entry.js", formats: ["es"], fileName: "library" },
+    });
 
     expect(error, output).toBeUndefined();
   }, 120_000);
@@ -348,6 +368,15 @@ describe("A stylesheet listed only in import.meta.hot.accept() (dev)", () => {
 
     expect(res.status, body).toBe(200);
     expect(body).toContain('import.meta.hot.accept("/styles/global.css"');
+    expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
+  });
+
+  it("serves a page that uses import.meta.hot?.accept?.(), which Vite also reads", async () => {
+    const res = await fetch(`${baseUrl}/pages/optional-call.js`);
+    const body = await res.text();
+
+    expect(res.status, body).toBe(200);
+    expect(body).toContain('import.meta.hot?.accept?.("/styles/global.css"');
     expect(body).not.toMatch(/import\s*["']\/styles\/global\.css/);
   });
 

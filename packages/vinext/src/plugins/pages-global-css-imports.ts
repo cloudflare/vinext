@@ -18,9 +18,10 @@ const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|s
 // `import.meta.hot.accept()` with a dependency (a string or an array of
 // them), which Vite's dev import analysis resolves like an import, with no
 // `kind`, though it neither loads nor injects it. Like Vite's import
-// analysis, it reads `import.meta.hot?.accept()` too. React Refresh's own
+// analysis, it reads the optional forms too (`import.meta.hot?.accept()`,
+// `accept?.()`). React Refresh's own
 // `import.meta.hot.accept((nextExports) => …)` has no dependency.
-const HOT_ACCEPT_DEPENDENCY_RE = /\bimport\.meta\.hot\??\.accept\s*\(\s*["'`[]/;
+const HOT_ACCEPT_DEPENDENCY_RE = /\bimport\.meta\.hot\??\.accept\s*(?:\?\.\s*)?\(\s*["'`[]/;
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 
 type PagesGlobalCssImportsOptions = {
@@ -30,6 +31,12 @@ type PagesGlobalCssImportsOptions = {
    * has no App Router (crates/next-api/src/pages.rs).
    */
   isEnabled: () => boolean;
+  /**
+   * The resolved id of vinext's Pages client entry. The build checks a client
+   * graph only when it holds this entry: a build with its own input, or a
+   * library build, leaves it out, and its graph is not the Pages app's.
+   */
+  pagesClientEntryId: string;
   /** The resolved custom `pages/_app.*` file, or null when there is none. */
   getAppFile: () => string | null;
   /** Maps a path to its canonical (real, slash-separated) form. */
@@ -211,6 +218,7 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
       buildEnd(buildError) {
         if (buildError) return;
         if (this.environment.config.consumer !== "client" || !options.isEnabled()) return;
+        if (!this.getModuleInfo(options.pagesClientEntryId)) return;
 
         const root = this.environment.config.root;
         for (const id of this.getModuleIds()) {
