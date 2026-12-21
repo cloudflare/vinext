@@ -96,14 +96,15 @@ export function prerenderEndpointErrorBody(
 /**
  * A route's generator threw while the prerender listed metadata routes.
  * `page` is the page Next.js names in `Failed to collect page data for
- * <page>` (`/icon/[slug]`); `error` is what the generator threw.
+ * <page>` (`/icon/[slug]`); `error` is what the generator threw. It keeps that
+ * error's message, so callers that read only the message see the same failure.
  */
 export class PrerenderPageDataError extends Error {
   readonly page: string;
   readonly error: unknown;
 
   constructor(page: string, error: unknown) {
-    super(`Failed to collect page data for ${page}`, { cause: error });
+    super(error instanceof Error ? error.message : String(error), { cause: error });
     this.name = "PrerenderPageDataError";
     this.page = page;
     this.error = error;
