@@ -92,7 +92,7 @@ import { computeClientRuntimeMetadata } from "../utils/client-runtime-metadata.j
 import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-assets.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
-import { assertPagesStaticPathsUsage } from "./pages-static-paths-usage.js";
+import { shouldCallPagesStaticPathsForBuild } from "./pages-static-paths-usage.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
@@ -2522,6 +2522,8 @@ type PagesServerEntryPageRoute = {
   pattern: string;
   isDynamic?: boolean;
   module?: {
+    default?: { getInitialProps?: unknown };
+    getServerSideProps?: unknown;
     getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => Promise<unknown>;
     getStaticProps?: unknown;
   };
@@ -2831,17 +2833,21 @@ async function createPagesRouterRequestHandler(
       const defaultLocale = parsedUrl.searchParams.get("defaultLocale") ?? "";
       const route = pageRoutes?.find((r) => r.pattern === pattern);
       try {
-        // Next.js never calls getStaticPaths for a page it refuses to render,
-        // and `next build` fails for it, so fail the route's prerender.
-        if (route?.module) {
-          assertPagesStaticPathsUsage(
+        // Next.js never calls getStaticPaths for a page it refuses to render.
+        // When `next build` fails for the page, fail the route's prerender;
+        // otherwise the page has no static paths.
+        const callsStaticPaths =
+          !route?.module ||
+          shouldCallPagesStaticPathsForBuild(
             route.module,
+            typeof serverEntry.getPagesAppComponent === "function"
+              ? serverEntry.getPagesAppComponent()
+              : null,
             patternToNextFormat(route.pattern),
             route.isDynamic !== false,
           );
-        }
         const fn = route?.module?.getStaticPaths;
-        if (typeof fn !== "function") {
+        if (!callsStaticPaths || typeof fn !== "function") {
           res.writeHead(204);
           res.end();
           return;

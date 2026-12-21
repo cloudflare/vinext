@@ -688,6 +688,66 @@ describe("App prerender endpoint helpers", () => {
     });
   });
 
+  // `next build` doesn't prerender an edge page, or a page with getInitialProps
+  // of its own or a custom `_app`'s (build/index.ts), so getStaticPaths without
+  // getStaticProps builds there: only a request for the page throws.
+  it("leaves a Pages route without getStaticProps to runtime where next build doesn't prerender it", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    class BaseApp {
+      static getInitialProps = () => ({});
+      static origGetInitialProps = BaseApp.getInitialProps;
+    }
+    class InheritingApp extends BaseApp {}
+    class CustomApp extends BaseApp {
+      static override getInitialProps = () => ({ pageProps: {} });
+    }
+    const Page = Object.assign(() => null, { getInitialProps: () => ({}) });
+    const request = (pattern: string, appComponent: unknown = null) =>
+      handleAppPrerenderEndpoint(
+        new Request(`http://localhost/__vinext/prerender/pages-static-paths?pattern=${pattern}`),
+        {
+          isPrerenderEnabled: () => true,
+          loadPagesAppComponent: async () => appComponent,
+          loadPagesRoutes: async () => [
+            { isDynamic: true, module: { getStaticPaths }, pattern: "/:slug" },
+            {
+              isDynamic: true,
+              module: { config: { runtime: "experimental-edge" }, getStaticPaths },
+              pattern: "/edge/:slug",
+            },
+            {
+              isDynamic: true,
+              module: { default: Page, getStaticPaths },
+              pattern: "/initial-props/:slug",
+            },
+            {
+              isDynamic: true,
+              module: { config: { runtime: "experimental-edge" }, getStaticProps },
+              pattern: "/edge-ssg/:id",
+            },
+          ],
+          pathname: "/__vinext/prerender/pages-static-paths",
+          staticParamsMap: {},
+        },
+      );
+
+    for (const [pattern, appComponent] of [
+      ["/edge/:slug", null],
+      ["/initial-props/:slug", null],
+      ["/:slug", CustomApp],
+    ] as const) {
+      const response = await request(pattern, appComponent);
+      expect(response?.status).toBe(204);
+      await expect(response?.text()).resolves.toBe("");
+    }
+    expect(getStaticPaths).not.toHaveBeenCalled();
+
+    // An `_app` inheriting App.getInitialProps doesn't count, and the edge
+    // runtime doesn't exempt a getStaticProps page (build/utils.ts).
+    expect((await request("/:slug", InheritingApp))?.status).toBe(500);
+    expect((await request("/edge-ssg/:id"))?.status).toBe(500);
+  });
+
   it("returns no content when a lazy App route resolves without a generator", async () => {
     const response = await handleAppPrerenderEndpoint(
       new Request("http://localhost/__vinext/prerender/static-params?pattern=/dynamic/:slug"),

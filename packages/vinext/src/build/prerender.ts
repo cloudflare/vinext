@@ -1265,6 +1265,17 @@ export async function prerenderPages({
         let result: PrerenderRouteResult;
         try {
           const response = await renderPage(urlPath);
+          // Checked before any status handling: whatever answers a marked
+          // render (an error page's 3xx, a `/500` page's 500) fails the build.
+          if (
+            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+            VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+          ) {
+            await response.body?.cancel();
+            throw new PrerenderPagesRenderError(
+              `renderPage returned ${response.status} for ${urlPath}`,
+            );
+          }
           // Only the page render for this exact URL confirms "0". Rewrites to other
           // pages, files, API routes, or proxies may be request-conditional, so
           // leave those paths to runtime rather than freezing the build result.
@@ -1341,15 +1352,7 @@ export async function prerenderPages({
             outputFiles.push(htmlOutputPath);
           } else {
             if (!renderedOk && !notFound) {
-              const message = `renderPage returned ${response.status} for ${urlPath}`;
-              if (
-                response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-                VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
-              ) {
-                await response.body?.cancel();
-                throw new PrerenderPagesRenderError(message);
-              }
-              throw new Error(message);
+              throw new Error(`renderPage returned ${response.status} for ${urlPath}`);
             }
             const html = await response.text();
             fs.mkdirSync(path.dirname(htmlFullPath), { recursive: true });

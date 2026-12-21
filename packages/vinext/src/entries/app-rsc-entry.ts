@@ -931,6 +931,10 @@ async function __loadPrerenderPagesRoutes() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.pageRoutes;
 }
+async function __loadPrerenderPagesAppComponent() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesAppComponent?.() ?? null;
+}
 `
     : "export function __ensureHybridPagesApplication() {}";
   const applicationInitializationCode = instrumentationPath
@@ -2216,7 +2220,12 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       : ""
   }
   i18nConfig: __i18nConfig,
-  ${hasPagesDir ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,` : ""}
+  ${
+    hasPagesDir
+      ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,
+  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,`
+      : ""
+  }
   ${
     (metadataRoutes?.length ?? 0) > 0
       ? `async getPrerenderMetadataRoutePaths(request) {

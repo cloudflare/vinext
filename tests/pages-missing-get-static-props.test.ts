@@ -17,6 +17,10 @@ const USAGE_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-get-static-paths-usage",
 );
+const BUILD_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-get-static-paths-build",
+);
 const ERROR_REGEX = /getStaticPaths was added without a getStaticProps in/;
 const NON_DYNAMIC_ERROR =
   "getStaticPaths is only allowed for dynamic SSG pages and was found on '/non-dynamic'.";
@@ -121,5 +125,31 @@ describe("getStaticPaths usage checks next to it in render.tsx", () => {
         error: expect.stringContaining(MISSING_PATHS_ERROR),
       }),
     ]);
+  }, 120_000);
+});
+
+// Which of these pages fail `next build`: a getStaticProps page's error is an
+// isPageStatic error on every runtime (build/utils.ts); the others only fail
+// the build for a page it prerenders (build/index.ts staticPages).
+describe("getStaticPaths usage errors that fail next build", () => {
+  it("fails the build only for the pages next build rejects", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(BUILD_FIXTURE_DIR);
+
+    // A custom `_app` inheriting App.getInitialProps keeps its pages static.
+    expect(routeErrors(routes, "/non-dynamic")).toEqual([
+      expect.objectContaining({ status: "error", fatal: true }),
+    ]);
+    // A custom `/500` whose render throws answers 500 too, but isn't rendered.
+    expect(routeErrors(routes, "/500")).toEqual([
+      expect.objectContaining({ status: "error", fatal: true }),
+    ]);
+    // The edge runtime doesn't exempt a getStaticProps page.
+    expect(routeErrors(routes, "/edge-ssg")).toEqual([
+      expect.objectContaining({ status: "error", fatal: true }),
+    ]);
+    // Next.js never prerenders these, nor calls their getStaticPaths.
+    expect(routeErrors(routes, "/edge/:slug")).toEqual([]);
+    expect(routeErrors(routes, "/initial-props/:slug")).toEqual([]);
   }, 120_000);
 });

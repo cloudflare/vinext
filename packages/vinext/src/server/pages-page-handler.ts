@@ -34,7 +34,10 @@ import {
   setPagesResponseHeader,
 } from "./pages-page-data.js";
 import type { PagesPageModule } from "./pages-page-data.js";
-import { PagesStaticPathsUsageError } from "./pages-static-paths-usage.js";
+import {
+  PagesStaticPathsUsageError,
+  pagesStaticPathsUsageFailsBuild,
+} from "./pages-static-paths-usage.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import {
@@ -1613,6 +1616,14 @@ export function createPagesPageHandler(
         // getStaticProps page and only reports the error.
         if (sendsEarly && pageResponseSent()) return sentResponse;
 
+        // A data-method error that fails `next build` for this page marks
+        // whatever answers it, so the prerender fails the build for it.
+        const markDataMethodsError =
+          e instanceof PagesStaticPathsUsageError &&
+          pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
+            ? markPagesPrerenderDataMethodsError
+            : (response: Response) => response;
+
         // Data requests can't render HTML, except `/500`, which renders its
         // HTML document; avoid recursion if already rendering the error page.
         // Mirrors Next.js base-server.ts: render /500 or _error when SSR
@@ -1647,24 +1658,13 @@ export function createPagesPageHandler(
                 },
                 initialResponseHeaders,
               );
-              // `next build` prerenders a getStaticProps page, and a page
-              // without getInitialProps (its own or `_app`'s) off the edge
-              // runtime, so the render's data-method error fails the build.
-              const failsPrerender =
-                e instanceof PagesStaticPathsUsageError &&
-                !isEdgeRuntime &&
-                (isStaticPropsRoute ||
-                  (!hasPagesGetInitialProps(pageModule.default) &&
-                    !hasPagesGetInitialProps(AppComponent)));
-              return failsPrerender
-                ? markPagesPrerenderDataMethodsError(errorResponse)
-                : errorResponse;
+              return markDataMethodsError(errorResponse);
             } catch (errorPageErr) {
               console.error("[vinext] Error page render failed:", errorPageErr);
             }
           }
         }
-        return renderErrorResponse("Internal Server Error");
+        return markDataMethodsError(renderErrorResponse("Internal Server Error"));
       }
     });
     if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);
