@@ -1,0 +1,221 @@
+// Ported from Next.js: test/e2e/turbopack-import-with-type/index.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/turbopack-import-with-type/index.test.ts
+//
+// Next.js (Turbopack) gives `import x from "./file" with { type: "text" }` the
+// file as a string, and, with `experimental.turbopackImportTypeBytes`,
+// `with { type: "bytes" }` the file as a Uint8Array. A JS file imported this
+// way is read, never executed. The attribute decides the module type, so the
+// same file imported with different attributes yields distinct modules, and
+// it wins over `turbopack.rules` for that import.
+import path from "node:path";
+import type { Server } from "node:http";
+import { createBuilder, createServer, type ViteDevServer } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createImportTypeAttributesPlugin } from "../packages/vinext/src/plugins/import-type-attributes.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync, testCacheDir } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-import-with-type");
+
+const jsContent = `export const nope = 'nope'
+
+throw new Error('please dont execute me')
+`;
+
+const expected = {
+  text: {
+    typeofString: true,
+    length: 12,
+    content: "hello world\n",
+  },
+  jsAsText: {
+    typeofString: true,
+    content: jsContent,
+  },
+  bytes: {
+    instanceofUint8Array: true,
+    length: 18,
+    content: "this is some data\n",
+  },
+  jsAsBytes: {
+    instanceofUint8Array: true,
+    content: jsContent,
+  },
+  configuredAsJsAsBytes: {
+    instanceofUint8Array: true,
+    content: "throw new Error('this file is configured as ecmascript but imported as bytes')\n",
+  },
+  json: {
+    typeofObject: true,
+    content: { hello: "world" },
+  },
+  jsonWithoutAttribute: { hello: "world" },
+  jsonAsText: {
+    typeofString: true,
+    content: '{ "hello": "world" }\n',
+  },
+};
+
+// Not in the Next.js test: re-exports and dynamic import() with the attribute.
+const expectedForms = {
+  reexportedText: "hello world\n",
+  reexportedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
+  dynamicText: jsContent,
+  dynamicBytes: { instanceofUint8Array: true, content: "this is some data\n" },
+};
+
+// Not in the Next.js test: a client component, rendered in the SSR
+// environment and bundled for the browser.
+async function expectClientPage(baseUrl: string): Promise<void> {
+  const res = await fetch(`${baseUrl}/client`);
+  const html = await res.text();
+  expect(res.status, html.slice(0, 2000)).toBe(200);
+  expect(html).toContain('<p id="client-text">hello world\n</p>');
+  expect(html).toContain('<p id="client-bytes">this is some data\n</p>');
+}
+
+async function expectForms(baseUrl: string): Promise<void> {
+  const res = await fetch(`${baseUrl}/api/forms`);
+  const body = await res.text();
+  expect(res.status, body.slice(0, 2000)).toBe(200);
+  expect(JSON.parse(body)).toEqual(expectedForms);
+}
+
+describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
+  describe("dev", () => {
+    let root = "";
+    let server: ViteDevServer | undefined;
+    let baseUrl = "";
+
+    beforeAll(async () => {
+      root = await createIsolatedFixture(FIXTURE_DIR, "vinext-import-with-type-dev-");
+      server = await createServer({
+        root,
+        cacheDir: testCacheDir(root),
+        configFile: false,
+        plugins: [vinext({ appDir: root })],
+        server: { host: "127.0.0.1", port: 0 },
+        logLevel: "silent",
+      });
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address !== "object") throw new Error("The server is not listening");
+      baseUrl = `http://127.0.0.1:${address.port}`;
+    }, 120_000);
+
+    afterAll(async () => {
+      await server?.close();
+      if (root) removeIsolatedFixtureSync(root);
+    });
+
+    it("supports import with type: text, type: bytes, and type: json", async () => {
+      const res = await fetch(`${baseUrl}/api`);
+      const body = await res.text();
+      expect(res.status, body.slice(0, 2000)).toBe(200);
+      expect(JSON.parse(body)).toEqual(expected);
+    }, 60_000);
+
+    it("supports re-exports and dynamic import() with type: text and type: bytes", async () => {
+      await expectForms(baseUrl);
+    }, 60_000);
+
+    it("supports type: text and type: bytes in client components", async () => {
+      await expectClientPage(baseUrl);
+    }, 60_000);
+
+    it("serves type: text and type: bytes modules to the browser", async () => {
+      const moduleRes = await fetch(`${baseUrl}/app/client/text-view.tsx`);
+      const moduleCode = await moduleRes.text();
+      expect(moduleRes.status, moduleCode.slice(0, 2000)).toBe(200);
+      const urls = [...moduleCode.matchAll(/from\s*"([^"]*vinext-import-type[^"]*)"/g)].map(
+        (match) => match[1],
+      );
+      expect(urls).toHaveLength(2);
+      const [textCode, bytesCode] = await Promise.all(
+        urls.map(async (url) => (await fetch(new URL(url, baseUrl))).text()),
+      );
+      expect(textCode).toContain('export default "hello world\\n";');
+      expect(bytesCode).toContain("Uint8Array.from(atob(");
+    }, 60_000);
+  });
+
+  describe("production build", () => {
+    let root = "";
+    let server: Server | undefined;
+    let baseUrl = "";
+    let buildError: unknown;
+
+    beforeAll(async () => {
+      root = await createIsolatedFixture(FIXTURE_DIR, "vinext-import-with-type-prod-");
+      try {
+        const builder = await createBuilder({
+          root,
+          cacheDir: testCacheDir(root),
+          configFile: false,
+          plugins: [vinext({ appDir: root })],
+          logLevel: "silent",
+        });
+        await builder.buildApp();
+      } catch (error) {
+        buildError = error;
+        return;
+      }
+      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+      ({ server } = await startProdServer({
+        port: 0,
+        host: "127.0.0.1",
+        outDir: path.join(root, "dist"),
+        noCompression: true,
+      }));
+      const address = server.address();
+      if (!address || typeof address !== "object") throw new Error("The server is not listening");
+      baseUrl = `http://127.0.0.1:${address.port}`;
+    }, 180_000);
+
+    afterAll(() => {
+      server?.close();
+      if (root) removeIsolatedFixtureSync(root);
+    });
+
+    it("builds and supports import with type: text, type: bytes, and type: json", async () => {
+      expect(buildError, String((buildError as Error | undefined)?.message ?? "")).toBeUndefined();
+      const res = await fetch(`${baseUrl}/api`);
+      const body = await res.text();
+      expect(res.status, body.slice(0, 2000)).toBe(200);
+      expect(JSON.parse(body)).toEqual(expected);
+    }, 60_000);
+
+    it("supports re-exports and dynamic import() with type: text and type: bytes", async () => {
+      await expectForms(baseUrl);
+    }, 60_000);
+
+    it("supports type: text and type: bytes in client components", async () => {
+      await expectClientPage(baseUrl);
+    }, 60_000);
+  });
+
+  describe("experimental.turbopackImportTypeBytes", () => {
+    function transform(code: string, bytesEnabled: boolean) {
+      const plugin = createImportTypeAttributesPlugin(() => bytesEnabled);
+      const hook = plugin.transform;
+      if (!hook || typeof hook !== "object") throw new Error("Expected an object transform hook");
+      const result = hook.handler.call({} as never, code, "/app/page.js", {} as never);
+      return result && typeof result === "object" && "code" in result ? result.code : null;
+    }
+
+    it("leaves type: bytes imports alone without the flag, as Next.js does", () => {
+      const code = `import b from "./data.bin" with { type: "bytes" };\nexport default b;\n`;
+      expect(transform(code, false)).toBeNull();
+      expect(transform(code, true)).toBe(
+        `import b from "./data.bin?vinext-import-type=bytes";\nexport default b;\n`,
+      );
+    });
+
+    it("always handles type: text imports", () => {
+      const code = `import t from "./data.txt" with { type: "text" };\nexport default t;\n`;
+      expect(transform(code, false)).toBe(
+        `import t from "./data.txt?vinext-import-type=text";\nexport default t;\n`,
+      );
+    });
+  });
+});

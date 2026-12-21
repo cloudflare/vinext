@@ -466,6 +466,7 @@ import {
   isConditionalRequireScriptModuleId,
 } from "./plugins/require-condition-resolution.js";
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
+import { createImportTypeAttributesPlugin } from "./plugins/import-type-attributes.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
 import {
   consumerEnvironmentConditionFilter,
@@ -3585,6 +3586,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
     },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
+    // `with { type: "text" | "bytes" }` imports read the file instead of
+    // loading it by its extension. Runs before every other source transform,
+    // as Turbopack's attribute rules come before its other module rules.
+    createImportTypeAttributesPlugin(() => nextConfig?.turbopackImportTypeBytes ?? false),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
