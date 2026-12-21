@@ -2056,11 +2056,6 @@ export async function prerenderApp({
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
-          const afterError = readPrerenderAfterErrorHeader(response.headers);
-          if (afterError !== null) {
-            await response.body?.cancel();
-            return { route: routePattern, status: "error", error: afterError, fatal: true };
-          }
           if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await response.body?.cancel();
             return {
@@ -2076,6 +2071,13 @@ export async function prerenderApp({
           if (response.status >= 400 && response.status !== 404) {
             await response.body?.cancel();
             return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+          // exportAppRoute waits for the after() work here, before it reads
+          // the route's revalidate.
+          const afterError = readPrerenderAfterErrorHeader(response.headers);
+          if (afterError !== null) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "error", error: afterError, fatal: true };
           }
           const cacheControl = response.headers.get("cache-control") ?? "";
           const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
@@ -2207,16 +2209,6 @@ export async function prerenderApp({
           },
         );
         const htmlCacheControl = htmlRender.cacheControl;
-        // Like Next.js' export (export/routes/app-page.ts), a failed after()
-        // task fails the page, speculative or not.
-        if (htmlRender.afterError !== null) {
-          return {
-            route: routePattern,
-            status: "error",
-            error: htmlRender.afterError,
-            fatal: true,
-          };
-        }
         if (!htmlRender.ok) {
           if (isSpeculative && !htmlRender.fatal) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
@@ -2237,6 +2229,18 @@ export async function prerenderApp({
         // render output is reusable.
         if (htmlCacheControl.includes("no-store")) {
           return { route: routePattern, status: "skipped", reason: "dynamic" };
+        }
+
+        // Like Next.js' export (export/routes/app-page.ts), a failed after()
+        // task fails a page the build stores, speculative or not. A page left
+        // dynamic above never reaches that point in Next.js.
+        if (htmlRender.afterError !== null) {
+          return {
+            route: routePattern,
+            status: "error",
+            error: htmlRender.afterError,
+            fatal: true,
+          };
         }
 
         if (htmlRender.html === null) {
@@ -2431,7 +2435,13 @@ export async function prerenderApp({
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      if (notFoundRes.status === 404) {
+      // Next.js exports the 404 page as a page (export/routes/app-page.ts),
+      // so a failed after() task in its render fails the build.
+      const notFoundAfterError = readPrerenderAfterErrorHeader(notFoundRes.headers);
+      if (notFoundRes.status === 404 && notFoundAfterError !== null) {
+        await notFoundRes.body?.cancel();
+        results.push({ route: "/404", status: "error", error: notFoundAfterError, fatal: true });
+      } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
           route: "/404",

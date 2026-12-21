@@ -24,27 +24,54 @@ import os from "node:os";
 import path from "node:path";
 import { buildAppFixture } from "./helpers.js";
 import type { PrerenderResult } from "../packages/vinext/src/build/prerender.js";
+import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
+import { VINEXT_PRERENDER_AFTER_ERROR_HEADER } from "../packages/vinext/src/server/headers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-build-error");
+// Every page's payload renders not-found.tsx, so its 404 case has an app of
+// its own, without pages.
+const NOT_FOUND_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-error-not-found",
+);
+
+async function prerenderFixture(
+  fixture: string,
+  outDir: string,
+  nextConfig?: NextConfigInput,
+): Promise<PrerenderResult> {
+  const rscBundlePath = await buildAppFixture(fixture, nextConfig);
+  const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+  const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+  const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+  const { scanMetadataFiles } = await import("../packages/vinext/src/server/metadata-routes.js");
+  return prerenderApp({
+    mode: "default",
+    rscBundlePath,
+    routes: await appRouter(path.join(fixture, "app")),
+    metadataRoutes: scanMetadataFiles(path.join(fixture, "app")),
+    outDir,
+    config: await resolveNextConfig({}),
+  });
+}
 
 describe("after() errors at build time fail the build", () => {
   let outDir: string;
   let result: PrerenderResult;
 
   beforeAll(async () => {
-    const rscBundlePath = await buildAppFixture(FIXTURE);
     outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-error-"));
-    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
-    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
-    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-    const { scanMetadataFiles } = await import("../packages/vinext/src/server/metadata-routes.js");
-    result = await prerenderApp({
-      mode: "default",
-      rscBundlePath,
-      routes: await appRouter(path.join(FIXTURE, "app")),
-      metadataRoutes: scanMetadataFiles(path.join(FIXTURE, "app")),
-      outDir,
-      config: await resolveNextConfig({}),
+    // A next.config header with the build's after-error header name must not
+    // fail a page whose after() work succeeded.
+    result = await prerenderFixture(FIXTURE, outDir, {
+      async headers() {
+        return [
+          {
+            source: "/page-after-succeeds",
+            headers: [{ key: VINEXT_PRERENDER_AFTER_ERROR_HEADER, value: "spoofed" }],
+          },
+        ];
+      },
     });
   }, 180_000);
 
@@ -70,10 +97,9 @@ describe("after() errors at build time fail the build", () => {
     });
   }
 
-  it("prerenders a page whose after() work succeeds", () => {
-    expect(result.routes.find((r) => r.route === "/page-after-succeeds")).toMatchObject({
-      status: "rendered",
-    });
+  it("prerenders a page whose after() work succeeds, even with a spoofed after-error header", () => {
+    const entry = result.routes.find((r) => r.route === "/page-after-succeeds");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
   });
 
   it("leaves a dynamic page whose after() work throws dynamic", () => {
@@ -89,5 +115,31 @@ describe("after() errors at build time fail the build", () => {
     expect(() => assertNoFatalPrerenderRoutes(result.routes)).toThrow(
       "My cool error thrown inside after on route",
     );
+  });
+});
+
+describe("after() errors in the 404 page at build time fail the build", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-error-not-found-"));
+    result = await prerenderFixture(NOT_FOUND_FIXTURE, outDir);
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails /404 as fatal without writing 404.html", () => {
+    const entry = result.routes.find((r) => r.route === "/404");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
+    if (entry?.status === "error") {
+      expect(entry.error).toBe('My cool error thrown inside after on route "/_not-found"');
+    }
+    expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
   });
 });
