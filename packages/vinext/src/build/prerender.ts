@@ -152,7 +152,7 @@ class InvalidStaticParamsError extends Error {}
  * Ported from Next.js: packages/next/src/export/worker.ts
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
  */
-export function formatPrerenderRenderError(urlPath: string, error: string): string {
+function formatPrerenderRenderError(urlPath: string, error: string): string {
   return `Error occurred prerendering page "${urlPath}". Read more: https://nextjs.org/docs/messages/prerender-error\n${error}`;
 }
 

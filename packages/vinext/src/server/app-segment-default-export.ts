@@ -115,7 +115,7 @@ function hasValidDefaultExport(module: Readonly<Record<string, unknown>>): boole
   return isValidElementType(module.default || module);
 }
 
-export type AppPageSegmentSlotModules = {
+type AppPageSegmentSlotModules = {
   configLayouts?: SegmentModules;
   default?: SegmentModule;
   error?: SegmentModule;
