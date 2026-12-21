@@ -21,8 +21,9 @@ const VIRTUAL_PREFIX = "\0vinext-import-type:";
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const VIRTUAL_ID_RE = /^\u0000vinext-import-type:(.+):(text|bytes)$/;
 // A comment, written so that each comment matches one way only (no
-// backtracking): `/* ... */` up to its first `*/`, or `//` up to the line end.
-const COMMENT = String.raw`/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*\n`;
+// backtracking): `/* ... */` up to its first `*/`, or `//` up to the next
+// ECMAScript line terminator (LF, CR, U+2028 or U+2029).
+const COMMENT = String.raw`/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]`;
 // Whitespace and comments, which may sit between any two tokens.
 const TRIVIA = String.raw`(?:\s|${COMMENT})*`;
 // A whole string literal, so a `}` inside one doesn't end the clause.
@@ -38,8 +39,16 @@ const IMPORT_TYPE_PRESCAN = new RegExp(
   String.raw`\bwith${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?["'](?:text|bytes|[^"'\r\n]*\\)`,
 );
 // Vite and Turbopack treat a module whose file name has no extension as
-// JavaScript.
-const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)[^/.?#]+(?:[?#].*)?$/;
+// JavaScript. A dotfile (`.route`) has none either, as for `path.extname`.
+const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)\.?[^/.?#]+(?:[?#].*)?$/;
+// Vite leaves `data:` specifiers to the runtime (its dev import analysis and
+// module runner skip them), so a data URI imported with a type attribute is
+// given this prefix, which only this plugin resolves.
+const DATA_URI_RE = /^\s*data:/i;
+const DATA_URI_SPECIFIER_PREFIX = "vinext-import-type-data:";
+// In a virtual id, a data URI is base64url-encoded, so its `%` escapes, `/`
+// and `,` survive the dev server's URLs.
+const VIRTUAL_DATA_URI_PREFIX = "data:";
 
 /**
  * vinext:import-type-attributes — `with { type: "text" }` and
@@ -101,10 +110,15 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           if (!supported(type)) continue;
           // Only the attribute clause (and a semicolon) follows the source.
           output ??= new MagicString(code);
+          // Turbopack reads data URIs as sources (`parse_data_uris` in
+          // `apply_esm_specific_options`), and the attribute applies to them.
+          const specifier = DATA_URI_RE.test(node.source.value)
+            ? `${DATA_URI_SPECIFIER_PREFIX}${node.source.value.trim()}`
+            : node.source.value;
           output.overwrite(
             node.source.start,
             node.end,
-            `${JSON.stringify(withImportTypeParam(node.source.value, type))};`,
+            `${JSON.stringify(withImportTypeParam(specifier, type))};`,
           );
         }
 
@@ -119,6 +133,11 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
         if (!match) return null;
         const type = match[1] as ImportType;
         const request = withoutImportTypeParam(source);
+
+        if (request.startsWith(DATA_URI_SPECIFIER_PREFIX)) {
+          const dataUri = request.slice(DATA_URI_SPECIFIER_PREFIX.length);
+          return `${VIRTUAL_PREFIX}${VIRTUAL_DATA_URI_PREFIX}${Buffer.from(dataUri).toString("base64url")}:${type}`;
+        }
 
         // Turbopack resolves these requests without extensions
         // (`turbopack-resolve/src/ecmascript.rs` clears them for
@@ -150,14 +169,30 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
 
     load: {
       filter: { id: VIRTUAL_ID_RE },
-      handler(id) {
+      async handler(id) {
         const match = VIRTUAL_ID_RE.exec(id);
         if (!match) return null;
-        const filePath = match[1];
+        const source = match[1];
         const type = match[2] as ImportType;
-        // Editing the file in dev invalidates its importers.
-        this.addWatchFile(filePath);
-        const bytes = fs.readFileSync(filePath);
+        let bytes: Buffer;
+        if (source.startsWith(VIRTUAL_DATA_URI_PREFIX)) {
+          const dataUri = Buffer.from(
+            source.slice(VIRTUAL_DATA_URI_PREFIX.length),
+            "base64url",
+          ).toString();
+          // fetch() decodes data URIs (base64 and percent-encoded).
+          try {
+            bytes = Buffer.from(await (await fetch(dataUri)).arrayBuffer());
+          } catch (error) {
+            return this.error(
+              `[vinext] Could not read the data URI imported with { type: "${type}" }: ${String(error)}`,
+            );
+          }
+        } else {
+          // Editing the file in dev invalidates its importers.
+          this.addWatchFile(source);
+          bytes = fs.readFileSync(source);
+        }
 
         if (type === "text") {
           // Turbopack rejects invalid UTF-8 and keeps a byte order mark.

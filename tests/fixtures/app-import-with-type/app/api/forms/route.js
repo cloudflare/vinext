@@ -1,12 +1,15 @@
 // Re-exports carry the attribute too.
 import reexportedText, { bytes as reexportedBytes } from "./reexport.js";
 import extensionlessText from "./extensionless";
+import dotfileText from "./.dotfile";
 // Comments may sit anywhere in the attribute clause.
 import commentedText from "../data.txt" with /* attributes */ { /* } */ type /* : */: "text" };
 // The parser cooks escapes in the attribute's value.
 import escapedText from "../data.txt" with { type: "te\x78t" };
 // A string attribute before `type` may hold a brace.
 import afterStringAttributeText from "../data.txt" with { note: "}", type: "text" };
+// Turbopack reads a data URI as a source, and the attribute applies to it.
+import dataUriText from "data:text/plain,hello%20world%0A" with { type: "text" };
 
 export async function GET() {
   // Turbopack ignores import attributes on dynamic import(): the module is
@@ -19,9 +22,11 @@ export async function GET() {
       content: new TextDecoder().decode(reexportedBytes),
     },
     extensionlessText,
+    dotfileText,
     commentedText,
     escapedText,
     afterStringAttributeText,
+    dataUriText,
     dynamicText,
   });
 }

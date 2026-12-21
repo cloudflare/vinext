@@ -56,16 +56,19 @@ const expected = {
   },
 };
 
-// Not in the Next.js test: re-exports, an extensionless importer, attribute
-// clauses with comments, escapes or a string attribute before `type`, and a
-// dynamic import() with the attribute, which Turbopack ignores.
+// Not in the Next.js test: re-exports, extensionless and dotfile importers,
+// attribute clauses with comments, escapes or a string attribute before
+// `type`, a data URI, and a dynamic import() with the attribute, which
+// Turbopack ignores.
 const expectedForms = {
   reexportedText: "hello world\n",
   reexportedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
   extensionlessText: "hello world\n",
+  dotfileText: "hello world\n",
   commentedText: "hello world\n",
   escapedText: "hello world\n",
   afterStringAttributeText: "hello world\n",
+  dataUriText: "hello world\n",
   dynamicText: "executed as JavaScript",
 };
 
@@ -215,6 +218,12 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
   });
 
   describe("transform", () => {
+    function transformHook() {
+      const hook = createImportTypeAttributesPlugin(() => false).transform;
+      if (!hook || typeof hook !== "object") throw new Error("Expected an object transform hook");
+      return hook;
+    }
+
     // Runs the hook as Vite does: only when its native code filter matches.
     function transform(code: string, bytesEnabled: boolean) {
       const plugin = createImportTypeAttributesPlugin(() => bytesEnabled);
@@ -260,6 +269,34 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
           `import t from "./data.txt?vinext-import-type=text";\nexport default t;\n`,
         );
       }
+    });
+
+    it("handles // comments ended by any ECMAScript line terminator", () => {
+      for (const terminator of ["\n", "\r", "\r\n", "\u2028", "\u2029"]) {
+        const code = `import t from "./data.txt" with { // note${terminator}type: "text" };\nexport default t;\n`;
+        expect(transform(code, false), JSON.stringify(terminator)).toBe(
+          `import t from "./data.txt?vinext-import-type=text";\nexport default t;\n`,
+        );
+      }
+    });
+
+    it("runs on script, extensionless and dotfile modules", () => {
+      const ids = transformHook().filter?.id;
+      if (!Array.isArray(ids)) throw new Error("Expected an id filter list");
+      const matches = (id: string) => ids.some((re) => re instanceof RegExp && re.test(id));
+      for (const id of ["/app/page.js", "/app/route.ts", "/app/extensionless", "/app/.route"]) {
+        expect(matches(id), id).toBe(true);
+      }
+      for (const id of ["/app/data.txt", "/app/.data.txt", "/app/style.css"]) {
+        expect(matches(id), id).toBe(false);
+      }
+    });
+
+    it("gives data URIs a specifier that Vite doesn't leave to the runtime", () => {
+      const code = `import t from "data:text/plain,hi" with { type: "text" };\nexport default t;\n`;
+      expect(transform(code, false)).toBe(
+        `import t from "vinext-import-type-data:data:text/plain,hi?vinext-import-type=text";\nexport default t;\n`,
+      );
     });
 
     it("leaves dynamic import() alone, as Turbopack does", () => {
