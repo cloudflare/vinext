@@ -483,7 +483,8 @@ describe("prefetch cache eviction", () => {
         }),
       },
     };
-    const headRequestCount = () => fetch.mock.calls.filter(([, init]) => isHeadRequest(init)).length;
+    const headRequestCount = () =>
+      fetch.mock.calls.filter(([, init]) => isHeadRequest(init)).length;
 
     navigation.appRouterInstance.prefetch("/dashboard");
     await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
