@@ -12,6 +12,7 @@
 // the test's mock GraphQL endpoint.
 import fs from "node:fs/promises";
 import path from "node:path";
+import mdx from "@mdx-js/rollup";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { buildPagesFixture, startFixtureServer } from "./helpers.js";
@@ -87,4 +88,30 @@ describe("compiler.relay (Pages Router)", () => {
       await fs.rm(path.dirname(path.dirname(entry)), { recursive: true, force: true });
     }
   }, 120_000);
+});
+
+describe("compiler.relay with an MDX plugin the app registers itself", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    // Registered as the MDX docs show for Vite, `{ enforce: "pre", ...mdx() }`,
+    // after vinext(), so it compiles MDX after vinext's own `pre` plugins. The
+    // Relay pass for MDX must still see its output, not the raw Markdown.
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      appendPlugins: [{ enforce: "pre", ...mdx() }],
+    }));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("dev: transforms the tag in the compiled MDX module", async () => {
+    const res = await fetch(`${baseUrl}/sources`);
+    const html = await res.text();
+    expect(html).not.toContain(RUNTIME_TAG_ERROR);
+    expect(res.status).toBe(200);
+    expect(html).toContain('<li id="mdx">mdxQuery</li>');
+  });
 });

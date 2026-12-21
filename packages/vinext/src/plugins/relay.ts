@@ -31,6 +31,7 @@
  * (Turbopack's `foreign_code_context_condition`), MDX included, as `@next/mdx`
  * passes compiled MDX through the same SWC pass.
  */
+import { createHash } from "node:crypto";
 import path, { toSlash } from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import MagicString from "magic-string";
@@ -55,9 +56,9 @@ const OPERATION_RE = /(fragment|mutation|query|subscription) (\w+)/;
 // `graphql`, so modules that never mention it are skipped.
 const RELAY_CODE_RE = /\bgraphql\b/;
 
-// Script modules, and MDX, which `vinext:mdx` (an earlier `pre` plugin) has
-// compiled to JavaScript by the time this plugin sees it.
-const RELAY_MODULE_ID_RE = /\.(?:[cm]?[jt]s|[jt]sx|mdx)(?:[?#].*)?$/i;
+const SCRIPT_ID_RE = /\.(?:[cm]?[jt]s|[jt]sx)(?:[?#].*)?$/i;
+// MDX reaches the Relay pass compiled to JavaScript (see `createRelayPlugins`).
+const MDX_ID_RE = /\.mdx(?:[?#].*)?$/i;
 
 function relayParserLanguage(id: string) {
   const cleanId = id.split(/[?#]/, 1)[0]!;
@@ -192,55 +193,78 @@ function isRelaySourceModule(id: string, transpiledPackages: readonly string[]):
 }
 
 /**
- * The `vinext:relay` plugin. It runs before other transforms, on the module's
- * source, as `swc_relay` runs in Next.js's first SWC pass, and in every
- * environment (RSC, SSR, client), in dev and build.
+ * The `vinext:relay` plugins, in every environment (RSC, SSR, client), in dev
+ * and build:
  *
- * Dev pre-bundles dependencies in a Rolldown build of its own, outside Vite's
- * plugin pipeline, so the same transform is registered there too, for the
- * `transpilePackages` that get pre-bundled.
+ *   - `vinext:relay` runs before other transforms on script modules, on their
+ *     source, as `swc_relay` runs in Next.js's first SWC pass.
+ *   - `vinext:relay:mdx` runs on MDX once it is JavaScript. The MDX compiler is
+ *     vinext's own `pre` proxy or an `@mdx-js/rollup` the app registers itself,
+ *     with `enforce: "pre"` (as the MDX docs show for Vite) or none, anywhere
+ *     in the plugin list, so this pass runs `post`, after any of them.
+ *   - Dev pre-bundles dependencies in a Rolldown build of its own, outside
+ *     Vite's plugin pipeline, so the transform is registered there too, for the
+ *     `transpilePackages` that get pre-bundled.
  */
-export function createRelayPlugin(options: {
+export function createRelayPlugins(options: {
   getConfig: () => ResolvedRelayConfig | null;
   getRoot: () => string;
   getTranspiledPackages: () => readonly string[];
-}): Plugin {
-  const filter = { id: RELAY_MODULE_ID_RE, code: RELAY_CODE_RE };
+}): Plugin[] {
+  const scriptFilter = { id: SCRIPT_ID_RE, code: RELAY_CODE_RE };
   const transform = (code: string, id: string) => {
     const config = options.getConfig();
     if (!config || !isRelaySourceModule(id, options.getTranspiledPackages())) return null;
     return transformRelayGraphql(code, id, config, options.getRoot());
   };
 
-  return {
-    name: "vinext:relay",
-    enforce: "pre",
-    configEnvironment(_name, config) {
-      // Only apps with `compiler.relay` and `transpilePackages` need it.
-      if (!options.getConfig()) return;
-      const transpiledPackages = options.getTranspiledPackages();
-      if (transpiledPackages.length === 0) return;
-      config.optimizeDeps ??= {};
-      config.optimizeDeps.rolldownOptions ??= {};
-      const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
-      config.optimizeDeps.rolldownOptions.plugins = [
-        ...(Array.isArray(configuredPlugins)
-          ? configuredPlugins
-          : configuredPlugins
-            ? [configuredPlugins]
-            : []),
-        {
-          name: "vinext:relay:optimize-deps",
-          transform: {
-            filter,
-            handler: (code, id) => transform(code, id),
+  return [
+    {
+      name: "vinext:relay",
+      enforce: "pre",
+      configEnvironment(_name, config) {
+        // Only apps with `compiler.relay` need it.
+        const relay = options.getConfig();
+        if (!relay) return;
+        const transpiledPackages = options.getTranspiledPackages();
+        if (transpiledPackages.length === 0) return;
+        // Vite's dependency cache hash covers optimizer plugins by name only,
+        // so the name carries what the transform's output depends on: a
+        // changed config then re-bundles instead of reusing stale artifacts.
+        const fingerprint = createHash("sha256")
+          .update(JSON.stringify([relay.artifactDirectory, relay.language, transpiledPackages]))
+          .digest("hex")
+          .slice(0, 8);
+        config.optimizeDeps ??= {};
+        config.optimizeDeps.rolldownOptions ??= {};
+        const configuredPlugins = config.optimizeDeps.rolldownOptions.plugins;
+        config.optimizeDeps.rolldownOptions.plugins = [
+          ...(Array.isArray(configuredPlugins)
+            ? configuredPlugins
+            : configuredPlugins
+              ? [configuredPlugins]
+              : []),
+          {
+            name: `vinext:relay:optimize-deps:${fingerprint}`,
+            transform: {
+              filter: scriptFilter,
+              handler: (code, id) => transform(code, id),
+            },
           },
-        },
-      ];
+        ];
+      },
+      transform: {
+        filter: scriptFilter,
+        handler: (code, id) => transform(code, id),
+      },
     },
-    transform: {
-      filter,
-      handler: (code, id) => transform(code, id),
+    {
+      name: "vinext:relay:mdx",
+      enforce: "post",
+      transform: {
+        filter: { id: MDX_ID_RE, code: RELAY_CODE_RE },
+        handler: (code, id) => transform(code, id),
+      },
     },
-  };
+  ];
 }

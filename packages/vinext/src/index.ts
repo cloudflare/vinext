@@ -438,7 +438,7 @@ import {
   validatePageExports,
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
-import { createRelayPlugin } from "./plugins/relay.js";
+import { createRelayPlugins } from "./plugins/relay.js";
 import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
@@ -9561,7 +9561,7 @@ export const loadServerActionClient = ${
     },
     // compiler.relay: replace Relay `graphql` tagged templates with imports of
     // their generated artifacts, in every environment, in dev and build.
-    createRelayPlugin({
+    ...createRelayPlugins({
       getConfig: () => nextConfig?.relay ?? null,
       getRoot: () => root,
       getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],

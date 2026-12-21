@@ -9,6 +9,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import {
+  createRelayPlugins,
   transformRelayGraphql,
   type ResolvedRelayConfig,
 } from "../packages/vinext/src/plugins/relay.js";
@@ -219,6 +220,57 @@ describe("transformRelayGraphql", () => {
       ROOT,
     );
     expect(result?.map.mappings).toBeTruthy();
+  });
+});
+
+describe("createRelayPlugins", () => {
+  function optimizeDepsPluginNames(
+    relay: ResolvedRelayConfig | null,
+    transpiledPackages: string[] = ["relay-lib"],
+  ): string[] {
+    const [plugin] = createRelayPlugins({
+      getConfig: () => relay,
+      getRoot: () => ROOT,
+      getTranspiledPackages: () => transpiledPackages,
+    });
+    const config: { optimizeDeps?: { rolldownOptions?: { plugins?: unknown } } } = {};
+    const hook = plugin!.configEnvironment;
+    const handler = typeof hook === "function" ? hook : hook!.handler;
+    // oxlint-disable-next-line typescript/no-explicit-any
+    (handler as any).call({}, "client", config, {});
+    const plugins = (config.optimizeDeps?.rolldownOptions?.plugins ?? []) as Array<{
+      name: string;
+    }>;
+    return plugins.map((p) => p.name);
+  }
+
+  it("registers no optimizer plugin without compiler.relay", () => {
+    expect(optimizeDepsPluginNames(null)).toEqual([]);
+  });
+
+  it("names the optimizer plugin after the config, which Vite's dependency hash covers by name", () => {
+    const [base] = optimizeDepsPluginNames(DEFAULT_CONFIG);
+    expect(base).toMatch(/^vinext:relay:optimize-deps:[0-9a-f]{8}$/);
+    expect(optimizeDepsPluginNames(DEFAULT_CONFIG)).toEqual([base]);
+    expect(optimizeDepsPluginNames({ ...DEFAULT_CONFIG, language: "javascript" })[0]).not.toBe(
+      base,
+    );
+    expect(
+      optimizeDepsPluginNames({ ...DEFAULT_CONFIG, artifactDirectory: "./__generated__" })[0],
+    ).not.toBe(base);
+    expect(optimizeDepsPluginNames(DEFAULT_CONFIG, ["relay-lib", "other"])[0]).not.toBe(base);
+  });
+
+  it("runs the MDX pass after other plugins, so it sees compiled MDX", () => {
+    const plugins = createRelayPlugins({
+      getConfig: () => DEFAULT_CONFIG,
+      getRoot: () => ROOT,
+      getTranspiledPackages: () => [],
+    });
+    expect(plugins.map((p) => [p.name, p.enforce])).toEqual([
+      ["vinext:relay", "pre"],
+      ["vinext:relay:mdx", "post"],
+    ]);
   });
 });
 
