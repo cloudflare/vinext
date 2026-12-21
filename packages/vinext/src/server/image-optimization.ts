@@ -339,13 +339,45 @@ async function bufferRouteImageSource(
   signal: AbortSignal,
 ): Promise<Response> {
   if (!source.body) return invalidImageSourceResponse();
-  const reader = source.body.getReader();
-  const onAbort = () => {
-    // A pending read settles as done once the source is cancelled.
-    reader.cancel(signal.reason).catch(() => {
-      /* the source is discarded either way */
+  let bytes: Uint8Array<ArrayBuffer> | null;
+  try {
+    bytes = await readStreamWhole(source.body, signal, limit);
+  } catch (error) {
+    console.error("[vinext] Image source response failed:", error);
+    return upstreamImageSourceFailedResponse();
+  }
+  // Nobody receives the response to an aborted request.
+  if (signal.aborted) return upstreamImageSourceFailedResponse();
+  if (bytes === null) return sourceTooLargeResponse();
+  const length = bytes.byteLength;
+  if (length === 0) return invalidImageSourceResponse();
+  const headers = new Headers();
+  const type = sniffImageContentType(bytes);
+  if (type !== null) headers.set("Content-Type", type);
+  headers.set("Content-Length", String(length));
+  const cacheControl = source.headers.get("Cache-Control");
+  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
+  headers.set("ETag", await routeImageSourceEtag(source.headers.get("ETag"), bytes));
+  return replayBufferedImageSource({ bytes, headers });
+}
+
+/**
+ * Read a stream whole. An abort of `signal` cancels it, and a pending read then
+ * settles as done, so a stalled stream stops; callers check `signal.aborted`.
+ * Past `limit` bytes the stream is cancelled and null returned.
+ */
+async function readStreamWhole(
+  stream: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  limit = Infinity,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const reader = stream.getReader();
+  const cancel = (reason?: unknown) => {
+    reader.cancel(reason).catch(() => {
+      /* the stream is discarded either way */
     });
   };
+  const onAbort = () => cancel(signal.reason);
   const chunks: Uint8Array[] = [];
   let length = 0;
   try {
@@ -356,36 +388,21 @@ async function bufferRouteImageSource(
       if (done) break;
       length += value.byteLength;
       if (length > limit) {
-        reader.cancel().catch(() => {
-          /* the source is discarded either way */
-        });
-        return sourceTooLargeResponse();
+        cancel();
+        return null;
       }
       chunks.push(value);
     }
-  } catch (error) {
-    console.error("[vinext] Image source response failed:", error);
-    return upstreamImageSourceFailedResponse();
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
-  // Nobody receives the response to an aborted request.
-  if (signal.aborted) return upstreamImageSourceFailedResponse();
-  if (length === 0) return invalidImageSourceResponse();
   const bytes = new Uint8Array(length);
   let offset = 0;
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  const headers = new Headers();
-  const type = sniffImageContentType(bytes);
-  if (type !== null) headers.set("Content-Type", type);
-  headers.set("Content-Length", String(length));
-  const cacheControl = source.headers.get("Cache-Control");
-  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
-  headers.set("ETag", await routeImageSourceEtag(source.headers.get("ETag"), bytes));
-  return replayBufferedImageSource({ bytes, headers });
+  return bytes;
 }
 
 function upstreamImageSourceFailedResponse(): Response {
@@ -1054,8 +1071,13 @@ async function optimizeImageRequest(
       if (!state.routeSource) return new Response(transformed.body, { status: 200, headers });
       // Like Next.js, which hashes the optimized image (getImageEtag), a
       // route's transformed source carries an ETag of its own bytes, so a
-      // conditional request can be answered with a 304.
-      const bytes = new Uint8Array(await new Response(transformed.body).arrayBuffer());
+      // conditional request can be answered with a 304. An abort of the image
+      // request cancels the optimized image while it is read.
+      const bytes = transformed.body
+        ? await readStreamWhole(transformed.body, request.signal)
+        : new Uint8Array(0);
+      // Nobody receives the response to an aborted request.
+      if (request.signal.aborted || bytes === null) return upstreamImageSourceFailedResponse();
       headers.set("ETag", await imageEtag(bytes));
       headers.set("Content-Length", String(bytes.byteLength));
       return new Response(bytes, { status: 200, headers });
