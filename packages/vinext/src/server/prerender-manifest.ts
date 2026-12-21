@@ -30,6 +30,8 @@ export type PrerenderManifestRoute = {
 export type PrerenderManifest = {
   buildId?: string;
   trailingSlash?: boolean;
+  /** The build config's `i18n.domains` hosts. */
+  i18nDomains?: string[];
   routes?: PrerenderManifestRoute[];
   pregeneratedConcretePaths?: Array<[string, string[]]>;
 };

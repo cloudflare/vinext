@@ -5,6 +5,24 @@ what you found. Change nothing: there is nothing to reproduce. Without the
 code (an empty folder), read the published package's code where you
 installed it, or say that you could not see the code.
 
+## First, check that it still applies
+
+Before you scope anything, read what happened since the issue was filed
+(its comments, linked pull requests, the changelog and the code it is about)
+and check it against the rules' section 2. Don't scope a request that is
+outdated: already done or mostly done, superseded by another design, about
+code, an option or a Next.js behaviour that is gone or changed, or a
+tracking issue whose parts are their own issues. A change to, or a requirement for, a feature Vinext doesn't have yet
+(such as a Next.js change note for it) is outdated too: it changes nothing
+today, and is built with that feature, never on its own. Report it as outdated
+instead, saying what replaced it or where it stands. Never turn the small
+remainder of a mostly done request into a proposal: it closes, and a part
+still worth doing on its own gets a new, focused issue.
+
+A performance request is only worth building with a measurable end-to-end
+gain. Measure it; when the gain is a micro-benchmark or a one-time cost, it
+is outdated, not a feature to scope.
+
 ## What to say
 
 - **What to build:** the behaviour a user sees.

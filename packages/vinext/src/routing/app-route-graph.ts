@@ -183,6 +183,12 @@ export type AppRoute = {
   pattern: string;
   /** Absolute file path to the page component */
   pagePath: string | null;
+  /**
+   * Set when `pagePath` is the folder's `default` file, rendered as the
+   * children of a layout-only route: not a page entry. Next.js's loader tree
+   * holds it as a `__DEFAULT__` segment.
+   */
+  pageIsDefault?: true;
   /** Absolute file path to the route handler (route.ts) */
   routePath: string | null;
   /** Ordered list of layout files from root to leaf */
@@ -1703,6 +1709,18 @@ export function findSlotPageTreePosition(
     : null;
 }
 
+/**
+ * The folders from a slot's root to its active page, as named on disk:
+ * `@children` and route groups included, which `routeSegments` rename or drop.
+ */
+export function findSlotPageDirectorySegments(
+  slot: Pick<ParallelSlot, "ownerDir" | "pagePath">,
+): string[] | null {
+  if (!slot.pagePath) return null;
+  const relativeDir = path.relative(slot.ownerDir, path.dirname(slot.pagePath));
+  return relativeDir ? relativeDir.split(path.sep).filter(Boolean) : [];
+}
+
 function findSlotLoadingEntries(
   slotDir: string,
   pagePath: string | null,
@@ -1952,6 +1970,7 @@ function directoryToAppRoute(
     }),
     pattern: pattern === "/" ? "/" : pattern,
     pagePath: effectivePagePath,
+    ...(!pagePath && effectivePagePath ? { pageIsDefault: true as const } : {}),
     routePath,
     layouts,
     templates,
@@ -2810,6 +2829,7 @@ function discoverSiblingInterceptingRoutes(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      // An unreadable directory has no routes.
       return;
     }
     for (const entry of entries) {

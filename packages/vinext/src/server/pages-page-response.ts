@@ -32,6 +32,7 @@ import {
   type RenderPageEnhancers,
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
+import { readPagesDocumentStylesHTML, type PagesStyleRegistry } from "./pages-styled-jsx.js";
 import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
@@ -41,6 +42,7 @@ import {
   extractDocumentAssetProps,
 } from "./pages-document-asset-props.js";
 import {
+  insertBeforeRootContainer,
   spliceDocumentHeadClose,
   spliceDocumentHeadOpen,
   spliceDocumentScripts,
@@ -179,6 +181,15 @@ type RenderPagesPageResponseOptions = {
    */
   enhancePageElement?: ((opts: RenderPageEnhancers) => ReactNode) | undefined;
   DocumentComponent: ComponentType | null;
+  /**
+   * The render's styled-jsx registry (`createPagesStyleRegistry`). It
+   * collects the `<style jsx>` rules of the render, and of the `AppTree`
+   * that `getInitialProps` rendered before it, and they are written into the
+   * head, like Next.js's per-render `jsxStyleRegistry`.
+   */
+  styleRegistry?: PagesStyleRegistry | null;
+  /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+  isEdgeRuntime?: boolean;
   err?: Error;
   flushPreloads?: (() => Promise<void> | void) | undefined;
   fontLinkHeader: string;
@@ -593,10 +604,12 @@ export async function renderPagesPageResponse(
   // `withScriptNonce` and `styles` rendering) lives in the shared helper so
   // prod and dev stay in lockstep.
   const traceDocument = options.traceDocument ?? ((callback) => callback());
+  const styleRegistry = options.styleRegistry ?? null;
   const documentResult = await traceDocument(async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent: options.DocumentComponent,
       enhancePageElement: options.enhancePageElement,
+      styleRegistry,
       renderToReadableStream: options.renderToReadableStream,
       // Render the collected `styles` fragment with the plain stream renderer
       // rather than the full `<Document>` shell renderer — the styles tree is a
@@ -635,13 +648,31 @@ export async function renderPagesPageResponse(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
+      const pageTree = React.createElement(
+        React.Fragment,
+        null,
+        options.createPageElement(renderProps),
+      );
       const pageElement = withScriptNonce(
-        React.createElement(React.Fragment, null, options.createPageElement(renderProps)),
+        styleRegistry?.wrap(pageTree) ?? pageTree,
         options.scriptNonce,
         options.initialStylesheetHrefs,
       );
       bodyStream = await options.renderToReadableStream(pageElement);
     }
+
+    // Without a `getInitialProps` of its own, the document's `styles` are the
+    // styled-jsx rules the whole body registered, as in Next.js.
+    const bodyStylesHTML =
+      documentRenderPage.status === "skipped" && styleRegistry
+        ? await readPagesDocumentStylesHTML(
+            styleRegistry,
+            bodyStream,
+            options.DocumentComponent,
+            options.scriptNonce,
+            options.isEdgeRuntime === true,
+          )
+        : "";
 
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(options.DocumentComponent, options.setDocumentInitialHead);
@@ -653,6 +684,7 @@ export async function renderPagesPageResponse(
       bodyStream,
       documentRenderPage,
       responseSent: false,
+      bodyStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   });
@@ -673,11 +705,15 @@ export async function renderPagesPageResponse(
   // `styles` returned by `_document.getInitialProps()` (e.g. collected
   // styled-components / emotion <style> tags) is already rendered to a string
   // by the shared helper, ready to merge into the SSR head.
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : (documentResult.bodyStylesHTML ?? "");
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
-  const { prefix: shellPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
+  const { prefix: documentPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
     fontHeadHTML,
     nextDataScript,
     {
@@ -695,6 +731,12 @@ export async function renderPagesPageResponse(
       crossOrigin: options.crossOrigin,
     },
   );
+  // styled-jsx rules a `_document` render left unreturned go ahead of the
+  // root container, as in Next.js.
+  const shellPrefix =
+    documentRenderPage.status === "rendered"
+      ? insertBeforeRootContainer(documentPrefix, documentRenderPage.styledJsxInsertedHTML)
+      : documentPrefix;
 
   options.clearSsrContext();
 

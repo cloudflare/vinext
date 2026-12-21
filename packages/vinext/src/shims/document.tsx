@@ -177,6 +177,11 @@ function NextScriptPlaceholder(props: Record<string, string>): React.ReactElemen
   );
 }
 
+// `next/document` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/pages/_document.js), so a CommonJS dependency's
+// `__importDefault(require("next/document")).default` is the `Document` class.
+export const __esModule = true;
+
 // oxlint-disable-next-line @typescript-eslint/no-empty-object-type
 export default class Document<P = {}> extends React.Component<DocumentProps & P> {
   static getInitialProps(ctx: DocumentContext): Promise<DocumentInitialProps> {

@@ -23,6 +23,8 @@ import {
   fetchRsc,
   requestNodeServerWithHost,
   startFixtureServer,
+  testCacheDir,
+  removeIsolatedFixture,
 } from "./helpers.js";
 import { withEnvVar } from "./env-test-helpers.js";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
@@ -248,6 +250,7 @@ export default function Help({ path }) {
     const plugins: any[] = [vinext()];
     prServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -371,6 +374,7 @@ describe("external URL rewrites", () => {
     const plugins: any[] = [vinext()];
     extServer = await createServer({
       root: extTmpDir,
+      cacheDir: testCacheDir(extTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -486,6 +490,7 @@ export default function CSSModulesTest() {
     const plugins: any[] = [vinext()];
     cssServer = await createServer({
       root: cssTmpDir,
+      cacheDir: testCacheDir(cssTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -1222,6 +1227,7 @@ export default function About({ locale, locales, defaultLocale }) {
     const plugins: any[] = [vinext()];
     i18nServer = await createServer({
       root: i18nTmpDir,
+      cacheDir: testCacheDir(i18nTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -1459,8 +1465,7 @@ describe("i18n domain routing (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(domainTmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeIsolatedFixture(domainTmpDir);
   }, 15000);
 
   it("redirects the root path to the preferred locale domain", async () => {
@@ -1670,8 +1675,7 @@ describe("i18n domain routing with basePath (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(domainTmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeIsolatedFixture(domainTmpDir);
   }, 15000);
 
   it("preserves basePath and trailingSlash in root locale redirects", async () => {
@@ -1770,6 +1774,7 @@ export default function Home() {
     const plugins: any[] = [vinext()];
     linkLocaleServer = await createServer({
       root: linkLocaleTmpDir,
+      cacheDir: testCacheDir(linkLocaleTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -1883,6 +1888,7 @@ describe("i18n localeDetection: false", () => {
     const plugins: any[] = [vinext()];
     noDetectServer = await createServer({
       root: noDetectTmpDir,
+      cacheDir: testCacheDir(noDetectTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -1967,6 +1973,7 @@ describe("build-time defines (Pages Router)", () => {
     const plugins: any[] = [vinext()];
     server = await createServer({
       root: PAGES_FIXTURE_DIR,
+      cacheDir: testCacheDir(PAGES_FIXTURE_DIR),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -2100,6 +2107,7 @@ export default function Home() {
     const plugins: any[] = [vinext()];
     bpServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -2249,6 +2257,7 @@ describe("basePath with nested path (/docs/v2)", () => {
     const plugins: any[] = [vinext()];
     nestedServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -2356,6 +2365,7 @@ describe("basePath + trailingSlash interaction", () => {
     const plugins: any[] = [vinext()];
     tsServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -4689,14 +4699,13 @@ describe("instrumentation.ts support", () => {
       }
     } finally {
       await server?.close();
-      await fs.rm(tmpDir, { recursive: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 30_000);
 
   // Ported from Next.js: packages/next/src/server/route-modules/pages/pages-handler.ts
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/pages/pages-handler.ts
   it("awaits Pages dev render error reporting before completing the response", async () => {
-    const fs = await import("node:fs/promises");
     const tmpDir = await createIsolatedFixture(PAGES_FIXTURE_DIR, "vinext-pages-error-report-");
     let server: ViteDevServer | undefined;
     let baseUrl: string | undefined;
@@ -4733,7 +4742,7 @@ describe("instrumentation.ts support", () => {
         await fetch(`${baseUrl}/api/instrumentation-test`, { method: "PATCH" }).catch(() => {});
       }
       await server?.close();
-      await fs.rm(tmpDir, { recursive: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 30_000);
 });
@@ -5953,6 +5962,7 @@ describe("multi-byte character SSR", () => {
     const plugins: any[] = [vinext()];
     mbServer = await createServer({
       root: mbTmpDir,
+      cacheDir: testCacheDir(mbTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6078,6 +6088,7 @@ export default function Page({ locale }) {
     const plugins: any[] = [vinext()];
     localeRedirectServer = await createServer({
       root: localeRedirectTmpDir,
+      cacheDir: testCacheDir(localeRedirectTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6298,6 +6309,7 @@ describe("NEXT_LOCALE cookie redirect behavior", () => {
     const plugins: any[] = [vinext()];
     cookieServer = await createServer({
       root: cookieTmpDir,
+      cacheDir: testCacheDir(cookieTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6486,6 +6498,7 @@ export function middleware(request) {
     const plugins: any[] = [vinext()];
     chainServer = await createServer({
       root: chainTmpDir,
+      cacheDir: testCacheDir(chainTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6606,6 +6619,7 @@ export function middleware(request) {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
     statusServer = await createServer({
       root: statusTmpDir,
+      cacheDir: testCacheDir(statusTmpDir),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -6781,6 +6795,7 @@ export default function NestedProps({ user }) {
     const plugins: any[] = [vinext()];
     edgeServer = await createServer({
       root: edgeTmpDir,
+      cacheDir: testCacheDir(edgeTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6970,6 +6985,7 @@ export default function Home({ publicVar, serverVar, authUrl }) {
     const plugins: any[] = [vinext()];
     envServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },

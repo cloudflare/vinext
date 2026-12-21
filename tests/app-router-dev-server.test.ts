@@ -24,6 +24,10 @@ const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/root-layout-not-found-redirect",
 );
+const MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-multiple-root-layouts",
+);
 
 function decodeHtmlText(text: string): string {
   return text
@@ -413,11 +417,13 @@ describe("App Router integration", () => {
     expect(html).toContain("Increment");
   });
 
-  // Verifies that "use client" modules from packages with internal submodules
-  // (re-exported through the package entry) share the same module instance in
-  // the browser. Without the client-reference-dedup plugin, the RSC proxy
-  // imports from the raw file path while client code uses pre-bundled deps,
-  // causing React context providers to be duplicated (createContext runs twice).
+  // Verifies that a context provider and consumer from a package whose
+  // "use client" code lives in an internal submodule (re-exported through the
+  // package entry) see each other during SSR. This only checks the server-
+  // rendered HTML: it says nothing about duplicate module instances in the
+  // browser. In dev, packages that keep client components in unexported files
+  // need `optimizeDeps.exclude` for that; the opt-in clientReferenceDedup
+  // plugin leaves such internals on their original path.
   it("renders context provider/consumer from package with internal 'use client' submodule", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/context-dedup-test");
     expect(res.status).toBe(200);
@@ -1265,6 +1271,93 @@ describe("App Router integration", () => {
     expect(html).toContain('<html lang="en">');
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path. In dev,
+        // Vite's asset plugin answers a script request for an asset extension
+        // (below), so the script request asks for a path without one.
+        const pathname = dest === "script" ? "missing" : "missing.png";
+        const res = await fetch(`${baseUrl}/subresource-404/${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    const overridden = await fetch(`${baseUrl}/subresource-404/mw-status.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(overridden.status).toBe(404);
+    expect(overridden.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(overridden.headers.get("x-subresource-mw")).toBe("1");
+    expect(await overridden.text()).toBe("Not Found");
+
+    // Next.js routes a dynamicParams = false rejection on to the same 404
+    // case (NoFallbackError). Here fallback rewrites remain, so routing
+    // resumes past the rejected page and route handler before the miss.
+    for (const pathname of [
+      "/encoded-parity/static/unlisted",
+      "/metadata-static-params/unlisted-draft/data",
+    ]) {
+      const rejected = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(rejected.status, pathname).toBe(404);
+      expect(rejected.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(await rejected.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/encoded-parity/static/unlisted`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+
+    // Vite dev only: its asset plugin answers a script request for an asset
+    // extension with the asset's URL module before vinext sees it. It renders
+    // no page; production sends the plain-text 404 (production server test).
+    const viteAsset = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+      headers: { "sec-fetch-dest": "script" },
+    });
+    expect(viteAsset.status).toBe(200);
+    expect(viteAsset.headers.get("content-type")).toBe("text/javascript");
+    expect(await viteAsset.text()).toMatch(
+      /^export default "\/@fs\/subresource-404\/missing\.png"/,
+    );
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   it("notFound() from Server Component returns 404", async () => {
     const res = await fetch(`${baseUrl}/notfound-test`);
     expect(res.status).toBe(404);
@@ -1445,6 +1538,21 @@ describe("App Router integration", () => {
     expect(location).toBeTruthy();
     expect(location).toContain("/about");
     expect(location).toContain("_rsc=abc123");
+  });
+
+  // Issue #5186: the RSC navigation keeps the original request query on the
+  // config-redirect Location, as a document request does, so `<Link>` and a
+  // full page load to the same URL land on the same destination.
+  it("preserves the original request query on config-redirect Location for RSC navigations (#5186)", async () => {
+    const res = await fetch(`${baseUrl}/old-about?x=1&_rsc=abc123`, {
+      redirect: "manual",
+      headers: { Accept: "text/x-component", RSC: "1" },
+    });
+    expect(res.status).toBe(308);
+    const location = new URL(res.headers.get("location") ?? "", baseUrl);
+    expect(location.pathname).toBe("/about");
+    expect(location.searchParams.get("x")).toBe("1");
+    expect(location.searchParams.has("_rsc")).toBe(true);
   });
 
   // Ported from Next.js: test/e2e/app-dir/rsc-redirect/rsc-redirect.test.ts
@@ -2113,6 +2221,16 @@ describe("App Router integration", () => {
     expect(cacheControl).toBeNull();
   });
 
+  it("classes a document dynamic when a Client Component calls noStore() during SSR", async () => {
+    // noStore() runs while SSR renders the Client Component, so only the SSR
+    // scope records the usage; the done script must still report it.
+    const res = await fetch(`${baseUrl}/client-no-store-test`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Client noStore value");
+    expect(html).toContain('"initialCacheKind":"dynamic"');
+  });
+
   it("export const dynamic = 'force-static' sets long-lived Cache-Control", async () => {
     const res = await fetch(`${baseUrl}/static-test`);
     expect(res.status).toBe(200);
@@ -2533,9 +2651,49 @@ describe("App Router integration", () => {
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    // `nonexistent-action` isn't shaped like a Server Action id: 400.
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Invalid Server Action request.");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // ("should error when POSTing a urlencoded action to a nonexistent page").
+  // Next.js doesn't support URL-encoded fetch actions and answers them with the
+  // not-found page before it classifies the action id.
+  it.each(["/non-existent-route", "/actions"])(
+    "answers a URL-encoded fetch action to %s with the not-found page",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          "next-action": "123",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "foo=bar",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+      await res.text();
+    },
+  );
+
+  // Next.js answers an RSC request before it calls the action handler, so a
+  // URL-encoded fetch action with `RSC: 1` gets its page's Flight response.
+  it("answers a URL-encoded RSC fetch action with the page's Flight response", async () => {
+    const res = await fetchRsc(baseUrl, "/actions", {
+      method: "POST",
+      headers: {
+        "next-action": "123",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: "foo=bar",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+    expect(res.headers.get("content-type")).toMatch(/^text\/x-component/);
+    await res.text();
   });
 
   it("allows server action POST without Origin header (non-fetch navigation)", async () => {
@@ -2548,7 +2706,7 @@ describe("App Router integration", () => {
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
@@ -2610,7 +2768,7 @@ describe("App Router integration", () => {
         headers: { "Content-Type": "text/plain;charset=UTF-8", "Next-Action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(fetchAction.status).toBe(404);
+      expect(fetchAction.status).toBe(409);
       expect(fetchAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await fetchAction.text()).not.toContain(secret);
 
@@ -2619,7 +2777,7 @@ describe("App Router integration", () => {
         headers: { "Content-Type": "text/plain", "x-rsc-action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(rscAction.status).toBe(404);
+      expect(rscAction.status).toBe(409);
       expect(rscAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await rscAction.text()).not.toContain(secret);
 
@@ -2631,28 +2789,22 @@ describe("App Router integration", () => {
         headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
         body: form,
       });
-      // The hoisted name is no longer exported, so React's decodeAction fails
-      // to resolve it. Like Next.js for an unknown progressive action, that
-      // surfaces as a 500 rather than running anything.
-      if (actionId.endsWith("#$$hoist_0_readInlineRecord")) {
-        expect(formAction.status).toBe(500);
-      } else {
-        expect(formAction.status).toBe(404);
-        expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
-      }
+      // Including the hoisted name, which its module no longer exports: like
+      // Next.js' areAllActionIdsValid(), the id is checked before decoding.
+      expect(formAction.status).toBe(409);
+      expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await formAction.text()).not.toContain(secret);
     }
   });
 
   it("returns action-not-found for an MPA form POST to a page with no decodable action", async () => {
-    // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
-    // ("should error when triggering an MPA action on an app with no server actions")
-    //
     // A multipart form POST to a *page* route is always a server-action
-    // attempt. When the body carries no action reference, it must surface as
-    // Next.js' 404 + x-nextjs-action-not-found rather than rendering the page.
-    // This exercises the entry-side route classification (matchRoute +
-    // __loadPage / __loadRouteHandler markers) end-to-end. See issue #1340.
+    // attempt. When the body carries no action reference, Next.js'
+    // areAllActionIdsValid() rejects it as an invalid request (400 +
+    // x-nextjs-action-not-found) rather than rendering the page. This
+    // exercises the entry-side route classification (matchRoute + __loadPage /
+    // __loadRouteHandler markers) end-to-end. See issue #1340.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
     const body = new FormData();
     body.append("test", "value");
     const res = await fetch(`${baseUrl}/about`, {
@@ -2660,9 +2812,98 @@ describe("App Router integration", () => {
       headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
       body,
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await res.text()).toBe("Invalid Server Action request.");
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // A malformed action id is a 400; a well-formed id that isn't in the current
+  // deployment is a 409. Dev ids are `<module URL>#<export>`.
+  describe("unrecognized Server Action ids", () => {
+    const unavailableActionId = "/app/actions/does-not-exist.ts#missingAction";
+    const malformedActionId = "123";
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      // plugin-rsc splits ids at every `#`, so an empty module or an extra
+      // separator can't name an action.
+      { idType: "empty-module", actionId: "#submit", status: 400 },
+      {
+        idType: "extra-separator",
+        actionId: "/app/actions/actions.ts#incrementLikes#x",
+        status: 400,
+      },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+    ])("rejects a fetch action with a $idType id", async ({ actionId, status }) => {
+      for (const request of [
+        { contentType: "text/plain;charset=UTF-8", body: "[]" as BodyInit },
+        { contentType: undefined, body: new FormData() as BodyInit },
+      ]) {
+        const res = await fetch(`${baseUrl}/about`, {
+          method: "POST",
+          headers: {
+            "Next-Action": actionId,
+            ...(request.contentType ? { "Content-Type": request.contentType } : undefined),
+          },
+          body: request.body,
+        });
+        expect(res.status).toBe(status);
+        expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+        expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+        expect(await res.text()).toBe(
+          status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+        );
+      }
+    });
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+    ])("rejects an MPA action with a $idType id", async ({ actionId, status }) => {
+      const form = new FormData();
+      form.append(`$ACTION_ID_${actionId}`, "");
+      const res = await fetch(`${baseUrl}/about`, {
+        method: "POST",
+        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
+        body: form,
+      });
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+      expect(await res.text()).toBe(
+        status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+      );
+    });
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      // The module exists, but doesn't export the named action.
+      {
+        idType: "missing-export",
+        actionId: "/app/actions/actions.ts#missingAction",
+        status: 409,
+      },
+    ])("rejects a bound MPA action with a $idType id", async ({ actionId, status }) => {
+      const form = new FormData();
+      form.append("$ACTION_REF_1", "");
+      form.append("$ACTION_1:0", JSON.stringify({ id: actionId, bound: "$@1" }));
+      form.append("$ACTION_1:1", "[]");
+      const res = await fetch(`${baseUrl}/about`, {
+        method: "POST",
+        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
+        body: form,
+      });
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(await res.text()).toBe(
+        status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+      );
+    });
   });
 
   // Next.js only runs Server Action handling for App pages, so a Route
@@ -2726,7 +2967,7 @@ describe("App Router integration", () => {
     const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
-        "x-rsc-action": "nonexistent-action",
+        "x-rsc-action": "/app/actions/does-not-exist.ts#staleAction",
         Origin: baseUrl,
         Host: new URL(baseUrl).host,
       },
@@ -2734,9 +2975,9 @@ describe("App Router integration", () => {
       signal: AbortSignal.timeout(5_000),
     });
 
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(409);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Server Action unavailable.");
   });
 
   it("blocks server action POST with Origin 'null' (CSRF via sandboxed context)", async () => {
@@ -2835,6 +3076,67 @@ describe("App Router integration", () => {
   it("allows page requests without Origin header", async () => {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);
+  });
+});
+
+// Ported from Next.js: router-server.ts handles the NoFallbackError a
+// dynamicParams = false rejection throws (app-page-runtime.ts, app-route.ts)
+// by routing on, and a subresource request reaching its 404 case gets the
+// plain-text 404 (`isNonHtmlSecFetchDest()`).
+describe("App Router dynamicParams = false rejections of subresource requests", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    // No fallback rewrites, so the rejecting route answers the miss itself.
+    ({ server, baseUrl } = await startFixtureServer(MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR, {
+      appRouter: true,
+    }));
+  }, 30000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("returns a plain-text 404 without rendering the not-found page", async () => {
+    for (const pathname of ["/closed/unlisted", "/closed-data/unlisted"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, `${method} ${pathname}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+
+      // A document still gets the not-found page.
+      const document = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, pathname).toBe(404);
+      expect(await document.text()).toContain("app not found");
+    }
+
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    for (const pathname of ["/closed/mw-status", "/closed-data/mw-status"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
+    }
+
+    // A listed param is not affected.
+    const listed = await fetch(`${baseUrl}/closed-data/listed`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toBe("closed data listed");
   });
 });
 

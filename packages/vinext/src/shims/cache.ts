@@ -32,6 +32,7 @@ import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
 import { encodeCacheTag, encodeCacheTags } from "../utils/encode-cache-tag.js";
 import {
   getDataCacheHandler,
+  getUseCacheHandlers,
   type CachedFetchValue,
   type CacheHandlerValue,
 } from "./cache-handler.js";
@@ -173,7 +174,11 @@ async function invalidateDataCacheTag(
   encoded: string,
   durations?: { expire?: number },
 ): Promise<void> {
-  await getDataCacheHandler().revalidateTag(encoded, durations);
+  // Plain "use cache" entries may live in an isolate-local handler of their own,
+  // next to the data cache adapter; Next.js revalidates every cache handler.
+  await Promise.all(
+    getUseCacheHandlers().map((handler) => handler.revalidateTag(encoded, durations)),
+  );
 }
 
 /**
@@ -555,8 +560,12 @@ function serializeUnstableCacheResult(value: unknown): string {
 }
 
 function deserializeUnstableCacheResult(body: string): unknown {
-  const wrapper = JSON.parse(body) as CacheResultWrapper;
-  return "undef" in wrapper ? undefined : wrapper.v;
+  const wrapper: unknown = JSON.parse(body);
+  if (wrapper === null || typeof wrapper !== "object") {
+    throw new TypeError("Invalid unstable_cache entry");
+  }
+  if ("undef" in wrapper) return undefined;
+  return "v" in wrapper ? wrapper.v : undefined;
 }
 
 type UnstableCacheReadResult = { ok: true; value: unknown } | { ok: false };

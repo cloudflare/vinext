@@ -1,9 +1,8 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
 
 // basePath "/docs" with pages/docs/[slug].jsx, guarded by the matcher
 // "/docs/:path*". Its URL /docs/docs/internal/ still starts with the basePath
@@ -66,7 +65,7 @@ describe.each(["development", "production"] as const)(
 
     afterAll(async () => {
       await close?.();
-      await fs.rm(fixtureRoot, { recursive: true, force: true });
+      await removeIsolatedFixture(fixtureRoot);
     });
 
     it("runs middleware for the page with the basePath stripped once", async () => {
@@ -99,6 +98,36 @@ describe.each(["development", "production"] as const)(
       const res = await fetch(`${baseUrl}/docs/missing.json`, { redirect: "manual" });
       expect(res.status).toBe(404);
       expect(await res.text()).toContain("404 - Page Not Found");
+    });
+
+    // Next.js applies its `isNonHtmlSecFetchDest()` 404 outside the basePath
+    // too (router-server.ts).
+    it("returns a plain-text 404 for subresource requests outside the basePath", async () => {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+          redirect: "manual",
+        });
+        expect(res.status, method).toBe(404);
+        if (mode === "development") {
+          // Vite dev only: Vite's base middleware answers every request
+          // outside the basePath before vinext sees it, with a plain-text 404
+          // that renders no page.
+          expect(res.headers.get("content-type")).toBe("text/plain");
+          expect(await res.text()).toBe(
+            method === "GET"
+              ? "The server is configured with a public base URL of /docs/ - did you mean to visit /docs/missing.png instead?"
+              : "",
+          );
+          continue;
+        }
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
     });
 
     it("runs middleware for the page's data request", async () => {

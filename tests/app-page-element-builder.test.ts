@@ -49,6 +49,7 @@ import { resolveAppPageNavigationParams } from "../packages/vinext/src/server/ap
 import { trimRouteToInterceptSlotOwner } from "../packages/vinext/src/server/app-page-whole-intercepting-route.js";
 import { isPromiseLike } from "../packages/vinext/src/utils/promise.js";
 import { ClientPageRoot } from "../packages/vinext/src/shims/client-page-root.js";
+import { AppRouterScrollLeaf } from "../packages/vinext/src/shims/app-router-scroll.js";
 import {
   ErrorBoundary,
   ForbiddenBoundary,
@@ -2066,7 +2067,11 @@ describe("buildPageElements", () => {
     );
     const pageElement = (result as Record<string, React.ReactNode>)["page:/client-boundary"];
 
-    expect(React.isValidElement(pageElement) && pageElement.type).toBe(ClientPage);
+    // The page content sits directly inside the route's scroll leaf.
+    expect(React.isValidElement(pageElement) && pageElement.type).toBe(AppRouterScrollLeaf);
+    const pageContent = (pageElement as React.ReactElement<{ children: React.ReactNode }>).props
+      .children;
+    expect(React.isValidElement(pageContent) && pageContent.type).toBe(ClientPage);
     expect(findElementOfType(pageElement, ClientPageRoot)).toBeNull();
   });
 

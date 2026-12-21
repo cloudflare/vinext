@@ -78,7 +78,9 @@ const USE_CACHE_DIRECTIVE_CANDIDATE = /^use cache.*$/;
 function resolvePluginRscModule(projectRoot: string, specifier: string): string {
   try {
     return createRequire(path.join(projectRoot, "package.json")).resolve(specifier);
-  } catch {}
+  } catch {
+    // Not installed in the project; fall back to vinext's own copy.
+  }
 
   try {
     return createRequire(import.meta.url).resolve(specifier);
