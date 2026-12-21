@@ -8412,6 +8412,33 @@ describe("Production server middleware (Pages Router)", () => {
     expect(followed.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
   });
 
+  // The Pages Router counterpart of Next.js' test/e2e/og-api/index.test.ts
+  // ("should work in app route in node runtime after image optimization"):
+  // Next.js runs a local source through its own request handler
+  // (fetchInternalImage), so an API route's body is optimized like a file.
+  it("serves a /_next/image source an API route sends, without the route's cookie", async () => {
+    const res = await fetch(`${prodUrl}/_next/image?url=%2Fapi%2Fpixel%2Fsource-1&w=640&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
+    expect(res.headers.get("set-cookie")).toBeNull();
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+
+  it("refuses an API route's SVG and a page's HTML as a /_next/image source", async () => {
+    const svg = await fetch(
+      `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fsvg&w=64&q=75`,
+    );
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const html = await fetch(`${prodUrl}/_next/image?url=%2Fabout&w=64&q=75`);
+    expect(html.status).toBe(400);
+    expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
+    await html.arrayBuffer();
+  });
+
   it("rejects res.appendHeader after the API route wrote its headers in production", async () => {
     const res = await fetch(`${prodUrl}/api/append-header-after-write`);
     expect(res.status).toBe(200);

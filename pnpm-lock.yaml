@@ -1803,6 +1803,8 @@ importers:
 
   tests/fixtures/cf-pages-font-lazy: {}
 
+  tests/fixtures/cf-pages-image-route-source: {}
+
   tests/fixtures/cf-sentry-app:
     dependencies:
       '@cloudflare/vite-plugin':
