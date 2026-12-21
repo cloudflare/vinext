@@ -14,6 +14,7 @@ import {
   type VinextResponseStageDispatchOptions,
   type VinextResponseStageTransport,
 } from "./multi-stage.js";
+import { VINEXT_ROUTE_MISS_HEADER } from "./headers.js";
 import { isTrustedPrerenderState, type TrustedPrerenderState } from "./prerender-route-params.js";
 
 export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 15;
@@ -67,6 +68,13 @@ export type AppMatchedWorkerResponseStageProps = AppWorkerResponseStageEnvelope 
   matchKind: "interception" | "raw-request" | "request" | "resolved";
   mountedSlotsHeader: string | null;
   params: AppPageParams;
+  /**
+   * Present when routing would resume past a dynamicParams = false rejection
+   * of these params: the response stage then answers it with a bare marked
+   * miss ({@link isAppRouteMissRejection}) instead of the not-found page,
+   * which Next.js never renders for a request another route answers.
+   */
+  reportRouteMiss?: true;
   resolvedUrl: string;
   routePattern: string;
   routePathname: string;
@@ -437,6 +445,7 @@ export function isAppWorkerResponseStageProps(
       props.matchKind === "resolved") &&
     (props.mountedSlotsHeader === null || typeof props.mountedSlotsHeader === "string") &&
     isAppPageParams(props.params) &&
+    (props.reportRouteMiss === undefined || props.reportRouteMiss === true) &&
     typeof props.resolvedUrl === "string" &&
     props.resolvedUrl.startsWith("/") &&
     typeof props.routePattern === "string" &&
@@ -447,6 +456,24 @@ export function isAppWorkerResponseStageProps(
       props.renderMode === "prefetch-empty" ||
       props.renderMode === "prefetch-dynamic-shell" ||
       props.renderMode === "prefetch-loading-shell")
+  );
+}
+
+/**
+ * A response stage's dynamicParams = false rejection, which the request stage
+ * routes on past: internal transport, like a Pages `fallback: false`
+ * rejection, so neither cache admission nor a cacheability probe takes it for
+ * the request's answer.
+ */
+export function isAppRouteMissRejection(
+  props: AppWorkerResponseStageProps,
+  response: Response,
+): boolean {
+  return (
+    (props.kind === "app-page" || props.kind === "app-route-handler") &&
+    props.reportRouteMiss === true &&
+    response.status === 404 &&
+    response.headers.has(VINEXT_ROUTE_MISS_HEADER)
   );
 }
 

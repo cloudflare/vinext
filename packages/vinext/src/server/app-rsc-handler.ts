@@ -3596,15 +3596,40 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     const routeMissRequestHeaders = getHeadersContext()?.headers ?? request.headers;
     const isNonHtmlSubresourceMiss = () =>
       isNonHtmlSubresourceRequest(request.method, routeMissRequestHeaders.get("sec-fetch-dest"));
-    // A response stage holds the route's modules but not routing, so it
-    // answers a dynamicParams = false miss with its route-miss 404, which no
-    // cache keeps (`markRouteMissResponse`). Routing resumes here past it, as
-    // dispatch's resume callback does in a single stage.
+    // A response stage holds the route's modules but not routing, so it is
+    // told ahead whether routing would resume past a dynamicParams = false
+    // rejection of these params. It then answers the rejection with a bare
+    // marked miss instead of the not-found page, which Next.js never renders
+    // for a request another route answers, and routing resumes here past it,
+    // as dispatch's resume callback does in a single stage. An action has
+    // already run for the matched page, and routing ends at an intercepted
+    // route. Static routes never reject params.
+    const reportRouteMiss =
+      matchedResponseStage !== undefined &&
+      route.isDynamic &&
+      (route.routeHandler
+        ? true
+        : !isFinalRouteMatch && !isServerActionRequest && !isProgressiveActionRequest) &&
+      (canResumeRoutingAfterMiss() || (await pagesRouteCanClaimAfterMiss()));
+    // The route that answers once routing resumes still needs the request
+    // body, which the transport reads, so a dispatch that may be rejected gets
+    // a copy, as the Pages bridge renders a `fallback: false` page on one.
+    const responseStageBodySource =
+      reportRouteMiss && request.body !== null && !request.bodyUsed ? request.clone() : request;
     const resumeRoutingPastResponseStageMiss = async (response: Response): Promise<boolean> => {
-      if (!response.headers.has(VINEXT_ROUTE_MISS_HEADER)) return false;
-      if (!(await resumeRoutingAfterMiss())) return false;
-      await response.body?.cancel().catch(() => {});
-      return true;
+      if (
+        reportRouteMiss &&
+        response.status === 404 &&
+        response.headers.has(VINEXT_ROUTE_MISS_HEADER)
+      ) {
+        await response.body?.cancel().catch(() => {});
+        shouldResumeRoutingAfterMiss = true;
+        return true;
+      }
+      // The route answered from the copy, so nothing reads the original body.
+      // Best effort: a tee branch's cancel settles only once the copy is read.
+      if (responseStageBodySource !== request) void request.body?.cancel().catch(() => {});
+      return false;
     };
 
     const settleRouteHandlerCachePolicy = (response: Response): Response => {
@@ -3635,7 +3660,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         );
       }
       if (matchedResponseStage) {
-        const response = await matchedResponseStage(responseStageRequest(), {
+        const response = await matchedResponseStage(responseStageRequest(responseStageBodySource), {
           kind: "app-route-handler",
           buildId: options.buildId,
           cacheability: responseStageCacheability(resolvedUrl),
@@ -3657,6 +3682,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           requestOrigin: url.origin,
           renderMode,
           resolvedUrl,
+          ...(reportRouteMiss ? { reportRouteMiss } : {}),
           routePattern: route.pattern,
           routePathname: responseStageRoutePathname,
           ...responseStageExcludedRoutes,
@@ -3729,7 +3755,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ? failedProgressiveActionResult?.actionError
         : { digest: "NEXT_NOT_FOUND" };
     const renderedPageResponse = matchedResponseStage
-      ? await matchedResponseStage(responseStageRequest(), {
+      ? await matchedResponseStage(responseStageRequest(responseStageBodySource), {
           kind: "app-page",
           buildId: options.buildId,
           cacheability: responseStageCacheability(resolvedUrl),
@@ -3751,21 +3777,13 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           requestOrigin: url.origin,
           renderMode,
           resolvedUrl,
+          ...(reportRouteMiss ? { reportRouteMiss } : {}),
           routePattern: route.pattern,
           routePathname: responseStageRoutePathname,
           ...responseStageExcludedRoutes,
           scriptNonce: scriptNonce ?? null,
         }).then(async (response) => {
-          // An action has already run for the matched page, and routing ends
-          // at an intercepted route, as for dispatch's resume callback below.
-          if (
-            !isFinalRouteMatch &&
-            !isServerActionRequest &&
-            !isProgressiveActionRequest &&
-            (await resumeRoutingPastResponseStageMiss(response))
-          ) {
-            return null;
-          }
+          if (await resumeRoutingPastResponseStageMiss(response)) return null;
           return composeResponseStageResponse(
             transportedResponseStage && isRscRequest
               ? withRoutedRscHeaders(
