@@ -11,7 +11,10 @@ import {
 } from "../packages/vinext/src/server/app-pages-bridge.js";
 import type { AppMiddlewareContext } from "../packages/vinext/src/server/app-middleware.js";
 import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-route.js";
-import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import {
   runWithExecutionContext,
@@ -1158,6 +1161,31 @@ describe("renderPagesFallback", () => {
       expect(response?.status).toBe(404);
       expect(response?.headers.get("x-mw")).toBe("1");
       expect(response?.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)).toBe(false);
+    });
+
+    // Only the server marks a prerender render error; a middleware copy
+    // would fail the build for a valid page.
+    it("keeps a middleware-staged prerender render-error marker off a page", async () => {
+      const renderPage = vi.fn(() => new Response("page"));
+
+      const response = await renderPagesFallback(
+        {
+          ...baseOptions,
+          middlewareContext: {
+            headers: new Headers({
+              [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "pages-data-methods",
+              "x-mw": "1",
+            }),
+            requestHeaders: null,
+            status: null,
+          },
+        },
+        entry(renderPage),
+      );
+
+      expect(response?.status).toBe(200);
+      expect(response?.headers.get("x-mw")).toBe("1");
+      expect(response?.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
     });
 
     // A cacheability probe then classifies the last rejecting page, as it
