@@ -215,7 +215,8 @@ describe("metadata route build data", () => {
   it("fails with Turbopack's utf-8 issue when an svg icon is not valid utf-8", () => {
     const projectRoot = path.resolve("tests/fixtures");
 
-    expect(() =>
+    let error: unknown;
+    try {
       createMetadataRouteEntryData(
         createRoute({
           type: "icon",
@@ -224,8 +225,17 @@ describe("metadata route build data", () => {
           contentType: "image/svg+xml",
         }),
         projectRoot,
-      ),
-    ).toThrow("./images/invalid-utf8.svg\nProcessing image failed\nInput image is not valid utf-8");
+      );
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      "./images/invalid-utf8.svg\nProcessing image failed\nInput image is not valid utf-8",
+    );
+    // The fatal UTF-8 decode's error, as canary keeps its `Utf8Error`.
+    expect((error as Error).cause).toBeInstanceOf(TypeError);
   });
 
   it("serializes dynamic metadata route entries with module and pattern wiring", () => {

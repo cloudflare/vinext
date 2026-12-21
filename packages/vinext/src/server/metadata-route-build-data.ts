@@ -1,4 +1,3 @@
-import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { imageSize } from "image-size";
@@ -109,8 +108,12 @@ function readMetadataImageDimensions(
   // parses the SVG for its dimensions, and decodes every other image
   // (`load_image_internal`).
   const isSvg = isSvgMetadataRoute(route);
-  if (isSvg && !isUtf8(buffer)) {
-    throw new Error(`${issueTitle}\nInput image is not valid utf-8`);
+  if (isSvg) {
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    } catch (error) {
+      throw new Error(`${issueTitle}\nInput image is not valid utf-8`, { cause: error });
+    }
   }
   try {
     const dimensions = imageSize(buffer);
