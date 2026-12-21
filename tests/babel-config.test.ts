@@ -327,6 +327,67 @@ describe("project Babel config", () => {
     expect(await run()).toBeNull();
   });
 
+  it("recompiles transformed modules when dev sees the config edited", async () => {
+    // A copy, so the test can edit the config: its preset is a file beside it.
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-babel-dev-edit-"));
+    buildDirs.push(parent);
+    const root = path.join(parent, "app");
+    fs.cpSync(OPTIONS_FIXTURE, root, { recursive: true });
+    const server = await createServer({
+      root,
+      cacheDir: path.join(parent, "cache"),
+      configFile: false,
+      logLevel: "silent",
+      optimizeDeps: { noDiscovery: true },
+      plugins: [
+        createBabelConfigPlugin({
+          getNextConfig: () => ({ turbopackUseBuiltinBabel: true, turbopackTranspilePackages: [] }),
+          // The copy has no node_modules: use the workspace's @babel/core.
+          resolveBabelCore: () => createRequire(import.meta.url).resolve("@babel/core"),
+        }),
+      ],
+      server: { middlewareMode: true, ws: false },
+    });
+    try {
+      const configPath = path.join(root, ".babelrc");
+      const targets = { client: "web", ssr: "node" } as const;
+      for (const [name, target] of Object.entries(targets)) {
+        const env = server.environments[name];
+        expect((await env.transformRequest("/src/target.js"))?.code).toContain(
+          `const target = "${target}"`,
+        );
+        // Vite records the config, a watch file of the transform, as an
+        // import of the module, so a change to it invalidates the module.
+        const configModules = [...(env.moduleGraph.getModulesByFile(toSlash(configPath)) ?? [])];
+        expect(configModules.flatMap((mod) => [...mod.importers].map((i) => i.url))).toContain(
+          "/src/target.js",
+        );
+      }
+
+      const changed = new Promise<void>((resolve) => {
+        const onChange = (file: string) => {
+          if (path.resolve(file) !== configPath) return;
+          server.watcher.off("change", onChange);
+          resolve();
+        };
+        server.watcher.on("change", onChange);
+      });
+      fs.writeFileSync(configPath, '{ "presets": [] }');
+      await changed;
+
+      for (const name of Object.keys(targets)) {
+        const env = server.environments[name];
+        const mod = env.moduleGraph.getModuleById(toSlash(path.join(root, "src/target.js")));
+        await expect.poll(() => mod?.transformResult ?? null).toBeNull();
+        // The next request compiles the module with the edited config.
+        const edited = await env.transformRequest("/src/target.js");
+        expect(edited?.code).toContain("__BABEL_TARGET__");
+      }
+    } finally {
+      await server.close();
+    }
+  }, 60_000);
+
   it("leaves ?raw, ?url and worker imports to Vite", async () => {
     const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-babel-raw-"));
     buildDirs.push(cacheDir);
