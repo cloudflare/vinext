@@ -134,6 +134,23 @@ describe("after() errors at build time fail the build", () => {
     });
   });
 
+  it("leaves a page whose dynamic API runs after the shell dynamic, without waiting for its after() work", () => {
+    // beforeAll would time out if the build started this page's after()
+    // callbacks, whose work never settles.
+    expect(
+      result.routes.find((r) => r.route === "/late-dynamic-page-hangs-in-after"),
+    ).toMatchObject({ status: "skipped", reason: "dynamic" });
+  });
+
+  it("leaves a metadata route whose body uses a dynamic API dynamic, without waiting for its after() work", () => {
+    // beforeAll would time out if the build started this route's after()
+    // callbacks, whose work never settles.
+    expect(result.routes.find((r) => r.route === "/late-dynamic-metadata/icon")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
+
   it("leaves a metadata route that answers 500 dynamic, without waiting for its after() work", () => {
     // beforeAll would time out if the build waited for this route's after()
     // work, which never settles.
