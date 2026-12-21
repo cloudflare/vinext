@@ -424,6 +424,43 @@ describe("seedMemoryCacheFromPrerender", () => {
     expect(await getCacheHandler().get(rscKey)).toBeNull();
   });
 
+  it("seeds a resumed page under the key runtime reads for its trailing-slash URL", async () => {
+    // Under `trailingSlash: true` the manifest records `/blog/hello-world`,
+    // while runtime handles the canonical `/blog/hello-world/` request.
+    const buildId = "resumed-route-trailing-slash-test";
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        trailingSlash: true,
+        routes: [
+          {
+            route: "/blog/:rest+",
+            status: "rendered",
+            revalidate: 60,
+            path: "/blog/hello-world",
+            router: "app",
+            resumed: true,
+          },
+        ],
+      },
+      {
+        "blog/hello-world/index.html": "<html><body>Catch-all</body></html>",
+        "blog/hello-world.rsc": "RSC catch-all payload",
+      },
+    );
+
+    await seedMemoryCacheFromPrerender(serverDir);
+
+    const runtimePathname = resumedRouteCachePathname("/blog/hello-world/", "/blog/:rest+");
+    expect(await getCacheHandler().get(appIsrCacheKey(runtimePathname, "html", buildId))).not.toBe(
+      null,
+    );
+    expect(await getCacheHandler().get(appIsrCacheKey(runtimePathname, "rsc", buildId))).not.toBe(
+      null,
+    );
+  });
+
   it("seeds encoded dynamic App Router paths under the runtime-normalized cache key", async () => {
     const buildId = "encoded-path-test";
     setupPrerenderFixture(

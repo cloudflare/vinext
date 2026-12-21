@@ -19,8 +19,15 @@ export function normalizePregeneratedPathname(pathname: string): string {
  * keeps an entry of its own, at runtime and when the build seeds it.
  */
 export function resumedRouteCachePathname(cachePathname: string, routePattern: string): string {
-  const separator = cachePathname.includes("?") ? "&" : "?";
-  return `${cachePathname}${separator}__vinext_route=${encodeURIComponent(routePattern)}`;
+  // The ISR key drops a trailing slash only at the end of the whole key, so
+  // drop the path's here: under `trailingSlash: true` runtime handles `/path/`
+  // while the prerender manifest records `/path`, and both name one entry.
+  const queryIndex = cachePathname.indexOf("?");
+  const path = queryIndex === -1 ? cachePathname : cachePathname.slice(0, queryIndex);
+  const query = queryIndex === -1 ? "" : cachePathname.slice(queryIndex);
+  const keyPath = path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+  const separator = query ? "&" : "?";
+  return `${keyPath}${query}${separator}__vinext_route=${encodeURIComponent(routePattern)}`;
 }
 
 /**
