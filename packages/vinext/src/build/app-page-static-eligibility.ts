@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "pathslash";
+import { collectNestedParallelSlotFiles } from "../routing/app-route-graph.js";
 import type { AppRoute } from "../routing/app-router.js";
 import {
   collectAppPageStaticGenerationRuntimes,
@@ -85,6 +86,7 @@ export function classifyAppPageRouteStaticEligibility(
     isDefault: !slot.pagePath,
     layout: readSegmentConfig(slot.layoutPath),
     name: slot.name,
+    nestedSegments: collectNestedParallelSlotFiles(slot.nestedSlots).map(readSegmentConfig),
     ownerTreePosition: slot.ownerTreePosition ?? null,
     page: readSegmentConfig(slot.pagePath ?? slot.defaultPath),
     routeSegments: slot.routeSegments,
@@ -119,7 +121,7 @@ export function classifyAppPageRouteStaticEligibility(
   if (classify(lastDynamicSegmentHasGenerateStaticParams(walkSegments))) return "eligible";
   // The runtime never stores such a route with a slot generator.
   const hasSlotGenerator = parallelBranches.some((branch) =>
-    [branch.layout, ...branch.configLayouts, branch.page].some(
+    [branch.layout, ...branch.configLayouts, branch.page, ...branch.nestedSegments].some(
       (config) => config?.generateStaticParams !== undefined,
     ),
   );

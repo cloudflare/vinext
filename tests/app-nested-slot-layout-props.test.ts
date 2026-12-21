@@ -111,6 +111,41 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(photo.res.status).toBe(200);
     expect(photo.html).toContain("Actual photo page");
   });
+
+  it("renders @outer's layout around its default when only @outer/@inner matches (/nested-parallel/other)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/other");
+    expect(res.status).toBe(200);
+    expect(html).toContain("nested other page");
+    expect(html).toContain('id="nested-outer-layout"');
+    expect(html).toContain("nested outer default");
+    expect(html).toContain("nested inner other page");
+    expect(html).toMatch(/inner segment: (?:<!-- -->)?other/);
+  });
+
+  it("matches a nested slot's catch-all page and passes it its own params (/nested-parallel/deep)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/deep");
+    expect(res.status).toBe(200);
+    expect(html).toContain("nested outer deep page");
+    expect(html).toMatch(/nested inner catch-all: (?:<!-- -->)?deep/);
+    expect(html).not.toContain("nested inner default");
+  });
+
+  it("reads a nested slot page's segment config (/nested-parallel/forced)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/forced");
+    expect(res.status).toBe(200);
+    expect(html).toContain("nested outer forced page");
+    expect(html).toContain("nested inner forced page");
+    // `dynamic = "force-dynamic"` in @outer/@inner/forced/page makes the route dynamic.
+    expect(res.headers.get("cache-control")).toContain("no-store");
+  });
+
+  it("gives a layout inside a nested slot the segments below its own folder (/nested-parallel/section/details)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/section/details");
+    expect(res.status).toBe(200);
+    expect(html).toContain("nested outer section details page");
+    expect(html).toContain("nested inner section details page");
+    expect(html).toMatch(/section segment: (?:<!-- -->)?details/);
+  });
 }
 
 describe("nested parallel slots below a slot: route graph", () => {
@@ -136,6 +171,27 @@ describe("nested parallel slots below a slot: route graph", () => {
       .find((route) => route.pattern === "/parallel")
       ?.parallelSlots.find((slot) => slot.name === "foo");
     expect(parallelFooSlot?.nestedSlots).toEqual([]);
+
+    const outerSlot = (pattern: string) =>
+      routes
+        .find((route) => route.pattern === pattern)
+        ?.parallelSlots.find((slot) => slot.name === "outer");
+    const innerSlot = (pattern: string) =>
+      outerSlot(pattern)?.nestedSlots?.find((nested) => nested.name === "inner");
+
+    // @outer has no other/page, so it shows its default, inside its layout,
+    // since @outer/@inner/other matches.
+    expect(outerSlot("/nested-parallel/other")?.pagePath).toBeNull();
+    expect(innerSlot("/nested-parallel/other")?.pagePath).toBe(
+      path.join(FIXTURE_DIR, "app/nested-parallel/@outer/@inner/other/page.tsx"),
+    );
+
+    // @outer/@inner/[...slug] covers /nested-parallel/deep, with its own params.
+    expect(innerSlot("/nested-parallel/deep")).toMatchObject({
+      pagePath: path.join(FIXTURE_DIR, "app/nested-parallel/@outer/@inner/[...slug]/page.tsx"),
+      patternParts: [":slug+"],
+      ownerUrlParts: ["deep"],
+    });
   });
 
   it("gives an intercepting layout its own slots, and its page the slot it lives in", async () => {

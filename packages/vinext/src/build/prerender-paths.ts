@@ -11,6 +11,7 @@ import {
   appRouter,
   matchAppRoute,
 } from "../routing/app-router.js";
+import { collectNestedParallelSlotFiles } from "../routing/app-route-graph.js";
 import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
@@ -1071,6 +1072,7 @@ async function collectAppPaths(options: {
             slot.layoutPath,
             ...(slot.configLayoutPaths ?? []),
             slot.pagePath ?? slot.defaultPath,
+            ...collectNestedParallelSlotFiles(slot.nestedSlots),
           ].filter((filePath): filePath is string => typeof filePath === "string"),
         );
         const segmentClassifications = [...route.layouts, renderEntryPath, ...parallelSegments].map(
