@@ -1113,9 +1113,12 @@ export function createSSRHandler(
         // getStaticPaths admission gate below for it (pages-handler.ts
         // `hasStaticPaths && !isDraftMode`). A page without either props
         // method (getStaticPaths alone) then reaches the render's usage error.
+        // Next.js decodes preview data only off the edge runtime, so an edge
+        // page is never in draft mode there.
         const isDraftModeRequest = supportsPreview
           ? requestPreviewData !== false
-          : getPagesPreviewState(req.headers.cookie, {
+          : !isEdgeRuntimeRender &&
+            getPagesPreviewState(req.headers.cookie, {
               isOnDemandRevalidate: isOnDemandRevalidateRequest(
                 req.headers[PRERENDER_REVALIDATE_HEADER],
               ),

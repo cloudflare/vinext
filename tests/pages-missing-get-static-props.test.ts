@@ -135,6 +135,17 @@ describe("getStaticPaths usage checks next to it in render.tsx", () => {
       });
       expect(unlistedPreview.status).toBe(500);
       expect(await unlistedPreview.text()).toMatch(ERROR_REGEX);
+
+      // An edge page never reads draft mode (route-module.ts decodes preview
+      // data only off the edge runtime), so it keeps the 404.
+      const edgeUnlistedPreview = await fetch(`${baseUrl}/edge-no-props/unlisted`, {
+        headers: { cookie: previewCookies },
+      });
+      expect(edgeUnlistedPreview.status).toBe(404);
+      expect(await edgeUnlistedPreview.text()).not.toMatch(ERROR_REGEX);
+      const edgeListed = await fetch(`${baseUrl}/edge-no-props/listed`);
+      expect(edgeListed.status).toBe(500);
+      expect(await edgeListed.text()).toMatch(ERROR_REGEX);
     } finally {
       await server.close();
     }
