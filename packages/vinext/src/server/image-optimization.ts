@@ -274,24 +274,113 @@ export function isImageSourceBodyStatus(status: number): boolean {
   return status >= 200 && status < 300 && status !== 204 && status !== 205;
 }
 
-// What Next.js' fetchInternalImage keeps of the response a route sends for a
-// local source: its body, typed later by its bytes and Content-Type, and the
-// validators and lifetime it gives the image. Content-Length bounds the read.
-const ROUTE_IMAGE_SOURCE_HEADERS = ["cache-control", "content-length", "content-type", "etag"];
+/**
+ * The method Next.js' fetchInternalImage runs a local source with: the image
+ * request's own, with HEAD run as GET.
+ */
+export function imageSourceMethod(request: Request): string {
+  return request.method === "HEAD" ? "GET" : request.method;
+}
+
+const ROUTE_IMAGE_SOURCE = Symbol.for("vinext.routeImageSource");
+const BUFFERED_IMAGE_SOURCE = Symbol.for("vinext.bufferedImageSource");
 
 /**
  * Take the 2xx response a Route Handler, API route or page sent for a local
- * source as the image source, as Next.js' fetchInternalImage does. Only its
- * body and the headers that describe it are kept: cookies and other headers
- * the route or middleware set are not sent with the image.
+ * source as the image source, as Next.js' fetchInternalImage does. It keeps
+ * only the body, the Cache-Control and the ETag: cookies and other headers the
+ * route or middleware set are not sent with the image, and the declared
+ * Content-Type and Content-Length are not trusted. handleImageOptimization
+ * reads the body once, within `images.maximumResponseBody`, and types it by
+ * its bytes.
  */
 export function routeResponseImageSource(response: Response): Response {
   const headers = new Headers();
-  for (const name of ROUTE_IMAGE_SOURCE_HEADERS) {
+  for (const name of ["cache-control", "etag"]) {
     const value = response.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
-  return new Response(response.body, { status: response.status, headers });
+  const source = new Response(response.body, { status: response.status, headers });
+  Reflect.set(source, ROUTE_IMAGE_SOURCE, true);
+  return source;
+}
+
+function base64url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+/** Next.js's `extractEtag`: the upstream ETag, encoded, or a hash of the bytes. */
+async function routeImageSourceEtag(upstreamEtag: string | null, bytes: Uint8Array<ArrayBuffer>) {
+  const tag = upstreamEtag
+    ? base64url(new TextEncoder().encode(upstreamEtag))
+    : base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  return `"${tag}"`;
+}
+
+/**
+ * Read a route's source whole, as Next.js' MockedResponse buffers it: a body
+ * past `limit` answers 413, as Next.js does. The source is typed by its bytes
+ * alone, as Next.js' detectContentType types it, and labelled with the length
+ * read. Returns the buffered source, or the error response for the request.
+ */
+async function bufferRouteImageSource(source: Response, limit: number): Promise<Response> {
+  if (!source.body) return invalidImageSourceResponse();
+  const reader = source.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > limit) {
+        reader.cancel().catch(() => {
+          /* the source is discarded either way */
+        });
+        return sourceTooLargeResponse();
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    console.error("[vinext] Image source response failed:", error);
+    return new Response('"url" parameter is valid but upstream response is invalid', {
+      status: 500,
+    });
+  }
+  if (length === 0) return invalidImageSourceResponse();
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const headers = new Headers();
+  const type = sniffImageContentType(bytes.subarray(0, IMAGE_SIGNATURE_LENGTH));
+  if (type !== null) headers.set("Content-Type", type);
+  headers.set("Content-Length", String(length));
+  const cacheControl = source.headers.get("Cache-Control");
+  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
+  headers.set("ETag", await routeImageSourceEtag(source.headers.get("ETag"), bytes));
+  return replayBufferedImageSource({ bytes, headers });
+}
+
+type BufferedImageSource = { bytes: Uint8Array<ArrayBuffer>; headers: Headers };
+
+function replayBufferedImageSource(buffered: BufferedImageSource): Response {
+  const response = new Response(buffered.bytes, {
+    status: 200,
+    headers: new Headers(buffered.headers),
+  });
+  Reflect.set(response, BUFFERED_IMAGE_SOURCE, buffered);
+  return response;
+}
+
+/** A fresh copy of a buffered route source, so it is never fetched twice. */
+function replayImageSource(source: Response): Response | null {
+  const buffered: unknown = Reflect.get(source, BUFFERED_IMAGE_SOURCE);
+  return buffered ? replayBufferedImageSource(buffered as BufferedImageSource) : null;
 }
 
 /**
@@ -741,7 +830,16 @@ export async function handleImageOptimization(
   const { imageUrl, width, quality } = params;
 
   // Fetch source image
-  const fetchedSource = await handlers.fetchAsset(imageUrl, request);
+  const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
+  let fetchedSource = await handlers.fetchAsset(imageUrl, request);
+  if (Reflect.get(fetchedSource, ROUTE_IMAGE_SOURCE) === true) {
+    fetchedSource = await bufferRouteImageSource(fetchedSource, limit);
+    if (!fetchedSource.ok) return fetchedSource;
+  }
+  const bufferedSource = fetchedSource;
+  // A route's buffered body is replayed rather than rendered again.
+  const refetchSource = () =>
+    replayImageSource(bufferedSource) ?? handlers.fetchAsset(imageUrl, request);
   const isBuildAsset = isImageBuildAsset(fetchedSource);
   const source = await withSniffedImageContentType(fetchedSource);
   if (!source.ok || !source.body) {
@@ -783,7 +881,6 @@ export async function handleImageOptimization(
   }
 
   // Transform if handler provided, otherwise serve original
-  const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   let reader: ImageSourceReader | null = null;
   if (handlers.transformImage) {
     try {
@@ -802,7 +899,7 @@ export async function handleImageOptimization(
         let sourceBody = reader.body();
         if (!sourceBody) {
           reader.cancel();
-          const refetched = await handlers.fetchAsset(imageUrl, request);
+          const refetched = await refetchSource();
           if (!refetched.ok || !refetched.body) return invalidImageSourceResponse();
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;
@@ -861,9 +958,7 @@ export async function handleImageOptimization(
   } catch (e) {
     console.error("[vinext] Image fallback error, refetching source image:", e);
     reader?.cancel();
-    const refetchedSource = await withSniffedImageContentType(
-      await handlers.fetchAsset(imageUrl, request),
-    );
+    const refetchedSource = await withSniffedImageContentType(await refetchSource());
     if (!refetchedSource.ok || !refetchedSource.body) {
       return invalidImageSourceResponse();
     }

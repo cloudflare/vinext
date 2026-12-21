@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { handleImageOptimization } from "../packages/vinext/src/server/image-optimization.js";
+import {
+  handleImageOptimization,
+  routeResponseImageSource,
+} from "../packages/vinext/src/server/image-optimization.js";
 import { createStaticFileSignal } from "../packages/vinext/src/server/static-file-signal.js";
 import {
   resolvePipelineImageSource,
@@ -133,6 +136,24 @@ describe("fetchWorkerImageSource", () => {
     expect([...sourceRequest.headers]).toEqual([]);
   });
 
+  // Next.js' fetchInternalImage keeps the image request's method, with HEAD
+  // run as GET.
+  it("runs the source with the image request's method, and HEAD as GET", async () => {
+    for (const [method, sourceMethod] of [
+      ["POST", "POST"],
+      ["HEAD", "GET"],
+    ]) {
+      const { options, fetchPipelineSource } = sourceOptions();
+      const request = new Request("https://example.com/_next/image?url=%2Fa&w=64&q=75", {
+        method,
+      });
+
+      await fetchWorkerImageSource("/a", request, options);
+
+      expect(fetchPipelineSource.mock.calls[0][0].method, method).toBe(sourceMethod);
+    }
+  });
+
   it("keeps the connection's Cloudflare metadata on the source request", async () => {
     const { options, fetchPipelineSource } = sourceOptions();
     const request = callerRequest();
@@ -258,7 +279,7 @@ describe("resolvePipelineImageSource", () => {
 
   // Next.js' fetchInternalImage optimizes the body any route sends for a local
   // source (test/e2e/og-api/index.test.ts, a Route Handler's PNG).
-  it("keeps the body and descriptive headers of a 2xx response a route sent", async () => {
+  it("keeps the body, Cache-Control and ETag of a 2xx response a route sent", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/pixel/1");
     const headers = new Headers({
@@ -279,11 +300,104 @@ describe("resolvePipelineImageSource", () => {
     expect(response?.status).toBe(200);
     expect(Object.fromEntries(response?.headers ?? [])).toEqual({
       "cache-control": "public, max-age=60",
-      "content-length": "5",
-      "content-type": "image/png",
       etag: '"route"',
     });
     expect(await response?.text()).toBe("bytes");
     expect(assets.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("route-served image sources", () => {
+  // Next.js buffers an internal source (MockedResponse), answers 413 past
+  // images.maximumResponseBody, types it by its bytes (detectContentType) and
+  // derives its ETag from it (extractEtag). It fetches it once.
+  const PNG = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+X8mN6QAAAABJRU5ErkJggg==",
+    ),
+    (char) => char.charCodeAt(0),
+  );
+  const imageRequest = () => new Request("https://example.com/_next/image?url=%2Fpixel&w=64&q=75");
+  const routeSource = (body: BodyInit, headers: HeadersInit = {}) =>
+    routeResponseImageSource(new Response(body, { headers }));
+
+  it("labels the source with the length read, not the length it declared", async () => {
+    const transformImage = vi.fn(async (body: ReadableStream) => new Response(body));
+    const response = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () => routeSource(PNG, { "Content-Length": "999999" }),
+        transformImage,
+      },
+      [64],
+      { maximumResponseBody: 1000 },
+    );
+    expect(response.status).toBe(200);
+    expect(transformImage).toHaveBeenCalledOnce();
+
+    const passthrough = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { "Content-Length": "999999" }) },
+      [64],
+    );
+    expect(passthrough.headers.get("content-length")).toBe(String(PNG.byteLength));
+    expect(passthrough.headers.get("etag")).toMatch(/^"[\w-]+"$/);
+  });
+
+  it("answers 413 for a source past images.maximumResponseBody without an optimizer", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(PNG);
+      },
+      cancel,
+    });
+    const response = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(body) },
+      [64],
+      { maximumResponseBody: PNG.byteLength * 3 },
+    );
+    expect(response.status).toBe(413);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("types the source by its bytes, whatever its Content-Type says", async () => {
+    for (const body of ['<svg xmlns="http://www.w3.org/2000/svg"/>', "not an image"]) {
+      const response = await handleImageOptimization(
+        imageRequest(),
+        { fetchAsset: async () => routeSource(body, { "Content-Type": "image/png" }) },
+        [64],
+      );
+      expect(response.status, body).toBe(400);
+      expect(await response.text(), body).toBe(
+        '"url" parameter is valid but image type is not allowed',
+      );
+    }
+    const untyped = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { "Content-Type": "text/html" }) },
+      [64],
+    );
+    expect(untyped.status).toBe(200);
+    expect(untyped.headers.get("content-type")).toBe("image/png");
+  });
+
+  it("replays the source instead of fetching it again after a failed transform", async () => {
+    const fetchAsset = vi.fn(async () => routeSource(PNG));
+    const response = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset,
+        transformImage: async (body) => {
+          await body.cancel();
+          throw new Error("transform failed");
+        },
+      },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(PNG);
+    expect(fetchAsset).toHaveBeenCalledOnce();
   });
 });

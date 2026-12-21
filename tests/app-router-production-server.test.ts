@@ -2934,6 +2934,51 @@ describe("App Router Production server (startProdServer)", () => {
     await res.arrayBuffer();
   });
 
+  // Next.js derives the image's ETag from the source (extractEtag) and answers
+  // a matching If-None-Match with a 304 (sendEtagResponse).
+  it("answers a Route Handler /_next/image source's ETag with a 304", async () => {
+    const imageUrl = new URL(`${baseUrl}/_next/image?url=%2Fpixel%2Fetag&w=640&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toMatch(/^"[\w-]+"$/);
+    await first.arrayBuffer();
+
+    // fetch() adds `Cache-Control: no-cache` to conditional requests, which
+    // forces a full response, so revalidate over raw HTTP like a browser does.
+    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.etag).toBe(etag);
+    expect(notModified.headers["x-nextjs-cache"]).toBeUndefined();
+    expect(notModified.body.byteLength).toBe(0);
+  });
+
+  // Next.js types a source by its bytes (detectContentType), whatever its
+  // Content-Type says.
+  it("refuses SVG bytes a Route Handler labels image/png as a /_next/image source", async () => {
+    const res = await fetch(
+      `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fsvg-as-png&w=64&q=75`,
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  // Next.js' fetchInternalImage runs the source with the image request's
+  // method, and HEAD as GET.
+  it("runs a Route Handler /_next/image source with the image request's method", async () => {
+    const imageUrl = `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fmethod&w=64&q=75`;
+    const post = await fetch(imageUrl, { method: "POST" });
+    expect(post.status).toBe(200);
+    expect(post.headers.get("content-type")).toBe("image/png");
+    await post.arrayBuffer();
+
+    for (const method of ["GET", "HEAD"]) {
+      const res = await fetch(imageUrl, { method });
+      expect(res.status, method).toBe(400);
+      await res.arrayBuffer();
+    }
+  });
+
   it("refuses a Route Handler's SVG and a page's HTML as a /_next/image source", async () => {
     const svg = await fetch(`${baseUrl}/_next/image?url=%2Fimage-route-source%2Fsvg&w=64&q=75`);
     expect(svg.status).toBe(400);
