@@ -4,24 +4,91 @@
  * config against the zod schema in packages/next/src/server/config-schema.ts.
  *
  * Only the `unrecognized_keys` issues of the schema's `z.strictObject`s are
- * ported: the top level and the strict objects reached without a union. The
- * key lists below follow canary's schema, in its order, so issues come out in
- * the order zod reports them (a strict object's nested issues first, then its
- * own unrecognized keys).
+ * ported. The schema below follows canary's, in its order, so issues come out
+ * in the order zod reports them (a strict object's nested issues first, then
+ * its own unrecognized keys). Keys whose values hold no strict object are
+ * `any`: their types aren't checked. Inside a union, the types that decide
+ * which option zod takes are modelled, because zod v3 keeps only the issues of
+ * the option it takes.
  */
-type StrictObjectSchema = {
-  keys: readonly string[];
-  /** Strict objects nested under a key, as the value itself, array items or record values. */
-  nested?: Readonly<Record<string, NestedSchema>>;
-};
+type Schema =
+  | { kind: "any" | "string" | "boolean" | "number" | "regexp" }
+  | { kind: "literal"; values: readonly (string | boolean)[] }
+  | { kind: "optional"; schema: Schema }
+  | { kind: "array"; item: Schema }
+  | { kind: "record"; value: Schema }
+  | { kind: "union"; options: readonly Schema[] }
+  | { kind: "lazy"; get: () => Schema }
+  | { kind: "strictObject"; shape: ReadonlyMap<string, Schema> };
 
-type NestedSchema = {
-  kind: "object" | "array" | "record";
-  schema: StrictObjectSchema;
-};
+const any: Schema = { kind: "any" };
+const string: Schema = { kind: "string" };
+const boolean: Schema = { kind: "boolean" };
+const number: Schema = { kind: "number" };
+const regexp: Schema = { kind: "regexp" };
+const literal = (...values: (string | boolean)[]): Schema => ({ kind: "literal", values });
+const optional = (schema: Schema): Schema => ({ kind: "optional", schema });
+const array = (item: Schema): Schema => ({ kind: "array", item });
+const record = (value: Schema): Schema => ({ kind: "record", value });
+const union = (...options: Schema[]): Schema => ({ kind: "union", options });
+const lazy = (get: () => Schema): Schema => ({ kind: "lazy", get });
 
-const EXPERIMENTAL_SCHEMA: StrictObjectSchema = {
-  keys: [
+/** A `z.strictObject` with these keys, in order; a key not in `schemas` is `any`. */
+function strictObject(
+  keys: readonly string[],
+  schemas: Readonly<Record<string, Schema>> = {},
+): Schema {
+  return { kind: "strictObject", shape: new Map(keys.map((key) => [key, schemas[key] ?? any])) };
+}
+
+const stringOrRegExp = optional(union(string, regexp));
+
+const TURBOPACK_LOADER_ITEM = union(
+  string,
+  strictObject(["loader", "options"], { loader: string, options: optional(record(any)) }),
+);
+
+const TURBOPACK_CONDITION: Schema = union(
+  strictObject(["all"], { all: lazy(() => array(TURBOPACK_CONDITION)) }),
+  strictObject(["any"], { any: lazy(() => array(TURBOPACK_CONDITION)) }),
+  strictObject(["not"], { not: lazy(() => TURBOPACK_CONDITION) }),
+  literal("browser", "foreign", "development", "production", "node", "edge-light"),
+  strictObject(["path", "content", "query", "contentType"], {
+    path: stringOrRegExp,
+    content: optional(regexp),
+    query: stringOrRegExp,
+    contentType: stringOrRegExp,
+  }),
+);
+
+const TURBOPACK_RULE_CONFIG_ITEM = strictObject(["loaders", "as", "condition", "type"], {
+  loaders: optional(array(TURBOPACK_LOADER_ITEM)),
+  as: optional(string),
+  condition: optional(TURBOPACK_CONDITION),
+  type: optional(
+    literal(
+      "asset",
+      "ecmascript",
+      "typescript",
+      "css",
+      "css-module",
+      "json",
+      "wasm",
+      "raw",
+      "node",
+      "bytes",
+      "text",
+    ),
+  ),
+});
+
+const TURBOPACK_RULE_CONFIG_COLLECTION = union(
+  TURBOPACK_RULE_CONFIG_ITEM,
+  array(union(TURBOPACK_LOADER_ITEM, TURBOPACK_RULE_CONFIG_ITEM)),
+);
+
+const EXPERIMENTAL_SCHEMA = strictObject(
+  [
     "agentUpgrade",
     "agentFeedback",
     "turbopackAdditionalRoots",
@@ -199,28 +266,63 @@ const EXPERIMENTAL_SCHEMA: StrictObjectSchema = {
     "onBeforeDeferredEntries",
     "reportSystemEnvInlining",
   ],
-  nested: {
-    turbopackAdditionalRoots: {
-      kind: "record",
-      schema: { keys: ["path", "ignoreIfMissing"] },
-    },
+  {
+    turbopackAdditionalRoots: optional(
+      record(
+        strictObject(["path", "ignoreIfMissing"], {
+          path: string,
+          ignoreIfMissing: optional(boolean),
+        }),
+      ),
+    ),
+    imgOptSafeMode: optional(
+      union(boolean, strictObject(["nextImage"], { nextImage: optional(boolean) })),
+    ),
+    cssChunking: optional(
+      union(
+        boolean,
+        literal("strict"),
+        literal("loose"),
+        literal("graph"),
+        strictObject(["type"], { type: literal("strict") }),
+        strictObject(["type"], { type: literal("loose") }),
+        strictObject(["type", "requestCost", "weightDistribution"], {
+          type: literal("graph"),
+          requestCost: optional(number),
+          weightDistribution: optional(number),
+        }),
+      ),
+    ),
+    turbopackGc: optional(
+      union(
+        boolean,
+        strictObject(["minProgressMs", "rootTtlMs"], {
+          minProgressMs: optional(number),
+          rootTtlMs: optional(number),
+        }),
+      ),
+    ),
+    turbopackMinify: optional(
+      union(
+        boolean,
+        strictObject(["server", "client", "edge"], {
+          server: optional(boolean),
+          client: optional(boolean),
+          edge: optional(boolean),
+        }),
+      ),
+    ),
   },
-};
+);
 
-const I18N_SCHEMA: StrictObjectSchema = {
-  keys: ["defaultLocale", "domains", "localeDetection", "locales"],
-  nested: {
-    domains: {
-      kind: "array",
-      schema: { keys: ["defaultLocale", "domain", "http", "locales"] },
-    },
-  },
-};
+const I18N_SCHEMA = strictObject(["defaultLocale", "domains", "localeDetection", "locales"], {
+  domains: optional(array(strictObject(["defaultLocale", "domain", "http", "locales"]))),
+});
 
 // `images` is a strict object too, but Next.js exits the build on any issue
 // under it (normalizeNextConfigZodErrors), so it never reaches the warning.
-const NEXT_CONFIG_SCHEMA: StrictObjectSchema = {
-  keys: [
+const NEXT_CONFIG_SCHEMA = strictObject(
+  [
     "adapterPath",
     "agentRules",
     "allowedDevOrigins",
@@ -291,49 +393,39 @@ const NEXT_CONFIG_SCHEMA: StrictObjectSchema = {
     "webpack",
     "watchOptions",
   ],
-  nested: {
-    compiler: {
-      kind: "object",
-      schema: {
-        keys: [
-          "emotion",
-          "reactRemoveProperties",
-          "relay",
-          "removeConsole",
-          "styledComponents",
-          "styledJsx",
-          "define",
-          "defineServer",
-          "runAfterProductionCompile",
-        ],
-      },
-    },
-    deprecated: { kind: "object", schema: { keys: ["looseRouteMatching"] } },
-    experimental: { kind: "object", schema: EXPERIMENTAL_SCHEMA },
-    httpAgentOptions: { kind: "object", schema: { keys: ["keepAlive"] } },
-    i18n: { kind: "object", schema: I18N_SCHEMA },
-    onDemandEntries: {
-      kind: "object",
-      schema: { keys: ["maxInactiveAge", "pagesBufferLength"] },
-    },
-    turbopack: {
-      kind: "object",
-      schema: {
-        keys: [
-          "rules",
-          "resolveAlias",
-          "resolveExtensions",
-          "root",
-          "debugIds",
-          "chunkLoadingGlobal",
-          "ignoreIssue",
-        ],
-      },
-    },
-    typescript: { kind: "object", schema: { keys: ["ignoreBuildErrors", "tsconfigPath"] } },
-    watchOptions: { kind: "object", schema: { keys: ["pollIntervalMs"] } },
+  {
+    compiler: strictObject([
+      "emotion",
+      "reactRemoveProperties",
+      "relay",
+      "removeConsole",
+      "styledComponents",
+      "styledJsx",
+      "define",
+      "defineServer",
+      "runAfterProductionCompile",
+    ]),
+    deprecated: strictObject(["looseRouteMatching"]),
+    experimental: EXPERIMENTAL_SCHEMA,
+    httpAgentOptions: strictObject(["keepAlive"]),
+    i18n: I18N_SCHEMA,
+    onDemandEntries: strictObject(["maxInactiveAge", "pagesBufferLength"]),
+    turbopack: strictObject(
+      [
+        "rules",
+        "resolveAlias",
+        "resolveExtensions",
+        "root",
+        "debugIds",
+        "chunkLoadingGlobal",
+        "ignoreIssue",
+      ],
+      { rules: optional(record(TURBOPACK_RULE_CONFIG_COLLECTION)) },
+    ),
+    typescript: strictObject(["ignoreBuildErrors", "tsconfigPath"]),
+    watchOptions: strictObject(["pollIntervalMs"]),
   },
-};
+);
 
 type ConfigPath = ReadonlyArray<string | number>;
 
@@ -342,40 +434,81 @@ type UnrecognizedKeysIssue = {
   keys: string[];
 };
 
-function collectUnrecognizedKeys(
-  value: Record<string, unknown>,
-  schema: StrictObjectSchema,
-  configPath: ConfigPath,
-  issues: UnrecognizedKeysIssue[],
-): void {
-  for (const key of schema.keys) {
-    const nested = schema.nested?.[key];
-    const child = value[key];
-    if (!nested) continue;
-    if (nested.kind === "object") {
-      if (isZodObject(child)) {
-        collectUnrecognizedKeys(child, nested.schema, [...configPath, key], issues);
+/**
+ * zod v3's parse status: a strict object with only extra keys is `dirty`, a
+ * value of the wrong type is `aborted`. Number checks (`min`, `finite`) only
+ * make a value dirty in zod, and aren't modelled: they never change which
+ * union option reports unrecognized keys.
+ */
+type Status = "valid" | "dirty" | "aborted";
+
+type Result = { status: Status; issues: UnrecognizedKeysIssue[] };
+
+const VALID: Result = { status: "valid", issues: [] };
+const ABORTED: Result = { status: "aborted", issues: [] };
+
+function merge(results: readonly Result[], dirty = false): Result {
+  let status: Status = dirty ? "dirty" : "valid";
+  const issues: UnrecognizedKeysIssue[] = [];
+  for (const result of results) {
+    if (result.status === "aborted") status = "aborted";
+    else if (result.status === "dirty" && status === "valid") status = "dirty";
+    issues.push(...result.issues);
+  }
+  return { status, issues };
+}
+
+/** Parses `value` as zod would, keeping only the `unrecognized_keys` issues. */
+function evaluate(schema: Schema, value: unknown, configPath: ConfigPath): Result {
+  switch (schema.kind) {
+    case "any":
+      return VALID;
+    case "string":
+    case "boolean":
+      return typeof value === schema.kind ? VALID : ABORTED;
+    case "number":
+      return typeof value === "number" && !Number.isNaN(value) ? VALID : ABORTED;
+    case "regexp":
+      return value instanceof RegExp ? VALID : ABORTED;
+    case "literal":
+      return schema.values.some((candidate) => candidate === value) ? VALID : ABORTED;
+    case "optional":
+      return value === undefined ? VALID : evaluate(schema.schema, value, configPath);
+    case "lazy":
+      return evaluate(schema.get(), value, configPath);
+    case "array":
+      if (!Array.isArray(value)) return ABORTED;
+      return merge(value.map((item, index) => evaluate(schema.item, item, [...configPath, index])));
+    case "record":
+      if (!isZodObject(value)) return ABORTED;
+      return merge(
+        enumerableKeys(value).map((key) =>
+          evaluate(schema.value, value[key], [...configPath, key]),
+        ),
+      );
+    case "union": {
+      // ZodUnion: the first valid option wins, else the first dirty one with
+      // its issues. When every option fails, zod reports `invalid_union`, a
+      // type issue this check doesn't port.
+      let dirty: Result | undefined;
+      for (const option of schema.options) {
+        const result = evaluate(option, value, configPath);
+        if (result.status === "valid") return result;
+        if (result.status === "dirty") dirty ??= result;
       }
-    } else if (nested.kind === "array") {
-      if (Array.isArray(child)) {
-        child.forEach((item: unknown, index) => {
-          if (isZodObject(item)) {
-            collectUnrecognizedKeys(item, nested.schema, [...configPath, key, index], issues);
-          }
-        });
-      }
-    } else if (isZodObject(child)) {
-      for (const recordKey of enumerableKeys(child)) {
-        const item = child[recordKey];
-        if (isZodObject(item)) {
-          collectUnrecognizedKeys(item, nested.schema, [...configPath, key, recordKey], issues);
-        }
-      }
+      return dirty ?? ABORTED;
+    }
+    case "strictObject": {
+      if (!isZodObject(value)) return ABORTED;
+      const results = [...schema.shape].map(([key, child]) =>
+        evaluate(child, value[key], [...configPath, key]),
+      );
+      const unrecognized = enumerableKeys(value).filter((key) => !schema.shape.has(key));
+      const result = merge(results, unrecognized.length > 0);
+      if (unrecognized.length > 0) result.issues.push({ path: configPath, keys: unrecognized });
+      return result;
     }
   }
-  const known = new Set(schema.keys);
-  const unrecognized = enumerableKeys(value).filter((key) => !known.has(key));
-  if (unrecognized.length > 0) issues.push({ path: configPath, keys: unrecognized });
 }
 
 /**
@@ -481,8 +614,7 @@ export function formatUnrecognizedNextConfigKeysWarning(
 ): string | null {
   const userConfig = cloneObject(config);
   if (!isZodObject(userConfig) || throwsBeforeValidation(userConfig)) return null;
-  const issues: UnrecognizedKeysIssue[] = [];
-  collectUnrecognizedKeys(userConfig, NEXT_CONFIG_SCHEMA, [], issues);
+  const { issues } = evaluate(NEXT_CONFIG_SCHEMA, userConfig, []);
 
   const warnings: string[] = [];
   for (const issue of issues) {

@@ -195,6 +195,65 @@ describe("formatUnrecognizedNextConfigKeysWarning", () => {
     ).toBeNull();
   });
 
+  it("names unrecognized keys of the union option zod takes", () => {
+    // ZodUnion keeps the issues of the first dirty option when none is valid,
+    // and a strict object with only extra keys is dirty.
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        {
+          experimental: {
+            imgOptSafeMode: { nextImage: true, typo1: true },
+            cssChunking: { type: "strict", requestCost: 1 },
+            turbopackGc: { minProgressMs: 1, typo2: true },
+            turbopackMinify: { server: true, typo3: true },
+          },
+          turbopack: {
+            rules: {
+              "*.svg": {
+                loaders: ["@svgr/webpack", { loader: "x", typo4: true }],
+                condition: { not: { any: ["browser", { path: /x/, typo5: true }] } },
+                typo6: true,
+              },
+              "*.md": [
+                { loader: "md-loader", typo7: true },
+                { loaders: ["y"], typo8: true },
+              ],
+            },
+          },
+        },
+        "next.config.js",
+      ),
+    ).toBe(
+      expectedWarning([
+        `Unrecognized key(s) in object: 'typo1' at "experimental.imgOptSafeMode"`,
+        `Unrecognized key(s) in object: 'requestCost' at "experimental.cssChunking"`,
+        `Unrecognized key(s) in object: 'typo2' at "experimental.turbopackGc"`,
+        `Unrecognized key(s) in object: 'typo3' at "experimental.turbopackMinify"`,
+        `Unrecognized key(s) in object: 'typo4' at "turbopack.rules.*.svg.loaders[1]"`,
+        `Unrecognized key(s) in object: 'typo5' at "turbopack.rules.*.svg.condition.not.any[1]"`,
+        `Unrecognized key(s) in object: 'typo6' at "turbopack.rules.*.svg"`,
+        `Unrecognized key(s) in object: 'typo7' at "turbopack.rules.*.md[0]"`,
+        `Unrecognized key(s) in object: 'typo8' at "turbopack.rules.*.md[1]"`,
+      ]),
+    );
+  });
+
+  it("names nothing for a union no option of which parses", () => {
+    // zod reports `invalid_union`, a type issue this check doesn't port.
+    expect(
+      formatUnrecognizedNextConfigKeysWarning(
+        {
+          experimental: {
+            cssChunking: { type: "nope", typo: true },
+            turbopackGc: { minProgressMs: "1", typo: true },
+          },
+          turbopack: { rules: { "*.svg": { condition: { path: 1, typo: true } } } },
+        },
+        "next.config.js",
+      ),
+    ).toBeNull();
+  });
+
   it("counts inherited enumerable keys, as zod's for...in does", () => {
     // Next.js's cloneObject keeps a non-plain config object as it is.
     const config = Object.assign(Object.create({ inheritedTypo: true }) as object, {
