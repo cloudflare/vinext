@@ -140,10 +140,17 @@ function findIncompatibleSegmentConfigExports(
   return [...found];
 }
 
-function throwIfIncompatible(ast: Program, mode: SegmentConfigCheckMode): void {
+/**
+ * Throws the messages for every rejected export, after the module's path. Like
+ * both Next.js bundlers, the error names the module by its `./`-prefixed path
+ * relative to the project directory (`./app/blog/route.ts`), which Vite's own
+ * header, with the absolute module id, doesn't show.
+ */
+function throwIfIncompatible(ast: Program, mode: SegmentConfigCheckMode, filePath: string): void {
   const exports = findIncompatibleSegmentConfigExports(ast, mode);
   if (exports.length === 0) return;
-  throw new Error(exports.map((name) => SEGMENT_CONFIG_RULES[mode].get(name)!(name)).join("\n"));
+  const messages = exports.map((name) => SEGMENT_CONFIG_RULES[mode].get(name)!(name));
+  throw new Error([filePath, ...messages].join("\n"));
 }
 
 /** Whether the entry is a script module, checked on its source. */
@@ -155,17 +162,19 @@ export function isScriptEntry(id: string): boolean {
  * Validates a script entry on its source, as Next.js checks the module before
  * TypeScript is stripped and before the RSC plugin replaces a "use client"
  * module's exports with client reference proxies: neither the exports those
- * synthesize nor the names they rename are the module's own.
+ * synthesize nor the names they rename are the module's own. `filePath` is the
+ * module's project-relative path the error names it by.
  */
 export function validateCacheComponentsSourceEntry(
   source: string,
   id: string,
   mode: SegmentConfigCheckMode,
+  filePath: string,
 ): void {
   const lang = scriptParserLanguage(id);
   if (!lang || !SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang });
-  if (ast) throwIfIncompatible(ast, mode);
+  if (ast) throwIfIncompatible(ast, mode, filePath);
 }
 
 /**
@@ -175,8 +184,9 @@ export function validateCacheComponentsSourceEntry(
 export function validateCacheComponentsCompiledEntry(
   source: string,
   mode: SegmentConfigCheckMode,
+  filePath: string,
 ): void {
   if (!SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang: "jsx" });
-  if (ast) throwIfIncompatible(ast, mode);
+  if (ast) throwIfIncompatible(ast, mode, filePath);
 }

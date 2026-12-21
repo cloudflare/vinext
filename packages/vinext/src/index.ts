@@ -2337,6 +2337,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let pagesDir: string;
   let canonicalPagesDir: string;
   let canonicalAppDir: string;
+  let canonicalRoot: string;
   let appDir: string;
   let hasAppDir = false;
   let hasPagesDir = false;
@@ -2784,6 +2785,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const isAppEntryModule = (modulePath: string): boolean =>
     appEntryFileRegex.test(modulePath) &&
     canonicalizePageTransformPath(modulePath).startsWith(`${canonicalAppDir}/`);
+  // Next.js names an App Router entry in a build or dev error by its
+  // `./`-prefixed path relative to the project directory (`./app/route.ts`).
+  // Only called for entries under the app directory, which is inside the root.
+  const projectRelativeModulePath = (modulePath: string): string =>
+    `./${path.relative(canonicalRoot, canonicalizePageTransformPath(modulePath))}`;
   const isWithinPagesDirectory = (modulePath: string): boolean =>
     modulePath === pagesDir ||
     modulePath.startsWith(`${pagesDir}/`) ||
@@ -3980,6 +3986,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         canonicalPagesDir = canonicalize(pagesDir);
         appDir = path.join(baseDir, "app");
         canonicalAppDir = canonicalize(appDir);
+        canonicalRoot = canonicalize(root);
         hasPagesDir = fs.existsSync(pagesDir);
         hasAppDir = !options.disableAppRouter && fs.existsSync(appDir);
 
@@ -9402,7 +9409,12 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (!isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsSourceEntry(code, modulePath, segmentConfigCheckMode());
+          validateCacheComponentsSourceEntry(
+            code,
+            modulePath,
+            segmentConfigCheckMode(),
+            projectRelativeModulePath(modulePath),
+          );
           return null;
         },
       },
@@ -9425,7 +9437,11 @@ export const loadServerActionClient = ${
         handler(code, id) {
           const modulePath = stripViteModuleQuery(id);
           if (isScriptEntry(modulePath) || !isAppEntryModule(modulePath)) return null;
-          validateCacheComponentsCompiledEntry(code, segmentConfigCheckMode());
+          validateCacheComponentsCompiledEntry(
+            code,
+            segmentConfigCheckMode(),
+            projectRelativeModulePath(modulePath),
+          );
           return null;
         },
       },
