@@ -54,6 +54,7 @@ import {
 import { getRequestExecutionContext } from "./request-context.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
+import { isValidRevalidateValue, validateRevalidate } from "./internal/validate-revalidate.js";
 import {
   getRequestContext,
   isInsideUnifiedScope,
@@ -1158,17 +1159,6 @@ function isCacheableFetch(
   );
 }
 
-// The `next.revalidate` values Next.js's `validateRevalidate`
-// (server/lib/patch-fetch.ts) accepts: `undefined`, `false`, or a number that
-// isn't NaN and is greater than -1 (`Infinity` among them).
-function isValidRevalidateValue(revalidate: unknown): boolean {
-  return (
-    revalidate === undefined ||
-    revalidate === false ||
-    (typeof revalidate === "number" && !Number.isNaN(revalidate) && revalidate > -1)
-  );
-}
-
 // The unstable_cache callback scope registered by cache.ts, read without
 // importing it.
 const _unstableCacheCallbackAls = getOrCreateAls<{ useCacheContext: unknown }>(
@@ -1215,10 +1205,7 @@ function throwIfInvalidFetchRevalidate(
     state.currentForceDynamicFetchDefault && mode === null && !cacheConfig && !revalidate;
   if (optsOut || forceDynamicDefault) return;
   // Middleware's work store names the route "/" in Next.js.
-  const route = state.currentFetchRoute ?? "/";
-  throw new Error(
-    `Invalid revalidate value "${String(revalidate)}" on "${route}", must be a non-negative number or false`,
-  );
+  validateRevalidate(revalidate, state.currentFetchRoute ?? "/");
 }
 
 // Returns true when the fetch call carries any defined `next.revalidate` value.

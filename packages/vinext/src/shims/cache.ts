@@ -29,6 +29,7 @@ import { isInsideUnifiedScope, getRequestContext } from "./unified-request-conte
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
+import { validateRevalidate } from "./internal/validate-revalidate.js";
 import { encodeCacheTag, encodeCacheTags } from "../utils/encode-cache-tag.js";
 import {
   getDataCacheHandler,
@@ -773,23 +774,13 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
   }
   const fixedKey = JSON.stringify([fn.toString(), keyParts ?? null]);
   const tags = encodeCacheTags(options?.tags ?? []);
-  const revalidateSeconds = options?.revalidate;
-  // Like Next.js's `validateRevalidate`, reject anything but `false` or a
-  // number that isn't NaN and is greater than -1, when the wrapper is created.
+  // Like Next.js, validate the value when the wrapper is created, and adopt
+  // what validation returns: a value its error can't name counts as unset.
   // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
-  if (
-    revalidateSeconds !== undefined &&
-    revalidateSeconds !== false &&
-    !(
-      typeof revalidateSeconds === "number" &&
-      !Number.isNaN(revalidateSeconds) &&
-      revalidateSeconds > -1
-    )
-  ) {
-    throw new Error(
-      `Invalid revalidate value "${String(revalidateSeconds)}" on "unstable_cache ${fn.name || fn.toString()}", must be a non-negative number or false`,
-    );
-  }
+  const revalidateSeconds = validateRevalidate(
+    options?.revalidate,
+    `unstable_cache ${fn.name || fn.toString()}`,
+  ) as UnstableCacheOptions["revalidate"];
 
   const cachedFn = async (...args: Parameters<T>) => {
     const keyedArgs = JSON.stringify(args);

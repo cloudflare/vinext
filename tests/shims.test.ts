@@ -6800,6 +6800,21 @@ describe("next/cache shim", () => {
     for (const revalidate of [undefined, false, 0.5, 60, Infinity] as const) {
       expect(() => unstable_cache(getPosts, [], { revalidate })).not.toThrow();
     }
+    // validateRevalidate's catch swallows a failure to build its message, so a
+    // Symbol, or an object whose coercion throws, counts as unset.
+    for (const revalidate of [
+      Symbol("revalidate"),
+      {
+        toString() {
+          throw new Error("no coercion");
+        },
+      },
+    ]) {
+      const cached = unstable_cache(async () => "unset-revalidate", ["coercion-fails"], {
+        revalidate: revalidate as unknown as number,
+      });
+      expect(await cached()).toBe("unset-revalidate");
+    }
     // Next.js rejects 0 before validateRevalidate, with an invariant error.
     expect(() => unstable_cache(getPosts, [], { revalidate: 0 })).toThrow(
       `Invariant revalidate: 0 can not be passed to unstable_cache(), must be "false" or "> 0" ${getPosts.toString()}`,

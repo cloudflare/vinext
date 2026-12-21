@@ -1426,6 +1426,10 @@ export async function handleProgressiveServerActionRequest(
         buildServerActionPageTags(options.currentRoute, options.cleanPathname),
       );
       setCurrentFetchRoute(patternToNextRoute(options.currentRoute.pattern));
+    } else {
+      // A route miss runs the action in Next.js's /_not-found/page entry,
+      // whose work store route is /_not-found.
+      setCurrentFetchRoute("/_not-found");
     }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {
@@ -1803,6 +1807,11 @@ export async function handleServerActionRscRequest<
         buildServerActionPageTags(options.currentRouteMatch.route, options.cleanPathname),
       );
       setCurrentFetchRoute(patternToNextRoute(options.currentRouteMatch.route.pattern));
+    } else {
+      // A route miss runs the action, and renders its not-found page after it,
+      // in Next.js's /_not-found/page entry, whose work store route is
+      // /_not-found.
+      setCurrentFetchRoute("/_not-found");
     }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {

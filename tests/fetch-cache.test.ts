@@ -3205,6 +3205,22 @@ describe("fetch cache shim", () => {
         expect(response.ok).toBe(true);
         expect(fetchMock).toHaveBeenCalledTimes(1);
 
+        // validateRevalidate's catch swallows a failure to build its message,
+        // so a Symbol, or an object whose coercion throws, isn't rejected.
+        for (const revalidate of [
+          Symbol("revalidate"),
+          {
+            toString() {
+              throw new Error("no coercion");
+            },
+          },
+        ]) {
+          const unnamed = await fetch("https://api.example.com/unnamed-revalidate", {
+            next: { revalidate: revalidate as unknown as number },
+          });
+          expect(unnamed.ok).toBe(true);
+        }
+
         // Values it accepts still fetch.
         for (const revalidate of [false, 0, 60, Infinity] as const) {
           const response = await fetch(`https://api.example.com/valid-${String(revalidate)}`, {

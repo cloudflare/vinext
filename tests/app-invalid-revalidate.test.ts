@@ -33,12 +33,12 @@ describe("invalid revalidate values", () => {
     vi.restoreAllMocks();
   });
 
-  async function request(pathname: string) {
+  async function request(pathname: string, init?: RequestInit) {
     const errors: string[] = [];
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
       errors.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(" "));
     });
-    const response = await fetch(`${baseUrl}${pathname}`);
+    const response = await fetch(`${baseUrl}${pathname}`, init);
     const body = await response.text();
     return { status: response.status, body, errors: errors.join("\n") };
   }
@@ -91,6 +91,43 @@ describe("invalid revalidate values", () => {
     expect(`${errors}\n${body}`).toMatch(
       /Invalid revalidate value \\?"1\\?" on \\?"\/_not-found\\?", must be a non-negative number or false/,
     );
+  });
+
+  async function formActionId() {
+    const html = await (await fetch(`${baseUrl}/action`)).text();
+    const actionId = html.match(/name="\$ACTION_ID_([^"]+)"/)?.[1];
+    expect(actionId).toBeTruthy();
+    return actionId!;
+  }
+
+  // The action's fetch passes "2", so its error isn't the not-found page's.
+  const ACTION_ERROR_ON_NOT_FOUND =
+    /Invalid revalidate value \\?"2\\?" on \\?"\/_not-found\\?", must be a non-negative number or false/;
+
+  it("names /_not-found for a progressive Server Action posted to a route miss", async () => {
+    const form = new FormData();
+    form.append(`$ACTION_ID_${await formActionId()}`, "");
+    const { status, body, errors } = await request("/missing", {
+      method: "POST",
+      headers: { Origin: baseUrl },
+      body: form,
+    });
+    expect(status).toBe(500);
+    expect(`${errors}\n${body}`).toMatch(ACTION_ERROR_ON_NOT_FOUND);
+  });
+
+  it("names /_not-found for a fetch Server Action posted to a route miss", async () => {
+    const { status, body, errors } = await request("/missing", {
+      method: "POST",
+      headers: {
+        Origin: baseUrl,
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Next-Action": await formActionId(),
+      },
+      body: "[]",
+    });
+    expect(status).toBe(500);
+    expect(`${errors}\n${body}`).toMatch(ACTION_ERROR_ON_NOT_FOUND);
   });
 
   it("names a metadata route while its dynamicParams check runs generateStaticParams", async () => {
