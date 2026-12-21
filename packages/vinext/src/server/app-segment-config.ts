@@ -31,6 +31,11 @@ type ParallelAppPageSegmentConfigBranch = {
   layout?: AppRouteSegmentConfigModule | null;
   /** The slot's name, which orders sibling slots in the loader tree. */
   name?: string;
+  /**
+   * The modules the slot's nested slots render (the `@slot`s of its own
+   * layouts), which count toward the route's segment config.
+   */
+  nestedSegments?: readonly (AppRouteSegmentConfigModule | null | undefined)[] | null;
   /** The main-tree position of the folder that owns the slot. */
   ownerTreePosition?: number | null;
   page?: AppRouteSegmentConfigModule | null;
@@ -115,12 +120,41 @@ function isDynamicSegment(segment: string): boolean {
   return segment.startsWith("[") && segment.endsWith("]");
 }
 
+type NestedSlotSegmentModules = {
+  default?: AppRouteSegmentConfigModule | null;
+  layouts?: readonly (AppRouteSegmentConfigModule | null | undefined)[] | null;
+  nestedSlots?: readonly NestedSlotSegmentModules[] | null;
+  page?: AppRouteSegmentConfigModule | null;
+};
+
+/**
+ * The modules a slot's nested slots render (the `@slot`s of the layouts in
+ * its branch): each page or default with its layouts, recursively. Next.js
+ * reads segment config from every segment of the loader tree.
+ */
+export function collectNestedSlotSegmentModules(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+): (AppRouteSegmentConfigModule | null | undefined)[] {
+  return (nestedSlots ?? []).flatMap((nestedSlot) => [
+    ...(nestedSlot.layouts ?? []),
+    nestedSlot.page ?? nestedSlot.default,
+    ...collectNestedSlotSegmentModules(nestedSlot.nestedSlots),
+  ]);
+}
+
 function getParallelSegments(
   options: ResolveAppPageSegmentConfigOptions,
 ): readonly (AppRouteSegmentConfigModule | null | undefined)[] {
   if (!options.parallelBranches) return options.parallelSegments ?? [];
   return options.parallelBranches.flatMap((branch) =>
-    branch ? [branch.layout, ...(branch.configLayouts ?? []), branch.page] : [],
+    branch
+      ? [
+          branch.layout,
+          ...(branch.configLayouts ?? []),
+          branch.page,
+          ...(branch.nestedSegments ?? []),
+        ]
+      : [],
   );
 }
 

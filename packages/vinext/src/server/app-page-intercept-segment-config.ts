@@ -2,6 +2,7 @@ import type { FetchCacheMode } from "vinext/shims/fetch-cache";
 import {
   collectAppPageStaticGenerationRuntimes,
   collectAppPageStaticParamsWalkSegments,
+  collectNestedSlotSegmentModules,
   isAppPageStaticEligible,
   isEdgeRuntime,
   lastDynamicSegmentHasGenerateStaticParams,
@@ -26,6 +27,7 @@ type AppPageInterceptSegmentConfigSlot = {
   layout?: SegmentModule | null;
   layoutIndex?: number;
   name?: string;
+  nestedSlots?: Parameters<typeof collectNestedSlotSegmentModules>[0];
   ownerTreePosition?: number | null;
   page?: SegmentModule | null;
   routeSegments?: readonly string[] | null;
@@ -149,8 +151,14 @@ export function resolveAppPageInterceptSegmentConfig(
         configLayouts: slotPage ? slot.configLayouts : null,
         configLayoutTreePositions: slotPage ? slot.configLayoutTreePositions : null,
         isDefault: !slotPage,
-        layout: slotPage ? slot.layout : null,
+        layout:
+          slotPage || (!rendersWholeInterceptingRoute && slot.nestedSlots?.length)
+            ? slot.layout
+            : null,
         name: slot.name,
+        nestedSegments: rendersWholeInterceptingRoute
+          ? null
+          : collectNestedSlotSegmentModules(slot.nestedSlots),
         ownerTreePosition: slot.ownerTreePosition,
         page: slotPage ?? slot.default,
         routeSegments: slot.routeSegments,
@@ -167,6 +175,7 @@ export function resolveAppPageInterceptSegmentConfig(
       isDefault: true,
       layout: null,
       name: "children",
+      nestedSegments: null,
       ownerTreePosition: ownerPosition,
       page: (interceptOpts.interceptOwnerDefault as SegmentModule | null | undefined) ?? null,
       routeSegments: [],

@@ -109,7 +109,21 @@ function renderedRouteFiles(route: ClientReferencePreloadRoute): Map<string, str
         slot.name,
         ownerIndex >= 0 ? layoutPath(ownerIndex) : "/",
       );
-      if (!slot.pagePath) return [[slot.defaultPath, slotId]];
+      if (!slot.pagePath) {
+        // A default renders inside the slot's layout, with that layout's own
+        // slots, when one of them matches (see findNestedParallelSlots).
+        return [
+          [slot.defaultPath, slotId],
+          ...(slot.nestedSlots?.length
+            ? [
+                [slot.layoutPath, slotId] as [string | null | undefined, string],
+                ...collectNestedParallelSlotFiles(slot.nestedSlots).map(
+                  (file): [string, string] => [file, slotId],
+                ),
+              ]
+            : []),
+        ];
+      }
       // The slot's layouts and page render inside its element, as Next.js's
       // segments, each with its CSS beside it. Below its outermost layout,
       // which renders with the element, each renders beside a marker of its

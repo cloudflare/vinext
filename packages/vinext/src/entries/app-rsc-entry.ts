@@ -27,6 +27,7 @@ import type {
 } from "../config/next-config.js";
 import type { ImageConfig } from "../server/image-optimization.js";
 import { appRouteHasMainTreeLoadingBoundary, type AppRoute } from "../routing/app-router.js";
+import { collectNestedParallelSlotFiles } from "../routing/app-route-graph.js";
 import { routePatternParts } from "../routing/route-pattern.js";
 import { generateDevOriginCheckCode } from "../server/dev-origin-check.js";
 import { safeJsonStringify } from "../server/html.js";
@@ -286,6 +287,7 @@ function appPageSegmentConfigPaths(route: AppRoute): (string | null | undefined)
       slot.layoutPath,
       ...(slot.configLayoutPaths ?? []),
       slot.pagePath ?? slot.defaultPath,
+      ...collectNestedParallelSlotFiles(slot.nestedSlots),
     ]),
   ];
 }
@@ -393,8 +395,11 @@ function interceptForcesDynamic(
     ...otherSlots.flatMap((other) => [
       ...(other.pagePath
         ? [other.layoutPath, ...(other.configLayoutPaths ?? []), other.pagePath]
-        : []),
+        : other.nestedSlots?.length
+          ? [other.layoutPath]
+          : []),
       other.defaultPath,
+      ...collectNestedParallelSlotFiles(other.nestedSlots),
     ]),
   ].some(forcesDynamic);
 }
@@ -409,8 +414,13 @@ function layoutTreeForcesDynamic(route: AppRoute, forcesDynamic: ForcesDynamic):
   return [
     ...route.layouts,
     ...route.parallelSlots.flatMap((slot) => [
-      ...(slot.pagePath ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath] : []),
+      ...(slot.pagePath
+        ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath]
+        : slot.nestedSlots?.length
+          ? [slot.layoutPath]
+          : []),
       slot.defaultPath,
+      ...collectNestedParallelSlotFiles(slot.nestedSlots),
     ]),
   ].some(forcesDynamic);
 }
@@ -1117,6 +1127,7 @@ import {
 } from ${JSON.stringify(appPageRequestPath)};
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
+  collectNestedSlotSegmentModules as __collectNestedSlotSegmentModules,
   collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
   isEdgeRuntime as __isEdgeRuntime,
@@ -1243,6 +1254,7 @@ function __resolveRouteFetchCacheMode(route) {
       slot.layout,
       ...(slot.configLayouts ?? []),
       slot.page ?? slot.default,
+      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
     ]),
   });
 }
@@ -1255,6 +1267,7 @@ function __resolveRouteDynamicConfig(route) {
       slot.layout,
       ...(slot.configLayouts ?? []),
       slot.page ?? slot.default,
+      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
     ]),
   }).dynamicConfig ?? null;
 }
@@ -1267,6 +1280,7 @@ function __resolveRouteRevalidateSeconds(route) {
       slot.layout,
       ...(slot.configLayouts ?? []),
       slot.page ?? slot.default,
+      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
     ]),
   }).revalidateSeconds;
 }
@@ -1279,6 +1293,7 @@ function __resolveRouteRuntime(route) {
       slot.layout,
       ...(slot.configLayouts ?? []),
       slot.page ?? slot.default,
+      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
     ]),
   }).runtime ?? null;
 }
@@ -1290,6 +1305,7 @@ function __resolveRouteSegmentConfigBranches(route) {
     configLayoutTreePositions: slot.configLayoutTreePositions,
     isDefault: !slot.page,
     name: slot.name,
+    nestedSegments: __collectNestedSlotSegmentModules(slot.nestedSlots),
     ownerTreePosition: slot.ownerTreePosition,
     page: slot.page ?? slot.default,
     routeSegments: slot.routeSegments,
