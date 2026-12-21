@@ -7,7 +7,6 @@
  * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components-route-handler-errors/cache-components-route-handler-errors.test.ts
  */
 import path from "node:path";
-import { posix, win32 } from "pathslash";
 import { createBuilder } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -84,36 +83,35 @@ describe("cache-components-route-handler-errors", () => {
 });
 
 // vinext's `appDir` option may point outside the Vite root, where Next.js has
-// no equivalent. Both platforms' path rules run on every OS, through pathslash.
+// no equivalent. Inputs are native paths, as AGENTS.md's "Path Handling" asks.
 describe("segmentConfigErrorModulePath", () => {
+  const root = path.resolve("/proj");
+
   it("names a module inside the root by its ./-prefixed relative path", () => {
-    expect(segmentConfigErrorModulePath("/proj", "/proj/app/route.ts", posix)).toBe(
+    expect(segmentConfigErrorModulePath(root, path.join(root, "app", "route.ts"))).toBe(
       "./app/route.ts",
     );
-    expect(segmentConfigErrorModulePath("/proj", "/proj/src/app/page.tsx", posix)).toBe(
+    expect(segmentConfigErrorModulePath(root, path.join(root, "src", "app", "page.tsx"))).toBe(
       "./src/app/page.tsx",
     );
-    expect(segmentConfigErrorModulePath("C:/proj", "C:/proj/app/route.ts", win32)).toBe(
-      "./app/route.ts",
-    );
-  });
-
-  it("names a module outside the root by its absolute path", () => {
-    expect(segmentConfigErrorModulePath("/proj", "/routes/app/page.tsx", posix)).toBe(
-      "/routes/app/page.tsx",
-    );
-    expect(segmentConfigErrorModulePath("C:/proj", "C:/routes/app/page.tsx", win32)).toBe(
-      "C:/routes/app/page.tsx",
-    );
     // A directory whose name only starts with ".." is still inside the root.
-    expect(segmentConfigErrorModulePath("/proj", "/proj/..app/page.tsx", posix)).toBe(
+    expect(segmentConfigErrorModulePath(root, path.join(root, "..app", "page.tsx"))).toBe(
       "./..app/page.tsx",
     );
   });
 
-  it("names a module on another Windows drive by its absolute path", () => {
-    expect(segmentConfigErrorModulePath("C:/proj", "D:/routes/app/page.tsx", win32)).toBe(
-      "D:/routes/app/page.tsx",
-    );
+  it("names a module outside the root by its absolute path", () => {
+    const modulePath = path.resolve("/routes/app/page.tsx");
+    expect(segmentConfigErrorModulePath(root, modulePath)).toBe(modulePath);
   });
+
+  // path.relative() returns an absolute path across Windows drives.
+  it.runIf(process.platform === "win32")(
+    "names a module on another Windows drive by its absolute path",
+    () => {
+      expect(segmentConfigErrorModulePath("C:/proj", "D:/routes/app/page.tsx")).toBe(
+        "D:/routes/app/page.tsx",
+      );
+    },
+  );
 });
