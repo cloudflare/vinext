@@ -148,22 +148,17 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
   // Next.js' fetchInternalImage runs the source with the image request's
   // method, and HEAD as GET. The image endpoint never reads a POST's body.
   it("runs the source with the image request's method", async () => {
-    const imageUrl = `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fmethod&w=64&q=75`;
-    const post = await fetch(imageUrl, { method: "POST", body: "ignored" });
-    expect(post.status).toBe(200);
-    expect(post.headers.get("content-type")).toBe("image/png");
-    await post.arrayBuffer();
+    const url = imageUrl(baseUrl(), "/image-route-source/method");
+    await expectPng(await fetch(url, { method: "POST", body: "ignored" }));
     for (const method of ["GET", "HEAD"]) {
-      const res = await fetch(imageUrl, { method });
+      const res = await fetch(url, { method });
       expect(res.status, method).toBe(400);
       await res.arrayBuffer();
     }
 
     // Next.js serves a static file to GET and HEAD only, so a POST's public
     // file source is refused like any other non-2xx source, not a 500.
-    const publicFile = await fetch(`${baseUrl}/_next/image?url=%2Fvinext-image.png&w=64&q=75`, {
-      method: "POST",
-    });
+    const publicFile = await fetch(imageUrl(baseUrl(), "/vinext-image.png"), { method: "POST" });
     expect(publicFile.status).toBe(400);
     expect(await publicFile.text()).toBe("The requested resource isn't a valid image.");
   });
@@ -189,8 +184,7 @@ describe("/_next/image with a route-served source on the Workers runtime (Pages 
   // method, and HEAD as GET.
   it("runs an API route source with the image request's method", async () => {
     const url = imageUrl(baseUrl(), "/api/image-route-source/method");
-    const post = await fetch(url, { method: "POST" });
-    await expectPng(post);
+    await expectPng(await fetch(url, { method: "POST", body: "ignored" }));
     for (const method of ["GET", "HEAD"]) {
       const res = await fetch(url, { method });
       expect(res.status, method).toBe(400);
