@@ -2279,6 +2279,12 @@ async function runCachedFunctionWithContext<
   // only the revalidate error is thrown (the expire branch is unreachable),
   // matching Next.js which surfaces `revalidate: 0` first.
   //
+  // Like Next.js (`shouldReportNestedCacheError` in use-cache-wrapper.ts),
+  // the error is only reported when the app's `default` profile is itself
+  // prerenderable. When next.config makes it dynamic (`revalidate: 0` or an
+  // `expire` under 5 minutes), every cache is already left out of prerenders
+  // by default, so a nested short-lived cache stays a dynamic hole.
+  //
   // The throw is gated on either the build's prerender phase
   // (`VINEXT_PRERENDER=1`, set by build/prerender.ts when running prerender)
   // or development mode. This matches Next.js, which only throws when the
@@ -2294,7 +2300,12 @@ async function runCachedFunctionWithContext<
   const shouldThrow =
     typeof process !== "undefined" &&
     (process.env.VINEXT_PRERENDER === "1" || process.env.NODE_ENV === "development");
-  if (shouldThrow && ctx.dynamicNestedCacheError) {
+  const defaultCacheLife = cacheLifeProfiles.default;
+  const shouldReportNestedCacheError =
+    ctx.dynamicNestedCacheError !== undefined &&
+    defaultCacheLife.revalidate !== 0 &&
+    (defaultCacheLife.expire === undefined || defaultCacheLife.expire >= DYNAMIC_EXPIRE);
+  if (shouldThrow && shouldReportNestedCacheError) {
     if (effectiveLife.revalidate === 0 && !ctx.hasExplicitRevalidate) {
       throw new Error(getNestedCacheZeroRevalidateErrorMessage(), {
         cause: ctx.dynamicNestedCacheError,
