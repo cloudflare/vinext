@@ -26,13 +26,22 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * (`isDynamicUsageError`), before `executeAfter()`. The request's render
  * dynamic latch is that signal, not the response's Cache-Control: a stored
  * metadata route or a middleware response can carry `no-store` of its own.
+ *
+ * A route handler's response (`isRouteHandler`, set for a metadata route) also
+ * has its `after()` work dropped when its status is 400 or more, other than
+ * 404: Next.js' exportAppRoute leaves such a route dynamic before it reads the
+ * body or waits for that work. A page waits for it whatever its status.
  */
 export async function finishBuildPrerenderResponse(
   response: Response,
   runner: AfterTaskRunner,
   ctx: UnifiedRequestContext,
+  isRouteHandler: boolean,
 ): Promise<Response> {
-  if (ensureRenderDynamicLatch(ctx).dynamic) {
+  if (
+    ensureRenderDynamicLatch(ctx).dynamic ||
+    (isRouteHandler && response.status >= 400 && response.status !== 404)
+  ) {
     runner.cancel();
     if (!response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER)) return response;
     const headers = new Headers(response.headers);

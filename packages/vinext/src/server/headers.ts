@@ -152,6 +152,14 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_AFTER_ERROR_HEADER = "x-vinext-prerender-after-error";
 
 /**
+ * Set by the prerender step on its request for a metadata route, which Next.js
+ * exports as a route handler (export/routes/app-route.ts). Honored only on a
+ * build prerender's request, where it tells the App Router handler to skip the
+ * route's `after()` work when its status leaves the route dynamic.
+ */
+export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.

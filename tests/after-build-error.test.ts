@@ -87,6 +87,7 @@ describe("after() errors at build time fail the build", () => {
     "/callback/:myParam",
     "/robots.txt",
     "/no-store-metadata/icon",
+    "/not-found-status-metadata/icon",
   ]) {
     it(`fails ${route} as fatal when an after() task throws`, () => {
       const entry = result.routes.find((r) => r.route === route);
@@ -128,6 +129,15 @@ describe("after() errors at build time fail the build", () => {
   it("leaves a dynamic page whose after() work never settles dynamic, without waiting for it", () => {
     // beforeAll would time out if the build waited for this page's after() work.
     expect(result.routes.find((r) => r.route === "/dynamic-page-hangs-in-after")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
+
+  it("leaves a metadata route that answers 500 dynamic, without waiting for its after() work", () => {
+    // beforeAll would time out if the build waited for this route's after()
+    // work, which never settles.
+    expect(result.routes.find((r) => r.route === "/error-status-metadata/icon")).toMatchObject({
       status: "skipped",
       reason: "dynamic",
     });

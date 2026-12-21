@@ -61,6 +61,7 @@ import {
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -2052,7 +2053,11 @@ export async function prerenderApp({
     }: UrlToRender): Promise<PrerenderRouteResult> {
       try {
         if (kind === "metadata") {
-          const request = new Request(`http://localhost${config.basePath ?? ""}${urlPath}`);
+          // Marked as a route handler export, so the server skips the route's
+          // after() work when its status leaves it dynamic (see below).
+          const request = new Request(`http://localhost${config.basePath ?? ""}${urlPath}`, {
+            headers: { [VINEXT_PRERENDER_ROUTE_HANDLER_HEADER]: "1" },
+          });
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
@@ -2067,7 +2072,8 @@ export async function prerenderApp({
           }
           // Like Next.js' exportAppRoute (export/routes/app-route.ts), a
           // metadata route's 3xx or 404 response is stored, and any other
-          // status from 400 up leaves the route dynamic.
+          // status from 400 up leaves the route dynamic, before its after()
+          // work runs: the server drops that work for such a response.
           if (response.status >= 400 && response.status !== 404) {
             await response.body?.cancel();
             return { route: routePattern, status: "skipped", reason: "dynamic" };

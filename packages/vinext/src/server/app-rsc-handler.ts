@@ -37,6 +37,7 @@ import {
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -3892,6 +3893,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       ? new Headers(rawRequest.headers)
       : filterInternalHeaders(rawRequest.headers);
     filteredHeaders.delete(VINEXT_REVALIDATE_HOST_HEADER);
+    filteredHeaders.delete(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
     if (isForwardedActionContext(ctx)) {
       filteredHeaders.set("x-action-forwarded", "1");
     }
@@ -4032,6 +4034,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
         closedResponse,
         buildPrerenderAfterTasks,
         requestContext,
+        rawRequest.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) === "1",
       );
     }
     // A forwarded action's streamed redirect is read back through this wrapper.
