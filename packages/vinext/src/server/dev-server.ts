@@ -1108,6 +1108,18 @@ export function createSSRHandler(
             })
           : ({ data: false, shouldClear: false } satisfies PagesPreviewState);
         const requestPreviewData = requestPreview.data;
+        // Next.js derives draft mode from the request alone (route-module.ts
+        // `isDraftMode`), whatever data methods the page has, and skips the
+        // getStaticPaths admission gate below for it (pages-handler.ts
+        // `hasStaticPaths && !isDraftMode`). A page without either props
+        // method (getStaticPaths alone) then reaches the render's usage error.
+        const isDraftModeRequest = supportsPreview
+          ? requestPreviewData !== false
+          : getPagesPreviewState(req.headers.cookie, {
+              isOnDemandRevalidate: isOnDemandRevalidateRequest(
+                req.headers[PRERENDER_REVALIDATE_HEADER],
+              ),
+            }).data !== false;
         setCurrentFetchDraftMode(requestPreviewData !== false);
         const pagesNextData = {
           ...buildPagesReadinessNextData({
@@ -1225,7 +1237,7 @@ export function createSSRHandler(
             }),
           );
 
-          if (fallback === false && !isValidPath && requestPreviewData === false) {
+          if (fallback === false && !isValidPath && !isDraftModeRequest) {
             // Next.js throws `NoFallbackError` here and routes the request on
             // to the next matching route (router-server.ts). This page's 404
             // answers only when the request pipeline finds none.
@@ -1279,7 +1291,7 @@ export function createSSRHandler(
             !isValidPath &&
             !isDataReq &&
             !isBotRequest &&
-            requestPreviewData === false
+            !isDraftModeRequest
           ) {
             // Next.js never reads the Pages response cache in development, so
             // an unlisted fallback:true HTML request always renders the
@@ -1305,7 +1317,8 @@ export function createSSRHandler(
         // The render's data-method checks (render.tsx). Next.js dev calls a
         // dynamic page's getStaticPaths before rendering, even without
         // getStaticProps, so an unlisted `fallback: false` path 404s above
-        // first (base-server.ts, pages-handler.ts `NoFallbackError`).
+        // first (base-server.ts, pages-handler.ts `NoFallbackError`), unless
+        // the request is in draft mode.
         assertPagesStaticPathsUsage(
           pageModule,
           patternToNextFormat(route.pattern),

@@ -120,6 +120,21 @@ describe("getStaticPaths usage checks next to it in render.tsx", () => {
       const listed = await fetch(`${baseUrl}/no-props/listed`);
       expect(listed.status).toBe(500);
       expect(await listed.text()).toMatch(ERROR_REGEX);
+
+      // Draft mode skips that 404 (pages-handler.ts `hasStaticPaths &&
+      // !isDraftMode`), so a preview request for an unlisted path throws too.
+      const preview = await fetch(`${baseUrl}/api/preview`);
+      const previewCookies = preview.headers
+        .getSetCookie()
+        .map((cookie) => cookie.split(";")[0])
+        .join("; ");
+      expect(previewCookies).toContain("__prerender_bypass=");
+      await preview.body?.cancel();
+      const unlistedPreview = await fetch(`${baseUrl}/no-props/unlisted`, {
+        headers: { cookie: previewCookies },
+      });
+      expect(unlistedPreview.status).toBe(500);
+      expect(await unlistedPreview.text()).toMatch(ERROR_REGEX);
     } finally {
       await server.close();
     }
