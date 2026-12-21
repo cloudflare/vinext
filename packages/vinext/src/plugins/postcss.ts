@@ -192,6 +192,16 @@ const TURBOPACK_POSTCSS_CONFIG_FILES = [
   "postcss.config.json",
 ];
 
+/**
+ * Whether Vite's postcss-load-config would find a config file of this name.
+ * Its search list has neither `.config/postcssrc*` nor `postcss.config.json`.
+ */
+function isFoundByVite(configPath: string): boolean {
+  const name = path.basename(configPath);
+  if (name === "postcss.config.json") return false;
+  return !(name.startsWith("postcssrc") && path.basename(path.dirname(configPath)) === ".config");
+}
+
 function isFile(filePath: string): boolean {
   return fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() === true;
 }
@@ -284,7 +294,9 @@ const POSTCSS_CONFIG_CONTEXT = { env: "development" };
  * older Node 22 releases don't strip types by default, and TypeScript imports
  * need explicit extensions. So TypeScript configs are loaded only through
  * Vite's module runner, as vinext loads `next.config.ts`, with CommonJS interop
- * for `module.exports` and `require`. JavaScript configs load natively.
+ * for `module.exports` and `require`. The runner stays open, because the
+ * config's plugins may import modules through it while PostCSS runs them.
+ * JavaScript configs load natively.
  */
 async function importPostcssConfigValue(configPath: string): Promise<unknown> {
   if (/\.[cm]?ts$/.test(configPath)) {
@@ -293,6 +305,7 @@ async function importPostcssConfigValue(configPath: string): Promise<unknown> {
       virtualId: "virtual:vinext-resolved-postcss-config",
       callArgs: JSON.stringify(POSTCSS_CONFIG_CONTEXT),
       injectCjsGlobals: true,
+      keepRunnerOpen: true,
     });
   }
   const config = await importExportWithCommonJsFallback(configPath);
@@ -460,8 +473,8 @@ type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
  *   except packages in `transpilePackages` (with Next.js's default transpiled
  *   packages), which count as app code.
  *
- * When the project has a root config and the flag is off, every stylesheet
- * uses that config, so Vite keeps loading it. Otherwise the returned plugin
+ * When the project has a root config Vite finds and the flag is off, every
+ * stylesheet uses that config, so Vite keeps loading it. Otherwise the returned plugin
  * runs the selected config's plugins on each stylesheet.
  */
 export function resolvePerFilePostcssConfig(
@@ -472,7 +485,13 @@ export function resolvePerFilePostcssConfig(
   const stopDir = toSlash(searchForWorkspaceRoot(projectRoot));
   // Search as widely as Vite does, so a config Vite would load is never dropped.
   const projectConfig = findPostcssConfig(projectRoot, stopDir, { packageJsonInParents: true });
-  if (projectConfig && (!localFirst || !isLoadablePostcssConfig(projectConfig))) return undefined;
+  if (
+    projectConfig &&
+    isFoundByVite(projectConfig) &&
+    (!localFirst || !isLoadablePostcssConfig(projectConfig))
+  ) {
+    return undefined;
+  }
 
   const loaded = new Map<string, Promise<unknown[] | null>>();
   const load = (configPath: string) => {
@@ -556,10 +575,13 @@ export function resolvePerFilePostcssConfig(
           //
           // postcss-import puts an imported file's nodes where its @import
           // was, so a file's own nodes can come before and after its imports
-          // (comments, `@charset` and `@layer` statements may precede them).
-          // A stack of open files follows that nesting. In a unit's part, a
-          // placeholder comment stands for each unit imported into it, and is
-          // replaced by that unit's transformed nodes afterwards.
+          // (comments, `@charset` and `@layer` statements may precede them),
+          // and a file that starts with an @import has its imports' nodes
+          // before any of its own. A stack of open files follows that nesting,
+          // with each file's importer from postcss-import's `dependency`
+          // messages. In a unit's part, a placeholder comment stands for each
+          // unit imported into it, and is replaced by that unit's transformed
+          // nodes afterwards.
           //
           // An imported file whose config is the same as its importer's stays
           // in the importer's unit, as in Vite: plugins that read the whole
@@ -571,6 +593,9 @@ export function resolvePerFilePostcssConfig(
             selection: PostcssConfigSelection | null;
             // The part's nodes, with placeholders for the units nested in it.
             nodes: PostcssNode[];
+            // The unit this one is nested in, and its placeholder there.
+            parent?: Unit;
+            placeholder?: PostcssNode;
             // A wrapped stylesheet's outermost and innermost wrappers.
             wrapper?: PostcssNode;
             contents?: PostcssContainer;
@@ -580,33 +605,77 @@ export function resolvePerFilePostcssConfig(
           const units: Unit[] = [rootUnit];
           const nest = (parent: Unit, unit: Unit) => {
             const index = units.push(unit) - 1;
-            parent.nodes.push(
-              postcss.comment({
-                text: `${PLACEHOLDER_PREFIX}${index}`,
-                raws: { left: "", right: "" },
-              }),
-            );
+            unit.parent = parent;
+            unit.placeholder = postcss.comment({
+              text: `${PLACEHOLDER_PREFIX}${index}`,
+              raws: { left: "", right: "" },
+            });
+            parent.nodes.push(unit.placeholder);
           };
+          // Each imported file's importer, as postcss-import reports it.
+          const importers = new Map<string, string>();
+          for (const message of result.messages) {
+            if (!isUnknownRecord(message) || message.plugin !== "postcss-import") continue;
+            const { type, file: imported, parent } = message;
+            if (type !== "dependency" || typeof imported !== "string") continue;
+            if (typeof parent === "string" && !importers.has(imported)) {
+              importers.set(imported, parent);
+            }
+          }
           // The files whose imports are being read, outermost first. A file's
           // imports all come before its first node that can't precede
           // `@import`; after that node, a new file can't be one of its imports.
           type OpenFile = { file: string; unit: Unit; importsDone: boolean };
           const open: OpenFile[] = [{ file, unit: rootUnit, importsDone: false }];
+          const openFile = async (openedFile: string): Promise<OpenFile> => {
+            const importer = open[open.length - 1];
+            const selection = await selectFor(openedFile);
+            let unit = importer.unit;
+            if (selection?.configPath !== importer.unit.selection?.configPath) {
+              unit = { file: openedFile, selection, nodes: [] };
+              nest(importer.unit, unit);
+            }
+            const entry = { file: openedFile, unit, importsDone: false };
+            open.push(entry);
+            return entry;
+          };
           for (const node of root.nodes) {
             const nodeFile = node.source?.input?.file ?? file;
-            const depth = open.map((entry) => entry.file).lastIndexOf(nodeFile);
+            const openFiles = open.map((entry) => entry.file);
+            const depth = openFiles.lastIndexOf(nodeFile);
             let current = depth >= 0 ? open[depth] : undefined;
             if (current) {
               open.length = depth + 1;
             } else {
-              while (open.length > 1 && open[open.length - 1].importsDone) open.pop();
-              const importer = open[open.length - 1];
-              const selection = await selectFor(nodeFile);
-              const sameConfig = selection?.configPath === importer.unit.selection?.configPath;
               const contents = importConditionContents(node);
+              // The importers of `nodeFile` that aren't open, innermost first,
+              // up to the nearest open one.
+              const unopened: string[] = [];
+              let importerDepth = -1;
+              for (
+                let importer = importers.get(nodeFile);
+                importer !== undefined && !unopened.includes(importer);
+                importer = importers.get(importer)
+              ) {
+                importerDepth = openFiles.lastIndexOf(importer);
+                if (importerDepth >= 0) break;
+                unopened.push(importer);
+              }
+              if (importerDepth >= 0) {
+                open.length = importerDepth + 1;
+                // Every file imported into a wrapped stylesheet is wrapped,
+                // in wrappers of its own, so only unwrapped importers open.
+                if (!contents) {
+                  for (const importer of unopened.reverse()) await openFile(importer);
+                }
+              } else {
+                while (open.length > 1 && open[open.length - 1].importsDone) open.pop();
+              }
               if (contents) {
                 // A wrapper holds all of its file's nodes.
-                if (sameConfig) {
+                const importer = open[open.length - 1];
+                const selection = await selectFor(nodeFile);
+                if (selection?.configPath === importer.unit.selection?.configPath) {
                   importer.unit.nodes.push(node);
                 } else {
                   const nodes = [...contents.nodes];
@@ -620,13 +689,7 @@ export function resolvePerFilePostcssConfig(
                 }
                 continue;
               }
-              let unit = importer.unit;
-              if (!sameConfig) {
-                unit = { file: nodeFile, selection, nodes: [] };
-                nest(importer.unit, unit);
-              }
-              current = { file: nodeFile, unit, importsDone: false };
-              open.push(current);
+              current = await openFile(nodeFile);
             }
             current.unit.nodes.push(node);
             if (!mayPrecedeImport(node)) current.importsDone = true;
@@ -657,13 +720,45 @@ export function resolvePerFilePostcssConfig(
           }
 
           const placed = new Set<Unit>([rootUnit]);
-          const expand = (outer: Unit): PostcssNode[] =>
-            (outer.output ?? []).flatMap((node) => {
-              const nested = placeholderIndex(node);
-              const unit = nested === null ? undefined : units[nested];
-              if (!unit) return [node];
-              return placed.has(unit) ? [] : place(unit);
-            });
+          const unitOf = (node: PostcssNode): Unit | undefined => {
+            const nested = placeholderIndex(node);
+            return nested === null ? undefined : units[nested];
+          };
+          const expand = (outer: Unit): PostcssNode[] => {
+            const output = outer.output ?? [];
+            const kept = new Set<PostcssNode | Unit>(output.map((node) => unitOf(node) ?? node));
+            // A plugin may remove a placeholder, as comment-removing plugins
+            // can. Its unit then goes after the nearest node or unit before
+            // its placeholder that's still there, where its @import was, or
+            // first when there's none.
+            const after = new Map<PostcssNode | Unit | undefined, Unit[]>();
+            for (const unit of units) {
+              if (unit.parent !== outer || kept.has(unit)) continue;
+              let anchor: PostcssNode | Unit | undefined;
+              for (let i = outer.nodes.indexOf(unit.placeholder!) - 1; i >= 0; i--) {
+                const candidate = unitOf(outer.nodes[i]) ?? outer.nodes[i];
+                if (kept.has(candidate)) {
+                  anchor = candidate;
+                  break;
+                }
+              }
+              after.set(anchor, [...(after.get(anchor) ?? []), unit]);
+            }
+            const nodes: PostcssNode[] = [];
+            const placeAfter = (anchor: PostcssNode | Unit | undefined) => {
+              for (const unit of after.get(anchor) ?? []) {
+                if (!placed.has(unit)) nodes.push(...place(unit));
+              }
+            };
+            placeAfter(undefined);
+            for (const node of output) {
+              const unit = unitOf(node);
+              if (!unit) nodes.push(node);
+              else if (!placed.has(unit)) nodes.push(...place(unit));
+              placeAfter(unit ?? node);
+            }
+            return nodes;
+          };
           const place = (unit: Unit): PostcssNode[] => {
             placed.add(unit);
             const nodes = expand(unit);
@@ -671,17 +766,11 @@ export function resolvePerFilePostcssConfig(
             unit.contents.append(nodes);
             return [unit.wrapper];
           };
+          // Each unit is nested in another, and placed with it, so expanding
+          // the root unit places them all.
           const nodes = expand(rootUnit);
-          // A plugin that dropped a placeholder leaves its unit unplaced. Its
-          // nodes go first, where imports are.
-          const unplaced: PostcssNode[] = [];
-          // A unit comes after the unit it's nested in, so placing a unit
-          // places what's nested in it before the loop reaches those units.
-          for (const unit of units) {
-            if (!placed.has(unit)) unplaced.push(...place(unit));
-          }
           root.removeAll();
-          root.append([...unplaced, ...nodes]);
+          root.append(nodes);
         },
       },
     ],

@@ -25,9 +25,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { preprocessCSS, type ViteDevServer } from "vite";
+import { preprocessCSS, resolveConfig, type UserConfig, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
+import { resolvePerFilePostcssConfig } from "../packages/vinext/src/plugins/postcss.js";
 import {
   buildAppFixture,
   createIsolatedFixture,
@@ -36,6 +37,8 @@ import {
 } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
+
+type PostcssOption = NonNullable<UserConfig["css"]>["postcss"];
 
 // `color: red`, not `background-color: red`.
 const TEXT_RED = /(?<![-\w])color\s*:\s*red/;
@@ -187,6 +190,34 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(css).not.toContain("vinext:postcss-config");
   });
 
+  it("transforms an imported stylesheet before the file it imports first", async () => {
+    // styles/root/nested-imports.css imports styles/dir6/outer.css, which
+    // starts with an @import of styles/dir1/imported.css. postcss-import puts
+    // imported.css's nodes before any of outer.css's, but outer.css is still
+    // their importer: Turbopack transforms outer.css with its @import in
+    // place, so the rule dir6's plugin prepends comes before imported.css.
+    const css = await fetchCss(baseUrl, "styles/root/nested-imports.css");
+    expect(ruleBody(css, ".dir1-imported")).toMatch(/color\s*:\s*(blue|#00f)/);
+    expect(ruleBody(css, ".dir6-outer")).toMatch(/color\s*:\s*maroon/);
+    expect(countOf(css, ".dir6-prepend")).toBe(1);
+    expect(css.indexOf(".dir6-prepend")).toBeLessThan(css.indexOf(".dir1-imported"));
+    expect(css.indexOf(".dir1-imported")).toBeLessThan(css.indexOf(".dir6-outer"));
+    expect(css.indexOf(".dir6-outer")).toBeLessThan(css.indexOf(".root-nested-imports"));
+    expect(ruleBody(css, ".root-nested-imports")).toMatch(/background-color\s*:\s*green/);
+  });
+
+  it("keeps an imported stylesheet in place when the importer's plugin removes comments", async () => {
+    // styles/dir7/layered.css has an @layer statement, an @import of
+    // styles/dir1/imported.css and a rule. dir7's plugin removes every
+    // comment; the imported stylesheet still goes where its @import was.
+    const css = await fetchCss(baseUrl, "styles/dir7/layered.css");
+    expect(css.indexOf("@layer base")).toBeGreaterThanOrEqual(0);
+    expect(css.indexOf("@layer base")).toBeLessThan(css.indexOf(".dir1-imported"));
+    expect(css.indexOf(".dir1-imported")).toBeLessThan(css.indexOf(".dir7-layered"));
+    expect(ruleBody(css, ".dir1-imported")).toMatch(/color\s*:\s*(blue|#00f)/);
+    expect(ruleBody(css, ".dir7-layered")).toMatch(/color\s*:\s*olive/);
+  });
+
   it("loads a TypeScript config that Node can't run natively", async () => {
     const css = await fetchCss(baseUrl, "styles/dir3/style01.module.css");
     expect(css).toMatch(/color\s*:\s*orange/);
@@ -295,6 +326,42 @@ console.log("css:" + JSON.stringify({ dir3: await compile("dir3"), dir5: await c
     expect(css.dir5).toMatch(/color\s*:\s*teal/);
   }, 60_000);
 
+  it("lets a TypeScript config's plugin import a module when PostCSS runs it", async () => {
+    // styles/dir8's `.mts` config, which Node can run, imports `./helper.ts`
+    // from its plugin's `Once` hook, after the config has loaded.
+    if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
+    const script = `
+import path from "node:path";
+import { preprocessCSS, resolveConfig } from "vite";
+import { resolvePerFilePostcssConfig } from ${JSON.stringify(pathToFileURL(distPostcss).href)};
+const root = ${JSON.stringify(fixture)};
+const config = await resolveConfig(
+  {
+    root,
+    configFile: false,
+    logLevel: "silent",
+    css: { postcss: resolvePerFilePostcssConfig(root, true, []) },
+  },
+  "serve",
+);
+let css;
+try {
+  css = (await preprocessCSS(".x { color: red; }", path.join(root, "styles/dir8/x.css"), config)).code;
+} catch (error) {
+  css = String(error?.message ?? error);
+}
+console.log("css:" + JSON.stringify(css));
+`;
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--input-type=module", "--eval", script],
+      { cwd: path.resolve(import.meta.dirname, ".."), timeout: 50_000 },
+    );
+    const line = stdout.split("\n").find((candidate) => candidate.startsWith("css:"));
+    expect(line, stdout).toBeDefined();
+    expect(JSON.parse(line!.slice("css:".length))).toMatch(/color\s*:\s*navy/);
+  }, 60_000);
+
   it("runs a TypeScript config that throws once, and reports its error", async () => {
     // TypeScript configs go through one loader, so a config that fails while
     // it runs isn't run a second time by another.
@@ -353,6 +420,35 @@ describe("default mode: root PostCSS config present", () => {
     const css = await fetchCss(baseUrl, "styles/dir1/style01.module.css");
     expect(css).toMatch(/background-color\s*:\s*green/);
     expect(css).toMatch(TEXT_RED);
+  });
+});
+
+describe("default mode: root PostCSS config Vite doesn't search for", () => {
+  // Turbopack finds `postcss.config.json` and `.config/postcssrc*`;
+  // postcss-load-config, which Vite uses, finds neither. Each root in
+  // tests/fixtures/postcss-root-config-names has one.
+  const fixture = path.resolve(import.meta.dirname, "fixtures/postcss-root-config-names");
+
+  it.each([
+    ["json", /color\s*:\s*indigo/],
+    ["config-dir", /color\s*:\s*coral/],
+  ])("applies the root config of %s", async (name, expected) => {
+    const root = path.join(fixture, name);
+    const config = await resolveConfig(
+      {
+        root,
+        configFile: false,
+        logLevel: "silent",
+        css: { postcss: resolvePerFilePostcssConfig(root, false, []) as PostcssOption },
+      },
+      "serve",
+    );
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(root, "styles/x.css"),
+      config,
+    );
+    expect(code).toMatch(expected);
   });
 });
 

@@ -1,0 +1,6 @@
+@layer base;
+@import "../dir1/imported.css";
+
+.dir7-layered {
+  color: red;
+}

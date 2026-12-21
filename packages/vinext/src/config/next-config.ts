@@ -10,7 +10,7 @@ import { createRequire, Module } from "node:module";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import type { PluginOption } from "vite";
+import type { InlineConfig, PluginOption } from "vite";
 import commonjs from "vite-plugin-commonjs";
 import { PHASE_DEVELOPMENT_SERVER } from "vinext/shims/constants";
 import { DEFAULT_PAGE_EXTENSIONS, normalizePageExtensions } from "../routing/file-matcher.js";
@@ -1314,17 +1314,18 @@ export async function importConfigValueThroughRunner(
     alias?: Record<string, string>;
     tsconfigPaths?: boolean;
     injectCjsGlobals: boolean;
+    /** Keep the runner open after the import, for modules imported later. */
+    keepRunnerOpen?: boolean;
   },
 ): Promise<unknown> {
   // Symlink-resolved config path, used by the `commonjs()` filter below to
   // exclude the config file itself. macOS uses /private/var symlinks, so
   // string-compare without realpath would falsely include the config.
   const normalizedConfigPath = safeRealpath(path.resolve(configPath));
-  const { runnerImport } = await import("vite");
   const virtualConfigId = options.virtualId;
   const resolvedVirtualConfigId = `\0${virtualConfigId}`;
   const configPathLiteral = JSON.stringify(configPath);
-  const { module: mod } = await runnerImport<{ default: unknown }>(virtualConfigId, {
+  const inlineConfig: InlineConfig = {
     root: options.root,
     logLevel: "error",
     clearScreen: false,
@@ -1404,8 +1405,42 @@ export async function importConfigValueThroughRunner(
         },
       }),
     ],
-  });
-  return mod.default;
+  };
+  if (!options.keepRunnerOpen) {
+    const { runnerImport } = await import("vite");
+    const { module: mod } = await runnerImport<{ default: unknown }>(virtualConfigId, inlineConfig);
+    return mod.default;
+  }
+  // `runnerImport` closes its runner once the import settles. This is its
+  // environment, left open: functions the config returns may import modules
+  // through the runner later.
+  const { createRunnableDevEnvironment, mergeConfig, resolveConfig } = await import("vite");
+  const environment = createRunnableDevEnvironment(
+    "inline",
+    await resolveConfig(
+      mergeConfig(inlineConfig, {
+        configFile: false,
+        envDir: false,
+        environments: {
+          inline: {
+            consumer: "server",
+            dev: { moduleRunnerTransform: true },
+            resolve: { external: true, mainFields: [], conditions: ["node"] },
+          },
+        },
+      }),
+      "serve",
+    ),
+    { runnerOptions: { hmr: { logger: false } }, hot: false },
+  );
+  await environment.init();
+  try {
+    const mod: { default: unknown } = await environment.runner.import(virtualConfigId);
+    return mod.default;
+  } catch (error) {
+    await environment.close();
+    throw error;
+  }
 }
 
 /**

@@ -1,0 +1,5 @@
+@import "../dir1/imported.css";
+
+.dir6-outer {
+  color: red;
+}
