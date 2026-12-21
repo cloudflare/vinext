@@ -2157,9 +2157,15 @@ export async function prerenderApp({
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
             const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
             // As in Next.js's build, the page's own special error that
-            // escaped the shell is written with its status and location.
+            // escaped the shell is written with its status and location. A
+            // static export writes an access fallback's document, as Next.js's
+            // exportAppPage does, but no redirect: a static host can't send
+            // its status or location.
+            const markedSpecialError = readPrerenderSpecialErrorHeader(response.headers);
             const specialError =
-              mode === "export" ? null : readPrerenderSpecialErrorHeader(response.headers);
+              mode === "export" && markedSpecialError?.location !== null
+                ? null
+                : markedSpecialError;
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
             if (!ok || cacheControl.includes("no-store")) {
