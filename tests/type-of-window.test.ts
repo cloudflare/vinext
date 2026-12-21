@@ -12,6 +12,7 @@ import vinext from "../packages/vinext/src/index.js";
 import { forEachAstChild } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
   consumerEnvironmentConditionFilter,
+  getImportMetaEnvReplacement,
   getTypeofWindowReplacement,
   mayFoldChangeScannedImports,
   replaceConsumerEnvironmentConditions,
@@ -635,6 +636,125 @@ if (process.env.NEXT_RUNTIME === "edge") require("global-edge")`,
     expect(run("server")?.code).not.toContain("edge-only");
     expect(run("client")?.code).toContain("edge-only");
     expect(run("client")?.code).not.toContain("server()");
+  });
+
+  // Ported from Next.js: test/e2e/import-meta-env/app/page.tsx
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/import-meta-env/app/page.tsx
+  // Turbopack folds these keys in turbopack-ecmascript analyzer/well_known/mod.rs.
+  const productionServerEnv = {
+    DEV: false,
+    PROD: true,
+    MODE: "production",
+    BASE_URL: "/",
+    SSR: true,
+  };
+  const developmentClientEnv = {
+    DEV: true,
+    PROD: false,
+    MODE: "development",
+    BASE_URL: "/docs/",
+    SSR: false,
+  };
+
+  it("folds import.meta.env conditions before require() hoisting", () => {
+    const source = `if (!import.meta.env.SSR) {
+  require('this-server-only-package-does-not-exist')
+}
+if (import.meta.env.DEV && import.meta.env.PROD) {
+  require('this-impossible-package-does-not-exist')
+}
+const page = import.meta.env['MODE'] === 'production' ? 'prod' : require('dev-only-dep')
+if (import.meta.env?.BASE_URL !== '/docs/') base(); else require('docs-only-dep')`;
+
+    const server = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(server?.code).not.toContain("this-server-only-package-does-not-exist");
+    expect(server?.code).not.toContain("this-impossible-package-does-not-exist");
+    expect(server?.code).not.toContain("dev-only-dep");
+    expect(server?.code).not.toContain("docs-only-dep");
+    expect(server?.code).toContain("'prod'");
+    expect(server?.code).toContain("base()");
+
+    const client = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: developmentClientEnv,
+    });
+    expect(client?.code).toContain("this-server-only-package-does-not-exist");
+    expect(client?.code).not.toContain("this-impossible-package-does-not-exist");
+    expect(client?.code).toContain("dev-only-dep");
+    expect(client?.code).not.toContain("'prod'");
+    expect(client?.code).toContain("docs-only-dep");
+    expect(client?.code).not.toContain("base()");
+  });
+
+  it("folds boolean import.meta.env reads in value positions and keeps string reads", () => {
+    const source = `const devTools = import.meta.env.DEV && require("dev-tools")
+const mode = import.meta.env.MODE || "fallback"
+const base = import.meta.env.BASE_URL && "set"
+const custom = import.meta.env.VITE_FLAG ? require("flagged") : null
+const loose = import.meta.env.DEV == "false" ? require("coerced") : null`;
+
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(result?.code).toContain("const devTools = false");
+    expect(result?.code).not.toContain("dev-tools");
+    expect(result?.code).toContain('const mode = import.meta.env.MODE || "fallback"');
+    expect(result?.code).toContain('const base = import.meta.env.BASE_URL && "set"');
+    // Keys Turbopack doesn't fold, and comparisons that would coerce, stay.
+    expect(result?.code).toContain('require("flagged")');
+    expect(result?.code).toContain('require("coerced")');
+  });
+
+  it("leaves import.meta.env keys out of the replacement unfolded", () => {
+    const source = `if (!import.meta.env.SSR) require("client-only-dep")`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: { DEV: false },
+    });
+    expect(result?.code ?? source).toBe(source);
+  });
+
+  it("reads import.meta.env values from the environment as Vite's define does", () => {
+    const env = { BASE_URL: "/docs/", MODE: "production", DEV: false, PROD: true, VITE_X: "x" };
+    expect(getImportMetaEnvReplacement({ config: { consumer: "server", env } })).toEqual({
+      DEV: false,
+      PROD: true,
+      MODE: "production",
+      BASE_URL: "/docs/",
+      SSR: true,
+    });
+    // A user define of the key wins in Vite, so it is not folded.
+    expect(
+      getImportMetaEnvReplacement({
+        config: { consumer: "client", env, define: { "import.meta.env.MODE": '"staging"' } },
+      }),
+    ).toEqual({ DEV: false, PROD: true, BASE_URL: "/docs/", SSR: false });
+  });
+
+  it("folds import.meta.env in vinext:next-runtime-fold per environment", () => {
+    const plugins = (vinext() as Plugin[]).flat(Infinity) as Plugin[];
+    const fold = plugins.find((plugin) => plugin?.name === "vinext:next-runtime-fold")!;
+    const transform = fold.transform as {
+      filter: { code: RegExp };
+      handler: (this: unknown, code: string, id: string) => { code: string } | null;
+    };
+    const source = `if (!import.meta.env.SSR) require("client-only-dep")`;
+    expect(transform.filter.code.test(source)).toBe(true);
+    const env = { BASE_URL: "/", MODE: "production", DEV: false, PROD: true };
+    const run = (consumer: "client" | "server") =>
+      transform.handler.call(
+        {
+          environment: {
+            name: consumer === "client" ? "client" : "rsc",
+            config: { consumer, env, define: {} },
+          },
+        },
+        source,
+        "/app/page.tsx",
+      );
+
+    expect(run("server")?.code).not.toContain("client-only-dep");
+    expect(run("client")?.code).toContain("client-only-dep");
   });
 
   it("removes nested dead branches in the selected branch", () => {

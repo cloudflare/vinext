@@ -469,7 +469,9 @@ import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
 import {
   consumerEnvironmentConditionFilter,
+  getImportMetaEnvReplacement,
   getTypeofWindowReplacement,
+  IMPORT_META_ENV_RE,
   mayFoldChangeScannedImports,
   replaceConsumerEnvironmentConditions,
 } from "./plugins/typeof-window.js";
@@ -3609,20 +3611,30 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // import before Vite's define runs, so fold those comparisons first. The
     // values match the `process.env.NEXT_RUNTIME` defines set above and in
     // `vinext:compiler-define-server`.
+    //
+    // Turbopack likewise folds `import.meta.env.{DEV,PROD,MODE,BASE_URL,SSR}`
+    // during graph analysis, so `if (!import.meta.env.SSR) require("x")` never
+    // resolves `x` on the server. Fold them with the values Vite's define
+    // inlines for this environment.
     {
       name: "vinext:next-runtime-fold",
       enforce: "pre",
       transform: {
         filter: {
           id: { include: /\.[cm]?[jt]sx?(?:\?|$)/, exclude: /\/node_modules\// },
-          code: /\bNEXT_RUNTIME\b/,
+          code: /\bNEXT_RUNTIME\b|\bimport\s*\.\s*meta\s*\.\s*env\b/,
         },
         handler(code, id) {
           const isClient =
             this.environment.name === "client" || this.environment.config.consumer === "client";
           return replaceConsumerEnvironmentConditions(
             code,
-            { nextRuntime: isClient ? "" : "nodejs" },
+            {
+              nextRuntime: isClient ? "" : "nodejs",
+              ...(IMPORT_META_ENV_RE.test(code)
+                ? { importMetaEnv: getImportMetaEnvReplacement(this.environment) }
+                : {}),
+            },
             id,
           );
         },
