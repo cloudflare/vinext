@@ -4645,11 +4645,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Like Turbopack, pick a PostCSS config per stylesheet when one can
         // differ from the project root's: per-directory configs with
         // `experimental.turbopackLocalPostcssConfig`, or a stylesheet
-        // directory's config when the root has none.
+        // directory's config when the root has none. With
+        // `experimental.useLightningcss`, Vite compiles CSS with Lightning CSS
+        // and runs no PostCSS config at all, the root's included.
         if (!config.css?.postcss && !nextConfig.useLightningcss) {
           postcssOverride = resolvePerFilePostcssConfig(
             root,
             nextConfig.turbopackLocalPostcssConfig,
+            nextConfig.turbopackTranspilePackages,
           );
         }
         if (!postcssOverride && (!config.css?.postcss || typeof config.css.postcss === "string")) {

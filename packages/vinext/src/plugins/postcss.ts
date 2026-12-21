@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import { searchForWorkspaceRoot } from "vite";
 import { importExportWithCommonJsFallback } from "../utils/commonjs-loader.js";
+import { isForeignNodeModule } from "../utils/package-name.js";
 import { isUnknownRecord } from "../utils/record.js";
 
 async function loadPluginExport(resolvedPath: string): Promise<unknown> {
@@ -271,6 +272,31 @@ function isLoadablePostcssConfig(configPath: string): boolean {
 }
 
 /**
+ * Import a JavaScript or TypeScript PostCSS config and return its default
+ * export.
+ *
+ * Node can't run every TypeScript config natively: strip-only type stripping
+ * rejects syntax such as enums, and older Node 22 releases don't strip types
+ * by default. Turbopack runs configs through its own module pipeline, so a
+ * TypeScript config Node rejects is loaded through Vite's module runner
+ * instead. A `.cts` config written with `module.exports` still loads natively.
+ */
+async function importPostcssConfigModule(configPath: string): Promise<unknown> {
+  if (!/\.[cm]?ts$/.test(configPath)) return importExportWithCommonJsFallback(configPath);
+  try {
+    return await importExportWithCommonJsFallback(configPath);
+  } catch {
+    const { runnerImport } = await import("vite");
+    const { module } = await runnerImport<Record<string, unknown>>(configPath, {
+      root: path.dirname(configPath),
+      logLevel: "error",
+      clearScreen: false,
+    });
+    return module.default ?? module;
+  }
+}
+
+/**
  * Load a PostCSS config file's plugins the way Turbopack does, or `null` when
  * vinext can't read the file's format.
  *
@@ -285,7 +311,7 @@ function isLoadablePostcssConfig(configPath: string): boolean {
 async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[] | null> {
   let config: unknown = isDataPostcssConfig(configPath)
     ? readDataPostcssConfig(configPath)
-    : await importExportWithCommonJsFallback(configPath);
+    : await importPostcssConfigModule(configPath);
   if (config === UNSUPPORTED_CONFIG) return null;
   if (typeof config === "function") config = await config({ env: "development" });
   if (config === undefined) {
@@ -322,13 +348,23 @@ async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[] |
   );
 }
 
+/** The parts of PostCSS's node API the per-file config plugin uses. */
+type PostcssNode = { source?: { input?: { file?: string } } };
+type PostcssContainer = { nodes: PostcssNode[]; append(nodes: PostcssNode[]): unknown };
+
 /** The parts of PostCSS's plugin API the per-file config plugin uses. */
 type PostcssHelpers = {
   result: { opts: { from?: string; to?: string }; messages: unknown[] };
-  postcss: (plugins: unknown[]) => {
-    process(root: unknown, options: Record<string, unknown>): PromiseLike<{ messages: unknown[] }>;
-  };
+  postcss: ((plugins: unknown[]) => {
+    process(
+      root: PostcssContainer,
+      options: Record<string, unknown>,
+    ): PromiseLike<{ messages: unknown[] }>;
+  }) & { root(): PostcssContainer };
 };
+
+/** A config picked for a stylesheet, with its loaded plugins. */
+type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
 
 /**
  * Pick each stylesheet's PostCSS config the way Turbopack does. Returns one
@@ -341,7 +377,10 @@ type PostcssHelpers = {
  *   the stylesheet directory's when the root has none;
  * - with `experimental.turbopackLocalPostcssConfig` (`LocalPathOrProjectPath`),
  *   the stylesheet directory's config first, then the project root's;
- * - for `node_modules` stylesheets (`ProjectPath`), the project root's only.
+ * - for foreign code (`ProjectPath`), the project root's only. Foreign code is
+ *   next-core's `foreign_code_context_condition`: stylesheets in `node_modules`,
+ *   except packages in `transpilePackages` (with Next.js's default transpiled
+ *   packages), which count as app code.
  *
  * When the project has a root config and the flag is off, every stylesheet
  * uses that config, so Vite keeps loading it. Otherwise the returned plugin
@@ -350,6 +389,7 @@ type PostcssHelpers = {
 export function resolvePerFilePostcssConfig(
   projectRoot: string,
   localFirst: boolean,
+  transpiledPackages: readonly string[],
 ): { plugins: unknown[] } | undefined {
   const stopDir = toSlash(searchForWorkspaceRoot(projectRoot));
   // Search as widely as Vite does, so a config Vite would load is never dropped.
@@ -375,7 +415,7 @@ export function resolvePerFilePostcssConfig(
   };
 
   function* candidates(file: string): Generator<string | null> {
-    if (file.includes("/node_modules/")) {
+    if (isForeignNodeModule(file, transpiledPackages)) {
       yield projectConfig;
       return;
     }
@@ -384,26 +424,82 @@ export function resolvePerFilePostcssConfig(
     if (!localFirst) yield findPostcssConfig(path.dirname(file), stopDir);
   }
 
+  async function select(file: string): Promise<PostcssConfigSelection | null> {
+    for (const configPath of candidates(file)) {
+      if (!configPath) continue;
+      const plugins = await load(configPath);
+      // A config vinext can't read leaves the stylesheet to the next one.
+      if (plugins) return { configPath, plugins };
+    }
+    return null;
+  }
+
   return {
     plugins: [
       {
         postcssPlugin: "vinext:postcss-config",
-        async Once(root: unknown, { result, postcss }: PostcssHelpers) {
-          const file = result.opts.from?.replace(/[?#].*$/, "");
-          if (!file || !path.isAbsolute(file)) return;
-          for (const configPath of candidates(file)) {
-            if (!configPath) continue;
-            const plugins = await load(configPath);
-            // A config vinext can't read leaves the stylesheet to the next one.
-            if (!plugins) continue;
-            if (plugins.length === 0) return;
-            const { messages } = await postcss(plugins).process(root, {
-              from: result.opts.from,
+        async Once(root: PostcssContainer, { result, postcss }: PostcssHelpers) {
+          const from = result.opts.from;
+          const file = from?.replace(/[?#].*$/, "");
+          if (!from || !file || !path.isAbsolute(file)) return;
+
+          const selections = new Map<string, Promise<PostcssConfigSelection | null>>();
+          const selectFor = (nodeFile: string) => {
+            let selection = selections.get(nodeFile);
+            if (!selection) {
+              selection = select(nodeFile);
+              selections.set(nodeFile, selection);
+            }
+            return selection;
+          };
+          const transform = async (
+            container: PostcssContainer,
+            containerFrom: string,
+            selection: PostcssConfigSelection | null,
+          ) => {
+            if (!selection || selection.plugins.length === 0) return;
+            const { messages } = await postcss(selection.plugins).process(container, {
+              from: containerFrom,
               to: result.opts.to,
               map: false,
             });
             result.messages.push(...messages);
+          };
+
+          // Vite's postcss-import runs before this plugin and has already
+          // inlined each `@import`ed stylesheet into this root. Its nodes, and
+          // the @media, @supports and @layer wrappers postcss-import adds
+          // around them, keep their own file as `source.input.file`. Turbopack
+          // transforms each file with its own config, so split the root into
+          // runs of consecutive nodes whose files select the same config.
+          const runs: {
+            file: string;
+            selection: PostcssConfigSelection | null;
+            nodes: PostcssNode[];
+          }[] = [];
+          for (const node of root.nodes) {
+            const nodeFile = node.source?.input?.file ?? file;
+            const selection = await selectFor(nodeFile);
+            const last = runs[runs.length - 1];
+            if (last && last.selection?.configPath === selection?.configPath) {
+              last.nodes.push(node);
+            } else {
+              runs.push({ file: nodeFile, selection, nodes: [node] });
+            }
+          }
+
+          if (runs.length <= 1) {
+            await transform(root, from, runs[0] ? runs[0].selection : await selectFor(file));
             return;
+          }
+          const parts = runs.map((run) => {
+            const part = postcss.root();
+            part.append(run.nodes);
+            return { run, part };
+          });
+          for (const { run, part } of parts) {
+            await transform(part, run.file === file ? from : run.file, run.selection);
+            root.append([...part.nodes]);
           }
         },
       },
