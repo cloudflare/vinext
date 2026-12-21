@@ -12,6 +12,11 @@ const STYLESHEET_PATH_RE = /\.(?:css|scss|sass)$/;
 // against the whole id, like Vite's own CSS plugins test SPECIAL_QUERY_RE and
 // inlineRE: an id they skip (even `global&raw.css`) is never compiled as CSS.
 const NON_STYLESHEET_QUERY_RE = /[?&](?:raw|url|worker|sharedworker|inline)\b/;
+// Vite's build-only CSS query (its transformOnlyRE): a build loads a `?url`
+// stylesheet's own import with it, and vite:css-post leaves its styles out of
+// every chunk, so it emits no stylesheet. The dev server ignores the query and
+// injects the stylesheet, so dev still checks it.
+const BUILD_TRANSFORM_ONLY_QUERY_RE = /[?&]transform-only\b/;
 const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/;
 // Every stylesheet language Vite compiles (its CSS_LANGS_RE).
 const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
@@ -223,6 +228,7 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         const root = this.environment.config.root;
         for (const id of this.getModuleIds()) {
           if (!STYLESHEET_PATH_RE.test(stripQuery(id))) continue;
+          if (BUILD_TRANSFORM_ONLY_QUERY_RE.test(id)) continue;
           const info = this.getModuleInfo(id);
           if (!info) continue;
           for (const importer of [...info.importers, ...info.dynamicImporters]) {

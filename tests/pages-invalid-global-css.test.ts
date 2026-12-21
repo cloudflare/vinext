@@ -153,7 +153,7 @@ describe("Invalid Global CSS imported from a custom-extension page", () => {
 });
 
 describe("Pages Router global CSS imports that Next.js accepts", () => {
-  it("builds global CSS from pages/_app, from node_modules, @imported by a CSS Module, and ?inline", async () => {
+  it("builds global CSS from pages/_app, from node_modules, @imported by a CSS Module, ?inline and ?transform-only", async () => {
     // Built in place: the fixture's own node_modules holds the stylesheet
     // package, and output and caches go to a temporary directory.
     const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-valid-global-css-"));
