@@ -1001,6 +1001,26 @@ function commonjsTransformFilter(
   return undefined;
 }
 
+/**
+ * Whether `file` (slash-normalized, without a query) sits in a `node_modules`
+ * directory without belonging to a package there, like Next.js's module-ids
+ * fixture's `node_modules/external-module-with-long-name.js`. Node's package
+ * scope lookup stops at a `node_modules` directory, so such a file is
+ * CommonJS, and no dependency pre-bundle covers it: the browser would get its
+ * `module.exports` as is.
+ */
+function isLooseNodeModulesFile(file: string): boolean {
+  if (!file.includes("/node_modules/")) return false;
+  let directory = path.dirname(file);
+  while (path.basename(directory) !== "node_modules") {
+    if (fs.existsSync(path.join(directory, "package.json"))) return false;
+    const parent = path.dirname(directory);
+    if (parent === directory) return false;
+    directory = parent;
+  }
+  return true;
+}
+
 // Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's
 // module record omits those, but they still load `x`.
 const EMPTY_EXPORT_PRESCAN = new RegExp(
@@ -3188,6 +3208,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // that vite-plugin-commonjs requires to initialize its resolver.
   let transformProjectLocalCommonJs = false;
   let transformBundledCommonJsDependencies = false;
+  let looseNodeModulesFileId: string | undefined;
   const commonJsPlugin = commonjs({
     filter(id: string) {
       // vite-plugin-commonjs's optimizeDeps pre-bundle plugin calls this filter
@@ -3195,6 +3216,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // runtime there too: its inlined dependencies (dist/deps) are already ESM,
       // and a second export facade breaks the whole dependency scan.
       if (isPathInside(__dirname, toSlash(stripViteModuleQuery(id)))) return false;
+      if (id === looseNodeModulesFileId) return true;
       return commonjsTransformFilter(
         id,
         transformProjectLocalCommonJs,
@@ -3283,18 +3305,27 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.
-      const userCondition = commonjsTransformFilter(
-        id,
-        projectLocal && isDev,
-        bundledDependency,
-        importMetaUrlCapability.isBundledCommonJsDependencyId,
-      );
+      // The browser gets a loose node_modules file as it is in dev, so convert
+      // it as a project file. Builds leave it to Rolldown's CommonJS interop,
+      // and the dev module runner converts it for server environments.
+      const looseNodeModulesFile =
+        isDev && !isServer && !bundledDependency && isLooseNodeModulesFile(normalizedId);
+      const userCondition =
+        looseNodeModulesFile ||
+        commonjsTransformFilter(
+          id,
+          projectLocal && isDev,
+          bundledDependency,
+          importMetaUrlCapability.isBundledCommonJsDependencyId,
+        );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
       const previousProjectLocal = transformProjectLocalCommonJs;
       const previous = transformBundledCommonJsDependencies;
+      const previousLooseFileId = looseNodeModulesFileId;
       transformProjectLocalCommonJs = projectLocal && isDev;
       transformBundledCommonJsDependencies = bundledDependency;
+      looseNodeModulesFileId = looseNodeModulesFile ? id : undefined;
       let result: ReturnType<typeof commonJsTransform>;
       try {
         // Do not await here: the filter is consulted synchronously while this
@@ -3304,6 +3335,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       } finally {
         transformProjectLocalCommonJs = previousProjectLocal;
         transformBundledCommonJsDependencies = previous;
+        looseNodeModulesFileId = previousLooseFileId;
       }
       return Promise.resolve(result).then((transformed) => {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {

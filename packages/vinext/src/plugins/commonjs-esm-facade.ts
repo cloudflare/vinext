@@ -71,8 +71,6 @@ function findEsmCommonJsExportFacade(output: string): [number, number] | undefin
     : undefined;
 }
 
-// Only modules that assign `module.exports` itself can have keys to add.
-const MODULE_EXPORTS_ASSIGNMENT_RE = /\bmodule\s*\.\s*exports\s*=(?!=)/;
 // An export name the facade can declare a `const` for and export by name.
 const IDENTIFIER_NAME_RE = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u;
 // A named export the plugin already put in its facade.
@@ -92,23 +90,48 @@ function isModuleExports(node: ESTree.Node): boolean {
 }
 
 /**
+ * The object literal `expression` assigns to `module.exports`, directly or
+ * through a chain such as `exports = module.exports = { … }`, or `undefined`.
+ */
+function moduleExportsObjectLiteral(
+  expression: ESTree.Expression | null | undefined,
+): ESTree.ObjectExpression | undefined {
+  let assignsModuleExports = false;
+  let value = expression;
+  while (value?.type === "AssignmentExpression" && value.operator === "=") {
+    if (isModuleExports(value.left)) assignsModuleExports = true;
+    value = value.right;
+  }
+  return assignsModuleExports && value?.type === "ObjectExpression" ? value : undefined;
+}
+
+/**
  * The keys of the object literals a module assigns to `module.exports` in a
  * top-level statement (`module.exports = { foo, bar: 1 }`, also through a
- * chain such as `exports = module.exports = { … }`).
+ * chain such as `exports = module.exports = { … }` or in a declaration such as
+ * `const api = module.exports = { … }`).
+ *
+ * Accessors are left out: the facade reads each key once the module has run,
+ * and calling a getter there would run code the module never runs itself.
  */
 function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
   const keys = new Set<string>();
+  const literals: ESTree.ObjectExpression[] = [];
   for (const statement of program.body) {
-    if (statement.type !== "ExpressionStatement") continue;
-    let assignsModuleExports = false;
-    let value: ESTree.Node = statement.expression;
-    while (value.type === "AssignmentExpression" && value.operator === "=") {
-      if (isModuleExports(value.left)) assignsModuleExports = true;
-      value = value.right;
+    const candidates =
+      statement.type === "ExpressionStatement"
+        ? [statement.expression]
+        : statement.type === "VariableDeclaration"
+          ? statement.declarations.map((declarator) => declarator.init)
+          : [];
+    for (const candidate of candidates) {
+      const literal = moduleExportsObjectLiteral(candidate);
+      if (literal) literals.push(literal);
     }
-    if (!assignsModuleExports || value.type !== "ObjectExpression") continue;
-    for (const property of value.properties) {
-      if (property.type !== "Property") continue;
+  }
+  for (const literal of literals) {
+    for (const property of literal.properties) {
+      if (property.type !== "Property" || property.kind !== "init") continue;
       const key = property.computed
         ? staticStringValue(property.key)
         : property.key.type === "Identifier"
@@ -118,6 +141,17 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
     }
   }
   return keys;
+}
+
+// A `\uXXXX` or `\u{X…}` escape, which can spell an identifier.
+const UNICODE_ESCAPE_RE = /\\u(?:\{([\da-f]+)\}|([\da-f]{4}))/gi;
+
+/** `source` with its unicode escapes decoded, for a textual identifier search. */
+function decodeUnicodeEscapes(source: string): string {
+  return source.replace(UNICODE_ESCAPE_RE, (escape, braced?: string, fixed?: string) => {
+    const codePoint = Number.parseInt(braced ?? fixed ?? "", 16);
+    return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : escape;
+  });
 }
 
 /**
@@ -133,8 +167,11 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
  * and Turbopack) read any named import of a CommonJS module from its
  * `module.exports`. Every key of the literal becomes an export that reads
  * `module.exports` once the module has run, as the plugin's own exports do.
- * A key that isn't an identifier name, a spread, or a value assigned any other
- * way is left as before.
+ * A key that isn't an identifier name, an accessor, a spread, or a value
+ * assigned any other way is left as before, and so is `then`: the module
+ * runner resolves every namespace through a promise, so a `then` export would
+ * make the import resolve to whatever `then` gives (as in
+ * `commonjs-module-runner.ts`).
  *
  * The additions go at the end of the facade, after the module's code, so the
  * plugin's source map stays valid.
@@ -144,7 +181,6 @@ export function addModuleExportsObjectKeys(
   output: string,
   id: string,
 ): string | undefined {
-  if (!MODULE_EXPORTS_ASSIGNMENT_RE.test(source)) return undefined;
   const start = output.lastIndexOf(EXPORT_FACADE_START);
   if (start === -1) return undefined;
   const end = output.indexOf(EXPORT_FACADE_END, start);
@@ -162,13 +198,15 @@ export function addModuleExportsObjectKeys(
     Array.from(output.slice(start, end).matchAll(FACADE_MEMBER_RE), (match) => match[1]),
   );
   const names = [...moduleExportsObjectKeys(program)].filter(
-    (name) => !exported.has(name) && IDENTIFIER_NAME_RE.test(name),
+    (name) => name !== "then" && !exported.has(name) && IDENTIFIER_NAME_RE.test(name),
   );
   if (names.length === 0) return undefined;
 
-  // Extended until no identifier in the source can shadow it.
+  // Extended until no identifier in the source, however it is spelled, can
+  // shadow it.
+  const decodedSource = decodeUnicodeEscapes(source);
   let prefix = OBJECT_KEY_BINDING;
-  while (source.includes(prefix)) prefix += "$";
+  while (decodedSource.includes(prefix)) prefix += "$";
   const declarations = names.map(
     (name) =>
       `const ${prefix}${name}__ = (module.exports == null ? {} : module.exports)[${JSON.stringify(name)}];`,

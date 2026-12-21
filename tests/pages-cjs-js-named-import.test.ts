@@ -8,6 +8,8 @@
  * (webpack and Turbopack) gives the named imports their values. `vinext init`
  * then adds "type": "module" without renaming them (the `after-init` app).
  * Both apps run in place, so the fixture's own node_modules file is there.
+ * The client checks stand in for a browser, which the integration project
+ * doesn't have: a browser fails to hydrate on a module without the export.
  */
 import fs from "node:fs";
 import type { Server } from "node:http";
@@ -49,11 +51,17 @@ describe.each([
       expect(res.status).toBe(200);
       expectNamedImports(html);
 
-      // The browser gets the project file as ESM with the named export.
+      // The browser gets both files as ESM with their named exports, so the
+      // page hydrates. No dependency pre-bundle covers the node_modules file.
       const client = await server.environments.client.transformRequest(
         path.join(fixtureDir, "module-with-long-name.js"),
       );
       expect(client?.code).toMatch(/\bas foo\b/);
+      const nodeModulesClient = await server.environments.client.transformRequest(
+        path.join(fixtureDir, "node_modules/external-module-with-long-name.js"),
+      );
+      expect(nodeModulesClient?.code).toMatch(/\bas bar\b/);
+      expect(nodeModulesClient?.code).toMatch(/\bvar module = \{ exports: \{\} \}/);
     } finally {
       await server.close();
     }

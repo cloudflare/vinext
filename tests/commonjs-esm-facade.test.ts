@@ -164,7 +164,6 @@ describe("addModuleExportsObjectKeys", () => {
       `  "quoted": 1,`,
       `  ["computed"]: 2,`,
       `  method() { return "method"; },`,
-      `  get getter() { return "getter"; },`,
       `};`,
     ].join("\n");
     const { output, added } = await transformAndAdd(source);
@@ -177,8 +176,47 @@ describe("addModuleExportsObjectKeys", () => {
     expect(values.quoted).toBe(1);
     expect(values.computed).toBe(2);
     expect((values.method as () => string)()).toBe("method");
-    expect(values.getter).toBe("getter");
     expect(values.default).toEqual(expect.objectContaining({ foo: "foo" }));
+  });
+
+  it("reads keys of an object literal assigned in a declaration", async () => {
+    const { added } = await transformAndAdd(`const api = module.exports = { foo: 1 };`);
+
+    expect(added).toBeDefined();
+    expect((await exportedValues(added!)).foo).toBe(1);
+  });
+
+  it("reads keys when module.exports is spelled with comments", async () => {
+    const { added } = await transformAndAdd(`module /* c */ . exports = { foo: 1 };`);
+
+    expect(added).toBeDefined();
+    expect((await exportedValues(added!)).foo).toBe(1);
+  });
+
+  it("leaves accessors alone, so the module runs no getter while it initializes", async () => {
+    const source = [
+      `module.exports = {`,
+      `  foo: 1,`,
+      `  get unused() { throw new Error("unused"); },`,
+      `  set written(value) {},`,
+      `};`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeDefined();
+    expect(added).not.toMatch(/ as (?:unused|written)\b/);
+    // Evaluating the module doesn't call the getter.
+    expect((await exportedValues(added!)).foo).toBe(1);
+  });
+
+  it("doesn't export then, which would make the namespace thenable", async () => {
+    // A `then` that isn't a function: the test runner's own interop would
+    // resolve the import through a callable one on the default export.
+    const { added } = await transformAndAdd(`module.exports = { foo: 1, then: 2 };`);
+
+    expect(added).toBeDefined();
+    expect(added).not.toMatch(/ as then\b/);
+    expect((await exportedValues(added!)).foo).toBe(1);
   });
 
   it("reads keys through an assignment chain and keeps the plugin's own exports once", async () => {
@@ -208,6 +246,13 @@ describe("addModuleExportsObjectKeys", () => {
 
   it("doesn't let a source identifier shadow the generated bindings", async () => {
     const source = `const __vinext_cjs_export_foo__ = "local";\nmodule.exports = { foo: "exported" };`;
+    const { added } = await transformAndAdd(source);
+
+    expect((await exportedValues(added!)).foo).toBe("exported");
+  });
+
+  it("doesn't let an escaped identifier spelling shadow the generated bindings", async () => {
+    const source = `const \\u005f_vinext_cjs_export_foo__ = "local";\nmodule.exports = { foo: "exported" };`;
     const { added } = await transformAndAdd(source);
 
     expect((await exportedValues(added!)).foo).toBe("exported");
