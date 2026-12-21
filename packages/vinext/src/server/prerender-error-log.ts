@@ -3,6 +3,8 @@
  * Users and Next.js's own tests search build logs for these exact lines.
  */
 
+import { removeTrailingSlash } from "../utils/base-path.js";
+
 // Export diagnostics can include both a page template and a concrete path.
 // Leave room for nested routes while bounding the escaped text in each label.
 const MAX_LOGGED_EXPORT_PATH_LENGTH = 1024;
@@ -40,12 +42,16 @@ function formatLoggedExportPath(path: string): string {
  * Log a page whose prerender failed: Next.js's prerender-error line for the
  * concrete path, then the error itself.
  *
+ * `requestPath` is the pathname the prerender requested. With `trailingSlash`
+ * that ends in a slash, which Next.js adds only to the request URL: it logs
+ * the export path (`/page`, not `/page/`).
+ *
  * Ported from Next.js: packages/next/src/export/worker.ts (exportPage)
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
  */
-export function logPrerenderPageError(path: string, error: unknown): void {
+export function logPrerenderPageError(requestPath: string, error: unknown): void {
   console.error(
-    `Error occurred prerendering page "${formatLoggedExportPath(path)}". Read more: https://nextjs.org/docs/messages/prerender-error`,
+    `Error occurred prerendering page "${formatLoggedExportPath(removeTrailingSlash(requestPath))}". Read more: https://nextjs.org/docs/messages/prerender-error`,
   );
   console.error(error);
 }
@@ -60,4 +66,46 @@ export function logPrerenderPageError(path: string, error: unknown): void {
 export function logCollectPageDataError(page: string, error: unknown): void {
   console.error(error);
   console.error(`Failed to collect page data for ${page}`);
+}
+
+/**
+ * The 500 body a prerender discovery endpoint sends when a user's
+ * generateStaticParams / getStaticPaths throws: the error as text, its stack,
+ * which the build prints as `next build` does, and, when the endpoint knows
+ * it, the page whose data failed (`/blog/[slug]`).
+ */
+export type PrerenderEndpointErrorBody = {
+  error: string;
+  stack?: string;
+  page?: string;
+};
+
+export function prerenderEndpointErrorBody(
+  error: unknown,
+  page?: string,
+): PrerenderEndpointErrorBody {
+  const stack =
+    typeof error === "object" && error !== null ? Reflect.get(error, "stack") : undefined;
+  return {
+    error: String(error),
+    ...(typeof stack === "string" && stack.length > 0 ? { stack } : {}),
+    ...(page ? { page } : {}),
+  };
+}
+
+/**
+ * A route's generator threw while the prerender listed metadata routes.
+ * `page` is the page Next.js names in `Failed to collect page data for
+ * <page>` (`/icon/[slug]`); `error` is what the generator threw.
+ */
+export class PrerenderPageDataError extends Error {
+  readonly page: string;
+  readonly error: unknown;
+
+  constructor(page: string, error: unknown) {
+    super(`Failed to collect page data for ${page}`, { cause: error });
+    this.name = "PrerenderPageDataError";
+    this.page = page;
+    this.error = error;
+  }
 }

@@ -138,8 +138,21 @@ export function createRscOnErrorHandler(
     loggedErrors.add(error);
     return false;
   };
+  // Prerender uses production bundles, but failures must reach the build
+  // terminal even when speculative rendering skips the route. Instrumentation
+  // alone is a no-op without a user hook. A digest may come from sanitization
+  // or user code, so deduplicate by the original error, not digest presence.
+  // Worded as `next build` reports a failed page (export/worker.ts), which
+  // logs any thrown value, a string or `null` too, as an Error.
+  const logPrerenderError = (reportableError: unknown, properError: Error): void => {
+    if (loggedPrerenderErrors?.has(reportableError)) return;
+    (loggedPrerenderErrors ??= new Set()).add(reportableError);
+    const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
+    logPrerenderPageError(route, properError);
+  };
   return (error) => {
     const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
+    const isPrerender = process.env.VINEXT_PRERENDER === "1";
     const reportableError =
       error && typeof error === "object" && ORIGINAL_SERVER_ERROR in error
         ? Reflect.get(error, ORIGINAL_SERVER_ERROR)
@@ -148,6 +161,7 @@ export function createRscOnErrorHandler(
     // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
     // A thrown string is only hashed: not reported and not logged.
     if (typeof reportableError === "string") {
+      if (isPrerender) logPrerenderError(reportableError, getProperError(reportableError));
       return hasDigest(error) ? String(error.digest) : errorDigest(reportableError);
     }
 
@@ -221,17 +235,8 @@ export function createRscOnErrorHandler(
       options.reportRequestError(properError, options.requestInfo, options.errorContext);
     }
 
-    // Prerender uses production bundles, but failures must reach the build
-    // terminal even when speculative rendering skips the route. Instrumentation
-    // alone is a no-op without a user hook. A digest may come from sanitization
-    // or user code, so deduplicate by the original error, not digest presence.
-    // Worded as `next build` reports a failed page (export/worker.ts).
-    if (process.env.VINEXT_PRERENDER === "1" && error) {
-      if (!loggedPrerenderErrors?.has(reportableError)) {
-        (loggedPrerenderErrors ??= new Set()).add(reportableError);
-        const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
-        logPrerenderPageError(route, reportableError);
-      }
+    if (isPrerender) {
+      logPrerenderError(reportableError, properError);
     } else if (
       // A sanitized error was reported where it was sanitized.
       !(reportableError !== error && thrownHasDigest) &&

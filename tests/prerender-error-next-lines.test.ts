@@ -20,65 +20,106 @@ import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
-const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-prerender-error-output");
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
+const PRERENDER_ERROR = "Read more: https://nextjs.org/docs/messages/prerender-error";
 
 /** Each line appears in `output`, the next after the one before it. */
-function expectLinesInOrder(output: string, lines: string[]): void {
+function expectLinesInOrder(output: string, lines: Array<string | RegExp>): void {
   let from = 0;
   for (const line of lines) {
-    const index = output.indexOf(line, from);
-    expect(index, `${JSON.stringify(line)} after offset ${from}`).toBeGreaterThanOrEqual(0);
-    from = index + line.length;
+    const rest = output.slice(from);
+    const match =
+      typeof line === "string" ? { index: rest.indexOf(line), 0: line } : line.exec(rest);
+    const index = match?.index ?? -1;
+    expect(index, `${String(line)} after offset ${from}`).toBeGreaterThanOrEqual(0);
+    from += index + (match?.[0].length ?? 0);
   }
 }
 
-it("prints Next.js's prerender-error and page-data lines when the build fails", async () => {
+/**
+ * Run `vinext build` on a copy of `fixture` and return its output. The build
+ * must fail as `next build` does, exiting with a nonzero code on its own: a
+ * timeout, a signal or a full output buffer is not a failed build.
+ */
+async function buildFailingFixture(fixture: string): Promise<string> {
   const root = await createIsolatedFixture(
-    FIXTURE_DIR,
-    "vinext-prerender-error-output-",
+    path.resolve(import.meta.dirname, "fixtures", fixture),
+    `vinext-${fixture}-`,
     undefined,
     NODE_MODULES_DIR,
   );
-  let output = "";
-  let failed = false;
   try {
-    try {
-      const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, "build"], {
-        cwd: root,
-        env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
-        timeout: 90_000,
-        maxBuffer: 8 * 1024 * 1024,
-      });
-      output = stdout + stderr;
-    } catch (error) {
-      failed = true;
-      const e = error as { stdout?: string; stderr?: string };
-      output = (e.stdout ?? "") + (e.stderr ?? "");
-    }
-    // App Router: the page's prerender-error line, then the thrown error.
-    expectLinesInOrder(output, [
-      'Error occurred prerendering page "/page-throws". Read more: https://nextjs.org/docs/messages/prerender-error',
-      "Error: boom from page render",
-    ]);
-    // App Router: the thrown error, then the page (not the `:param` pattern).
-    expectLinesInOrder(output, [
-      "boom from generateStaticParams",
-      "Failed to collect page data for /callback/[myParam]",
-    ]);
-    // Pages Router: the same two lines.
-    expectLinesInOrder(output, [
-      'Error occurred prerendering page "/pages-throws". Read more: https://nextjs.org/docs/messages/prerender-error',
-      "Error: boom from pages render",
-    ]);
-    expectLinesInOrder(output, [
-      "boom from getStaticPaths",
-      "Failed to collect page data for /paths/[slug]",
-    ]);
-    expect(output).not.toContain("[vinext] Error prerendering route");
-    // The build fails, as `next build` does.
-    expect(failed).toBe(true);
+    await execFileAsync(process.execPath, [CLI_PATH, "build"], {
+      cwd: root,
+      env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
+      timeout: 90_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  } catch (error) {
+    const e = error as {
+      code?: unknown;
+      killed?: boolean;
+      signal?: NodeJS.Signals | null;
+      stdout?: string;
+      stderr?: string;
+    };
+    const output = (e.stdout ?? "") + (e.stderr ?? "");
+    expect(
+      { code: e.code, killed: e.killed, signal: e.signal },
+      `the build exits with a nonzero code\n${output}`,
+    ).toEqual({ code: expect.any(Number), killed: false, signal: null });
+    expect(e.code).not.toBe(0);
+    return output;
   } finally {
     removeIsolatedFixtureSync(root);
   }
+  throw new Error(`vinext build of ${fixture} succeeded; it should fail`);
+}
+
+// The user's error with its stack: a frame line follows its message.
+const STACK_FRAME = /\n\s+at /;
+
+it("prints Next.js's prerender-error and page-data lines when the build fails", async () => {
+  const output = await buildFailingFixture("app-prerender-error-output");
+  // App Router: the page's prerender-error line, then the thrown error. With
+  // trailingSlash the path is still the export path, `/page-throws`.
+  expectLinesInOrder(output, [
+    `Error occurred prerendering page "/page-throws". ${PRERENDER_ERROR}`,
+    "Error: boom from page render",
+    STACK_FRAME,
+  ]);
+  // A thrown string is logged as an Error too.
+  expectLinesInOrder(output, [
+    `Error occurred prerendering page "/page-throws-string". ${PRERENDER_ERROR}`,
+    "Error: boom string from page render",
+  ]);
+  // App Router: the thrown error with its stack, then the page (not the
+  // `:param` pattern).
+  expectLinesInOrder(output, [
+    "Error: boom from generateStaticParams",
+    STACK_FRAME,
+    "Failed to collect page data for /callback/[myParam]",
+  ]);
+  // Pages Router: the same two lines.
+  expectLinesInOrder(output, [
+    `Error occurred prerendering page "/pages-throws". ${PRERENDER_ERROR}`,
+    "Error: boom from pages render",
+    STACK_FRAME,
+  ]);
+  expectLinesInOrder(output, [
+    "Error: boom from getStaticPaths",
+    STACK_FRAME,
+    "Failed to collect page data for /paths/[slug]",
+  ]);
+  expect(output).not.toContain('prerendering page "/page-throws/"');
+  expect(output).not.toContain("[vinext] Error prerendering route");
+}, 120_000);
+
+it("prints Next.js's page-data line when a metadata route's generateStaticParams throws", async () => {
+  const output = await buildFailingFixture("app-prerender-metadata-error-output");
+  expectLinesInOrder(output, [
+    "Error: boom from metadata generateStaticParams",
+    STACK_FRAME,
+    "Failed to collect page data for /[slug]/icon",
+  ]);
 }, 120_000);

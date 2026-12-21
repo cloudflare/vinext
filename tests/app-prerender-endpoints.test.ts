@@ -119,6 +119,7 @@ describe("App prerender endpoint helpers", () => {
     expect(response?.status).toBe(500);
     await expect(response?.json()).resolves.toEqual({
       error: "Error: generateStaticParams must return an array of objects",
+      stack: expect.stringContaining("Error: generateStaticParams must return an array of objects"),
     });
   });
 
@@ -156,6 +157,7 @@ describe("App prerender endpoint helpers", () => {
       error: expect.stringContaining(
         "Route /[lang]/[locale]/other/[slug] used `import('next/root-params').lang()` inside `generateStaticParams`",
       ),
+      stack: expect.any(String),
     });
   });
 
@@ -703,6 +705,10 @@ describe("App prerender endpoint helpers", () => {
     expect(missingPatternResponse?.headers.get("cache-control")).toBe("no-store");
     await expect(missingPatternResponse?.text()).resolves.toBe("missing pattern");
     expect(thrownResponse?.status).toBe(500);
-    await expect(thrownResponse?.json()).resolves.toEqual({ error: "Error: boom" });
+    // The stack goes along, so the build prints it as `next build` does.
+    await expect(thrownResponse?.json()).resolves.toEqual({
+      error: "Error: boom",
+      stack: expect.stringMatching(/^Error: boom\n\s+at /),
+    });
   });
 });

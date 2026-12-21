@@ -61,7 +61,8 @@ import {
 } from "./cache-control.js";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import { buildPageCacheTags } from "./implicit-tags.js";
-import { interceptionMarkerPatternParam } from "../routing/route-pattern.js";
+import { interceptionMarkerPatternParam, patternToNextRoute } from "../routing/route-pattern.js";
+import { PrerenderPageDataError } from "./prerender-error-log.js";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { VINEXT_METADATA_ROUTE_CACHE_HEADER } from "./headers.js";
 import {
@@ -351,7 +352,21 @@ export async function getPrerenderableMetadataRoutePaths(
 
   for (const route of metadataRoutes) {
     if (!route.isDynamic) continue;
-    const generated = await getGeneratedMetadataRoutePaths(route, { enumerateDynamicPaths: true });
+    let generated: GeneratedMetadataRoutePaths | null;
+    try {
+      generated = await getGeneratedMetadataRoutePaths(route, { enumerateDynamicPaths: true });
+    } catch (error) {
+      // Name the page whose data failed, as `next build` reports it
+      // (build/utils.ts isPageStatic).
+      const functions = getMetadataRouteFunctions(route);
+      const generatesIds = Boolean(
+        (route.type === "sitemap" && functions.generateSitemaps) || functions.generateImageMetadata,
+      );
+      throw new PrerenderPageDataError(
+        patternToNextRoute(metadataRouteGeneratorPattern(route, generatesIds)),
+        error,
+      );
+    }
     if (!generated) continue;
     const base = {
       routePattern: metadataRouteCacheabilityPattern(route),
@@ -377,20 +392,27 @@ function runMetadataRouteGenerator<T>(
   fn: () => Promise<T>,
   generatesIds = false,
 ): Promise<T> {
-  const pattern = metadataRouteCacheabilityPattern(route);
   return runStaticParamsGeneration(
     route.module ?? {},
-    pattern,
+    metadataRouteCacheabilityPattern(route),
     route.routeSegments ?? [],
     fn,
-    // Next.js serves a route whose generateSitemaps or generateImageMetadata
-    // makes ids as a route handler below the metadata route's page, which its
-    // errors name: /sitemap.xml as /sitemap/[__metadata_id__]
-    // (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
-    generatesIds
-      ? `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`
-      : pattern,
+    metadataRouteGeneratorPattern(route, generatesIds),
   );
+}
+
+/**
+ * The route a metadata route's generators run as. Next.js serves a route whose
+ * generateSitemaps or generateImageMetadata makes ids as a route handler below
+ * the metadata route's page, which its errors name: /sitemap.xml as
+ * /sitemap/[__metadata_id__]
+ * (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
+ */
+function metadataRouteGeneratorPattern(route: MetadataRuntimeRoute, generatesIds: boolean): string {
+  const pattern = metadataRouteCacheabilityPattern(route);
+  return generatesIds
+    ? `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`
+    : pattern;
 }
 
 /**

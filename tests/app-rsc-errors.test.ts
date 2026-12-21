@@ -403,6 +403,42 @@ describe("app RSC error primitives", () => {
     },
   );
 
+  // Next.js's export worker logs any thrown value, which its RSC error handler
+  // turned into an Error (getProperError), and the export path without the
+  // slash `trailingSlash` adds to the request URL.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+  it.each([
+    ["a string", "boom", "boom"],
+    ["null", null, "null"],
+    ["undefined", undefined, "undefined"],
+    ["zero", 0, "0"],
+  ])("logs a thrown %s as an Error during production prerender", (_kind, thrown, message) => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const onError = createRscOnErrorHandler({
+        errorContext: renderErrorContext("/posts/[slug]"),
+        nodeEnv: "production",
+        reportRequestError() {},
+        requestInfo: { path: "/posts/intro/", method: "GET", headers: {} },
+      });
+
+      onError(thrown);
+      onError(thrown);
+
+      expect(consoleError).toHaveBeenCalledTimes(2);
+      expect(consoleError.mock.calls[0]).toEqual([
+        'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+      ]);
+      const logged = consoleError.mock.calls[1]?.[0];
+      expect(logged).toBeInstanceOf(Error);
+      expect((logged as Error).message).toBe(message);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("keeps navigation, dynamic bailouts and aborts quiet during prerender", () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});

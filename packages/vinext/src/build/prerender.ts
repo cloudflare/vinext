@@ -139,7 +139,15 @@ async function startOptionalPrerenderServerPool(
 // endpoint as a 500. Distinct from transport/`fetch` failures (a crashed prod
 // server, connection reset) so only genuine user-function errors are marked
 // fatal to the build. Refs cloudflare/vinext#1982
-class PrerenderUserFunctionError extends Error {}
+class PrerenderUserFunctionError extends Error {
+  /** The user's error as the build prints it: its stack, or else its text. */
+  readonly userError: string;
+
+  constructor(endpointError: PrerenderEndpointError) {
+    super(endpointError.message);
+    this.userError = endpointError.stack ?? endpointError.message;
+  }
+}
 
 // A generateStaticParams/getStaticPaths result that breaks the route's param
 // contract (a non-string single segment, a non-array catch-all, a dot
@@ -147,24 +155,33 @@ class PrerenderUserFunctionError extends Error {}
 // which fails `next build` in every mode, so prerenderApp marks it fatal too.
 class InvalidStaticParamsError extends Error {}
 
+type PrerenderEndpointError = { message: string; stack?: string; page?: string };
+
 // The prerender static-params / static-paths endpoints return the real error
-// thrown by a user's generateStaticParams/getStaticPaths as `{ error }` in a 500
-// body (app-prerender-endpoints.ts). Extract that message. For our JSON envelope
-// with a missing/empty/non-string `error`, return a generic message rather than
+// thrown by a user's generateStaticParams/getStaticPaths as `{ error, stack }`
+// in a 500 body (prerenderEndpointErrorBody), and the metadata routes endpoint
+// adds the failing `page`. Extract them. For our JSON envelope with a
+// missing/empty/non-string `error`, return a generic message rather than
 // echoing the raw `{"error":""}` back; for a non-JSON body, use the raw text.
 // Refs cloudflare/vinext#1982
-function parsePrerenderEndpointError(text: string): string {
+function parsePrerenderEndpointError(text: string): PrerenderEndpointError {
   try {
     const parsed: unknown = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && "error" in parsed) {
-      return typeof parsed.error === "string" && parsed.error.length > 0
-        ? parsed.error
-        : "Unknown prerender endpoint error";
+    if (isUnknownRecord(parsed) && "error" in parsed) {
+      const { error, stack, page } = parsed;
+      return {
+        message:
+          typeof error === "string" && error.length > 0
+            ? error
+            : "Unknown prerender endpoint error",
+        ...(typeof stack === "string" && stack.length > 0 ? { stack } : {}),
+        ...(typeof page === "string" && page.length > 0 ? { page } : {}),
+      };
     }
   } catch {
     // Non-JSON body — fall through to the raw text.
   }
-  return text || "Unknown prerender endpoint error";
+  return { message: text || "Unknown prerender endpoint error" };
 }
 
 // ─── Public Types ─────────────────────────────────────────────────────────────
@@ -710,11 +727,11 @@ function getDynamicPatternParams(pattern: string): DynamicPatternParam[] {
  * <page>` with the page path (`/blog/[slug]`), not the route pattern.
  */
 function logStaticPathsError(pattern: string, error: unknown): void {
-  // The endpoint sends the user's error as `String(error)`, so print that text
-  // rather than this process's wrapper and its internal stack.
+  // Print the user's error as the endpoint sent it, with its stack, rather
+  // than this process's wrapper and its internal stack.
   logCollectPageDataError(
     patternToNextPage(pattern),
-    error instanceof PrerenderUserFunctionError ? error.message : String(error),
+    error instanceof PrerenderUserFunctionError ? error.userError : error,
   );
 }
 
@@ -1974,8 +1991,14 @@ export async function prerenderApp({
       });
       const text = await response.text();
       if (!response.ok) {
+        const endpointError = parsePrerenderEndpointError(text);
+        // A metadata route's generator threw: report its page as `next build`
+        // does, before the build fails.
+        if (endpointError.page) {
+          logCollectPageDataError(endpointError.page, endpointError.stack ?? endpointError.message);
+        }
         throw new Error(
-          `[vinext] Failed to enumerate prerenderable metadata routes: ${parsePrerenderEndpointError(text)}`,
+          `[vinext] Failed to enumerate prerenderable metadata routes: ${endpointError.message}`,
         );
       }
       const metadataEntries = JSON.parse(text) as unknown;

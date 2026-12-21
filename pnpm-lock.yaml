@@ -1587,6 +1587,8 @@ importers:
 
   tests/fixtures/app-prerender-error-output: {}
 
+  tests/fixtures/app-prerender-metadata-error-output: {}
+
   tests/fixtures/app-proxy-headers-live-view: {}
 
   tests/fixtures/app-public-basepath: {}
