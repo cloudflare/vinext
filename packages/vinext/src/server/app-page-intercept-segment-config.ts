@@ -2,7 +2,8 @@ import type { FetchCacheMode } from "vinext/shims/fetch-cache";
 import {
   collectAppPageStaticGenerationRuntimes,
   collectAppPageStaticParamsWalkSegments,
-  collectNestedSlotSegmentModules,
+  collectNestedSlotLeafModules,
+  type NestedSlotSegmentModules,
   isAppPageStaticEligible,
   isEdgeRuntime,
   lastDynamicSegmentHasGenerateStaticParams,
@@ -27,7 +28,7 @@ type AppPageInterceptSegmentConfigSlot = {
   layout?: SegmentModule | null;
   layoutIndex?: number;
   name?: string;
-  nestedSlots?: Parameters<typeof collectNestedSlotSegmentModules>[0];
+  nestedSlots?: readonly NestedSlotSegmentModules[] | null;
   ownerTreePosition?: number | null;
   page?: SegmentModule | null;
   routeSegments?: readonly string[] | null;
@@ -156,9 +157,7 @@ export function resolveAppPageInterceptSegmentConfig(
             ? slot.layout
             : null,
         name: slot.name,
-        nestedSegments: rendersWholeInterceptingRoute
-          ? null
-          : collectNestedSlotSegmentModules(slot.nestedSlots),
+        nestedSlots: rendersWholeInterceptingRoute ? null : slot.nestedSlots,
         ownerTreePosition: slot.ownerTreePosition,
         page: slotPage ?? slot.default,
         routeSegments: slot.routeSegments,
@@ -175,7 +174,7 @@ export function resolveAppPageInterceptSegmentConfig(
       isDefault: true,
       layout: null,
       name: "children",
-      nestedSegments: null,
+      nestedSlots: null,
       ownerTreePosition: ownerPosition,
       page: (interceptOpts.interceptOwnerDefault as SegmentModule | null | undefined) ?? null,
       routeSegments: [],
@@ -289,7 +288,10 @@ export function resolveAppPageInterceptSegmentConfig(
     layouts: configLayouts,
     page,
     parallelBranches: retainedBranches,
-    parallelPages: retainedBranches.map((branch) => branch.page),
+    parallelPages: retainedBranches.flatMap((branch) => [
+      branch.page,
+      ...collectNestedSlotLeafModules(branch.nestedSlots),
+    ]),
   });
   // Next.js classifies the interception from that same tree.
   const defaultBranches = otherSlots.map((slot) => ({

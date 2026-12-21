@@ -1127,6 +1127,7 @@ import {
 } from ${JSON.stringify(appPageRequestPath)};
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
+  collectNestedSlotLeafModules as __collectNestedSlotLeafModules,
   collectNestedSlotSegmentModules as __collectNestedSlotSegmentModules,
   collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
@@ -1305,7 +1306,7 @@ function __resolveRouteSegmentConfigBranches(route) {
     configLayoutTreePositions: slot.configLayoutTreePositions,
     isDefault: !slot.page,
     name: slot.name,
-    nestedSegments: __collectNestedSlotSegmentModules(slot.nestedSlots),
+    nestedSlots: slot.nestedSlots,
     ownerTreePosition: slot.ownerTreePosition,
     page: slot.page ?? slot.default,
     routeSegments: slot.routeSegments,
@@ -1318,7 +1319,10 @@ function __resolveRouteSegmentConfig(route, segmentConfigBranches) {
     layoutTreePositions: route.layoutTreePositions,
     page: route.page,
     parallelBranches: segmentConfigBranches,
-    parallelPages: Object.values(route.slots ?? {}).map((slot) => slot.page ?? slot.default),
+    parallelPages: Object.values(route.slots ?? {}).flatMap((slot) => [
+      slot.page ?? slot.default,
+      ...__collectNestedSlotLeafModules(slot.nestedSlots),
+    ]),
     routeSegments: route.routeSegments,
   });
 }
