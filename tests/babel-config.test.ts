@@ -175,8 +175,7 @@ describe("project Babel config", () => {
       const ssr = server.environments.ssr;
       const target = toSlash(path.join(path.dirname(link), original));
       const retargeted = toSlash(path.join(path.dirname(link), retarget));
-      const routeFileError = (file: string) =>
-        new RegExp(`Can't read the exports of ${file.replace(/[.]/g, "\\.")}:`);
+      const routeFileError = (file: string) => `Can't read the exports of ${file}:`;
       await expect(ssr.transformRequest(`/${target}`)).rejects.toThrow(routeFileError(target));
       const reported = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`no watcher event for ${link}`)), 10_000);
