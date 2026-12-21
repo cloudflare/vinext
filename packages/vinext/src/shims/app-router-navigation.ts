@@ -604,6 +604,7 @@ function findPrefetchCacheEntryForNavigation(
     if (
       exactEntry &&
       exactEntry.cacheForNavigation !== false &&
+      exactEntry.prefetchKind !== "head" &&
       isPrefetchCacheEntryCompatibleWithMountedSlots(exactEntry, mountedSlotsHeader)
     ) {
       return { cacheKey: exactCacheKey, entry: exactEntry };
@@ -618,7 +619,7 @@ function findPrefetchCacheEntryForNavigation(
   if (normalizedTargets.size === 0) return null;
 
   for (const [cacheKey, entry] of cache) {
-    if (entry.cacheForNavigation === false) continue;
+    if (entry.cacheForNavigation === false || entry.prefetchKind === "head") continue;
 
     const source = AppElementsWire.decodeCacheKey(cacheKey);
     if (source.interceptionContext !== interceptionContext) continue;
@@ -972,6 +973,8 @@ export function promotePrefetchCacheEntryForNavigation(
   cacheKey: string,
   entry: PrefetchCacheEntry,
 ): void {
+  // A head holds no page, so it is never a navigation's payload.
+  if (entry.prefetchKind === "head") return;
   if (entry.dynamicStaleTime !== "learning-only") {
     entry.cacheForNavigation = true;
     return;

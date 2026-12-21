@@ -2202,6 +2202,57 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("never makes a head prefetch a navigation's payload on unstable_dynamicOnHover intent", async () => {
+    // The route has no loading boundary, so its head goes out on its own.
+    // Hover promotes the prefetches a navigation would consume: never the
+    // head, which holds no page.
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/products/1",
+      nodeEnv: "production",
+      props: { unstable_dynamicOnHover: true },
+    });
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const renderModeOf = (call: unknown[] | undefined) =>
+      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
+        VINEXT_RSC_RENDER_MODE_HEADER,
+      );
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 2);
+      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
+      const headEntry = () =>
+        Array.from(navigation.getPrefetchCache().values()).find(
+          (entry) => entry.prefetchKind === "head",
+        );
+      await Promise.all(
+        Array.from(navigation.getPrefetchCache().values()).map((entry) => entry.pending),
+      );
+      expect(headEntry()?.snapshot).toBeDefined();
+
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      // The full prefetch still goes out, as the head can't stand in for it.
+      await waitForFetchCalls(result.fetch, 3);
+      expect(renderModeOf(result.fetch.mock.calls[2])).toBeNull();
+      expect(headEntry()?.cacheForNavigation).toBe(false);
+      const { createRscRequestUrl } =
+        await import("../packages/vinext/src/server/app-rsc-cache-busting.js");
+      const navigationRscUrl = await createRscRequestUrl("/products/1", new Headers());
+      await flushPrefetchTasks();
+      const snapshot = await navigation.consumePrefetchResponseForNavigation(
+        navigationRscUrl,
+        null,
+        null,
+      );
+      expect(snapshot).not.toBeNull();
+      expect(snapshot).not.toBe(headEntry()?.snapshot);
+    } finally {
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
   it("skips a Link's head beside a fresh learning shell while a navigation would reuse its visited response", async () => {
     const observer = stubIntersectionObserver();
     const result = await renderIsolatedLink({ href: "/products/1", nodeEnv: "production" });
