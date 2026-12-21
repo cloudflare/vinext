@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { toSlash } from "pathslash";
 import { describe, expect, it } from "vite-plus/test";
 import {
   createMetadataRouteEntriesSource,
@@ -187,7 +188,7 @@ describe("metadata route build data", () => {
           contentType: "image/x-icon",
         }),
       ),
-    ).toThrow(`${faviconPath}\nProcessing image failed\nunable to decode image data`);
+    ).toThrow(`${toSlash(faviconPath)}\nProcessing image failed\nunable to decode image data`);
   });
 
   it("fails with Turbopack's svg issue when an svg icon has no dimensions", () => {

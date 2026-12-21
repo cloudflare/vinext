@@ -31,10 +31,11 @@ describe("metadata-invalid-image-file", () => {
       } catch (error) {
         message = error instanceof Error ? error.message : String(error);
       }
-      expect(message).not.toBe("");
-      expect(message).toContain("app/favicon.ico");
-      expect(message).toContain("Processing image failed");
-      expect(message).toContain("unable to decode image data");
+      // The file is named relative to the project root, which the plugin
+      // passes down to the metadata route entries.
+      expect(message).toContain(
+        "./app/favicon.ico\nProcessing image failed\nunable to decode image data",
+      );
     } finally {
       await removeIsolatedFixture(root);
     }
