@@ -34,7 +34,7 @@ function stripQuery(id: string): string {
  * (crates/next-api/src/module_graph.rs) and webpack's `getGlobalImportError()`
  * (build/webpack/config/blocks/css/messages.ts).
  */
-export function formatGlobalCssImportError(location: string, importPath: string): string {
+function formatGlobalCssImportError(location: string, importPath: string): string {
   return [
     "Global CSS cannot be imported from files other than your Custom <App>.",
     "Due to the Global nature of stylesheets, and to avoid conflicts, Please move all first-party global CSS imports to pages/_app.js. Or convert the import to Component-Level CSS (CSS Modules).",
