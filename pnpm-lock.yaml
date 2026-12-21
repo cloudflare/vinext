@@ -1585,6 +1585,8 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-prerender-error-output: {}
+
   tests/fixtures/app-proxy-headers-live-view: {}
 
   tests/fixtures/app-public-basepath: {}

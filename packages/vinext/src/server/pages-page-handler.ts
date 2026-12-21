@@ -112,6 +112,7 @@ import {
   hasPagesGetInitialProps,
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
+import { logPrerenderPageError } from "./prerender-error-log.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 import {
@@ -875,7 +876,13 @@ export function createPagesPageHandler(
       resolveSentResponse = resolve;
     });
     const reportSsrError = async (e: unknown) => {
-      logRequestError("[vinext] SSR error:", e);
+      // A build-time prerender reports the failed page as `next build` does
+      // (export/worker.ts); a served request logs as `next start` does.
+      if (typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1") {
+        logPrerenderPageError(url.split("?")[0] ?? url, e);
+      } else {
+        logRequestError("[vinext] SSR error:", e);
+      }
       await reportRequestError(
         e,
         {

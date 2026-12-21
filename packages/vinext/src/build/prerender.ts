@@ -47,6 +47,7 @@ import {
   type StaticPathsEntry,
 } from "../routing/route-pattern.js";
 import { extractLocaleFromUrl } from "../server/pages-i18n.js";
+import { logCollectPageDataError } from "../server/prerender-error-log.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { navigationRuntimeRscBootstrapExpression } from "../server/app-ssr-stream.js";
 import { createRscRequestUrl } from "../server/app-rsc-cache-busting.js";
@@ -703,6 +704,20 @@ function getDynamicPatternParams(pattern: string): DynamicPatternParam[] {
     }));
 }
 
+/**
+ * Report a generateStaticParams / getStaticPaths failure that fails the build
+ * as `next build` does: the error, then `Failed to collect page data for
+ * <page>` with the page path (`/blog/[slug]`), not the route pattern.
+ */
+function logStaticPathsError(pattern: string, error: unknown): void {
+  // The endpoint sends the user's error as `String(error)`, so print that text
+  // rather than this process's wrapper and its internal stack.
+  logCollectPageDataError(
+    patternToNextPage(pattern),
+    error instanceof PrerenderUserFunctionError ? error.message : String(error),
+  );
+}
+
 /** The Next.js page path for a route pattern: `/blog/:slug*` → `/blog/[[...slug]]`. */
 function patternToNextPage(pattern: string): string {
   return pattern
@@ -1125,13 +1140,15 @@ export async function prerenderPages({
           });
         } catch (e) {
           recordRenderError(e);
+          // Only a thrown user getStaticPaths (a 500 from the endpoint) is fatal
+          // to the build; transport/fetch failures stay non-fatal. #1982
+          const fatal = e instanceof PrerenderUserFunctionError;
+          if (fatal) logStaticPathsError(route.pattern, e);
           results.push({
             route: route.pattern,
             status: "error",
             error: `Failed to call getStaticPaths(): ${(e as Error).message}`,
-            // Only a thrown user getStaticPaths (a 500 from the endpoint) is fatal
-            // to the build; transport/fetch failures stay non-fatal. #1982
-            ...(e instanceof PrerenderUserFunctionError ? { fatal: true as const } : {}),
+            ...(fatal ? { fatal: true as const } : {}),
           });
           continue;
         }
@@ -1206,6 +1223,7 @@ export async function prerenderPages({
           } catch (e) {
             entryError = (e as Error).message;
             entryFatal = e instanceof PagePathMismatchError;
+            if (entryFatal) logStaticPathsError(route.pattern, e);
             break;
           }
         }
@@ -1913,16 +1931,17 @@ export async function prerenderApp({
           const detail = config.enablePrerenderSourceMaps
             ? getErrorMessageWithStack(err)
             : err.message;
+          // Only a thrown user generateStaticParams (a 500 from the endpoint) or
+          // a result that breaks the route's param contract is fatal to the
+          // build; transport/fetch failures stay non-fatal. #1982
+          const fatal =
+            e instanceof PrerenderUserFunctionError || e instanceof InvalidStaticParamsError;
+          if (fatal) logStaticPathsError(route.pattern, e);
           results.push({
             route: route.pattern,
             status: "error",
             error: `Failed to call generateStaticParams(): ${detail}`,
-            // Only a thrown user generateStaticParams (a 500 from the endpoint) or
-            // a result that breaks the route's param contract is fatal to the
-            // build; transport/fetch failures stay non-fatal. #1982
-            ...(e instanceof PrerenderUserFunctionError || e instanceof InvalidStaticParamsError
-              ? { fatal: true as const }
-              : {}),
+            ...(fatal ? { fatal: true as const } : {}),
           });
         }
       } else if (type === "unknown") {
@@ -2017,6 +2036,7 @@ export async function prerenderApp({
               }
             }
           } catch (e) {
+            logStaticPathsError(routePattern, e);
             results.push({
               route: routePattern,
               status: "error",

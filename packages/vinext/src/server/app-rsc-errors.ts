@@ -2,6 +2,7 @@ import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
+import { logPrerenderPageError } from "./prerender-error-log.js";
 import { logRequestError } from "./request-error-log.js";
 import { rewriteClientHookError } from "vinext/shims/client-hook-error";
 
@@ -224,14 +225,12 @@ export function createRscOnErrorHandler(
     // terminal even when speculative rendering skips the route. Instrumentation
     // alone is a no-op without a user hook. A digest may come from sanitization
     // or user code, so deduplicate by the original error, not digest presence.
+    // Worded as `next build` reports a failed page (export/worker.ts).
     if (process.env.VINEXT_PRERENDER === "1" && error) {
       if (!loggedPrerenderErrors?.has(reportableError)) {
         (loggedPrerenderErrors ??= new Set()).add(reportableError);
         const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
-        console.error(
-          `[vinext] Error prerendering route ${JSON.stringify(route)}:`,
-          reportableError,
-        );
+        logPrerenderPageError(route, reportableError);
       }
     } else if (
       // A sanitized error was reported where it was sanitized.

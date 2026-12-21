@@ -384,10 +384,14 @@ describe("app RSC error primitives", () => {
         onError(error);
         onError(error);
 
-        expect(consoleError).toHaveBeenCalledExactlyOnceWith(
-          '[vinext] Error prerendering route "/posts/intro":',
-          original,
-        );
+        // Worded as `next build` reports a failed page.
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+        expect(consoleError.mock.calls).toEqual([
+          [
+            'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+          ],
+          [original],
+        ]);
         // Terminal diagnostics must not alter production error sanitization.
         expect(expectDigestError(sanitizeErrorForClient(original, "production")).message).toBe(
           PRODUCTION_SERVER_COMPONENTS_ERROR_MESSAGE,
