@@ -37,6 +37,7 @@ import {
   getPrefetchInterceptionContext,
   getPrefetchInterceptionSource,
   getPrefetchedUrls,
+  hasNavigationFreshVisitedResponse,
   hasPrefetchCacheEntryForNavigation,
   navigateClientSide,
   preloadHybridClientRouteOwner,
@@ -373,8 +374,19 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 hybridOwner !== "document" &&
                 resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
                   .prefetchesHead === true;
-              const prefetchHead = () => {
+              const prefetchHead = (shellRscUrl: string) => {
                 if (!prefetchesHead) return;
+                // As Link and router.prefetch() do: a navigation that would
+                // reuse the visited response has its head already.
+                if (
+                  hasNavigationFreshVisitedResponse(
+                    shellRscUrl,
+                    interceptionContext,
+                    mountedSlotsHeader,
+                  )
+                ) {
+                  return;
+                }
                 void prefetchAppRouteHead({
                   fetchHead: (headRscUrl, headHeaders) =>
                     fetch(headRscUrl, {
@@ -399,7 +411,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               // Link cancels its request if it leaves before the request starts.
               const prefetched = getPrefetchedUrls();
               if (prefetched.has(cacheKey)) {
-                prefetchHead();
+                prefetchHead(rscUrl);
                 return;
               }
               if (
@@ -434,7 +446,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                   optimisticRouteShell: true,
                 },
               );
-              prefetchHead();
+              prefetchHead(rscUrl);
             })();
             observer.unobserve(node);
           }

@@ -446,6 +446,50 @@ describe("prefetch cache eviction", () => {
     expect(onReusedInvalidate).toHaveBeenCalledTimes(1);
   });
 
+  it("automatic router.prefetch keeps a head fresh from when it arrived", async () => {
+    // generateMetadata() can take longer than the stale window. Next.js dates a
+    // fulfilled entry from the response (resolveStaleAt(now, ...) in
+    // segment-cache/cache.ts), so a slow head is still fresh when it lands.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["dashboard"],
+          isDynamic: false,
+          rendersDynamically: true,
+        },
+      ];
+      vi.resetModules();
+      const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const head = createDeferredResponse();
+      const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head"
+          ? head.promise
+          : new Response("flight", { headers: { "content-type": "text/x-component" } }),
+      );
+      (globalThis as any).fetch = fetch;
+      (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
+        bootstrap: { routeManifest: null, rsc: undefined },
+        functions: { navigate: vi.fn() },
+      };
+
+      navigation.appRouterInstance.prefetch("/dashboard");
+      await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+      const navigationRscUrl = await createRscRequestUrl("/dashboard", new Headers());
+      const entry = navigation.findPrefetchedHead(navigationRscUrl, null, null);
+      expect(entry?.pending).toBeDefined();
+
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      head.resolve(new Response("head", { headers: { "content-type": "text/x-component" } }));
+      await entry?.pending;
+
+      expect(navigation.findPrefetchedHead(navigationRscUrl, null, null)).toBe(entry);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("automatic router.prefetch keeps a head prefetch for navigations and doesn't repeat it", async () => {
     (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
       {

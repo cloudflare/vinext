@@ -1682,6 +1682,10 @@ export function prefetchRscResponse(
         entry.snapshot = snapshot;
         entry.size = snapshot.buffer.byteLength;
         adjustPrefetchCacheByteSize(cache, entry.size - previousSize);
+        // A head waits on generateMetadata(), so it may take longer than its
+        // stale window. Like Next.js's resolveStaleAt(now, ...), it stays
+        // fresh from when it arrived, not from when it was requested.
+        if (entry.prefetchKind === "head") entry.timestamp = Date.now();
         const fallbackTtlMs = behavior.fallbackTtlMs ?? PREFETCH_CACHE_TTL;
         // A search-agnostic PPR shell contains no query-dependent dynamic
         // data and is never navigation-consumable. Keep it on the prefetch

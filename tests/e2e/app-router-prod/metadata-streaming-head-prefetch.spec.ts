@@ -12,10 +12,10 @@ const ROUTE = "/metadata-streaming-prefetch";
 const TARGET = `${ROUTE}/slow`;
 const GENERATE_METADATA_MS = 3000;
 
-function waitForHeadPrefetch(page: Page) {
+function waitForHeadPrefetch(page: Page, target = TARGET) {
   return page.waitForResponse(
     (response) =>
-      new URL(response.url()).pathname === TARGET &&
+      new URL(response.url()).pathname === target &&
       response.request().headers()["x-vinext-rsc-render-mode"] === "prefetch-head",
   );
 }
@@ -61,4 +61,20 @@ test("shows a settled head prefetch on navigation while the page's own metadata 
   await page.waitForTimeout(GENERATE_METADATA_MS + 500);
   await expect(page).toHaveTitle("slow page");
   await expect(page.locator("title", { hasText: "slow page" })).toHaveCount(1);
+});
+
+test("shows a settled head prefetch on navigation to another value of the same dynamic param", async ({
+  page,
+}) => {
+  // Another param value is another page: Next.js mounts its page segment
+  // afresh, so the navigation doesn't wait for the new page's metadata.
+  const headPrefetch = waitForHeadPrefetch(page, `${ROUTE}/items/2`);
+  await page.goto(`${ROUTE}/items/1`);
+  await waitForAppRouterHydration(page);
+  await expect(page).toHaveTitle("item 1", { timeout: GENERATE_METADATA_MS + 2_000 });
+  await waitForResponseEnd(page, await headPrefetch);
+
+  await page.click("#to-next-item");
+  await expect(page.locator("#item")).toHaveText("2", { timeout: 1_000 });
+  await expect(page).toHaveTitle("item 2", { timeout: 1_000 });
 });
