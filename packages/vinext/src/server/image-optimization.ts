@@ -312,14 +312,17 @@ function base64url(bytes: Uint8Array): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
+/** Next.js's `getImageEtag`: a base64url SHA-256 of the image's bytes. */
+async function imageEtag(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  return base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}
+
 /**
  * Next.js's `extractEtag`: the upstream ETag, base64url-encoded, or a SHA-256
  * of the bytes. Like Next.js, the value is sent as is, unquoted.
  */
 async function routeImageSourceEtag(upstreamEtag: string | null, bytes: Uint8Array<ArrayBuffer>) {
-  return upstreamEtag
-    ? base64url(new TextEncoder().encode(upstreamEtag))
-    : base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  return upstreamEtag ? base64url(new TextEncoder().encode(upstreamEtag)) : imageEtag(bytes);
 }
 
 /**
@@ -579,7 +582,8 @@ const SAFE_IMAGE_CONTENT_TYPES = new Set([
 
 /**
  * Formats Next.js serves as-is instead of optimizing (`BYPASS_TYPES` in
- * packages/next/src/server/image-optimizer.ts), with ICO's registered name.
+ * canary's packages/next/src/server/image-optimizer/transform.ts, which adds
+ * TIFF), with ICO's registered name.
  */
 const BYPASS_IMAGE_CONTENT_TYPES = new Set([
   "image/svg+xml",
@@ -589,6 +593,7 @@ const BYPASS_IMAGE_CONTENT_TYPES = new Set([
   "image/bmp",
   "image/jxl",
   "image/heic",
+  "image/tiff",
 ]);
 
 /** Formats Next.js serves as-is when animated (`ANIMATABLE_TYPES`). */
@@ -1046,7 +1051,14 @@ async function optimizeImageRequest(
         headers.set("Content-Type", format);
       }
 
-      return new Response(transformed.body, { status: 200, headers });
+      if (!state.routeSource) return new Response(transformed.body, { status: 200, headers });
+      // Like Next.js, which hashes the optimized image (getImageEtag), a
+      // route's transformed source carries an ETag of its own bytes, so a
+      // conditional request can be answered with a 304.
+      const bytes = new Uint8Array(await new Response(transformed.body).arrayBuffer());
+      headers.set("ETag", await imageEtag(bytes));
+      headers.set("Content-Length", String(bytes.byteLength));
+      return new Response(bytes, { status: 200, headers });
     } catch (e) {
       if (e instanceof ImageSourceTooLargeError || reader?.tooLarge) {
         return sourceTooLargeResponse();

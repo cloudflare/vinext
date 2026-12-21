@@ -154,12 +154,27 @@ describe("fetchWorkerImageSource", () => {
     }
   });
 
-  it("fetches build output with the image request's method, and HEAD as GET", async () => {
-    for (const [method, sourceMethod] of [
-      ["POST", "POST"],
-      ["HEAD", "GET"],
-      ["GET", "GET"],
-    ]) {
+  // Next.js serves a static file to GET and HEAD only (router-server.ts).
+  it("refuses build output requested with another method, without the binding", async () => {
+    for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
+      const { options, assets, fetchPipelineSource } = sourceOptions({
+        clientBuildFiles: new Set(["/client-build.png"]),
+      });
+      const request = new Request("https://example.com/_next/image?url=%2Fa&w=64&q=75", {
+        method: "POST",
+      });
+
+      const response = await fetchWorkerImageSource(source, request, options);
+
+      expect(response.status, source).toBe(400);
+      expect(await response.text(), source).toBe("The requested resource isn't a valid image.");
+      expect(assets.fetch, source).not.toHaveBeenCalled();
+      expect(fetchPipelineSource, source).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fetches build output as a GET for a GET or HEAD image request", async () => {
+    for (const method of ["HEAD", "GET"]) {
       for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
         const { options, assets } = sourceOptions({
           clientBuildFiles: new Set(["/client-build.png"]),
@@ -170,7 +185,7 @@ describe("fetchWorkerImageSource", () => {
 
         await fetchWorkerImageSource(source, request, options);
 
-        expect(assets.fetch.mock.calls[0][0].method, `${method} ${source}`).toBe(sourceMethod);
+        expect(assets.fetch.mock.calls[0][0].method, `${method} ${source}`).toBe("GET");
       }
     }
   });
@@ -465,6 +480,55 @@ describe("route-served image sources", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("image/jp2");
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(jp2);
+  });
+
+  it("serves a TIFF source as-is with an optimizer configured", async () => {
+    // Next.js' BYPASS_TYPES includes TIFF (image-optimizer/transform.ts).
+    const tiff = Uint8Array.from([0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0, 0, 0, 0, 0]);
+    const transformImage = vi.fn(async () => new Response(PNG));
+    const response = await handleImageOptimization(
+      new Request(imageRequest(), { headers: { Accept: "image/avif,image/webp,*/*" } }),
+      { fetchAsset: async () => routeSource(tiff), transformImage },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(transformImage).not.toHaveBeenCalled();
+    expect(response.headers.get("content-type")).toBe("image/tiff");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(tiff);
+  });
+
+  it("gives a transformed source the ETag of its optimized bytes and answers it with 304", async () => {
+    // Next.js: etag = getImageEtag(optimizedBuffer) (image-optimizer/transform.ts),
+    // checked by sendEtagResponse.
+    const optimized = new TextEncoder().encode("optimized");
+    const transformImage = async (body: ReadableStream) => {
+      await body.cancel();
+      return new Response(optimized, { headers: { "Content-Type": "image/webp" } });
+    };
+    const expectedEtag = btoa(
+      String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", optimized))),
+    )
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+    const first = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { ETag: '"v1"' }), transformImage },
+      [64],
+    );
+    expect(first.status).toBe(200);
+    expect(first.headers.get("etag")).toBe(expectedEtag);
+    expect(first.headers.get("content-length")).toBe(String(optimized.byteLength));
+    expect(new Uint8Array(await first.arrayBuffer())).toEqual(optimized);
+    for (const ifNoneMatch of [expectedEtag, "*"]) {
+      const response = await handleImageOptimization(
+        new Request(imageRequest(), { headers: { "If-None-Match": ifNoneMatch } }),
+        { fetchAsset: async () => routeSource(PNG, { ETag: '"v1"' }), transformImage },
+        [64],
+      );
+      expect(response.status, ifNoneMatch).toBe(304);
+      expect(response.headers.get("etag"), ifNoneMatch).toBe(expectedEtag);
+    }
   });
 
   it("revalidates a transformed source after the route's max-age, not a year", async () => {

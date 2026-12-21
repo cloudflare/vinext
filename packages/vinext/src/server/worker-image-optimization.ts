@@ -18,7 +18,7 @@ import {
 } from "./image-optimization.js";
 import { VINEXT_PRERENDER_SPECIAL_ERROR_HEADER } from "./headers.js";
 import type { VinextAssetFetcher } from "./multi-stage.js";
-import { attachRequestCfMetadata, cloneRequestWithUrl } from "./request-pipeline.js";
+import { attachRequestCfMetadata } from "./request-pipeline.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
 import { createStaticAssetRequest, mergeHeaders } from "./worker-utils.js";
 
@@ -97,9 +97,13 @@ export async function fetchWorkerImageSource(
   // HEAD as GET.
   const method = imageSourceMethod(request);
   const nextStaticFile = resolveNextStaticFile(decodedPathname, options);
+  // Next.js serves a static file to GET and HEAD only (router-server.ts answers
+  // any other method with 405), so build output requested with another method
+  // is a non-2xx source, never fetched from the asset binding.
   if (nextStaticFile !== null) {
+    if (method !== "GET") return invalidImageSourceResponse();
     return markImageBuildAsset(
-      await options.assets.fetch(new Request(new URL(nextStaticFile, request.url), { method })),
+      await options.assets.fetch(new Request(new URL(nextStaticFile, request.url))),
     );
   }
   const clientBuildFile = resolveClientBuildFile(
@@ -108,7 +112,8 @@ export async function fetchWorkerImageSource(
     options.clientBuildFiles,
   );
   if (clientBuildFile !== null) {
-    return options.assets.fetch(new Request(new URL(clientBuildFile, request.url), { method }));
+    if (method !== "GET") return invalidImageSourceResponse();
+    return options.assets.fetch(new Request(new URL(clientBuildFile, request.url)));
   }
 
   // Without the caller's headers, but with the connection's Cloudflare
@@ -179,7 +184,16 @@ export async function serveWorkerImageOptimization(
   // The query middleware and rewrites selected, which the handler validated.
   const imageUrl = new URL(request.url);
   imageUrl.search = signal.search;
-  const imageRequest = cloneRequestWithUrl(request, imageUrl.href);
+  // The image endpoint never reads the request's body, which the handler may
+  // have read already for a POST, so the image request is made without it.
+  const imageRequest = attachRequestCfMetadata(
+    new Request(imageUrl, {
+      method: request.method,
+      headers: request.headers,
+      signal: request.signal,
+    }),
+    request,
+  );
   const response = await handleConfiguredImageOptimization(
     // Format negotiation reads the request headers after middleware's overrides.
     signal.requestHeaders
