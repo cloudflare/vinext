@@ -48,12 +48,14 @@ import { VINEXT_RSC_MARKER_HEADER } from "../server/headers.js";
 import {
   addCollectedRequestTags,
   getCurrentFetchSoftTags,
+  peekUncachedFetchObservation,
   runWithDetachedFetchObservations,
 } from "./fetch-cache.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
+  isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
 import {
@@ -61,7 +63,12 @@ import {
   getRequestContext,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import { getRequestHeadersAndCookies, isDraftModeEnabled, markDynamicUsage } from "./headers.js";
+import {
+  getRequestHeadersAndCookies,
+  isDraftModeEnabled,
+  markDynamicUsage,
+  peekRenderRequestApiUsage,
+} from "./headers.js";
 import { getDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
 import { getDevHmrGeneration } from "./internal/dev-hmr-generation.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
@@ -254,6 +261,157 @@ function getNestedCacheShortExpireErrorMessage(): string {
     `dynamic (with short \`expire\`). Read more: ` +
     `https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife`
   );
+}
+
+// ---------------------------------------------------------------------------
+// "use cache" fill timeout
+// ---------------------------------------------------------------------------
+
+/**
+ * Thrown when a `"use cache"` fill runs past its timeout.
+ *
+ * Ported from Next.js: packages/next/src/server/use-cache/use-cache-errors.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/use-cache-errors.ts
+ */
+export class UseCacheTimeoutError extends Error {
+  constructor(route: string) {
+    super(
+      `Route "${route}": ` +
+        'A `"use cache"` function took too long during prerendering. The most common cause is passing unresolved request-specific arguments, such as `params` or `searchParams`, into the cached function. Resolve the data before calling the function and pass only the values you need.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+  }
+}
+
+function readSecondsDefine(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+}
+
+function getStaticPageGenerationTimeoutSeconds(): number {
+  try {
+    // Keep this direct reference so Vite's define transform can inline it for
+    // Worker bundles where the process global might not exist at runtime.
+    return readSecondsDefine(process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT) ?? 60;
+  } catch (error) {
+    if (error instanceof ReferenceError) return 60;
+    throw error;
+  }
+}
+
+function getUseCacheTimeoutSeconds(): number {
+  try {
+    // Keep this direct reference so Vite's define transform can inline it for
+    // Worker bundles where the process global might not exist at runtime.
+    const configured = readSecondsDefine(process.env.__VINEXT_USE_CACHE_TIMEOUT);
+    if (configured !== undefined) return configured;
+  } catch (error) {
+    if (!(error instanceof ReferenceError)) throw error;
+  }
+  return getStaticPageGenerationTimeoutSeconds() * 0.9;
+}
+
+/**
+ * The time a `"use cache"` fill may run. A dev request uses
+ * `experimental.useCacheTimeout` as is; a prerender clamps it to 90% of
+ * `staticPageGenerationTimeout`, so the fill fails before the page would.
+ *
+ * Ported from Next.js: `getUseCacheFillTimeoutMs` in
+ * packages/next/src/server/use-cache/use-cache-wrapper.ts
+ */
+function getUseCacheFillTimeoutMs(kind: "prerender" | "request"): number {
+  const useCacheTimeout = getUseCacheTimeoutSeconds();
+  const effectiveTimeout =
+    kind === "request"
+      ? useCacheTimeout
+      : Math.min(useCacheTimeout, getStaticPageGenerationTimeoutSeconds() * 0.9);
+  return effectiveTimeout * 1000;
+}
+
+/**
+ * Whether a dev fill starts in what Next.js calls the Dynamic stage, where it
+ * arms no timeout (prerendering never runs such a fill). vinext's dev render
+ * has no stages, so this approximates the stage with what moves Next.js into
+ * it: `connection()`, or a fetch with no cache config.
+ */
+function startsInDevDynamicStage(): boolean {
+  return peekRenderRequestApiUsage().includes("connection") || peekUncachedFetchObservation();
+}
+
+type UseCacheFillTimeout = {
+  promise: Promise<never>;
+  clear: () => void;
+};
+
+/**
+ * Arms the fill timeout where Next.js does (`canCacheFillTimeOut` in
+ * use-cache-wrapper.ts): a fill started directly by a prerender, or by a dev
+ * Cache Components request. A nested fill runs inside its parent's, whose
+ * timer covers it. Production requests have none.
+ *
+ * Like Next.js, the error is created before the fill starts so its stack
+ * leads to the cached function's caller, and recorded where user code that
+ * catches it can't hide it: on the prerender, which then fails, or on the dev
+ * request.
+ */
+function startUseCacheFillTimeout(
+  caller: (...args: never[]) => unknown,
+): UseCacheFillTimeout | undefined {
+  const workUnit = workUnitAsyncStorage.getStore();
+  let kind: "prerender" | "request";
+  let route: string | undefined;
+  let record: (error: Error) => void;
+  switch (workUnit?.type) {
+    case "prerender":
+    case "prerender-runtime": {
+      // Next.js leaves a prerender's code after a dynamic API suspended, so it
+      // never runs a fill there. vinext's prerender carries on, and skips the
+      // page as dynamic: a fill started once the render turned dynamic is
+      // one Next.js doesn't run, and gets no timeout.
+      if (isRenderDynamicLatched()) return undefined;
+      kind = "prerender";
+      route = workUnit.route;
+      record = (error) => workUnit.signalPrerenderError?.(error);
+      break;
+    }
+    case "request": {
+      if (!isDevelopment() || startsInDevDynamicStage()) return undefined;
+      kind = "request";
+      route = typeof workUnit.route === "function" ? workUnit.route() : workUnit.route;
+      const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
+      record = (error) => {
+        if (requestContext) recordInvalidDynamicUsageError(requestContext, error);
+      };
+      break;
+    }
+    case "prerender-client":
+    case "prerender-legacy":
+    case "cache":
+    case "private-cache":
+    case "unstable-cache":
+    case "generate-static-params":
+    case undefined:
+      return undefined;
+    default:
+      workUnit satisfies never;
+      return undefined;
+  }
+
+  const error = new UseCacheTimeoutError(route ?? "unknown route");
+  if (typeof Error.captureStackTrace === "function") {
+    Error.captureStackTrace(error, caller);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const promise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      record(error);
+      reject(error);
+    }, getUseCacheFillTimeoutMs(kind));
+  });
+  return {
+    promise,
+    clear: () => clearTimeout(timer),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2180,8 +2338,10 @@ async function runCachedFunctionWithContext<
   let result: Awaited<ReturnType<T>>;
   let effectiveLife: CacheLifeConfig;
   let rejected = false;
+  // Read before the cache's own work unit replaces the caller's.
+  const fillTimeout = startUseCacheFillTimeout(runCachedFunctionWithContext);
   try {
-    result = await workUnitAsyncStorage.run({ type: workUnitType }, () =>
+    const execution = workUnitAsyncStorage.run({ type: workUnitType }, () =>
       cacheContextStorage.run(ctx, async () => {
         if (!collectResult) return await fn(...args);
         // Like Next.js's `createLazyResult`, the function only runs once the
@@ -2201,10 +2361,14 @@ async function runCachedFunctionWithContext<
         return await lazyValue;
       }),
     );
+    // A fill that times out is abandoned: like Next.js, the call fails with
+    // the timeout error even if the function never settles.
+    result = await (fillTimeout ? Promise.race([execution, fillTimeout.promise]) : execution);
   } catch (error) {
     rejected = true;
     throw error;
   } finally {
+    fillTimeout?.clear();
     // Sequencing invariant: this must run after `fn(...args)` settles. By
     // then every nested cache has finished and pushed its own life into
     // `ctx.nestedLifeConfigs` (it sees `ctx` as its `parentCtx`). Like

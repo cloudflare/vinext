@@ -1636,6 +1636,10 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/vinext
 
+  tests/fixtures/app-use-cache-configured-timeout: {}
+
+  tests/fixtures/app-use-cache-hanging: {}
+
   tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:

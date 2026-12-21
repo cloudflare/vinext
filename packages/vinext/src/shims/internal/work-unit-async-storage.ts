@@ -16,6 +16,8 @@ import { registerAlsForScopeExit } from "./als-registry.js";
 
 export type RequestStore = {
   readonly type: "request";
+  /** Optional route identifier for error messages, resolved when read. */
+  readonly route?: string | (() => string);
 };
 
 export type PrerenderStore = {
@@ -26,6 +28,11 @@ export type PrerenderStore = {
   readonly route?: string;
   /** Interrupts the owning prerender without exposing a catchable error to user code. */
   readonly signalPrerenderBailout?: (expression: string) => void;
+  /**
+   * Fails the owning prerender with `error`, whatever user code does with it,
+   * like Next.js's `workStore.invalidDynamicUsageError`.
+   */
+  readonly signalPrerenderError?: (error: Error) => void;
 };
 
 export type CacheStore = {

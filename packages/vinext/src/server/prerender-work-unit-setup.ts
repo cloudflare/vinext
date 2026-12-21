@@ -14,6 +14,7 @@ import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-stor
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { isRouteCacheabilityProbe } from "vinext/shims/cacheability-classification";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
+import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
 
 export function runWithPrerenderWorkUnit(
   fn: () => Promise<Response>,
@@ -35,7 +36,7 @@ function runWithWorkUnit(
     return runWithPrerenderWorkUnitOwner(fn, options);
   }
   if (options?.cacheComponents === true) {
-    return workUnitAsyncStorage.run({ type: "request" }, fn);
+    return workUnitAsyncStorage.run({ type: "request", route: options.route }, fn);
   }
   return fn();
 }
@@ -50,12 +51,17 @@ async function runWithPrerenderWorkUnitOwner(
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     signalBailout = () => resolve({ kind: "bailout" });
   });
+  let signalError!: (error: Error) => void;
+  const failure = new Promise<{ kind: "error"; error: Error }>((resolve) => {
+    signalError = (error) => resolve({ kind: "error", error });
+  });
   const render = workUnitAsyncStorage.run(
     {
       type: "prerender",
       renderSignal: controller.signal,
       route,
       signalPrerenderBailout: signalBailout,
+      signalPrerenderError: signalError,
     },
     fn,
   );
@@ -63,9 +69,23 @@ async function runWithPrerenderWorkUnitOwner(
     const result = await Promise.race([
       render.then((response) => ({ kind: "response" as const, response })),
       bailout,
+      failure,
     ]);
     if (result.kind === "response") {
       return result.response;
+    }
+
+    if (result.kind === "error") {
+      // Like Next.js, which throws `workStore.invalidDynamicUsageError` once
+      // the prerender settles, the page fails even if user code caught the
+      // error. The render is abandoned as on a bailout.
+      void render.then((response) => response.body?.cancel()).catch(() => {});
+      console.error(result.error);
+      const headers = new Headers({ "Cache-Control": NO_STORE_CACHE_CONTROL });
+      if (process.env.VINEXT_PRERENDER === "1") {
+        headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+      }
+      return new Response("Internal Server Error", { status: 500, headers });
     }
 
     // The suspended render is deliberately abandoned. It must remain pending

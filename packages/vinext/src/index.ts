@@ -9711,6 +9711,16 @@ export const loadServerActionClient = ${
         // server-global accessor instead of baking one phase into the bundle.
         serverDefines["process.env.NEXT_PHASE"] = "globalThis.__VINEXT_NEXT_PHASE";
 
+        // The `"use cache"` fill timeout's inputs, in seconds, which Next.js
+        // carries on its work store (`useCacheTimeout`,
+        // `staticPageGenerationTimeout`). The cache runtime reads them.
+        serverDefines["process.env.__VINEXT_USE_CACHE_TIMEOUT"] = JSON.stringify(
+          String(nextConfig.useCacheTimeout),
+        );
+        serverDefines["process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT"] = JSON.stringify(
+          String(nextConfig.staticPageGenerationTimeout),
+        );
+
         // Per-build values. Builds point each define at the fixed-name leaf
         // module `vinext:build-values-module` emits; dev inlines them.
         const buildValues = getPerBuildServerValues();

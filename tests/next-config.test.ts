@@ -3001,6 +3001,34 @@ describe("resolveNextConfig expireTime", () => {
   });
 });
 
+// Ported from Next.js: packages/next/src/server/config.ts, which defaults an
+// unset `experimental.useCacheTimeout` to 90% of `staticPageGenerationTimeout`
+// (default 60).
+describe("resolveNextConfig use cache timeouts", () => {
+  it("defaults to 60s and 90% of it", async () => {
+    for (const config of [null, {}]) {
+      const resolved = await resolveNextConfig(config);
+      expect(resolved.staticPageGenerationTimeout).toBe(60);
+      expect(resolved.useCacheTimeout).toBe(54);
+    }
+  });
+
+  it("derives useCacheTimeout from a configured staticPageGenerationTimeout", async () => {
+    const resolved = await resolveNextConfig({ staticPageGenerationTimeout: 10 });
+    expect(resolved.staticPageGenerationTimeout).toBe(10);
+    expect(resolved.useCacheTimeout).toBe(9);
+  });
+
+  it("keeps a configured useCacheTimeout as is", async () => {
+    const resolved = await resolveNextConfig({
+      staticPageGenerationTimeout: 10,
+      experimental: { useCacheTimeout: 60 },
+    });
+    expect(resolved.staticPageGenerationTimeout).toBe(10);
+    expect(resolved.useCacheTimeout).toBe(60);
+  });
+});
+
 describe("resolveNextConfig reactMaxHeadersLength", () => {
   it("defaults to the Next.js default of 6000", async () => {
     const resolved = await resolveNextConfig(null);
@@ -3124,6 +3152,8 @@ describe("detectNextIntlConfig", () => {
       enablePrerenderSourceMaps: true,
       appShells: false,
       expireTime: 31_536_000,
+      staticPageGenerationTimeout: 60,
+      useCacheTimeout: 54,
       reactMaxHeadersLength: 6000,
       buildId: "test-build-id",
       deploymentId: undefined,

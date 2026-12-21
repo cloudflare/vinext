@@ -435,6 +435,11 @@ export type NextConfig = {
   /** Maximum age in seconds for stale ISR entries before blocking regeneration. */
   expireTime?: number;
   /**
+   * Seconds a page may take to prerender. vinext reads it only to clamp the
+   * `"use cache"` fill timeout during prerendering. Defaults to 60.
+   */
+  staticPageGenerationTimeout?: number;
+  /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. React drops whole entries once the limit is
    * exceeded; `0` disables emission entirely. Defaults to 6000.
@@ -673,6 +678,13 @@ export type ResolvedNextConfig = {
   serverActionsBodySizeLimitLabel: string;
   /** Route-level expire fallback in seconds for ISR entries with numeric revalidate. */
   expireTime: number;
+  /** `staticPageGenerationTimeout` in seconds. Defaults to 60. */
+  staticPageGenerationTimeout: number;
+  /**
+   * `experimental.useCacheTimeout` in seconds: how long a `"use cache"` fill
+   * may run. Defaults to 90% of `staticPageGenerationTimeout`.
+   */
+  useCacheTimeout: number;
   /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. `0` disables emission. Defaults to 6000.
@@ -849,7 +861,32 @@ const CONFIG_FILES = [
   "next.config.cjs",
 ];
 const DEFAULT_EXPIRE_TIME = 31_536_000;
+// Next.js's `defaultConfig.staticPageGenerationTimeout`, in seconds.
+const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
+
+/**
+ * Resolve `staticPageGenerationTimeout` and `experimental.useCacheTimeout`,
+ * in seconds. Like Next.js (server/config.ts), an unset `useCacheTimeout`
+ * defaults to 90% of `staticPageGenerationTimeout`.
+ */
+function resolveUseCacheTimeouts(
+  staticPageGenerationTimeoutConfig: unknown,
+  useCacheTimeoutConfig: unknown,
+): { staticPageGenerationTimeout: number; useCacheTimeout: number } {
+  const staticPageGenerationTimeout =
+    typeof staticPageGenerationTimeoutConfig === "number" &&
+    Number.isFinite(staticPageGenerationTimeoutConfig)
+      ? staticPageGenerationTimeoutConfig
+      : DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
+  const useCacheTimeout =
+    typeof useCacheTimeoutConfig === "number" &&
+    Number.isFinite(useCacheTimeoutConfig) &&
+    useCacheTimeoutConfig > 0
+      ? useCacheTimeoutConfig
+      : staticPageGenerationTimeout * 0.9;
+  return { staticPageGenerationTimeout, useCacheTimeout };
+}
 
 /**
  * Default cap for the App Router preload `Link` header length, matching the
@@ -2172,6 +2209,7 @@ export async function resolveNextConfig(
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       expireTime: DEFAULT_EXPIRE_TIME,
+      ...resolveUseCacheTimeouts(undefined, undefined),
       reactMaxHeadersLength: DEFAULT_REACT_MAX_HEADERS_LENGTH,
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
@@ -2643,6 +2681,7 @@ export async function resolveNextConfig(
     serverActionsBodySizeLimit,
     serverActionsBodySizeLimitLabel,
     expireTime,
+    ...resolveUseCacheTimeouts(config.staticPageGenerationTimeout, experimental?.useCacheTimeout),
     reactMaxHeadersLength:
       typeof config.reactMaxHeadersLength === "number"
         ? config.reactMaxHeadersLength
