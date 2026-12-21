@@ -363,6 +363,27 @@ describe("use cache argument identity", () => {
     expect(invocation).toMatchObject({ encryptedArgs: "encrypted" });
   });
 
+  it("persists the route's fetch settings with a replayable invocation", async () => {
+    const { runWithFetchCache, setCurrentFetchCacheMode, setCurrentForceDynamicFetchDefault } =
+      await import("../packages/vinext/src/shims/fetch-cache.js");
+    const handler = new MemoryCacheHandler();
+    const set = vi.spyOn(handler, "set");
+    setCacheHandler(handler);
+    const cached = registerCachedFunction(async () => "result", "test:replay-settings", "", {
+      serverReferenceId: "test#replay-settings",
+      encodeInvocation: async () => "encrypted",
+    });
+    await runWithFetchCache(async () => {
+      setCurrentFetchCacheMode("force-no-store");
+      setCurrentForceDynamicFetchDefault(true);
+      await cached();
+    });
+    expect(set.mock.calls[0]?.[2]?.cacheFunctionInvocation).toMatchObject({
+      fetchCacheMode: "force-no-store",
+      forceDynamicFetchDefault: true,
+    });
+  });
+
   it.each(["strings", "files", "nested"])(
     "uses Flight multipart ordering for %s arguments",
     async (kind) => {

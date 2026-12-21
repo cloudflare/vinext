@@ -62,6 +62,8 @@ export async function invokeCacheFunction(
     "node",
   );
   const context = createRequestContext({
+    currentFetchCacheMode: invocation.fetchCacheMode,
+    currentForceDynamicFetchDefault: invocation.forceDynamicFetchDefault,
     currentFetchRoute: invocation.route,
     currentFetchSoftTags: invocation.softTags,
     executionContext,

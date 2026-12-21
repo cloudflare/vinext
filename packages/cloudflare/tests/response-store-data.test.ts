@@ -245,6 +245,8 @@ test("prefers a cache function invocation over route replay", async () => {
   const store = new TestStore();
   const invocation = {
     encryptedArgs: "encrypted",
+    fetchCacheMode: "force-no-store" as const,
+    forceDynamicFetchDefault: false,
     referenceId: "module#cached",
     rootParams: {},
     route: "/",
