@@ -32,10 +32,10 @@ type ParallelAppPageSegmentConfigBranch = {
   /** The slot's name, which orders sibling slots in the loader tree. */
   name?: string;
   /**
-   * The modules the slot's nested slots render (the `@slot`s of its own
-   * layouts), which count toward the route's segment config.
+   * The slot's nested slots (the `@slot`s of the layouts in its branch), each
+   * a parallel route of the loader tree at its owner's folder.
    */
-  nestedSegments?: readonly (AppRouteSegmentConfigModule | null | undefined)[] | null;
+  nestedSlots?: readonly NestedSlotSegmentModules[] | null;
   /** The main-tree position of the folder that owns the slot. */
   ownerTreePosition?: number | null;
   page?: AppRouteSegmentConfigModule | null;
@@ -120,11 +120,22 @@ function isDynamicSegment(segment: string): boolean {
   return segment.startsWith("[") && segment.endsWith("]");
 }
 
-type NestedSlotSegmentModules = {
+/**
+ * A nested slot's modules and loader-tree shape (see `NestedParallelSlot` in
+ * app-route-graph.ts): the page with the layouts around it, or the default,
+ * inside the slot's root layout only when one of its own slots matches.
+ */
+export type NestedSlotSegmentModules = {
   default?: AppRouteSegmentConfigModule | null;
   layouts?: readonly (AppRouteSegmentConfigModule | null | undefined)[] | null;
+  /** Tree positions of `layouts`, relative to the nested slot's root. */
+  layoutTreePositions?: readonly number[] | null;
+  name?: string;
   nestedSlots?: readonly NestedSlotSegmentModules[] | null;
+  /** Tree position of the owning layout's folder, in the enclosing branch. */
+  ownerTreePosition?: number;
   page?: AppRouteSegmentConfigModule | null;
+  routeSegments?: readonly string[] | null;
 };
 
 /**
@@ -142,6 +153,19 @@ export function collectNestedSlotSegmentModules(
   ]);
 }
 
+/**
+ * The page or default module of each nested slot, recursively, the leaves
+ * whose `unstable_dynamicStaleTime` counts as a parallel page's.
+ */
+export function collectNestedSlotLeafModules(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+): (AppRouteSegmentConfigModule | null | undefined)[] {
+  return (nestedSlots ?? []).flatMap((nestedSlot) => [
+    nestedSlot.page ?? nestedSlot.default,
+    ...collectNestedSlotLeafModules(nestedSlot.nestedSlots),
+  ]);
+}
+
 function getParallelSegments(
   options: ResolveAppPageSegmentConfigOptions,
 ): readonly (AppRouteSegmentConfigModule | null | undefined)[] {
@@ -152,7 +176,7 @@ function getParallelSegments(
           branch.layout,
           ...(branch.configLayouts ?? []),
           branch.page,
-          ...(branch.nestedSegments ?? []),
+          ...collectNestedSlotSegmentModules(branch.nestedSlots),
         ]
       : [],
   );
@@ -631,7 +655,25 @@ export function collectAppPageStaticParamsWalkSegments(
     );
     slots.forEach((branch, index) => {
       const slotPath = [...treePath, index + 1];
-      if (branch.isDefault) {
+      if (branch.isDefault && branch.nestedSlots?.length) {
+        // A default renders inside the slot's root layout when one of that
+        // layout's own slots matches (see findNestedParallelSlots).
+        segments.push(
+          {
+            dynamic: false,
+            generateStaticParams: hasGenerateStaticParamsExport(branch.layout),
+            identity: [`@${branch.name ?? ""}`, branch.layout ?? undefined],
+            treePath: slotPath,
+          },
+          {
+            dynamic: false,
+            generateStaticParams: hasGenerateStaticParamsExport(branch.page),
+            identity: [DEFAULT_SEGMENT_NAME, branch.page ?? undefined],
+            treePath: [...slotPath, 0],
+          },
+          ...collectNestedSlotChildSegments(branch.nestedSlots, slotPath),
+        );
+      } else if (branch.isDefault) {
         segments.push({
           dynamic: false,
           generateStaticParams: hasGenerateStaticParamsExport(branch.page),
@@ -697,6 +739,91 @@ function collectActiveSlotSegments(
     identity: [PAGE_SEGMENT_NAME, branch.page ?? undefined],
     treePath: [...treePath, 0],
   });
+  segments.push(...collectNestedSlotChildSegments(branch.nestedSlots, slotPath));
+  return segments;
+}
+
+/**
+ * The segments of a branch's nested slots, each a parallel route of the
+ * folder that owns it, after that folder's `children` (Next.js's
+ * collectAppPageSegments walks every parallel route of the loader tree).
+ * `branchPath` is the tree path of the branch's root; a folder `p` levels
+ * below it is its `p`-th `children` descendant.
+ */
+function collectNestedSlotChildSegments(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+  branchPath: readonly number[],
+): AppPageStaticParamsWalkSegment[] {
+  const byOwner = new Map<number, NestedSlotSegmentModules[]>();
+  for (const nestedSlot of nestedSlots ?? []) {
+    const owner = nestedSlot.ownerTreePosition ?? 0;
+    byOwner.set(owner, [...(byOwner.get(owner) ?? []), nestedSlot]);
+  }
+  const segments: AppPageStaticParamsWalkSegment[] = [];
+  for (const [owner, ownedSlots] of byOwner) {
+    const ownerPath = [...branchPath, ...Array.from({ length: owner }, () => 0)];
+    [...ownedSlots]
+      .sort((a, b) => compareFolderNames(a.name ?? "", b.name ?? ""))
+      .forEach((nestedSlot, index) => {
+        segments.push(...collectNestedSlotSegments(nestedSlot, [...ownerPath, index + 1]));
+      });
+  }
+  return segments;
+}
+
+function collectNestedSlotSegments(
+  nestedSlot: NestedSlotSegmentModules,
+  slotPath: readonly number[],
+): AppPageStaticParamsWalkSegment[] {
+  const layoutsByPosition = new Map<number, AppRouteSegmentConfigModule>();
+  nestedSlot.layouts?.forEach((layout, index) => {
+    if (layout) layoutsByPosition.set(nestedSlot.layoutTreePositions?.[index] ?? 0, layout);
+  });
+  const leafName = nestedSlot.page ? PAGE_SEGMENT_NAME : DEFAULT_SEGMENT_NAME;
+  const leaf = nestedSlot.page ?? nestedSlot.default ?? undefined;
+  if (!nestedSlot.page && layoutsByPosition.size === 0) {
+    // An unmatched slot is a lone `__DEFAULT__` segment.
+    return [
+      {
+        dynamic: false,
+        generateStaticParams: hasGenerateStaticParamsExport(leaf),
+        identity: [leafName, leaf],
+        treePath: slotPath,
+      },
+    ];
+  }
+  const rootLayout = layoutsByPosition.get(0);
+  const segments: AppPageStaticParamsWalkSegment[] = [
+    {
+      dynamic: false,
+      generateStaticParams: hasGenerateStaticParamsExport(rootLayout),
+      identity: [`@${nestedSlot.name ?? ""}`, rootLayout],
+      treePath: slotPath,
+    },
+  ];
+  const branchSegments = nestedSlot.page ? (nestedSlot.routeSegments ?? []) : [];
+  const depth = nestedSlot.page
+    ? Math.max(branchSegments.length, ...(nestedSlot.layoutTreePositions ?? []))
+    : 0;
+  let treePath = [...slotPath];
+  for (let index = 0; index < depth; index++) {
+    treePath = [...treePath, 0];
+    const name = branchSegments[index];
+    const layout = layoutsByPosition.get(index + 1);
+    segments.push({
+      dynamic: name !== undefined && isDynamicSegment(name),
+      generateStaticParams: hasGenerateStaticParamsExport(layout),
+      identity: [name ?? "", layout],
+      treePath,
+    });
+  }
+  segments.push({
+    dynamic: false,
+    generateStaticParams: hasGenerateStaticParamsExport(leaf),
+    identity: [leafName, leaf],
+    treePath: [...treePath, 0],
+  });
+  segments.push(...collectNestedSlotChildSegments(nestedSlot.nestedSlots, slotPath));
   return segments;
 }
 

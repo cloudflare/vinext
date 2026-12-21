@@ -3088,9 +3088,8 @@ describe("App Router entry templates", () => {
     expect(code).toContain(
       "parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [",
     );
-    expect(code).toContain(
-      "parallelPages: Object.values(route.slots ?? {}).map((slot) => slot.page ?? slot.default)",
-    );
+    expect(code).toContain("parallelPages: Object.values(route.slots ?? {}).flatMap((slot) => [");
+    expect(code).toContain("...__collectNestedSlotLeafModules(slot.nestedSlots),");
     expect(code).toContain("parallelBranches: Object.values(route.slots ?? {}).map((slot) => ({");
     expect(code).toContain("paramNames: slot.slotParamNames");
     expect(code).toContain("patternParts: slot.slotPatternParts");

@@ -139,6 +139,30 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(res.headers.get("cache-control")).toContain("no-store");
   });
 
+  it("reads a nested slot page's runtime for static generation (/nested-parallel/edge)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/edge");
+    expect(res.status).toBe(200);
+    expect(html).toContain("nested inner edge page");
+    // `runtime = "edge"` in @outer/@inner/edge/page keeps the route out of static generation.
+    expect(res.headers.get("cache-control")).toContain("no-store");
+  });
+
+  it("reads a nested slot page's unstable_dynamicStaleTime (/nested-parallel/stale)", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/nested-parallel/stale");
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("nested inner stale page");
+    expect(payload).toContain('"__dynamicStaleTime":37');
+  });
+
+  it("picks the nested slot page whose leading segments are most specific (/nested-parallel/ranked/leaf)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/ranked/leaf");
+    expect(res.status).toBe(200);
+    // ranked/[...rest] beats [a]/[b]: its first segment is a literal.
+    expect(html).toMatch(/nested inner ranked rest: (?:<!-- -->)?leaf/);
+    expect(html).not.toContain("nested inner dynamic pair page");
+  });
+
   it("gives a layout inside a nested slot the segments below its own folder (/nested-parallel/section/details)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/section/details");
     expect(res.status).toBe(200);

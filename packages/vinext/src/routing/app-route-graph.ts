@@ -2027,14 +2027,13 @@ function findNestedSlotPage(
   }
   const literalPage = findFile(path.join(nestedSlotDir, ...segmentsBelow), "page", matcher);
   if (literalPage) return { pagePath: literalPage, patternParts: null, ownerUrlParts };
-  let best: { pagePath: string; patternParts: string[]; score: number } | null = null;
+  let best: { pagePath: string; patternParts: string[] } | null = null;
   for (const entry of findSlotSubPages(nestedSlotDir, matcher)) {
     if (isNestedSlotSubPage(entry)) continue;
     const slotUrl = convertSegmentsToRouteParts(entry.relativePath.split(path.sep));
     if (!slotUrl || !patternsCompatible(slotUrl.urlSegments, ownerUrlParts)) continue;
-    const score = scoreSlotPattern(slotUrl.urlSegments);
-    if (!best || score > best.score) {
-      best = { pagePath: entry.pagePath, patternParts: slotUrl.urlSegments, score };
+    if (!best || compareSlotPatternSpecificity(slotUrl.urlSegments, best.patternParts) > 0) {
+      best = { pagePath: entry.pagePath, patternParts: slotUrl.urlSegments };
     }
   }
   if (!best) return null;
@@ -2752,14 +2751,14 @@ function discoverInheritedParallelSlots(
  * Look for a page file inside a parallel slot directory that mirrors the
  * route's path below the slot's owner. The match falls through two tiers:
  *   1. Literal filesystem path — fast path when route and slot share shape.
- *   2. Scored pattern compatibility — enumerate sub-pages, accept those
+ *   2. Ranked pattern compatibility — enumerate sub-pages, accept those
  *      whose URL pattern can match the route's URL space (slot dynamic
  *      markers may have different names than the route's, and slot
  *      catch-alls may subsume the route), and pick the most-specific via
- *      `scoreSlotPattern`. Exact URL-parts equality (e.g. through route
+ *      `compareSlotPatternSpecificity`. Exact URL-parts equality (e.g. through route
  *      groups appearing on only one side, like `(marketing)/about` ↔
- *      `@breadcrumbs/about`) naturally wins because all literal segments
- *      score highest.
+ *      `@breadcrumbs/about`) naturally wins because literal segments rank
+ *      highest.
  *
  * Returns the slot sub-page's absolute path, its raw filesystem segments
  * (for `routeSegments`), and its URL parts / param names (for
@@ -2796,13 +2795,12 @@ function findMirroredSlotPage(
   if (!routeUrl || routeUrl.urlSegments.length === 0) return null;
 
   // Tier 2: enumerate slot sub-pages and pick the most-specific compatible
-  // pattern. Exact URL-parts matches naturally win the score.
+  // pattern. Exact URL-parts matches naturally rank first.
   type Candidate = {
     pagePath: string;
     segments: string[];
     slotUrlSegments: string[];
     slotParamNames: string[];
-    score: number;
   };
   let best: Candidate | null = null;
   for (const entry of findSlotSubPages(slotDir, matcher)) {
@@ -2814,14 +2812,12 @@ function findMirroredSlotPage(
     const slotUrl = convertSegmentsToRouteParts(slotSegments);
     if (!slotUrl) continue;
     if (!patternsCompatible(slotUrl.urlSegments, routeUrl.urlSegments)) continue;
-    const score = scoreSlotPattern(slotUrl.urlSegments);
-    if (!best || score > best.score) {
+    if (!best || compareSlotPatternSpecificity(slotUrl.urlSegments, best.slotUrlSegments) > 0) {
       best = {
         pagePath,
         segments: slotSegments,
         slotUrlSegments: slotUrl.urlSegments,
         slotParamNames: slotUrl.params,
-        score,
       };
     }
   }
@@ -2879,21 +2875,31 @@ function isCatchAllPart(part: string, modifier: "+" | "*"): boolean {
 }
 
 /**
- * Score a slot pattern by specificity so the most-specific match wins:
+ * The precedence of one slot pattern segment:
  *   literal > single dynamic > catch-all > optional catch-all.
  *
  * Required catch-all (`:name+`, ≥1 segment) is more constrained than the
- * optional variant (`:name*`, ≥0 segments), so it scores higher.
+ * optional variant (`:name*`, ≥0 segments), so it ranks higher.
  */
-function scoreSlotPattern(urlSegments: readonly string[]): number {
-  let score = 0;
-  for (const seg of urlSegments) {
-    if (isCatchAllPart(seg, "*")) score += 1;
-    else if (isCatchAllPart(seg, "+")) score += 2;
-    else if (seg.startsWith(":")) score += 3;
-    else score += 4;
+function slotPatternSegmentRank(segment: string): number {
+  if (isCatchAllPart(segment, "*")) return 1;
+  if (isCatchAllPart(segment, "+")) return 2;
+  if (segment.startsWith(":")) return 3;
+  return 4;
+}
+
+/**
+ * Compare two slot patterns by specificity, segment by segment from the
+ * first, as Next.js orders routes: the first segment whose precedence differs
+ * decides, so `foo/:rest+` beats `:a/:b`. Positive when `left` is more
+ * specific; zero keeps the first one found.
+ */
+function compareSlotPatternSpecificity(left: readonly string[], right: readonly string[]): number {
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    const difference = slotPatternSegmentRank(left[index]) - slotPatternSegmentRank(right[index]);
+    if (difference !== 0) return difference;
   }
-  return score;
+  return 0;
 }
 
 /**
