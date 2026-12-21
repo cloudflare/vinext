@@ -3611,25 +3611,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ? true
         : !isFinalRouteMatch && !isServerActionRequest && !isProgressiveActionRequest) &&
       (canResumeRoutingAfterMiss() || (await pagesRouteCanClaimAfterMiss()));
-    // The route that answers once routing resumes still needs the request
-    // body, which the transport reads, so a dispatch that may be rejected gets
-    // a copy, as the Pages bridge renders a `fallback: false` page on one.
-    const responseStageBodySource =
-      reportRouteMiss && request.body !== null && !request.bodyUsed ? request.clone() : request;
+    // Only GET and HEAD requests reach a matched response stage (others take
+    // the full response graph, `appRequestUsesFullResponseGraph`), so routing
+    // resumes with the request as it is.
     const resumeRoutingPastResponseStageMiss = async (response: Response): Promise<boolean> => {
       if (
-        reportRouteMiss &&
-        response.status === 404 &&
-        response.headers.has(VINEXT_ROUTE_MISS_HEADER)
+        !reportRouteMiss ||
+        response.status !== 404 ||
+        !response.headers.has(VINEXT_ROUTE_MISS_HEADER)
       ) {
-        await response.body?.cancel().catch(() => {});
-        shouldResumeRoutingAfterMiss = true;
-        return true;
+        return false;
       }
-      // The route answered from the copy, so nothing reads the original body.
-      // Best effort: a tee branch's cancel settles only once the copy is read.
-      if (responseStageBodySource !== request) void request.body?.cancel().catch(() => {});
-      return false;
+      await response.body?.cancel().catch(() => {});
+      shouldResumeRoutingAfterMiss = true;
+      return true;
     };
 
     const settleRouteHandlerCachePolicy = (response: Response): Response => {
@@ -3660,7 +3655,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         );
       }
       if (matchedResponseStage) {
-        const response = await matchedResponseStage(responseStageRequest(responseStageBodySource), {
+        const response = await matchedResponseStage(responseStageRequest(), {
           kind: "app-route-handler",
           buildId: options.buildId,
           cacheability: responseStageCacheability(resolvedUrl),
@@ -3755,7 +3750,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ? failedProgressiveActionResult?.actionError
         : { digest: "NEXT_NOT_FOUND" };
     const renderedPageResponse = matchedResponseStage
-      ? await matchedResponseStage(responseStageRequest(responseStageBodySource), {
+      ? await matchedResponseStage(responseStageRequest(), {
           kind: "app-page",
           buildId: options.buildId,
           cacheability: responseStageCacheability(resolvedUrl),

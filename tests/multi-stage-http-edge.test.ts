@@ -96,8 +96,8 @@ describe("HTTP multi-stage transport with an edge Route Handler", () => {
 // rejecting a closed matcher"). The response stage renders the closed route
 // and rejects the slug; the request stage routes on to the next route that
 // matches, then to the `fallback` rewrites. The POST and not-found cases are
-// vinext's own: a second dispatch needs the body again, and the rejection
-// renders no not-found page, as Next.js rejects while routing.
+// vinext's own: the route that answers still reads the body, and the
+// rejection renders no not-found page, as Next.js rejects while routing.
 describe("HTTP multi-stage transport past a dynamicParams = false rejection", () => {
   it.each([
     { pathname: "/overlap/known", text: "overlap-slug:known" },
@@ -134,8 +134,9 @@ describe("HTTP multi-stage transport past a dynamicParams = false rejection", ()
 
   it("hands the body of an unlisted POST to the catch-all Route Handler", async () => {
     const { requestServer } = app!;
-    // The closed handler exports only GET (a POST export would lift its check
-    // in production, as in Next.js), so it rejects the slug before it resolves
+    // A POST takes the full response graph, which routes on in one stage. The
+    // closed handler exports only GET (a POST export would lift its check in
+    // production, as in Next.js), so it rejects the slug before it resolves
     // the method, and the catch-all's POST reads the body.
     const res = await fetch(`${requestServer.origin}/api/overlap/unlisted`, {
       body: "payload",
