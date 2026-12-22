@@ -124,6 +124,7 @@ const projectServers = {
       "app-router-prod/static-hydration.spec.ts",
       "app-router-prod/use-cache.spec.ts",
       "app-router-prod/use-cache-action-dedupe.spec.ts",
+      "app-router-prod/use-cache-revalidate-and-redirect.spec.ts",
       "app-router-prod/public-file-encoding.spec.ts",
       "app-router-prod/multipart-late-routing.spec.ts",
       "app-router-prod/server-action-late-routing.spec.ts",

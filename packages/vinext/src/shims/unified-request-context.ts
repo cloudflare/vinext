@@ -141,6 +141,8 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
     pendingRevalidatedTags: new Map(),
+    previouslyRevalidatedTags: [],
+    requestStartTime: Date.now(),
     requestCacheFills: { seq: 0, fills: new Map() },
     pendingRevalidations: new Set<Promise<void>>(),
     dynamicUsageDetected: false,

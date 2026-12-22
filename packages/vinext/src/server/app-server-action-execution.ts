@@ -1,8 +1,10 @@
 import {
   _drainPendingRevalidations,
+  _getPendingRevalidatedTags,
   getAndClearActionRevalidationKind,
   type ActionRevalidationKind,
 } from "vinext/shims/cache-request-state";
+import { forwardRevalidatedTags } from "vinext/shims/internal/forwarded-revalidated-tags";
 import {
   isDraftModeRequest,
   setHeadersContext,
@@ -753,6 +755,8 @@ async function dispatchActionRedirectTarget(options: {
   basePath: string;
   dispatch: (request: Request) => Promise<Response>;
   request: Request;
+  /** The action's revalidated tags, which every request it dispatches carries. */
+  revalidatedTags: readonly string[];
 }): Promise<Response | null> {
   let request = options.request;
 
@@ -761,6 +765,9 @@ async function dispatchActionRedirectTarget(options: {
     redirectCount <= ACTION_REDIRECT_MAX_INTERNAL_REDIRECTS;
     redirectCount++
   ) {
+    // Like Next.js, which sends `pendingRevalidatedTags` with each fetch of
+    // the target, followed redirects included (action-handler.ts).
+    forwardRevalidatedTags(request, options.revalidatedTags);
     const response = await options.dispatch(request);
     const location = response.headers.get("location");
     if (!location || !FOLLOWABLE_REDIRECT_STATUSES.has(response.status)) {
@@ -1916,6 +1923,7 @@ export async function handleServerActionRscRequest<
           basePath: options.basePath ?? "",
           dispatch: options.dispatchRedirectTargetRequest,
           request: targetRequest,
+          revalidatedTags: _getPendingRevalidatedTags(),
         });
       } catch (error) {
         console.error("[vinext] Failed to dispatch server action redirect target:", error);

@@ -79,6 +79,15 @@ export type CacheState = {
    */
   pendingRevalidatedTags: Map<string, PendingRevalidatedTag>;
   /**
+   * Tags a redirecting Server Action revalidated before it dispatched this
+   * request as its redirect target. They carry no date of their own, so they
+   * count as revalidated at `requestStartTime`, like Next.js's
+   * `workStore.previouslyRevalidatedTags`.
+   */
+  previouslyRevalidatedTags: readonly string[];
+  /** When the request started, on the clock entries are dated with. */
+  requestStartTime: number;
+  /**
    * The order of this request's revalidations and the `"use cache"` entries it
    * stored after one, by a counter rather than the clock. Shared by nested
    * scopes, like the other reference-typed fields.
@@ -102,6 +111,8 @@ const fallbackState = (globalState[FALLBACK_KEY] ??= {
   isOnDemandRevalidate: false,
   pendingCdnTagInvalidations: [],
   pendingRevalidatedTags: new Map(),
+  previouslyRevalidatedTags: [],
+  requestStartTime: 0,
   requestCacheFills: { seq: 0, fills: new Map() },
   pendingRevalidations: new Set<Promise<void>>(),
   requestScopedCacheLife: null,
@@ -130,6 +141,8 @@ export function _runWithCacheState<T>(fn: () => T | Promise<T>): T | Promise<T> 
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
     pendingRevalidatedTags: new Map(),
+    previouslyRevalidatedTags: [],
+    requestStartTime: Date.now(),
     requestCacheFills: { seq: 0, fills: new Map() },
     pendingRevalidations: new Set<Promise<void>>(),
     requestScopedCacheLife: null,
@@ -208,6 +221,17 @@ export function _hasPendingRevalidatedTag(tags: readonly string[]): boolean {
 }
 
 /**
+ * The tags a redirecting Server Action forwarded to this request, where they
+ * apply. Next.js forwards them only to a page's render: a route handler's
+ * work store starts with none (route-modules/app-route/module.ts).
+ */
+function previouslyRevalidatedTags(state: CacheState): readonly string[] {
+  return state.previouslyRevalidatedTags.length > 0 && getHeadersAccessPhase() !== "route-handler"
+    ? state.previouslyRevalidatedTags
+    : [];
+}
+
+/**
  * Whether any of `tags` was revalidated in this request at or after
  * `entryTimestamp`, which makes an entry dated then stale. An entry produced
  * after the revalidation already reflects it and stays usable, so a Server
@@ -220,6 +244,11 @@ export function _hasPendingRevalidatedTag(tags: readonly string[]): boolean {
  * so an entry from the same millisecond may predate the revalidation: it is
  * discarded, as the cache handlers' own tag checks do.
  *
+ * A tag a redirecting Server Action forwarded to this request counts as
+ * revalidated when the request started, so it discards an entry dated then or
+ * before, like Next.js's `previouslyRevalidatedTags` check against
+ * `requestStartTime`.
+ *
  * @internal
  */
 export function _isRevalidatedAfter(
@@ -227,7 +256,18 @@ export function _isRevalidatedAfter(
   entryTimestamp: number | undefined,
 ): boolean {
   if (!hasRequestScopedCacheState()) return false;
-  const pendingTags = getCacheState().pendingRevalidatedTags;
+  const state = getCacheState();
+  // Revalidated by the Server Action that redirected here, in an earlier
+  // request: it counts as revalidated when this request started.
+  const previousTags = previouslyRevalidatedTags(state);
+  if (
+    previousTags.length > 0 &&
+    !(typeof entryTimestamp === "number" && entryTimestamp > state.requestStartTime) &&
+    tags.some((tag) => previousTags.includes(tag))
+  ) {
+    return true;
+  }
+  const pendingTags = state.pendingRevalidatedTags;
   if (pendingTags.size === 0) return false;
   return tags.some((tag) => {
     const revalidatedAt = pendingTags.get(tag)?.revalidatedAt;
@@ -258,9 +298,12 @@ function getOwnRequestCacheState(): CacheState | undefined {
  * `_isRevalidatedAfter` would then both count the fresh entry as stale, and
  * every read would regenerate it again.
  *
- * Records only while the request has revalidated a tag, which is when dates
- * can disagree with the order. A recorded fill is reused until one of its
- * tags is revalidated after the fill began.
+ * Records only while the request has revalidated a tag, or a redirecting
+ * Server Action forwarded one to it, which is when dates can disagree with the
+ * order. A forwarded tag counts as revalidated when the request started, the
+ * date a fill on a frozen clock gets too, so it is ordered before every fill.
+ * A recorded fill is reused until one of its tags is revalidated after the
+ * fill began.
  *
  * @internal
  */
@@ -271,10 +314,24 @@ export function _beginRequestCacheFill(
   if (!state) return undefined;
   const { pendingRevalidatedTags, requestCacheFills } = state;
   const seq = requestCacheFills.seq;
+  const forwarded = previouslyRevalidatedTags(state).length > 0;
   return (key, entry, tags) => {
-    if (pendingRevalidatedTags.size === 0) return;
+    if (pendingRevalidatedTags.size === 0 && !forwarded) return;
     requestCacheFills.fills.set(key, { entry, tags, seq, handlerRevalidations });
   };
+}
+
+/**
+ * The tags revalidated in this request so far, which a Server Action that
+ * redirects forwards to its redirect target, as Next.js sends
+ * `workStore.pendingRevalidatedTags` with its internal fetch of the target
+ * (action-handler.ts).
+ *
+ * @internal
+ */
+export function _getPendingRevalidatedTags(): string[] {
+  const state = getOwnRequestCacheState();
+  return state ? [...state.pendingRevalidatedTags.keys()] : [];
 }
 
 /**

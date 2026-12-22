@@ -411,6 +411,61 @@ describe('"use cache" after a tag revalidated in the same request', () => {
     expect(await inServerAction(() => cached())).toBe("own-request-2");
   });
 
+  // A redirecting Server Action forwards its revalidated tags to the target's
+  // request, where they count as revalidated when it started, like Next.js's
+  // `previouslyRevalidatedTags` and `requestStartTime` (use-cache-wrapper.ts).
+  // The end-to-end case is
+  // tests/e2e/app-router-prod/use-cache-revalidate-and-redirect.spec.ts.
+  function inRedirectTarget<T>(
+    previouslyRevalidatedTags: string[],
+    fn: () => Promise<T>,
+    phase: "render" | "route-handler" = "render",
+  ): Promise<T> {
+    return runWithRequestContext(createRequestContext({ previouslyRevalidatedTags }), async () => {
+      setHeadersAccessPhase(phase);
+      return fn();
+    });
+  }
+
+  it("discards an entry from before a forwarded tag's request, then reuses the regenerated one", async () => {
+    const { cached, runs } = taggedCounter("forwarded");
+    expect(await inServerAction(() => cached())).toBe("forwarded-1");
+    tick();
+    // On a frozen clock, the regenerated entry is dated with the request start.
+    const reads = await inRedirectTarget(["pending-tag"], async () => [
+      await cached(),
+      await cached(),
+    ]);
+
+    expect(reads).toEqual(["forwarded-2", "forwarded-2"]);
+    expect(runs()).toBe(2);
+  });
+
+  it("keeps an entry dated after a forwarded tag's request started", async () => {
+    const { cached, runs } = taggedCounter("forwarded-after");
+    const reads = await inRedirectTarget(["pending-tag"], async () => {
+      tick();
+      // Another request stores the entry after this one started.
+      const stored = await inServerAction(() => cached());
+      tick();
+      return [stored, await cached()];
+    });
+
+    expect(reads).toEqual(["forwarded-after-1", "forwarded-after-1"]);
+    expect(runs()).toBe(1);
+  });
+
+  it("ignores forwarded tags in a route handler", async () => {
+    const { cached } = taggedCounter("forwarded-route");
+    expect(await inServerAction(() => cached())).toBe("forwarded-route-1");
+    tick();
+    // Next.js forwards them only to a page's render
+    // (route-modules/app-route/module.ts starts with none).
+    expect(await inRedirectTarget(["pending-tag"], () => cached(), "route-handler")).toBe(
+      "forwarded-route-1",
+    );
+  });
+
   it("reuses the regenerated entry while a remote handler's write is still pending", async () => {
     // Its writes land only when released, like a KV `put` still in flight.
     class HeldWriteAdapter extends LaggingAdapter {

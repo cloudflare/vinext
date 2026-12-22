@@ -57,6 +57,7 @@ import {
   getRequestExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
+import { getForwardedRevalidatedTags } from "vinext/shims/internal/forwarded-revalidated-tags";
 import { pickRootParams, setRootParams, type RootParams } from "vinext/shims/root-params";
 import {
   closeAfterResponse,
@@ -3929,6 +3930,12 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       isOnDemandRevalidate: isOnDemandRevalidateRequest(
         request.headers.get(PRERENDER_REVALIDATE_HEADER),
       ),
+      // A Server Action's redirect target, dispatched in this process, gets
+      // the tags the action revalidated, like Next.js's work store
+      // `previouslyRevalidatedTags`. In a multi-stage deploy the action and
+      // its target both run in the response stage (an action POST takes the
+      // full response graph), so no stage transport carries them.
+      previouslyRevalidatedTags: getForwardedRevalidatedTags(hostRequest),
       // The Node production server's request already follows its signal, so
       // it passes the signal itself.
       requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
