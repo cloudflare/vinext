@@ -26,6 +26,7 @@ import {
   buildAppPageLinkHeader,
   createAppPageSsrErrorHandler,
   isAppSsrRenderResult,
+  type AppPageSsrErrorTracker,
   type AppPageSsrHandler,
 } from "./app-page-stream.js";
 import { createAppPageStaticGenerationStatusCapture } from "./app-page-static-generation-status.js";
@@ -55,7 +56,11 @@ export type RenderAppPageCacheArtifactsOptions = {
   /** Start mirroring Flight into Next.js's `self.__next_f` once this returns true. */
   mirrorNextFlight?: () => boolean;
   navigationParams: Record<string, unknown>;
-  isCapturedRscError?: (error: unknown) => boolean;
+  /**
+   * The RSC render's error tracker, which skips the errors it reported and
+   * records a userland SSR error as the render's failure.
+   */
+  rscErrorTracker?: AppPageSsrErrorTracker;
   /** Whether the RSC render threw the error as a `dynamic = "error"` access. */
   isStaticGenerationRscError?: (error: unknown) => boolean;
   onError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown;
@@ -190,8 +195,8 @@ async function renderAppPageCacheArtifactsImpl(
         preloadRoutePattern: options.route.pattern,
         resolveCaughtNotFoundBoundaries: options.resolveCaughtNotFoundBoundaries,
         onSsrError:
-          options.onSsrError && options.isCapturedRscError
-            ? createAppPageSsrErrorHandler(reportSsrError, options.isCapturedRscError)
+          options.onSsrError && options.rscErrorTracker
+            ? createAppPageSsrErrorHandler(reportSsrError, options.rscErrorTracker)
             : reportSsrError,
         ...(rscCapture.sideStream
           ? {

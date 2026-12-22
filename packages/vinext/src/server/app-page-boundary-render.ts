@@ -614,7 +614,7 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
           ssrHandler,
           status: responseStatus,
           initialDevServerError: options.initialDevServerError,
-          onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+          onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker),
         });
       },
       createRscOnErrorHandler() {

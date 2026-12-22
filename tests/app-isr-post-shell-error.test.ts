@@ -36,6 +36,10 @@ function storedKeys(pathname: string): string[] {
 
 const FAILING_SLUG = Symbol.for("vinext.test.app-isr-post-shell-error.failingSlug");
 const FAILING_BOUNDARY = Symbol.for("vinext.test.app-isr-post-shell-error.failingBoundary");
+const FAILING_CLIENT_SLUG = Symbol.for("vinext.test.app-isr-post-shell-error.failingClientSlug");
+const FAILING_CLIENT_BOUNDARY = Symbol.for(
+  "vinext.test.app-isr-post-shell-error.failingClientBoundary",
+);
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -126,6 +130,90 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
     } finally {
       Reflect.deleteProperty(globalThis, FAILING_SLUG);
     }
+  });
+
+  // Next.js's static generation also fails on a userland SSR error when no RSC
+  // error was reported: app-render.tsx picks the first `response.ssrErrors`
+  // entry `isUserLandError` accepts as `renderError`, answers 500 and stores
+  // nothing.
+  describe("a client component that throws during SSR after the shell", () => {
+    it("stores the page when its client component renders whole", async () => {
+      const miss = await fetch(`${baseUrl}/client-broken/ok`);
+      expect(await miss.text()).toContain('data-testid="post"');
+      await wait(CACHE_WRITE_WINDOW_MS);
+      expect(storedKeys("/client-broken/ok").length).toBeGreaterThan(0);
+    });
+
+    it("does not store an HTML render whose client component failed during SSR", async () => {
+      const first = await fetch(`${baseUrl}/client-broken/broken`);
+      const firstBody = await first.text();
+      expect(firstBody).toContain('data-testid="loading"');
+      await wait(CACHE_WRITE_WINDOW_MS);
+
+      expect(storedKeys("/client-broken/broken")).toEqual([]);
+      const later = await fetch(`${baseUrl}/client-broken/broken`);
+      await later.text();
+      expect(later.headers.get("x-vinext-cache")).not.toBe("HIT");
+    });
+
+    it("keeps the previous entry when a regeneration's client component fails during SSR", async () => {
+      const miss = await fetch(`${baseUrl}/client-broken/flaky`);
+      expect(await miss.text()).toContain('data-testid="post"');
+      await wait(CACHE_WRITE_WINDOW_MS);
+      expect(storedKeys("/client-broken/flaky").length).toBeGreaterThan(0);
+
+      // Past the route's one-second revalidate: served stale, regenerated in
+      // the background, where the client component throws during SSR.
+      Reflect.set(globalThis, FAILING_CLIENT_SLUG, "flaky");
+      try {
+        const stale = await fetch(`${baseUrl}/client-broken/flaky`);
+        expect(stale.headers.get("x-vinext-cache")).toBe("STALE");
+        expect(await stale.text()).toContain('data-testid="post"');
+        await wait(CACHE_WRITE_WINDOW_MS);
+      } finally {
+        Reflect.deleteProperty(globalThis, FAILING_CLIENT_SLUG);
+      }
+      const later = await fetch(`${baseUrl}/client-broken/flaky`);
+      expect(await later.text()).toContain('data-testid="post"');
+    }, 15_000);
+
+    // An RSC miss renders the page's document from its payload, to store
+    // beside it, so the document's SSR error fails the render too.
+    it("does not store an RSC render whose document's client component failed during SSR", async () => {
+      const rscUrl = await createRscRequestUrl(
+        "/client-broken/broken-rsc",
+        new Headers(RSC_REQUEST.headers),
+      );
+      const first = await fetch(new URL(rscUrl, baseUrl), RSC_REQUEST);
+      expect(first.headers.get("content-type")).toContain("text/x-component");
+      await first.text();
+      await wait(CACHE_WRITE_WINDOW_MS);
+
+      expect(storedKeys("/client-broken/broken-rsc")).toEqual([]);
+      const later = await fetch(new URL(rscUrl, baseUrl), RSC_REQUEST);
+      await later.text();
+      expect(later.headers.get("x-vinext-cache")).not.toBe("HIT");
+    });
+
+    // The 404 document renders on its own, and its failure fails the render.
+    it("does not store a 404 document whose client component failed during SSR", async () => {
+      const stored = await fetch(`${baseUrl}/client-boundary/stored`);
+      expect(stored.status).toBe(404);
+      expect(await stored.text()).toContain('data-testid="boundary-details"');
+      await wait(CACHE_WRITE_WINDOW_MS);
+      expect(storedKeys("/client-boundary/stored").length).toBeGreaterThan(0);
+
+      Reflect.set(globalThis, FAILING_CLIENT_BOUNDARY, true);
+      try {
+        const miss = await fetch(`${baseUrl}/client-boundary/failing`);
+        expect(miss.status).toBe(404);
+        expect(await miss.text()).toContain('data-testid="boundary-loading"');
+        await wait(CACHE_WRITE_WINDOW_MS);
+        expect(storedKeys("/client-boundary/failing")).toEqual([]);
+      } finally {
+        Reflect.deleteProperty(globalThis, FAILING_CLIENT_BOUNDARY);
+      }
+    });
   });
 
   // A page's notFound() in its shell answers with its segment's not-found.tsx,
@@ -253,6 +341,19 @@ describe("App Router prerender: Server Component error after the shell flushed",
     const written = fs.readdirSync(path.join(prerenderDir, "prerendered-missing"));
     expect(written.filter((file) => file.startsWith("missing."))).not.toEqual([]);
     expect(written.filter((file) => file.startsWith("missing-broken"))).toEqual([]);
+  });
+
+  // Next.js's build also fails on a userland SSR error (app-render.tsx's
+  // `response.ssrErrors` filtered with `isUserLandError`).
+  it("writes no artifact for a listed path whose client component failed during SSR", () => {
+    const pathResults = routes.filter((route) => route.route === "/client-broken/:slug");
+    expect(pathResults.map((route) => route.status).sort()).toEqual(["error", "rendered"]);
+    expect(
+      pathResults.flatMap((route) => ("path" in route && route.path ? [route.path] : [])),
+    ).toEqual(["/client-broken/prerendered-ok"]);
+    const written = fs.readdirSync(path.join(prerenderDir, "client-broken"));
+    expect(written.filter((file) => file.startsWith("prerendered-ok."))).not.toEqual([]);
+    expect(written.filter((file) => file.startsWith("broken"))).toEqual([]);
   });
 
   it("writes no 404 artifact when the separately rendered not-found document failed", () => {
