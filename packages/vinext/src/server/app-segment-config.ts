@@ -130,6 +130,24 @@ function getParallelSegments(
   );
 }
 
+/**
+ * The parallel slots' modules that are in the rendered loader tree. An
+ * unmatched slot renders its `default` as Next.js' bare
+ * `['__DEFAULT__', {}, { defaultPage }]` node, which carries none of the slot
+ * directory's layouts, so only its default module is visited.
+ * https://github.com/vercel/next.js/blob/v16.2.7/crates/next-core/src/app_structure.rs#L1515-L1548
+ */
+function getRenderedParallelSegments(
+  options: ResolveAppPageSegmentConfigOptions,
+): readonly (AppRouteSegmentConfigModule | null | undefined)[] {
+  if (!options.parallelBranches) return options.parallelSegments ?? [];
+  return options.parallelBranches.flatMap((branch) => {
+    if (!branch) return [];
+    if (branch.isDefault) return [branch.page];
+    return [branch.layout, ...(branch.configLayouts ?? []), branch.page];
+  });
+}
+
 /** Resolve the effective `dynamic` mode using the same traversal semantics as rendering. */
 export function resolveAppPageDynamicConfig(
   options: Pick<
@@ -371,7 +389,7 @@ export function resolveAppPageSegmentConfig(
   }
   if (
     config.dynamicConfig === "force-dynamic" ||
-    bailsOutOfPrerenderOnSegmentConfig([...segments, ...parallelSegments])
+    bailsOutOfPrerenderOnSegmentConfig([...segments, ...getRenderedParallelSegments(options)])
   ) {
     config.prerenderDynamicBailout = true;
   }

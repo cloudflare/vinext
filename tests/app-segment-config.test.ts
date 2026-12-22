@@ -541,6 +541,32 @@ describe("resolveAppPageSegmentConfig", () => {
 
     expect(resolveAppPageSegmentConfig({ page: {} }).runtime).toBeUndefined();
   });
+
+  it("bails out of the prerender on a default slot's config without its slot layouts", () => {
+    // An unmatched slot renders its default as Next.js' bare
+    // ['__DEFAULT__', {}, { defaultPage }] node, so createComponentTree never
+    // visits the slot directory's layouts: their force-static doesn't cover
+    // the default's revalidate = 0.
+    // https://github.com/vercel/next.js/blob/v16.2.7/crates/next-core/src/app_structure.rs#L1515-L1548
+    const branch = {
+      configLayouts: [{ dynamic: "force-static" }],
+      layout: { dynamic: "force-static" },
+      page: { revalidate: 0 },
+    };
+    expect(
+      resolveAppPageSegmentConfig({
+        page: {},
+        parallelBranches: [{ ...branch, isDefault: true }],
+      }).prerenderDynamicBailout,
+    ).toBe(true);
+    // A matched slot's layouts are in the tree, so their force-static does.
+    expect(
+      resolveAppPageSegmentConfig({
+        page: {},
+        parallelBranches: [{ ...branch, isDefault: false }],
+      }).prerenderDynamicBailout,
+    ).toBeUndefined();
+  });
 });
 
 describe("resolveAppRouteHandlerFetchCacheMode", () => {
