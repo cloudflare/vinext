@@ -3700,7 +3700,10 @@ describe("experimental.parallelRouteMetadata image files", () => {
       layoutModules: [{}],
       layoutTreePositions: [0],
       metadataRoutes: [
-        imageFile(["a"], () => new Promise(() => {})),
+        imageFile(["a"], () => {
+          calls.push("a file");
+          return new Promise(() => {});
+        }),
         imageFile(["a", "b"], () => {
           calls.push("a/b file");
           return [{ id: "b" }];
@@ -3719,7 +3722,7 @@ describe("experimental.parallelRouteMetadata image files", () => {
       routeSegments: ["a", "b"],
     });
 
-    expect(calls).toEqual(["a/b file", "page"]);
+    expect(calls).toEqual(["a file", "a/b file", "page"]);
     expect(prepared.selectedParallelRouteIndex).toBe(-1);
   });
 
