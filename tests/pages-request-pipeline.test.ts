@@ -136,70 +136,6 @@ describe("missing static assets after routing", () => {
     },
   );
 
-  // The page handler strips the development own-Cache-Control marker from page
-  // responses; middleware's terminal responses never reach it, so the pipeline
-  // drops a copy middleware or next.config set on them.
-  describe("drops the development own-Cache-Control marker from terminal middleware responses", () => {
-    const configHeaders = [
-      {
-        source: "/:path*",
-        headers: [{ key: "X-Vinext-Pages-Own-Cache-Control", value: "config" }],
-      },
-    ];
-
-    it.each([
-      ["middleware", []],
-      ["next.config", configHeaders],
-    ])("on a redirect, set by %s", async (_name, headers) => {
-      const result = await runPagesRequest(
-        makeRequest("/from"),
-        baseDeps({
-          isDev: true,
-          hasMiddleware: true,
-          configHeaders: headers,
-          renderPage: makeRenderPage(),
-          runMiddleware: makeMiddleware({
-            continue: false,
-            redirectUrl: "http://localhost/to",
-            redirectStatus: 307,
-            responseHeaders: new Headers(
-              headers.length ? {} : { "x-vinext-pages-own-cache-control": "middleware" },
-            ),
-          }),
-        }),
-      );
-      if (result.type !== "response") throw new Error("expected response");
-      expect(result.response.status).toBe(307);
-      expect(result.response.headers.get("location")).toBe("http://localhost/to");
-      expect(result.response.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
-    });
-
-    it.each([
-      ["middleware", []],
-      ["next.config", configHeaders],
-    ])("on a body response, set by %s", async (_name, headers) => {
-      const result = await runPagesRequest(
-        makeRequest("/page"),
-        baseDeps({
-          isDev: true,
-          hasMiddleware: true,
-          configHeaders: headers,
-          renderPage: makeRenderPage(),
-          runMiddleware: makeMiddleware({
-            continue: false,
-            response: new Response("from middleware", {
-              headers: headers.length ? {} : { "x-vinext-pages-own-cache-control": "middleware" },
-            }),
-          }),
-        }),
-      );
-      if (result.type !== "response") throw new Error("expected response");
-      expect(result.response.status).toBe(200);
-      await expect(result.response.text()).resolves.toBe("from middleware");
-      expect(result.response.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
-    });
-  });
-
   it.each(["", "/assets", "https://cdn.example.test/assets"])(
     "classifies middleware rewrite destinations with assetPrefix %s",
     async (assetPrefix) => {
@@ -571,40 +507,6 @@ describe("middleware", () => {
     expect(result.response.status).toBe(404);
     expect(result.response.headers.get("x-mw-seen")).toBe("1");
   });
-
-  // The page handler strips the development own-Cache-Control marker from page
-  // responses; the deferred data 404 never reaches it, so the pipeline drops a
-  // copy continuing middleware staged.
-  it.each([
-    ["the JSON 404", undefined],
-    ["the subresource 404", "image"],
-  ])(
-    "drops a middleware copy of the development marker from %s for a stale build ID",
-    async (_name, dest) => {
-      const result = await runPagesRequest(
-        makeRequest("/_next/data/stale/journal.json", dest ? { "sec-fetch-dest": dest } : {}),
-        baseDeps({
-          isDev: true,
-          hasMiddleware: true,
-          dataNotFoundResponse: new Response("{}", { status: 404 }),
-          isDataReq: true,
-          isDataRequest: true,
-          runMiddleware: makeMiddleware({
-            continue: true,
-            responseHeaders: [
-              ["x-mw-seen", "1"],
-              ["x-vinext-pages-own-cache-control", "middleware"],
-            ],
-          }),
-        }),
-      );
-
-      if (result.type !== "response") throw new Error("expected response");
-      expect(result.response.status).toBe(404);
-      expect(result.response.headers.get("x-mw-seen")).toBe("1");
-      expect(result.response.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
-    },
-  );
 
   // router-server.ts's 404 case sets its never-cache policy after middleware,
   // and with middleware answers the data request before /404 renders, so the

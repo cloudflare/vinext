@@ -23,24 +23,6 @@ export function markPagesOwnCacheControl(headers: Headers): void {
   headers.set(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER, ownCacheControlToken);
 }
 
-/**
- * `response` without a header under the marker's name, for a response that
- * never reaches the page handler (a terminal middleware response), where
- * middleware or next.config could have set one. Copies a response whose
- * headers are immutable (from fetch()).
- */
-export function withoutPagesOwnCacheControlHeader(response: Response): Response {
-  if (!response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER)) return response;
-  try {
-    response.headers.delete(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
-    return response;
-  } catch {
-    const copy = new Response(response.body, response);
-    copy.headers.delete(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
-    return copy;
-  }
-}
-
 function hasPagesOwnCacheControl(headers: Headers): boolean {
   return (
     ownCacheControlToken !== undefined &&

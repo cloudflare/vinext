@@ -41,10 +41,7 @@ import {
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
 import { NEVER_CACHE_CONTROL } from "./cache-control.js";
-import {
-  pagesDevCacheControl,
-  withoutPagesOwnCacheControlHeader,
-} from "./pages-dev-cache-control.js";
+import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -91,7 +88,6 @@ import {
 } from "./request-tracing.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
@@ -767,27 +763,20 @@ export async function runPagesRequest(
             headers.set(k, v);
           }
         }
-        // Middleware's terminal responses never reach the page handler, which
-        // strips the development marker's header from page responses, so a
-        // copy middleware or next.config set is dropped here.
         return {
           type: "response",
-          response: withoutPagesOwnCacheControlHeader(
-            mergeConfigHeadersIntoEarlyResponse(
-              new Response(null, {
-                status: result.redirectStatus ?? 307,
-                headers,
-              }),
-            ),
+          response: mergeConfigHeadersIntoEarlyResponse(
+            new Response(null, {
+              status: result.redirectStatus ?? 307,
+              headers,
+            }),
           ),
         };
       }
       if (result.response) {
         return {
           type: "response",
-          response: withoutPagesOwnCacheControlHeader(
-            mergeConfigHeadersIntoEarlyResponse(result.response),
-          ),
+          response: mergeConfigHeadersIntoEarlyResponse(result.response),
         };
       }
     }
@@ -822,12 +811,6 @@ export async function runPagesRequest(
     // Reconciled superset: result.status takes priority over result.rewriteStatus
     middlewareStatus = result.status ?? result.rewriteStatus;
   }
-
-  // A copy of the development own-Cache-Control marker middleware staged is
-  // dropped before any response is built from these headers, the deferred
-  // `_next/data` miss below included; a next.config copy is dropped once
-  // config headers are staged.
-  delete middlewareHeaders[VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER];
 
   // Step 6: Unpack middleware request headers
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
@@ -936,10 +919,6 @@ export async function runPagesRequest(
   // here, so it never reaches the page render or any response produced after
   // this point (middleware's own terminal responses returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
-  // Likewise a next.config copy of the development marker of a page response
-  // that keeps its own Cache-Control: it would be merged back into the page
-  // response after the page handler stripped its own.
-  delete middlewareHeaders[VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
   // middleware headers it staged (resolve-routes returns no resHeaders for
