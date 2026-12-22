@@ -574,6 +574,16 @@ describe("loadNextConfig function-form defaultConfig argument", () => {
     expect(config?.compress).toBe(false);
     expect((await resolveNextConfig(config)).compress).toBe(false);
   });
+
+  it("passes the real staticPageGenerationTimeout default to a function-form config", async () => {
+    // packages/next/src/server/config-shared.ts: staticPageGenerationTimeout: 60
+    const config = await loadNextConfig(
+      path.join(import.meta.dirname, "fixtures", "function-config-static-page-generation-timeout"),
+      PHASE_PRODUCTION_BUILD,
+    );
+    expect(config?.staticPageGenerationTimeout).toBe(30);
+    expect((await resolveNextConfig(config)).staticPageGenerationTimeout).toBe(30);
+  });
 });
 
 describe("loadNextConfig with CJS globals in next.config.ts", () => {
