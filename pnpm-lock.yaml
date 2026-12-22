@@ -2466,6 +2466,8 @@ importers:
 
   tests/fixtures/pages-split-react: {}
 
+  tests/fixtures/postcss-cjs-local-plugin: {}
+
   tests/fixtures/ppr-impact-demo:
     dependencies:
       '@cloudflare/vite-plugin':
