@@ -1202,6 +1202,15 @@ export function createPagesPageHandler(
         // one the visitor gets. Regeneration renders on a separate one.
         const createForegroundReqRes = () => {
           const reqRes = createPageReqRes();
+          if (isDev && (isRouteMissErrorRender || isInternalErrorRender)) {
+            // base-server.ts renderError() sets its never-cache policy before
+            // the error page's hooks run, over any policy already set, so a
+            // response they end keeps it; a completed render gets the
+            // development `no-store`. A notFound render goes through
+            // pages-handler.ts `render404(..., false)`, which keeps the
+            // policy as it is.
+            reqRes.res.setHeader("Cache-Control", NEVER_CACHE_CONTROL);
+          }
           pageReqRes = reqRes;
           if (sendsEarly) void reqRes.responsePromise.then(resolveSentResponse);
           return reqRes;
