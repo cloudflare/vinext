@@ -1,5 +1,8 @@
 import type { PrerenderRouteHandlerMarker } from "vinext/shims/request-context";
-import { VINEXT_PRERENDER_ROUTE_HANDLER_HEADER } from "./headers.js";
+import {
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+} from "./headers.js";
 
 /**
  * Sets the prerender Route Handler marker only from the entry the server
@@ -10,12 +13,19 @@ import { VINEXT_PRERENDER_ROUTE_HANDLER_HEADER } from "./headers.js";
 export function markPrerenderRouteHandler(
   response: Response,
   marker: PrerenderRouteHandlerMarker | undefined,
+  options: { threw?: boolean } = {},
 ): Response {
   const trusted = marker !== undefined && marker.status === response.status;
-  if (!trusted && !response.headers.has(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER)) return response;
+  // A handler that threw within the task answers with the framework's 500;
+  // the build fails on it, as it does on a page's thrown render error.
+  const threw = options.threw === true && response.status === 500;
+  if (!trusted && !threw && !response.headers.has(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER)) {
+    return response;
+  }
   const headers = new Headers(response.headers);
   headers.delete(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
   if (trusted) headers.set(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER, JSON.stringify(marker));
+  if (threw) headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
   return new Response(response.body, {
     headers,
     status: response.status,

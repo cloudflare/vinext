@@ -97,6 +97,12 @@ export type ExecutionContextLike = {
    * the build.
    */
   recordPrerenderRouteHandler?: (marker: PrerenderRouteHandlerMarker) => void;
+  /**
+   * Installed only by the prerender server: records that a Cache Components
+   * Route Handler threw within the task, which fails Next.js's build
+   * (`exportAppRoute` rethrows all but dynamic-usage errors).
+   */
+  recordPrerenderRouteHandlerError?: () => void;
 };
 
 export type PrerenderSpecialErrorMarker = {

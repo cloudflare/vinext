@@ -898,6 +898,12 @@ async function executeAppRouteHandlerImpl(
       );
     }
 
+    // Next.js's exportAppRoute rethrows every error but a dynamic-usage one,
+    // so a Cache Components handler, or its body, that throws within the task
+    // fails the build (export/routes/app-route.ts).
+    if (options.requiresTaskCompletion === true && handlerSettledWithinTask) {
+      options.executionContext?.recordPrerenderRouteHandlerError?.();
+    }
     logRequestError("[vinext] Route handler error:", error);
     await options.reportRequestError(
       error,

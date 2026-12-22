@@ -145,6 +145,10 @@ export async function readAppRouteHandlerCacheResponse(
                     params: options.params === null ? null : makeThenableParams(options.params),
                     request: new Request(options.requestUrl, { method: "GET" }),
                     requiresTaskCompletion: options.requiresTaskCompletion,
+                    // No client waits on a regeneration, so, like Next.js's
+                    // aborting final pass, it stops at the deadline instead of
+                    // holding its background slot for a handler that never settles.
+                    abandonAtTaskDeadline: options.requiresTaskCompletion,
                     onHandlerSettled(completedWithinTask) {
                       handlerSettledWithinTask = completedWithinTask;
                     },

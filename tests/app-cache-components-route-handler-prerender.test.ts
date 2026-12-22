@@ -127,6 +127,15 @@ describe("cacheComponents GET Route Handler prerendering", () => {
     }
   });
 
+  it("fails the build for a handler that throws within the task", () => {
+    // exportAppRoute rethrows every error but a dynamic-usage one
+    // (export/routes/app-route.ts).
+    expect(routes.find((r) => r.route === "/routes/throws")).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
+  });
+
   it("prerenders a handler that sets a cookie on its own Response, with the cookie", async () => {
     // exportAppRoute stores every outgoing header (export/routes/app-route.ts).
     expect(prerenderStatus("/routes/set-cookie")).toBe("rendered");

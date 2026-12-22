@@ -2604,6 +2604,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       const recorded: {
         marker?: PrerenderSpecialErrorMarker;
         routeHandler?: PrerenderRouteHandlerMarker;
+        routeHandlerThrew?: boolean;
       } = {};
       if (purpose === "prerender") {
         ctx.recordPrerenderSpecialError = (marker) => {
@@ -2611,6 +2612,9 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         };
         ctx.recordPrerenderRouteHandler = (marker) => {
           recorded.routeHandler = marker;
+        };
+        ctx.recordPrerenderRouteHandlerError = () => {
+          recorded.routeHandlerThrew = true;
         };
         // The build's own render requests carry the secret. Next.js's export
         // worker renders their pages without running the proxy, so a proxy
@@ -2671,6 +2675,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           ? markPrerenderRouteHandler(
               markPrerenderSpecialError(response, recorded.marker),
               recorded.routeHandler,
+              { threw: recorded.routeHandlerThrew },
             )
           : response,
         req,

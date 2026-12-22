@@ -2327,6 +2327,17 @@ export async function prerenderApp({
           );
           // Only the prerender server sets this marker, from what it stored;
           // it drops one a handler or middleware response carries.
+          // A handler that threw within the task fails the build, as
+          // exportAppRoute rethrows every error but a dynamic-usage one.
+          if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+            await response.body?.cancel();
+            return {
+              route: routePattern,
+              status: "error",
+              error: `Route handler for ${urlPath} threw while prerendering (status ${response.status})`,
+              fatal: true,
+            };
+          }
           const entry = readPrerenderRouteHandlerMarker(response.headers);
           if (entry === null) {
             await response.body?.cancel();
