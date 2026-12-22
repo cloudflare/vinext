@@ -18,7 +18,12 @@ import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../ut
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
-import { extractLocaleFromUrl, markLocaleRedirect, resolvePagesI18nRequest } from "./pages-i18n.js";
+import {
+  extractLocaleFromUrl,
+  isLocaleRedirect,
+  markLocaleRedirect,
+  resolvePagesI18nRequest,
+} from "./pages-i18n.js";
 import { createPagesReqRes } from "./pages-node-compat.js";
 import {
   appendPagesPreviewClearCookies,
@@ -36,7 +41,7 @@ import {
 import type { PagesPageModule } from "./pages-page-data.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
-import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
+import { markPagesOwnCacheControl, pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   applyPagesPrerenderRevalidateHeader,
   renderPagesPageResponse,
@@ -182,9 +187,12 @@ export function finalizePagesPreviewResponse(
  * ({@link pagesDevCacheControl}), dropping the internal marker.
  */
 function withPagesDevCacheControl(response: Response, request: Request): Response {
-  const ownsPolicy = response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
+  // A locale redirect is answered before the page, as in Next.js, and keeps
+  // the marker its later handling reads off the response object.
+  if (isLocaleRedirect(response)) return response;
+  const hasMarker = response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
   const cacheControl = pagesDevCacheControl(response, request);
-  if (!ownsPolicy && cacheControl === null) return response;
+  if (!hasMarker && cacheControl === null) return response;
   const headers = new Headers(response.headers);
   headers.delete(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
   if (cacheControl !== null) applyCdnResponseHeaders(headers, { cacheControl });
@@ -1034,7 +1042,12 @@ export function createPagesPageHandler(
             hasGetServerSideProps: typeof pageModule.getServerSideProps === "function",
             method: request.method,
           });
-          if (methodResponse) return methodResponse;
+          if (methodResponse) {
+            // base-server.ts answers it before the page renders, so it never
+            // reaches pages-handler.ts's development `no-store`.
+            if (isDev) markPagesOwnCacheControl(methodResponse.headers);
+            return methodResponse;
+          }
         }
 
         const pageModuleUrl = resolveClientModuleUrl(
@@ -1119,7 +1132,7 @@ export function createPagesPageHandler(
             // Next.js's pages-handler.ts never reaches its development
             // `no-store` once the response has ended.
             reqRes.responsePromise = reqRes.responsePromise.then((response) => {
-              response.headers.set(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER, "1");
+              markPagesOwnCacheControl(response.headers);
               return response;
             });
           }

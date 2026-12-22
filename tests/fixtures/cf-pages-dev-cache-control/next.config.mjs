@@ -7,6 +7,8 @@ export default {
     return [
       { source: "/config", headers: cacheable },
       { source: "/ends-response", headers: cacheable },
+      { source: "/spoofed-marker", headers: cacheable },
+      { source: "/redirect-status", headers: cacheable },
     ];
   },
 };

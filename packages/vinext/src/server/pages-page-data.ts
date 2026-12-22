@@ -36,7 +36,6 @@ import { buildNextDataPropsJsonResponse } from "./pages-data-route.js";
 import {
   NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
-  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
@@ -44,6 +43,7 @@ import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
+import { markPagesOwnCacheControl } from "./pages-dev-cache-control.js";
 import { tracePagesData, tracePagesDocument } from "./pages-execution-tracing.js";
 
 export type PagesRedirectResult = {
@@ -463,11 +463,12 @@ function buildPagesDataNotFoundResponse(deploymentId?: string, isDev?: boolean):
   if (deploymentId) {
     headers[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
   }
-  if (isDev) headers[VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER] = "1";
-  return new Response('{"notFound":true}', {
+  const response = new Response('{"notFound":true}', {
     status: 404,
     headers,
   });
+  if (isDev) markPagesOwnCacheControl(response.headers);
+  return response;
 }
 
 function buildPagesNotFoundResult(
@@ -850,7 +851,7 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
-    if (options.isDev) headers.set(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER, "1");
+    if (options.isDev) markPagesOwnCacheControl(headers);
     return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, { headers });
   }
 
@@ -858,6 +859,7 @@ function buildPagesRedirectResponse(
   const headers = new Headers(responseHeaders);
   headers.set("Location", location);
   if (resolved.statusCode === 308) headers.set("Refresh", `0;url=${location}`);
+  if (options.isDev) markPagesOwnCacheControl(headers);
   // The local prerenderer needs the original props for data-navigation parity;
   // deriving them from Location would lose basePath flags and custom _app props.
   if (options.isBuildTimePrerendering) headers.set("Content-Type", "application/json");

@@ -484,6 +484,41 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     TIMEOUT,
   );
 
+  // Only the handler's own mark keeps a policy: a page that sets the marker's
+  // header itself, or renders with a 3xx status but no redirect result, still
+  // reaches pages-handler.ts's development `no-store`.
+  for (const [route, status] of [
+    ["/spoofed-marker", 200],
+    ["/redirect-status", 301],
+  ] as const) {
+    it(
+      `sends no-store for the rendered ${route} document`,
+      async () => {
+        const res = await fetch(`${baseUrl}${route}`, { redirect: "manual" });
+        await res.text();
+        expect(res.status).toBe(status);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
+      },
+      TIMEOUT,
+    );
+  }
+
+  // base-server.ts answers a non-GET request to a static page with 405 before
+  // the page renders, so it doesn't get the development `no-store`.
+  it(
+    "keeps the 405 for a POST to a static page without no-store",
+    async () => {
+      const res = await fetch(`${baseUrl}/`, { method: "POST", redirect: "manual" });
+      await res.text();
+      expect(res.status).toBe(405);
+      expect(res.headers.get("allow")).toBe("GET, HEAD");
+      expect(res.headers.get("cache-control")).toBeNull();
+      expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
+    },
+    TIMEOUT,
+  );
+
   // Next.js derives draft mode for the /404 it renders, and pages-handler.ts
   // sends the private draft-mode policy over `no-store`.
   it(
