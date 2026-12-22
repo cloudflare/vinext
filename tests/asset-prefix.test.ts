@@ -124,6 +124,32 @@ describe("renderVinextBuiltUrl", () => {
     );
   });
 
+  it("versions stylesheets that JavaScript hosts preload", () => {
+    // The server links a Pages stylesheet as `/_next/static/css/app.css?dpl=…`
+    // (Next.js `getAssetQueryString`). Vite's preload helper only skips a
+    // stylesheet whose `<link>` has the same href, so the copy in
+    // `__vite__mapDeps` has to carry the same query, or the browser gets a
+    // second link after the server-rendered styled-jsx styles.
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/css/app.css",
+        "",
+        "dpl_123",
+        "js",
+        "_next/static/chunks/main.js",
+      ),
+    ).toBe("/_next/static/css/app.css?dpl=dpl_123");
+    expect(
+      renderVinextBuiltUrl(
+        "cdn/_next/static/css/app.css",
+        "/cdn",
+        "dpl_123",
+        "js",
+        "cdn/_next/static/chunks/main.js",
+      ),
+    ).toBe("/cdn/_next/static/css/app.css?dpl=dpl_123");
+  });
+
   it("versions worker entries and worker-owned assets without versioning app chunks", () => {
     expect(
       renderVinextBuiltUrl(
@@ -639,8 +665,20 @@ describe("assetPrefix end-to-end build", () => {
       }
     };
     collectFiles(clientDir);
+    const stylesheetUrlsInJs: string[] = [];
     for (const file of builtFiles.filter((file) => /\.[cm]?js$/.test(file))) {
-      expect(fs.readFileSync(file, "utf8"), file).not.toContain("?dpl=dpl_123");
+      const code = fs.readFileSync(file, "utf8");
+      expect(code, file).not.toMatch(/\.[cm]?js\?dpl=dpl_123/);
+      for (const match of code.matchAll(/\/_next\/static\/[^"'`\s]+\.css(?:\?[^"'`\s]*)?/g)) {
+        stylesheetUrlsInJs.push(match[0]);
+      }
+    }
+    // A stylesheet has no module identity. It keeps the query the server links
+    // it with, so Vite's preload helper finds that `<link>` instead of
+    // appending an unversioned copy after the server-rendered styles.
+    expect(stylesheetUrlsInJs.length).toBeGreaterThan(0);
+    for (const url of stylesheetUrlsInJs) {
+      expect(url).toMatch(/\.css\?dpl=dpl_123$/);
     }
     // public/ files are not versioned build assets.
     expect(findPublicCssMaskUrl(clientDir)).toBe("/heart-mask.svg");
@@ -667,6 +705,9 @@ describe("assetPrefix end-to-end build", () => {
       expect(bootstrapModuleUrl).not.toContain("dpl=");
       for (const assetUrl of assetUrls.filter((url) => /\.js(?:[?#]|$)/.test(url))) {
         expect(assetUrl).not.toContain("dpl=");
+      }
+      for (const assetUrl of assetUrls.filter((url) => /\.css(?:[?#]|$)/.test(url))) {
+        expect(assetUrl).toContain("dpl=dpl_123");
       }
     } finally {
       server.close();
