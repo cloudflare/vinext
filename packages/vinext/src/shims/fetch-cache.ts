@@ -958,7 +958,10 @@ function markUncachedFetchForPageOutput(input: string | URL | Request): void {
   // markCurrentScopeAsDynamic() in patch-fetch, which names every uncached
   // fetch (`no-store` too) by its resolved revalidate of 0.
   // Ported from Next.js: packages/next/src/server/lib/patch-fetch.ts
-  throwIfMarkDynamicError((route) => `\`revalidate: 0 fetch ${String(input)} ${route}\``);
+  // A Request stringifies as canary's template literal does it.
+  const fetchInput =
+    input instanceof Request ? Object.prototype.toString.call(input) : String(input);
+  throwIfMarkDynamicError((route) => `\`revalidate: 0 fetch ${fetchInput} ${route}\``);
   addDynamicFetchObservation(input);
   // Next.js lowers the active prerender store to zero when an uncached fetch
   // makes the render dynamic. `force-static` is the exception: dynamic usage

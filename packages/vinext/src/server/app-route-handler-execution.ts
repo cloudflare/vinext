@@ -311,7 +311,9 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
         new Error(
           getAppRouteStaticGenerationErrorMessage(
             options.routePattern,
-            typeof expression === "function" ? expression(options.routePattern) : expression,
+            typeof expression === "function"
+              ? expression(options.routePattern ?? "unknown route")
+              : expression,
           ),
         );
     }
