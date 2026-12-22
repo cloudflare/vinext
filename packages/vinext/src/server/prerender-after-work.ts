@@ -31,15 +31,16 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER} and no body (see
  * afterErrorResponse).
  *
- * A render that used a dynamic API has its `after()` work dropped, never
- * awaited: in Next.js that API interrupts the route's prerender
- * (`isDynamicUsageError`), before `executeAfter()`. The request's render
- * dynamic latch is that signal, not the response's Cache-Control: a stored
- * metadata route or a middleware response can carry `no-store` of its own.
- * Next.js still awaits `executeAfter()` for a page whose dynamic API ran
- * only inside a Suspense boundary (the error is digested there). vinext's
- * dynamic APIs don't throw, so it can't tell that page from one that used the
- * API in its shell, and drops the work of both (a known limitation).
+ * A render that used a dynamic API is left as it was: its `after()` work still
+ * runs once the body closes, but the build doesn't wait for it, and a failed
+ * task is only logged. In Next.js a dynamic API in the shell interrupts the
+ * route's prerender (`isDynamicUsageError`) before `executeAfter()`, while for
+ * a page whose dynamic API ran only inside a Suspense boundary (the error is
+ * digested there) it still awaits `executeAfter()` (export/routes/app-page.ts).
+ * vinext's dynamic APIs don't throw, so it can't tell those pages apart (a
+ * known limitation). The request's render dynamic latch is the signal, not the
+ * response's Cache-Control: a stored metadata route or a middleware response
+ * can carry `no-store` of its own.
  *
  * A page whose segment config makes it dynamic (`force-dynamic`, or
  * `revalidate = 0` without `force-static`) has its `after()` work dropped too:
@@ -64,13 +65,12 @@ export async function finishBuildPrerenderResponse(
   ctx: UnifiedRequestContext,
   isRouteHandler: boolean,
 ): Promise<Response> {
-  if (
+  const dropped =
     // The page's segment config left it dynamic (app-page-dispatch.ts).
     ctx.afterContext.cancelled === true ||
-    ensureRenderDynamicLatch(ctx).dynamic ||
-    (isRouteHandler && response.status >= 400 && response.status !== 404)
-  ) {
-    runner.cancel();
+    (isRouteHandler && response.status >= 400 && response.status !== 404);
+  if (dropped || ensureRenderDynamicLatch(ctx).dynamic) {
+    if (dropped) runner.cancel();
     if (!BUILD_AFTER_HEADERS.some((name) => response.headers.has(name))) {
       return response;
     }

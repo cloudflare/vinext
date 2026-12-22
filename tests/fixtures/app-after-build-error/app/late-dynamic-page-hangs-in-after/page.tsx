@@ -13,7 +13,8 @@ async function LateDynamic() {
 // its export (export/routes/app-page.ts) still awaits executeAfter() before it
 // leaves the page dynamic. vinext's dynamic APIs set the render dynamic latch
 // without throwing, so it can't tell this page from one that used the API in
-// its shell, where Next.js skips that wait. It drops the after() work of both.
+// its shell, where Next.js skips that wait. It runs the after() work of both
+// once the body closes, without waiting for it.
 export default function Index() {
   after(() => new Promise<never>(() => {}));
   after(new Promise<never>(() => {}));

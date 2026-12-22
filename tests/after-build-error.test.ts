@@ -18,7 +18,7 @@
  * metadata route, which vinext does prerender and Next.js exports as a route
  * handler, stands in for them.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -67,8 +67,15 @@ async function prerenderFixture(
 describe("after() errors at build time fail the build", () => {
   let outDir: string;
   let result: PrerenderResult;
+  // The prerender server runs in this process: its after() task failures are
+  // logged here.
+  const errorMessages: string[] = [];
+  const consoleError = vi.spyOn(console, "error");
 
   beforeAll(async () => {
+    consoleError.mockImplementation((...args: unknown[]) => {
+      errorMessages.push(args.map(String).join(" "));
+    });
     outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-error-"));
     // A next.config header with the build's after-error header name must not
     // fail a page whose after() work succeeded.
@@ -118,6 +125,7 @@ describe("after() errors at build time fail the build", () => {
   }, 180_000);
 
   afterAll(() => {
+    consoleError.mockRestore();
     if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
   });
 
@@ -266,15 +274,30 @@ describe("after() errors at build time fail the build", () => {
     });
   });
 
-  it("leaves a page whose dynamic API runs inside Suspense dynamic, dropping its after() work (known limitation)", () => {
+  it("leaves a page whose dynamic API runs inside Suspense dynamic, without waiting for its after() work (known limitation)", () => {
     // Next.js waits for this page's after() work (see the page's comment).
     // vinext can't tell a dynamic API inside Suspense from one in the shell,
-    // so it drops the work as it does for the shell, where Next.js does too.
-    // beforeAll would time out if the build started this page's after()
-    // callbacks, whose work never settles.
+    // so it doesn't wait, as for the shell, where Next.js doesn't either.
+    // beforeAll would time out if the build waited for this page's after()
+    // work, which never settles.
     expect(
       result.routes.find((r) => r.route === "/late-dynamic-page-hangs-in-after"),
     ).toMatchObject({ status: "skipped", reason: "dynamic" });
+  });
+
+  it("still runs the after() work of a page whose dynamic API runs inside Suspense, logging its failure", async () => {
+    expect(
+      result.routes.find((r) => r.route === "/late-dynamic-page-throws-in-after"),
+    ).toMatchObject({ status: "skipped", reason: "dynamic" });
+    await vi.waitFor(() => {
+      expect(
+        errorMessages.some(
+          (message) =>
+            message.startsWith("[vinext] after() task failed:") &&
+            message.includes('after() ran on route "/late-dynamic-page-throws-in-after"'),
+        ),
+      ).toBe(true);
+    });
   });
 
   it("leaves a metadata route whose body uses a dynamic API dynamic, without waiting for its after() work", () => {
