@@ -30,6 +30,7 @@ import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/se
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
 import {
   createRenderDynamicLatch,
+  getAfterPhaseRequestApiError,
   getHeadersShimState as _getState,
   headersShimAls as _als,
   isInsideAnyCacheScope,
@@ -46,6 +47,7 @@ import {
 
 export {
   createRenderDynamicLatch,
+  getAfterPhaseRequestApiError,
   getHeadersAccessPhase,
   getRequestRoutePattern,
   isInsideAnyCacheScope,
@@ -1025,6 +1027,9 @@ export function headersContextFromRequest(
  * the context is already available).
  */
 export function headers(): Promise<Headers> & Headers {
+  // Thrown before returning, as Next.js does.
+  const afterPhaseError = getAfterPhaseRequestApiError("headers");
+  if (afterPhaseError) throw afterPhaseError;
   markRenderRequestApiUsage("headers");
   try {
     throwIfInsideCacheScope("headers()");
@@ -1075,6 +1080,9 @@ export function headers(): Promise<Headers> & Headers {
  * Returns a ReadonlyRequestCookies-like object.
  */
 function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
+  // Thrown before returning, as Next.js does.
+  const afterPhaseError = getAfterPhaseRequestApiError("cookies");
+  if (afterPhaseError) throw afterPhaseError;
   markRenderRequestApiUsage("cookies");
   try {
     throwIfInsideCacheScope("cookies()");

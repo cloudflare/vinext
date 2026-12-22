@@ -3,6 +3,10 @@ import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import {
+  NOT_FOUND_PAGE_ROUTE,
+  runInPageRenderScope,
+} from "vinext/shims/internal/request-api-phase";
+import {
   _captureRequestScopedCacheLifeAccessors,
   _isOnDemandRevalidate,
 } from "vinext/shims/cache-request-state";
@@ -55,6 +59,7 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
   buildAppPageSpecialErrorResponse,
@@ -68,6 +73,7 @@ import { buildRscRedirectFlightStream } from "./app-rsc-redirect-flight.js";
 import { resolveAppPageMethodResponse } from "./app-page-method.js";
 import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
+  appPageInterceptRouteName,
   appPageInterceptRoutePattern,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfig,
@@ -642,6 +648,8 @@ async function runAppPageRevalidationContext<
     draftModeSecret: string;
     dynamicConfig?: string;
     params: AppPageParams;
+    /** The rendered page's route, as Next.js names it in errors. */
+    renderRoute: string;
     rootParams?: RootParams;
     routePattern: string;
     /** The route cache-scope errors name, when it isn't `routePattern`. */
@@ -672,17 +680,19 @@ async function runAppPageRevalidationContext<
   });
 
   const revalidation = runWithRequestContext(requestContext, () =>
-    runInWorkStoreScope(async () => {
-      ensureFetchPatch();
-      setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
-      setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
-      options.setNavigationContext({
-        pathname: options.displayPathname ?? options.cleanPathname,
-        searchParams: new URLSearchParams(),
-        params: options.params,
-      });
-      return await runWithFetchDedupe(renderFn);
-    }),
+    runInPageRenderScope(options.renderRoute, () =>
+      runInWorkStoreScope(async () => {
+        ensureFetchPatch();
+        setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
+        setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
+        options.setNavigationContext({
+          pathname: options.displayPathname ?? options.cleanPathname,
+          searchParams: new URLSearchParams(),
+          params: options.params,
+        });
+        return await runWithFetchDedupe(renderFn);
+      }),
+    ),
   );
   try {
     return await revalidation;
@@ -778,7 +788,16 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
   const dispatch = () =>
-    runWithFetchDedupe(async () => dispatchAppPageInner(await withResolvedIntercept(options)));
+    runWithFetchDedupe(async () => {
+      const resolved = await withResolvedIntercept(options);
+      // Next.js names an interception as its own page in errors.
+      const route =
+        (resolved.interceptState?.kind === "none"
+          ? null
+          : appPageInterceptRouteName(resolved.interceptState?.intercept.sourcePageSegments)) ??
+        patternToNextRoute(resolved.route.pattern);
+      return runInPageRenderScope(route, () => dispatchAppPageInner(resolved));
+    });
   let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
     response = await dispatch();
@@ -1271,6 +1290,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             draftModeSecret: options.draftModeSecret,
             dynamicConfig: revalidationDynamicConfig,
             params: revalidationTarget.navigationParams,
+            // A source-route interception renders the interception, not its
+            // backing source route.
+            renderRoute:
+              appPageInterceptRouteName(
+                revalidationTarget.interceptOpts?.interceptSourcePageSegments,
+              ) ?? patternToNextRoute(revalidationTarget.route.pattern),
             rootParams: revalidationRootParams,
             routePattern: revalidationTarget.route.pattern,
             // An interception regenerates as its own page, as it renders.
@@ -1545,10 +1570,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
         return markRouteMissResponse(notFoundStaticAssetResponse(headers, options.request.method));
       }
-      const renderedNotFound = await options.renderHttpAccessFallbackPage(
-        404,
-        { matchedParams: {}, routeMiss: true },
-        options.middlewareContext,
+      // The miss renders Next.js's standalone /_not-found page, not this route.
+      const renderedNotFound = await runInPageRenderScope(NOT_FOUND_PAGE_ROUTE, () =>
+        options.renderHttpAccessFallbackPage(
+          404,
+          { matchedParams: {}, routeMiss: true },
+          options.middlewareContext,
+        ),
       );
       const cachePolicy = {
         dynamicStaleTimeSeconds: options.dynamicStaleTimeSeconds,

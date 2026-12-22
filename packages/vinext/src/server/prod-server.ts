@@ -97,7 +97,10 @@ import { computeClientRuntimeMetadata } from "../utils/client-runtime-metadata.j
 import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-assets.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
-import { shouldCallPagesStaticPathsForBuild } from "./pages-static-paths-usage.js";
+import {
+  callPagesStaticPaths,
+  shouldCallPagesStaticPathsForBuild,
+} from "./pages-static-paths-usage.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
@@ -2610,7 +2613,7 @@ type PagesServerEntryPageRoute = {
   module?: {
     default?: { getInitialProps?: unknown };
     getServerSideProps?: unknown;
-    getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => Promise<unknown>;
+    getStaticPaths?: unknown;
     getStaticProps?: unknown;
   };
 };
@@ -2622,9 +2625,10 @@ function isPagesServerEntryPageRoute(value: unknown): value is PagesServerEntryP
   if (!("module" in value) || value.module === undefined) return true;
   const pageModule = value.module;
   if (pageModule === null) return true;
-  if (typeof pageModule !== "object") return false;
-
-  return !("getStaticPaths" in pageModule) || typeof pageModule.getStaticPaths === "function";
+  // Keep the module whatever its exports are: the prerender endpoint validates
+  // them as `next build` does, and fails the route for an invalid
+  // `getStaticPaths`.
+  return typeof pageModule === "object";
 }
 
 function readPagesServerEntryPageRoutes(value: unknown): PagesServerEntryPageRoute[] | undefined {
@@ -2947,13 +2951,18 @@ async function createPagesRouterRequestHandler(
             patternToNextFormat(route.pattern),
             route.isDynamic !== false,
           );
-        const fn = route?.module?.getStaticPaths;
-        if (!callsStaticPaths || typeof fn !== "function") {
+        // Without the export the page has no static paths. Any other value is
+        // called, as `next build` does, so one that isn't a function fails.
+        const getStaticPaths = route?.module?.getStaticPaths;
+        if (!callsStaticPaths || !getStaticPaths) {
           res.writeHead(204);
           res.end();
           return;
         }
-        const result = await fn({ locales, defaultLocale });
+        const result = await callPagesStaticPaths(getStaticPaths, {
+          locales,
+          defaultLocale,
+        });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
