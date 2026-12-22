@@ -699,6 +699,9 @@ export function replaceConsumerEnvironmentConditions(
           overwriteGap(effects.at(-1)!.end, selected.start, "), (");
           overwriteGap(selected.end, node.end, "))");
         } else {
+          // Fold the selected arm first: a nested ternary that ends where this
+          // one does would otherwise overwrite the `)` appended below.
+          visit(selected, scope);
           // A conditional yields the value of its arm, never a reference, so
           // `delete (c ? obj.x : 0)` must not delete and
           // `(c ? obj.method : f)()` must not bind `obj`.
@@ -708,7 +711,6 @@ export function replaceConsumerEnvironmentConditions(
           } else {
             output.appendLeft(selected.end, ")");
           }
-          visit(selected, scope);
         }
         changed = true;
         return;

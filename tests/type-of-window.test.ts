@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { createBuilder, parseAst, type ESTree, type Plugin } from "vite";
+import { createBuilder, parseAst, parseSync, type ESTree, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
 import { forEachAstChild } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
@@ -776,6 +776,20 @@ const b = (import.meta.env.PROD ? obj.method! : fallback)()`,
     );
     expect(typed?.code).toContain("const a = ((0, obj.method as () => unknown))()");
     expect(typed?.code).toContain("const b = ((0, obj.method!))()");
+  });
+
+  it("keeps both closing parentheses of folded nested ternaries", () => {
+    const source = `const a = import.meta.env.DEV ? z : import.meta.env.PROD ? obj.y : x
+const b = import.meta.env.PROD ? (import.meta.env.DEV ? z : y) : x
+const c = typeof window !== "undefined" ? z : typeof window === "undefined" ? y : x`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      typeofWindow: "undefined",
+    });
+    expect(result?.code).toContain("const a = ((0, obj.y))");
+    expect(result?.code).toContain("const b = ((0, y))");
+    expect(result?.code).toContain("const c = ((0, y))");
+    expect(parseSync("x.js", result!.code).errors).toEqual([]);
   });
 
   it("folds nothing when the user defines import.meta itself", () => {
