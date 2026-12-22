@@ -12686,8 +12686,8 @@ describe("double-encoded path handling in middleware", () => {
       },
     ]);
     expect(code).toContain("createAppRscRouteMatcher as __createAppRscRouteMatcher");
-    expect(code).toContain("return __routeMatcher.matchRoute(url);");
-    expect(code).toContain("return __routeMatcher.matchRequestRoute(url);");
+    expect(code).toContain("return __routeMatcher.matchRoute(url, excludedPatterns);");
+    expect(code).toContain("return __routeMatcher.matchRequestRoute(url, excludedPatterns);");
 
     const routeMatchingSource = await readFile(
       new URL("../packages/vinext/src/server/app-rsc-route-matching.ts", import.meta.url),
