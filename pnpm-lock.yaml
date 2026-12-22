@@ -1601,6 +1601,8 @@ importers:
 
   tests/fixtures/app-ppr-root-params-cloudflare-bindings: {}
 
+  tests/fixtures/app-ppr-root-params-invalid-result: {}
+
   tests/fixtures/app-ppr-root-params-parallel-slot: {}
 
   tests/fixtures/app-prerender-error-output: {}

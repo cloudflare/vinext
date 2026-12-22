@@ -121,6 +121,9 @@ describe("App prerender endpoint helpers", () => {
     await expect(response?.json()).resolves.toEqual({
       error: "Error: generateStaticParams must return an array of objects",
       stack: expect.stringContaining("Error: generateStaticParams must return an array of objects"),
+      // vinext's own validation, which path discovery never skips as an app
+      // failure that may need the Workers runtime.
+      validation: true,
     });
   });
 
@@ -159,6 +162,7 @@ describe("App prerender endpoint helpers", () => {
         "Route /[lang]/[locale]/other/[slug] used `import('next/root-params').lang()` inside `generateStaticParams`",
       ),
       stack: expect.any(String),
+      validation: true,
     });
   });
 

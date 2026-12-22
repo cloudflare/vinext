@@ -7,6 +7,7 @@ import {
 import { patternToNextRoute } from "../routing/route-pattern.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
+import { createPrerenderValidationError } from "./prerender-validation-error.js";
 
 type GenerateStaticParamsFunction = (input: { params: RootParams }) => unknown;
 
@@ -34,7 +35,7 @@ type AppPrerenderStaticParamsResolver = (input: AppPrerenderStaticParamsResolver
  * as an empty result that later providers continue from.
  */
 function invalidGenerateStaticParamsResult(message: string): never {
-  throw new Error(message);
+  throw createPrerenderValidationError(message);
 }
 
 /**

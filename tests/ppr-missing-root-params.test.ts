@@ -140,6 +140,16 @@ it("still checks the other routes when one route's generateStaticParams needs Cl
   );
 }, 120_000);
 
+// Only a failure of the app's own generator is skipped. Malformed output is
+// vinext's own check, which Next.js runs in every mode, so the plain build
+// still fails on it.
+it("fails a plain build when generateStaticParams returns malformed output", async () => {
+  const result = await build("app-ppr-root-params-invalid-result");
+  expect(result.ok, result.output.slice(-4000)).toBe(false);
+  expect(result.output).toContain("generateStaticParams must return an array of objects");
+  expect(result.output).not.toContain("Warning: skipped the Cache Components root param check");
+}, 120_000);
+
 // Next.js checks root params only for a route with partial prerendering
 // (build/static-paths/app.ts validateParams), so the same app without
 // cacheComponents builds. With prerendering, the Cache Components app that

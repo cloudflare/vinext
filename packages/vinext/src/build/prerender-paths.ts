@@ -161,11 +161,15 @@ type PathDiscoveryRetryOptions = {
 
 /**
  * A failure the discovery endpoint reports from the app's own
- * generateStaticParams or getStaticPaths (its JSON `{ error }` envelope).
+ * generateStaticParams or getStaticPaths (its JSON `{ error }` envelope),
+ * not one vinext raised validating it (`validation`).
  */
 class PathDiscoveryUserError extends Error {}
 
-function readDiscoveryUserFailure(response: Response, text: string): string | null {
+function readDiscoveryUserFailure(
+  response: Response,
+  text: string,
+): { message: string; validation: boolean } | null {
   if (
     response.status !== 500 ||
     !response.headers.get("content-type")?.includes("application/json")
@@ -175,8 +179,10 @@ function readDiscoveryUserFailure(response: Response, text: string): string | nu
   try {
     const value = JSON.parse(text) as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-    const error = (value as { error?: unknown }).error;
-    return typeof error === "string" && error.length > 0 ? error : null;
+    const { error, validation } = value as { error?: unknown; validation?: unknown };
+    return typeof error === "string" && error.length > 0
+      ? { message: error, validation: validation === true }
+      : null;
   } catch {
     return null;
   }
@@ -441,14 +447,14 @@ async function fetchDiscoveryEndpoint(
       const redirected = res.status >= 300 && res.status < 400;
       const userFailure = redirected ? null : readDiscoveryUserFailure(res, text);
       const detail =
-        userFailure ??
+        userFailure?.message ??
         (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(text) ? text.trim() : "");
       const message = `path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
       lastError = redirected
         ? new Error(
             `path discovery returned a redirect (HTTP ${res.status}); refusing to follow it with the prerender secret`,
           )
-        : userFailure !== null
+        : userFailure !== null && !userFailure.validation
           ? new PathDiscoveryUserError(message)
           : new Error(message);
       // A newly applied route can briefly reach the previous Worker (404, or a
