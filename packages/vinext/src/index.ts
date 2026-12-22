@@ -442,6 +442,7 @@ import {
   validatePageExports,
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
+import { createRelayPlugins } from "./plugins/relay.js";
 import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
@@ -3421,8 +3422,66 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     }),
   });
 
+  // A PostCSS config only vinext's CommonJS fallback loads, which then failed,
+  // with the search path it was found from. Reported once the final config
+  // shows Vite would load that config.
+  let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
+
   const plugins: PluginOption[] = [
     buildLifecyclePlugins[0],
+    {
+      // Resolve PostCSS string plugin names that Vite can't handle.
+      // Next.js projects commonly use array-form plugins like
+      // `plugins: ["@tailwindcss/postcss"]` which postcss-load-config
+      // doesn't resolve (only object-form keys are resolved). We detect
+      // this and resolve the strings to actual plugin functions, then
+      // inject via css.postcss so Vite uses the resolved plugins. The same
+      // goes for configs only vinext's CommonJS fallback can load (a
+      // CommonJS file that "type": "module" makes Node load as ESM).
+      //
+      // Vite decides from the final merged config whether it loads the
+      // PostCSS config and from where, so this runs as late as a config hook
+      // can: it skips an inline css.postcss object, searches from a string
+      // css.postcss, and skips lightningcss as the CSS transformer
+      // (vinext's `experimental.useLightningcss`, the user's or another
+      // plugin's), since Vite never loads the PostCSS config then. A plugin
+      // after this one may still change them in its own post-ordered config
+      // hook, so a failure to load the config is only reported from the
+      // resolved config, when Vite would still load it.
+      name: "vinext:postcss-config",
+      enforce: "post",
+      config: {
+        order: "post",
+        async handler(config) {
+          postcssConfigFailure = undefined;
+          if (config.css?.transformer === "lightningcss") return;
+          const userPostcss = config.css?.postcss;
+          // Like Vite, any string is a search path, even an empty one.
+          const searchPath = typeof userPostcss === "string" ? userPostcss : undefined;
+          if (userPostcss != null && searchPath === undefined) return;
+          // oxlint-disable-next-line typescript/no-explicit-any
+          let postcssOverride: { plugins: any[] } | undefined;
+          try {
+            postcssOverride = await resolvePostcssStringPlugins(root, searchPath);
+          } catch (error) {
+            postcssConfigFailure = { error, searchPath };
+            return;
+          }
+          return postcssOverride ? { css: { postcss: postcssOverride } } : undefined;
+        },
+      },
+      configResolved(config) {
+        const failure = postcssConfigFailure;
+        postcssConfigFailure = undefined;
+        if (!failure || config.css.transformer === "lightningcss") return;
+        // Vite loads the config file from the same search path, which only
+        // vinext's fallback can load: report why it failed there.
+        const postcss: unknown = config.css.postcss;
+        const searchPath = typeof postcss === "string" ? postcss : undefined;
+        if (postcss != null && searchPath === undefined) return;
+        if (searchPath === failure.searchPath) throw failure.error;
+      },
+    },
     {
       // The main config hook runs early (enforce: "pre") and derives the
       // default output directories from the `build.outDir` it sees then. A
@@ -4658,19 +4717,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             (p.name === "nitro" || p.name.startsWith("nitro:")),
         );
 
-        // Resolve PostCSS string plugin names that Vite can't handle.
-        // Next.js projects commonly use array-form plugins like
-        // `plugins: ["@tailwindcss/postcss"]` which postcss-load-config
-        // doesn't resolve (only object-form keys are resolved). We detect
-        // this and resolve the strings to actual plugin functions, then
-        // inject via css.postcss so Vite uses the resolved plugins.
-        // Only do this if the user hasn't already set css.postcss inline.
-        // oxlint-disable-next-line typescript/no-explicit-any
-        let postcssOverride: { plugins: any[] } | undefined;
-        if (!config.css?.postcss || typeof config.css.postcss === "string") {
-          postcssOverride = await resolvePostcssStringPlugins(root);
-        }
-
         // Translate `sassOptions` from next.config into Vite's
         // `css.preprocessorOptions.scss` / `.sass` shape so SCSS variables
         // defined via `additionalData` / `prependData`, partials resolved
@@ -5217,7 +5263,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                   },
                 }
               : {}),
-            ...(postcssOverride ? { postcss: postcssOverride } : {}),
             preprocessorOptions: (() => {
               // Tilde importer: strip the leading ~ and resolve the rest
               // either from node_modules (~pkg/...) or project root (~/).
@@ -5745,6 +5790,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 }),
               },
             },
+            // A Worker pinned to the `ssr` environment, as `vinext init` does,
+            // builds to `<build.outDir>/server` like the App Router's `rsc`
+            // Worker, where the generated Wrangler scripts read its config.
+            ...(config.environments?.ssr?.build?.outDir === undefined
+              ? { ssr: { build: { outDir: path.join(buildOutDir, "server") } } }
+              : {}),
           };
         } else if (shouldInjectPlainPagesEnvironments) {
           // Plain Pages Router (Node): define client + ssr environments so
@@ -6665,6 +6716,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               nextConfig?.basePath,
               nextConfig?.trailingSlash,
               {
+                projectRoot: root,
                 redirects: nextConfig?.redirects,
                 rewrites: nextConfig?.rewrites,
                 headers: nextConfig?.headers,
@@ -9593,6 +9645,13 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // compiler.relay: replace Relay `graphql` tagged templates with imports of
+    // their generated artifacts, in every environment, in dev and build.
+    ...createRelayPlugins({
+      getConfig: () => nextConfig?.relay ?? null,
+      getRoot: () => root,
+      getTranspiledPackages: () => nextConfig?.turbopackTranspilePackages ?? [],
+    }),
     // Strip console.* calls from the client bundle when compiler.removeConsole
     // is enabled in next.config. Inspired by Next.js's SWC remove_console transform.
     // NOTE: Next.js applies this to both client and server (set in

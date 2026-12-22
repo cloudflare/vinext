@@ -290,6 +290,27 @@ export function createUseCacheAccessError(apiName: string): Error {
 }
 
 /**
+ * Record an error thrown by a request API inside a "use cache" scope on that
+ * scope and on the request, so it survives user try/catch (the scope does not
+ * store its result) and can be forwarded to the dev overlay on client-side
+ * navigations.
+ * Ported from Next.js: workStore.invalidDynamicUsageError assignment in
+ * packages/next/src/server/app-render/app-render.tsx
+ * https://github.com/vercel/next.js/commit/f5e54c06726b571a042fce67417e40a29f6b8689
+ */
+export function recordUseCacheInvalidDynamicUsageError(error: Error): void {
+  try {
+    const cacheCtx = _getUseCacheGuardContext();
+    if (cacheCtx) cacheCtx.invalidDynamicUsageError = error;
+    const ctx = getRequestContext();
+    if (ctx) ctx.invalidDynamicUsageError = error;
+    propagateInvalidDynamicUsageError(getHeadersShimState(), error);
+  } catch {
+    // Ignore — best-effort recording for dev diagnostics
+  }
+}
+
+/**
  * Throw if the current execution is inside a "use cache" or unstable_cache()
  * scope. Called by dynamic request APIs (headers, cookies, connection) to
  * prevent request-specific data from being frozen into cached results.
@@ -299,20 +320,7 @@ export function createUseCacheAccessError(apiName: string): Error {
 export function throwIfInsideCacheScope(apiName: string): void {
   if (_isInsidePublicUseCache()) {
     const error = createUseCacheAccessError(apiName);
-    // Record the error on the request context so it survives user try/catch
-    // and can be forwarded to the dev overlay on client-side navigations.
-    // Ported from Next.js: workStore.invalidDynamicUsageError assignment in
-    // packages/next/src/server/app-render/app-render.tsx
-    // https://github.com/vercel/next.js/commit/f5e54c06726b571a042fce67417e40a29f6b8689
-    try {
-      const cacheCtx = _getUseCacheGuardContext();
-      if (cacheCtx) cacheCtx.invalidDynamicUsageError = error;
-      const ctx = getRequestContext();
-      if (ctx) ctx.invalidDynamicUsageError = error;
-      propagateInvalidDynamicUsageError(getHeadersShimState(), error);
-    } catch {
-      // Ignore — best-effort recording for dev diagnostics
-    }
+    recordUseCacheInvalidDynamicUsageError(error);
     throw error;
   }
   if (_isInsideUnstableCache()) {

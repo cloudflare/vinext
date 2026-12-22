@@ -792,7 +792,7 @@ async function resolvesToStaticExport(
     Reflect.set(process.env, "NODE_ENV", "production");
     const nextConfig = inline
       ? await resolveNextConfigInput(inline, PHASE_PRODUCTION_BUILD)
-      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD);
+      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD, { silent: true });
     return nextConfig?.output === "export";
   } catch {
     return false;

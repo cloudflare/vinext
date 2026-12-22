@@ -1,0 +1,11 @@
+import { graphql } from "../lib/graphql.js";
+
+export const mdxQuery = graphql`
+  query mdxQuery {
+    greeting
+  }
+`;
+
+# Relay in MDX
+
+The query is **{mdxQuery.params.name}**.

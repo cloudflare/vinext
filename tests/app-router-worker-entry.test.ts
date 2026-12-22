@@ -13,6 +13,7 @@ import {
   VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { serializeWorkerCacheabilityProbeRoute } from "../packages/vinext/src/server/cacheability-request.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
@@ -98,6 +99,17 @@ export default async function rscHandler(request, _ctx, dispatchResponseStage, _
     const rejected = await dispatchResponseStage(
       request,
       { kind: "hybrid-pages", isDataRequest: false, noFallbackRoutes: [] },
+      { cache: "bypass" },
+    );
+    await rejected.body?.cancel();
+    return Response.redirect("https://example.com/elsewhere", 307);
+  }
+  if (new URL(request.url).pathname === "/app-rejected-terminal") {
+    // A closed App route rejects the slug in the response stage, then a
+    // fallback rewrite to an external URL answers in request routing.
+    const rejected = await dispatchResponseStage(
+      request,
+      { kind: "app-page", reportRouteMiss: true },
       { cache: "bypass" },
     );
     await rejected.body?.cancel();
@@ -381,74 +393,86 @@ describe("App Router Production server worker entry compatibility", () => {
     }
   });
 
-  it("classifies a probe that request routing answers past a Pages rejection", async () => {
-    const dispatch = vi.fn(
-      async () =>
-        new Response(null, {
-          status: 404,
-          headers: {
-            [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue("/closed/:id"),
-          },
-        }),
-    );
-
-    let server: Awaited<ReturnType<typeof createServer>> | undefined;
-    try {
-      server = await createServer({
-        appType: "custom",
-        configFile: false,
-        logLevel: "silent",
-        plugins: [workerEntryVirtualModules()],
-        resolve: {
-          alias: {
-            "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
-          },
-        },
-        server: { middlewareMode: true },
-      });
-      const entry = (await server.ssrLoadModule(
-        path.resolve(
-          import.meta.dirname,
-          "../packages/vinext/src/server/app-request-stage-independent-entry.ts",
-        ),
-      )) as {
-        handleRequestStage(
-          request: Request,
-          env: unknown,
-          ctx: undefined,
-          dispatchResponseStage: typeof dispatch,
-        ): Promise<Response>;
-      };
-      const response = await entry.handleRequestStage(
-        new Request("https://example.com/rejected-terminal?__vinext_cacheability_probe=one", {
-          headers: {
-            [VINEXT_CACHEABILITY_PROBE_HEADER]: "1",
-            [VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER]: serializeWorkerCacheabilityProbeRoute({
-              kind: "pages-page",
-              pattern: "/closed/:id",
-            }),
-            [VINEXT_PRERENDER_SECRET_HEADER]: "worker-prerender-secret",
-          },
-        }),
-        undefined,
-        undefined,
-        dispatch,
+  it.each([
+    {
+      name: "a Pages `fallback: false`",
+      pathname: "/rejected-terminal",
+      kind: "pages-page" as const,
+      rejectionHeaders: [
+        [VINEXT_PAGES_NO_FALLBACK_HEADER, pagesNoFallbackHeaderValue("/closed/:id")],
+      ] satisfies [string, string][],
+    },
+    {
+      name: "an App dynamicParams = false",
+      pathname: "/app-rejected-terminal",
+      kind: "app-page" as const,
+      rejectionHeaders: [[VINEXT_ROUTE_MISS_HEADER, "1"]] satisfies [string, string][],
+    },
+  ])(
+    "classifies a probe that request routing answers past $name rejection",
+    async ({ pathname, kind, rejectionHeaders }) => {
+      const dispatch = vi.fn(
+        async () => new Response(null, { status: 404, headers: rejectionHeaders }),
       );
 
-      expect(dispatch).toHaveBeenCalledOnce();
-      expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toMatchObject({
-        kind: "pages-page",
-        pattern: "/closed/:id",
-        scope: "identity",
-        state: "dynamic",
-        status: 307,
-        version: 1,
-      });
-    } finally {
-      await server?.close();
-    }
-  });
+      let server: Awaited<ReturnType<typeof createServer>> | undefined;
+      try {
+        server = await createServer({
+          appType: "custom",
+          configFile: false,
+          logLevel: "silent",
+          plugins: [workerEntryVirtualModules()],
+          resolve: {
+            alias: {
+              "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
+            },
+          },
+          server: { middlewareMode: true },
+        });
+        const entry = (await server.ssrLoadModule(
+          path.resolve(
+            import.meta.dirname,
+            "../packages/vinext/src/server/app-request-stage-independent-entry.ts",
+          ),
+        )) as {
+          handleRequestStage(
+            request: Request,
+            env: unknown,
+            ctx: undefined,
+            dispatchResponseStage: typeof dispatch,
+          ): Promise<Response>;
+        };
+        const response = await entry.handleRequestStage(
+          new Request(`https://example.com${pathname}?__vinext_cacheability_probe=one`, {
+            headers: {
+              [VINEXT_CACHEABILITY_PROBE_HEADER]: "1",
+              [VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER]: serializeWorkerCacheabilityProbeRoute({
+                kind,
+                pattern: "/closed/:id",
+              }),
+              [VINEXT_PRERENDER_SECRET_HEADER]: "worker-prerender-secret",
+            },
+          }),
+          undefined,
+          undefined,
+          dispatch,
+        );
+
+        expect(dispatch).toHaveBeenCalledOnce();
+        expect(response.status).toBe(200);
+        await expect(response.json()).resolves.toMatchObject({
+          kind,
+          pattern: "/closed/:id",
+          scope: "identity",
+          state: "dynamic",
+          status: 307,
+          version: 1,
+        });
+      } finally {
+        await server?.close();
+      }
+    },
+  );
 
   it("validates CDN routing and stamps build identity at the request-stage boundary", async () => {
     // No Next.js test port applies: CDN adapter validation and staged Worker
@@ -717,9 +741,17 @@ describe("App Router Production server worker entry compatibility", () => {
       expect(admitted.headers.get("x-middleware-image")).toBe("admitted");
       expect(fetchAsset).toHaveBeenCalledOnce();
 
-      // A source is served only as a public file; it never renders a page.
-      expect((await requestImage("/page.png")).status).toBe(400);
-      expect(dispatchResponseStage).not.toHaveBeenCalled();
+      // A source a route serves renders in the response stage, like a direct
+      // request (Next.js: test/e2e/og-api/index.test.ts). This one's body is
+      // not an image, which Next.js' imageOptimizerTransform refuses as no
+      // valid image.
+      const page = await requestImage("/page.png");
+      expect(page.status).toBe(400);
+      expect(await page.text()).toBe("The requested resource isn't a valid image.");
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [pageRequest] = dispatchResponseStage.mock.calls[0] as unknown as [Request];
+      expect(new URL(pageRequest.url).pathname).toBe("/page.png");
+      expect(pageRequest.headers.has("cookie")).toBe(false);
       expect(fetchAsset).toHaveBeenCalledOnce();
 
       // A probe of a route that resolves to the image endpoint still receives

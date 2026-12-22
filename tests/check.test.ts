@@ -957,7 +957,7 @@ describe("analyzeConfig", () => {
         cacheHandlers: { default: "./handler.js" },
         reactCompiler: true,
         modularizeImports: {},
-        compiler: { relay: { src: "./" }, styledComponents: true, emotion: true },
+        compiler: { styledComponents: true, emotion: true },
         experimental: { dynamicIO: true, reactCompiler: true },
       };`,
     );
@@ -966,7 +966,6 @@ describe("analyzeConfig", () => {
     const status = (name: string) => items.find((i) => i.name === name)?.status;
     expect(status("cacheHandler")).toBe("unsupported");
     expect(status("cacheHandlers")).toBe("unsupported");
-    expect(status("compiler.relay")).toBe("unsupported");
     expect(status("experimental.dynamicIO")).toBe("unsupported");
     // Ignored, but the app still works — it only loses an optimization or type check.
     expect(status("reactCompiler")).toBe("partial");
@@ -994,7 +993,7 @@ describe("analyzeConfig", () => {
         reactMaxHeadersLength: 1000,
         turbopack: { resolveAlias: {} },
         instrumentationClientInject: ["./lib/rum.ts"],
-        compiler: { removeConsole: true, define: {} },
+        compiler: { removeConsole: true, define: {}, relay: { src: "./" } },
         experimental: {
           cacheLife: {},
           optimizePackageImports: ["my-lib"],
@@ -1014,6 +1013,7 @@ describe("analyzeConfig", () => {
     expect(status("generateBuildId")).toBe("supported");
     expect(status("deploymentId")).toBe("supported");
     expect(status("compiler.removeConsole")).toBe("supported");
+    expect(status("compiler.relay")).toBe("supported");
     expect(status("cacheMaxMemorySize")).toBe("supported");
     expect(status("cacheLife")).toBe("supported");
     expect(status("experimental.cacheLife")).toBe("supported");
