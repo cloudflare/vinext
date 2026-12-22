@@ -9881,8 +9881,8 @@ describe("createPopstateRestoreHandler", () => {
       shouldSkipScrollRestore: () => false,
     });
 
-    handler({ state: { __vinext_scrollY: 10 } } as PopStateEvent);
-    handler({ state: { __vinext_scrollY: 20 } } as PopStateEvent);
+    handler({ __vinext_scrollY: 10 });
+    handler({ __vinext_scrollY: 20 });
 
     expect(window.__VINEXT_RSC_PENDING__).toBe(secondNavigation.promise);
 
@@ -9927,7 +9927,7 @@ describe("createPopstateRestoreHandler", () => {
       shouldSkipScrollRestore: () => false,
     });
 
-    handler({ state: { __vinext_scrollY: 10 } } as PopStateEvent);
+    handler({ __vinext_scrollY: 10 });
     expect(window.__VINEXT_RSC_PENDING__).toBe(navigation.promise);
 
     activeNavigationId = 2;
@@ -9966,7 +9966,7 @@ describe("createPopstateRestoreHandler", () => {
       shouldSkipScrollRestore: (navId) => synchronouslyRestoredNavigationId === navId,
     });
 
-    handler({ state: { __vinext_scrollY: 10 } } as PopStateEvent);
+    handler({ __vinext_scrollY: 10 });
     synchronouslyRestoredNavigationId = activeNavigationId;
     restoreCalls.push({ __vinext_scrollY: 10, source: "sync" });
 

@@ -68,12 +68,14 @@ it.each([vinextCli, viteCli])(
         maxBuffer: 4 * 1024 * 1024,
       });
       expect(stdout).toContain("Build complete.");
-      expect(stderr).toContain('Error prerendering route "/binding"');
+      expect(stderr).toContain(
+        'Error occurred prerendering page "/binding". Read more: https://nextjs.org/docs/messages/prerender-error',
+      );
       expect(stderr).toContain(
         "Cloudflare bindings are unavailable during build-time prerendering",
       );
       expect(stderr).toContain("Use cache warming for binding-dependent routes.");
-      expect(stderr).not.toContain('Error prerendering route "/dynamic"');
+      expect(stderr).not.toContain('Error occurred prerendering page "/dynamic"');
       expect(stderr).not.toContain("prerender render pool failed to start");
 
       const manifest = JSON.parse(

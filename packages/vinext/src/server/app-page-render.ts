@@ -1332,10 +1332,12 @@ async function renderAppPageLifecycleImpl(
     resolveEarlyResponseCacheControl(options) === null;
 
   // Whether a prerender writes a special error that escaped the shell, as
-  // Next.js's build does. A speculative or fallback-shell prerender doesn't.
+  // Next.js's build does. A fallback-shell prerender doesn't. A speculative
+  // one, a page without segment config, does: Next.js prerenders every page,
+  // and stores a notFound() that no dynamic API read preceded with its status.
+  // One that read request data is marked dynamic below and skipped.
   const mayPrerenderShellSpecialError = (): boolean =>
     options.isPrerender === true &&
-    options.isSpeculativePrerender !== true &&
     options.pprFallbackShellSignal === undefined &&
     shouldCaptureRscForCacheMetadata &&
     capturedRscDataRef.value !== null &&
