@@ -422,7 +422,7 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   // shared with production, so deployed E2Es never call it.
   test.skip(backend === "workers-cache", "Workers Cache revalidation purges the edge");
   if (!baseURL) throw new Error("deployed test requires a base URL");
-  test.setTimeout(150_000);
+  test.setTimeout(180_000);
 
   // Each attempt, a retry included, reads a cache entry and tag of its own, so
   // no revalidation or regeneration left by an earlier attempt can touch them.
@@ -446,10 +446,11 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   const trace = () => JSON.stringify({ backend, reads: reads.slice(-6) });
 
   // Wait until the value is stored and served. The entry is new, so the first
-  // read stores it, but the write takes time to show up, and a read in another
-  // isolate before then stores a value of its own. Three equal reads of a
-  // fresh value mean it is settled: a fresh read regenerates nothing, and the
-  // 30 s margin keeps it fresh until after the revalidation.
+  // read stores it, but the write takes time to show up: on KV a colo caches
+  // the first read's miss for up to 60 seconds. Until then every read renders
+  // and stores a value of its own. Three equal reads of a fresh value mean it
+  // is settled: a fresh read regenerates nothing, and the 30 s margin keeps it
+  // fresh until after the revalidation.
   await expect
     .poll(
       async () => {
@@ -460,7 +461,7 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
           recent.every((entry) => entry.value === recent[0].value && entry.age < 30_000)
         );
       },
-      { intervals: [1_000], timeout: 45_000 },
+      { intervals: [1_000], timeout: 75_000 },
     )
     .toBe(true);
   const before = reads.at(-1)!.value;
