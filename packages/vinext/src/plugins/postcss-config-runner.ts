@@ -125,9 +125,6 @@ function readCjsGlobalsOfProgram(program: ESTree.Program): Set<string> {
       node.type === "ContinueStatement"
     ) {
       if (node.label) notReads.add(node.label);
-    } else if (node.type === "TSExportAssignment") {
-      // TypeScript compiles `export = value` to `module.exports = value`.
-      if (!isBound(scope, "module")) reads.add("module");
     } else if (
       node.type === "TSImportEqualsDeclaration" &&
       node.importKind !== "type" &&
@@ -323,6 +320,27 @@ function collectFreeThis(root: ESTree.Node, spans: Array<{ start: number; end: n
 }
 
 /**
+ * The spans of the `export =` keyword and operator of each TypeScript export
+ * assignment, from the statement's start to its value's. SWC, which Turbopack
+ * compiles TypeScript with, lowers `export = value` to an assignment to the
+ * CommonJS module's `module.exports`, renaming a binding of the config's own
+ * named `module` out of the way; {@link cjsGlobalsInjectorPlugin} rewrites
+ * each to assign the wrapper's `exports`, so a config's own `module` binding
+ * never catches it.
+ */
+export function exportAssignmentSpans(
+  program: ESTree.Program,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const statement of program.body) {
+    if (statement.type === "TSExportAssignment") {
+      spans.push({ start: statement.start, end: statement.expression.start });
+    }
+  }
+  return spans;
+}
+
+/**
  * Prepends the CommonJS globals a CommonJS-flavoured TypeScript config reads
  * (`.ts`, `.cts`) to its source, as Turbopack's module pipeline gives such a
  * config a CommonJS module scope. Each is a `var`, as the parameters of
@@ -333,7 +351,8 @@ function collectFreeThis(root: ESTree.Node, spans: Array<{ start: number; end: n
  * CommonJS export form (`module.exports = …`, `exports.x = …`,
  * `Object.assign(exports, …)`, `Object.defineProperty(module.exports, …)`)
  * lands on it. A CommonJS config's top-level `this` becomes the wrapper's
- * initial `exports` (see {@link freeThisSpans}).
+ * initial `exports` (see {@link freeThisSpans}), and its `export =` an
+ * assignment to the wrapper's `exports` (see {@link exportAssignmentSpans}).
  */
 function cjsGlobalsInjectorPlugin(configPath: string) {
   const normalizedTarget = safeRealpath(path.resolve(configPath));
@@ -343,7 +362,7 @@ function cjsGlobalsInjectorPlugin(configPath: string) {
     transform(code: string, id: string) {
       const idPath = id.startsWith("file://") ? fileURLToPath(id) : id.split("?")[0];
       if (safeRealpath(path.resolve(idPath)) !== normalizedTarget) return null;
-      // `export =` reads `module` (see readCjsGlobals).
+      // `export =` assigns the wrapper's `exports` (see exportAssignmentSpans).
       if (!referencesCjsGlobals(code) && !/\bthis\b|\bexport\s*=/.test(code)) return null;
       let program: ESTree.Program;
       try {
@@ -359,12 +378,15 @@ function cjsGlobalsInjectorPlugin(configPath: string) {
       // module-scope `var`, keeps it.
       const reads = readCjsGlobalsOfProgram(program);
       const thisSpans = freeThisSpans(program, specifiedModuleType(normalizedTarget));
-      if (reads.size === 0 && thisSpans.length === 0) return null;
+      const assignSpans = exportAssignmentSpans(program);
+      if (reads.size === 0 && thisSpans.length === 0 && assignSpans.length === 0) return null;
 
       const names = pickCjsHelperNames(program);
       const dirname = path.dirname(normalizedTarget);
       const imported = [
-        ...(reads.has("module") ? [`cjsModule as ${names.cjsModule}`] : []),
+        ...(reads.has("module") || assignSpans.length > 0
+          ? [`cjsModule as ${names.cjsModule}`]
+          : []),
         ...(reads.has("exports") || thisSpans.length > 0
           ? [`cjsInitialExports as ${names.initialExports}`]
           : []),
@@ -382,10 +404,15 @@ function cjsGlobalsInjectorPlugin(configPath: string) {
           : "") +
         (reads.has("module") ? `var module = ${names.cjsModule};\n` : "") +
         (reads.has("exports") ? `var exports = ${names.initialExports};\n` : "");
+      // An `export =` span ends where its value starts, so it never holds a
+      // `this` span; applying them last to first keeps earlier offsets valid.
+      const edits = [
+        ...thisSpans.map((span) => ({ ...span, text: names.initialExports })),
+        ...assignSpans.map((span) => ({ ...span, text: `${names.cjsModule}.exports = ` })),
+      ].sort((a, b) => b.start - a.start);
       let body = code;
-      for (let i = thisSpans.length - 1; i >= 0; i--) {
-        const { start, end } = thisSpans[i];
-        body = body.slice(0, start) + names.initialExports + body.slice(end);
+      for (const { start, end, text } of edits) {
+        body = body.slice(0, start) + text + body.slice(end);
       }
       // A hashbang is only valid at the start of the source.
       const hashbang = HASHBANG_RE.exec(body)?.[0] ?? "";

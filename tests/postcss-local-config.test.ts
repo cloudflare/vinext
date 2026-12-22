@@ -368,6 +368,19 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*sienna/);
   });
 
+  it("applies a .cts export assignment in a config that binds its own module", async () => {
+    // styles/export-assign-own-module's config declares `const module` and
+    // `export = { plugins: [...] }`. SWC, which Turbopack compiles it with,
+    // renames the local `module`, so the export assignment still sets the
+    // CommonJS module's exports.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/export-assign-own-module/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*indigo/);
+  });
+
   it("uses the default export of a .cjs config marked __esModule", async () => {
     // styles/esmodule-cjs sets `exports.__esModule` and `exports.default`.
     // Turbopack imports its default, as Vite's postcss-load-config does.

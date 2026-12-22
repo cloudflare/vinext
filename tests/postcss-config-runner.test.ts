@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
+  exportAssignmentSpans,
   freeThisSpans,
   pickCjsHelperNames,
   readCjsGlobals,
@@ -68,14 +69,15 @@ describe("readCjsGlobals", () => {
       "module",
       "require",
     ]);
-    expect(reads(`import type T = require("./types"); export = {};`)).toEqual(["module"]);
-    expect(reads(`namespace N { export const x = 1; } import x = N.x; export = x;`)).toEqual([
-      "module",
-    ]);
+    expect(reads(`import type T = require("./types"); module.exports = {};`)).toEqual(["module"]);
+    expect(
+      reads(`namespace N { export const x = 1; } import x = N.x; module.exports = x;`),
+    ).toEqual(["module"]);
   });
 
-  it("counts a TypeScript export assignment as a read of module", () => {
-    expect(reads(`export = { foo: 1 };`)).toEqual(["module"]);
+  it("doesn't count a TypeScript export assignment as a read of module", () => {
+    // The injector rewrites it to assign the wrapper (see exportAssignmentSpans).
+    expect(reads(`export = { foo: 1 };`)).toEqual([]);
     expect(reads(`import * as module from "./x"; export = module;`)).toEqual([]);
   });
 
@@ -127,6 +129,22 @@ describe("pickCjsHelperNames", () => {
     expect(pick(`const \\u005f_vinextCreateRequire = 1;`).createRequire).toBe(
       "__vinextCreateRequire_1",
     );
+  });
+});
+
+describe("exportAssignmentSpans", () => {
+  const spans = (source: string) =>
+    exportAssignmentSpans(parseProgram(source, { lang: "ts" })).map(({ start, end }) =>
+      source.slice(start, end),
+    );
+
+  it("spans an export assignment's keyword and operator, up to its value", () => {
+    expect(spans(`const config = {};\nexport  =  config;`)).toEqual(["export  =  "]);
+    expect(spans(`const module = {}; export = { plugins: [] };`)).toEqual(["export = "]);
+  });
+
+  it("finds none without an export assignment", () => {
+    expect(spans(`module.exports = {}; export default {};`)).toEqual([]);
   });
 });
 
