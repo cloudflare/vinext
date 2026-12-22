@@ -207,6 +207,19 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(second).toContain(JSON.stringify(JSON.stringify(["slug|y|d"])));
   });
 
+  it("catches a nested slot page's notFound() in its owner's not-found boundary (/nested-boundary/missing)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-boundary/missing");
+    expect(res.status).toBe(404);
+    // @outer/not-found.tsx replaces only @outer/layout's `inner` prop, as it
+    // would its `children`, and the route's layouts stay.
+    expect(html).toContain("nested boundary missing page");
+    expect(html).toContain('id="nested-boundary-outer-layout"');
+    expect(html).toContain("nested boundary outer missing page");
+    expect(html).toMatch(
+      /<div id="nested-boundary-outer-layout">.*nested boundary outer missing page.*nested boundary outer not found.*<\/div>/,
+    );
+  });
+
   it("gives a layout inside a nested slot the segments below its own folder (/nested-parallel/section/details)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/section/details");
     expect(res.status).toBe(200);
