@@ -18,6 +18,7 @@
  * packages/next/src/server/app-render/instant-validation/instant-config.tsx (isPageAllowedToBlock)
  */
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -29,8 +30,27 @@ const viteCli = path.join(path.dirname(fileURLToPath(import.meta.resolve("vite")
 // Resolves `vinext` (the workspace package) and React for the copied fixture.
 const NODE_MODULES = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
 
+type FixtureBuild = {
+  exitCode: number;
+  output: string;
+  /** The prerendered HTML documents, by file name. */
+  prerendered: Map<string, string>;
+};
+
+function readPrerenderedHtml(root: string): Map<string, string> {
+  const dir = path.join(root, "dist/server/prerendered-routes");
+  const documents = new Map<string, string>();
+  if (!fs.existsSync(dir)) return documents;
+  for (const entry of fs.readdirSync(dir, { recursive: true, encoding: "utf8" })) {
+    if (entry.endsWith(".html")) {
+      documents.set(entry, fs.readFileSync(path.join(dir, entry), "utf8"));
+    }
+  }
+  return documents;
+}
+
 /** Builds a copy of the fixture with the real Vite CLI, prerendering every route. */
-async function buildFixture(name: string): Promise<{ exitCode: number; output: string }> {
+async function buildFixture(name: string): Promise<FixtureBuild> {
   const root = await createIsolatedFixture(
     path.resolve(import.meta.dirname, "fixtures", name),
     "vinext-instant-shells-",
@@ -44,12 +64,13 @@ async function buildFixture(name: string): Promise<{ exitCode: number; output: s
       timeout: 180_000,
       maxBuffer: 16 * 1024 * 1024,
     });
-    return { exitCode: 0, output: stderr + stdout };
+    return { exitCode: 0, output: stderr + stdout, prerendered: readPrerenderedHtml(root) };
   } catch (error) {
     const e = error as { code?: number; stdout?: string; stderr?: string };
     return {
       exitCode: typeof e.code === "number" ? e.code : 1,
       output: `${e.stderr ?? ""}${e.stdout ?? ""}`,
+      prerendered: readPrerenderedHtml(root),
     };
   } finally {
     removeIsolatedFixtureSync(root);
@@ -58,11 +79,16 @@ async function buildFixture(name: string): Promise<{ exitCode: number; output: s
 
 describe("instant validation - opting out of static shells", () => {
   it("builds routes configured as blocking, and routes that read request data inside Suspense", async () => {
-    const { exitCode, output } = await buildFixture("app-instant-validation-valid");
+    const { exitCode, output, prerendered } = await buildFixture("app-instant-validation-valid");
     expect(output, "the prerender must have run").toContain("Pre-rendering all routes");
     expect(exitCode, `the build should succeed, but it printed:\n${output.slice(-3000)}`).toBe(0);
     expect(output).not.toContain("during prerendering");
     expect(output).toContain("Build complete.");
+    // Like Next.js's fallback recovery, a not-found boundary's HTML render
+    // isn't held to a static shell, and the route keeps its static artifact.
+    // (test/e2e/app-dir/cache-components-errors/http-access-fallback-prerender.util.ts)
+    expect([...prerendered.keys()]).toContain("not-found-client.html");
+    expect(prerendered.get("not-found-client.html")).toContain("not found");
   }, 240_000);
 });
 
@@ -148,5 +174,20 @@ describe("instant validation", () => {
       'Route "/not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).toContain("Prerender failed: 17 routes errored during static generation.");
+  }, 240_000);
+});
+
+describe("instant validation with the app's own @vitejs/plugin-rsc", () => {
+  // With `vinext({ rsc: false })`, SSR waits for every client reference, also
+  // a module whose top-level `await` is on a `no-store` fetch, which never
+  // finishes loading in a validated render.
+  it("fails a route that renders a client module waiting on a hole, without waiting on it", async () => {
+    const { exitCode, output } = await buildFixture("app-instant-validation-rsc-false");
+    expect(output, "the prerender must have run").toContain("Pre-rendering all routes");
+    expect(exitCode, `the build should fail, but it printed:\n${output.slice(-3000)}`).not.toBe(0);
+    expect(output).toContain(
+      'Route "/": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain("Prerender failed: 1 route errored during static generation.");
   }, 240_000);
 });

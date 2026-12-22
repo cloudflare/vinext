@@ -224,10 +224,13 @@ describe("prerender static shell validation", () => {
   it("counts a hole a client module opens while loading for the HTML render that shares the Flight abort", async () => {
     const { owner, render } = startRender();
     const html = beginHtml(owner);
-    // A `no-store` fetch at module scope.
-    const hole = html.load(() => suspendForPrerenderStaticShell<Response>("fetch()"));
+    // A `no-store` fetch at module scope, which the module keeps.
+    let hole: Promise<Response> | null = null;
+    await html.load(async () => {
+      hole = suspendForPrerenderStaticShell<Response>("fetch()");
+      void hole?.catch(() => {});
+    });
     expect(hole).not.toBeNull();
-    void hole?.catch(() => {});
     // Nothing aborts before the HTML render starts.
     expect(await aborted(render, 120)).toBe(false);
 
@@ -247,7 +250,9 @@ describe("prerender static shell validation", () => {
     void runInPrerenderStaticShellRender(render, () =>
       suspendForPrerenderStaticShell<void>("connection()"),
     )?.catch(() => {});
-    void html.load(() => suspendForPrerenderStaticShell<Response>("fetch()"))?.catch(() => {});
+    void html.load(async () => {
+      void suspendForPrerenderStaticShell<Response>("fetch()")?.catch(() => {});
+    });
     // The Flight render goes quiet and aborts while SSR is still loading.
     expect(await aborted(render, 2_000)).toBe(true);
     const htmlRender = render.htmlRenders[0];
@@ -262,6 +267,51 @@ describe("prerender static shell validation", () => {
     expect(await aborted(htmlRender, 2_000)).toBe(true);
     expect(htmlSignal?.aborted).toBe(true);
     expect(htmlSignal?.reason).toMatchObject({ digest: "VINEXT_PRERENDER_STATIC_SHELL_HOLE" });
+    disposePrerenderStaticShellOwner(owner);
+  });
+
+  // With `vinext({ rsc: false })`, SSR awaits every client reference, also a
+  // module whose top-level `await` is on a `no-store` fetch.
+  it("stops waiting for a client module load that waits on a hole, and starts the render", async () => {
+    const { owner, render } = startRender();
+    const html = beginHtml(owner);
+    let moduleLoaded = false;
+    const loaded = html.load(async () => {
+      await suspendForPrerenderStaticShell<Response>("fetch()");
+      moduleLoaded = true;
+    });
+    await expect(loaded).resolves.toBeUndefined();
+    expect(moduleLoaded).toBe(false);
+
+    let htmlSignal: AbortSignal | undefined;
+    html.render(undefined, (signal) => {
+      htmlSignal = signal;
+    });
+    // The render suspends on the module like on any hole, and is aborted.
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(htmlSignal?.aborted).toBe(true);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
+  it("waits for a client module load that is still doing tracked work", async () => {
+    const { owner } = startRender();
+    const html = beginHtml(owner);
+    let finishFetch!: () => void;
+    const fetched = new Promise<void>((resolve) => {
+      finishFetch = resolve;
+    });
+    let moduleLoaded = false;
+    const loaded = html.load(async () => {
+      void suspendForPrerenderStaticShell<void>("connection()")?.catch(() => {});
+      await trackPrerenderStaticShellTask(() => fetched);
+      moduleLoaded = true;
+    });
+    // Well past the quiet window: the fetch holds it off.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(moduleLoaded).toBe(false);
+    finishFetch();
+    await loaded;
+    expect(moduleLoaded).toBe(true);
     disposePrerenderStaticShellOwner(owner);
   });
 

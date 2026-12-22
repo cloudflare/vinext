@@ -68,8 +68,11 @@ export type PrerenderStaticShellRender = {
   /**
    * Whether SSR is still loading the route's client references in this HTML
    * validation: its holes count, but nothing aborts a render not yet started.
+   * Once loading goes quiet with a hole open, `onLoadingQuiet` is called
+   * instead (see `beginPrerenderStaticShellHtml`).
    */
   loading: boolean;
+  onLoadingQuiet: (() => void) | null;
   /**
    * The validation the HTML render runs in, once it started in another one:
    * a hole opened here, such as by a client module that finished evaluating
@@ -185,6 +188,7 @@ function createRender(route: string): PrerenderStaticShellRender {
     abortTimer: null,
     htmlRenders: [],
     loading: false,
+    onLoadingQuiet: null,
     inheritor: null,
   };
 }
@@ -257,7 +261,6 @@ export function notePrerenderStaticShellActivity(render: PrerenderStaticShellRen
 function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
   if (
     !render.hasHole ||
-    render.loading ||
     render.pendingTasks > 0 ||
     render.abortTimer !== null ||
     !isRenderValidating(render)
@@ -271,6 +274,12 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
     if (render.pendingTasks > 0 || !isRenderValidating(render)) return;
     if (render.activity !== activity) {
       scheduleAbortCheck(render);
+      return;
+    }
+    // SSR is still loading client modules, and one of them waits on a hole:
+    // there is no render to abort yet.
+    if (render.loading) {
+      render.onLoadingQuiet?.();
       return;
     }
     // Like Next.js's prerender, which stops at its abort signal, the render
@@ -326,9 +335,12 @@ export type PrerenderStaticShellHtml = {
   /**
    * Runs SSR's setup, such as loading the route's client references, in the
    * HTML render's validation: a client module's top-level code (a fetch at
-   * module scope) suspends as the render's own code does.
+   * module scope) suspends as the render's own code does. Resolves when the
+   * setup does, or once it has gone quiet waiting on a hole, such as a module
+   * whose top-level `await` is on a `no-store` fetch: that module never
+   * finishes loading, and the render suspends on it like on any hole.
    */
-  readonly load: <T>(fn: () => T) => T;
+  readonly load: (fn: () => Promise<void>) => Promise<void>;
   /**
    * Runs an HTML render of the page, or a caught not-found document's
    * re-render, in the validation, with its abort signal.
@@ -358,7 +370,8 @@ export type PrerenderStaticShellHtml = {
  * as before.
  *
  * A hole a client module opened while loading counts for whichever render
- * starts, but can't abort anything before one has.
+ * starts, but can't abort anything before one has. A load that waits on such
+ * a hole stops being waited for once it goes quiet, so the render starts.
  */
 export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null {
   const flight = ownerAls.getStore()?.render;
@@ -368,7 +381,17 @@ export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null
   flight.htmlRenders.push(loading);
   let started = false;
   return {
-    load: (fn) => ssrAls.run(loading, fn),
+    load(fn) {
+      const loaded = ssrAls.run(loading, fn);
+      const quiet = new Promise<void>((resolve) => {
+        loading.onLoadingQuiet = resolve;
+      });
+      // A hole opened synchronously in `fn` scheduled its check already.
+      scheduleAbortCheck(loading);
+      return Promise.race([loaded, quiet]).finally(() => {
+        loading.onLoadingQuiet = null;
+      });
+    },
     render(signal, renderHtml) {
       if (flight.ended) return renderHtml(signal);
       let render: PrerenderStaticShellRender;
@@ -383,6 +406,11 @@ export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null
       }
       started = true;
       loading.loading = false;
+      // A quiet window that started while loading doesn't count for the render.
+      if (loading.abortTimer !== null) {
+        clearTimeout(loading.abortTimer);
+        loading.abortTimer = null;
+      }
       if (render !== loading) {
         loading.inheritor = render;
         if (loading.hasHole) render.hasHole = true;
