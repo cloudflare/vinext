@@ -101,8 +101,8 @@ import { RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
 import {
+  beginPrerenderStaticShellHtml,
   isPrerenderStaticShellHoleError,
-  renderPrerenderStaticShellHtml,
   reportPrerenderStaticShellMissing,
 } from "vinext/shims/prerender-static-shell";
 import DefaultGlobalError from "vinext/shims/default-global-error";
@@ -613,10 +613,22 @@ export async function handleSsr(
       options?.scriptNonce,
       assetCrossOrigin,
     );
-    await clientReferencePreloader.preload(
-      routeReferences?.references,
-      streamedReferences?.streamed,
-    );
+    // A build prerender that validates the page's static shell validates its
+    // HTML render too, from the moment the route's client modules evaluate.
+    // A fallback document (`not-found.tsx`, an error boundary) only validates
+    // its Flight render: like Next.js's fallback recovery, its HTML render
+    // isn't held to a static shell. A PPR fallback shell suspends on its own.
+    const staticShellHtml =
+      options?.isBoundaryRender || options?.pprFallbackShellSignal
+        ? null
+        : beginPrerenderStaticShellHtml();
+    const preloadReferences = () =>
+      clientReferencePreloader.preload(routeReferences?.references, streamedReferences?.streamed);
+    await (staticShellHtml ? staticShellHtml.load(preloadReferences) : preloadReferences());
+    const renderStaticShellHtml = <T>(
+      signal: AbortSignal | undefined,
+      renderHtml: (signal: AbortSignal | undefined) => T,
+    ): T => (staticShellHtml ? staticShellHtml.render(signal, renderHtml) : renderHtml(signal));
 
     setNavigationContext(ssrNavigationContext);
 
@@ -1096,10 +1108,8 @@ export async function handleSsr(
         } else {
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
           try {
-            // A build prerender that validates the page's static shell
-            // validates its HTML render too.
             streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-              renderPrerenderStaticShellHtml(renderOptions.signal, (signal) =>
+              renderStaticShellHtml(renderOptions.signal, (signal) =>
                 renderToReadableStream(ssrRoot, { ...renderOptions, signal }),
               ),
             );
@@ -1129,7 +1139,7 @@ export async function handleSsr(
                 try {
                   const root = caughtRoot;
                   caughtHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-                    renderPrerenderStaticShellHtml(renderOptions.signal, (signal) =>
+                    renderStaticShellHtml(renderOptions.signal, (signal) =>
                       renderToReadableStream(root, { ...renderOptions, signal }),
                     ),
                   );

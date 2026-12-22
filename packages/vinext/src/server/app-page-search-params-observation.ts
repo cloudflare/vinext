@@ -137,6 +137,6 @@ function makeClientPageSsrSearchParamsThenableFromRecord(
     return makeThenableParams(pageSearchParams);
   }
   // A client page reads its query in the SSR render, which validates its
-  // static shell as the Flight render does (`renderPrerenderStaticShellHtml`).
+  // static shell as the Flight render does (`beginPrerenderStaticShellHtml`).
   return makeObservedAppPageSearchParamsThenable(pageSearchParams);
 }

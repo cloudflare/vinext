@@ -8,15 +8,16 @@
  */
 import { describe, expect, it } from "vite-plus/test";
 import {
+  beginPrerenderStaticShellHtml,
   beginPrerenderStaticShellRender,
   continuePrerenderStaticShellRender,
   disposePrerenderStaticShellOwner,
   isInPrerenderStaticShellRender,
-  renderPrerenderStaticShellHtml,
   runInPrerenderStaticShellRender,
   runWithPrerenderStaticShellOwner,
   suspendForPrerenderStaticShell,
   trackPrerenderStaticShellTask,
+  type PrerenderStaticShellHtml,
   type PrerenderStaticShellOwner,
   type PrerenderStaticShellRender,
 } from "../packages/vinext/src/shims/prerender-static-shell.js";
@@ -28,6 +29,12 @@ function startRender(): { owner: PrerenderStaticShellOwner; render: PrerenderSta
   );
   if (!render) throw new Error("expected a static shell render");
   return { owner, render };
+}
+
+function beginHtml(owner: PrerenderStaticShellOwner): PrerenderStaticShellHtml {
+  const html = runWithPrerenderStaticShellOwner(owner, beginPrerenderStaticShellHtml);
+  if (!html) throw new Error("expected the HTML render's validation");
+  return html;
 }
 
 function aborted(render: PrerenderStaticShellRender, timeoutMs: number): Promise<boolean> {
@@ -140,15 +147,13 @@ describe("prerender static shell validation", () => {
     const { owner, render } = startRender();
     const order: string[] = [];
     const ownSignal = new AbortController().signal;
-    const html = runWithPrerenderStaticShellOwner(owner, () =>
-      renderPrerenderStaticShellHtml(ownSignal, (signal) => {
+    const html = beginHtml(owner).render(ownSignal, (signal) => {
         signal?.addEventListener("abort", () => order.push("html aborted"));
         const hole = suspendForPrerenderStaticShell<void>("`searchParams`");
         // A client page catching it, as `use(searchParams.catch(...))` does.
         void hole?.catch(() => order.push("caught"));
         return { validating: isInPrerenderStaticShellRender(), hasHole: hole !== null };
-      }),
-    );
+      });
     expect(html).toEqual({ validating: true, hasHole: true });
 
     expect(await aborted(render, 2_000)).toBe(true);
@@ -174,22 +179,20 @@ describe("prerender static shell validation", () => {
     const order: string[] = [];
     let htmlSignal: AbortSignal | undefined;
     const ownSignal = new AbortController().signal;
-    const html = runWithPrerenderStaticShellOwner(owner, () =>
-      renderPrerenderStaticShellHtml(ownSignal, (signal) => {
+    const html = beginHtml(owner).render(ownSignal, (signal) => {
         htmlSignal = signal;
         signal?.addEventListener("abort", () => order.push("html aborted"));
         // A client page reading `searchParams` outside <Suspense>.
         const hole = suspendForPrerenderStaticShell<void>("`searchParams`");
         void hole?.catch(() => order.push("caught"));
         return { validating: isInPrerenderStaticShellRender(), hasHole: hole !== null };
-      }),
-    );
+      });
     expect(html).toEqual({ validating: true, hasHole: true });
     expect(htmlSignal?.aborted).toBe(false);
 
     // The HTML render goes quiet and aborts with the hole's digest, so its
     // shell fails as a missing static shell.
-    const htmlRender = render.html;
+    const htmlRender = render.htmlRenders[0];
     if (!htmlRender) throw new Error("expected the HTML render's own validation");
     expect(await aborted(htmlRender, 2_000)).toBe(true);
     expect(htmlSignal?.aborted).toBe(true);
@@ -205,15 +208,61 @@ describe("prerender static shell validation", () => {
 
   it("renders the HTML as before once the request is done", () => {
     const { owner } = startRender();
+    const html = beginHtml(owner);
     disposePrerenderStaticShellOwner(owner);
+    expect(runWithPrerenderStaticShellOwner(owner, beginPrerenderStaticShellHtml)).toBeNull();
     const ownSignal = new AbortController().signal;
-    const result = runWithPrerenderStaticShellOwner(owner, () =>
-      renderPrerenderStaticShellHtml(ownSignal, (signal) => ({
-        signal,
-        validating: isInPrerenderStaticShellRender(),
-      })),
-    );
+    const result = html.render(ownSignal, (signal) => ({
+      signal,
+      validating: isInPrerenderStaticShellRender(),
+    }));
     expect(result).toEqual({ signal: ownSignal, validating: false });
+  });
+
+  // A Client Component module's top-level code runs while SSR loads the
+  // route's client references, before the HTML render starts.
+  it("counts a hole a client module opens while loading for the HTML render that shares the Flight abort", async () => {
+    const { owner, render } = startRender();
+    const html = beginHtml(owner);
+    // A `no-store` fetch at module scope.
+    const hole = html.load(() => suspendForPrerenderStaticShell<Response>("fetch()"));
+    expect(hole).not.toBeNull();
+    void hole?.catch(() => {});
+    // Nothing aborts before the HTML render starts.
+    expect(await aborted(render, 120)).toBe(false);
+
+    let htmlSignal: AbortSignal | undefined;
+    html.render(undefined, (signal) => {
+      htmlSignal = signal;
+    });
+    // The page's own renders have no hole of their own: the module's opens it.
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(htmlSignal?.aborted).toBe(true);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
+  it("counts a hole a client module opens while loading for an HTML render that validates on its own", async () => {
+    const { owner, render } = startRender();
+    const html = beginHtml(owner);
+    void runInPrerenderStaticShellRender(render, () =>
+      suspendForPrerenderStaticShell<void>("connection()"),
+    )?.catch(() => {});
+    void html.load(() => suspendForPrerenderStaticShell<Response>("fetch()"))?.catch(() => {});
+    // The Flight render goes quiet and aborts while SSR is still loading.
+    expect(await aborted(render, 2_000)).toBe(true);
+    const htmlRender = render.htmlRenders[0];
+    if (!htmlRender) throw new Error("expected the HTML render's own validation");
+    // A render that hasn't started isn't aborted, however long loading takes.
+    expect(await aborted(htmlRender, 120)).toBe(false);
+
+    let htmlSignal: AbortSignal | undefined;
+    html.render(undefined, (signal) => {
+      htmlSignal = signal;
+    });
+    expect(await aborted(htmlRender, 2_000)).toBe(true);
+    expect(htmlSignal?.aborted).toBe(true);
+    expect(htmlSignal?.reason).toMatchObject({ digest: "VINEXT_PRERENDER_STATIC_SHELL_HOLE" });
+    disposePrerenderStaticShellOwner(owner);
   });
 
   it("doesn't wait for a cache call whose argument waits on a hole", async () => {
