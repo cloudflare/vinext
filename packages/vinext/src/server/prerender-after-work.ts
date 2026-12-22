@@ -133,11 +133,31 @@ const BUILD_AFTER_HEADERS = [
  */
 function isAfterDynamicUsageError(error: unknown, isRouteHandler: boolean): boolean {
   return (
-    isValidNavigationSignalError(error) ||
+    (isValidNavigationSignalError(error) && !isUntypedCanonicalRedirect(error)) ||
     isDynamicServerError(error) ||
     (isRouteHandler && isBailoutToCSRError(error))
   );
 }
+
+/**
+ * A canonical, semicolon-terminated redirect digest with an empty type, such
+ * as `NEXT_REDIRECT;;/target;307;`. isValidNavigationSignalError accepts an
+ * empty type for vinext's own redirect() digest, whose type the catch site
+ * picks, but that form is URI-encoded and never ends with a semicolon (an
+ * empty target, `NEXT_REDIRECT;;`, included). Next.js' isRedirectError
+ * (client/components/redirect-error.ts) requires a canonical digest's type to
+ * be push or replace, so this one isn't a redirect.
+ */
+function isUntypedCanonicalRedirect(error: unknown): boolean {
+  const digest = (error as { digest: string }).digest;
+  return (
+    digest.startsWith(UNTYPED_REDIRECT_PREFIX) &&
+    digest.length > UNTYPED_REDIRECT_PREFIX.length &&
+    digest.endsWith(";")
+  );
+}
+
+const UNTYPED_REDIRECT_PREFIX = "NEXT_REDIRECT;;";
 
 /**
  * The response the build gets for a route an after() task left dynamic: the

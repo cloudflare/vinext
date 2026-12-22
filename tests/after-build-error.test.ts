@@ -145,6 +145,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/redirect",
     "/page-throws-in-after/large-redirect",
     "/page-throws-in-after/malformed-redirect-digest",
+    "/page-throws-in-after/malformed-redirect-type",
     "/page-throws-in-after/malformed-fallback-digest",
     "/page-throws-in-after/not-found",
     "/callback/:myParam",
