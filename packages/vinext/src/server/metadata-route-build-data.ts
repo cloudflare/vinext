@@ -103,18 +103,10 @@ function readMetadataImageDimensions(
   route: MetadataFileRoute,
   projectRoot: string | undefined,
 ): ImageDimensions {
-  const issueTitle = `${metadataIssueFilePath(route.filePath, projectRoot)}\nProcessing image failed`;
-  // Turbopack's `get_meta_data` reads an SVG's source as UTF-8 before it
-  // parses the SVG for its dimensions, and decodes every other image
-  // (`load_image_internal`).
-  const isSvg = isSvgMetadataRoute(route);
-  if (isSvg) {
-    try {
-      new TextDecoder("utf-8", { fatal: true }).decode(buffer);
-    } catch (error) {
-      throw new Error(`${issueTitle}\nInput image is not valid utf-8`, { cause: error });
-    }
-  }
+  // Only what both bundlers reject fails: webpack's metadata image loader
+  // reads every image with image-size alone (next-metadata-image-loader.ts),
+  // so an SVG it can read builds even when Turbopack's stricter parse would
+  // reject it, such as one that isn't valid UTF-8.
   try {
     const dimensions = imageSize(buffer);
     return {
@@ -122,10 +114,15 @@ function readMetadataImageDimensions(
       height: dimensions.height,
     };
   } catch (error) {
-    const description = isSvg
+    // Turbopack's wording: the SVG branch of `get_meta_data`, and
+    // `load_image_internal` for every other image.
+    const description = isSvgMetadataRoute(route)
       ? "Failed to parse svg source code for image dimensions"
       : "unable to decode image data";
-    throw new Error(`${issueTitle}\n${description}`, { cause: error });
+    throw new Error(
+      `${metadataIssueFilePath(route.filePath, projectRoot)}\nProcessing image failed\n${description}`,
+      { cause: error },
+    );
   }
 }
 

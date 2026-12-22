@@ -209,33 +209,31 @@ describe("metadata route build data", () => {
     );
   });
 
-  // Turbopack's `get_meta_data` reads an SVG as UTF-8 before parsing it. The
-  // fixture's markup has dimensions image-size reads (10x20) and one 0xff
-  // byte, so the UTF-8 check has to run before image-size.
-  it("fails with Turbopack's utf-8 issue when an svg icon is not valid utf-8", () => {
+  // webpack's metadata image loader reads images with image-size alone
+  // (next-metadata-image-loader.ts → get-image-size.ts), so `next build
+  // --webpack` accepts an SVG image-size can read even though Turbopack
+  // rejects it for not being valid UTF-8. vinext rejects only what both
+  // bundlers reject. The fixture has dimensions image-size reads (10x20) and
+  // one 0xff byte.
+  it("builds an svg icon that image-size can read even when it is not valid utf-8", () => {
     const projectRoot = path.resolve("tests/fixtures");
 
-    let error: unknown;
-    try {
-      createMetadataRouteEntryData(
-        createRoute({
-          type: "icon",
-          filePath: path.join(projectRoot, "images/invalid-utf8.svg"),
-          servedUrl: "/icon.svg",
-          contentType: "image/svg+xml",
-        }),
-        projectRoot,
-      );
-    } catch (caught) {
-      error = caught;
-    }
-
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe(
-      "./images/invalid-utf8.svg\nProcessing image failed\nInput image is not valid utf-8",
+    const entryData = createMetadataRouteEntryData(
+      createRoute({
+        type: "icon",
+        filePath: path.join(projectRoot, "images/invalid-utf8.svg"),
+        servedUrl: "/icon.svg",
+        contentType: "image/svg+xml",
+      }),
+      projectRoot,
     );
-    // The fatal UTF-8 decode's error, as canary keeps its `Utf8Error`.
-    expect((error as Error).cause).toBeInstanceOf(TypeError);
+
+    expect(entryData.headData).toEqual({
+      kind: "icon",
+      href: `/icon.svg?${entryData.contentHash}`,
+      type: "image/svg+xml",
+      sizes: "any",
+    });
   });
 
   it("serializes dynamic metadata route entries with module and pattern wiring", () => {

@@ -160,6 +160,15 @@ async function proxyVite(command: ViteCommand): Promise<void> {
       }
     }
   }
+  if (command === "build") {
+    // `next build` frames every build failure without an error code of its
+    // own with this line (packages/next/src/cli/next-build.ts), and vinext
+    // throws none of those codes. Vite's CLI logs the error and exits with
+    // code 1, so the line follows its output.
+    process.once("exit", (code) => {
+      if (code !== 0) console.error("\n> Build error occurred");
+    });
+  }
   await import(/* @vite-ignore */ pathToFileURL(cliPath).href);
 }
 

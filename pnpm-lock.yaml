@@ -1558,6 +1558,8 @@ importers:
 
   tests/fixtures/app-metadata-image-prerender: {}
 
+  tests/fixtures/app-metadata-invalid-image-file: {}
+
   tests/fixtures/app-multiple-root-layouts:
     dependencies:
       '@vitejs/plugin-rsc':
