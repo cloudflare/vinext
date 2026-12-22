@@ -4809,6 +4809,7 @@ describe("buildPageElements", () => {
       const buildPrefetch = (
         layouts: AppPageModule[],
         loading: AppPageModule = createSyntheticPageModule(() => null),
+        routeTreeOnlyPrefetchShell = false,
       ) => {
         const options = createBaseOptions({
           route: createSyntheticRoute({
@@ -4828,6 +4829,7 @@ describe("buildPageElements", () => {
             ...options.pageRequest,
             isRscRequest: true,
             renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+            routeTreeOnlyPrefetchShell,
           },
         });
       };
@@ -4841,6 +4843,100 @@ describe("buildPageElements", () => {
       await expect(buildPrefetch([valid, valid, valid], invalid)).rejects.toThrow(
         'The default export is not a React Component in "/a/b/loading"',
       );
+      // A pre-PPR shell, which answers only the route tree without a loading
+      // boundary, still reaches a loading file without a component.
+      await expect(buildPrefetch([valid, valid, valid], invalid, true)).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/loading"',
+      );
+    });
+
+    // Next.js checks the root segment's not-found before the segments below it,
+    // even above a root layout further down.
+    it("checks an app directory not-found above a deeper root layout", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const build = (appNotFound: AppPageModule) =>
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid],
+              layoutTreePositions: [1],
+              page: valid,
+              pattern: "/:locale",
+              params: ["locale"],
+              routeSegments: ["[locale]"],
+              segmentNotFounds: [appNotFound, valid],
+              segmentNotFoundTreePositions: [0, 1],
+            }),
+            params: { locale: "en" },
+            routePath: "/en",
+          }),
+        );
+      await expect(build(valid)).resolves.toBeDefined();
+      await expect(build(createSyntheticPageModuleWithoutDefault())).rejects.toThrow(
+        'The default export is not a React Component in "/[locale]/not-found"',
+      );
+    });
+
+    // A slot page's segment counts its route groups, so a group's error file
+    // above it is checked first.
+    it("checks a slot's route group files before its page", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const invalid = createSyntheticPageModuleWithoutDefault();
+      await expect(
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid],
+              layoutTreePositions: [0],
+              page: valid,
+              pattern: "/",
+              routeSegments: [],
+              slots: {
+                "side@app/@side": {
+                  name: "side",
+                  layoutIndex: 0,
+                  ownerTreePosition: 0,
+                  page: invalid,
+                  pageTreePosition: 1,
+                  errors: [{ a: 1 } as unknown as AppPageErrorModule],
+                  errorTreePositions: [1],
+                  routeSegments: [],
+                },
+              },
+            }),
+            routePath: "/",
+          }),
+        ),
+      ).rejects.toThrow('The default export is not a React Component in "/error"');
+    });
+
+    // An active slot's loading file without a component is reached too.
+    it("checks an active slot's loading file", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      await expect(
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid],
+              layoutTreePositions: [0],
+              page: valid,
+              pattern: "/",
+              routeSegments: [],
+              slots: {
+                "side@app/@side": {
+                  name: "side",
+                  layoutIndex: 0,
+                  ownerTreePosition: 0,
+                  page: valid,
+                  loading: createSyntheticPageModuleWithoutDefault(),
+                  routeSegments: [],
+                },
+              },
+            }),
+            routePath: "/",
+          }),
+        ),
+      ).rejects.toThrow('The default export is not a React Component in "/loading"');
     });
 
     // Next.js checks a production render of a page that may be stored too (a

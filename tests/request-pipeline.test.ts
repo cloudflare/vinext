@@ -726,6 +726,32 @@ describe("response-stage config policy", () => {
 });
 
 describe("applyConfigHeadersToHeaderRecord", () => {
+  it("drops vinext's prerender render error marker from a config rule", () => {
+    const headers: Record<string, string | string[]> = {};
+
+    applyConfigHeadersToHeaderRecord(headers, {
+      configHeaders: [
+        {
+          source: "/:path*",
+          headers: [
+            { key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "not-found" },
+            { key: "x-added", value: "config" },
+          ],
+        },
+      ],
+      pathname: "/missing",
+      requestContext: {
+        headers: new Headers(),
+        cookies: {},
+        query: new URLSearchParams(),
+        host: "example.com",
+      },
+    });
+
+    expect(headers[VINEXT_PRERENDER_RENDER_ERROR_HEADER]).toBeUndefined();
+    expect(headers["x-added"]).toBe("config");
+  });
+
   it("adds config headers into the early response header record without overwriting middleware", () => {
     const headers: Record<string, string | string[]> = {
       "x-middleware": "winner",

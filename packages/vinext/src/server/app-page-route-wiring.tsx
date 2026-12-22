@@ -147,6 +147,11 @@ export type AppPageRouteWiringSlot<
   id?: string | null;
   /** Slot prop name passed to the owning layout (e.g. "modal" from @modal). */
   name: string;
+  /**
+   * The depth of the slot page's folder below the slot, route groups
+   * included, which the route manifest emits.
+   */
+  pageTreePosition?: number | null;
   default?: TModule | null;
   configLayouts?: readonly (TModule | null | undefined)[] | null;
   configLayoutTreePositions?: readonly number[] | null;
@@ -716,6 +721,9 @@ function getPrefetchLoadingEntry<TModule extends AppPageModule>(
 function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
   slot: Pick<AppPageRouteWiringSlot<TModule>, "loading" | "loadings" | "loadingTreePositions">,
   override: Pick<AppPageSlotOverride<TModule>, "loadingModules" | "loadingTreePositions"> | null,
+  // Which loading files count, as for getPrefetchLoadingEntry.
+  isLoadingModule: (module: TModule | null | undefined) => boolean = (module) =>
+    Boolean(getDefaultExport(module)),
 ): AppPageLoadingEntry<TModule>[] {
   const entries: AppPageLoadingEntry<TModule>[] = [];
   const slotLoadingModules =
@@ -725,7 +733,7 @@ function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
 
   for (const [index, loadingModule] of slotLoadingModules.entries()) {
     const treePosition = slotLoadingTreePositions[index];
-    if (!getDefaultExport(loadingModule) || treePosition === undefined) continue;
+    if (!isLoadingModule(loadingModule) || treePosition === undefined) continue;
     // An interception replaces the slot's normal active branch. Only the slot
     // root is necessarily shared; nested normal-branch loadings belong to a
     // sibling subtree and must not wrap the intercepting page.
@@ -735,7 +743,7 @@ function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
 
   for (const [index, loadingModule] of (override?.loadingModules ?? []).entries()) {
     const treePosition = override?.loadingTreePositions?.[index];
-    if (!getDefaultExport(loadingModule) || treePosition === undefined) continue;
+    if (!isLoadingModule(loadingModule) || treePosition === undefined) continue;
     entries.push({ loadingModule, treePosition });
   }
 
@@ -1148,7 +1156,7 @@ export function buildAppPageElements<
     ) => TModule | null | undefined,
     builtInComponent: AppPageComponent | null,
     // Filled, for a render that reports its segment files, with every file
-    // found, with or without a component, where the boundaries render.
+    // found, with or without a component, in its own segment.
     checkFiles?: Map<number, TModule>,
   ): Map<number, AppPageAccessBoundary<TModule>> => {
     const files = new Map<number, TModule>();
@@ -1172,39 +1180,20 @@ export function buildAppPageElements<
     const rootTreePosition = layoutEntriesByTreePosition.has(0)
       ? 0
       : (layoutEntries[0]?.treePosition ?? null);
+    // Each file counts in its own segment, as Next.js checks the root segment
+    // before the segments below it, even where the rendered boundaries fold
+    // files above a deeper root layout into its own.
     if (checkFiles) {
-      const rawFiles = new Map<number, TModule>();
       if (segmentTreePositions) {
         for (const [index, treePosition] of segmentTreePositions.entries()) {
           const module = segmentModules?.[index];
-          if (module) rawFiles.set(treePosition, module);
+          if (module) checkFiles.set(treePosition, module);
         }
       } else {
         for (const entry of layoutEntries) {
           const module = getLayoutModule(entry);
-          if (module) rawFiles.set(entry.treePosition, module);
+          if (module) checkFiles.set(entry.treePosition, module);
         }
-      }
-      // Above the root layout, only the file rendered as the root's counts.
-      let rawRootTreePosition: number | null = null;
-      for (const treePosition of rawFiles.keys()) {
-        if (
-          rootTreePosition !== null &&
-          treePosition <= rootTreePosition &&
-          (rawRootTreePosition === null || treePosition > rawRootTreePosition)
-        ) {
-          rawRootTreePosition = treePosition;
-        }
-      }
-      for (const [treePosition, module] of rawFiles) {
-        if (
-          rootTreePosition !== null &&
-          treePosition < rootTreePosition &&
-          treePosition !== rawRootTreePosition
-        ) {
-          continue;
-        }
-        checkFiles.set(treePosition, module);
       }
     }
     // The root layout holds <html>, so the deepest file at or above it renders
@@ -1338,15 +1327,23 @@ export function buildAppPageElements<
     ? Object.entries(options.route.slots ?? {}).flatMap(([slotKey, slot]) => {
         const override = getAppPageSlotTreeOverride(resolveSlotOverride(slotKey, slot.name));
         const firstLoadingEntry = getFirstLoadingEntry(
-          createAppPageSlotLoadingEntries(slot, override),
+          createAppPageSlotLoadingEntries(
+            slot,
+            override,
+            options.onRenderSegmentModule ? (module) => module != null : undefined,
+          ),
         );
         return firstLoadingEntry ? [{ ownerTreePosition: slot.ownerTreePosition ?? 0 }] : [];
       })
     : [];
   const prefetchLoadingComponent = getDefaultExport(prefetchLoadingEntry?.loadingModule);
+  // A render that reports its segment files reaches a loading file without a
+  // component too, as Next.js does before checking it.
   const shouldRenderPrefetchLoadingShell =
     isPrefetchLoadingShell &&
-    (prefetchLoadingComponent !== null || prefetchSlotLoadingEntries.length > 0);
+    (prefetchLoadingComponent !== null ||
+      (options.onRenderSegmentModule !== undefined && prefetchLoadingEntry !== null) ||
+      prefetchSlotLoadingEntries.length > 0);
   // A loading-shell prefetch with no loading boundary is the counterpart of
   // Next.js's pre-PPR no-loading prefetch, which sends only the router state
   // and a [null, null] head. Leave the streamed generateMetadata() tags out of
@@ -1832,32 +1829,6 @@ export function buildAppPageElements<
       : isPrefetchLoadingShell
         ? getFirstLoadingEntry(slotLoadingEntries)
         : null;
-    if (isPrefetchLoadingShell && prefetchSlotLoadingEntry === null) {
-      continue;
-    }
-    const resolvedOverrideOrPageComponent =
-      slotOverride?.pageModule || slot.page
-        ? traceGetLayoutOrPageModule(
-            APP_PAGE_SEGMENT_KEY,
-            () => getDefaultExport(slotOverride?.pageModule) ?? getDefaultExport(slot.page),
-          )
-        : null;
-    const resolvedDefaultComponent = getDefaultExport(slot.default);
-
-    // On soft nav (RSC): omit key when only default.tsx exists and the slot is
-    // already mounted on the client. Absent key means the browser retains prior
-    // slot content rather than replacing it. When the slot is not yet mounted
-    // (first entry into this layout), or its owner renders for other params,
-    // include the key so default.tsx renders.
-    if (
-      !resolvedOverrideOrPageComponent &&
-      resolvedDefaultComponent &&
-      options.isRscRequest &&
-      keepsMountedSlot(options.mountedSlots, slotId, segmentPlan.bfcacheSegmentIdentities[slotId])
-    ) {
-      continue;
-    }
-
     // The slot's files this render wires, for a render that reports its
     // segment files, from the folder holding the slot down. An unmatched
     // slot renders only its default, as Next.js's `__DEFAULT__` segment, and
@@ -1867,7 +1838,21 @@ export function buildAppPageElements<
     if (options.onRenderSegmentModule) {
       const recordSlotModule = options.onRenderSegmentModule;
       const slotBaseTreePosition = ownerTreePosition + 1;
+      // Every loading file the slot has, with or without a component, and the
+      // loading shell's cutoff they give.
+      const reachedSlotLoadingEntries = createAppPageSlotLoadingEntries(
+        slot,
+        slotTreeOverride,
+        (module) => module != null,
+      );
+      const reachedPrefetchSlotLoadingEntry = isOwnedAtRoutePrefetchCutoff
+        ? prefetchLoadingEntry
+        : isPrefetchLoadingShell
+          ? getFirstLoadingEntry(reachedSlotLoadingEntries)
+          : null;
       const slotPageModule = slotOverride?.pageModule || slot.page;
+      // A loading shell reaches only a slot with a loading boundary.
+      const reachesSlot = !isPrefetchLoadingShell || reachedPrefetchSlotLoadingEntry !== null;
       const recordSlotFile = (
         module: Readonly<Record<string, unknown>> | null | undefined,
         convention: AppPageSegmentConvention,
@@ -1875,8 +1860,9 @@ export function buildAppPageElements<
       ) => {
         if (!module || treePosition === undefined) return;
         if (
-          prefetchSlotLoadingEntry &&
-          (isOwnedAtRoutePrefetchCutoff || treePosition > prefetchSlotLoadingEntry.treePosition)
+          reachedPrefetchSlotLoadingEntry &&
+          (isOwnedAtRoutePrefetchCutoff ||
+            treePosition > reachedPrefetchSlotLoadingEntry.treePosition)
         ) {
           return;
         }
@@ -1894,7 +1880,9 @@ export function buildAppPageElements<
           recordSlotFile(module, convention, treePositions?.[index]);
         }
       };
-      if (!slotPageModule) {
+      if (!reachesSlot) {
+        // Nothing of the slot renders.
+      } else if (!slotPageModule) {
         const keepsClientSlot =
           options.isRscRequest === true &&
           keepsMountedSlot(
@@ -1902,21 +1890,27 @@ export function buildAppPageElements<
             slotId,
             segmentPlan.bfcacheSegmentIdentities[slotId],
           );
-        if (!keepsClientSlot && !prefetchSlotLoadingEntry) {
+        if (!keepsClientSlot && !reachedPrefetchSlotLoadingEntry) {
           recordSlotModule(slot.default, "page", slotBaseTreePosition + 1);
         }
       } else {
-        if (!prefetchSlotLoadingEntry) {
+        if (!reachedPrefetchSlotLoadingEntry) {
+          // Its page's own folder, route groups included, which the manifest
+          // gives a slot; an interception's branch counts from the slot.
           recordSlotModule(
             slotPageModule,
             "page",
-            slotBaseTreePosition + branchSegments.length + 1,
+            slotBaseTreePosition +
+              (hasSlotTreeOverride
+                ? branchSegments.length
+                : (slot.pageTreePosition ?? slot.routeSegments?.length ?? branchSegments.length)) +
+              1,
           );
         } else if (!isOwnedAtRoutePrefetchCutoff) {
           recordSlotFile(
-            prefetchSlotLoadingEntry.loadingModule,
+            reachedPrefetchSlotLoadingEntry.loadingModule,
             "loading",
-            prefetchSlotLoadingEntry.treePosition,
+            reachedPrefetchSlotLoadingEntry.treePosition,
           );
         }
         recordSlotFile(slot.layout, "layout", 0);
@@ -1959,10 +1953,35 @@ export function buildAppPageElements<
           recordSlotFiles(slot.errors, slot.errorTreePositions, "error");
           recordSlotFiles(slot.notFounds, slot.notFoundTreePositions, "not-found");
         }
-        for (const entry of slotLoadingEntries) {
+        for (const entry of reachedSlotLoadingEntries) {
           recordSlotFile(entry.loadingModule, "loading", entry.treePosition);
         }
       }
+    }
+    if (isPrefetchLoadingShell && prefetchSlotLoadingEntry === null) {
+      continue;
+    }
+    const resolvedOverrideOrPageComponent =
+      slotOverride?.pageModule || slot.page
+        ? traceGetLayoutOrPageModule(
+            APP_PAGE_SEGMENT_KEY,
+            () => getDefaultExport(slotOverride?.pageModule) ?? getDefaultExport(slot.page),
+          )
+        : null;
+    const resolvedDefaultComponent = getDefaultExport(slot.default);
+
+    // On soft nav (RSC): omit key when only default.tsx exists and the slot is
+    // already mounted on the client. Absent key means the browser retains prior
+    // slot content rather than replacing it. When the slot is not yet mounted
+    // (first entry into this layout), or its owner renders for other params,
+    // include the key so default.tsx renders.
+    if (
+      !resolvedOverrideOrPageComponent &&
+      resolvedDefaultComponent &&
+      options.isRscRequest &&
+      keepsMountedSlot(options.mountedSlots, slotId, segmentPlan.bfcacheSegmentIdentities[slotId])
+    ) {
+      continue;
     }
 
     const slotComponent = resolvedOverrideOrPageComponent ?? resolvedDefaultComponent;
