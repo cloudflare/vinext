@@ -17,6 +17,10 @@ const NATIVE_ADDON_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon/index.j
 const WRAPPER_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon-wrapper/index.js"));
 const ESM_ENTRY = toSlash(path.join(NODE_MODULES, "esm-entry-native-addon/index.js"));
 const TYPESCRIPT_FILE = toSlash(path.join(NODE_MODULES, "native-addon/typed.cts"));
+const DUAL_REQUIRE_TARGET = toSlash(path.join(NODE_MODULES, "dual-exports-native-addon/index.cjs"));
+// The id vinext:require-condition-resolution gives the exports map's
+// `require` target.
+const DUAL_SYNTHETIC_ID = `${DUAL_REQUIRE_TARGET}.vinext-require.js`;
 
 async function load(id: string, bundledPackages: readonly string[] = []): Promise<unknown> {
   const plugin = createDevNativeAddonExternalsPlugin({
@@ -24,6 +28,8 @@ async function load(id: string, bundledPackages: readonly string[] = []): Promis
     isEnabled: () => true,
     getBundledPackages: () => new Set(bundledPackages),
     isCommonJsDependency: () => true,
+    conditionalRequireTargetFile: (id) =>
+      id === DUAL_SYNTHETIC_ID ? DUAL_REQUIRE_TARGET : undefined,
   });
   const hook = plugin.load;
   if (!hook || typeof hook !== "object") throw new Error("expected a load hook object");
@@ -38,6 +44,13 @@ describe("vinext:dev-native-addon-externals", () => {
   it("loads a native-addon package's CommonJS file with Node's require", async () => {
     const literal = JSON.stringify(NATIVE_ADDON_ENTRY);
     expect(await load(`${NATIVE_ADDON_ENTRY}?v=1234abcd`)).toBe(
+      `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
+    );
+  });
+
+  it("loads the real file behind a synthetic require-condition id", async () => {
+    const literal = JSON.stringify(DUAL_REQUIRE_TARGET);
+    expect(await load(DUAL_SYNTHETIC_ID)).toBe(
       `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
     );
   });

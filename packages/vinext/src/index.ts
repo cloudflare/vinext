@@ -3753,6 +3753,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       isEnabled: () => !hasCloudflarePlugin && !hasNitroPlugin,
       getBundledPackages: () => pagesBundledPackages,
       isCommonJsDependency: (id) => importMetaUrlCapability.isBundledCommonJsDependencyId(id),
+      conditionalRequireTargetFile: conditionalRequireTargets.targetFile,
     }),
     // Preserve the `require` package-export condition before the CommonJS
     // transform below turns literal require() calls into static imports.

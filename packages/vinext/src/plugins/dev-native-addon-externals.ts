@@ -19,6 +19,9 @@ const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gy
 // `?v=` dep version: the files Node itself loads as CommonJS JavaScript.
 // TypeScript stays in Vite's pipeline: Node won't strip types in node_modules.
 const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+\.c?js(?:\?v=[\w-]+)?$/;
+// The real file must be one Node loads as JavaScript, too, behind a
+// synthetic id that only ends in `.js`.
+const JAVASCRIPT_FILE_RE = /\.c?js$/;
 
 /**
  * The installed package that owns `file`: its name, and its root, the
@@ -113,6 +116,12 @@ export function createDevNativeAddonExternalsPlugin(options: {
   getBundledPackages: () => ReadonlySet<string>;
   /** Whether `id` is a dependency file Node loads as CommonJS. */
   isCommonJsDependency: (id: string) => boolean;
+  /**
+   * The file a synthetic `require`-condition id (`<file>.vinext-require.js`,
+   * from vinext:require-condition-resolution) loads, or undefined for any
+   * other id.
+   */
+  conditionalRequireTargetFile: (id: string) => string | undefined;
 }): Plugin {
   // Package roots already checked, so each package's files cost one check.
   // Bounded by the installed packages the dev server loads.
@@ -141,7 +150,10 @@ export function createDevNativeAddonExternalsPlugin(options: {
     load: {
       filter: { id: NODE_MODULES_FILE_RE },
       async handler(id) {
-        const file = stripViteModuleQuery(id);
+        // A `require` of a package whose exports map has a distinct `require`
+        // target loads that file under a synthetic id: use the real file.
+        const file = options.conditionalRequireTargetFile(id) ?? stripViteModuleQuery(id);
+        if (!JAVASCRIPT_FILE_RE.test(file)) return null;
         if (!path.isAbsolute(file)) return null;
         // The dependency optimizer's output is bundled ESM, not the package.
         const environment: Environment = this.environment;

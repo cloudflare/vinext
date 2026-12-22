@@ -4,6 +4,7 @@
   "type": "module",
   "dependencies": {
     "bindings": "1.0.0",
+    "dual-exports-wrapper": "1.0.0",
     "loader-dependency-addon": "1.0.0",
     "native-addon": "1.0.0",
     "native-addon-wrapper": "1.0.0"
