@@ -2071,9 +2071,14 @@ export async function handleServerActionRscRequest<
       if (actionInterceptConfig) actionRerenderIsEdgeRuntime = actionInterceptConfig.isEdgeRuntime;
       // An intercepted re-render renders the interception, not its source route.
       rerenderScope = createPageRenderScope(
-        actionInterceptConfig
-          ? appPageInterceptRouteName(actionInterceptConfig)
-          : patternToNextRoute(actionRerenderTarget.route.pattern),
+        appPageInterceptRouteName(
+          (
+            actionRerenderTarget.interceptOpts as
+              | Pick<AppPageInterceptSegmentConfigOptions, "interceptSourcePageSegments">
+              | null
+              | undefined
+          )?.interceptSourcePageSegments,
+        ) ?? patternToNextRoute(actionRerenderTarget.route.pattern),
       );
       const actionRerenderDynamicConfig = actionInterceptConfig
         ? actionInterceptConfig.dynamicConfig

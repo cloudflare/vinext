@@ -10,7 +10,12 @@ import path from "node:path";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  fetchRsc,
+  removeIsolatedFixture,
+  startFixtureServer,
+} from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-request-apis");
 const CALLBACK_APIS = ["headers()", "cookies()", "connection()"];
@@ -70,6 +75,23 @@ function pageRenderCases(getBaseUrl: () => string): void {
     expect(entry).toEqual(expected);
   });
 
+  it("names an interception as its own page", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/feed/photos/1", {
+      headers: { "X-Vinext-Interception-Context": "/feed" },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("photo-modal");
+
+    const route = "/feed/(.)photos/[id]";
+    const entry = await waitForResults(getBaseUrl(), route, CALLBACK_APIS.length * 2);
+    const expected: Record<string, unknown> = {};
+    for (const api of CALLBACK_APIS) {
+      expected[api] = afterPhaseError(route, api);
+      expected[`nested ${api}`] = afterPhaseError(route, api);
+    }
+    expect(entry).toEqual(expected);
+  });
+
   it("throws before returning in a page's after() callbacks", async () => {
     const res = await fetch(`${getBaseUrl()}/page-dynamic`);
     expect(res.status).toBe(200);
@@ -88,6 +110,21 @@ function pageRenderCases(getBaseUrl: () => string): void {
 
   it("cannot be called in the not-found page of an unmatched URL", async () => {
     const res = await fetch(`${getBaseUrl()}/no-such-page`);
+    expect(res.status).toBe(404);
+    await res.text();
+
+    const route = "/_not-found";
+    const entry = await waitForResults(getBaseUrl(), route, CALLBACK_APIS.length * 2);
+    const expected: Record<string, unknown> = {};
+    for (const api of CALLBACK_APIS) {
+      expected[api] = afterPhaseError(route, api);
+      expected[`nested ${api}`] = afterPhaseError(route, api);
+    }
+    expect(entry).toEqual(expected);
+  });
+
+  it("cannot be called in the not-found page of a dynamicParams = false miss", async () => {
+    const res = await fetch(`${getBaseUrl()}/generated/unknown`);
     expect(res.status).toBe(404);
     await res.text();
 

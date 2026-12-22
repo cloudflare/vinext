@@ -2,7 +2,10 @@ import { type ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
-import { runInPageRenderScope } from "vinext/shims/internal/request-api-phase";
+import {
+  NOT_FOUND_PAGE_ROUTE,
+  runInPageRenderScope,
+} from "vinext/shims/internal/request-api-phase";
 import {
   _captureRequestScopedCacheLifeAccessors,
   _isOnDemandRevalidate,
@@ -782,9 +785,11 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
     runWithFetchDedupe(async () => {
       const resolved = await withResolvedIntercept(options);
       // Next.js names an interception as its own page in errors.
-      const route = patternToNextRoute(
-        resolved.interceptStaticParams?.staticParamsRoutePattern ?? resolved.route.pattern,
-      );
+      const route =
+        (resolved.interceptState?.kind === "none"
+          ? null
+          : appPageInterceptRouteName(resolved.interceptState?.intercept.sourcePageSegments)) ??
+        patternToNextRoute(resolved.route.pattern);
       return runInPageRenderScope(route, () => dispatchAppPageInner(resolved));
     });
   let response: Response;
@@ -1283,9 +1288,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             params: revalidationTarget.navigationParams,
             // A source-route interception renders the interception, not its
             // backing source route.
-            renderRoute: revalidationInterceptConfig
-              ? appPageInterceptRouteName(revalidationInterceptConfig)
-              : patternToNextRoute(revalidationTarget.route.pattern),
+            renderRoute:
+              appPageInterceptRouteName(
+                revalidationTarget.interceptOpts?.interceptSourcePageSegments,
+              ) ?? patternToNextRoute(revalidationTarget.route.pattern),
             rootParams: revalidationRootParams,
             routePattern: revalidationTarget.route.pattern,
             routeSegments: revalidationTarget.route.routeSegments,
@@ -1541,10 +1547,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
         return markRouteMissResponse(notFoundStaticAssetResponse(headers, options.request.method));
       }
-      const renderedNotFound = await options.renderHttpAccessFallbackPage(
-        404,
-        { matchedParams: {}, routeMiss: true },
-        options.middlewareContext,
+      // The miss renders Next.js's standalone /_not-found page, not this route.
+      const renderedNotFound = await runInPageRenderScope(NOT_FOUND_PAGE_ROUTE, () =>
+        options.renderHttpAccessFallbackPage(
+          404,
+          { matchedParams: {}, routeMiss: true },
+          options.middlewareContext,
+        ),
       );
       const cachePolicy = {
         dynamicStaleTimeSeconds: options.dynamicStaleTimeSeconds,

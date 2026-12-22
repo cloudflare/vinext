@@ -10,11 +10,7 @@ import {
   resolveAppPageStaticGenerationRuntime,
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
-import {
-  patternToNextRoute,
-  routePattern,
-  withoutInterceptionMarker,
-} from "../routing/route-pattern.js";
+import { withoutInterceptionMarker } from "../routing/route-pattern.js";
 import { isInvisibleSegment } from "../routing/utils.js";
 import { compareFolderNames } from "../utils/compare.js";
 import {
@@ -88,16 +84,18 @@ export type AppPageInterceptSegmentConfig = {
 };
 
 /**
- * The interception's route as Next.js names it in errors: it renders an
- * interception as its own page, named without groups and slots and with the
- * marker (`/feed/(.)[id]`).
+ * The interception's route as Next.js names it in errors, or null without its
+ * page's directories. Next.js renders an interception as its own page, named
+ * by normalizeAppPath from that page's path: without groups and slots, with
+ * the marker (`app/feed/@modal/(.)photos/[id]/page` is `/feed/(.)photos/[id]`).
+ * The route graph's branch segments drop the marker, so this reads the page's
+ * own directories.
  */
 export function appPageInterceptRouteName(
-  config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
-): string {
-  return patternToNextRoute(
-    routePattern(config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/")),
-  );
+  sourcePageSegments: readonly string[] | null | undefined,
+): string | null {
+  if (!sourcePageSegments) return null;
+  return `/${sourcePageSegments.filter((segment) => !isInvisibleSegment(segment)).join("/")}`;
 }
 
 /**
