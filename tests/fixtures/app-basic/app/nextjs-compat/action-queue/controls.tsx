@@ -124,6 +124,9 @@ export function Controls() {
       <button id="go-dest" onClick={() => router.push("/nextjs-compat/action-queue/dest")}>
         go to destination
       </button>
+      <button id="go-external" onClick={() => router.push("https://external.invalid/landing")}>
+        go to external page
+      </button>
       <button id="dispatch-c" onClick={dispatchC}>
         dispatch probe action
       </button>

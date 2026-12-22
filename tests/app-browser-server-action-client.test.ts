@@ -124,6 +124,91 @@ describe("app browser server action client", () => {
     },
   );
 
+  // Next.js' server-action-reducer resolves x-action-redirect against the
+  // queue state's canonicalUrl: an action that started from a navigation's
+  // dispatched state resolves a relative target against that URL, though the
+  // address bar still shows the page being left.
+  it.each([
+    ["./subpage", "https://example.com/dest/subpage"],
+    ["../other", "https://example.com/other"],
+  ])(
+    "resolves a relative action redirect %s against the state the action ran on",
+    async (target, href) => {
+      const wireElements = AppElementsWire.createMetadataEntries({
+        interception: null,
+        interceptionContext: null,
+        layoutIds: [AppElementsWire.encodeLayoutId("/")],
+        rootLayoutTreePath: "/",
+        routeId: AppElementsWire.encodeRouteId("/dest/subpage", null),
+        slotBindings: [],
+      });
+      const elements = normalizeAppElements(wireElements);
+      const routerState: AppRouterState = {
+        activeOperation: null,
+        bfcacheIds: {},
+        elements,
+        interception: null,
+        interceptionContext: null,
+        layoutIds: [AppElementsWire.encodeLayoutId("/")],
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/dest", {}),
+        previousNextUrl: null,
+        renderId: 0,
+        rootLayoutTreePath: "/",
+        routeId: AppElementsWire.encodeRouteId("/dest", null),
+        slotBindings: [],
+        visibleCommitVersion: 0,
+      };
+      vi.stubGlobal("window", {
+        location: { href: "https://example.com/source/page", origin: "https://example.com" },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response("flight", {
+            status: 303,
+            headers: {
+              [ACTION_REDIRECT_HEADER]: target,
+              "content-type": "text/x-component",
+            },
+          }),
+        ),
+      );
+      vi.mocked(createFromFetch).mockResolvedValueOnce(wireElements);
+      const renderRedirectPayload = vi.fn();
+
+      await expect(
+        invokeClientServerAction(
+          "action-id",
+          [],
+          createServerActionInitiationSnapshot({
+            href: "https://example.com/dest",
+            navigationId: 1,
+            routerState,
+          }),
+          {
+            basePath: "",
+            clearClientNavigationCaches: vi.fn(),
+            clearDynamicClientNavigationCaches: vi.fn(),
+            clientRscCompatibilityId: null,
+            commitSameUrlNavigatePayload: vi.fn(),
+            navigationPlanner,
+            performHardNavigation: vi.fn(),
+            renderRedirectPayload,
+            syncCurrentHistoryState: vi.fn(),
+            syncServerActionHttpFallbackHead: vi.fn(),
+          },
+        ),
+      ).rejects.toMatchObject({ handled: true });
+
+      expect(renderRedirectPayload).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ href }),
+        expect.any(Object),
+        "none",
+      );
+    },
+  );
+
   it("uses action state captured before the lazy client loads", async () => {
     const elements = normalizeAppElements(
       AppElementsWire.createMetadataEntries({

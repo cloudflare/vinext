@@ -1827,6 +1827,41 @@ describe("app browser entry navigation scheduling", () => {
       queue.markNavigationSettled(1);
     });
 
+    // ACTION_RESTORE discards the pending node and keeps its queued actions
+    // as its own next: the action at the head (one that started from the
+    // navigation's dispatched state) is discarded, and the next one runs
+    // undiscarded, all in one step.
+    it("discards the head and runs the next action undiscarded when a navigation is discarded", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      let isADiscarded!: () => boolean;
+      let isBDiscarded!: () => boolean;
+      let isCDiscarded!: () => boolean;
+
+      queue.markNavigationStart(1);
+      queue.markNavigationDispatched(1);
+      void queue.run(({ isDiscarded }) => {
+        isADiscarded = isDiscarded;
+        return new Promise<never>(() => {});
+      });
+      const resultB = queue.run(({ isDiscarded }) => {
+        isBDiscarded = isDiscarded;
+        return Promise.resolve("b-result");
+      });
+      const startC = vi.fn(({ isDiscarded }: { isDiscarded: () => boolean }) => {
+        isCDiscarded = isDiscarded;
+        return Promise.resolve("c-result");
+      });
+      const resultC = queue.run(startC);
+
+      queue.discardNavigation();
+      expect(isADiscarded()).toBe(true);
+      expect(isBDiscarded()).toBe(false);
+      expect(startC).not.toHaveBeenCalled();
+      await expect(resultB).resolves.toBe("b-result");
+      await expect(resultC).resolves.toBe("c-result");
+      expect(isCDiscarded()).toBe(false);
+    });
+
     // A newer navigation replaces the older one as the queue's pending node,
     // so its settlement flushes the refresh though the older never settles.
     it("doesn't hold the deferred refresh for a superseded navigation", async () => {

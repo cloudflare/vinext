@@ -48,7 +48,9 @@ export type ServerActionQueue = {
   /**
    * A URL-only navigation discarded the pending navigation too: it takes its
    * place, as ACTION_RESTORE replaces the pending node in Next.js' queue, so
-   * the discarded one no longer holds the queue or the deferred refresh.
+   * the discarded one no longer holds the queue or the deferred refresh. Like
+   * discardInFlight, it discards the action in flight, before the next one
+   * starts: that one runs against the URL-only navigation's state.
    */
   discardNavigation(): void;
   /** A navigation started: it discards the action in flight and holds the queue. */
@@ -174,6 +176,7 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
     discardNavigation() {
       holdingNavigation = null;
       activeNavigation = null;
+      discardHead();
       runNext();
     },
     markNavigationStart(navigationId) {

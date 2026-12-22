@@ -90,9 +90,16 @@ export type ClientServerActionDeps = {
   syncServerActionHttpFallbackHead(status: number | null): void;
 };
 
+/**
+ * `baseHref` is the URL of the state the action ran against, which can be a
+ * navigation's not yet in the address bar: like Next.js, which resolves the
+ * redirect against the queue state's canonical URL, a relative target is
+ * resolved against it.
+ */
 function resolveActionRedirectTarget(
   response: Response,
   basePath: string,
+  baseHref: string,
   performHardNavigation: (url: string) => void,
 ): ActionRedirectTarget | null {
   const actionRedirect = response.headers.get(ACTION_REDIRECT_HEADER);
@@ -107,9 +114,9 @@ function resolveActionRedirectTarget(
   let redirectUrl: URL;
   try {
     if (actionRedirect.startsWith("/") || /^[a-z]+:/i.test(actionRedirect)) {
-      redirectUrl = new URL(actionRedirect, window.location.href);
+      redirectUrl = new URL(actionRedirect, baseHref);
     } else {
-      const baseParsed = new URL(window.location.href);
+      const baseParsed = new URL(baseHref);
       let baseDir = baseParsed.pathname;
       if (!baseDir.endsWith("/")) baseDir += "/";
       redirectUrl = new URL(actionRedirect, `${baseParsed.origin}${baseDir}${baseParsed.search}`);
@@ -221,6 +228,7 @@ export async function invokeClientServerAction(
   const actionRedirectTarget = resolveActionRedirectTarget(
     fetchResponse,
     deps.basePath,
+    actionInitiation.href,
     performHardNavigation,
   );
   // A redirect to a blocked scheme is dropped.

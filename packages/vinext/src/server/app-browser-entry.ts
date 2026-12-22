@@ -1643,6 +1643,11 @@ function BrowserRoot({
     mpaNavigationTree = currentMpaNavigationTree;
     registerNavigationRuntimeFunctions({
       navigateExternal: (href, historyUpdateMode) => {
+        // An external or document navigation is an ACTION_NAVIGATE in
+        // Next.js too: it discards the action in flight before its MPA state,
+        // which commits in a transition, so the action can't apply its tree
+        // or redirect over it.
+        preemptServerActionInFlight();
         setMpaNavigationState(href, historyUpdateMode);
         return waitForMpaNavigationRestore();
       },
@@ -3637,8 +3642,11 @@ function bootstrapHydration(
   registerNavigationRuntimeFunctions({
     clearNavigationCaches: clearClientNavigationCaches,
     commitHashNavigation: (href, historyUpdateMode, scroll) => {
+      // The hash is written first: a queued action the preemption starts
+      // runs against the new URL, as against the state ACTION_NAVIGATE
+      // returned in Next.js.
+      historyController.commitHashOnlyNavigation(href, historyUpdateMode, scroll);
       preemptServerActionInFlight();
-      return historyController.commitHashOnlyNavigation(href, historyUpdateMode, scroll);
     },
     getPrefetchRouterState: () => {
       if (!browserNavigationController.hasBrowserRouterState()) {
@@ -3684,7 +3692,12 @@ function bootstrapHydration(
         // Only cancels a request still waiting for its response; a Flight body
         // React is already decoding has released its abort handle.
         navigationAbortCoordinator.abortActive();
+        // The history write takes the discarded navigation's place at the
+        // head and discards the action in flight in one step, as
+        // ACTION_RESTORE replaces the pending node and keeps its queued
+        // actions: the action it starts runs, and is not discarded too.
         serverActionQueue.discardNavigation();
+        return;
       }
       preemptServerActionInFlight();
     },

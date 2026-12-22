@@ -334,6 +334,83 @@ test.describe("Server Action queue", () => {
     expect(new URL(page.url()).search).toBe("?shallow=1");
   });
 
+  // A router.push to an external URL is an ACTION_NAVIGATE in Next.js: it
+  // discards the action in flight, and the queued action runs once its MPA
+  // state is returned. The discarded redirect is not followed.
+  test("an external router.push discards the action in flight", async ({ page }) => {
+    let abortExternal!: () => void;
+    const externalAborted = new Promise<void>((resolve) => {
+      abortExternal = resolve;
+    });
+    let externalLoads = 0;
+    // The document request is held, then answered with a 204, which leaves
+    // the page in place to be checked. Until then the page can't be read:
+    // Playwright waits for the pending navigation.
+    await page.route("https://external.invalid/**", async (route) => {
+      externalLoads += 1;
+      await externalAborted;
+      return route.fulfill({ status: 204 });
+    });
+    const { gate } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-redirect");
+    const actionA = await heldA;
+    await expectNoNewActionRequest(page, gate, async () => {
+      await page.click("#dispatch-b");
+      await expect(page.locator("#status-b")).toHaveAttribute("data-status", "pending");
+    });
+
+    await page.click("#go-external", { noWaitAfter: true });
+    await expect.poll(() => externalLoads).toBe(1);
+    // B starts while A is still held: A no longer holds the queue.
+    await expect.poll(() => gate.actionRequests.length).toBe(2);
+
+    actionA.release();
+    await new Promise((resolve) => setTimeout(resolve, NO_REQUEST_WINDOW_MS));
+    abortExternal();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "redirected");
+    await expect(page.locator("#status-b")).toHaveAttribute("data-status", "b-result");
+    await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
+    expect(new URL(page.url()).pathname).toBe(ORIGIN);
+    await expect(page.locator("#origin")).toHaveText("Origin page");
+  });
+
+  // A raw history write during a pending navigation dispatches ACTION_RESTORE,
+  // which replaces the navigation node and keeps its queued actions: the
+  // first one runs, undiscarded, and the next still waits for it.
+  test("a shallow history.pushState discarding a navigation runs the queued actions in order", async ({
+    page,
+  }) => {
+    const { gate } = await openOrigin(page);
+
+    const heldNavigation = gate.holdNextNavigation();
+    await page.click("#go-dest");
+    const navigation = await heldNavigation;
+    await expectNoNewActionRequest(page, gate, async () => {
+      await page.click("#dispatch-b");
+      await page.click("#dispatch-c");
+      await expect(page.locator("#status-c")).toHaveAttribute("data-status", "pending");
+    });
+
+    const heldB = gate.holdNextAction();
+    await page.click("#shallow-push");
+    const actionB = await heldB;
+    await expect(page.locator("#search")).toHaveText("shallow=1");
+    await expectNoNewActionRequest(page, gate, async () => {});
+    expect(gate.actionRequests).toHaveLength(1);
+
+    actionB.release();
+    await expect(page.locator("#status-b")).toHaveAttribute("data-status", "b-result");
+    await expect(page.locator("#status-c")).toHaveAttribute("data-status", "c-result");
+    expect(gate.actionRequests).toHaveLength(2);
+    navigation.release();
+    await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
+    const url = new URL(page.url());
+    expect(url.pathname).toBe(ORIGIN);
+    expect(url.search).toBe("?shallow=1");
+  });
+
   // needsRefresh is set for any discarded action that revalidated, a
   // redirecting one included: the page left showing refreshes.
   test("a discarded revalidating redirect refreshes the page left showing", async ({ page }) => {
