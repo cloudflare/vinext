@@ -116,7 +116,7 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
   };
 
   it("keeps the file: URL in Node.js routes", async () => {
-    for (const pathname of ["/api/node", "/app-api/node"]) {
+    for (const pathname of ["/api/node", "/api/node-spread", "/app-api/node"]) {
       const res = await fetch(`${getBaseUrl()}${pathname}`);
       expect(res.status, pathname).toBe(200);
       expectNodeProtocol(await res.text(), pathname);

@@ -262,22 +262,14 @@ export function extractPagesRuntime(code: string): string | null {
   if (runtime !== null) return runtime;
   const config = findExportedConstInitializerInProgram(program, "config");
   if (config === null) return null;
-  const object = unwrapStaticExpression(config);
-  if (object.type !== "ObjectExpression") return null;
-  // The last `runtime` property wins, as in the evaluated object and Next.js's
-  // static extractor.
-  let configRuntime: string | null = null;
-  for (const property of object.properties) {
-    if (
-      property.type !== "Property" ||
-      property.computed ||
-      propertyName(property.key) !== "runtime"
-    ) {
-      continue;
-    }
-    configRuntime = extractStringFromConstInitializer(property.value as Expression);
-  }
-  return configRuntime;
+  // Next.js reads `config` only when the whole object is static
+  // (`extractExportedConstValue`): a spread, a computed key or any value it
+  // can't evaluate makes it ignore the export, since such a property could set
+  // `runtime` too. The last `runtime` property wins, as in the evaluated object.
+  const value = extractStaticJsonValue(config);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const configRuntime = (value as Record<string, unknown>).runtime;
+  return typeof configRuntime === "string" ? configRuntime : null;
 }
 
 function extractExportConstStringFromProgram(program: Program, name: string): string | null {

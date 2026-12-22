@@ -2750,12 +2750,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let edgeRouteModuleIndexCache:
     | { sources: readonly unknown[]; index: EdgeRouteModuleIndex }
     | undefined;
+  // One empty list for an absent router directory, so the identity check
+  // below holds in an app with only one of them.
+  const noRoutes: readonly never[] = [];
   const getEdgeRouteModuleIndex = async (): Promise<EdgeRouteModuleIndex> => {
     const [apiRoutes, appRoutes] = await Promise.all([
-      hasPagesDir ? apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher) : [],
-      hasAppDir ? appRouter(appDir, nextConfig?.pageExtensions, fileMatcher) : [],
+      hasPagesDir ? apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher) : noRoutes,
+      hasAppDir ? appRouter(appDir, nextConfig?.pageExtensions, fileMatcher) : noRoutes,
     ]);
-    const metadataRoutes = hasAppDir ? scanMetadataFiles(appDir, fileMatcher.extensions) : [];
+    const metadataRoutes = hasAppDir ? scanMetadataFiles(appDir, fileMatcher.extensions) : noRoutes;
     const sources = [apiRoutes, appRoutes, metadataRoutes, middlewarePath];
     if (edgeRouteModuleIndexCache?.sources.every((source, i) => source === sources[i])) {
       return edgeRouteModuleIndexCache.index;

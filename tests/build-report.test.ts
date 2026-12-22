@@ -138,6 +138,26 @@ describe("extractPagesRuntime", () => {
     expect(extractPagesRuntime("export const config = { maxDuration: 5 };")).toBeNull();
     expect(extractPagesRuntime("export default function Page() {}")).toBeNull();
   });
+
+  it("ignores a `config` that isn't fully static, as Next.js does", () => {
+    // A spread, shorthand or computed property could set `runtime` too.
+    expect(
+      extractPagesRuntime(
+        'const defaults = { runtime: "nodejs" };\nexport const config = { runtime: "edge", ...defaults };',
+      ),
+    ).toBeNull();
+    expect(
+      extractPagesRuntime('const runtime = "nodejs";\nexport const config = { runtime };'),
+    ).toBeNull();
+    expect(
+      extractPagesRuntime(
+        'const key = "runtime";\nexport const config = { runtime: "edge", [key]: "nodejs" };',
+      ),
+    ).toBeNull();
+    expect(
+      extractPagesRuntime('export const config = { runtime: "edge", maxDuration: LIMIT };'),
+    ).toBeNull();
+  });
 });
 
 // ─── extractExportConstString ─────────────────────────────────────────────────
