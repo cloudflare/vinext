@@ -1591,6 +1591,10 @@ importers:
 
   tests/fixtures/app-ppr-missing-root-params-single: {}
 
+  tests/fixtures/app-ppr-root-params-cloudflare-bindings: {}
+
+  tests/fixtures/app-ppr-root-params-parallel-slot: {}
+
   tests/fixtures/app-proxy-headers-live-view: {}
 
   tests/fixtures/app-public-basepath: {}

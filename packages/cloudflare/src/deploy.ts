@@ -2699,9 +2699,10 @@ export async function deploy(options: DeployOptions): Promise<void> {
         isConfiguredCdnResponsePolicyHeader(viteConfigMetadata.cacheConfig, name),
       routeRootConfig: prerenderOutputDirs,
     });
-  } else if (!options.skipBuild) {
-    // Local path discovery above checks Cache Components root params; without
-    // it, check them on their own, as `next build` always does.
+  } else if (!options.skipBuild && !(shouldWarmCdnCache && !candidatePathsOnly)) {
+    // Local path discovery above, or warm-up discovery against the staged
+    // Worker below, checks Cache Components root params. Without either,
+    // check them on their own, as `next build` always does.
     await validateAppRootParams({
       root: info.root,
       nextConfig,

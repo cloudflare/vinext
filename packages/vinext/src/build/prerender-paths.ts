@@ -27,6 +27,7 @@ import {
   classifyPagesRoute,
   extractExportConstString,
   extractMiddlewareMatcherConfig,
+  hasRuntimeExportedName,
 } from "./report.js";
 import { classifyAppPageRouteStaticEligibility } from "./app-page-static-eligibility.js";
 import {
@@ -242,9 +243,26 @@ function addPath(paths: string[], seen: Set<string>, pathname: string): void {
   paths.push(pathname);
 }
 
+function isCloudflareRuntimeError(message: string): boolean {
+  return /cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(message);
+}
+
+/**
+ * A failure from user code that needs the Workers runtime, run in Node: an
+ * unresolvable `cloudflare:` import, or a binding from the build-time stub
+ * (prerender-cloudflare-loader.ts).
+ */
+function needsWorkersRuntime(message: string): boolean {
+  return (
+    isCloudflareRuntimeError(message) ||
+    message.includes("are unavailable during build-time prerendering") ||
+    message.includes("is unavailable during build-time prerendering")
+  );
+}
+
 function throwDiscoveryFailure(route: string, error: unknown): never {
   const message = error instanceof Error ? error.message : String(error);
-  if (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(message)) {
+  if (isCloudflareRuntimeError(message)) {
     throw new Error(
       `Failed to discover warmup path(s) for ${route}: Cloudflare runtime bindings cannot execute in the local Node prerender server. ` +
         "Use `vinext-cloudflare deploy --warm-cache` so path discovery runs against the staged Worker version.",
@@ -865,9 +883,26 @@ function appPageListingKey(routePattern: string, pathname: string): string {
  * An App page under a dynamic root layout, which Cache Components requires to
  * give its root params a value. Next.js checks only App pages, not route
  * handlers (isRoutePPREnabled).
+ *
+ * Next.js also composes the generateStaticParams of parallel slot segments
+ * (collectAppPageSegments), which path discovery doesn't run. A route where a
+ * slot may export one isn't checked, as before: its root values may come from
+ * the slot.
  */
 function hasRootParamsToValidate(route: AppRoute): boolean {
-  return route.pagePath !== null && route.isDynamic && (route.rootParamNames?.length ?? 0) > 0;
+  if (route.pagePath === null || !route.isDynamic || !route.rootParamNames?.length) return false;
+  const slotFiles = route.parallelSlots.flatMap((slot) => [
+    slot.layoutPath,
+    ...(slot.configLayoutPaths ?? []),
+    slot.pagePath ?? slot.defaultPath,
+  ]);
+  return !slotFiles.some(
+    (filePath) =>
+      typeof filePath === "string" &&
+      // An MDX source's exports can't be read without its parser.
+      (filePath.toLowerCase().endsWith(".mdx") ||
+        hasRuntimeExportedName(fs.readFileSync(filePath, "utf8"), "generateStaticParams")),
+  );
 }
 
 async function collectAppPaths(options: {
@@ -1027,8 +1062,10 @@ async function collectAppPaths(options: {
       // Under partial prerendering, the route's composed sets (none when no
       // segment has generateStaticParams) must give its root params a value
       // before anything else checks them, as in Next.js's validateParams.
+      const validateRootParams =
+        partialPrerender && options.baseUrl !== null && hasRootParamsToValidate(route);
       const checkRootParams = (sets: readonly Record<string, string | string[]>[]): void => {
-        if (partialPrerender && options.baseUrl) assertRootParamsProvided(route, sets);
+        if (validateRootParams) assertRootParamsProvided(route, sets);
       };
       const parentParamSets = await resolveParentParams(route, staticParamsMap);
       let paramSets: Record<string, string | string[]>[] | null;
@@ -1795,16 +1832,27 @@ export async function validateAppRootParams(options: {
       });
     }
     try {
-      await collectAppPaths({
-        appDir,
-        baseUrl: `http://127.0.0.1:${prodServer.port}`,
-        cacheComponents: true,
-        enumerateDynamicPaths: true,
-        pageExtensions: nextConfig.pageExtensions,
-        root,
-        rootParamRoutesOnly: true,
-        secretHeaders,
-      });
+      try {
+        await collectAppPaths({
+          appDir,
+          baseUrl: `http://127.0.0.1:${prodServer.port}`,
+          cacheComponents: true,
+          enumerateDynamicPaths: true,
+          pageExtensions: nextConfig.pageExtensions,
+          root,
+          rootParamRoutesOnly: true,
+          secretHeaders,
+        });
+      } catch (error) {
+        // A generator that needs Cloudflare bindings can't run in Node. Such
+        // an app built before; keep building it and say what wasn't checked.
+        // `vinext-cloudflare deploy --warm-cache` checks it in the Worker.
+        const cause = error instanceof Error ? error.cause : undefined;
+        if (!(cause instanceof Error) || !needsWorkersRuntime(cause.message)) throw error;
+        console.warn(
+          `  Warning: skipped the Cache Components root param check. ${(error as Error).message}`,
+        );
+      }
       const server = prodServer;
       prodServer = null;
       await server.close();
