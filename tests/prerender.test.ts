@@ -22,7 +22,6 @@ import {
 } from "./helpers.js";
 import {
   extractRscPayloadFromPrerenderedHtml,
-  formatLoggedExportPageKey,
   resolveParentParams,
   routeStaticParamSets,
   writePrerenderIndex,
@@ -33,7 +32,6 @@ import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-pr
 import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/server/app-prerender-static-params.js";
 import {
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
-  VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -51,10 +49,6 @@ const CF_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const AFTER_BUILD_ERROR_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error",
-);
-const AFTER_BUILD_TIMEOUT_FIXTURE = path.resolve(
-  import.meta.dirname,
-  "./fixtures/app-after-build-timeout",
 );
 
 // ─── Helper ──────────────────────────────────────────────────────────────────
@@ -161,24 +155,6 @@ describe("getOutputPath", () => {
     expect(getOutputPath("/", true, "/docs")).toBe("docs/index.html");
     expect(getOutputPath("/about", false, "/docs")).toBe("docs/about.html");
     expect(getOutputPath("/about", true, "/docs")).toBe("docs/about/index.html");
-  });
-});
-
-// Ported from Next.js getExportPathPageKey and formatLoggedExportPath, which
-// name a page in the export's retry logs.
-// https://github.com/vercel/next.js/blob/canary/packages/next/src/export/utils.ts
-describe("formatLoggedExportPageKey", () => {
-  it("names a dynamic route's page and path, and a static route's path alone", () => {
-    expect(formatLoggedExportPageKey("/blog/:slug", "/blog/a")).toBe("/blog/[slug]: /blog/a");
-    expect(formatLoggedExportPageKey("/docs/:path*", "/docs")).toBe("/docs/[[...path]]: /docs");
-    expect(formatLoggedExportPageKey("/about", "/about")).toBe("/about");
-  });
-
-  it("escapes control characters and bounds the length", () => {
-    expect(formatLoggedExportPageKey("/a\nb\u0001", "/a\nb\u0001")).toBe("/a\\nb\\u0001");
-    const key = formatLoggedExportPageKey(`/${"x".repeat(2_000)}`, `/${"x".repeat(2_000)}`);
-    expect(key).toHaveLength(1024);
-    expect(key.endsWith("…")).toBe(true);
   });
 });
 
@@ -852,128 +828,6 @@ describe("prerenderApp — RSC extraction", () => {
       expect(pageRequestCount).toBe(1);
       expect(rscRequestCount).toBe(1);
     } finally {
-      await closeServer(server);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("fails a timed-out speculative page as fatal when its last attempt throws", async () => {
-    // Once a page's after() work timed out, Next.js' export retries any later
-    // failure and fails the page when its last attempt fails
-    // (export/worker.ts exportPageWithRetry). vinext skips a speculative page
-    // whose render throws, but not once it timed out.
-    const routePattern = "/speculative-page-slow-then-unavailable";
-    const root = tmpDir("vinext-prerender-speculative-timeout-throws-");
-    const outDir = path.join(root, "out");
-    let pageRequestCount = 0;
-    const server = createServer((req, res) => {
-      const isRsc = req.headers.rsc === "1" || req.headers.accept === "text/x-component";
-      if (req.url === "/__vinext_nonexistent_for_404__") {
-        res.statusCode = 404;
-        res.end("<html><body>not found</body></html>");
-        return;
-      }
-      if (isRsc) {
-        // The page's own payload request fails, which the driver throws on.
-        res.statusCode = 500;
-        res.end();
-        return;
-      }
-      pageRequestCount++;
-      if (pageRequestCount === 1) {
-        res.setHeader(VINEXT_PRERENDER_AFTER_ERROR_HEADER, "timed%20out");
-        res.setHeader(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER, "1");
-        res.end();
-        return;
-      }
-      // A document without payload chunks, so the driver requests the payload.
-      res.setHeader("content-type", "text/html");
-      res.end("<html><body>no chunks</body></html>");
-    });
-
-    const port = await listen(server);
-    const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    try {
-      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
-      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
-      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-      const routes = (await appRouter(path.join(AFTER_BUILD_TIMEOUT_FIXTURE, "app"))).filter(
-        (r) => r.pattern === routePattern,
-      );
-      expect(routes).toHaveLength(1);
-
-      const result = await prerenderApp({
-        mode: "default",
-        rscBundlePath: path.join(root, "dist", "server", "index.js"),
-        routes,
-        outDir,
-        config: await resolveNextConfig({}),
-        _prodServer: { port },
-      });
-
-      const route = findRoute(result.routes, routePattern);
-      expect(route).toMatchObject({ route: routePattern, status: "error", fatal: true });
-      if (route?.status !== "error") throw new Error("expected the page to fail prerender");
-      expect(route.error).toContain(
-        `[vinext] prerenderApp: RSC fallback returned 500 for ${routePattern}`,
-      );
-      expect(pageRequestCount).toBe(3);
-    } finally {
-      info.mockRestore();
-      await closeServer(server);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("fails a timed-out 404 page as fatal when its last request fails", async () => {
-    // Next.js' export counts an exception as a failed attempt, retries it once
-    // the page timed out, and fails the page when its last attempt fails
-    // (export/worker.ts exportPageWithRetry).
-    const root = tmpDir("vinext-prerender-not-found-timeout-rejects-");
-    const outDir = path.join(root, "out");
-    let notFoundRequestCount = 0;
-    const server = createServer((req, res) => {
-      if (req.url !== "/__vinext_nonexistent_for_404__") {
-        res.statusCode = 404;
-        res.end();
-        return;
-      }
-      notFoundRequestCount++;
-      if (notFoundRequestCount === 1) {
-        res.statusCode = 404;
-        res.setHeader(VINEXT_PRERENDER_AFTER_ERROR_HEADER, "timed%20out");
-        res.setHeader(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER, "1");
-        res.end();
-        return;
-      }
-      // Later attempts fail before any response.
-      req.socket.destroy();
-    });
-
-    const port = await listen(server);
-    const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    try {
-      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
-      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-
-      const result = await prerenderApp({
-        mode: "default",
-        rscBundlePath: path.join(root, "dist", "server", "index.js"),
-        routes: [],
-        outDir,
-        config: await resolveNextConfig({}),
-        _prodServer: { port },
-      });
-
-      expect(findRoute(result.routes, "/404")).toMatchObject({
-        route: "/404",
-        status: "error",
-        fatal: true,
-      });
-      expect(notFoundRequestCount).toBe(3);
-      expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
-    } finally {
-      info.mockRestore();
       await closeServer(server);
       fs.rmSync(root, { recursive: true, force: true });
     }

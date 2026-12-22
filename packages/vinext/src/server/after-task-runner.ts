@@ -51,52 +51,6 @@ export function installAfterTaskRunner(ctx: UnifiedRequestContext): AfterTaskRun
   };
 }
 
-/** The rejection of {@link executeAfterWithin} once its time runs out. */
-export class AfterWorkTimeoutError extends Error {
-  constructor(
-    page: string,
-    readonly timeoutSeconds: number,
-  ) {
-    super(`Failed to build ${page} because it took more than ${timeoutSeconds} seconds.`);
-  }
-}
-
-/** Next.js' default `staticPageGenerationTimeout`, in seconds. */
-export const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
-
-/**
- * Like `runner.executeAfter()`, but gives up after `timeoutSeconds`, as
- * Next.js' export worker bounds a page's export, `executeAfter()` included, by
- * `staticPageGenerationTimeout` (export/worker.ts). It then drops the
- * remaining callbacks and rejects with Next.js' message for `page`, so work
- * that never settles can't hang the build. The build retries the route, as
- * Next.js' export retries a timed-out page.
- */
-export async function executeAfterWithin(
-  runner: AfterTaskRunner,
-  timeoutSeconds: number,
-  page: string,
-): Promise<void> {
-  // Like Next.js, no time limit with a debugger attached (also
-  // `--inspect-brk`): a paused callback could take any time.
-  if (typeof process !== "undefined" && process.env.NODE_OPTIONS?.includes("--inspect")) {
-    await runner.executeAfter();
-    return;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      runner.cancel();
-      reject(new AfterWorkTimeoutError(page, timeoutSeconds));
-    }, timeoutSeconds * 1000);
-  });
-  try {
-    await Promise.race([runner.executeAfter(), timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /**
  * Runs `fn` in a child of the current request context with `after()` work of
  * its own, as Next.js runs generateStaticParams at build
