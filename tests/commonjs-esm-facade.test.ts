@@ -17,12 +17,12 @@ const require = createRequire(path.join(import.meta.dirname, "../packages/vinext
 const FIXTURES_DIR = path.join(import.meta.dirname, "fixtures");
 
 /** The real vite-plugin-commonjs transform, with its filter accepting every id. */
-function createCommonJsTransform(): CommonJsTransform {
+function createCommonJsTransform(extensions = [".js"]): CommonJsTransform {
   const commonjs = require("vite-plugin-commonjs").default;
   const plugin = commonjs({ filter: () => true });
   plugin.configResolved({
     root: FIXTURES_DIR,
-    resolve: { alias: [], extensions: [".js"] },
+    resolve: { alias: [], extensions },
     optimizeDeps: {},
     logger: console,
     createResolver: () => async () => undefined,
@@ -31,6 +31,8 @@ function createCommonJsTransform(): CommonJsTransform {
 }
 
 const transformCommonJs = createCommonJsTransform();
+// Vite's default `resolve.extensions` include `.mjs` and `.mts`.
+const transformEsmExtensions = createCommonJsTransform([".mjs", ".mts"]);
 const id = path.join(FIXTURES_DIR, "module.js");
 
 async function transformAndStrip(source: string) {
@@ -349,6 +351,18 @@ describe("addModuleExportsObjectKeys", () => {
       const { added } = await transformAndAdd(source);
 
       expect(added).toBeUndefined();
+    },
+  );
+
+  it.each([["module.mjs"], ["module.mts"], ["module.mjs?v=1"]])(
+    "leaves every key alone in a file with an ESM extension: %s",
+    async (name) => {
+      const source = `module.exports = { foo: 1 };`;
+      const esmId = path.join(FIXTURES_DIR, name);
+      const output = (await transformEsmExtensions(source, esmId))?.code;
+
+      expect(output).toBeDefined();
+      expect(addModuleExportsObjectKeys(source, output!, esmId)).toBeUndefined();
     },
   );
 
