@@ -8544,18 +8544,40 @@ describe("Production server middleware (Pages Router)", () => {
     expect(first.status).toBe(200);
     const etag = first.headers.get("etag");
     expect(etag).toBe(Buffer.from(fileEtag!).toString("base64url"));
+    expect(first.headers.get("last-modified")).toBeNull();
     await first.arrayBuffer();
 
-    const revalidate = (ifNoneMatch: string) =>
+    const revalidate = (url: URL, headers: Record<string, string>) =>
       new Promise<number>((resolve, reject) => {
-        httpGet(imageUrl, { headers: { "If-None-Match": ifNoneMatch } }, (response) => {
+        httpGet(url, { headers }, (response) => {
           response.resume();
           response.on("end", () => resolve(response.statusCode ?? 0));
         }).on("error", reject);
       });
-    expect(await revalidate(etag!)).toBe(304);
-    expect(await revalidate(`W/${etag}`)).toBe(304);
-    expect(await revalidate(fileEtag!)).toBe(200);
+    expect(await revalidate(imageUrl, { "If-None-Match": etag! })).toBe(304);
+    expect(await revalidate(imageUrl, { "If-None-Match": `W/${etag}` })).toBe(304);
+    expect(await revalidate(imageUrl, { "If-None-Match": fileEtag! })).toBe(200);
+    // Next.js's image response has no Last-Modified, so fresh() never matches
+    // If-Modified-Since, even beside a matching If-None-Match.
+    const lastModified = direct.headers.get("last-modified")!;
+    expect(await revalidate(imageUrl, { "If-Modified-Since": lastModified })).toBe(200);
+    expect(
+      await revalidate(imageUrl, { "If-None-Match": etag!, "If-Modified-Since": lastModified }),
+    ).toBe(200);
+    // The image handler reads the request headers after middleware's overrides.
+    expect(
+      await revalidate(imageUrl, { "If-None-Match": etag!, "x-mw-drop-if-none-match": "1" }),
+    ).toBe(200);
+
+    // Next.js's static handler keeps an ETag `headers()` set, and extractEtag
+    // encodes that one.
+    const stagedUrl = new URL(`${prodUrl}/_next/image?url=%2Fheart.png%3Fetag%3Dstaged&w=64&q=75`);
+    const staged = await fetch(stagedUrl);
+    expect(staged.status).toBe(200);
+    const stagedEtag = staged.headers.get("etag");
+    expect(stagedEtag).toBe(Buffer.from('"staged-source-etag"').toString("base64url"));
+    await staged.arrayBuffer();
+    expect(await revalidate(stagedUrl, { "If-None-Match": stagedEtag! })).toBe(304);
   });
 
   // Next.js' fetchInternalImage runs the source with the image request's

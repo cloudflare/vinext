@@ -2911,7 +2911,7 @@ describe("App Router Production server (startProdServer)", () => {
     const direct = await fetch(`${baseUrl}/heart.png`);
     const fileEtag = direct.headers.get("etag");
     expect(fileEtag).toMatch(/^W\/"/);
-    await direct.arrayBuffer();
+    const fileBody = Buffer.from(await direct.arrayBuffer());
 
     const imageUrl = new URL(`${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`);
     const first = await fetch(imageUrl);
@@ -2933,6 +2933,34 @@ describe("App Router Production server (startProdServer)", () => {
     const rawEtag = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": fileEtag! } });
     expect(rawEtag.status).toBe(200);
     expect(rawEtag.headers.etag).toBe(etag);
+    // Next.js's image response has no Last-Modified, so fresh() never matches
+    // If-Modified-Since, even beside a matching If-None-Match.
+    expect(rawEtag.headers["last-modified"]).toBeUndefined();
+    const lastModified = direct.headers.get("last-modified")!;
+    const revalidations: Record<string, string>[] = [
+      { "If-Modified-Since": lastModified },
+      { "If-None-Match": etag!, "If-Modified-Since": lastModified },
+      // The image handler reads the request headers after middleware's overrides.
+      { "If-None-Match": etag!, "x-mw-drop-if-none-match": "1" },
+    ];
+    for (const headers of revalidations) {
+      const revalidated = await rawHttpRequest(imageUrl, { headers });
+      expect(revalidated.status, JSON.stringify(headers)).toBe(200);
+      expect(revalidated.body).toEqual(fileBody);
+    }
+  });
+
+  // Next.js's static handler keeps an ETag `headers()` set, and extractEtag
+  // encodes that one.
+  it("encodes the ETag headers() stages for a public /_next/image source", async () => {
+    const imageUrl = new URL(`${baseUrl}/_next/image?url=%2Fheart.png%3Fetag%3Dstaged&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from('"staged-source-etag"').toString("base64url"));
+    await first.arrayBuffer();
+    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
+    expect(notModified.status).toBe(304);
   });
 
   // Ported from Next.js: test/e2e/og-api/index.test.ts

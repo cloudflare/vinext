@@ -136,14 +136,18 @@ export async function fetchWorkerImageSource(
 }
 
 /**
- * Give a public-file source the Cache-Control middleware or `headers()` staged
- * for it, which a direct request receives in place of the asset default and
- * Next.js' internal source fetch reads.
+ * Give a public-file source the Cache-Control and ETag middleware or
+ * `headers()` staged for it, which a direct request receives in place of the
+ * asset's own (Next.js's `send` keeps a preset ETag) and Next.js' internal
+ * source fetch reads.
  */
-export function withStagedCacheControl(asset: Response, cacheControl: string | null): Response {
-  if (cacheControl === null) return asset;
+export function withStagedSourceHeaders(asset: Response, staged: Headers): Response {
+  const cacheControl = staged.get("Cache-Control");
+  const etag = staged.get("ETag");
+  if (cacheControl === null && etag === null) return asset;
   const headers = new Headers(asset.headers);
-  headers.set("Cache-Control", cacheControl);
+  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
+  if (etag !== null) headers.set("ETag", etag);
   return new Response(asset.body, {
     status: asset.status,
     statusText: asset.statusText,
@@ -156,7 +160,7 @@ export function withStagedCacheControl(asset: Response, cacheControl: string | n
  * it answered with a 2xx outcome. A framework static-file signal with a
  * body-bearing status selects a public file, fetched with middleware's request
  * header overrides, as resolveStaticAssetSignal fetches it, and kept with the
- * Cache-Control the pipeline staged. Any other 2xx response is what a Route
+ * Cache-Control and ETag the pipeline staged. Any other 2xx response is what a Route
  * Handler, API route or page sent, which Next.js' fetchInternalImage optimizes
  * like a file, and refuses as an invalid internal response when it is empty.
  */
@@ -176,11 +180,11 @@ export function resolvePipelineImageSource(
     return null;
   }
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
-  const stagedCacheControl = response.headers.get("Cache-Control");
+  const staged = response.headers;
   cancelResponseBody(response);
   return Promise.resolve(
     assets.fetch(createStaticAssetRequest(signal, sourceRequest, requestHeaders)),
-  ).then((asset) => withStagedCacheControl(asset, stagedCacheControl));
+  ).then((asset) => withStagedSourceHeaders(asset, staged));
 }
 
 /**

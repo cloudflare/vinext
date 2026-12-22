@@ -266,6 +266,29 @@ describe("Worker image source Cache-Control", () => {
     const response = await serve("/a.ico", options);
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=86400, must-revalidate");
   });
+
+  // Next.js's static handler (`send`) keeps an ETag middleware or headers()
+  // set, and extractEtag encodes that one.
+  it("encodes the ETag staged for a signalled public file", async () => {
+    const assets = {
+      fetch: async () =>
+        new Response("icon", { headers: { "Content-Type": "image/x-icon", ETag: '"asset"' } }),
+    };
+    const { options } = sourceOptions({
+      assets,
+      fetchPipelineSource: async (sourceRequest) =>
+        resolvePipelineImageSource(
+          createStaticFileSignal("/a.ico", {
+            headers: new Headers({ ETag: '"staged"' }),
+            status: null,
+          }),
+          sourceRequest,
+          assets,
+        ),
+    });
+    const response = await serve("/a.ico", options);
+    expect(response.headers.get("ETag")).toBe(Buffer.from('"staged"').toString("base64url"));
+  });
 });
 
 describe("resolvePipelineImageSource", () => {

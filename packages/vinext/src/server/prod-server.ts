@@ -879,6 +879,26 @@ function staticCacheLookupPath(pathname: string): string | null {
  * after the max-age a direct request for it gets (from middleware or
  * `headers()`, else the public-file default) when that is longer.
  */
+/**
+ * A file `/_next/image` serves as-is. `etag` is the ETag the source's pipeline
+ * staged (middleware or `headers()`), which replaces the file's own as `send`
+ * keeps a preset ETag; `requestHeaders` are the image request's headers after
+ * middleware's overrides.
+ */
+type ImageSourceFile = { etag: string | null; requestHeaders: Headers };
+
+const OMIT_LAST_MODIFIED_HEADERS: ReadonlySet<string> = new Set(["last-modified"]);
+
+/** A file's headers without Last-Modified when `/_next/image` serves it, as Next.js sends none. */
+function withoutImageLastModified(
+  headersRecord: Record<string, string | string[]>,
+  imageSource: ImageSourceFile | undefined,
+): Record<string, string | string[]> {
+  return imageSource
+    ? omitHeadersCaseInsensitive(headersRecord, OMIT_LAST_MODIFIED_HEADERS)
+    : headersRecord;
+}
+
 function withImageSourceCacheControl(
   headers: Record<string, string>,
   publicFileCacheControl: string | null | undefined,
@@ -984,8 +1004,9 @@ function withNoBodyStatusFraming(
  * 412, 416 or 405.
  *
  * `imageSource` serves the file as Next.js's image optimizer serves a source
- * as-is: with its ETag base64url-encoded (`extractEtag`), and a 304 decided as
- * `sendEtagResponse` decides it (see `imageSourcePrecondition`).
+ * as-is: with the source's ETag base64url-encoded (`extractEtag`), no
+ * Last-Modified, and a 304 decided as `sendEtagResponse` decides it (see
+ * `imageSourcePrecondition`).
  */
 async function tryServeStatic(
   req: IncomingMessage,
@@ -997,7 +1018,7 @@ async function tryServeStatic(
   stagedHeaders?: Record<string, string | string[]>,
   statusCode?: number,
   representationHeaders?: Record<string, string>,
-  imageSource?: boolean,
+  imageSource?: ImageSourceFile,
 ): Promise<boolean> {
   if (pathname === "/") return false;
   // A Cache-Control from middleware or config headers replaces the file's
@@ -1066,15 +1087,29 @@ async function tryServeStatic(
     // The cache adds `Vary: Accept-Encoding` to the identity and 304 headers
     // whenever a precompressed sidecar exists. With compression disabled no
     // representation varies by Accept-Encoding, so drop that token.
-    const notModifiedBaseHeaders = encodingAllowed
-      ? entry.notModifiedHeaders
-      : omitVaryToken(entry.notModifiedHeaders, "Accept-Encoding");
-    const originalHeaders = encodingAllowed
-      ? entry.original.headers
-      : omitVaryToken(entry.original.headers, "Accept-Encoding");
-    const variantHeaders = variant === entry.original ? originalHeaders : variant.headers;
+    const notModifiedBaseHeaders = withoutImageLastModified(
+      encodingAllowed
+        ? entry.notModifiedHeaders
+        : omitVaryToken(entry.notModifiedHeaders, "Accept-Encoding"),
+      imageSource,
+    );
+    const originalHeaders = withoutImageLastModified(
+      encodingAllowed
+        ? entry.original.headers
+        : omitVaryToken(entry.original.headers, "Accept-Encoding"),
+      imageSource,
+    );
+    const variantHeaders =
+      variant === entry.original
+        ? originalHeaders
+        : withoutImageLastModified(variant.headers, imageSource);
 
-    if (imageSource) extraHeaders = { ...extraHeaders, ETag: encodeUpstreamEtag(entry.etag) };
+    if (imageSource) {
+      extraHeaders = {
+        ...extraHeaders,
+        ETag: encodeUpstreamEtag(imageSource.etag || entry.etag),
+      };
+    }
     const validators = extraHeaders
       ? resolveStaticValidators(entry.etag, entry.mtimeMs, extraHeaders)
       : undefined;
@@ -1085,7 +1120,7 @@ async function tryServeStatic(
       responseStatus !== 200
         ? "proceed"
         : imageSource
-          ? imageSourcePrecondition(req, effectiveEtag, effectiveMtimeMs)
+          ? imageSourcePrecondition(imageSource.requestHeaders, effectiveEtag)
           : evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs);
 
     if (preconditionResult === "precondition-failed") {
@@ -1234,12 +1269,18 @@ async function tryServeStatic(
   const etag =
     (isHashed && etagFromFilenameHash(resolved.path, ext)) ||
     `W/"${resolved.size}-${Math.floor(resolved.mtimeMs / 1000)}"`;
-  if (imageSource) extraHeaders = { ...extraHeaders, ETag: encodeUpstreamEtag(etag) };
+  if (imageSource) {
+    extraHeaders = { ...extraHeaders, ETag: encodeUpstreamEtag(imageSource.etag || etag) };
+  }
+  // Next.js's image response carries no Last-Modified.
+  const lastModifiedHeader: Record<string, string> = imageSource
+    ? {}
+    : { "Last-Modified": new Date(resolved.mtimeMs).toUTCString() };
   const baseHeaders: Record<string, string | string[]> = {
     "Content-Type": ct,
     "Cache-Control": cacheControl,
     ETag: etag,
-    "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
+    ...lastModifiedHeader,
     "Accept-Ranges": "bytes",
     ...extraHeaders,
   };
@@ -1264,7 +1305,7 @@ async function tryServeStatic(
     responseStatus !== 200
       ? "proceed"
       : imageSource
-        ? imageSourcePrecondition(req, effectiveEtag, effectiveMtimeMs)
+        ? imageSourcePrecondition(imageSource.requestHeaders, effectiveEtag)
         : evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs);
 
   if (preconditionResult === "precondition-failed") {
@@ -1277,7 +1318,7 @@ async function tryServeStatic(
     const notModifiedBaseHeaders: Record<string, string | string[]> = {
       "Cache-Control": cacheControl,
       ETag: etag,
-      "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
+      ...lastModifiedHeader,
       ...omitContentRange(extraHeaders),
     };
     const notModifiedHeaders = isCompressible
@@ -1418,37 +1459,25 @@ function resolveStaticValidators(
 /**
  * Next.js's `sendEtagResponse` for an image its optimizer serves:
  * `fresh(req.headers, { etag })` picks a 304 or the image, with no If-Match or
- * If-Unmodified-Since check. The ETag is unquoted, so If-None-Match is matched
- * as `fresh` matches it (isFreshForEtag). Unlike Next.js's image, the file
- * carries a Last-Modified, which `fresh` checks If-Modified-Since against.
+ * If-Unmodified-Since check and no Last-Modified, so If-Modified-Since never
+ * matches (isFreshForEtag). `requestHeaders` are the image request's headers
+ * after middleware's overrides, which Next.js's image handler reads.
  */
 function imageSourcePrecondition(
-  req: IncomingMessage,
+  requestHeaders: Headers,
   etag: string | undefined,
-  mtimeMs: number,
 ): "proceed" | "not-modified" {
-  const cacheControl = req.headers["cache-control"];
-  const ifNoneMatch = req.headers["if-none-match"];
-  const ifModifiedSince = req.headers["if-modified-since"];
-  if (!ifNoneMatch && !ifModifiedSince) return "proceed";
-  if (ifNoneMatch) {
-    if (etag === undefined || !isFreshForEtag({ cacheControl, ifNoneMatch }, etag)) {
-      return "proceed";
-    }
-  } else if (cacheControl && /(?:^|,)\s*?no-cache\s*?(?:,|$)/.test(cacheControl)) {
-    return "proceed";
-  }
-  if (ifModifiedSince) {
-    const modifiedSinceMs = parseHttpDate(ifModifiedSince);
-    if (
-      !Number.isFinite(modifiedSinceMs) ||
-      !Number.isFinite(mtimeMs) ||
-      Math.floor(mtimeMs / 1000) > Math.floor(modifiedSinceMs / 1000)
-    ) {
-      return "proceed";
-    }
-  }
-  return "not-modified";
+  return etag !== undefined &&
+    isFreshForEtag(
+      {
+        cacheControl: requestHeaders.get("cache-control") ?? undefined,
+        ifModifiedSince: requestHeaders.get("if-modified-since") ?? undefined,
+        ifNoneMatch: requestHeaders.get("if-none-match") ?? undefined,
+      },
+      etag,
+    )
+    ? "not-modified"
+    : "proceed";
 }
 
 function evaluateRequestPreconditions(
@@ -2313,11 +2342,12 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       "Content-Disposition":
         imageConfig?.contentDispositionType === "attachment" ? "attachment" : "inline",
     };
-    // A public file passes the Cache-Control its pipeline staged, or null; a
-    // build asset passes undefined.
+    // A public file passes the Cache-Control and ETag its pipeline staged, or
+    // null; a build asset passes undefined.
     const serveSource = (
       sourcePath: string,
       publicFileCacheControl?: string | null,
+      stagedEtag: string | null = null,
     ): Promise<boolean> =>
       tryServeStatic(
         req,
@@ -2329,7 +2359,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         withImageSourceCacheControl(imageSecurityHeaders, publicFileCacheControl, imageConfig),
         undefined,
         IMAGE_REPRESENTATION_HEADERS,
-        true,
+        // Middleware's request header overrides, as the Worker host applies them.
+        { etag: stagedEtag, requestHeaders: signal.requestHeaders ?? request.headers },
       );
 
     // Serve the source only as an anonymous direct request would receive it.
@@ -2397,7 +2428,15 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           return;
         }
         // The signal is the file's URL pathname, which tryServeStatic decodes.
-        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
+        if (
+          await serveSource(
+            sourceSignal,
+            sourceResponse.headers.get("Cache-Control"),
+            sourceResponse.headers.get("ETag"),
+          )
+        ) {
+          return;
+        }
       }
     }
     sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
@@ -3203,13 +3242,13 @@ async function createPagesRouterRequestHandler(
           : null;
 
       // What the pipeline serves with a 2xx outcome for an anonymous GET of an
-      // image source: the public file it selects, with the Cache-Control staged
-      // for it, or what an API route or page sends. Null when middleware, a
-      // redirect, or a non-2xx outcome answers it.
+      // image source: the public file it selects, with the Cache-Control and
+      // ETag staged for it, or what an API route or page sends. Null when
+      // middleware, a redirect, or a non-2xx outcome answers it.
       const resolvePipelineImageSource = async (
         sourceUrl: URL,
       ): Promise<
-        | { kind: "file"; path: string; cacheControl: string | null }
+        | { kind: "file"; path: string; cacheControl: string | null; etag: string | null }
         | { kind: "route"; response: Response }
         | null
       > => {
@@ -3226,7 +3265,12 @@ async function createPagesRouterRequestHandler(
         const sourceHadBasePath = !basePath || hasBasePath(sourceRequestPathname, basePath);
         const strippedSourcePathname = stripBasePath(sourceRequestPathname, basePath);
         if (isNextDataPathname(strippedSourcePathname)) return null;
-        let source: { kind: "file"; path: string; cacheControl: string | null } | null = null;
+        let source: {
+          kind: "file";
+          path: string;
+          cacheControl: string | null;
+          etag: string | null;
+        } | null = null;
         const result = await runPagesRequest(
           // Next.js keeps the image request's method, but runs HEAD as GET.
           new Request(new URL(strippedSourcePathname + sourceUrl.search, sourceUrl), {
@@ -3284,6 +3328,7 @@ async function createPagesRouterRequestHandler(
                 kind: "file",
                 path: candidate,
                 cacheControl: readHeaderCaseInsensitive(stagedHeaders, "cache-control") ?? null,
+                etag: readHeaderCaseInsensitive(stagedHeaders, "etag") ?? null,
               };
               // An empty response lets the pipeline apply middleware's status.
               return new Response(null);
@@ -3410,11 +3455,12 @@ async function createPagesRouterRequestHandler(
               "Content-Disposition":
                 pagesImageConfig?.contentDispositionType === "attachment" ? "attachment" : "inline",
             };
-            // A public file passes the Cache-Control its pipeline staged, or
-            // null; a build asset passes undefined.
+            // A public file passes the Cache-Control and ETag its pipeline
+            // staged, or null; a build asset passes undefined.
             const serveSource = (
               sourcePath: string,
               publicFileCacheControl?: string | null,
+              stagedEtag: string | null = null,
             ): Promise<boolean> =>
               tryServeStatic(
                 req,
@@ -3430,7 +3476,8 @@ async function createPagesRouterRequestHandler(
                 ),
                 undefined,
                 IMAGE_REPRESENTATION_HEADERS,
-                true,
+                // The request headers after middleware's overrides.
+                { etag: stagedEtag, requestHeaders: filesystemRequest.headers },
               );
 
             // Serve the source only as an anonymous direct request would
@@ -3496,7 +3543,7 @@ async function createPagesRouterRequestHandler(
                 sendUnsafeContentType();
                 return true;
               }
-              if (await serveSource(source.path, source.cacheControl)) return true;
+              if (await serveSource(source.path, source.cacheControl, source.etag)) return true;
             }
             res.writeHead(400);
             res.end(INVALID_IMAGE_SOURCE_MESSAGE);
