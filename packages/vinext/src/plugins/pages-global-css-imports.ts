@@ -19,7 +19,10 @@ const BUILD_TRANSFORM_ONLY_QUERY_RE = /[?&]transform-only\b/;
 const CSS_MODULE_RE = /\.module\.(?:css|scss|sass)$/;
 // Every stylesheet language Vite compiles (its CSS_LANGS_RE).
 const STYLESHEET_MODULE_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
+// Turbopack's `is_in_node_modules`: a whole path segment.
 const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
+// Webpack's `/node_modules/` rule condition: anywhere in the path.
+const WEBPACK_NODE_MODULES_RE = /node_modules/;
 
 type PagesGlobalCssImportsOptions = {
   /**
@@ -45,11 +48,6 @@ type PagesGlobalCssImportsOptions = {
    */
   includeExternalCssImports: () => boolean;
 };
-
-function isOutsideRoot(canonicalRoot: string, canonicalPath: string): boolean {
-  const relativeToRoot = path.relative(canonicalRoot, canonicalPath);
-  return relativeToRoot.startsWith("../") || path.isAbsolute(relativeToRoot);
-}
 
 function stripQuery(id: string): string {
   const index = id.search(/[?#]/);
@@ -97,23 +95,27 @@ function checkGlobalCssImport(
   if (isStylesheetModule(importer)) return null;
 
   const stylesheet = options.canonicalize(resolvedPath);
+  // Turbopack accepts a stylesheet inside a `node_modules` path segment
+  // (`is_in_node_modules`) from any importer.
   if (NODE_MODULES_RE.test(resolvedPath) || NODE_MODULES_RE.test(stylesheet)) return null;
   const canonicalRoot = options.canonicalize(root);
   const importerPath = options.canonicalize(stripQuery(importer));
-  // Webpack accepts global CSS outside the root (`allowedPagesGlobalCSSPath`)
-  // only from an issuer inside the root and outside node_modules
-  // (`allowedPagesGlobalCSSIssuer`), unless `transpilePackages` or
-  // `experimental.craCompat` lifts that issuer condition. An outside-root
-  // module importing outside-root CSS is rejected by both bundlers.
-  if (
-    isOutsideRoot(canonicalRoot, stylesheet) &&
-    (options.includeExternalCssImports() ||
-      (!isOutsideRoot(canonicalRoot, importerPath) &&
-        !NODE_MODULES_RE.test(stripQuery(importer)) &&
-        !NODE_MODULES_RE.test(importerPath)))
-  ) {
-    return null;
-  }
+  // Webpack accepts global CSS whose path matches `allowedPagesGlobalCSSPath`
+  // from an issuer that matches `allowedPagesGlobalCSSIssuer`; the issuer
+  // condition is lifted by `transpilePackages` or `experimental.craCompat`.
+  // Ported as webpack tests them: `/node_modules/` anywhere in the path (not
+  // only as a segment), and the root as a string condition, a path prefix.
+  // Anything else is rejected by both bundlers.
+  const webpackAllowsPath =
+    WEBPACK_NODE_MODULES_RE.test(resolvedPath) ||
+    WEBPACK_NODE_MODULES_RE.test(stylesheet) ||
+    !stylesheet.startsWith(canonicalRoot);
+  const webpackAllowsIssuer =
+    options.includeExternalCssImports() ||
+    (importerPath.startsWith(canonicalRoot) &&
+      !WEBPACK_NODE_MODULES_RE.test(stripQuery(importer)) &&
+      !WEBPACK_NODE_MODULES_RE.test(importerPath));
+  if (webpackAllowsPath && webpackAllowsIssuer) return null;
 
   const appFile = options.getAppFile();
   if (appFile !== null && importerPath === options.canonicalize(appFile)) return null;

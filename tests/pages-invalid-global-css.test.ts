@@ -166,11 +166,12 @@ describe("Invalid Global CSS imported from a module a page imports", () => {
 });
 
 // Global CSS outside the project root. Webpack accepts it only from an issuer
-// inside the root and outside node_modules (`allowedPagesGlobalCSSPath` with
-// `allowedPagesGlobalCSSIssuer` in build/webpack/config/blocks/css/index.ts),
-// unless `transpilePackages` or `experimental.craCompat` lifts the issuer
-// condition; Turbopack rejects it from any importer. The fixture holds two
-// project roots beside a `shared/` directory outside both.
+// inside the root (a path prefix) and outside node_modules
+// (`allowedPagesGlobalCSSPath` with `allowedPagesGlobalCSSIssuer` in
+// build/webpack/config/blocks/css/index.ts), unless `transpilePackages` or
+// `experimental.craCompat` lifts the issuer condition; Turbopack rejects it
+// from any importer. The fixture holds three project roots beside a `shared/`
+// directory outside all of them, and `prefixed-lib/` beside `prefixed/`.
 async function buildOutsideRootFixture(
   projectDir: string,
   vinextOptions: Omit<VinextOptions, "appDir"> = {},
@@ -204,6 +205,15 @@ describe("Global CSS outside the project root", () => {
     expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
     expect(output).toContain("Location: ../shared/theme.js");
     expect(output).toContain("Import path: global.css");
+  }, 120_000);
+
+  // Webpack tests the issuer against the root as a string condition, a path
+  // prefix: `prefixed-lib/theme.js` counts as inside the `prefixed` root.
+  it("builds when a module whose path starts with the root's imports it", async () => {
+    const { error, output, css } = await buildOutsideRootFixture("prefixed");
+
+    expect(error, output).toBeUndefined();
+    expect(css).toContain(".outside-root-text{margin-left:13px}");
   }, 120_000);
 
   it.each([
@@ -248,7 +258,7 @@ describe("Invalid Global CSS in a Pages build with an auxiliary entry", () => {
 });
 
 describe("Pages Router global CSS imports that Next.js accepts", () => {
-  it("builds global CSS from pages/_app, from node_modules, @imported by a CSS Module, ?inline and ?transform-only", async () => {
+  it("builds global CSS from pages/_app, from node_modules, from a path containing node_modules, @imported by a CSS Module, ?inline and ?transform-only", async () => {
     // Built in place: the fixture's own node_modules holds the stylesheet
     // package, and output and caches go to a temporary directory.
     const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-valid-global-css-"));
@@ -259,6 +269,7 @@ describe("Pages Router global CSS imports that Next.js accepts", () => {
       const css = await readEmittedCss(path.join(outDir, "client"));
       expect(css).toContain(".red-text{color:red}");
       expect(css).toContain(".vendor-text{margin-left:7px}");
+      expect(css).toContain(".not-node-modules-text{margin-left:17px}");
       // The stylesheet the CSS Module @imports is bundled into it.
       expect(css).toContain("{margin-top:11px}");
     } finally {
