@@ -59,6 +59,12 @@ describe("cache-scope diagnostics match Next.js", () => {
       // Next.js: packages/next/src/server/use-cache/cache-tag.ts and cache-life.ts
       cacheTagInRouteHandler: `Route "${route}": \`cacheTag()\` can only be called inside a \`"use cache"\` or \`"use cache: private"\` function.\nLearn more: ${CACHE_TAG_OUTSIDE_USE_CACHE}`,
       cacheLifeInUnstableCache: `Route "${route}": \`cacheLife()\` can only be called inside a \`"use cache"\` or \`"use cache: private"\` function.\nLearn more: ${CACHE_LIFE_OUTSIDE_USE_CACHE}`,
+      // trackDynamic() throws without recording the error on the cache scope, so
+      // a private cached function that catches the read returns normally.
+      requestUrlCaughtInPrivateCache: "fallback",
+      // connection() and draftMode() keep the first caught violation
+      // (`workStore.invalidDynamicUsageError ??= error`), which fails the fill.
+      twoCaughtViolationsInPrivateCache: `Route "${route}": \`connection()\` can't be called inside \`"use cache: private"\` because private cached functions may run during prefetching, without a navigation request. Call it outside the cached function.\nLearn more: ${USE_CACHE_PRIVATE_API_DOCS}`,
     });
   }, 60_000);
 

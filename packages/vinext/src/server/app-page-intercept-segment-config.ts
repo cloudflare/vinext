@@ -87,6 +87,41 @@ export type AppPageInterceptSegmentConfig = {
 };
 
 /**
+ * The interception's route as Next.js names it in errors, or null without its
+ * page's directories. Next.js renders an interception as its own page, named
+ * by normalizeAppPath from that page's path: without groups and slots, with
+ * the marker (`app/feed/@modal/(.)photos/[id]/page` is `/feed/(.)photos/[id]`).
+ * The route graph's branch segments drop the marker, so this reads the page's
+ * own directories, with escaped underscores restored as Next.js's
+ * normalizeAppPageEntryPathname restores them (`%5Fsites` is `_sites`), and
+ * nothing else decoded.
+ */
+export function appPageInterceptRouteName(
+  sourcePageSegments: readonly string[] | null | undefined,
+): string | null {
+  if (!sourcePageSegments) return null;
+  const visible = sourcePageSegments.filter((segment) => !isInvisibleSegment(segment));
+  return `/${visible.join("/")}`.replace(/%5F/g, "_");
+}
+
+/**
+ * The route Next.js names an interception's work store, and so its errors:
+ * its page's path as normalizeAppPath gives it, without groups and slots,
+ * with the interception marker (`/feed/(.)photos/[id]`), and with escaped
+ * underscores restored as in {@link appPageInterceptRouteName}.
+ */
+export function appPageInterceptRoutePattern(
+  config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
+): string {
+  return filesystemRoutePattern(
+    config.routeSegments
+      .filter((segment) => !isInvisibleSegment(segment))
+      .join("/")
+      .replace(/%5F/g, "_"),
+  );
+}
+
+/**
  * Next.js renders an interception as its own route, whose loader tree holds
  * the owner's layouts and the intercepting page, never the source's page, so
  * its segment config comes from those modules alone. A sibling intercept's
@@ -96,19 +131,6 @@ export type AppPageInterceptSegmentConfig = {
  * source that shares none of that tree, the other slots show their defaults
  * too, and the owner's default is one of its segments.
  */
-/**
- * The route Next.js names an interception's work store, and so its errors:
- * its page's path as normalizeAppPath gives it, without groups and slots,
- * with the interception marker (`/feed/(.)photos/[id]`).
- */
-export function appPageInterceptRoutePattern(
-  config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
-): string {
-  return filesystemRoutePattern(
-    config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
-  );
-}
-
 export function resolveAppPageInterceptSegmentConfig(
   route: AppPageInterceptSegmentConfigRoute,
   interceptOpts: AppPageInterceptSegmentConfigOptions,

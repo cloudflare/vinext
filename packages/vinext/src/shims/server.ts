@@ -26,8 +26,12 @@ import {
   queueAfterCallback,
   trackAfterPromise,
 } from "./unified-request-context.js";
+import {
+  bindAfterCallbackToPageRender,
+  markAfterCalledInPageRender,
+} from "./internal/request-api-phase.js";
+import { getAfterPhaseRequestApiError } from "./internal/headers-state.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
-import { getOrCreateAls } from "./internal/als-registry.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
 import { trustProxy } from "../server/proxy-trust.js";
 
@@ -1447,6 +1451,8 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
     if (task == null || typeof (task as PromiseLike<T>).then !== "function") {
       throw new TypeError("`after()`: Argument must be a promise or a function");
     }
+    // The promise's continuations already run in the page render that made it.
+    markAfterCalledInPageRender();
     const guarded = trackAfterPromise(
       requestContext,
       Promise.resolve(task).catch((error) => {
@@ -1461,21 +1467,8 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
 
   queueAfterCallback(
     requestContext,
-    bindRequestContextSnapshot(requestContext, () => _runOutsideAppPageRender(task)),
+    bindRequestContextSnapshot(requestContext, bindAfterCallbackToPageRender(task)),
   );
-}
-
-// The App Router page render marker of shims/internal/headers-state.ts, read
-// through the shared registry so next/server doesn't load the headers state.
-const _appPageRenderAls = getOrCreateAls<boolean>("vinext.appPageRender.als");
-
-/**
- * Run an `after()` callback outside its request's render phase, like Next.js,
- * which moves the request store to its `after` phase for the callbacks
- * (after-context.ts), so they may revalidate.
- */
-function _runOutsideAppPageRender<T>(task: () => T): T {
-  return _appPageRenderAls.getStore() === true ? _appPageRenderAls.run(false, task) : task();
 }
 
 /**
@@ -1483,7 +1476,14 @@ function _runOutsideAppPageRender<T>(task: () => T): T {
  * (not a static/cached response). Opts the page out of ISR caching
  * and sets Cache-Control: no-store on the response.
  */
-export async function connection(): Promise<void> {
+export function connection(): Promise<void> {
+  // Thrown before returning, as Next.js does.
+  const afterPhaseError = getAfterPhaseRequestApiError("connection");
+  if (afterPhaseError) throw afterPhaseError;
+  return connectionImpl();
+}
+
+async function connectionImpl(): Promise<void> {
   const {
     getHeadersContext,
     markDynamicUsage,

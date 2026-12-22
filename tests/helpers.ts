@@ -170,6 +170,8 @@ export async function startFixtureServer(
     nextConfig?: NextConfigInput;
     /** Plugins listed ahead of vinext() in the plugins array. */
     prependPlugins?: PluginOption[];
+    /** Plugins listed after vinext() in the plugins array. */
+    appendPlugins?: PluginOption[];
     publicDir?: string | false;
     resolve?: { alias?: AliasOptions; preserveSymlinks?: boolean };
     server?: {
@@ -200,7 +202,7 @@ export async function startFixtureServer(
       nextConfig: opts?.nextConfig,
     });
   }
-  const plugins = [...(opts?.prependPlugins ?? []), plugin];
+  const plugins = [...(opts?.prependPlugins ?? []), plugin, ...(opts?.appendPlugins ?? [])];
 
   const server = await createServer({
     root: fixtureDir,

@@ -7295,6 +7295,41 @@ describe("next/cache shim", () => {
     }
   });
 
+  // Ported from Next.js: revalidate() in
+  // packages/next/src/server/web/spec-extension/revalidate.ts, which throws in
+  // the request store's `render` phase and allows its `after` phase.
+  it("revalidateTag() and revalidatePath() throw in a page render, not in its after() work", async () => {
+    const { revalidatePath, revalidateTag } = await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext, closeAfterResponse } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runInPageRenderScope } =
+      await import("../packages/vinext/src/shims/internal/request-api-phase.js");
+    const { after } = await import("../packages/vinext/src/shims/server.js");
+
+    const requestContext = createRequestContext({ routePattern: "/r/:id" });
+    let afterResult: unknown = "not run";
+    await runWithRequestContext(requestContext, () =>
+      runInPageRenderScope("/r/[id]", () => {
+        expect(() => revalidateTag("t", "max")).toThrow(
+          'Route "/r/[id]": `revalidateTag("t")` can\'t be called during render.',
+        );
+        expect(() => revalidatePath("/r/1")).toThrow(
+          'Route "/r/[id]": `revalidatePath("/r/1")` can\'t be called during render.',
+        );
+        after(() => {
+          try {
+            revalidateTag("t", "max");
+            afterResult = "allowed";
+          } catch (error) {
+            afterResult = error;
+          }
+        });
+      }),
+    );
+    await closeAfterResponse(requestContext);
+    expect(afterResult).toBe("allowed");
+  });
+
   it("exports refresh function (Next.js 16)", async () => {
     const mod = await import("../packages/vinext/src/shims/cache.js");
     expect(typeof mod.refresh).toBe("function");
@@ -7461,6 +7496,194 @@ describe("next/cache shim", () => {
       expect(warned).toBe(true);
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  // Ported from Next.js: packages/next/src/server/request/cache-stages.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cache-stages.ts
+  // and the client branch of packages/next/cache.js.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/cache.js
+  describe("navigation() and prefetch() render-stage boundaries", () => {
+    async function load() {
+      const cache = await import("../packages/vinext/src/shims/cache.js");
+      const { workUnitAsyncStorage } =
+        await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+      const { runInWorkStoreScope } =
+        await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+      const { createRequestContext, runWithRequestContext, getRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      return {
+        ...cache,
+        workUnitAsyncStorage,
+        runInWorkStoreScope,
+        createRequestContext,
+        runWithRequestContext,
+        getRequestContext,
+      };
+    }
+
+    const apis = ["navigation", "prefetch"] as const;
+
+    beforeEach(() => {
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    });
+
+    it("are exported, also on the default export", async () => {
+      const mod = await load();
+      expect(typeof mod.navigation).toBe("function");
+      expect(typeof mod.prefetch).toBe("function");
+      expect(mod.default.navigation).toBe(mod.navigation);
+      expect(mod.default.prefetch).toBe(mod.prefetch);
+    });
+
+    for (const api of apis) {
+      it(`${api}() resolves in a request render and a static prerender`, async () => {
+        const mod = await load();
+        const fn = mod[api];
+        await mod.runInWorkStoreScope(async () => {
+          await expect(mod.workUnitAsyncStorage.run({ type: "request" }, fn)).resolves.toBe(
+            undefined,
+          );
+          await expect(
+            mod.workUnitAsyncStorage.run(
+              { type: "prerender", renderSignal: new AbortController().signal, route: "/p" },
+              fn,
+            ),
+          ).resolves.toBe(undefined);
+        });
+      });
+
+      it(`${api}() never resolves in a runtime prerender`, async () => {
+        const mod = await load();
+        const controller = new AbortController();
+        const hanging = mod.runInWorkStoreScope(() =>
+          mod.workUnitAsyncStorage.run(
+            { type: "prerender-runtime", renderSignal: controller.signal, route: "/p" },
+            mod[api],
+          ),
+        );
+        const result = await Promise.race([
+          hanging.then(() => "resolved"),
+          new Promise((resolve) => setTimeout(() => resolve("still-hanging"), 50)),
+        ]);
+        expect(result).toBe("still-hanging");
+        controller.abort();
+        await expect(hanging).rejects.toThrow(`\`${api}()\``);
+      });
+
+      it(`${api}() requires Cache Components`, async () => {
+        const mod = await load();
+        vi.stubEnv("__NEXT_CACHE_COMPONENTS", "false");
+        // vinext renders without a work unit when Cache Components is off.
+        expect(() => mod.runInWorkStoreScope(mod[api])).toThrow(
+          `used \`${api}()\`, which requires Cache Components to be enabled.`,
+        );
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "prerender-legacy" }, mod[api]),
+          ),
+        ).toThrow("which requires Cache Components to be enabled.");
+      });
+
+      it(`${api}() throws outside a request scope`, async () => {
+        const mod = await load();
+        expect(() => mod[api]()).toThrow(`\`${api}\` was called outside a request scope.`);
+      });
+
+      it(`${api}() throws inside "use cache" and records the error for the render`, async () => {
+        const mod = await load();
+        const { registerCachedFunction } =
+          await import("../packages/vinext/src/shims/cache-runtime.js");
+        mod.setCacheHandler(new mod.MemoryCacheHandler());
+        const cached = registerCachedFunction(async () => {
+          try {
+            await mod[api]();
+          } catch {
+            // The error must survive a user try/catch.
+          }
+          return "value";
+        }, `test:render-stage-in-use-cache-${api}`);
+
+        await mod.runWithRequestContext(mod.createRequestContext(), () =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "request" }, async () => {
+              await cached().catch(() => undefined);
+              const recorded = mod.getRequestContext().invalidDynamicUsageError;
+              expect(recorded).toBeInstanceOf(Error);
+              expect((recorded as Error).message).toContain(
+                `used \`${api}()\` inside "use cache". This is not currently supported.`,
+              );
+            }),
+          ),
+        );
+      });
+
+      it(`${api}() throws inside "use cache: private"`, async () => {
+        const mod = await load();
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "private-cache" }, mod[api]),
+          ),
+        ).toThrow(
+          `used \`${api}()\` inside "use cache: private". This is not currently supported.`,
+        );
+      });
+
+      it(`${api}() throws inside unstable_cache()`, async () => {
+        const mod = await load();
+        mod.setCacheHandler(new mod.MemoryCacheHandler());
+        const cached = mod.unstable_cache(async () => {
+          await mod[api]();
+          return "value";
+        }, [`render-stage-in-unstable-cache-${api}`]);
+
+        await mod.runWithRequestContext(mod.createRequestContext(), () =>
+          mod.runInWorkStoreScope(async () => {
+            await expect(
+              mod.workUnitAsyncStorage.run({ type: "request" }, () => cached()),
+            ).rejects.toThrow(
+              `used \`${api}()\` inside a function cached with \`unstable_cache()\`.`,
+            );
+            await expect(
+              mod.workUnitAsyncStorage.run({ type: "unstable-cache" }, async () => mod[api]()),
+            ).rejects.toThrow("inside a function cached with `unstable_cache()`.");
+          }),
+        );
+      });
+
+      it(`${api}() throws inside generateStaticParams`, async () => {
+        const mod = await load();
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "generate-static-params" }, mod[api]),
+          ),
+        ).toThrow(
+          `used \`${api}()\` inside \`generateStaticParams\`. This is not supported because \`generateStaticParams\` runs at build time`,
+        );
+      });
+
+      it(`${api}() throws an invariant in a Client Component prerender`, async () => {
+        const mod = await load();
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run(
+              { type: "prerender-client", renderSignal: new AbortController().signal },
+              mod[api],
+            ),
+          ),
+        ).toThrow(`Invariant: \`${api}\` must not be used within a Client Component.`);
+      });
+
+      it(`${api}() throws in the browser`, async () => {
+        const mod = await load();
+        vi.stubGlobal("window", {});
+        expect(() => mod[api]()).toThrow(`\`${api}\` is only available in a Server Component.`);
+      });
     }
   });
 
@@ -8135,6 +8358,166 @@ describe("next/cache shim", () => {
     }
   });
 
+  // Like Next.js's unstable_cache in a work store: the request's foreground reads of a
+  // stale entry await one shared refresh (`workStore.pendingRevalidates`), whose failure
+  // is logged and falls back to the stale value. Without a work store (Pages Router),
+  // the refresh runs on its own and its failure propagates.
+  // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+  it.each([
+    ["inside an enclosing cache in an App Router request", true],
+    ["in a Pages Router request", false],
+  ] as const)(
+    "unstable_cache refreshes a stale entry in the foreground %s, when the refresh fails",
+    async (_name, appRouter) => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const { runInWorkStoreScope } =
+        await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+
+      const memory = new MemoryCacheHandler();
+      const unstableCacheWrites: string[] = [];
+      setCacheHandler({
+        async get(key, ctx) {
+          if (!key.startsWith("unstable_cache:")) return memory.get(key, ctx);
+          return {
+            lastModified: Date.now() - 2_000,
+            cacheState: "stale",
+            value: {
+              kind: "FETCH",
+              data: { headers: {}, body: JSON.stringify({ v: "stale-value" }), url: key },
+              tags: [],
+              revalidate: 1,
+            },
+          };
+        },
+        async set(key, data, ctx) {
+          if (key.startsWith("unstable_cache:")) unstableCacheWrites.push(key);
+          else await memory.set(key, data, ctx);
+        },
+        async revalidateTag() {},
+      });
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      let callCount = 0;
+      const cached = unstable_cache(
+        async (): Promise<string> => {
+          callCount++;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("refresh failed");
+        },
+        [`foreground-refresh-failure-${appRouter ? "app" : "pages"}`],
+        { revalidate: 1 },
+      );
+      const readOuter = registerCachedFunction(
+        async (key: string) => `${key}:${await cached()}`,
+        "test:foreground-refresh-failure:outer",
+      );
+
+      try {
+        if (appRouter) {
+          const values = await runWithRequestContext(
+            createRequestContext({ unstableCacheRevalidation: "background" }),
+            () => runInWorkStoreScope(() => Promise.all([readOuter("a"), readOuter("b")])),
+          );
+          expect(values).toEqual(["a:stale-value", "b:stale-value"]);
+          // The two outer caches waited for one refresh.
+          expect(callCount).toBe(1);
+          expect(consoleError).toHaveBeenCalledWith(
+            expect.stringContaining("unstable_cache revalidation failed"),
+            expect.objectContaining({ message: "refresh failed" }),
+          );
+        } else {
+          await expect(
+            runWithRequestContext(createRequestContext(), () => cached()),
+          ).rejects.toThrow("refresh failed");
+          expect(callCount).toBe(1);
+        }
+        expect(unstableCacheWrites).toEqual([]);
+      } finally {
+        consoleError.mockRestore();
+        setCacheHandler(new MemoryCacheHandler());
+      }
+    },
+  );
+
+  // Like Next.js's `workStore.pendingRevalidates`, shared by background and foreground
+  // readers: an enclosing cache awaits the request's background refresh of the entry
+  // rather than running the callback again.
+  it("unstable_cache shares a request's background refresh with a later foreground read", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+
+    const memory = new MemoryCacheHandler();
+    const unstableCacheWrites: string[] = [];
+    setCacheHandler({
+      async get(key, ctx) {
+        if (!key.startsWith("unstable_cache:")) return memory.get(key, ctx);
+        return {
+          lastModified: Date.now() - 2_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: JSON.stringify({ v: "stale-value" }), url: key },
+            tags: [],
+            revalidate: 1,
+          },
+        };
+      },
+      async set(key, data, ctx) {
+        if (key.startsWith("unstable_cache:")) unstableCacheWrites.push(key);
+        else await memory.set(key, data, ctx);
+      },
+      async revalidateTag() {},
+    });
+
+    let callCount = 0;
+    const cached = unstable_cache(
+      async () => {
+        callCount++;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return "fresh-value";
+      },
+      ["background-then-foreground"],
+      { revalidate: 1 },
+    );
+    const readOuter = registerCachedFunction(
+      async () => `outer:${await cached()}`,
+      "test:background-then-foreground:outer",
+    );
+    const waitUntil: Promise<unknown>[] = [];
+
+    try {
+      const values = await runWithRequestContext(
+        createRequestContext({
+          unstableCacheRevalidation: "background",
+          executionContext: { waitUntil: (promise) => waitUntil.push(promise) },
+        }),
+        () =>
+          runInWorkStoreScope(async () => {
+            const direct = await cached();
+            return [direct, await readOuter()];
+          }),
+      );
+      await Promise.all(waitUntil);
+
+      expect(values).toEqual(["stale-value", "outer:fresh-value"]);
+      expect(callCount).toBe(1);
+      expect(unstableCacheWrites).toHaveLength(1);
+    } finally {
+      setCacheHandler(new MemoryCacheHandler());
+    }
+  });
+
   it("unstable_cache with no revalidate option caches indefinitely", async () => {
     const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
       await import("../packages/vinext/src/shims/cache.js");
@@ -8401,7 +8784,10 @@ describe('"use cache" runtime', () => {
     },
   );
 
-  it("serves stale nested values to a background regeneration", async () => {
+  // Like Next.js (vercel/next.js#96731, `willConsumerServerCache`): the outer
+  // regeneration persists what it consumes, so it regenerates a stale inner
+  // entry first instead of storing the stale value.
+  it("regenerates stale nested values first in a background regeneration", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
     const { cacheLife, setCacheHandler, MemoryCacheHandler } =
@@ -8446,10 +8832,10 @@ describe('"use cache" runtime', () => {
       for (let settled = 0; settled < waitUntil.length; settled = waitUntil.length) {
         await Promise.all(waitUntil);
       }
-      // Like Next.js, the outer regeneration used the stale inner value while the inner
-      // value regenerated in its own background task.
+      // The request itself got the stale outer value, but the outer regeneration waited
+      // for the inner value to regenerate rather than storing the stale one.
       expect(innerCount).toBe(2);
-      await expect(request()).resolves.toBe("outer-2:inner-1");
+      await expect(request()).resolves.toBe("outer-2:inner-2");
     } finally {
       vi.useRealTimers();
     }
@@ -12673,8 +13059,8 @@ describe("double-encoded path handling in middleware", () => {
       },
     ]);
     expect(code).toContain("createAppRscRouteMatcher as __createAppRscRouteMatcher");
-    expect(code).toContain("return __routeMatcher.matchRoute(url);");
-    expect(code).toContain("return __routeMatcher.matchRequestRoute(url);");
+    expect(code).toContain("return __routeMatcher.matchRoute(url, excludedPatterns);");
+    expect(code).toContain("return __routeMatcher.matchRequestRoute(url, excludedPatterns);");
 
     const routeMatchingSource = await readFile(
       new URL("../packages/vinext/src/server/app-rsc-route-matching.ts", import.meta.url),
@@ -20333,6 +20719,8 @@ describe("default exports of next/* shims with CommonJS entries in Next.js", () 
         "cacheTag",
         "unstable_cacheLife",
         "unstable_cacheTag",
+        "navigation",
+        "prefetch",
       ],
     ],
     [
