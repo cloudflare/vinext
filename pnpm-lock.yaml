@@ -2399,15 +2399,11 @@ importers:
 
   tests/fixtures/pages-document-style-sheet: {}
 
-  tests/fixtures/pages-global-css-hot-accept: {}
-
   tests/fixtures/pages-global-css-hybrid: {}
 
   tests/fixtures/pages-global-css-instrumentation-client: {}
 
   tests/fixtures/pages-global-css-new-url: {}
-
-  tests/fixtures/pages-global-css-require-condition: {}
 
   tests/fixtures/pages-invalid-global-css: {}
 
@@ -2416,8 +2412,6 @@ importers:
   tests/fixtures/pages-invalid-global-css-md-page: {}
 
   tests/fixtures/pages-invalid-global-css-nested: {}
-
-  tests/fixtures/pages-invalid-global-css-page-extensions: {}
 
   tests/fixtures/pages-invalid-global-css-query: {}
 
