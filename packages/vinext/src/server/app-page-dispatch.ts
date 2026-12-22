@@ -1724,19 +1724,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             observeMetadataSearchParamsAccess: interceptDynamicConfig !== "force-static",
             observePageSearchParamsAccess: interceptDynamicConfig !== "force-static",
             isUncacheableRender,
-            // The response renders the interception, so whether it may be
-            // stored follows the interception's own config (see the
-            // response's Cache-Control below), not the matched target's. A
-            // progressive action's rerender, a request that bypasses the
-            // interception-context cache, a mounted-slots RSC variant or a path
-            // the Workers Cache manifest gives no state is never stored, as for
-            // the page.
-            isStorableRender:
-              isInterceptStorable() &&
-              !isNeverStoredPath &&
-              options.isProgressiveActionRender !== true &&
-              options.bypassInterceptionContextCache !== true &&
-              !(options.isRscRequest && options.mountedSlotsHeader),
+            // This response returns before the page's cache finalizer: it is
+            // never written to the ISR cache, and Workers Cache admission,
+            // without the render's outcome, keeps it private. So, like any
+            // render that's never stored, its production render skips the
+            // prerender-only segment checks (see buildPageElements).
+            isStorableRender: false,
             routeTreeOnlyPrefetchShell,
             serveStreamingMetadata: placeGeneratedMetadataInBody,
             placeStreamedMetadataInHead: options.renderWholeDocument === true,

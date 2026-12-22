@@ -7374,9 +7374,8 @@ describe("app page dispatch", () => {
       {
         isForceStatic: false,
         isUncacheableRender: true,
-        // The dynamic = "error" interception's own render may be stored,
-        // whatever the matched target's.
-        isStorableRender: true,
+        // A direct interception response is never stored.
+        isStorableRender: false,
         routeTreeOnlyPrefetchShell: true,
         observeMetadataSearchParamsAccess: true,
         observePageSearchParamsAccess: true,
@@ -9446,15 +9445,12 @@ describe("app page dispatch", () => {
       expect(options.renderErrorBoundaryPage).not.toHaveBeenCalled();
     });
 
-    // A production render that may be stored checks segment default exports
-    // (buildPageElements). An interception's response may be stored by its own
-    // config, not the matched target's (isInterceptStorable).
-    it.each([
-      ["force-dynamic", false],
-      ["force-static", true],
-    ] as const)(
-      "tells a production %s interception's tree whether its render may be stored",
-      async (dynamic, isStorableRender) => {
+    // A production render checks segment default exports only when it may be
+    // stored (buildPageElements). A direct interception's response returns
+    // before the cache finalizer, so it is never stored, whatever its config.
+    it.each(["force-static", "error", "force-dynamic"] as const)(
+      "tells a production %s interception's tree it isn't stored",
+      async (dynamic) => {
         const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
         const buildPageElement = vi.fn(async () => React.createElement("main", null, "modal"));
         const { options } = createDispatchOptions({
@@ -9480,104 +9476,10 @@ describe("app page dispatch", () => {
           expect.anything(),
           expect.anything(),
           expect.anything(),
-          expect.objectContaining({ isStorableRender }),
-        );
-      },
-    );
-
-    // Nor is a progressive action's rerender of one, or a request that
-    // bypasses the interception-context cache, stored.
-    it.each([
-      ["a progressive action's rerender", { isProgressiveActionRender: true }],
-      ["a cache-bypassing request", { bypassInterceptionContextCache: true }],
-      ["a mounted-slot navigation", { mountedSlotsHeader: "slot:modal:/feed" }],
-    ] as const)(
-      "tells a production force-static interception's tree it isn't stored, for %s",
-      async (_name, overrides) => {
-        const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
-        const buildPageElement = vi.fn(async () => React.createElement("main", null, "modal"));
-        const { options } = createDispatchOptions({
-          ...overrides,
-          buildPageElement,
-          cleanPathname: "/photos/1",
-          findIntercept: () => ({
-            matchedParams: { id: "1" },
-            page: { default: "photo-modal", dynamic: "force-static" },
-            slotKey: "modal@app/feed/@modal",
-            sourceRouteIndex: 1,
-          }),
-          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
-          interceptionContext: "/feed",
-          isProduction: true,
-          isRscRequest: true,
-          params: { id: "1" },
-          route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
-        });
-
-        await dispatchAppPage(options);
-        expect(buildPageElement).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.anything(),
-          expect.anything(),
-          expect.anything(),
           expect.objectContaining({ isStorableRender: false }),
         );
       },
     );
-
-    // Nor is one on a path its Workers Cache manifest gives no state, which
-    // admission never stores.
-    it("tells a production force-static interception's tree it isn't stored, on a path its Workers Cache manifest gives no state", async () => {
-      const manifest = parseCacheabilityManifest(
-        JSON.stringify({
-          buildId: "build-a",
-          routes: {
-            [cacheabilityManifestRouteKey("app-page", "/photos/[id]")]: {
-              kind: "app-page",
-              pattern: "/photos/[id]",
-              state: "runtime-check",
-              staticPaths: { "rsc-full": ["/photos/listed"] },
-            },
-          },
-          version: 1,
-        }),
-        "build-a",
-      );
-      const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
-      const storable: unknown[] = [];
-      for (const routePathname of ["/photos/1", "/photos/listed"]) {
-        const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
-          React.createElement("main", null, "modal"),
-        );
-        const context: ExecutionContextLike = { waitUntil() {} };
-        const state: RouteCacheabilityState = {
-          admission: { manifest, policy: "manifest", representation: "rsc-full", routePathname },
-          captureDeadlineAt: Date.now() + 10_000,
-          mode: "admit",
-        };
-        Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
-        const { options } = createDispatchOptions({
-          buildPageElement,
-          cleanPathname: routePathname,
-          findIntercept: () => ({
-            matchedParams: { id: "1" },
-            page: { default: "photo-modal", dynamic: "force-static" },
-            slotKey: "modal@app/feed/@modal",
-            sourceRouteIndex: 1,
-          }),
-          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
-          interceptionContext: "/feed",
-          isProduction: true,
-          isRscRequest: true,
-          params: { id: "1" },
-          route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
-        });
-
-        await runWithExecutionContext(context, () => dispatchAppPage(options));
-        storable.push(buildPageElement.mock.calls[0]?.[4]?.isStorableRender);
-      }
-      expect(storable).toEqual([false, true]);
-    });
 
     // A loading-shell prefetch checks its segments too (buildPageElements).
     it.each([
