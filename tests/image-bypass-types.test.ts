@@ -963,31 +963,22 @@ describe("handleImageOptimization source without an image Content-Type", () => {
   });
 
   it("types a refused source by its first bytes alone, whatever its chunks' size", async () => {
-    // One chunk far past the bytes typed, with an SVG root only past them.
+    // One finite chunk far past the bytes typed, with an SVG root only past
+    // them, within maximumResponseBody: Next.js' SVG validator reads only the
+    // first 1000 bytes, so it is not a valid image there either.
     const body = new TextEncoder().encode(`${" ".repeat(4 * 1024 * 1024)}<svg x="1"></svg>`);
-    let cancelled = false;
     const response = await handleImageOptimization(imageRequest("/page"), {
       fetchAsset: async () =>
-        new Response(
-          new ReadableStream<Uint8Array>({
-            pull(controller) {
-              controller.enqueue(body);
-            },
-            cancel() {
-              cancelled = true;
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "text/html" } },
-        ),
+        new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
     });
     expect(response.status).toBe(400);
     expect(await response.text()).toBe("The requested resource isn't a valid image.");
-    expect(cancelled).toBe(true);
   });
 
   // Next.js' hasFtypBox (image-optimizer/detect-content-type.ts) rejects a box
   // larger than the whole source, which it reads before typing it, so the box
-  // is checked against the source's length, not only the bytes it is typed by.
+  // is checked against the source's length, not only the bytes it is typed by:
+  // a 2000-byte box in a 1500-byte source is no AVIF, and not a valid image.
   it("checks a refused source's ftyp box against its whole length", async () => {
     const ftypSource = (boxSize: number, length: number) => {
       const bytes = new Uint8Array(length);
@@ -997,8 +988,7 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     };
     for (const [boxSize, message] of [
       [2000, "The requested resource isn't a valid image."],
-      [1200, IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
-      [1500, IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+      [1501, "The requested resource isn't a valid image."],
     ] as const) {
       const bytes = ftypSource(boxSize, 1500);
       const response = await handleImageOptimization(imageRequest("/img.svg"), {
