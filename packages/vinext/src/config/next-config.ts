@@ -437,6 +437,11 @@ export type NextConfig = {
   /** Maximum age in seconds for stale ISR entries before blocking regeneration. */
   expireTime?: number;
   /**
+   * Seconds the build waits for a prerendered route's `after()` work before
+   * it fails the route. Defaults to 60.
+   */
+  staticPageGenerationTimeout?: number;
+  /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. React drops whole entries once the limit is
    * exceeded; `0` disables emission entirely. Defaults to 6000.
@@ -691,6 +696,8 @@ export type ResolvedNextConfig = {
   serverActionsBodySizeLimitLabel: string;
   /** Route-level expire fallback in seconds for ISR entries with numeric revalidate. */
   expireTime: number;
+  /** Seconds the build waits for a prerendered route's `after()` work. Defaults to 60. */
+  staticPageGenerationTimeout: number;
   /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. `0` disables emission. Defaults to 6000.
@@ -881,6 +888,8 @@ const CONFIG_FILES = [
   "next.config.cjs",
 ];
 const DEFAULT_EXPIRE_TIME = 31_536_000;
+// Next.js' default (server/config-shared.ts).
+const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
 
 /**
@@ -988,7 +997,11 @@ function warnConfigLoadFailure(filename: string, err: Error): void {
  * config that mutates it cannot leak into later loads.
  */
 function createFunctionConfigDefaults(): NextConfig {
-  return { pageExtensions: [...DEFAULT_PAGE_EXTENSIONS], compress: true };
+  return {
+    pageExtensions: [...DEFAULT_PAGE_EXTENSIONS],
+    compress: true,
+    staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
+  };
 }
 
 /**
@@ -2288,6 +2301,7 @@ export async function resolveNextConfig(
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       expireTime: DEFAULT_EXPIRE_TIME,
+      staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
       reactMaxHeadersLength: DEFAULT_REACT_MAX_HEADERS_LENGTH,
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
@@ -2761,6 +2775,10 @@ export async function resolveNextConfig(
     serverActionsBodySizeLimit,
     serverActionsBodySizeLimitLabel,
     expireTime,
+    staticPageGenerationTimeout:
+      typeof config.staticPageGenerationTimeout === "number"
+        ? config.staticPageGenerationTimeout
+        : DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
     reactMaxHeadersLength:
       typeof config.reactMaxHeadersLength === "number"
         ? config.reactMaxHeadersLength

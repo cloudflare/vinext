@@ -38,6 +38,19 @@ const NOT_FOUND_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found",
 );
+const TIMEOUT_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-build-timeout");
+const TIMEOUT_NOT_FOUND_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-timeout-not-found",
+);
+const TIMEOUT_NOT_FOUND_THROWS_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-timeout-not-found-throws",
+);
+const TIMEOUT_NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-timeout-not-found-redirect",
+);
 const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found-redirect",
@@ -445,5 +458,264 @@ describe("after() errors in a redirecting 404 page at build time fail the build"
       );
     }
     expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
+  });
+});
+
+// Next.js' export worker bounds a page's export, executeAfter() included, by
+// staticPageGenerationTimeout, and retries a timed-out page up to 3 attempts
+// in all (export/worker.ts exportPageWithRetry), so after() work that never
+// settles fails the route instead of hanging the build.
+describe("staticPageGenerationTimeout and after() work at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+  const infoMessages: string[] = [];
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-timeout-"));
+    const info = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      infoMessages.push(args.map(String).join(" "));
+    });
+    try {
+      // Under a basePath, the messages still name the page, not the request's
+      // pathname.
+      result = await prerenderFixture(
+        TIMEOUT_FIXTURE,
+        outDir,
+        { basePath: "/docs", staticPageGenerationTimeout: 1 },
+        "/docs",
+      );
+    } finally {
+      info.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("retries a timed-out page twice before failing it, with Next.js' messages", () => {
+    expect(infoMessages.filter((message) => message.includes("/page-hangs-in-after"))).toEqual([
+      "Failed to build /page-hangs-in-after (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-hangs-in-after (attempt 2 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-hangs-in-after after 3 attempts.",
+    ]);
+  });
+
+  it("prerenders a page whose after() work times out only on its first attempt", () => {
+    const entry = result.routes.find((r) => r.route === "/page-slow-in-after-once");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
+    expect(infoMessages.filter((message) => message.includes("/page-slow-in-after-once"))).toEqual([
+      "Failed to build /page-slow-in-after-once (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+    ]);
+  });
+
+  it("retries a later failure of a page that timed out, within the same 3 attempts", () => {
+    const entry = result.routes.find((r) => r.route === "/page-slow-then-throws-in-after");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
+    expect(
+      infoMessages.filter((message) => message.includes("/page-slow-then-throws-in-after")),
+    ).toEqual([
+      "Failed to build /page-slow-then-throws-in-after (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-slow-then-throws-in-after (attempt 2 of 3). Retrying again shortly.",
+    ]);
+  });
+
+  it("fails a timed-out page as fatal when its last attempt fails non-fatally", () => {
+    expect(
+      infoMessages.filter((message) => message.includes("/page-slow-then-unavailable")),
+    ).toEqual([
+      "Failed to build /page-slow-then-unavailable (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-slow-then-unavailable (attempt 2 of 3). Retrying again shortly.",
+      "Failed to build /page-slow-then-unavailable after 3 attempts.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/page-slow-then-unavailable")).toEqual({
+      route: "/page-slow-then-unavailable",
+      status: "error",
+      error: "RSC handler returned 500",
+      fatal: true,
+    });
+  });
+
+  it("fails a timed-out speculative page as fatal when its last attempt fails", () => {
+    expect(
+      infoMessages.filter((message) => message.includes("/speculative-page-slow-then-unavailable")),
+    ).toEqual([
+      "Failed to build /speculative-page-slow-then-unavailable (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /speculative-page-slow-then-unavailable (attempt 2 of 3). Retrying again shortly.",
+      "Failed to build /speculative-page-slow-then-unavailable after 3 attempts.",
+    ]);
+    expect(
+      result.routes.find((r) => r.route === "/speculative-page-slow-then-unavailable"),
+    ).toEqual({
+      route: "/speculative-page-slow-then-unavailable",
+      status: "error",
+      error: "RSC handler returned 500",
+      fatal: true,
+    });
+  });
+
+  it("fails a static page as fatal once staticPageGenerationTimeout runs out", () => {
+    expect(result.routes.find((r) => r.route === "/page-hangs-in-after")).toEqual({
+      route: "/page-hangs-in-after",
+      status: "error",
+      error: "Failed to build /page-hangs-in-after because it took more than 1 seconds.",
+      fatal: true,
+    });
+  });
+
+  it("names a dynamic route's page and path in its retry messages and error, as Next.js does", () => {
+    // export/utils.ts getExportPathPageKey: `<page>: <path>` when they differ.
+    const pageKey = "/dynamic-page-hangs-in-after/[slug]: /dynamic-page-hangs-in-after/a";
+    expect(
+      infoMessages.filter((message) => message.includes("/dynamic-page-hangs-in-after")),
+    ).toEqual([
+      `Failed to build ${pageKey} (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.`,
+      `Failed to build ${pageKey} (attempt 2 of 3) because it took more than 1 seconds. Retrying again shortly.`,
+      `Failed to build ${pageKey} after 3 attempts.`,
+    ]);
+    expect(result.routes.find((r) => r.route === "/dynamic-page-hangs-in-after/:slug")).toEqual({
+      route: "/dynamic-page-hangs-in-after/:slug",
+      status: "error",
+      error: `Failed to build ${pageKey} because it took more than 1 seconds.`,
+      fatal: true,
+    });
+  });
+
+  it("retries a timed-out metadata route that carries the render-error header name", () => {
+    expect(
+      infoMessages.filter((message) => message.includes("/metadata-hangs-in-after/icon")),
+    ).toEqual([
+      "Failed to build /metadata-hangs-in-after/icon (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /metadata-hangs-in-after/icon (attempt 2 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /metadata-hangs-in-after/icon after 3 attempts.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/metadata-hangs-in-after/icon")).toEqual({
+      route: "/metadata-hangs-in-after/icon",
+      status: "error",
+      error: "Failed to build /metadata-hangs-in-after/icon because it took more than 1 seconds.",
+      fatal: true,
+    });
+  });
+
+  it("waits for generateStaticParams' after() work without the timeout, as Next.js does", () => {
+    // build/static-paths/app.ts awaits executeAfter() with no time limit:
+    // staticPageGenerationTimeout bounds a page's export, not path collection.
+    const entry = result.routes.find((r) => r.route === "/params-slow-in-after/:slug");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({ status: "rendered" });
+  });
+});
+
+describe("staticPageGenerationTimeout and the 404 page's after() work at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-timeout-not-found-"));
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      result = await prerenderFixture(TIMEOUT_NOT_FOUND_FIXTURE, outDir, {
+        staticPageGenerationTimeout: 1,
+      });
+    } finally {
+      info.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails /404 with Next.js' message naming /404, not the render's internal path", () => {
+    expect(result.routes.find((r) => r.route === "/404")).toEqual({
+      route: "/404",
+      status: "error",
+      error: "Failed to build /404 because it took more than 1 seconds.",
+      fatal: true,
+    });
+  });
+});
+
+describe("a 404 page that times out, then throws, at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+  const infoMessages: string[] = [];
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-timeout-not-found-throws-"));
+    const info = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      infoMessages.push(args.map(String).join(" "));
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      result = await prerenderFixture(TIMEOUT_NOT_FOUND_THROWS_FIXTURE, outDir, {
+        staticPageGenerationTimeout: 1,
+      });
+    } finally {
+      info.mockRestore();
+      error.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("retries its render errors within the 3 attempts, then fails it", () => {
+    // export/worker.ts exportPageWithRetry keeps `maxAttempts = 3` after the
+    // first timeout, for later ExportPageErrors too.
+    expect(infoMessages.filter((message) => message.includes("/404"))).toEqual([
+      "Failed to build /404 (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /404 (attempt 2 of 3). Retrying again shortly.",
+      "Failed to build /404 after 3 attempts.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/404")).toEqual({
+      route: "/404",
+      status: "error",
+      error: "RSC handler returned 500",
+      fatal: true,
+    });
+  });
+});
+
+describe("a 404 page that times out, then redirects, at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+  const infoMessages: string[] = [];
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "vinext-after-build-timeout-not-found-redirect-"),
+    );
+    const info = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      infoMessages.push(args.map(String).join(" "));
+    });
+    try {
+      result = await prerenderFixture(TIMEOUT_NOT_FOUND_REDIRECT_FIXTURE, outDir, {
+        staticPageGenerationTimeout: 1,
+        // The build's render-error header name on every response, the redirect
+        // included, doesn't make the redirect a failed render.
+        async headers() {
+          return [
+            {
+              source: "/:path*",
+              headers: [{ key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "1" }],
+            },
+          ];
+        },
+      });
+    } finally {
+      info.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("stops retrying at the redirect, and doesn't fail it", () => {
+    expect(infoMessages.filter((message) => message.includes("/404"))).toEqual([
+      "Failed to build /404 (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/404")).toBeUndefined();
   });
 });

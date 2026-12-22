@@ -2,11 +2,17 @@ import {
   ensureRenderDynamicLatch,
   type UnifiedRequestContext,
 } from "vinext/shims/unified-request-context";
-import type { AfterTaskRunner } from "./after-task-runner.js";
+import {
+  AfterWorkTimeoutError,
+  DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
+  executeAfterWithin,
+  type AfterTaskRunner,
+} from "./after-task-runner.js";
 import { markFullyBufferedBody } from "./fully-buffered-response.js";
 import {
   VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+  VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
 } from "./headers.js";
 import {
   isBailoutToCSRError,
@@ -52,6 +58,11 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * 404: Next.js' exportAppRoute leaves such a route dynamic before it reads the
  * body or waits for that work. A page waits for it whatever its status.
  *
+ * The wait is bounded by next.config `staticPageGenerationTimeout`, in
+ * seconds: work still running then fails the route with Next.js' message for
+ * `page`, instead of hanging the build, and is marked with
+ * {@link VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER} so the build retries it.
+ *
  * A task that throws a dynamic usage error (`redirect()`, `notFound()` and the
  * other HTTP access fallbacks, a dynamic server error, and for a route handler
  * a client-side rendering bailout) leaves the route dynamic instead, as
@@ -64,6 +75,8 @@ export async function finishBuildPrerenderResponse(
   runner: AfterTaskRunner,
   ctx: UnifiedRequestContext,
   isRouteHandler: boolean,
+  page: string,
+  timeoutSeconds: number = DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
 ): Promise<Response> {
   const dropped =
     // The page's segment config left it dynamic (app-page-dispatch.ts).
@@ -87,7 +100,7 @@ export async function finishBuildPrerenderResponse(
   // route's after() callbacks.
   const body = response.body ? await response.arrayBuffer() : null;
   try {
-    await runner.executeAfter();
+    await executeAfterWithin(runner, timeoutSeconds, page);
   } catch (error) {
     if (isAfterDynamicUsageError(error, isRouteHandler)) return afterDynamicResponse(response);
     return afterErrorResponse(response, error);
@@ -109,6 +122,7 @@ export async function finishBuildPrerenderResponse(
 const BUILD_AFTER_HEADERS = [
   VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+  VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
 ] as const;
 
 /**
@@ -190,6 +204,9 @@ function afterDynamicResponse(response: Response): Response {
 function afterErrorResponse(response: Response, error: unknown): Response {
   const headers = new Headers();
   headers.set(VINEXT_PRERENDER_AFTER_ERROR_HEADER, encodeAfterErrorMessage(error));
+  if (error instanceof AfterWorkTimeoutError) {
+    headers.set(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER, String(error.timeoutSeconds));
+  }
   return markFullyBufferedBody(
     new Response(null, {
       headers,

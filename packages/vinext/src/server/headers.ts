@@ -159,6 +159,14 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_AFTER_ERROR_HEADER = "x-vinext-prerender-after-error";
 
 /**
+ * Set beside {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER} when the failure is
+ * the route's `after()` work outlasting `staticPageGenerationTimeout`, with
+ * that timeout in seconds. The build retries the route, as Next.js' export
+ * retries a timed-out page (export/worker.ts exportPageWithRetry).
+ */
+export const VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER = "x-vinext-prerender-after-timeout";
+
+/**
  * Set by the App Router handler on a build prerender's response, with no body,
  * when one of its `after()` tasks threw a dynamic usage error (a redirect, an
  * HTTP access fallback or a dynamic server error). The build leaves the route
