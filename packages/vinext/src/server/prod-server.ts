@@ -894,8 +894,15 @@ async function refusedStaticImageSourceMessage(
       const handle = await fsp.open(file.path, "r");
       try {
         const buffer = Buffer.alloc(length);
-        const { bytesRead } = await handle.read(buffer, 0, length, 0);
-        head = buffer.subarray(0, bytesRead);
+        // A read may return fewer bytes than asked before EOF, so read on
+        // until the probe is full or the file ends.
+        let filled = 0;
+        while (filled < length) {
+          const { bytesRead } = await handle.read(buffer, filled, length - filled, filled);
+          if (bytesRead === 0) break;
+          filled += bytesRead;
+        }
+        head = buffer.subarray(0, filled);
       } finally {
         await handle.close().catch(() => {});
       }
