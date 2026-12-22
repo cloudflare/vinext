@@ -1094,6 +1094,28 @@ describe("app fallback renderer route miss without a component default export", 
     }
   });
 
+  // global-not-found holds the root segment in place of the root layout, so a
+  // module that throws fails the 404's prerender as the other root files do.
+  it("fails the prerender when global-not-found's module throws", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(
+        await renderRouteMiss({
+          globalNotFoundEnabled: true,
+          globalNotFoundLoader: async () => {
+            throw new Error("global-not-found evaluation failed");
+          },
+        }),
+      ).toEqual({
+        status: 500,
+        marker: "not-found",
+        body: "Error: global-not-found evaluation failed",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   // Like global-not-found's, the import runs outside the request that
   // triggered the 404, so the module's scope can't read that request.
   it("loads the app directory's files outside the request context", async () => {

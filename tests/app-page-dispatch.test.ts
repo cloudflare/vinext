@@ -1375,6 +1375,17 @@ describe("app page dispatch", () => {
       overrides: { isProduction: true, route: createRoute({ isDynamic: true }) },
       expected: false,
     },
+    // A mounted-slots RSC variant is never read or stored.
+    {
+      name: "a production mounted-slot navigation",
+      overrides: { isProduction: true, isRscRequest: true, mountedSlotsHeader: "slot:modal:/" },
+      expected: false,
+    },
+    {
+      name: "a production RSC navigation",
+      overrides: { isProduction: true, isRscRequest: true },
+      expected: true,
+    },
   ])("tells $name's tree whether it may be stored: $expected", async ({ overrides, expected }) => {
     const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
       React.createElement("main", null, "page"),

@@ -1885,8 +1885,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             isUncacheableRender,
             // Whether the render may be stored, from the cache decision itself:
             // isUncacheableRender is no inverse of it (see
-            // resolveRenderCacheability).
-            isStorableRender: isCacheCandidate,
+            // resolveRenderCacheability). A mounted-slots RSC variant is never
+            // read or stored (readAppPageCacheResponse,
+            // scheduleAppPageRscCacheWrite).
+            isStorableRender:
+              isCacheCandidate && !(options.isRscRequest && options.mountedSlotsHeader),
             routeTreeOnlyPrefetchShell,
             // An intercepted render keeps every layout its interception wraps.
             mountedLayouts: interceptResult.interceptOpts ? null : mountedLayouts,

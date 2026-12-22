@@ -341,7 +341,9 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       // root segment's files default-export a React component: the root
       // layout, or global-not-found in its place, and the root boundaries.
       const renderInvalidNotFoundPage = async (
-        layouts: readonly (TModule | null | undefined)[],
+        loadLayouts: () =>
+          | readonly (TModule | null | undefined)[]
+          | Promise<readonly (TModule | null | undefined)[]>,
       ): Promise<Response | null> => {
         if (
           statusCode !== 404 ||
@@ -353,6 +355,9 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         }
         const segmentFiles = await import("./app-segment-default-export.js");
         try {
+          // Loaded inside the check, so a global-not-found whose module throws
+          // fails the 404 as any other root segment file does.
+          const layouts = await loadLayouts();
           // The root segment is the app directory's: the root layout (or
           // global-not-found) and the app directory's own boundary files. The
           // not-found page renders below it.
@@ -422,9 +427,11 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       };
 
       if (useGlobalNotFound && loadGlobalNotFoundModule) {
-        const globalNotFoundModule = await resolveGlobalNotFoundModule();
-        const invalidNotFoundPage = await renderInvalidNotFoundPage([globalNotFoundModule]);
+        const invalidNotFoundPage = await renderInvalidNotFoundPage(async () => [
+          await resolveGlobalNotFoundModule(),
+        ]);
         if (invalidNotFoundPage) return invalidNotFoundPage;
+        const globalNotFoundModule = await resolveGlobalNotFoundModule();
         const globalNotFoundComponent = globalNotFoundModule?.default ?? null;
         if (globalNotFoundComponent) {
           return renderAppPageHttpAccessFallback({
@@ -469,7 +476,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         }
       }
 
-      const invalidNotFoundPage = await renderInvalidNotFoundPage(
+      const invalidNotFoundPage = await renderInvalidNotFoundPage(() =>
         useStandaloneNotFound ? [] : rootLayouts,
       );
       if (invalidNotFoundPage) return invalidNotFoundPage;
