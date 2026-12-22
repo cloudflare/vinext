@@ -53,6 +53,11 @@ import {
   matchAppRoute,
 } from "./routing/app-router.js";
 import {
+  STRICT_ROUTE_MATCHING_DEFAULT_WARNING,
+  combineRouteMatchingErrors,
+  createRouteMatchingErrors,
+} from "./routing/route-matching-errors.js";
+import {
   buildViteResolveExtensions,
   normalizeViteResolveExtensions,
   createValidFileMatcher,
@@ -6669,10 +6674,24 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             hasAppDir
           ) {
             recordServerEntryLoad(this.environment?.name, id);
-            const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
+            const appGraph = await appRouteGraph(appDir, nextConfig?.pageExtensions, fileMatcher, {
               strictRouteMatching: nextConfig?.strictRouteMatching,
               explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
             });
+            // Like `next build`, fail for an app strict route matching can't
+            // route completely (build/entries.ts). Dev logs these instead.
+            if (this.environment.config.command === "build") {
+              const routeMatchingError = combineRouteMatchingErrors(
+                createRouteMatchingErrors(appGraph.routeMatchingIssues, root),
+              );
+              if (routeMatchingError) {
+                this.environment.logger.warnOnce(
+                  `[vinext] ${STRICT_ROUTE_MATCHING_DEFAULT_WARNING}`,
+                );
+                throw routeMatchingError;
+              }
+            }
+            const routes = appGraph.routes;
             const metaRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
             const hasServerActions = await resolveHasServerActions(this.environment.config);
             // Check for global-error.tsx at app root
@@ -8008,7 +8027,33 @@ export const loadServerActionClient = ${
           stopDevRouteTypeGeneration.set(environment, stopAppRouteTypeGeneration);
         }
 
+        // Like `next dev` (setup-dev-bundler.ts), log the errors `next build`
+        // fails with for an app strict route matching can't route completely,
+        // once per distinct set. The incomplete matchers are omitted either way.
+        let routeMatchingReport: Promise<void> = Promise.resolve();
+        let previousRouteMatchingErrors: string | null = null;
+        function reportRouteMatchingErrors() {
+          if (!hasAppDir || !nextConfig.strictRouteMatching) return;
+          routeMatchingReport = routeMatchingReport
+            .then(async () => {
+              const graph = await appRouteGraph(appDir, nextConfig.pageExtensions, fileMatcher, {
+                strictRouteMatching: true,
+                explicitParallelRouteChildren: nextConfig.explicitParallelRouteChildren,
+              });
+              const errors = createRouteMatchingErrors(graph.routeMatchingIssues, root);
+              const key = errors.map((error) => error.message).join("\n\n") || null;
+              if (key !== null && key !== previousRouteMatchingErrors) {
+                for (const error of errors) server.config.logger.error(`[vinext] ${error.message}`);
+                server.config.logger.warnOnce(`[vinext] ${STRICT_ROUTE_MATCHING_DEFAULT_WARNING}`);
+              }
+              previousRouteMatchingErrors = key;
+            })
+            // A graph that fails to build reports its error where it's served.
+            .catch(() => {});
+        }
+
         regenerateAppRouteTypes();
+        reportRouteMatchingErrors();
         revalidateHybridRoutes();
 
         // Node throws on unhandled 'error' events on sockets. When a browser
@@ -8104,6 +8149,7 @@ export const loadServerActionClient = ${
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
             invalidateAppRoutingModules();
             regenerateAppRouteTypes();
+            reportRouteMatchingErrors();
             routeChanged = true;
           }
           if (routeChanged) {
@@ -8170,6 +8216,7 @@ export const loadServerActionClient = ${
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
             invalidateAppRoutingModules();
             regenerateAppRouteTypes();
+            reportRouteMatchingErrors();
             routeChanged = true;
           }
           if (routeChanged) {

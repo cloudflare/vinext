@@ -12,7 +12,12 @@ import {
   type AppRouteGraphRoute,
   type RouteManifest,
 } from "../packages/vinext/src/routing/app-route-graph.js";
-import { matchAppRoute } from "../packages/vinext/src/routing/app-router.js";
+import {
+  appRouteGraph,
+  invalidateAppRouteCache,
+  matchAppRoute,
+} from "../packages/vinext/src/routing/app-router.js";
+import { createRouteMatchingErrors } from "../packages/vinext/src/routing/route-matching-errors.js";
 
 // pathslash picks its platform flavor once at module load: on POSIX the
 // default export is plain node:path.posix and `toSlash` is an identity, so the
@@ -904,6 +909,26 @@ describe("App Router route graph builder", () => {
       expect([...loose]).toEqual(expect.arrayContaining([catchAll, specific, kept]));
     });
 
+    // The plugin serves the strict graph while typegen reads the loose one:
+    // neither may evict the other from the route cache, and both come from
+    // one scan, so the routes both keep are the same objects.
+    it("caches the strict and loose graphs side by side, from one scan", async () => {
+      invalidateAppRouteCache();
+      const strict = await appRouteGraph(appDir);
+      const loose = await appRouteGraph(appDir, undefined, undefined, {
+        strictRouteMatching: false,
+      });
+
+      await expect(appRouteGraph(appDir)).resolves.toBe(strict);
+      await expect(
+        appRouteGraph(appDir, undefined, undefined, { strictRouteMatching: false }),
+      ).resolves.toBe(loose);
+      const page = (graph: typeof strict) =>
+        graph.routes.find((route) => route.pattern === "/valid/special");
+      expect(page(loose)).toBe(page(strict));
+      invalidateAppRouteCache();
+    });
+
     it("keeps every matcher with loose route matching", async () => {
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
         strictRouteMatching: false,
@@ -935,8 +960,85 @@ describe("App Router route graph builder", () => {
       expect(route("/children-default/:slug+").usesBuiltinChildrenDefault).toBeUndefined();
       expect(route("/complete-catchalls/:slug+").usesBuiltinChildrenDefault).toBeUndefined();
 
+      // Nor does it report strict route matching's errors.
+      expect(graph.routeMatchingIssues).toEqual({
+        unmatchedAppPages: [],
+        incompatibleParallelRouteSlots: [],
+      });
+
       const explicit = await buildAppRouteGraph(appDir, createValidFileMatcher());
       expect(explicit.routes.some((candidate) => candidate.usesBuiltinChildrenDefault)).toBe(false);
+
+      // The cached graphs of both modes share one scan, which the legacy
+      // graph mustn't change.
+      invalidateAppRouteCache();
+      await appRouteGraph(appDir, undefined, undefined, { explicitParallelRouteChildren: false });
+      const cached = await appRouteGraph(appDir, undefined, undefined, {
+        strictRouteMatching: false,
+      });
+      expect(cached.routes.some((candidate) => candidate.usesBuiltinChildrenDefault)).toBe(false);
+      invalidateAppRouteCache();
+    });
+
+    // Ported from Next.js test/e2e/app-dir/unmatched-app-pages: the
+    // production build's error lists every page file no complete matcher
+    // keeps, and the dev error the layout whose slots can't render the same URLs.
+    // https://github.com/vercel/next.js/tree/v16.6.0-canary.30/test/e2e/app-dir/unmatched-app-pages
+    it("reports the page files no complete matcher keeps", async () => {
+      const root = path.resolve(import.meta.dirname, "fixtures/app-unmatched-app-pages");
+      const graph = await buildAppRouteGraph(path.join(root, "app"), createValidFileMatcher());
+
+      expect(
+        createRouteMatchingErrors(graph.routeMatchingIssues, root).map((error) => error.message),
+      ).toEqual([
+        `The following layouts have parallel route slots that cannot render the same URLs:
+app/declared-children/layout.tsx
+- /declared-children/details is missing a matching page or default.tsx in children
+
+Every URL matched by one slot must have a matching page or default.tsx in every sibling slot.`,
+        `The following page files do not match any complete route:
+- app/(pruning-group)/grouped/[...slug]/page.tsx
+- app/declared-children/@panel/details/page.tsx
+- app/disagreeing-slots/@first/foo/page.tsx
+- app/disagreeing-slots/@second/bar/page.tsx
+- app/disagreeing-slots/[...slug]/page.tsx
+- app/nested-parallel/@outer/[...slug]/page.tsx
+- app/nested-parallel/[...slug]/page.tsx
+- app/optional-catchall/[[...slug]]/page.tsx
+
+Every page must be part of at least one complete route. Add matching pages or default files for the sibling parallel route slots, or remove the unreachable pages.`,
+      ]);
+    });
+
+    // Ported from Next.js test/e2e/app-dir/incompatible-parallel-route-slots.
+    // https://github.com/vercel/next.js/tree/v16.6.0-canary.30/test/e2e/app-dir/incompatible-parallel-route-slots
+    it("reports the layout whose slots can't render the same URLs", async () => {
+      const root = path.resolve(
+        import.meta.dirname,
+        "fixtures/app-incompatible-parallel-route-slots",
+      );
+      const graph = await buildAppRouteGraph(path.join(root, "app"), createValidFileMatcher());
+
+      expect(createRouteMatchingErrors(graph.routeMatchingIssues, root)[0].message)
+        .toBe(`The following layouts have parallel route slots that cannot render the same URLs:
+app/layout.tsx
+- /bar is missing a matching page or default.tsx in @left
+- /foo is missing a matching page or default.tsx in @right
+
+Every URL matched by one slot must have a matching page or default.tsx in every sibling slot.`);
+      // Both matchers are omitted too.
+      const patterns = graph.routes.map((route) => route.pattern);
+      expect(patterns).not.toContain("/foo");
+      expect(patterns).not.toContain("/bar");
+    });
+
+    it("reports nothing with loose route matching", async () => {
+      const root = path.resolve(import.meta.dirname, "fixtures/app-unmatched-app-pages");
+      const graph = await buildAppRouteGraph(path.join(root, "app"), createValidFileMatcher(), {
+        strictRouteMatching: false,
+      });
+
+      expect(createRouteMatchingErrors(graph.routeMatchingIssues, root)).toEqual([]);
     });
 
     it("doesn't give a layout a children slot from a layout-only descendant", async () => {
