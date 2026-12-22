@@ -12,13 +12,36 @@ function escapeRegExp(value: string): string {
   return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
+const DESTRUCTURED_REQUIRE_RE =
+  /(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\(\s*["']@cloudflare\/vite-plugin["']\s*\)/g;
+const NAMESPACE_REQUIRE_RE =
+  /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*["']@cloudflare\/vite-plugin["']\s*\)/g;
+const INLINE_REQUIRE_CALL_RE =
+  /require\s*\(\s*["']@cloudflare\/vite-plugin["']\s*\)\s*(?:\.\s*cloudflare|\[\s*["']cloudflare["']\s*\])\s*\(/;
+const NAMESPACE_IMPORT_RE =
+  /import\s+(?!type\b)(?:[A-Za-z_$][\w$]*\s*,\s*)?\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*["']@cloudflare\/vite-plugin["']/g;
+const NAMED_IMPORT_RE =
+  /import\s+(?!type\b)(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*["']@cloudflare\/vite-plugin["']/g;
+
+function hasMemberPluginCall(content: string, namespaceBinding: string): boolean {
+  const escaped = escapeRegExp(namespaceBinding);
+  return (
+    new RegExp(`\\b${escaped}\\s*\\.\\s*cloudflare\\s*\\(`).test(content) ||
+    new RegExp(`\\b${escaped}\\s*\\[\\s*["']cloudflare["']\\s*\\]\\s*\\(`).test(content)
+  );
+}
+
+function hasDirectPluginCall(content: string, binding: string): boolean {
+  return new RegExp(`(?<!\\.\\s*)\\b${escapeRegExp(binding)}\\s*\\(`).test(content);
+}
+
 /**
  * Check whether an existing vite.config file already imports and uses the
  * Cloudflare Vite plugin. This is a heuristic text scan — it doesn't execute
  * the config — so it may produce false negatives for unusual configurations.
  *
  * Returns true when the config both imports the package and invokes
- * `cloudflare(...)` in the plugin list.
+ * `cloudflare(...)` (directly or via a namespace import/require) in the config.
  */
 export function viteConfigHasCloudflarePlugin(root: string, configFile?: string): boolean {
   const configPath = configFile ?? findViteConfigPath(root);
@@ -29,28 +52,36 @@ export function viteConfigHasCloudflarePlugin(root: string, configFile?: string)
       .readFileSync(configPath, "utf-8")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/(^|[^:])\/\/.*$/gm, "$1");
-    const requireBinding = content.match(
-      /(?:const|let|var)\s*{([^}]*)}\s*=\s*require\s*\(\s*["']@cloudflare\/vite-plugin["']\s*\)/,
-    )?.[1];
-    if (requireBinding) {
-      const requireMatch = requireBinding.match(
+    for (const match of content.matchAll(DESTRUCTURED_REQUIRE_RE)) {
+      const requireMatch = match[1]?.match(
         /(?:^|,)\s*cloudflare\s*(?::\s*([A-Za-z_$][\w$]*))?\s*(?:,|$)/,
       );
-      if (requireMatch) {
-        const binding = requireMatch[1] ?? "cloudflare";
-        return new RegExp(`\\b${escapeRegExp(binding)}\\s*\\(`).test(content);
+      if (requireMatch && hasDirectPluginCall(content, requireMatch[1] ?? "cloudflare")) {
+        return true;
       }
     }
-    const namedImports = content.match(
-      /import\s*{([^}]*)}\s*from\s*["']@cloudflare\/vite-plugin["']/,
-    )?.[1];
-    if (!namedImports) return false;
-    const importMatch = namedImports.match(
-      /(?:^|,)\s*cloudflare\s*(?:as\s+([A-Za-z_$][\w$]*))?\s*(?:,|$)/,
-    );
-    if (!importMatch) return false;
-    const binding = importMatch[1] ?? "cloudflare";
-    return new RegExp(`\\b${escapeRegExp(binding)}\\s*\\(`).test(content);
+    for (const match of content.matchAll(NAMESPACE_REQUIRE_RE)) {
+      if (match[1] && hasMemberPluginCall(content, match[1])) {
+        return true;
+      }
+    }
+    if (INLINE_REQUIRE_CALL_RE.test(content)) {
+      return true;
+    }
+    for (const match of content.matchAll(NAMESPACE_IMPORT_RE)) {
+      if (match[1] && hasMemberPluginCall(content, match[1])) {
+        return true;
+      }
+    }
+    for (const match of content.matchAll(NAMED_IMPORT_RE)) {
+      const importMatch = match[1]?.match(
+        /(?:^|,)\s*(?!type\s+)cloudflare\s*(?:as\s+([A-Za-z_$][\w$]*))?\s*(?:,|$)/,
+      );
+      if (importMatch && hasDirectPluginCall(content, importMatch[1] ?? "cloudflare")) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
