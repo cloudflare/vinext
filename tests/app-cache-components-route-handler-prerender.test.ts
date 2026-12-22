@@ -366,4 +366,19 @@ describe("cacheComponents GET Route Handler prerendering with trailingSlash and 
       expect(((await res.json()) as { value: string }).value, pathname).toBe("at buildtime");
     }
   });
+
+  it("keeps one runtime entry for both spellings, so a store under one serves the other", async () => {
+    const read = async (pathname: string) => {
+      const res = await fetch(`${fixture!.baseUrl}${pathname}`, { redirect: "manual" });
+      expect(res.status, pathname).toBe(200);
+      return {
+        cache: res.headers.get("x-nextjs-cache"),
+        random: ((await res.json()) as { random: number }).random,
+      };
+    };
+    const first = await read("/runtime/static-after-build");
+    const second = await read("/runtime/static-after-build/");
+    expect(second.cache).toBe("HIT");
+    expect(second.random).toBe(first.random);
+  });
 });

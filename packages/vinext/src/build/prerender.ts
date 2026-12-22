@@ -1638,7 +1638,6 @@ export async function prerenderPages({
       writePrerenderIndex(results, manifestDir, {
         buildId: config.buildId,
         trailingSlash: config.trailingSlash,
-        skipTrailingSlashRedirect: config.skipTrailingSlashRedirect,
         i18nDomains: config.i18n?.domains?.map(({ domain }) => domain),
       });
 
@@ -2728,7 +2727,6 @@ export async function prerenderApp({
       writePrerenderIndex(results, manifestDir, {
         buildId: config.buildId,
         trailingSlash: config.trailingSlash,
-        skipTrailingSlashRedirect: config.skipTrailingSlashRedirect,
         i18nDomains: config.i18n?.domains?.map(({ domain }) => domain),
       });
 
@@ -2858,14 +2856,9 @@ function parseCacheControlSeconds(cacheControl: string, directive: string): numb
 export function writePrerenderIndex(
   routes: PrerenderRouteResult[],
   outDir: string,
-  options?: {
-    buildId?: string;
-    trailingSlash?: boolean;
-    skipTrailingSlashRedirect?: boolean;
-    i18nDomains?: string[];
-  },
+  options?: { buildId?: string; trailingSlash?: boolean; i18nDomains?: string[] },
 ): void {
-  const { buildId, trailingSlash, skipTrailingSlashRedirect, i18nDomains } = options ?? {};
+  const { buildId, trailingSlash, i18nDomains } = options ?? {};
   // Produce a stripped-down version for the index (omit outputFiles detail)
   const indexRoutes = routes.map((r) => {
     if (r.status === "rendered") {
@@ -2897,9 +2890,6 @@ export function writePrerenderIndex(
   const index = {
     ...(buildId ? { buildId } : {}),
     ...(typeof trailingSlash === "boolean" ? { trailingSlash } : {}),
-    // Both slash forms of a Route Handler reach it without a redirect, so the
-    // seeders store its prerendered response under each.
-    ...(skipTrailingSlashRedirect === true ? { skipTrailingSlashRedirect: true } : {}),
     // The hosts a localized Pages route is also served under, as the build's
     // config resolved them; the Node server reads its prerendered pages by them.
     ...(i18nDomains && i18nDomains.length > 0 ? { i18nDomains } : {}),

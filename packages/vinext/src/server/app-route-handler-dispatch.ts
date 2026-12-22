@@ -82,6 +82,7 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { traceResponseStart } from "./response-start-tracing.js";
+import { normalizeTrailingSlashPathname } from "./request-pipeline.js";
 
 type AppRouteHandlerDispatchRoute = {
   pattern: string;
@@ -113,7 +114,11 @@ type DispatchAppRouteHandlerOptions = {
   isProduction?: boolean;
   isrDebug?: AppRouteDebugLogger;
   isrGet: RouteHandlerCacheGetter;
-  isrRouteKey: (pathname: string) => string;
+  /**
+   * The route's cache key for `pathname`. `mapCachePathname`, when given, maps
+   * the pathname the key is built from: the request's, or its rewritten identity.
+   */
+  isrRouteKey: (pathname: string, mapCachePathname?: (cachePathname: string) => string) => string;
   isrSet: RouteHandlerCacheSetter;
   trailingSlash?: boolean;
   skipTrailingSlashRedirect?: boolean;
@@ -194,6 +199,21 @@ async function isAppRouteHandlerParamsMiss(options: {
       }),
   );
   return notFound !== null;
+}
+
+/**
+ * With `skipTrailingSlashRedirect`, both slash spellings of a path reach its
+ * Route Handler. Next.js keys a Route Handler's entry by its route's pathname,
+ * whatever the spelling (`cacheKey` from `resolvedPathname` in
+ * build/templates/app-route.ts), so both share one entry. This keys it at the
+ * spelling the trailing-slash redirect would normalize to, the one the build
+ * seeds. A rewritten identity keeps its query, with its source path normalized.
+ */
+function sharedSpellingCachePathname(cachePathname: string, trailingSlash: boolean): string {
+  const queryIndex = cachePathname.indexOf("?");
+  const path = queryIndex === -1 ? cachePathname : cachePathname.slice(0, queryIndex);
+  const normalized = normalizeTrailingSlashPathname(path, trailingSlash);
+  return normalized === null ? cachePathname : `${normalized}${cachePathname.slice(path.length)}`;
 }
 
 function buildRouteHandlerPageCacheTags(
@@ -304,6 +324,14 @@ async function dispatchAppRouteHandlerImpl(
   // ends up with what the build would have stored. Edge routes never prerender.
   const cacheComponents = isProduction && String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
   const requiresTaskCompletion = cacheComponents && !hasNonStaticMethods && !appendResponseLink;
+  const trailingSlash = options.trailingSlash ?? false;
+  const isrRouteKey: (pathname: string) => string =
+    requiresTaskCompletion && options.skipTrailingSlashRedirect === true
+      ? (pathname) =>
+          options.isrRouteKey(pathname, (cachePathname) =>
+            sharedSpellingCachePathname(cachePathname, trailingSlash),
+          )
+      : (pathname) => options.isrRouteKey(pathname);
   const revalidateSeconds = hasNonStaticMethods
     ? null
     : (configuredRevalidateSeconds ??
@@ -518,7 +546,7 @@ async function dispatchAppRouteHandlerImpl(
         isRevalidation = entry?.value.value?.kind === "APP_ROUTE";
         return entry;
       },
-      isrRouteKey: options.isrRouteKey,
+      isrRouteKey,
       isrSet: options.isrSet,
       markDynamicUsage,
       middlewareContext: options.middlewareContext,
@@ -591,7 +619,7 @@ async function dispatchAppRouteHandlerImpl(
       isDraftMode,
       isProduction,
       isrDebug: options.isrDebug,
-      isrRouteKey: options.isrRouteKey,
+      isrRouteKey,
       isrSet: options.isrSet,
       markDynamicUsage,
       method,
@@ -620,7 +648,7 @@ async function dispatchAppRouteHandlerImpl(
     // isOnDemandRevalidate.
     if (isOnDemandRevalidate && isStoredRoute) {
       return coalesceOnDemandResponse(
-        `${method}:${options.isrRouteKey(options.cleanPathname)}`,
+        `${method}:${isrRouteKey(options.cleanPathname)}`,
         method,
         runHandler,
       );

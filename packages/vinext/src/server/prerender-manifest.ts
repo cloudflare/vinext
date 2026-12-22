@@ -40,8 +40,6 @@ export type PrerenderManifestRoute = {
 export type PrerenderManifest = {
   buildId?: string;
   trailingSlash?: boolean;
-  /** The build config's `skipTrailingSlashRedirect`, written only when true. */
-  skipTrailingSlashRedirect?: boolean;
   /** The build config's `i18n.domains` hosts. */
   i18nDomains?: string[];
   routes?: PrerenderManifestRoute[];
@@ -95,24 +93,6 @@ export function prerenderedRouteHandlerCachePathname(
 ): string {
   if (!trailingSlash) return pathname;
   return normalizeTrailingSlashPathname(pathname, true) ?? pathname;
-}
-
-/**
- * Every pathname a prerendered Route Handler is served, and cached, under.
- * The request pipeline redirects a request to the form above, unless
- * `skipTrailingSlashRedirect` is set: then both spellings reach the handler,
- * each under a cache key of its own (`appIsrRouteKey`). Next.js keys the entry
- * by the route whatever the spelling (`cacheKey` in build/templates/app-route.ts),
- * so both serve the stored response.
- */
-export function prerenderedRouteHandlerCachePathnames(
-  pathname: string,
-  trailingSlash: boolean,
-  skipTrailingSlashRedirect: boolean,
-): string[] {
-  const served = prerenderedRouteHandlerCachePathname(pathname, trailingSlash);
-  if (!skipTrailingSlashRedirect || served === "/") return [served];
-  return [served, served.endsWith("/") ? served.slice(0, -1) : `${served}/`];
 }
 
 /** Prerendered Route Handler responses (Cache Components), stored as APP_ROUTE entries. */
