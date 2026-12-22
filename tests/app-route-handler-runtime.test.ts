@@ -1189,21 +1189,28 @@ describe("app route handler runtime helpers", () => {
       });
     try {
       Reflect.deleteProperty(Request.prototype, "bytes");
-      const error = create("error");
-      expect(() => Reflect.get(error.request, "bytes")).toThrow("dynamic access: request.bytes");
-      expect(typeof create("force-static").request.bytes).toBe("function");
-      const auto = create("auto");
-      expect(Reflect.get(auto.request, "bytes")).toBeUndefined();
-      expect(auto.didAccessDynamicRequest()).toBe(true);
+      // The reader stays absent, as on a plain request, so feature detection
+      // still works. Reading it reads no request data. (force-static rebuilds
+      // the request as a NextRequest, whose prototype exists already.)
+      const plain = new RuntimeRequest("https://example.com/demo");
+      expect("bytes" in plain).toBe(false);
+      for (const requestMode of ["auto", "error"] as const) {
+        const tracked = create(requestMode);
+        expect("bytes" in tracked.request).toBe(false);
+        expect(Reflect.get(tracked.request, "bytes")).toBeUndefined();
+      }
 
-      // A polyfill installed later is read through the same policy.
+      // A polyfill installed later is read through each mode's policy.
       Object.defineProperty(Request.prototype, "bytes", nativeBytes!);
       const polyfilled = create("auto");
-      expect(typeof polyfilled.request.bytes).toBe("function");
+      expect("bytes" in polyfilled.request).toBe(true);
+      expect(polyfilled.didAccessDynamicRequest()).toBe(false);
+      expect(typeof Reflect.get(polyfilled.request, "bytes")).toBe("function");
       expect(polyfilled.didAccessDynamicRequest()).toBe(true);
       expect(() => Reflect.get(create("error").request, "bytes")).toThrow(
         "dynamic access: request.bytes",
       );
+      expect(Reflect.get(create("force-static").request, "bytes")).not.toBe(nativeBytes!.value);
     } finally {
       Object.defineProperty(Request.prototype, "bytes", nativeBytes!);
     }
@@ -1223,16 +1230,43 @@ describe("app route handler runtime helpers", () => {
       { value: metadata, enumerable: false, writable: true },
       { get: () => metadata, enumerable: true },
     ];
+    // The assignment may reach the request through a Proxy around it, or
+    // through an object that inherits from it.
+    const receivers: ((request: NextRequest) => object)[] = [
+      (request) => request,
+      (request) => new Proxy(request, {}),
+      (request) => Object.create(request) as object,
+    ];
     for (const descriptor of cases) {
-      const plain = new NextRequest(withCf(descriptor));
-      const tracked = createTrackedAppRouteRequest(withCf(descriptor));
-      expect(types.isProxy(tracked.request)).toBe(false);
-      const plainResult = Reflect.set(plain, "cf", replacement);
-      expect(Reflect.set(tracked.request, "cf", replacement)).toBe(plainResult);
-      expect(Reflect.get(tracked.request, "cf")).toBe(Reflect.get(plain, "cf"));
-      expect(Object.getOwnPropertyDescriptor(tracked.request, "cf")).toEqual(
-        plainResult ? Object.getOwnPropertyDescriptor(plain, "cf") : undefined,
-      );
+      for (const toReceiver of receivers) {
+        const plain = toReceiver(new NextRequest(withCf(descriptor)));
+        const tracked = createTrackedAppRouteRequest(withCf(descriptor));
+        expect(types.isProxy(tracked.request)).toBe(false);
+        const trackedReceiver = toReceiver(tracked.request);
+        const plainResult = Reflect.set(plain, "cf", replacement);
+        expect(Reflect.set(trackedReceiver, "cf", replacement)).toBe(plainResult);
+        expect(Reflect.get(trackedReceiver, "cf")).toBe(Reflect.get(plain, "cf"));
+        expect(Object.getOwnPropertyDescriptor(trackedReceiver, "cf")).toEqual(
+          plainResult ? Object.getOwnPropertyDescriptor(plain, "cf") : undefined,
+        );
+      }
+    }
+
+    // A cf setter is called with the receiver, as on a plain request.
+    const setterReceivers: unknown[] = [];
+    const withSetter = () =>
+      withCf({
+        get: () => metadata,
+        set(this: unknown) {
+          setterReceivers.push(this);
+        },
+      });
+    for (const toReceiver of receivers) {
+      const plain = toReceiver(new NextRequest(withSetter()));
+      const trackedReceiver = toReceiver(createTrackedAppRouteRequest(withSetter()).request);
+      expect(Reflect.set(plain, "cf", replacement)).toBe(true);
+      expect(Reflect.set(trackedReceiver, "cf", replacement)).toBe(true);
+      expect(setterReceivers.splice(0)).toEqual([plain, trackedReceiver]);
     }
 
     // Without Workers metadata, cf is a new property, as on a plain request.
