@@ -838,12 +838,19 @@ export async function runPagesRequest(
   );
   request = postMwReq;
   const isRscRequest = hadRscHeader || request.headers.get("rsc") === "1";
-  // Render options carry that classification only when middleware's override
+  // Render options carry that classification when middleware's override
   // removed the header; otherwise the page handler reads it from the request.
+  // They also carry it on an RSC data request: a /404 page without data
+  // methods answers its data URL with 200 to an RSC request and 404 to any
+  // other, and a shared response-stage cache keys the render options, not the
+  // `RSC` header.
   const withRscClassification = (
     options: PagesRenderOptions | undefined,
   ): PagesRenderOptions | undefined =>
-    isRscRequest === (request.headers.get("rsc") === "1") ? options : { ...options, isRscRequest };
+    isRscRequest === (request.headers.get("rsc") === "1") &&
+    !(isRscRequest && (isDataReq || isDataRequest))
+      ? options
+      : { ...options, isRscRequest };
 
   if (deps.dataNotFoundResponse && resolvedUrl === originalResolvedUrl) {
     // Next.js reaches router-server.ts's 404 case with the request headers

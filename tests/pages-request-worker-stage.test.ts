@@ -1783,6 +1783,62 @@ describe("Pages Worker request stage", () => {
     expect(dispatch.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
   });
 
+  // A /404 page without data methods answers its `_next/data` URL with 404,
+  // but 200 to an RSC request (Next.js base-server.ts `!isRSCRequest`). The
+  // shared response-stage key holds the URL and stage props, not the `RSC`
+  // header, so the stage props carry the RSC classification of a data request.
+  it.each([
+    ["an RSC request first", [true, false]],
+    ["a plain request first", [false, true]],
+  ])(
+    "keeps a /404 data request's RSC classification apart in the shared stage (%s)",
+    async (_name, order) => {
+      mocks.matchPageRoute.mockImplementation(() => ({
+        route: { dataKind: "static", isDynamic: false, pattern: "/404" },
+      }));
+      mocks.normalizeDataRequest.mockImplementation((request: Request) => {
+        const url = new URL(request.url);
+        url.pathname = "/404";
+        return {
+          isDataReq: true,
+          normalizedPathname: "/404",
+          notFoundResponse: null,
+          request: new Request(url, request),
+        };
+      });
+      const stored = new Map<string, number>();
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props, options) => {
+        expect(options.cache).toBe("shared");
+        const key = `${request.method} ${request.url} ${JSON.stringify(props)}`;
+        let status = stored.get(key);
+        if (status === undefined) {
+          // The page handler's classification of this render.
+          const renderOptions = props.kind === "pages-page" ? props.renderOptions : null;
+          const isRsc = renderOptions?.isRscRequest ?? request.headers.get("rsc") === "1";
+          status = isRsc ? 200 : 404;
+          stored.set(key, status);
+        }
+        return new Response('{"pageProps":{}}', {
+          status,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+      for (const isRsc of order) {
+        const response = await handleRequestStage(
+          new Request("https://example.com/_next/data/request-build/404.json", {
+            headers: isRsc ? { rsc: "1" } : {},
+          }),
+          undefined,
+          undefined,
+          dispatch,
+        );
+        expect(response.status).toBe(isRsc ? 200 : 404);
+      }
+      expect(stored.size).toBe(2);
+    },
+  );
+
   // Ported from Next.js: test/e2e/getserversideprops/test/index.test.ts
   // ("should have original req.url for /_next/data request")
   // https://github.com/vercel/next.js/blob/canary/test/e2e/getserversideprops/test/index.test.ts
