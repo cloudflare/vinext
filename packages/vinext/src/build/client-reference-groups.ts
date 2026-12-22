@@ -130,23 +130,36 @@ function renderedRouteFiles(route: ClientReferencePreloadRoute): Map<string, str
       // own.
       const configLayoutPaths = slot.configLayoutPaths ?? [];
       const hasLayouts = !!slot.layoutPath || configLayoutPaths.length > 0;
+      const configLayoutEntries = configLayoutPaths.map((file, index): [string, string] => {
+        const treePosition = slot.configLayoutTreePositions?.[index];
+        return [
+          file,
+          treePosition === undefined || (!slot.layoutPath && index === 0)
+            ? slotId
+            : slotSegmentElementKey(slotId, treePosition),
+        ];
+      });
+      // Each nested slot renders inside the layout that owns it, so its
+      // files, and those of its own nested slots, are reached with that
+      // layout's marker: the slot's element for its root layout.
+      const ownerElementIds = new Map<number, string>([[0, slotId]]);
+      configLayoutPaths.forEach((_, index) => {
+        const treePosition = slot.configLayoutTreePositions?.[index];
+        if (treePosition !== undefined) {
+          ownerElementIds.set(treePosition, configLayoutEntries[index][1]);
+        }
+      });
       return [
         [slot.pagePath, hasLayouts ? slotSegmentElementKey(slotId, "page") : slotId],
         [slot.layoutPath, slotId],
-        ...configLayoutPaths.map((file, index): [string, string] => {
-          const treePosition = slot.configLayoutTreePositions?.[index];
-          return [
+        ...configLayoutEntries,
+        ...(slot.nestedSlots ?? []).flatMap((nestedSlot) => {
+          const ownerElementId = ownerElementIds.get(nestedSlot.ownerTreePosition) ?? slotId;
+          return collectNestedParallelSlotFiles([nestedSlot]).map((file): [string, string] => [
             file,
-            treePosition === undefined || (!slot.layoutPath && index === 0)
-              ? slotId
-              : slotSegmentElementKey(slotId, treePosition),
-          ];
+            ownerElementId,
+          ]);
         }),
-        // The slot's nested slots render inside its layouts, within its element.
-        ...collectNestedParallelSlotFiles(slot.nestedSlots).map((file): [string, string] => [
-          file,
-          slotId,
-        ]),
       ];
     }),
   ];

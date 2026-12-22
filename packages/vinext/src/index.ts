@@ -52,6 +52,7 @@ import {
   invalidateAppRouteCache,
   matchAppRoute,
 } from "./routing/app-router.js";
+import type { NestedParallelSlot } from "./routing/app-route-graph.js";
 import {
   buildViteResolveExtensions,
   normalizeViteResolveExtensions,
@@ -2737,6 +2738,25 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     add(findFileWithExts(appDir, "not-found", fileMatcher), "/_not-found/page");
     for (const route of metadataRoutes) if (route.isDynamic) addEntry(route.filePath, true);
     const addIntercept = (intercept: { pagePath: string }) => addPage(intercept.pagePath);
+    // A slot's nested slots render their pages, with the layouts above them,
+    // and their defaults, as Next.js's loader tree holds them, so their files
+    // are checked as a slot's are.
+    const addNestedSlotPages = (nestedSlots: readonly NestedParallelSlot[] | undefined): void => {
+      for (const nestedSlot of nestedSlots ?? []) {
+        addPage(nestedSlot.pagePath);
+        addNestedSlotPages(nestedSlot.nestedSlots);
+      }
+    };
+    const addNestedSlotDefaults = (
+      nestedSlots: readonly NestedParallelSlot[] | undefined,
+      pathname: string,
+      valueOnly: { dynamic: boolean; valueOnly: true },
+    ): void => {
+      for (const nestedSlot of nestedSlots ?? []) {
+        if (!nestedSlot.pagePath) add(nestedSlot.defaultPath, pathname, valueOnly);
+        addNestedSlotDefaults(nestedSlot.nestedSlots, pathname, valueOnly);
+      }
+    };
     for (const route of routes) {
       // A synthetic slot sub-route's children page is a fallback (a default
       // or a sibling catch-all, which is its own route), and a layout-only
@@ -2747,6 +2767,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       for (const slot of route.parallelSlots) {
         addPage(slot.pagePath);
         slot.interceptingRoutes.forEach(addIntercept);
+        addNestedSlotPages(slot.nestedSlots);
       }
     }
     // The selected defaults, after the page entries, so a file that is also
@@ -2762,6 +2783,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       }
       for (const slot of route.parallelSlots) {
         if (!slot.pagePath) add(slot.defaultPath, pathname, valueOnly);
+        addNestedSlotDefaults(slot.nestedSlots, pathname, valueOnly);
       }
     }
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
