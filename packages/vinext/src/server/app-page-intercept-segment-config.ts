@@ -11,7 +11,7 @@ import {
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { withoutInterceptionMarker } from "../routing/route-pattern.js";
-import { decodeRouteSegment, isInvisibleSegment } from "../routing/utils.js";
+import { isInvisibleSegment } from "../routing/utils.js";
 import { compareFolderNames } from "../utils/compare.js";
 import {
   resolveAppPageGenerateStaticParamsSources,
@@ -89,14 +89,16 @@ export type AppPageInterceptSegmentConfig = {
  * by normalizeAppPath from that page's path: without groups and slots, with
  * the marker (`app/feed/@modal/(.)photos/[id]/page` is `/feed/(.)photos/[id]`).
  * The route graph's branch segments drop the marker, so this reads the page's
- * own directories, decoded as the route's pattern is (`%5Fsites` is `_sites`).
+ * own directories, with escaped underscores restored as Next.js's
+ * normalizeAppPageEntryPathname restores them (`%5Fsites` is `_sites`), and
+ * nothing else decoded.
  */
 export function appPageInterceptRouteName(
   sourcePageSegments: readonly string[] | null | undefined,
 ): string | null {
   if (!sourcePageSegments) return null;
   const visible = sourcePageSegments.filter((segment) => !isInvisibleSegment(segment));
-  return `/${visible.map(decodeRouteSegment).join("/")}`;
+  return `/${visible.join("/")}`.replace(/%5F/g, "_");
 }
 
 /**

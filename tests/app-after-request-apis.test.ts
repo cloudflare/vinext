@@ -85,6 +85,7 @@ function pageRenderCases(getBaseUrl: () => string): void {
   });
 
   // The interception sits under an escaped `%5Ffeed` folder, served at /_feed.
+  // Only that escape is restored: its encoded param name `[id%41]` stays as is.
   it("names an interception as its own page", async () => {
     const res = await fetchRsc(getBaseUrl(), "/_feed/photos/1", {
       headers: { "X-Vinext-Interception-Context": "/_feed" },
@@ -92,7 +93,7 @@ function pageRenderCases(getBaseUrl: () => string): void {
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("photo-modal");
 
-    const route = "/_feed/(.)photos/[id]";
+    const route = "/_feed/(.)photos/[id%41]";
     const entry = await waitForResults(getBaseUrl(), route, CALLBACK_APIS.length * 2);
     const expected: Record<string, unknown> = {};
     for (const api of CALLBACK_APIS) {
