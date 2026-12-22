@@ -209,6 +209,11 @@ export type NestedParallelSlot = {
   /** Segments from the slot's root to its page, for useSelectedLayoutSegment(s). */
   routeSegments: string[] | null;
   /**
+   * Folders from the slot's root to its page's, route groups included, in
+   * the coordinates of layoutTreePositions. Null for a default.
+   */
+  pageTreePosition: number | null;
+  /**
    * The page's URL pattern below the owner, when it differs from the URL it
    * matched (e.g. `:slug+` for `specific`), so its own params are read from
    * `ownerUrlParts`. Null when the page's params are the enclosing branch's.
@@ -1956,6 +1961,7 @@ function resolveNestedParallelSlot(
       layoutPaths: nestedSlots.length > 0 && rootLayoutPath ? [rootLayoutPath] : [],
       layoutTreePositions: nestedSlots.length > 0 && rootLayoutPath ? [0] : [],
       routeSegments: null,
+      pageTreePosition: null,
       patternParts: null,
       ownerUrlParts: null,
       nestedSlots,
@@ -1978,6 +1984,7 @@ function resolveNestedParallelSlot(
         : toSlotRouteSegments(
             path.relative(nestedSlotDir, path.dirname(pagePath)).split(path.sep).filter(Boolean),
           ),
+    pageTreePosition: findSlotConfigLayoutTreePositions(nestedSlotDir, [pagePath])[0],
     patternParts: match?.patternParts ?? null,
     ownerUrlParts: match?.patternParts ? match.ownerUrlParts : null,
     nestedSlots: findNestedParallelSlots(nestedSlotDir, pagePath, matcher, null),

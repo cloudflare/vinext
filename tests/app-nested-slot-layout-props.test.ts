@@ -215,6 +215,10 @@ describe("nested parallel slots below a slot: route graph", () => {
       path.join(FIXTURE_DIR, "app/nested-parallel/@outer/@inner/other/page.tsx"),
     );
 
+    // A nested page's folder depth below its slot's root, for segment config.
+    expect(innerSlot("/nested-parallel/specific")?.pageTreePosition).toBe(1);
+    expect(fooSlot?.nestedSlots?.map((nested) => nested.pageTreePosition)).toEqual([0, 0]);
+
     // @outer/@inner/[...slug] covers /nested-parallel/deep, with its own params.
     expect(innerSlot("/nested-parallel/deep")).toMatchObject({
       pagePath: path.join(FIXTURE_DIR, "app/nested-parallel/@outer/@inner/[...slug]/page.tsx"),

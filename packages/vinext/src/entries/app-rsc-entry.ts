@@ -1293,22 +1293,11 @@ const __isrDebug = process.env.NEXT_PRIVATE_DEBUG_CACHE
   ? console.debug.bind(console, "[vinext] ISR:")
   : undefined;
 
-// Each slot's modules, with those its nested slots render, as segment config
-// branches (see getParallelSegments in app-segment-config.ts).
-function __resolveRouteParallelSegmentBranches(route) {
-  return Object.values(route.slots ?? {}).map((slot) => ({
-    layout: slot.layout,
-    configLayouts: slot.configLayouts,
-    page: slot.page ?? slot.default,
-    nestedSlots: slot.nestedSlots,
-  }));
-}
-
 function __resolveRouteFetchCacheMode(route) {
   return __resolveAppPageFetchCacheMode({
     layouts: route.layouts,
     page: route.page,
-    parallelBranches: __resolveRouteParallelSegmentBranches(route),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   });
 }
 
@@ -1316,7 +1305,7 @@ function __resolveRouteDynamicConfig(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelBranches: __resolveRouteParallelSegmentBranches(route),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   }).dynamicConfig ?? null;
 }
 
@@ -1324,7 +1313,7 @@ function __resolveRouteRevalidateSeconds(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelBranches: __resolveRouteParallelSegmentBranches(route),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   }).revalidateSeconds;
 }
 
@@ -1332,10 +1321,14 @@ function __resolveRouteRuntime(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelBranches: __resolveRouteParallelSegmentBranches(route),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   }).runtime ?? null;
 }
 
+// Each slot's modules, with those its nested slots render, as segment config
+// branches (see getParallelSegments in app-segment-config.ts), with the tree
+// positions a slot with nested slots orders its subtree by. Every resolver of
+// the route's config reads the same branches.
 function __resolveRouteSegmentConfigBranches(route) {
   return Object.values(route.slots ?? {}).map((slot) => ({
     layout: slot.layout,
@@ -1346,6 +1339,7 @@ function __resolveRouteSegmentConfigBranches(route) {
     nestedSlots: slot.nestedSlots,
     ownerTreePosition: slot.ownerTreePosition,
     page: slot.page ?? slot.default,
+    pageTreePosition: slot.page ? slot.pageTreePosition : null,
     routeSegments: slot.routeSegments,
   }));
 }
