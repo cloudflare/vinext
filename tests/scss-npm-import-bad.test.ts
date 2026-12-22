@@ -94,9 +94,31 @@ describe("CSS Import from node_modules", () => {
       60_000,
     );
 
+    // Vite's alias plugin rewrites the specifier to an absolute path even when
+    // nothing is there, and postcss-import then fails to read that path.
+    it("sends Next's message to the error overlay for an aliased import whose target is missing", async () => {
+      const root = await isolatedFixture();
+      const { server, baseUrl } = await startFixtureServer(root, {
+        resolve: { alias: { "@styles": path.join(root, "styles") } },
+      });
+      servers.push(server);
+      const send = vi.spyOn(server.environments.client.hot, "send");
+
+      const res = await fetch(`${baseUrl}/styles/aliased.css`);
+      expect(res.status).toBe(500);
+
+      const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+      const overlay = payloads.find(isErrorPayload);
+      expect(overlay?.err.message).toBe(
+        `Module not found: Can't resolve '${path.join(root, "styles/missing.css")}'\n\n` +
+          "https://nextjs.org/docs/messages/module-not-found",
+      );
+      expect(overlay?.err.id).toBe(path.join(server.config.root, "styles/aliased.css"));
+    }, 60_000);
+
     // The stylesheet `@import`s `plugin-input.css` (which resolves), and has
     // the same text in a comment and a string, but the failed read is the
-    // plugin's own.
+    // plugin's own, in a helper named like postcss-import's reader.
     it("keeps a PostCSS plugin's own ENOENT as it is", async () => {
       const { server, baseUrl } = await startDevServer();
       const send = vi.spyOn(server.environments.client.hot, "send");
