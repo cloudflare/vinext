@@ -1865,15 +1865,6 @@ export async function handleServerActionRscRequest<
         buildServerActionPageTags(options.currentRouteMatch.route, options.cleanPathname),
       );
     }
-    // The page the action's re-render renders. An intercepted action runs in
-    // the intercepting page's work store in Next.js, so the action and its
-    // re-render name that route in cache-scope errors.
-    const actionRerender = options.currentRouteMatch
-      ? await resolveActionRerender(options, options.currentRouteMatch)
-      : null;
-    if (actionRerender?.interceptConfig) {
-      setRequestRoutePattern(appPageInterceptRoutePattern(actionRerender.interceptConfig));
-    }
     const previousHeadersPhase = options.setHeadersAccessPhase("action");
     try {
       try {
@@ -2083,9 +2074,16 @@ export async function handleServerActionRscRequest<
     let rerenderScope: PageRenderScope | null = null;
     const runInRerenderScope = <T>(fn: () => T): T =>
       rerenderScope ? runInPageRenderScope(rerenderScope, fn) : fn();
-    if (match && actionRerender) {
+    if (match) {
+      // Resolved only here, so actions that redirect or skip the re-render
+      // never load its page modules.
       const { target: actionRerenderTarget, interceptConfig: actionInterceptConfig } =
-        actionRerender;
+        await resolveActionRerender(options, match);
+      // An intercepted re-render names the intercepting route in cache-scope
+      // errors, as Next.js' work store for that page does.
+      if (actionInterceptConfig) {
+        setRequestRoutePattern(appPageInterceptRoutePattern(actionInterceptConfig));
+      }
 
       // Use the full navigationParams (not narrowed params) as the merge base so
       // interception-specific extras from a source-route intercept survive the

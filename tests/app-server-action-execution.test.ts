@@ -4258,9 +4258,10 @@ describe("app server action execution helpers", () => {
     forceDynamicSpy.mockRestore();
   });
 
-  it("names the intercepting route in cache-scope errors of an intercepted action and its re-render", async () => {
-    // Next.js runs the action in the intercepting page's work store,
-    // app/feed/@modal/(.)photos/[id], named /feed/(.)photos/[id].
+  it("names the intercepting route in cache-scope errors of an intercepted action's re-render", async () => {
+    // The re-render renders app/feed/@modal/(.)photos/[id], which Next.js'
+    // work store names /feed/(.)photos/[id]. The re-render target is resolved
+    // only after the action, so the action keeps the route the handler set.
     const { getCacheScopeRoute } =
       await import("../packages/vinext/src/shims/internal/headers-state.js");
     const sourceRoute: TestRoute = {
@@ -4318,10 +4319,44 @@ describe("app server action execution helpers", () => {
 
     expect(response?.status).toBe(200);
     expect(routes).toEqual({
-      action: "/feed/(.)photos/[id]",
+      action: "/feed",
       rerender: "/feed/(.)photos/[id]",
     });
   });
+
+  it.each([
+    // An external target, so no target render loads a page of its own.
+    ["redirects", () => redirect("https://other.example/target")],
+    ["doesn't revalidate", () => Promise.resolve("done")],
+  ])(
+    "doesn't load the re-render's page modules for an action that %s",
+    async (_name, actionBody) => {
+      const route: TestRoute = {
+        id: "feed",
+        page: {},
+        params: [],
+        pattern: "/feed",
+        routeSegments: ["feed"],
+      };
+      const ensureRouteLoaded = vi.fn();
+      const findIntercept = vi.fn(() => null);
+
+      const response = await handleServerActionRscRequest(
+        createRscOptions({
+          currentRouteMatch: { params: {}, route },
+          ensureRouteLoaded,
+          findIntercept,
+          loadServerAction() {
+            return Promise.resolve(async () => actionBody());
+          },
+        }),
+      );
+
+      expect(response?.status).toBe(200);
+      expect(findIntercept).not.toHaveBeenCalled();
+      expect(ensureRouteLoaded).not.toHaveBeenCalled();
+    },
+  );
 
   // Like an intercepted navigation, the whole intercepting route re-renders
   // under its source's params, root params included.
