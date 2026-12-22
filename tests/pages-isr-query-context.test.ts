@@ -262,19 +262,42 @@ describe("Pages ISR request query context in production", () => {
     const cached = await fetchCacheHit(`${baseUrl}${BASE_PATH}/nl/500`);
     expect(cached.response.status).toBe(500);
     expect(cached.html).toContain("Shared ISR 500");
+
+    // A throwing request replays the stored document, rendered without an
+    // error, so it has no `err` (Next.js's response cache serves the hit).
+    const replay = await fetch(`${baseUrl}${BASE_PATH}/nl/throws/replay`);
+    expect(replay.status).toBe(500);
+    expect(replay.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(nextData(await replay.text())).not.toHaveProperty("err");
+  });
+
+  // Next.js's stale regeneration runs pages-handler.ts `doRender` on the
+  // triggering request, which passes it `err: getRequestMeta(req, "invokeError")`.
+  it("regenerates a stale /500 document with the triggering render error", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const trigger = await fetch(`${baseUrl}${BASE_PATH}/nl/throws/stale`);
+    expect(trigger.status).toBe(500);
+    expect(trigger.headers.get("x-vinext-cache")).toBe("STALE");
+    expect(nextData(await trigger.text())).not.toHaveProperty("err");
+
+    const regenerated = await fetchCacheHit(`${baseUrl}${BASE_PATH}/nl/500`);
+    expect(regenerated.html).toContain("Shared ISR 500");
+    expect(nextData(regenerated.html).err).toEqual(PROD_ERR);
   });
 
   it("does not store the failing request's path in the shared /500 document", async () => {
     const token = "SHARED_500_PATH_TOKEN";
     const victim = await fetch(`${baseUrl}${BASE_PATH}/throws/${token}`);
     expect(victim.status).toBe(500);
-    expectSharedStatusDocument(await victim.text(), "/500", token);
+    const victimHtml = await victim.text();
+    expectSharedStatusDocument(victimHtml, "/500", token);
+    // A cold miss renders /500 with the error, as Next.js's response cache
+    // does on a miss (pages-handler.ts passes `invokeError` to `doRender`).
+    expect(nextData(victimHtml).err).toEqual(PROD_ERR);
 
     const attacker = await fetchCacheHit(`${baseUrl}${BASE_PATH}/throws/attacker`);
     expect(attacker.response.status).toBe(500);
     expectSharedStatusDocument(attacker.html, "/500", token);
-    // Next.js serves the prerendered /500 document, which has no `err`.
-    expect(nextData(attacker.html)).not.toHaveProperty("err");
   });
 
   // Draft mode bypasses the stored /500 document: Next.js's pages-handler.ts
