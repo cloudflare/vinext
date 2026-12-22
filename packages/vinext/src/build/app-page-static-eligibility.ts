@@ -5,7 +5,6 @@ import type { AppRoute } from "../routing/app-router.js";
 import {
   collectAppPageStaticGenerationRuntimes,
   collectAppPageStaticParamsWalkSegments,
-  collectNestedSlotSegmentModules,
   hasAppPageGenerateStaticParamsAtLastDynamicSegment,
   isAppPageStaticEligible,
   isEdgeRuntime,
@@ -134,14 +133,13 @@ export function classifyAppPageRouteStaticEligibility(
       revalidateSeconds: segmentConfig.revalidateSeconds,
     });
   if (classify(lastDynamicSegmentHasGenerateStaticParams(walkSegments))) return "eligible";
-  // The runtime never stores such a route with a slot generator.
+  // The runtime never stores such a route with a slot generator. A nested
+  // slot's generator isn't run anywhere (see collectNestedSlotSegments), so
+  // it doesn't count.
   const hasSlotGenerator = parallelBranches.some((branch) =>
-    [
-      branch.layout,
-      ...branch.configLayouts,
-      branch.page,
-      ...collectNestedSlotSegmentModules(branch.nestedSlots),
-    ].some((config) => config?.generateStaticParams !== undefined),
+    [branch.layout, ...branch.configLayouts, branch.page].some(
+      (config) => config?.generateStaticParams !== undefined,
+    ),
   );
   return segmentConfig.dynamicParamsConfig === false && !hasSlotGenerator && classify(true)
     ? "every-param"
