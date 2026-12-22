@@ -10,7 +10,10 @@ import {
   handlePagesApiRoute,
   type PagesApiRouteMatch,
 } from "../packages/vinext/src/server/pages-api-route.js";
-import { isVinextStreamedApiResponse } from "../packages/vinext/src/server/pages-node-compat.js";
+import {
+  isVinextStreamedApiResponse,
+  type PagesReqResResponse,
+} from "../packages/vinext/src/server/pages-node-compat.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type {
@@ -1092,8 +1095,11 @@ describe("pages api route", () => {
   it("does not hang when res.destroy() is called without an error before any body is written", async () => {
     // Regression: destroy() with no error before resolveOnce() must still
     // resolve the response promise so the request does not hang.
+    // Node drops the connection here, so the Response must not pass for an
+    // empty one the handler chose to send.
     const response = await handlePagesApiRoute({
       match: createMatch((_req, res) => {
+        res.setHeader("Cache-Control", "public, max-age=600");
         res.destroy();
         return res;
       }),
@@ -1101,9 +1107,56 @@ describe("pages api route", () => {
       url: "/api/destroy-no-error",
     });
 
-    expect(response.status).toBe(200);
-    await expect(response.text()).resolves.toBe("");
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.text()).rejects.toThrow("The response was destroyed before it ended");
   });
+
+  it("errors the body when res.destroy() is called without an error mid-stream", async () => {
+    const response = await handlePagesApiRoute({
+      match: createMatch((_req, res) => {
+        res.write("partial");
+        setTimeout(() => res.destroy(), 0);
+        return res;
+      }),
+      request: new Request("https://example.com/api/destroy-mid-stream"),
+      url: "/api/destroy-mid-stream",
+    });
+
+    expect(response.status).toBe(200);
+    // A clean end here would let a cache store the truncated body as complete.
+    await expect(response.text()).rejects.toThrow("The response was destroyed before it ended");
+  });
+
+  it.each([
+    ["res.end(data)", (res: PagesReqResResponse) => res.end("hello"), "hello"],
+    ["res.json()", (res: PagesReqResResponse) => res.json({ ok: 1 }), '{"ok":1}'],
+    [
+      "writes and an empty res.end()",
+      (res: PagesReqResResponse) => {
+        res.write("a");
+        res.write("b");
+        res.end();
+      },
+      "ab",
+    ],
+  ])(
+    "still sends the body when res.destroy() follows %s in the same tick",
+    async (_label, send, body) => {
+      // Node's socket already holds an ended body, so destroy() cannot take it back.
+      const response = await handlePagesApiRoute({
+        match: createMatch((_req, res) => {
+          send(res);
+          res.destroy();
+        }),
+        request: new Request("https://example.com/api/end-then-destroy"),
+        url: "/api/end-then-destroy",
+      });
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe(body);
+    },
+  );
 
   it("settles the response only once when res.destroy() is called repeatedly", async () => {
     const response = await handlePagesApiRoute({
@@ -1116,8 +1169,8 @@ describe("pages api route", () => {
       url: "/api/destroy-idempotent",
     });
 
-    expect(response.status).toBe(200);
-    await expect(response.text()).resolves.toBe("");
+    expect(response.status).toBe(500);
+    await expect(response.text()).rejects.toThrow("The response was destroyed before it ended");
   });
 
   it("does not auto-end when the handler pipes into res without returning it", async () => {

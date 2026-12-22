@@ -8,6 +8,28 @@ export class ResponseAborted extends Error {
   public readonly name = ResponseAbortedName;
 }
 
+const RESPONSE_DESTROYED_CODE = "VINEXT_RESPONSE_DESTROYED";
+
+/** The error a Pages response body fails with when its handler called `res.destroy()` before ending it. */
+export function responseDestroyedError(): ResponseAborted {
+  return Object.assign(new ResponseAborted("The response was destroyed before it ended"), {
+    code: RESPONSE_DESTROYED_CODE,
+  });
+}
+
+/**
+ * Whether `error` came from `responseDestroyedError()`. Checked by code, not
+ * by class: the server and the app bundle each load their own copy of this
+ * module.
+ */
+export function isResponseDestroyedError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    Reflect.get(error, "code") === RESPONSE_DESTROYED_CODE
+  );
+}
+
 /**
  * Creates an AbortSignal tied to the closing of a ServerResponse.
  *

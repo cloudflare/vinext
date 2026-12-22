@@ -1350,8 +1350,9 @@ export function createPagesPageHandler(
                 renderAllReady(element).then((stream) => new Response(stream).text()),
               renderToReadableStream: renderAllReady,
             });
-            // The entry is written; nobody reads this response.
-            await response.body?.cancel();
+            // The entry is written; nobody reads this response. A response the
+            // page destroyed has an errored body, whose cancel() rejects.
+            await response.body?.cancel().catch(() => {});
           },
           route: { isDynamic: route.isDynamic },
           routePattern,
