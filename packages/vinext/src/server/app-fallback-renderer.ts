@@ -393,15 +393,13 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           return null;
         } catch (error) {
           if (process.env.VINEXT_PRERENDER === "1") {
-            // Like next build's /_not-found prerender, this fails the 404's.
-            const response = segmentFiles.createMissingDefaultExportPrerenderResponse(
+            // Like next build's /_not-found prerender, this fails the 404's:
+            // a root file without a component, or one whose module throws.
+            clearRequestContext();
+            return segmentFiles.createPrerenderRenderErrorResponse(
               error,
               VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
             );
-            if (response) {
-              clearRequestContext();
-              return response;
-            }
           }
           return this.renderErrorBoundary(
             null,

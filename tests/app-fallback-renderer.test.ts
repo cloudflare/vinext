@@ -1015,6 +1015,32 @@ describe("app fallback renderer route miss without a component default export", 
     }
   });
 
+  // An app directory file whose module throws fails the 404's prerender too,
+  // as it fails next build's /_not-found.
+  it("fails the prerender when an app directory file's module throws", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(
+        await renderRouteMiss({
+          appRootSegmentLoaders: {
+            error: async () => {
+              throw new Error("module evaluation failed");
+            },
+            loading: null,
+            forbidden: null,
+            unauthorized: null,
+          },
+        }),
+      ).toEqual({
+        status: 500,
+        marker: "not-found",
+        body: "Error: module evaluation failed",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   // Without app/layout, the root forbidden file is the app directory's own,
   // checked only with authInterrupts.
   it("checks the app directory's forbidden file without app/layout, with authInterrupts", async () => {

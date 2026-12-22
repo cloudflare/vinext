@@ -108,6 +108,18 @@ export function createMissingDefaultExportPrerenderResponse(
   marker: "1" | typeof VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "1",
 ): Response | null {
   if (!isMissingDefaultExportError(error)) return null;
+  return createPrerenderRenderErrorResponse(error, marker);
+}
+
+/**
+ * The build's prerender response for any error of a render it fails: a 500
+ * marked as a render error, with the error as its body, which the build
+ * prints.
+ */
+export function createPrerenderRenderErrorResponse(
+  error: unknown,
+  marker: "1" | typeof VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+): Response {
   return new Response(String(error), {
     status: 500,
     headers: {
