@@ -101,6 +101,11 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/fetch-finally": Next.js encountered uncached data during prerendering.',
     );
+    // A "use cache" call whose argument waits on uncached data never starts
+    // its fill, so the build doesn't wait on it.
+    expect(output).toContain(
+      'Route "/cached-hole-input": Next.js encountered uncached data during prerendering.',
+    );
     // A shell that first fails on a slot's caught notFound() still reports the
     // hole its caught document then fails on.
     expect(output).toContain(
@@ -115,6 +120,6 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/mixed-dynamic-outside": Next.js encountered uncached or runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 11 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 12 routes errored during static generation.");
   }, 240_000);
 });

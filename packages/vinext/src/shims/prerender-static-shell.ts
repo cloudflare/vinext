@@ -28,6 +28,7 @@
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/blocking-route-messages.ts
  */
 import { getOrCreateAls } from "./internal/als-registry.js";
+import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 
 export type PrerenderStaticShellHoleKind = "dynamic" | "runtime";
 
@@ -50,6 +51,12 @@ const QUIET_WINDOW_MS = 50;
 export type PrerenderStaticShellRender = {
   readonly route: string;
   readonly abortController: AbortController;
+  /**
+   * Aborted when the render's request is done. The render stops validating,
+   * also in work that outlives it with its async context (an `after()`
+   * callback), and the fetches it left unissued reject.
+   */
+  readonly lifetime: AbortController;
   readonly holeKinds: Set<PrerenderStaticShellHoleKind>;
   activity: number;
   pendingTasks: number;
@@ -73,6 +80,15 @@ const taskStackAls = getOrCreateAls<readonly PrerenderStaticShellTask[]>(
 );
 
 type PrerenderStaticShellTask = { settle: () => void };
+
+function isRenderValidating(render: PrerenderStaticShellRender): boolean {
+  return !render.abortController.signal.aborted && !render.lifetime.signal.aborted;
+}
+
+function activeRender(): PrerenderStaticShellRender | null {
+  const render = renderAls.getStore();
+  return render && isRenderValidating(render) ? render : null;
+}
 
 /**
  * The reason the validating Flight render is aborted with. Every task still
@@ -101,13 +117,15 @@ export function runWithPrerenderStaticShellOwner<T>(
   return ownerAls.run(owner, fn);
 }
 
-/** Stops the owner's pending abort check once its request is done. */
+/** Ends the owner's render once its request is done. */
 export function disposePrerenderStaticShellOwner(owner: PrerenderStaticShellOwner): void {
   const render = owner.render;
-  if (render?.abortTimer) {
+  if (!render) return;
+  if (render.abortTimer) {
     clearTimeout(render.abortTimer);
     render.abortTimer = null;
   }
+  render.lifetime.abort();
 }
 
 /**
@@ -121,6 +139,7 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
   const render: PrerenderStaticShellRender = {
     route,
     abortController: new AbortController(),
+    lifetime: new AbortController(),
     holeKinds: new Set(),
     activity: 0,
     pendingTasks: 0,
@@ -148,7 +167,7 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
     render.holeKinds.size === 0 ||
     render.pendingTasks > 0 ||
     render.abortTimer !== null ||
-    render.abortController.signal.aborted
+    !isRenderValidating(render)
   ) {
     return;
   }
@@ -156,7 +175,7 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
   render.abortTimer = setTimeout(() => {
     render.abortTimer = null;
     // A task that settles schedules its own check.
-    if (render.pendingTasks > 0) return;
+    if (render.pendingTasks > 0 || !isRenderValidating(render)) return;
     if (render.activity !== activity) {
       scheduleAbortCheck(render);
       return;
@@ -169,8 +188,20 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
 
 /** Whether the caller runs in a page render that validates its static shell. */
 export function isInPrerenderStaticShellRender(): boolean {
-  const render = renderAls.getStore();
-  return render !== undefined && !render.abortController.signal.aborted;
+  return activeRender() !== null;
+}
+
+/**
+ * A promise that stays pending while the caller's page render validates its
+ * static shell, and rejects once that render's request is done, like
+ * Next.js's `makeHangingPromise` on its prerender's signal. Returns null
+ * outside such a render. A fetch the render leaves unissued settles as this
+ * does, so a consumer that outlives the render, such as a later request
+ * awaiting it through module scope, doesn't wait forever.
+ */
+export function makePrerenderStaticShellHangingPromise<T>(expression: string): Promise<T> | null {
+  const render = activeRender();
+  return render ? makeHangingPromise<T>(render.lifetime.signal, render.route, expression) : null;
 }
 
 /**
@@ -181,8 +212,8 @@ export function isInPrerenderStaticShellRender(): boolean {
 export function suspendForPrerenderStaticShell<T>(
   kind: PrerenderStaticShellHoleKind,
 ): Promise<T> | null {
-  const render = renderAls.getStore();
-  if (!render || render.abortController.signal.aborted) return null;
+  const render = activeRender();
+  if (!render) return null;
   render.holeKinds.add(kind);
   for (const task of taskStackAls.getStore() ?? []) task.settle();
   scheduleAbortCheck(render);
@@ -195,29 +226,45 @@ export function suspendForPrerenderStaticShell<T>(
 /**
  * Tracks work the render waits on (a `"use cache"` fill, a fetch), so the
  * render isn't aborted while it's in flight.
+ *
+ * With `waitsForInput`, the render waits for the work only once `fn` calls
+ * its `inputReady` callback. A `"use cache"` call starts being waited for
+ * once its arguments are encoded, as Next.js's `use-cache-wrapper.ts` begins
+ * the cache read after `encodeReply`: an argument that waits on a hole
+ * never resolves, and mustn't keep the render from going quiet.
  */
-export function trackPrerenderStaticShellTask<T>(fn: () => Promise<T>): Promise<T> {
-  const render = renderAls.getStore();
-  if (!render || render.abortController.signal.aborted) return fn();
-  render.pendingTasks++;
-  render.activity++;
-  if (render.abortTimer !== null) {
-    clearTimeout(render.abortTimer);
-    render.abortTimer = null;
-  }
-  let settled = false;
+export function trackPrerenderStaticShellTask<T>(
+  fn: (inputReady: () => void) => Promise<T>,
+  options?: { waitsForInput?: boolean },
+): Promise<T> {
+  const render = activeRender();
+  if (!render) return fn(() => {});
+  // A task counts in `pendingTasks` only between starting and settling.
+  let state: "input" | "pending" | "settled" = "input";
+  const start = () => {
+    if (state !== "input" || !isRenderValidating(render)) return;
+    state = "pending";
+    render.pendingTasks++;
+    render.activity++;
+    if (render.abortTimer !== null) {
+      clearTimeout(render.abortTimer);
+      render.abortTimer = null;
+    }
+  };
   const task: PrerenderStaticShellTask = {
     settle() {
-      if (settled) return;
-      settled = true;
+      const wasPending = state === "pending";
+      state = "settled";
+      if (!wasPending) return;
       render.pendingTasks--;
       render.activity++;
       scheduleAbortCheck(render);
     },
   };
+  if (options?.waitsForInput !== true) start();
   let promise: Promise<T>;
   try {
-    promise = taskStackAls.run([...(taskStackAls.getStore() ?? []), task], fn);
+    promise = taskStackAls.run([...(taskStackAls.getStore() ?? []), task], () => fn(start));
   } catch (error) {
     task.settle();
     throw error;
@@ -231,7 +278,7 @@ export function trackPrerenderStaticShellTask<T>(fn: () => Promise<T>): Promise<
  * them by rules of its own. The render still waits for them.
  */
 export function runOutsidePrerenderStaticShellRender<T>(fn: () => Promise<T>): Promise<T> {
-  if (!renderAls.getStore()) return fn();
+  if (!activeRender()) return fn();
   return trackPrerenderStaticShellTask(() => renderAls.exit(fn));
 }
 

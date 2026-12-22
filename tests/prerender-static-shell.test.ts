@@ -1,0 +1,116 @@
+/**
+ * The lifetime of a Cache Components build prerender's static shell
+ * validation: what suspends while the page render validates, when the render
+ * stops waiting and aborts, and what happens to work that outlives it.
+ *
+ * Ported from Next.js: packages/next/src/server/use-cache/use-cache-wrapper.ts
+ * (a cache read begins after its arguments are encoded).
+ */
+import { describe, expect, it } from "vite-plus/test";
+import {
+  beginPrerenderStaticShellRender,
+  disposePrerenderStaticShellOwner,
+  isInPrerenderStaticShellRender,
+  runInPrerenderStaticShellRender,
+  runWithPrerenderStaticShellOwner,
+  suspendForPrerenderStaticShell,
+  trackPrerenderStaticShellTask,
+  type PrerenderStaticShellOwner,
+  type PrerenderStaticShellRender,
+} from "../packages/vinext/src/shims/prerender-static-shell.js";
+
+function startRender(): { owner: PrerenderStaticShellOwner; render: PrerenderStaticShellRender } {
+  const owner: PrerenderStaticShellOwner = { render: null, fail: () => {} };
+  const render = runWithPrerenderStaticShellOwner(owner, () =>
+    beginPrerenderStaticShellRender("/page"),
+  );
+  if (!render) throw new Error("expected a static shell render");
+  return { owner, render };
+}
+
+function aborted(render: PrerenderStaticShellRender, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (render.abortController.signal.aborted) return resolve(true);
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    render.abortController.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
+describe("prerender static shell validation", () => {
+  it("stops validating when its request is done, also in work that outlives the render", async () => {
+    const { owner, render } = startRender();
+    // An `after()` callback runs with the async context it was registered in.
+    let resumeLater!: () => void;
+    const later = new Promise<void>((resolve) => {
+      resumeLater = resolve;
+    });
+    const outlived = runInPrerenderStaticShellRender(render, async () => {
+      await later;
+      return {
+        validating: isInPrerenderStaticShellRender(),
+        hole: suspendForPrerenderStaticShell("dynamic"),
+        task: await trackPrerenderStaticShellTask(async () => "ran"),
+      };
+    });
+
+    disposePrerenderStaticShellOwner(owner);
+    resumeLater();
+
+    await expect(outlived).resolves.toEqual({ validating: false, hole: null, task: "ran" });
+    expect(render.holeKinds.size).toBe(0);
+    expect(render.abortTimer).toBeNull();
+    expect(await aborted(render, 120)).toBe(false);
+  });
+
+  it("doesn't wait for a cache call whose argument waits on a hole", async () => {
+    const { owner, render } = startRender();
+    // `const live = connection(); await cached(live)`: the hole opens first,
+    // then the call starts and its argument never encodes.
+    const call = runInPrerenderStaticShellRender(render, () => {
+      const live = suspendForPrerenderStaticShell<void>("dynamic");
+      return trackPrerenderStaticShellTask(
+        async (inputReady) => {
+          await live;
+          inputReady();
+          return "filled";
+        },
+        { waitsForInput: true },
+      );
+    });
+    void call.catch(() => {});
+
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(render.pendingTasks).toBe(0);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
+  it("waits for a cache call once its arguments are encoded", async () => {
+    const { owner, render } = startRender();
+    let finishFill!: () => void;
+    const fill = new Promise<void>((resolve) => {
+      finishFill = resolve;
+    });
+    const call = runInPrerenderStaticShellRender(render, () => {
+      void suspendForPrerenderStaticShell("dynamic");
+      return trackPrerenderStaticShellTask(
+        async (inputReady) => {
+          inputReady();
+          await fill;
+          return "filled";
+        },
+        { waitsForInput: true },
+      );
+    });
+
+    // Well past the quiet window: the fill holds the abort off.
+    expect(await aborted(render, 200)).toBe(false);
+    expect(render.pendingTasks).toBe(1);
+    finishFill();
+    await expect(call).resolves.toBe("filled");
+    expect(await aborted(render, 2_000)).toBe(true);
+    disposePrerenderStaticShellOwner(owner);
+  });
+});

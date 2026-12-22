@@ -73,6 +73,12 @@ beforeAll(() => {
     else process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
   }
 });
+const {
+  beginPrerenderStaticShellRender,
+  disposePrerenderStaticShellOwner,
+  runInPrerenderStaticShellRender,
+  runWithPrerenderStaticShellOwner,
+} = await import("../packages/vinext/src/shims/prerender-static-shell.js");
 const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
   await import("../packages/vinext/src/shims/cache.js");
 const { consumeDynamicUsage, setHeadersContext } =
@@ -4966,6 +4972,56 @@ describe("fetch cache shim", () => {
       expect(tracedFetchSpans).toEqual([]);
       expect(fetchMock).toHaveBeenCalledOnce();
       expect((fetchMock.mock.calls[0]?.[1]?.next as { internal?: boolean })?.internal).toBe(true);
+    });
+  });
+
+  // Like Next.js's prerender (`makeDynamicHangingPromise` in
+  // server/lib/patch-fetch.ts), the build's static shell validation leaves a
+  // page fetch with no cache config unissued, bound to the render's lifetime.
+  describe("static shell validation", () => {
+    function startStaticShellRender() {
+      const owner = { render: null, fail: () => {} };
+      const render = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!render) throw new Error("expected a static shell render");
+      return { owner, render };
+    }
+
+    it("leaves a fetch with no cache config unissued, and rejects it once the render's request is done", async () => {
+      const { owner, render } = startStaticShellRender();
+      const pending = runInPrerenderStaticShellRender(render, () =>
+        fetch("https://api.example.com/static-shell-unissued"),
+      );
+      // A promise derived in the render that nobody consumes rejects silently.
+      runInPrerenderStaticShellRender(render, () => {
+        void pending.finally(() => {});
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Consumed after the render, such as by a later request through module scope.
+      disposePrerenderStaticShellOwner(owner);
+      await expect(pending).rejects.toThrow(
+        "Route /page used fetch() during prerendering but the render was aborted.",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("issues a Request whose own next.revalidate configures it", async () => {
+      const { owner, render } = startStaticShellRender();
+      // Next.js's `getNextField` reads a Request input's `next` when `init`
+      // doesn't set it.
+      const request = Object.assign(new Request("https://api.example.com/static-shell-request"), {
+        next: { revalidate: 60 },
+      });
+      try {
+        const response = await runInPrerenderStaticShellRender(render, () => fetch(request));
+        expect(response).toBeInstanceOf(Response);
+        expect(fetchMock).toHaveBeenCalledOnce();
+      } finally {
+        disposePrerenderStaticShellOwner(owner);
+      }
     });
   });
 });

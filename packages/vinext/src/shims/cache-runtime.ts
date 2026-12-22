@@ -1102,6 +1102,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     // before the fill settles must still settle it, or later requests for the
     // key would wait on it forever.
     let registeredFillLeader: CacheFillLeader | undefined;
+    // The build's static shell validation waits for the call once its
+    // arguments are encoded.
+    let staticShellInputReady = () => {};
     const lookupAndFill = async (): Promise<TResult> => {
       const codec = await getRscModule();
       const clientReferences = codec.createClientTemporaryReferenceSet();
@@ -1192,6 +1195,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           await rsc.encodeReply(keyArgs, { temporaryReferences: clientReferences }),
           isPageInvocation ? pagePropsArgIndex : undefined,
         ));
+      staticShellInputReady();
       if (!replay && layoutPropsArgIndex !== -1) {
         flightArguments.layoutPropsIndex = layoutPropsArgIndex;
       }
@@ -1861,15 +1865,20 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       return generation;
     };
-    // The build's static shell validation waits for the fill too.
-    return trackPrerenderStaticShellTask(() =>
-      trackPprFallbackShellCacheTask(() => {
-        const lookup = lookupAndFill();
-        // A failed function has already failed the fill (only the first
-        // settlement counts); any other failure lets joiners run their own lookup.
-        lookup.catch(() => registeredFillLeader?.settle(null));
-        return lookup;
-      }, cacheVariant),
+    // The build's static shell validation waits for the fill too, from when
+    // its arguments are encoded: an argument that waits on a hole never is.
+    return trackPrerenderStaticShellTask(
+      (inputReady) => {
+        staticShellInputReady = inputReady;
+        return trackPprFallbackShellCacheTask(() => {
+          const lookup = lookupAndFill();
+          // A failed function has already failed the fill (only the first
+          // settlement counts); any other failure lets joiners run their own lookup.
+          lookup.catch(() => registeredFillLeader?.settle(null));
+          return lookup;
+        }, cacheVariant);
+      },
+      { waitsForInput: true },
     );
   };
 

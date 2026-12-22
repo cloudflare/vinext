@@ -53,6 +53,7 @@ import {
 import { getRequestExecutionContext } from "./request-context.js";
 import {
   isInPrerenderStaticShellRender,
+  makePrerenderStaticShellHangingPromise,
   suspendForPrerenderStaticShell,
   trackPrerenderStaticShellTask,
 } from "./prerender-static-shell.js";
@@ -873,12 +874,13 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
     return tracked;
   }
 
-  /** A fetch the static shell validation leaves unissued: it never settles. */
-  static unissued<T>(pending: PendingUncachedFetch): Promise<T> {
-    const unissued = new ConsumptionTrackedPromise<T>(() => {});
-    unissued.pending = pending;
-    unissued.opensStaticShellHole = true;
-    return unissued;
+  /**
+   * A fetch the static shell validation leaves unissued. It settles as
+   * `hanging` does: pending while the render validates, rejected once the
+   * render's request is done, like Next.js's `makeDynamicHangingPromise`.
+   */
+  static unissued<T>(hanging: Promise<T>, pending: PendingUncachedFetch): Promise<T> {
+    return carryPendingFetch(ConsumptionTrackedPromise.track(hanging, pending), pending, true);
   }
 
   // oxlint-disable-next-line unicorn/no-thenable -- a Promise subclass; await must reach this then
@@ -942,8 +944,10 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
 
 /**
  * Carries the pending fetch onto a derived promise. A fetch the static shell
- * validation left unissued never settles, so a promise derived through
- * `catch()` or `finally()` opens the hole too when it's consumed.
+ * validation left unissued doesn't settle while the render validates, so a
+ * promise derived through `catch()` or `finally()` opens the hole too when
+ * it's consumed. Once the render's request is done such a promise rejects,
+ * and one nobody consumed rejects silently.
  */
 function carryPendingFetch<T>(
   promise: Promise<T>,
@@ -952,7 +956,11 @@ function carryPendingFetch<T>(
 ) {
   if (promise instanceof ConsumptionTrackedPromise) {
     if (pending) promise.pending = pending;
-    if (opensStaticShellHole) promise.opensStaticShellHole = true;
+    if (opensStaticShellHole) {
+      promise.opensStaticShellHole = true;
+      // The native `then`: consuming it here mustn't record the fetch or open a hole.
+      void Promise.prototype.then.call(promise, undefined, () => {});
+    }
   }
   return promise;
 }
@@ -1282,7 +1290,9 @@ function resolveSegmentCacheDirective(
  * Next.js's `hasNoExplicitCacheConfig` (server/lib/patch-fetch.ts): no route
  * `fetchCache` (even "auto"), no call-level cache mode other than "default",
  * and no `next.revalidate`. Tags don't count. With cacheComponents, a
- * prerender leaves such a fetch hanging.
+ * prerender leaves such a fetch hanging. Like Next.js's `getNextField`, the
+ * `revalidate` of `init.next` wins, and a Request input's own `next` is read
+ * when `init` doesn't set one.
  */
 function hasNoExplicitFetchCacheConfig(
   state: ReturnType<typeof _getState>,
@@ -1290,9 +1300,15 @@ function hasNoExplicitFetchCacheConfig(
   init: RequestInit | undefined,
 ): boolean {
   const requestedCacheDirective = getFetchCacheDirective(input, init);
-  const revalidate = (
+  const initRevalidate = (
     (init as ExtendedRequestInit | undefined)?.next as NextFetchOptions | undefined
   )?.revalidate;
+  const revalidate =
+    initRevalidate !== undefined
+      ? initRevalidate
+      : input instanceof Request
+        ? (input as Request & { next?: NextFetchOptions }).next?.revalidate
+        : undefined;
   return (
     state.currentFetchCacheMode === null &&
     (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
@@ -1920,12 +1936,14 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
     if (tracksUncachedFetches && isInPrerenderStaticShellRender() && !isInsideAnyCacheScope()) {
       const state = _getState();
-      if (
+      const hanging =
         !state.isDraftMode &&
         !isDraftModeEnabled() &&
         hasNoExplicitFetchCacheConfig(state, input, init)
-      ) {
-        return ConsumptionTrackedPromise.unissued<Response>({ url: getFetchObservationUrl(input) });
+          ? makePrerenderStaticShellHangingPromise<Response>("fetch()")
+          : null;
+      if (hanging) {
+        return ConsumptionTrackedPromise.unissued(hanging, { url: getFetchObservationUrl(input) });
       }
     }
     // The build's static shell validation waits for the fetch.
