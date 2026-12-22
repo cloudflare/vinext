@@ -640,20 +640,22 @@ export function createTrackedAppRouteRequest(
       ? undefined
       : Reflect.get(requestWithOverrides, "cf", requestWithOverrides);
     const signal = options.signal ? followHostSignal(options.signal) : undefined;
-    // The handler's request must take the intercepting prototype: be
-    // extensible, have none of the intercepted properties as its own, and
-    // have an own cf the policy getter can replace. A NextRequest input that
-    // can't is rebuilt. NextRequest copies an own cf descriptor as it is, so a
+    // A tracked request must take the intercepting prototype: be extensible,
+    // have none of the intercepted properties as its own, and have an own cf
+    // the policy getter can replace. A NextRequest input that can't is
+    // rebuilt. NextRequest copies an own cf descriptor as it is, so a
     // non-configurable one is left behind through a plain Request copy.
+    // force-dynamic tracks nothing, so its request keeps its cf as it is.
+    const isTracked = requestMode !== "force-dynamic";
     const nextRequest =
       requestMode === "force-static"
         ? createForceStaticNextRequest(requestWithOverrides, nextConfig, signal)
         : requestWithOverrides instanceof NextRequest &&
             !signal &&
-            canInterceptRequestReads(requestWithOverrides)
+            (!isTracked || canInterceptRequestReads(requestWithOverrides))
           ? requestWithOverrides
           : new NextRequest(
-              sourceCfDescriptor?.configurable === false
+              isTracked && sourceCfDescriptor?.configurable === false
                 ? new Request(requestWithOverrides)
                 : requestWithOverrides,
               { nextConfig: nextConfig ?? undefined, signal },

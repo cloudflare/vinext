@@ -448,6 +448,37 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
+  it("keeps a non-configurable request.cf for force-dynamic route handlers", () => {
+    const metadata = { country: "AU" };
+    const descriptor = { value: metadata, writable: false, enumerable: true, configurable: false };
+    const url = "https://example.com/demo";
+    const inputs: [string, () => Request, boolean][] = [
+      ["a NextRequest", () => new NextRequest(url), true],
+      ["a non-extensible NextRequest", () => new NextRequest(url), true],
+      ["a plain Request", () => new Request(url), false],
+    ];
+
+    for (const [name, createInput, isReused] of inputs) {
+      const input = Object.defineProperty(createInput(), "cf", descriptor);
+      if (name.startsWith("a non-extensible")) Object.preventExtensions(input);
+      const accesses: string[] = [];
+      const tracked = createTrackedAppRouteRequest(input, {
+        requestMode: "force-dynamic",
+        onDynamicAccess(access) {
+          accesses.push(access);
+        },
+      });
+
+      // Next.js hands force-dynamic handlers the request unchanged.
+      if (isReused) expect(tracked.request, name).toBe(input);
+      expect(tracked.request, name).toBeInstanceOf(NextRequest);
+      expect(Object.getOwnPropertyDescriptor(tracked.request, "cf"), name).toEqual(descriptor);
+      expect(Reflect.get(tracked.request, "cf"), name).toBe(metadata);
+      expect(tracked.request.geo?.country, name).toBe("AU");
+      expect(accesses, name).toEqual([]);
+    }
+  });
+
   it("does not read a lazy request.cf accessor until userland accesses it", () => {
     const request = new Request("https://example.com/demo");
     let reads = 0;
