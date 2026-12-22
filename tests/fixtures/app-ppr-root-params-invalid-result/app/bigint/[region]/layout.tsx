@@ -1,5 +1,5 @@
-// A param value that can't be serialized, nested in an array: malformed
-// output, which the plain build must still reject.
+// A bigint nested in an array, which JSON can't carry, for a non-repeat
+// param: malformed output, which the plain build must still reject.
 export async function generateStaticParams() {
   return [{ region: [1n] }];
 }

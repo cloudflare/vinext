@@ -154,10 +154,12 @@ const onlyRoot =
 it.each([
   // Malformed output.
   { root: "[lang]", message: "generateStaticParams must return an array of objects" },
-  // A param value that can't be serialized, nested in an array.
+  // A bigint nested in an array, for a non-repeat param: Next.js's check on the
+  // param's type (build/static-paths/app.ts validateParams).
   {
     root: "bigint",
-    message: "generateStaticParams returned params that can't be serialized for",
+    message:
+      "A required parameter (region) was not provided as a string received object in generateStaticParams for /bigint/[region]",
   },
   // The root param error, whose route names a Node module error code.
   {
