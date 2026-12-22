@@ -1176,6 +1176,74 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
+  it("keeps each mode's policy for a request reader the runtime lacks at first", () => {
+    // Node 22.0's Request has no bytes(). A NextRequest subclass gets an
+    // intercepting prototype of its own, created while bytes() is missing.
+    class RuntimeRequest extends NextRequest {}
+    const nativeBytes = Object.getOwnPropertyDescriptor(Request.prototype, "bytes");
+    expect(nativeBytes).toBeDefined();
+    const create = (requestMode: "auto" | "error" | "force-static") =>
+      createTrackedAppRouteRequest(new RuntimeRequest("https://example.com/demo"), {
+        requestMode,
+        staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+      });
+    try {
+      Reflect.deleteProperty(Request.prototype, "bytes");
+      const error = create("error");
+      expect(() => Reflect.get(error.request, "bytes")).toThrow("dynamic access: request.bytes");
+      expect(typeof create("force-static").request.bytes).toBe("function");
+      const auto = create("auto");
+      expect(Reflect.get(auto.request, "bytes")).toBeUndefined();
+      expect(auto.didAccessDynamicRequest()).toBe(true);
+
+      // A polyfill installed later is read through the same policy.
+      Object.defineProperty(Request.prototype, "bytes", nativeBytes!);
+      const polyfilled = create("auto");
+      expect(typeof polyfilled.request.bytes).toBe("function");
+      expect(polyfilled.didAccessDynamicRequest()).toBe(true);
+      expect(() => Reflect.get(create("error").request, "bytes")).toThrow(
+        "dynamic access: request.bytes",
+      );
+    } finally {
+      Object.defineProperty(Request.prototype, "bytes", nativeBytes!);
+    }
+  });
+
+  it("assigns cf as the request's own cf descriptor does, as a plain request does", async () => {
+    const { types } = await import("node:util");
+    const withCf = (descriptor: PropertyDescriptor) => {
+      const request = new Request("https://example.com/demo");
+      Object.defineProperty(request, "cf", { configurable: true, ...descriptor });
+      return request;
+    };
+    const metadata = { country: "AU" };
+    const replacement = { country: "NZ" };
+    const cases: PropertyDescriptor[] = [
+      { value: metadata, enumerable: true, writable: false },
+      { value: metadata, enumerable: false, writable: true },
+      { get: () => metadata, enumerable: true },
+    ];
+    for (const descriptor of cases) {
+      const plain = new NextRequest(withCf(descriptor));
+      const tracked = createTrackedAppRouteRequest(withCf(descriptor));
+      expect(types.isProxy(tracked.request)).toBe(false);
+      const plainResult = Reflect.set(plain, "cf", replacement);
+      expect(Reflect.set(tracked.request, "cf", replacement)).toBe(plainResult);
+      expect(Reflect.get(tracked.request, "cf")).toBe(Reflect.get(plain, "cf"));
+      expect(Object.getOwnPropertyDescriptor(tracked.request, "cf")).toEqual(
+        plainResult ? Object.getOwnPropertyDescriptor(plain, "cf") : undefined,
+      );
+    }
+
+    // Without Workers metadata, cf is a new property, as on a plain request.
+    const plain = new NextRequest("https://example.com/demo");
+    const tracked = createTrackedAppRouteRequest(new Request("https://example.com/demo"));
+    for (const request of [plain, tracked.request]) {
+      expect(Reflect.set(request, "cf", replacement)).toBe(true);
+      expect(Reflect.get(request, "cf")).toBe(replacement);
+    }
+  });
+
   it("accepts an assignment to a getter-only property made writable later, as a plain request does", () => {
     const nativeHeaders = Object.getOwnPropertyDescriptor(Request.prototype, "headers");
     expect(nativeHeaders).toBeDefined();

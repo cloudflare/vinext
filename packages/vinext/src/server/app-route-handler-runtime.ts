@@ -193,6 +193,47 @@ type RequestReadInterceptor = (key: PropertyKey, readOriginal: () => unknown) =>
 const requestReadInterceptors = new WeakMap<object, RequestReadInterceptor>();
 const interceptedRequestPrototypes = new WeakMap<object, object>();
 const interceptingPrototypes = new WeakSet<object>();
+// The cf descriptor a request had as a plain NextRequest, whose own cf moved
+// to the intercepting prototype's getter. Assigning cf follows it.
+const requestCfDescriptors = new WeakMap<object, PropertyDescriptor>();
+
+/**
+ * Assigns an intercepted property as it would be assigned on a plain request:
+ * through `base`, or for cf, as the request's own cf descriptor did.
+ */
+function setInterceptedProperty(
+  base: object,
+  key: PropertyKey,
+  value: unknown,
+  receiver: unknown,
+): boolean {
+  const cfDescriptor =
+    key === "cf" && typeof receiver === "object" && receiver !== null
+      ? requestCfDescriptors.get(receiver)
+      : undefined;
+  if (cfDescriptor === undefined) return Reflect.set(base, key, value, receiver);
+  const setCf = Reflect.get(cfDescriptor, "set") as ((value: unknown) => void) | undefined;
+  if (cfDescriptor.get !== undefined || setCf !== undefined) {
+    if (setCf === undefined) return false;
+    Reflect.apply(setCf, receiver, [value]);
+    return true;
+  }
+  if (!cfDescriptor.writable) return false;
+  const receiverObject = receiver as object;
+  if (
+    !Reflect.defineProperty(receiverObject, "cf", {
+      value,
+      writable: true,
+      enumerable: cfDescriptor.enumerable,
+      configurable: cfDescriptor.configurable,
+    })
+  ) {
+    return false;
+  }
+  // The request's own cf now holds the assigned value, as on a plain request.
+  requestCfDescriptors.delete(receiverObject);
+  return true;
+}
 
 /**
  * Returns a prototype between a request and `base` whose intercepted
@@ -208,8 +249,10 @@ function getInterceptingRequestPrototype(base: object): object {
 
   const prototype = Object.create(base) as object;
   for (const key of INTERCEPTED_REQUEST_KEYS) {
+    // A key `base` lacks still gets a getter (Node 22.0's Request has no
+    // bytes()), so each mode's policy applies to it, and to a polyfill
+    // installed later, which readOriginal reads.
     const descriptor = getResolvedPropertyDescriptor(base, key);
-    if (descriptor === undefined && key !== "cf") continue;
     Object.defineProperty(prototype, key, {
       configurable: true,
       enumerable: descriptor?.enumerable ?? false,
@@ -227,7 +270,7 @@ function getInterceptingRequestPrototype(base: object): object {
       // `base` redefining a getter-only property as writable later would
       // make the trap below throw. Assignments reach the trap, not this.
       set(this: object, value: unknown): void {
-        if (!Reflect.set(base, key, value, this)) {
+        if (!setInterceptedProperty(base, key, value, this)) {
           throw new TypeError(`Cannot assign to read only property '${String(key)}'`);
         }
       },
@@ -244,7 +287,7 @@ function getInterceptingRequestPrototype(base: object): object {
   // then throws, and `Reflect.set` returns false. Reads are not trapped.
   const settingPrototype = new Proxy(prototype, {
     set(_target, key, value, receiver) {
-      return Reflect.set(base, key, value, receiver);
+      return setInterceptedProperty(base, key, value, receiver);
     },
   });
   interceptedRequestPrototypes.set(base, settingPrototype);
@@ -572,6 +615,7 @@ export function createTrackedAppRouteRequest(
     isOwnRead: () => boolean,
     runOwn: <T>(read: () => T) => T,
     readCf: () => unknown,
+    plainCfDescriptor: PropertyDescriptor | undefined,
     readIntercepted: (
       key: PropertyKey,
       readOriginal: () => unknown,
@@ -630,6 +674,10 @@ export function createTrackedAppRouteRequest(
       return readIntercepted(key, readOriginal, bindOwn);
     });
     Object.setPrototypeOf(request, getInterceptingRequestPrototype(prototype));
+    // Assigning cf follows the descriptor the request had as a plain
+    // NextRequest, which the prototype's getter now stands in for.
+    const assignedCf = plainCfDescriptor ?? ownCf;
+    if (assignedCf !== undefined) requestCfDescriptors.set(request, assignedCf);
     return true;
   };
 
@@ -827,6 +875,7 @@ export function createTrackedAppRouteRequest(
         () => ownReadDepth > 0,
         runOwn,
         controlledCfGetter,
+        hasCfMetadata ? originalCfDescriptor : undefined,
         readIntercepted,
       )
     ) {
