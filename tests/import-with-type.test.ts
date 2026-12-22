@@ -82,12 +82,29 @@ const expectedForms = {
 
 // Not in the Next.js test: a client component, rendered in the SSR
 // environment and bundled for the browser.
+// Not in the Next.js test: a dependency whose own imports carry a type
+// attribute, aliased to a checked-in package and listed in
+// `optimizeDeps.include`, so dev pre-bundles it with Vite's optimizer.
+function dependencyConfig(root: string) {
+  return {
+    resolve: { alias: { "text-attr-dep": path.join(root, "deps/text-attr-dep/index.js") } },
+    optimizeDeps: { include: ["text-attr-dep"] },
+  };
+}
+
+const dependencySource = fs.readFileSync(
+  path.join(FIXTURE_DIR, "deps/text-attr-dep/run.js"),
+  "utf8",
+);
+
 async function expectClientPage(baseUrl: string): Promise<void> {
   const res = await fetch(`${baseUrl}/client`);
   const html = await res.text();
   expect(res.status, html.slice(0, 2000)).toBe(200);
   expect(html).toContain('<p id="client-text">hello world\n</p>');
   expect(html).toContain('<p id="client-bytes">this is some data\n</p>');
+  expect(html).toContain('<p id="dep-text">hello from a dependency\n</p>');
+  expect(html).toContain(`<p id="dep-source">${dependencySource.replaceAll('"', "&quot;")}</p>`);
 }
 
 function transformedCode(result: unknown): string | null {
@@ -115,6 +132,7 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
         cacheDir: testCacheDir(root),
         configFile: false,
         plugins: [vinext({ appDir: root })],
+        ...dependencyConfig(root),
         server: { host: "127.0.0.1", port: 0 },
         logLevel: "silent",
       });
@@ -235,6 +253,18 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       expect(some).toMatch(/throw new Error\(["']please dont execute me["']\)/);
     }, 60_000);
 
+    // Vite's optimizer bundles the dependency in its own Rolldown pipeline.
+    it("pre-bundles a dependency's imports with a type attribute for the browser", async () => {
+      const moduleCode = await (await fetch(`${baseUrl}/app/client/dep-view.tsx`)).text();
+      const depUrl = /from\s*"([^"]*\/deps\/text-attr-dep\.js[^"]*)"/.exec(moduleCode)?.[1];
+      expect(depUrl, moduleCode.slice(0, 2000)).toBeDefined();
+      const depRes = await fetch(new URL(depUrl!, baseUrl));
+      const depCode = await depRes.text();
+      expect(depRes.status, depCode.slice(0, 2000)).toBe(200);
+      expect(depCode).toContain(JSON.stringify("hello from a dependency\n"));
+      expect(depCode).toContain(JSON.stringify(dependencySource));
+    }, 60_000);
+
     it("serves type: text and type: bytes modules to the browser", async () => {
       const moduleRes = await fetch(`${baseUrl}/app/client/text-view.tsx`);
       const moduleCode = await moduleRes.text();
@@ -269,6 +299,7 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
           cacheDir: testCacheDir(root),
           configFile: false,
           plugins: [vinext({ appDir: root })],
+          ...dependencyConfig(root),
           logLevel: "silent",
         });
         await builder.buildApp();

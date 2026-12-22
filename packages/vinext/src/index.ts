@@ -2442,6 +2442,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // Synthetic `require`-condition ids, shared so the plugins below take a
   // synthetic module's identity and format from the file it loads.
   const conditionalRequireTargets = createConditionalRequireTargets();
+  const isImportTypeBytesEnabled = () => nextConfig?.turbopackImportTypeBytes ?? false;
+  const importTypeAttributesOptimizeDepsPlugin = createImportTypeAttributesPlugin(
+    isImportTypeBytesEnabled,
+    { optimizeDeps: true },
+  );
   const importMetaUrlCapability = createImportMetaUrlPlugin({
     getRoot: () => root,
     conditionalRequireTargetFile: conditionalRequireTargets.targetFile,
@@ -3589,7 +3594,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // `with { type: "text" | "bytes" }` imports read the file instead of
     // loading it by its extension. Runs before every other source transform,
     // as Turbopack's attribute rules come before its other module rules.
-    createImportTypeAttributesPlugin(() => nextConfig?.turbopackImportTypeBytes ?? false),
+    createImportTypeAttributesPlugin(isImportTypeBytesEnabled),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
@@ -5830,6 +5835,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             shimOptimizeDepsExclude,
           );
         }
+
+        // optimizeDeps runs its own Rolldown pipeline, outside Vite's plugin
+        // container, so a dependency's `with { type: "text" | "bytes" }`
+        // imports need the attribute plugin there too, in every environment,
+        // client included.
+        config.optimizeDeps ??= {};
+        config.optimizeDeps.rolldownOptions ??= {};
+        const optimizerPlugins = config.optimizeDeps.rolldownOptions.plugins;
+        config.optimizeDeps.rolldownOptions.plugins = [
+          importTypeAttributesOptimizeDepsPlugin,
+          ...(Array.isArray(optimizerPlugins)
+            ? optimizerPlugins
+            : optimizerPlugins
+              ? [optimizerPlugins]
+              : []),
+        ];
 
         if (!isClientConsumer) {
           // optimizeDeps runs its own Rolldown pipeline, outside Vite's plugin

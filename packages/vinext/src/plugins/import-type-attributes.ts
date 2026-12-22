@@ -76,7 +76,17 @@ const BASE64_INVALID = -2;
  * imported with different attributes yields distinct modules, and `load`
  * reads the file.
  */
-export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean): Plugin {
+export function createImportTypeAttributesPlugin(
+  isBytesEnabled: () => boolean,
+  options: { optimizeDeps?: boolean } = {},
+): Plugin {
+  // Vite's dependency optimizer bundles dependencies in a Rolldown pipeline of
+  // its own, which runs no Vite plugins and has no Vite environment on the hook
+  // context. The same hooks run there as a separate instance: what it loads is
+  // bundled into the optimized dependency, never served by id.
+  const optimizeDeps = options.optimizeDeps === true;
+  const environmentOf = (context: { environment: { name: string } }): string =>
+    optimizeDeps ? "optimizeDeps" : context.environment.name;
   // The marker holds a key of this plugin instance's own, so only specifiers
   // its transform wrote are read as files: a source or a dev server URL with a
   // marker-like query (`/@fs/etc/hostname?vinext-import-type=text`) stays an
@@ -103,8 +113,10 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
   };
 
   return {
-    name: "vinext:import-type-attributes",
-    enforce: "pre",
+    name: optimizeDeps
+      ? "vinext:import-type-attributes:optimize-deps"
+      : "vinext:import-type-attributes",
+    ...(optimizeDeps ? {} : { enforce: "pre" as const }),
 
     transform: {
       filter: { id: [SCRIPT_MODULE_ID_RE, EXTENSIONLESS_MODULE_ID_RE], code: IMPORT_TYPE_PRESCAN },
@@ -191,7 +203,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
             );
           }
           const hash = createHash("sha256").update(uri).digest("base64url").slice(0, 16);
-          return virtualId(this.environment.name, `data:${hash}`, { kind: "data", uri }, type);
+          return virtualId(environmentOf(this), `data:${hash}`, { kind: "data", uri }, type);
         }
 
         // Turbopack resolves these requests without extensions
@@ -212,7 +224,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           }
           const canonical = canonicalizeFilePath(filePath);
           return virtualId(
-            this.environment.name,
+            environmentOf(this),
             fileLabel(canonical, suffix),
             { kind: "file", path: canonical },
             type,
@@ -229,7 +241,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           );
         }
         return virtualId(
-          this.environment.name,
+          environmentOf(this),
           fileLabel(filePath, suffix),
           { kind: "file", path: filePath },
           type,
@@ -240,7 +252,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
     load: {
       filter: { id: VIRTUAL_ID_RE },
       handler(id) {
-        const source = virtualModules.get(virtualModuleKey(this.environment.name, id));
+        const source = virtualModules.get(virtualModuleKey(environmentOf(this), id));
         if (!source) {
           return this.error(
             `[vinext] Unknown module "${id}": modules imported with a type attribute are only loaded for imports in the app's code.`,
