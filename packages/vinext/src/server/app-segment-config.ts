@@ -19,6 +19,12 @@ type EffectiveAppPageSegmentConfig = {
   dynamicParamsConfig?: boolean;
   dynamicStaleTimeSeconds?: number;
   fetchCache?: FetchCacheMode;
+  /**
+   * Whether Next.js' build prerender bails out of the page on its segment
+   * config, before any component renders (see
+   * {@link bailsOutOfPrerenderOnSegmentConfig}).
+   */
+  prerenderDynamicBailout?: true;
   revalidateSeconds: number | null;
   runtime?: "edge" | "experimental-edge" | "nodejs";
 };
@@ -200,6 +206,36 @@ function describeFetchCacheConflict(value: FetchCacheMode): string {
 }
 
 /**
+ * Whether a segment's `revalidate = 0` makes Next.js' build prerender bail out
+ * of the page. Its createComponentTree visits the segments from the root, and
+ * throws DynamicServerError for `revalidate: 0` unless a segment visited so
+ * far, or the same one, set `dynamic = "force-static"` (a later `"auto"`
+ * clears it), so an ancestor's `revalidate = 0` wins over a descendant's
+ * `force-static`. `dynamic = "force-dynamic"` throws wherever it is, which
+ * the resolved dynamic config already keeps (resolveAppPageDynamicConfig).
+ * Parallel slots' segments are visited after the primary chain, as elsewhere
+ * in this file.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+ */
+function bailsOutOfPrerenderOnSegmentConfig(
+  segments: readonly (AppRouteSegmentConfigModule | null | undefined)[],
+): boolean {
+  let forceStatic = false;
+  for (const segment of segments) {
+    if (!segment) continue;
+    if (
+      isRouteSegmentDynamic(segment.dynamic) &&
+      segment.dynamic !== "error" &&
+      segment.dynamic !== "force-dynamic"
+    ) {
+      forceStatic = segment.dynamic === "force-static";
+    }
+    if (segment.revalidate === 0 && !forceStatic) return true;
+  }
+  return false;
+}
+
+/**
  * Resolve the route segment config that applies to an App page route.
  *
  * Next.js collects config from every segment in the loader tree and reduces it
@@ -332,6 +368,12 @@ export function resolveAppPageSegmentConfig(
 
   if (config.dynamicConfig === "force-dynamic") {
     config.revalidateSeconds = 0;
+  }
+  if (
+    config.dynamicConfig === "force-dynamic" ||
+    bailsOutOfPrerenderOnSegmentConfig([...segments, ...parallelSegments])
+  ) {
+    config.prerenderDynamicBailout = true;
   }
 
   // Static-only dynamic modes supply fetchCache defaults unless a segment does.

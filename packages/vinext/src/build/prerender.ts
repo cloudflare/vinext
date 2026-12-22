@@ -17,6 +17,7 @@
  */
 
 import path from "pathslash";
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import os from "node:os";
 import type { Route } from "../routing/pages-router.js";
@@ -1668,7 +1669,11 @@ export async function prerenderApp({
       // document load. Mirrors the pages-prerender `renderPage` helper above.
       // See: https://github.com/cloudflare/vinext/issues/1530
       const parsed = new URL(req.url);
-      const port = renderPorts[renderRoundRobin++ % renderPorts.length];
+      // A route's requests and retries stay on one render server
+      // (retryAfterTimeouts), as Next.js retries a page in its export worker.
+      const pin = pinnedRenderPort.getStore();
+      const port = pin?.port ?? renderPorts[renderRoundRobin++ % renderPorts.length];
+      if (pin) pin.port = port;
       const url = `http://127.0.0.1:${port}${parsed.pathname}${parsed.search}`;
       return fetch(url, {
         method: req.method,
@@ -2693,6 +2698,13 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
  */
 const AFTER_TIMEOUT_MAX_ATTEMPTS = 3;
 
+/**
+ * The render server a route's requests go to, once its first request picked
+ * one: retryAfterTimeouts keeps a route's attempts on one server, as Next.js
+ * retries a page in the export worker that timed out on it.
+ */
+const pinnedRenderPort = new AsyncLocalStorage<{ port?: number }>();
+
 /** Route results of an attempt whose after() work timed out, with the timeout in seconds. */
 const afterTimeoutSeconds = new WeakMap<PrerenderRouteResult, number>();
 
@@ -2716,8 +2728,16 @@ function afterErrorResult(route: string, error: string, headers: Headers): Prere
  * Runs `attempt` again while its after() work times out, up to
  * AFTER_TIMEOUT_MAX_ATTEMPTS in all, with Next.js' messages and backoff
  * (export/worker.ts exportPageWithRetry). The last attempt's value is kept.
+ * Every attempt's requests go to the render server the first one used.
  */
-async function retryAfterTimeouts<T>(
+function retryAfterTimeouts<T>(
+  page: string,
+  attempt: () => Promise<{ value: T; timeoutSeconds: number | null }>,
+): Promise<T> {
+  return pinnedRenderPort.run({}, () => retryAfterTimeoutsOnPinnedServer(page, attempt));
+}
+
+async function retryAfterTimeoutsOnPinnedServer<T>(
   page: string,
   attempt: () => Promise<{ value: T; timeoutSeconds: number | null }>,
 ): Promise<T> {

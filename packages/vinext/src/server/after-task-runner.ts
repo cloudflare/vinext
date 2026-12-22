@@ -77,6 +77,12 @@ export async function executeAfterWithin(
   timeoutSeconds: number,
   page: string,
 ): Promise<void> {
+  // Like Next.js, no time limit with a debugger attached (also
+  // `--inspect-brk`): a paused callback could take any time.
+  if (typeof process !== "undefined" && process.env.NODE_OPTIONS?.includes("--inspect")) {
+    await runner.executeAfter();
+    return;
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {

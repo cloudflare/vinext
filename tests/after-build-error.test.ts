@@ -168,9 +168,12 @@ describe("after() errors at build time fail the build", () => {
   // Next.js' createComponentTree throws DynamicServerError for these configs
   // during the build's prerender, before any component renders or
   // executeAfter() runs (server/app-render/create-component-tree.tsx).
+  // A layout's `revalidate = 0` wins over its page's `force-static`, as the
+  // layout is visited first.
   for (const route of [
     "/force-dynamic-page-throws-in-after/:id",
     "/revalidate-zero-layout/page-throws-in-after",
+    "/revalidate-zero-layout/force-static-page-throws-in-after",
   ]) {
     it(`leaves ${route}, dynamic by its segment config, dynamic without running its after() work`, () => {
       expect(result.routes.find((r) => r.route === route)).toMatchObject({
@@ -179,6 +182,15 @@ describe("after() errors at build time fail the build", () => {
       });
     });
   }
+
+  it("leaves an edge-runtime page dynamic without running its after() work", () => {
+    // Next.js' build marks an edge-runtime page neither static nor SSG
+    // (build/index.ts), so it is never exported.
+    expect(result.routes.find((r) => r.route === "/edge-page-throws-in-after")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
 
   it("leaves a dynamic page whose after() work never settles dynamic, without waiting for it", () => {
     // beforeAll would time out if the build waited for this page's after() work.

@@ -1754,6 +1754,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       dynamicConfig: __segmentConfig.dynamicConfig,
       dynamicStaleTimeSeconds: __segmentConfig.dynamicStaleTimeSeconds,
       dynamicParamsConfig: __segmentConfig.dynamicParamsConfig,
+      prerenderDynamicBailout: __segmentConfig.prerenderDynamicBailout === true,
       fetchCache: __segmentConfig.fetchCache ?? null,
       isEdgeRuntime: __isEdgeRuntime(__segmentConfig.runtime),
       isStaticGenerationEdgeRuntime: __staticGeneration.isStaticGenerationEdgeRuntime,
