@@ -84,14 +84,15 @@ function pageRenderCases(getBaseUrl: () => string): void {
     expect(entry).toEqual(expected);
   });
 
+  // The interception sits under an escaped `%5Ffeed` folder, served at /_feed.
   it("names an interception as its own page", async () => {
-    const res = await fetchRsc(getBaseUrl(), "/feed/photos/1", {
-      headers: { "X-Vinext-Interception-Context": "/feed" },
+    const res = await fetchRsc(getBaseUrl(), "/_feed/photos/1", {
+      headers: { "X-Vinext-Interception-Context": "/_feed" },
     });
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("photo-modal");
 
-    const route = "/feed/(.)photos/[id]";
+    const route = "/_feed/(.)photos/[id]";
     const entry = await waitForResults(getBaseUrl(), route, CALLBACK_APIS.length * 2);
     const expected: Record<string, unknown> = {};
     for (const api of CALLBACK_APIS) {
