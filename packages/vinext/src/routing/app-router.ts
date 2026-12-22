@@ -16,12 +16,14 @@
 import { createValidFileMatcher, type ValidFileMatcher } from "./file-matcher.js";
 import { createRouteTrieCache, matchRouteWithTrie } from "./route-matching.js";
 import {
-  buildAppRouteGraph,
   convertSegmentsToRouteParts,
+  finishAppRouteGraph,
+  scanAppRouteGraph,
   type AppRoute,
   type AppRouteGraphOptions,
   type AppRouteGraphRoute,
-  type RouteManifest,
+  type AppRouteScan,
+  type BuiltAppRouteGraph,
 } from "./app-route-graph.js";
 export type { AppRoute } from "./app-route-graph.js";
 export {
@@ -30,24 +32,27 @@ export {
   convertSegmentsToRouteParts,
 } from "./app-route-graph.js";
 
-type AppRouteGraph = {
-  routes: AppRouteGraphRoute[];
-  routeManifest: RouteManifest;
+type AppRouteGraph = BuiltAppRouteGraph;
+
+/**
+ * The cached scan of one app/ directory, and the graphs built from it. Strict
+ * and loose route matching share the scan (the plugin serves the strict graph
+ * while typegen reads the loose one), so neither evicts the other and app/ is
+ * scanned once per change.
+ */
+type AppRouteCacheEntry = {
+  appDir: string;
+  pageExtensionsKey: string;
+  scan: Promise<AppRouteScan>;
+  graphs: Map<boolean, Promise<AppRouteGraph>>;
 };
 
-// Cache for app routes
-let cachedGraph: AppRouteGraph | null = null;
-let cachedAppDir: string | null = null;
-let cachedPageExtensionsKey: string | null = null;
-let cachedStrictRouteMatching: boolean | null = null;
+let cachedEntry: AppRouteCacheEntry | null = null;
 let cacheGeneration = 0;
 
 export function invalidateAppRouteCache(): void {
   cacheGeneration++;
-  cachedGraph = null;
-  cachedAppDir = null;
-  cachedPageExtensionsKey = null;
-  cachedStrictRouteMatching = null;
+  cachedEntry = null;
 }
 
 /**
@@ -67,27 +72,37 @@ export async function appRouteGraph(
   const pageExtensionsKey = JSON.stringify(matcher.extensions);
   const strictRouteMatching = options.strictRouteMatching ?? true;
   while (true) {
-    if (
-      cachedGraph &&
-      cachedAppDir === appDir &&
-      cachedPageExtensionsKey === pageExtensionsKey &&
-      cachedStrictRouteMatching === strictRouteMatching
-    ) {
-      return cachedGraph;
+    const scanGeneration = cacheGeneration;
+    let entry = cachedEntry;
+    if (!entry || entry.appDir !== appDir || entry.pageExtensionsKey !== pageExtensionsKey) {
+      entry = {
+        appDir,
+        pageExtensionsKey,
+        scan: scanAppRouteGraph(appDir, matcher),
+        graphs: new Map(),
+      };
+      cachedEntry = entry;
+    }
+    let pending = entry.graphs.get(strictRouteMatching);
+    if (!pending) {
+      pending = entry.scan.then((scan) => finishAppRouteGraph(scan, { strictRouteMatching }));
+      entry.graphs.set(strictRouteMatching, pending);
     }
 
-    const scanGeneration = cacheGeneration;
-    const graph = await buildAppRouteGraph(appDir, matcher, { strictRouteMatching });
+    let graph: AppRouteGraph;
+    try {
+      graph = await pending;
+    } catch (error) {
+      // Don't cache a failed scan: the next call scans again.
+      if (cachedEntry === entry) cachedEntry = null;
+      if (scanGeneration !== cacheGeneration) continue;
+      throw error;
+    }
     // A watcher may invalidate while the async filesystem scan is still in
-    // flight. Retry instead of returning or caching that obsolete snapshot.
-    // Watcher invalidations arrive in finite bursts, so intentionally wait for
-    // a quiescent scan rather than bounding retries and publishing stale routes.
+    // flight. Retry instead of returning that obsolete snapshot. Watcher
+    // invalidations arrive in finite bursts, so intentionally wait for a
+    // quiescent scan rather than bounding retries and publishing stale routes.
     if (scanGeneration !== cacheGeneration) continue;
-
-    cachedGraph = graph;
-    cachedAppDir = appDir;
-    cachedPageExtensionsKey = pageExtensionsKey;
-    cachedStrictRouteMatching = strictRouteMatching;
     return graph;
   }
 }

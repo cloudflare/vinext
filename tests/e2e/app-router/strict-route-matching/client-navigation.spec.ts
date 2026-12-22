@@ -5,6 +5,11 @@
  * Ported from Next.js:
  * test/e2e/app-dir/parallel-routes-pruned-matchers
  * https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers
+ *
+ * The cases marked "not in the upstream test" are apps `next build` rejects
+ * (UnmatchedAppPagesError, IncompatibleParallelRouteSlotsError). `next dev`,
+ * like this dev server, logs those errors and still omits the matchers; the
+ * errors are tested in tests/app-strict-route-matching.test.ts.
  */
 import { expect, test, type Page } from "@playwright/test";
 import { isAppRouterRscRequestForPath, waitForAppRouterHydration } from "../../helpers";
@@ -15,12 +20,13 @@ const BASE_URL = "http://localhost:4239";
 const prunedRoutes: Array<[pathname: string, layoutId: string]> = [
   ["/named-catchall/anything", "named-catchall-layout"],
   ["/split-matcher/anything", "split-matcher-layout"],
-  // Not in the upstream test: Next.js canary fails the build for this route
-  // ("Parallel route slots cannot render the same URLs"); vinext prunes both
-  // matchers instead.
+  // Not in the upstream test: specific/page and @slot/[id]/page are separate
+  // matchers, each missing its other slot ("Parallel route slots cannot render
+  // the same URLs"). Dev omits both.
   ["/literal-dynamic/specific", "literal-dynamic-layout"],
   // Not in the upstream test: a deeper default, or a page in an interception
-  // folder, gives the layout a children slot with nothing for these URLs.
+  // folder, gives the layout a children slot with nothing for these URLs, so
+  // the @slot catch-all is in no complete route. Dev omits its matcher.
   ["/deep-default/anything", "deep-default-layout"],
   ["/intercepted-children/anything", "intercepted-children-layout"],
 ];
@@ -99,7 +105,8 @@ test.describe("strict route matching client navigation", () => {
   // Ported from Next.js normalize-catchall-routes.test.ts ("prunes every
   // incomplete matcher inside an interception subtree"): @modal/(.)photo's
   // pages each miss the other slot below the marker, so the navigation isn't
-  // intercepted and renders the photo page.
+  // intercepted and renders the photo page. Not in the upstream e2e test:
+  // both pages are then in no complete route, which fails `next build`.
   test("doesn't intercept a client navigation with an incomplete interception matcher", async ({
     page,
   }) => {

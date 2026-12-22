@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
 
 /**
- * Shaped like literal-dynamic: strict matching prunes both matchers, and only
- * loose matching keeps specific/page, whose segment config is invalid.
+ * Shaped like literal-dynamic: strict matching prunes both matchers (and
+ * `next build` fails), and only loose matching keeps specific/page, whose
+ * segment config is invalid.
  */
 export default function LooseSegmentConfigLayout({
   children,
