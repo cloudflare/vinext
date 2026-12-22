@@ -64,9 +64,15 @@ const IGNORE_COMMENT_RE = /\/\*\s*(?:webpack|turbopack)Ignore\s*:\s*true\s*\*\//
 
 /**
  * Every `new URL("<string>", import.meta.url)` that calls the global `URL`,
- * except one a magic comment before its first argument opts out of bundling:
- * webpack's URLParserPlugin and Turbopack (`visit_new_expr` in
- * turbopack-ecmascript's analyzer/imports.rs) leave it as written.
+ * except one a magic comment before its first argument opts out of bundling.
+ * This is Turbopack's rule (`visit_new_expr` and `parse_directives` in
+ * turbopack-ecmascript's analyzer/imports.rs): only the first argument's
+ * leading comments count, and only a comment that is exactly
+ * `webpackIgnore: true` or `turbopackIgnore: true`. webpack's URLParserPlugin
+ * reads the options of every comment in the whole expression, so it also
+ * leaves `new URL("./a", /* webpackIgnore: true *\/ import.meta.url)` or a
+ * comment with several options as written; where the two bundlers disagree,
+ * vinext follows Turbopack, which bundles those forms.
  */
 function findAssetUrlExpressions(program: ESTree.Program, code: string): AssetUrlExpression[] {
   const expressions: AssetUrlExpression[] = [];

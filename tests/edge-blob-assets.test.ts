@@ -176,6 +176,12 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expectNodeProtocol(await res.text(), "/api/edge?handler=ignored");
   });
 
+  it("bundles a URL whose comments Turbopack doesn't read as an opt-out", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=not-ignored`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("blob: blob:");
+  });
+
   it("keeps the file: URL in a Node.js page's files that edge entries share", async () => {
     // The root not-found, which is also the edge `/_not-found` entry, rendered
     // by a Node.js page's `notFound()`.

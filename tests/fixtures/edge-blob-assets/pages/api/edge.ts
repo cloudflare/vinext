@@ -32,8 +32,8 @@ const handlers = new Map<string, () => Promise<Response>>([
     },
   ],
   [
-    // Opted out of bundling, as webpack and Turbopack read the comment: the
-    // URL stays as written.
+    // Opted out of bundling by a comment before the first argument, which
+    // webpack and Turbopack both read: the URL stays as written.
     "ignored",
     async () => {
       let protocol = "unresolved";
@@ -42,6 +42,23 @@ const handlers = new Map<string, () => Promise<Response>>([
           .protocol;
       } catch {}
       return new Response(protocol);
+    },
+  ],
+  [
+    // Comments Turbopack doesn't read as an opt-out (it only reads the first
+    // argument's leading comments, each exactly `<name>Ignore: <bool>`), so it
+    // bundles both, though webpack would leave them as written.
+    "not-ignored",
+    async () => {
+      const afterFirst = new URL(
+        "../../src/text-file.txt",
+        /* webpackIgnore: true */ import.meta.url,
+      );
+      const severalOptions = new URL(
+        /* webpackIgnore: true, webpackPrefetch: true */ "../../src/text-file.txt",
+        import.meta.url,
+      );
+      return new Response(`${afterFirst.protocol} ${severalOptions.protocol}`);
     },
   ],
 ]);
