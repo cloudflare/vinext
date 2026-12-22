@@ -1641,6 +1641,9 @@ describe("Pages Router integration", () => {
     const res = await fetch(`${baseUrl}/_next/data/test-build-id/500.json`);
     expect(res.status).toBe(500);
     expect(res.headers.get("content-type")).toContain("text/html");
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct /500 request its status.
+    expect(res.headers.get("x-nextjs-matched-path")).toBe("/500");
     expect(await res.text()).toContain("custom pages/500");
   });
 
@@ -2113,6 +2116,7 @@ export default function About({ source }) { return <h1>{source}</h1>; }
       response.text(),
     );
     expect(hydrationProxy).toContain("dev-error-overlay");
+    expect(hydrationProxy).toContain("overlay.interceptPagesDevConsoleErrors()");
     expect(hydrationProxy).toContain("overlay.installDevErrorOverlay()");
     expect(hydrationProxy).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
     expect(hydrationProxy).toContain("overlay.reportInitialDevServerErrors()");
@@ -3856,6 +3860,83 @@ export const config = { matcher: "${matcher}" };
       expect(res.headers.get("content-type")).toContain("application/json");
       const json = (await res.json()) as { pageProps: { message: string } };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
+    });
+
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${baseUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Node sends a body with 205, and fetch hides it, so read it raw. The
+      // dev data response drops it, as the production fetch response does,
+      // with the framing headers getServerSideProps set: a Content-Length
+      // left behind makes the client wait for bytes that never arrive. Node
+      // frames the empty body itself, with a zero-length chunk.
+      const getRaw = (query: string) =>
+        new Promise<{ status: number; body: string; length?: string; encoding?: string }>(
+          (resolve, reject) => {
+            const req = httpGet(
+              `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?${query}`,
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.on("end", () =>
+                  resolve({
+                    status: res.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString(),
+                    length: res.headers["content-length"],
+                    encoding: res.headers["content-encoding"],
+                  }),
+                );
+                res.on("error", reject);
+              },
+            ).on("error", reject);
+            req.setTimeout(5000, () => req.destroy(new Error(`timed out: ${query}`)));
+          },
+        );
+      const bodyless = { status: 205, body: "", length: undefined, encoding: undefined };
+      await expect(getRaw("status=205")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1&redirect=1")).resolves.toEqual(bodyless);
     });
 
     it("returns { pageProps } JSON for a getStaticProps page", async () => {
@@ -8412,6 +8493,86 @@ describe("Production server middleware (Pages Router)", () => {
     expect(followed.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
   });
 
+  // The Pages Router counterpart of Next.js' test/e2e/og-api/index.test.ts
+  // ("should work in app route in node runtime after image optimization"):
+  // Next.js runs a local source through its own request handler
+  // (fetchInternalImage), so an API route's body is optimized like a file.
+  it("serves a /_next/image source an API route sends, without the route's cookie", async () => {
+    const res = await fetch(`${prodUrl}/_next/image?url=%2Fapi%2Fpixel%2Fsource-1&w=640&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
+    expect(res.headers.get("set-cookie")).toBeNull();
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+
+  // Next.js answers the image's ETag with a 304 (sendEtagResponse), from the
+  // request headers after middleware's overrides, so a validator middleware
+  // removes yields a 200. fetch() adds `Cache-Control: no-cache` to a
+  // conditional request, so these go over raw HTTP like a browser's.
+  it("checks an API route /_next/image source's ETag against middleware's request headers", async () => {
+    const imageUrl = new URL(`${prodUrl}/_next/image?url=%2Fapi%2Fpixel%2Fetag&w=640&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toMatch(/^[\w-]+$/);
+    await first.arrayBuffer();
+
+    const revalidate = (headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        httpGet(imageUrl, { headers: { "If-None-Match": etag!, ...headers } }, (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode ?? 0));
+        }).on("error", reject);
+      });
+    expect(await revalidate({})).toBe(304);
+    expect(await revalidate({ "x-mw-drop-if-none-match": "1" })).toBe(200);
+  });
+
+  // Next.js' fetchInternalImage runs the source with the image request's
+  // method, and HEAD as GET.
+  it("runs an API route /_next/image source with the image request's method", async () => {
+    const imageUrl = `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fmethod&w=64&q=75`;
+    const post = await fetch(imageUrl, { method: "POST" });
+    expect(post.status).toBe(200);
+    expect(post.headers.get("content-type")).toBe("image/png");
+    await post.arrayBuffer();
+
+    for (const method of ["GET", "HEAD"]) {
+      const res = await fetch(imageUrl, { method });
+      expect(res.status, method).toBe(400);
+      await res.arrayBuffer();
+    }
+  });
+
+  // Next.js' fetchInternalImage reads any 2xx source, and refuses one with no
+  // body as an invalid internal response.
+  it("refuses an API route's empty success as an invalid internal /_next/image source", async () => {
+    for (const status of [200, 204, 205]) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source-empty%2F${status}&w=64&q=75`,
+      );
+      expect(res.status, String(status)).toBe(400);
+      expect(await res.text(), String(status)).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
+  });
+
+  it("refuses an API route's SVG and a page's HTML as a /_next/image source", async () => {
+    const svg = await fetch(
+      `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fsvg&w=64&q=75`,
+    );
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const html = await fetch(`${prodUrl}/_next/image?url=%2Fabout&w=64&q=75`);
+    expect(html.status).toBe(400);
+    expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
+    expect(await html.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   it("rejects res.appendHeader after the API route wrote its headers in production", async () => {
     const res = await fetch(`${prodUrl}/api/append-header-after-write`);
     expect(res.status).toBe(200);
@@ -9491,6 +9652,73 @@ describe("Production server middleware (Pages Router)", () => {
       expect(res.headers.get("content-type")).toContain("application/json");
       const json = (await res.json()) as { pageProps: { message: string } };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
+    });
+
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${prodUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Next.js serializes the props before it drops the payload, so props
+      // JSON can't serialize still fail the request with no body to send.
+      const unserializable = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204&bigint=1`,
+      );
+      expect(unserializable.status).toBe(500);
+    });
+
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct `/500` request its status, so its data URL
+    // (answered with the HTML document) keeps it, as in dev.
+    it("decides the matched path for the /500 and /404 data responses", async () => {
+      const page = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/500.json`);
+      expect(page.status).toBe(500);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("x-nextjs-matched-path")).toBe("/500");
+
+      // Next.js sets a direct `/404` request's status only when it is not a
+      // data request (base-server.ts), so the `/404` data URL keeps it, as in dev.
+      const notFoundPage = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/404.json`);
+      expect(notFoundPage.headers.get("x-nextjs-matched-path")).toBe("/404");
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {

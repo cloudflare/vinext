@@ -128,6 +128,16 @@ function resolveProjectViteCli(root: string): string {
 }
 
 async function proxyVite(command: ViteCommand): Promise<void> {
+  if (command === "build") {
+    // `next build` frames every build failure without an error code of its
+    // own with this line (packages/next/src/cli/next-build.ts), and vinext
+    // throws none of those codes. Registered before vinext's own preflight
+    // checks, which fail the build too. Vite's CLI logs its error and exits
+    // with code 1, so the line follows its output.
+    process.once("exit", (code) => {
+      if (code !== 0) console.error("\n> Build error occurred");
+    });
+  }
   console.warn(`[vinext] Tip: migrate from \`vinext ${command}\` to \`vite ${command}\`.`);
   rejectRetiredVinextFlags();
   const { root, configPath } = configPreflight(command);
@@ -284,20 +294,28 @@ async function typegen() {
     root,
     mode: "production",
   });
+  // Like `next typegen`, whose loadConfig call is silent, so the config isn't
+  // validated.
   const resolvedNextConfig = await resolveNextConfig(
-    await loadNextConfig(root, PHASE_PRODUCTION_BUILD),
+    await loadNextConfig(root, PHASE_PRODUCTION_BUILD, { silent: true }),
     root,
   );
   const result = await generateRouteTypes({
     root,
     pageExtensions: resolvedNextConfig.pageExtensions,
+    typedRoutes: resolvedNextConfig.typedRoutes,
+    redirects: resolvedNextConfig.unprocessedCustomRoutes.redirects,
+    rewrites: resolvedNextConfig.unprocessedCustomRoutes.rewrites,
   });
   const nextEnvMessage =
     result.nextEnvStatus === "unchanged"
       ? `${path.relative(root, result.nextEnvPath)} is up to date`
       : `${result.nextEnvStatus === "created" ? "Created" : "Updated"} ${path.relative(root, result.nextEnvPath)}`;
+  const linkTypesMessage = result.linkTypesPath
+    ? `\n  Generated typed links at ${path.relative(root, result.linkTypesPath)}`
+    : "";
   console.log(
-    `\n  Generated route types at ${path.relative(root, result.routeTypesPath)}\n  ${nextEnvMessage}\n`,
+    `\n  Generated route types at ${path.relative(root, result.routeTypesPath)}${linkTypesMessage}\n  ${nextEnvMessage}\n`,
   );
 }
 
@@ -437,7 +455,9 @@ function printHelp(cmd?: string) {
 
   Generates Next-compatible global route helpers for App Router projects:
   PageProps, LayoutProps, and RouteContext. Output is written to
-  .next/types/routes.d.ts under the target directory.
+  .next/types/routes.d.ts under the target directory. With typedRoutes
+  in next.config, typed links for next/link, next/navigation and
+  next/form are also written to .next/types/link.d.ts.
 
   Options:
     -h, --help    Show this help

@@ -402,6 +402,26 @@ describe("useSearchParams() in production cache-candidate renders", () => {
       }
     });
 
+    // Next.js renders the slot's not-found file with the page even when the
+    // slot renders, and its headers() read fails the static generation (as
+    // `next build` 16.2.7 does on this route, with webpack and Turbopack), so
+    // the page is never stored. The response has already streamed by then.
+    it('never stores a `dynamic = "error"` route whose unused slot not-found file reads headers()', async () => {
+      const pathname = "/missing/unused-slot-not-found-headers";
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const first = await get(pathname);
+        expect(first.status).toBe(200);
+        expect(first.body).toContain('data-testid="team"');
+        await expectNoStoredEntries(new Set([pathname]));
+        const later = await get(pathname);
+        expect(later.cache).not.toBe("HIT");
+        await expectNoStoredEntries(new Set([pathname]));
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
     // A stale regeneration of such a route fails the same way, so it stores
     // no 404 and the stale page stays.
     it("keeps the stale page when a regeneration's caught slot's not-found file reads headers()", async () => {

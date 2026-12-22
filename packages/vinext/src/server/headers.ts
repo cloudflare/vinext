@@ -117,6 +117,14 @@ export const VINEXT_SPECIAL_ERROR_STATUS_HEADER = "x-vinext-special-error-status
  */
 export const VINEXT_ROUTE_MISS_HEADER = "x-vinext-route-miss";
 
+/**
+ * Marks a Route Handler response that bypassed the shared cache (a rewrite or
+ * another spelling of its path) but keeps the Cache-Control its handler set.
+ * The request stage strips it, and reasserts the never-cache policy on every
+ * bypassed Route Handler response without it.
+ */
+export const VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER = "x-vinext-route-handler-cache-policy";
+
 /** URL-encoded rendered path and search after middleware/config rewrites. */
 export const VINEXT_RENDERED_PATH_AND_SEARCH_HEADER = "X-Vinext-Rendered-Path-And-Search";
 
@@ -127,6 +135,13 @@ export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life
 export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
 
 /**
+ * Prerender-only App marker naming the route that answered past a
+ * `dynamicParams = false` route that rejected the path. The build seeds the
+ * render under that route's own cache entry, as runtime stores it.
+ */
+export const VINEXT_PRERENDER_RESUMED_ROUTE_HEADER = "x-vinext-prerender-resumed-route";
+
+/**
  * Pages page handler → request pipeline marker naming the `fallback: false`
  * route pattern that rejected the path. The pipeline strips it and resumes
  * routing past that route, as Next.js does on `NoFallbackError`.
@@ -135,6 +150,13 @@ export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 
 /** Marks a local prerender-server 500 that originated from a thrown render error. */
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
+
+/**
+ * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a
+ * data-method usage error (`getStaticPaths` without `getStaticProps`, ...),
+ * which fails the build.
+ */
+export const VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR = "pages-data-methods";
 
 /**
  * Set by the prerender step on its request for the 404 page, which is a route
@@ -332,6 +354,7 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
