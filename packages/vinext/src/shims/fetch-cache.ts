@@ -1421,7 +1421,10 @@ function refreshStaleFetchInForeground(
       return fetchFresh();
     })
     .then((origin) => {
-      const [response, copy] = cloneDedupeResponse(origin);
+      // Like Next.js's cloneResponse, a response without a body is shared as
+      // is: there is no stream to disturb, and the reader keeps the origin's
+      // own metadata (such as `type`).
+      const [response, copy] = origin.body ? cloneDedupeResponse(origin) : [origin, origin];
       return { response, copy };
     });
   const buffered = fresh

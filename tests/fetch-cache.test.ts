@@ -1489,7 +1489,12 @@ describe("fetch cache shim", () => {
   });
 
   it("keeps a null body on a foreground-refreshed HEAD response", async () => {
-    fetchMock.mockImplementation(async () => new Response(null, { status: 200 }));
+    // A network response's type, which a reconstructed Response loses.
+    fetchMock.mockImplementation(async () => {
+      const response = new Response(null, { status: 200 });
+      Object.defineProperty(response, "type", { value: "basic" });
+      return response;
+    });
     await fetch("https://api.example.com/foreground-head", {
       method: "HEAD",
       next: { revalidate: 1 },
@@ -1509,6 +1514,7 @@ describe("fetch cache shim", () => {
       });
       expect(response.status).toBe(200);
       expect(response.body).toBeNull();
+      expect(response.type).toBe("basic");
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
