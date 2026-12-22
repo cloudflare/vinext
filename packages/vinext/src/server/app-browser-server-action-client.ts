@@ -63,6 +63,11 @@ export type ClientServerActionDeps = {
     renderedPathAndSearch: string | null,
   ): Promise<unknown>;
   navigationPlanner: typeof import("./navigation-planner.js").navigationPlanner;
+  /**
+   * The action's router state is known though its caller may not have settled
+   * yet (a thrown value still streaming): the action queue may move on.
+   */
+  onRouterStateReady?(): void;
   performHardNavigation(url: string, historyMode?: "assign" | "replace"): void;
   renderRedirectPayload(
     elements: AppElements,
@@ -321,6 +326,8 @@ export async function invokeClientServerAction(
         renderedPathAndSearch,
       );
     }
+    // No tree to commit: the router state stays as it is.
+    deps.onRouterStateReady?.();
     return readServerActionReturnValue(result, fetchResponse.status);
   }
 

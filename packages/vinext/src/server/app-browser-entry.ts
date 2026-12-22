@@ -120,6 +120,7 @@ import {
 import {
   createServerActionQueue,
   type ServerActionQueue,
+  type ServerActionQueueControl,
 } from "./app-browser-server-action-queue.js";
 import {
   createInterceptionSourceRefreshMerge,
@@ -432,12 +433,11 @@ const serverActionQueue: ServerActionQueue = hasServerActions
       },
     })
   : {
-      hasActionInFlight: () => false,
-      hasPendingNavigation: () => false,
+      discardInFlight() {},
       markNavigationDispatched() {},
       markNavigationSettled() {},
       markNavigationStart() {},
-      run: (start) => start(() => {}),
+      run: (start) => start({ hold() {}, release() {}, isDiscarded: () => false }),
       scheduleRefresh() {},
     };
 const serverActionSupplementalRefreshCoordinator = createSupplementalRefreshCoordinator();
@@ -868,7 +868,7 @@ async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
   await Promise.allSettled(learning);
 }
 
-function createActionInitiationSnapshot() {
+function createActionInitiationSnapshot(queue: ServerActionQueueControl) {
   // A state a navigation or an earlier action dispatched, which React may not
   // have committed yet, is what the action runs against, as Next.js' action
   // queue state.
@@ -879,6 +879,7 @@ function createActionInitiationSnapshot() {
       navigationId: browserNavigationController.getActiveNavigationId(),
       routerState: initiation.state,
     }),
+    queue,
     uncommitted: initiation.uncommitted,
   };
 }
@@ -954,6 +955,7 @@ type RenderNavigationPayloadOptions = {
   navId: number;
   onCommittedState?: (state: AppRouterState) => void;
   onVisibleCommitDispatched?: () => void;
+  isDiscarded?: () => boolean;
   operationLane?: OperationLane;
   params: Record<string, string | string[]>;
   payload: Promise<AppElements> | AppElements;
@@ -986,6 +988,7 @@ async function renderNavigationPayload(
     nextElements: options.payload,
     onCommittedState: options.onCommittedState,
     onVisibleCommitDispatched: options.onVisibleCommitDispatched,
+    isDiscarded: options.isDiscarded,
     operationLane: options.operationLane ?? "navigation",
     params: options.params,
     payloadOrigin: options.payloadOrigin,
@@ -1023,9 +1026,11 @@ async function commitSameUrlNavigatePayload(
     // the commit below, which discards it.
     if (
       !routeManifestLoaded &&
-      browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)
+      browserNavigationController.isCurrentNavigation(actionInitiation.navigationId) &&
+      !actionInitiation.queue.isDiscarded()
     ) {
       browserNavigationController.performHardNavigation(actionInitiation.href);
+      actionInitiation.queue.release();
       return resolveServerActionReturnValue(returnValue);
     }
   }
@@ -1128,9 +1133,11 @@ async function commitSameUrlNavigatePayload(
       returnValue,
       actionInitiation.routerState,
       {
+        isDiscarded: actionInitiation.queue.isDiscarded,
         onDiscardedRevalidation() {
           serverActionQueue.scheduleRefresh();
         },
+        onRouterStateReady: actionInitiation.queue.release,
         revalidation,
         startedNavigationId: actionInitiation.navigationId,
         targetHref: actionInitiation.href,
@@ -2052,15 +2059,12 @@ function applyRuntimeRscBootstrap(rsc: NavigationRuntimeRscBootstrap): void {
 /**
  * A URL-only navigation (a hash change, a raw history.pushState/replaceState,
  * a same-route traversal) discards the Server Action in flight, as Next.js'
- * ACTION_NAVIGATE / ACTION_RESTORE do: its result is no longer applied. A
- * pending navigation already discarded it, and must keep its own id.
+ * ACTION_NAVIGATE / ACTION_RESTORE do: its result is no longer applied. It
+ * leaves the navigation id alone, so a navigation whose state was dispatched
+ * but not committed keeps its own history write.
  */
 function preemptServerActionInFlight(): void {
-  if (!serverActionQueue.hasActionInFlight() || serverActionQueue.hasPendingNavigation()) return;
-  const navId = browserNavigationController.beginNavigation();
-  serverActionQueue.markNavigationStart(navId);
-  browserNavigationController.finalizeNavigation(navId, null);
-  serverActionQueue.markNavigationSettled(navId);
+  serverActionQueue.discardInFlight();
 }
 
 function registerServerActionCallback(): void {
@@ -2069,8 +2073,8 @@ function registerServerActionCallback(): void {
     // Like Next.js' router action queue, an action starts once every earlier
     // action and any pending navigation settled, from the state they left.
     return serverActionQueue
-      .run((holdQueue) => {
-        const actionInitiation = createActionInitiationSnapshot();
+      .run((queue) => {
+        const actionInitiation = createActionInitiationSnapshot(queue);
         return loadServerActionClient!().then(({ invokeClientServerAction }) =>
           invokeClientServerAction(id, args, actionInitiation, {
             basePath: __basePath,
@@ -2079,13 +2083,17 @@ function registerServerActionCallback(): void {
             clientRscCompatibilityId,
             commitSameUrlNavigatePayload,
             navigationPlanner,
+            onRouterStateReady: queue.release,
             performHardNavigation: (url, historyMode) =>
               browserNavigationController.performHardNavigation(url, historyMode),
             renderRedirectPayload(elements, target, actionInitiation, revalidation) {
               // Action redirects bypass navigateClientSide. Reset the previous
               // link's pending indicator when this action still owns navigation;
               // a stale action must not clear a newer link's pending state.
-              if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
+              if (
+                browserNavigationController.isCurrentNavigation(actionInitiation.navigationId) &&
+                !queue.isDiscarded()
+              ) {
                 getNavigationRuntime()?.functions.notifyLinkNavigationStart?.();
               }
               const hashIdx = target.href.indexOf("#");
@@ -2100,7 +2108,7 @@ function registerServerActionCallback(): void {
               // the action keeps the head of the queue until the redirect's
               // state is dispatched: the next action runs against it.
               let releaseQueue!: () => void;
-              holdQueue(
+              queue.hold(
                 new Promise<void>((resolve) => {
                   releaseQueue = resolve;
                 }),
@@ -2144,13 +2152,17 @@ function registerServerActionCallback(): void {
                 previousNextUrl: actionInitiation.routerState.previousNextUrl,
                 scrollIntent: actionScrollIntent,
                 targetHref: target.href,
+                isDiscarded: queue.isDiscarded,
                 onVisibleCommitDispatched: releaseQueue,
               })
                 .catch(() => {
                   // A newer navigation aborts the source page's fetch, and owns
                   // the document now.
                   if (
-                    browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)
+                    browserNavigationController.isCurrentNavigation(
+                      actionInitiation.navigationId,
+                    ) &&
+                    !queue.isDiscarded()
                   ) {
                     browserNavigationController.performHardNavigation(target.href);
                   }

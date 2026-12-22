@@ -1728,8 +1728,8 @@ describe("app browser entry navigation scheduling", () => {
       const redirectDispatched = deferred<void>();
       const startB = vi.fn(() => Promise.resolve("b-result"));
 
-      const resultA = queue.run((holdQueue) => {
-        holdQueue(redirectDispatched.promise);
+      const resultA = queue.run(({ hold }) => {
+        hold(redirectDispatched.promise);
         return Promise.reject(new Error("NEXT_REDIRECT"));
       });
       const resultB = queue.run(startB);
@@ -1737,30 +1737,86 @@ describe("app browser entry navigation scheduling", () => {
       await expect(resultA).rejects.toThrow("NEXT_REDIRECT");
       await flush();
       expect(startB).not.toHaveBeenCalled();
-      expect(queue.hasActionInFlight()).toBe(true);
 
       redirectDispatched.resolve();
       await expect(resultB).resolves.toBe("b-result");
       expect(startB).toHaveBeenCalledTimes(1);
     });
 
-    it("reports an action in flight until a navigation discards it", async () => {
+    // Like a reducer resolving: a failed action's tree is dispatched before
+    // its streamed thrown value settles its caller.
+    it("starts the next action once an action's state is ready, before its caller settles", async () => {
       const queue = createServerActionQueue({ runRefresh: vi.fn() });
       const a = deferred<string>();
+      const startB = vi.fn(() => Promise.resolve("b-result"));
+      let releaseA!: () => void;
 
-      expect(queue.hasActionInFlight()).toBe(false);
-      const resultA = queue.run(() => a.promise);
-      expect(queue.hasActionInFlight()).toBe(true);
-      expect(queue.hasPendingNavigation()).toBe(false);
+      const resultA = queue.run(({ release }) => {
+        releaseA = release;
+        return a.promise;
+      });
+      const resultB = queue.run(startB);
+      expect(startB).not.toHaveBeenCalled();
 
-      queue.markNavigationStart(1);
-      expect(queue.hasActionInFlight()).toBe(false);
-      expect(queue.hasPendingNavigation()).toBe(true);
-      queue.markNavigationSettled(1);
-      expect(queue.hasPendingNavigation()).toBe(false);
+      releaseA();
+      expect(startB).toHaveBeenCalledTimes(1);
+      await expect(resultB).resolves.toBe("b-result");
+
+      a.reject(new Error("thrown later"));
+      await expect(resultA).rejects.toThrow("thrown later");
+    });
+
+    // A URL-only navigation (ACTION_NAVIGATE / ACTION_RESTORE in Next.js)
+    // discards the action in flight without a navigation id of its own.
+    it("discards the action in flight for a URL-only navigation", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      const a = deferred<string>();
+      const startB = vi.fn(() => Promise.resolve("b-result"));
+      let isADiscarded!: () => boolean;
+
+      const resultA = queue.run(({ isDiscarded }) => {
+        isADiscarded = isDiscarded;
+        return a.promise;
+      });
+      const resultB = queue.run(startB);
+      expect(isADiscarded()).toBe(false);
+
+      queue.discardInFlight();
+      expect(isADiscarded()).toBe(true);
+      expect(startB).toHaveBeenCalledTimes(1);
+      await expect(resultB).resolves.toBe("b-result");
 
       a.resolve("a-result");
       await expect(resultA).resolves.toBe("a-result");
+    });
+
+    it("marks the action in flight discarded when a navigation starts", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      let isADiscarded!: () => boolean;
+      void queue.run(({ isDiscarded }) => {
+        isADiscarded = isDiscarded;
+        return new Promise<never>(() => {});
+      });
+
+      queue.markNavigationStart(1);
+      expect(isADiscarded()).toBe(true);
+    });
+
+    // A newer navigation replaces the older one as the queue's pending node,
+    // so its settlement flushes the refresh though the older never settles.
+    it("doesn't hold the deferred refresh for a superseded navigation", async () => {
+      const runRefresh = vi.fn();
+      const queue = createServerActionQueue({ runRefresh });
+
+      queue.markNavigationStart(1);
+      queue.markNavigationStart(2);
+      queue.scheduleRefresh();
+      await flush();
+      expect(runRefresh).not.toHaveBeenCalled();
+
+      queue.markNavigationSettled(2);
+      await flush();
+      expect(runRefresh).toHaveBeenCalledTimes(1);
     });
 
     it("lets a navigation take the in-flight action's place at the head", async () => {
@@ -5617,6 +5673,118 @@ describe("app browser navigation controller", () => {
         uncommitted: false,
         state: dispatched,
       });
+    } finally {
+      detach();
+    }
+  });
+
+  // Next.js runs each reducer on actionQueue.state: B composes on A's state
+  // though React hasn't rendered A's transition.
+  it("commits a queued action on the state the previous action dispatched", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const controller = createAppBrowserNavigationController();
+    const stateRef: { current: AppRouterState } = { current: initialState };
+    const setBrowserRouterState = vi.fn();
+    const detach = controller.attachBrowserRouterState(setBrowserRouterState, stateRef);
+    stubWindow("https://example.com/settings");
+    const commitAction = (routeId: string, actionInitiationState: AppRouterState) =>
+      controller.commitSameUrlNavigatePayload(
+        Promise.resolve(
+          createResolvedElements(routeId, "/", null, {
+            [`page:${routeId.slice("route:".length)}`]: React.createElement("main", null, routeId),
+          }),
+        ),
+        actionInitiationState.navigationSnapshot,
+        { data: routeId, ok: true },
+        actionInitiationState,
+        { targetHref: "https://example.com/settings" },
+      );
+
+    try {
+      await commitAction("route:/settings/a", controller.getActionInitiationState().state);
+      const stateA = setBrowserRouterState.mock.calls[0]?.[0] as AppRouterState;
+      expect(stateA.routeId).toBe("route:/settings/a");
+
+      await commitAction("route:/settings/b", controller.getActionInitiationState().state);
+      expect(setBrowserRouterState).toHaveBeenCalledTimes(2);
+      const stateB = setBrowserRouterState.mock.calls[1]?.[0] as AppRouterState;
+      expect(stateB.routeId).toBe("route:/settings/b");
+      expect(stateB.visibleCommitVersion).toBe(stateA.visibleCommitVersion + 1);
+      expect(stateRef.current).toBe(initialState);
+    } finally {
+      detach();
+    }
+  });
+
+  it("reports a same-URL action's state ready before its thrown value settles", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const { controller, detach, stateRef } = createControllerHarness(initialState);
+    stubWindow("https://example.com/settings");
+    const onRouterStateReady = vi.fn();
+    const thrown = new Error("action failed");
+    let settleThrownValue: (value: unknown) => void = () => {};
+    const thrownValue = new Promise<unknown>((resolve) => {
+      settleThrownValue = resolve;
+    });
+
+    try {
+      const result = controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements("route:/settings/account", "/")),
+        stateRef.current.navigationSnapshot,
+        { data: thrownValue, ok: false },
+        stateRef.current,
+        { onRouterStateReady, targetHref: "https://example.com/settings" },
+      );
+      const rejection = expect(result).rejects.toBe(thrown);
+
+      await vi.waitFor(() => {
+        expect(onRouterStateReady).toHaveBeenCalledTimes(1);
+      });
+      expect(stateRef.current.routeId).toBe("route:/settings/account");
+      settleThrownValue(thrown);
+      await rejection;
+    } finally {
+      detach();
+    }
+  });
+
+  it("doesn't commit a same-URL action a URL-only navigation discarded", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const { controller, detach, setBrowserRouterState, stateRef } =
+      createControllerHarness(initialState);
+    stubWindow("https://example.com/settings");
+    const onDiscardedRevalidation = vi.fn();
+
+    try {
+      const result = await controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements("route:/settings/account", "/")),
+        stateRef.current.navigationSnapshot,
+        { data: "a-result", ok: true },
+        stateRef.current,
+        {
+          isDiscarded: () => true,
+          onDiscardedRevalidation,
+          revalidation: "dynamicOnly",
+          targetHref: "https://example.com/settings",
+        },
+      );
+
+      expect(result).toBe("a-result");
+      expect(setBrowserRouterState).not.toHaveBeenCalled();
+      expect(stateRef.current).toBe(initialState);
+      expect(onDiscardedRevalidation).toHaveBeenCalledTimes(1);
     } finally {
       detach();
     }

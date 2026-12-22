@@ -105,7 +105,11 @@ type BrowserRouterStateRef = {
 };
 
 type SameUrlServerActionLifecycleOptions = {
+  /** A URL-only navigation discarded the action: its result is not applied. */
+  isDiscarded?: () => boolean;
   onDiscardedRevalidation?: () => void;
+  /** The action's router state is known (dispatched, or not to be): the queue may move on. */
+  onRouterStateReady?: () => void;
   revalidation?: ServerActionRevalidationKind;
   startedNavigationId?: number;
   targetHref?: string;
@@ -150,6 +154,8 @@ type BrowserNavigationPayloadOptions = {
   onCommittedState?: (state: AppRouterState) => void;
   /** Runs once the render's new router state was dispatched to React. */
   onVisibleCommitDispatched?: () => void;
+  /** A Server Action's render whose action was discarded commits nothing. */
+  isDiscarded?: () => boolean;
   operationLane: OperationLane;
   params: Record<string, string | string[]>;
   payloadOrigin: AppNavigationPayloadOrigin;
@@ -401,6 +407,7 @@ export function createAppBrowserNavigationController(
   // a Server Action starting meanwhile runs against.
   let uncommittedState: {
     href: string;
+    kind: "action" | "navigation";
     navId: number;
     state: AppRouterState;
   } | null = null;
@@ -486,8 +493,30 @@ export function createAppBrowserNavigationController(
     };
   }
 
-  function recordUncommittedState(navId: number, href: string, state: AppRouterState): void {
-    uncommittedState = { href, navId, state };
+  function recordUncommittedState(
+    kind: "action" | "navigation",
+    navId: number,
+    href: string,
+    state: AppRouterState,
+  ): void {
+    uncommittedState = { href, kind, navId, state };
+  }
+
+  /**
+   * The state a same-URL action's commit is approved against and composes
+   * on: a previous action's that React hasn't rendered yet, as Next.js'
+   * reducer runs on actionQueue.state. A navigation's uncommitted state is
+   * not: committing over it would drop its own history write.
+   */
+  function getStateForServerActionCommit(): AppRouterState {
+    if (
+      uncommittedState !== null &&
+      uncommittedState.kind === "action" &&
+      uncommittedState.navId === activeNavigationId
+    ) {
+      return uncommittedState.state;
+    }
+    return getBrowserRouterState();
   }
 
   function allocateRenderId(): number {
@@ -1152,7 +1181,7 @@ export function createAppBrowserNavigationController(
         targetHref: options.targetHref,
       });
 
-      if (approval.decision.disposition === "no-commit") {
+      if (options.isDiscarded?.() || approval.decision.disposition === "no-commit") {
         settlePendingBrowserRouterState(options.pendingRouterState);
         pendingNavigationFailureTargets.delete(renderId);
         if (failureTarget) {
@@ -1246,7 +1275,7 @@ export function createAppBrowserNavigationController(
         options.navigationCommitKind !== "detached" &&
         isCurrentNavigation(options.navId)
       ) {
-        recordUncommittedState(options.navId, options.targetHref, dispatchedState);
+        recordUncommittedState("navigation", options.navId, options.targetHref, dispatchedState);
         deps.onNavigationPayloadDispatched?.(options.navId);
       }
       options.onVisibleCommitDispatched?.();
@@ -1299,18 +1328,25 @@ export function createAppBrowserNavigationController(
     const currentState = actionInitiationState ?? getBrowserRouterState();
     const startedNavigationId = lifecycleOptions?.startedNavigationId ?? activeNavigationId;
     const targetHref = lifecycleOptions?.targetHref ?? window.location.href;
+    const isDiscarded = () => lifecycleOptions?.isDiscarded?.() === true;
+    // Like a reducer resolving, the action's router state is known before its
+    // caller settles with a thrown value that may still be streaming.
+    const settle = (): Promise<unknown> => {
+      lifecycleOptions?.onRouterStateReady?.();
+      return resolveServerActionReturnValue(returnValue);
+    };
     const routeManifestLoad = loadRouteManifest();
     if (routeManifestLoad !== null && !(await routeManifestLoad)) {
       // The commit cannot be classified without the RouteManifest. An action
       // that still owns the router reloads, like a hard-navigate decision
       // below; a superseded one is discarded like a no-commit decision.
       // Either way the action ran, so its caller gets its result.
-      if (isCurrentNavigation(startedNavigationId)) {
+      if (isCurrentNavigation(startedNavigationId) && !isDiscarded()) {
         performHardNavigation(targetHref);
       } else {
         notifyDiscardedServerActionRevalidation(lifecycleOptions);
       }
-      return resolveServerActionReturnValue(returnValue);
+      return settle();
     }
     const {
       approvedCommit,
@@ -1324,7 +1360,7 @@ export function createAppBrowserNavigationController(
       activeNavigationId,
       currentState,
       getActiveNavigationId: () => activeNavigationId,
-      getCurrentStateForApproval: getBrowserRouterState,
+      getCurrentStateForApproval: getStateForServerActionCommit,
       navigationSnapshot,
       nextElements,
       renderId: allocateRenderId(),
@@ -1336,12 +1372,17 @@ export function createAppBrowserNavigationController(
       type: "navigate",
     });
 
+    if (isDiscarded()) {
+      notifyDiscardedServerActionRevalidation(lifecycleOptions);
+      return settle();
+    }
+
     if (decision.disposition === "hard-navigate") {
       // Same-URL action hard navigations do not expose a navigation outcome to
       // callers. Like Next.js, the action still settles with its own result:
       // the loop guard can block the navigation, so the document may stay.
       performHardNavigation(targetHref);
-      return resolveServerActionReturnValue(returnValue);
+      return settle();
     }
 
     if (approvedCommit) {
@@ -1349,7 +1390,7 @@ export function createAppBrowserNavigationController(
       // boundary, so re-check lifecycle authority before mutating visible UI.
       const latestApproval = approvePendingNavigationCommit({
         activeNavigationId,
-        currentState: getBrowserRouterState(),
+        currentState: getStateForServerActionCommit(),
         pending,
         routeManifest: getRouteManifest(),
         startedNavigationId,
@@ -1360,21 +1401,21 @@ export function createAppBrowserNavigationController(
         // See the same-URL hard-navigation note above. The guard result is
         // deliberately not surfaced through the server-action return channel.
         performHardNavigation(targetHref);
-        return resolveServerActionReturnValue(returnValue);
+        return settle();
       }
 
       if (latestApproval.approvedCommit) {
         const approvedRevalidationCommit = latestApproval.approvedCommit;
         const dispatchedState = applyApprovedVisibleCommit(
-          getBrowserRouterState(),
+          getStateForServerActionCommit(),
           approvedRevalidationCommit,
         );
         startTransition(() => {
           getBrowserRouterStateSetter()(dispatchedState);
         });
-        // The next queued action starts once this one settles, before React
-        // may have rendered this state: it runs against it.
-        recordUncommittedState(startedNavigationId, targetHref, dispatchedState);
+        // The next queued action may start before React renders this state:
+        // it runs against it, and its commit composes on it.
+        recordUncommittedState("action", startedNavigationId, targetHref, dispatchedState);
         syncHistoryStatePreviousNextUrl(
           approvedRevalidationCommit.previousNextUrl,
           approvedRevalidationCommit.action.bfcacheIds,
@@ -1390,7 +1431,7 @@ export function createAppBrowserNavigationController(
     // update was skipped due to a superseding navigation. That preserves the
     // existing caller contract; a future Phase 2 router state model could make
     // skipped UI updates observable to the caller without conflating them here.
-    return resolveServerActionReturnValue(returnValue);
+    return settle();
   }
 
   function attachBrowserRouterState(
