@@ -18,8 +18,19 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { ViteDevServer } from "vite-plus";
+import { createServer, type Plugin, type ViteDevServer as CloudflareDevServer } from "vite";
 import path from "node:path";
-import { APP_FIXTURE_DIR, PAGES_FIXTURE_DIR, fetchRsc, startFixtureServer } from "./helpers.js";
+import { pathToFileURL } from "node:url";
+import vinext from "../packages/vinext/src/index.js";
+import {
+  APP_FIXTURE_DIR,
+  PAGES_FIXTURE_DIR,
+  createIsolatedFixture,
+  fetchRsc,
+  removeIsolatedFixtureSync,
+  sourceVinextWorkerDeps,
+  startFixtureServer,
+} from "./helpers.js";
 
 const TIMEOUT = 60_000;
 const ERROR_PAGE_FAILURES_FIXTURE_DIR = path.resolve(
@@ -323,6 +334,162 @@ describe("dev Cache-Control (Pages Router, skipProxyUrlNormalize)", () => {
       await res.text();
       expect(res.status).toBe(404);
       expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+});
+
+// Under the Cloudflare plugin, Pages routes are served by the Worker's
+// generated server entry, not the Node dev server.
+describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
+  let root = "";
+  let server: CloudflareDevServer | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(
+      path.resolve(import.meta.dirname, "./fixtures/cf-pages-dev-cache-control"),
+      "vinext-cf-pages-dev-cache-control-",
+      undefined,
+      path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+    );
+    const { cloudflare } = (await import(
+      pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
+    )) as {
+      cloudflare: (options: { inspectorPort: false; viteEnvironment: { name: string } }) => Plugin;
+    };
+    server = await createServer({
+      root,
+      // node_modules links to cf-app-basic's, shared with other dev servers.
+      cacheDir: path.join(root, ".vite-cache"),
+      configFile: false,
+      plugins: [
+        vinext({ appDir: root }),
+        cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
+        sourceVinextWorkerDeps(),
+      ],
+      server: { host: "127.0.0.1", port: 0 },
+      logLevel: "silent",
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  }, 180_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (root) removeIsolatedFixtureSync(root);
+  });
+
+  async function get(pathname: string, headers: Record<string, string> = {}) {
+    const res = await fetch(`${baseUrl}${pathname}`, { headers, redirect: "manual" });
+    const body = await res.text();
+    return { body, cacheControl: res.headers.get("cache-control"), status: res.status };
+  }
+
+  async function buildId(): Promise<string> {
+    const { body } = await get("/");
+    const id = /"buildId":"([^"]+)"/.exec(body)?.[1];
+    expect(id).toBeTruthy();
+    return id!;
+  }
+
+  // Next.js's pages-handler.ts sends every rendered page with `no-store` in
+  // development, over a next.config Cache-Control too.
+  for (const route of ["/", "/config", "/gssp", "/gsp", "/not-found", "/does-not-exist"]) {
+    it(
+      `sends no-store for the ${route} document`,
+      async () => {
+        const { cacheControl, status } = await get(route);
+        expect(status).toBe(route === "/not-found" || route === "/does-not-exist" ? 404 : 200);
+        expect(cacheControl).toBe("no-store");
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const [page, status] of [
+    ["gssp", 200],
+    ["gsp", 200],
+    // Next.js's router-server.ts renders /404 for a data request no page matches.
+    ["does-not-exist", 404],
+  ] as const) {
+    it(
+      `sends no-store for the /${page} _next/data response`,
+      async () => {
+        const { cacheControl, status: actual } = await get(
+          `/_next/data/${await buildId()}/${page}.json`,
+          { "x-nextjs-data": "1" },
+        );
+        expect(actual).toBe(status);
+        expect(cacheControl).toBe("no-store");
+      },
+      TIMEOUT,
+    );
+  }
+
+  // A redirect, a notFound data response and a response user code ended leave
+  // pages-handler.ts before its development `no-store`, with their own policy.
+  it(
+    "keeps a getServerSideProps redirect's own policy, as a document and as data",
+    async () => {
+      const document = await get("/redirect");
+      expect(document.status).toBe(307);
+      expect(document.cacheControl).toBe(PRIVATE_NEVER_CACHE);
+      const data = await get(`/_next/data/${await buildId()}/redirect.json`, {
+        "x-nextjs-data": "1",
+      });
+      expect(data.status).toBe(200);
+      expect(data.body).toContain("__N_REDIRECT");
+      expect(data.cacheControl).toBe(PRIVATE_NEVER_CACHE);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "keeps a getServerSideProps notFound data response's own policy",
+    async () => {
+      const { body, cacheControl, status } = await get(
+        `/_next/data/${await buildId()}/not-found.json`,
+        { "x-nextjs-data": "1" },
+      );
+      expect(status).toBe(404);
+      expect(body).toBe('{"notFound":true}');
+      expect(cacheControl).toBe(PRIVATE_NEVER_CACHE);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "keeps the policy of a response getServerSideProps ended",
+    async () => {
+      const { body, cacheControl } = await get("/ends-response");
+      expect(body).toBe("ended in getServerSideProps");
+      expect(cacheControl).toBe("public, max-age=3600");
+    },
+    TIMEOUT,
+  );
+
+  // Next.js derives draft mode for the /404 it renders, and pages-handler.ts
+  // sends the private draft-mode policy over `no-store`.
+  it(
+    "sends the private preview policy for a 404 and a getServerSideProps document under a valid preview",
+    async () => {
+      const previewRes = await fetch(`${baseUrl}/api/preview`);
+      await previewRes.text();
+      const cookie = previewRes.headers
+        .getSetCookie()
+        .map((value) => value.split(";", 1)[0])
+        .join("; ");
+      expect(cookie).toContain("__prerender_bypass=");
+
+      const { cacheControl, status } = await get("/does-not-exist", { cookie });
+      expect(status).toBe(404);
+      expect(cacheControl).toBe(PRIVATE_NEVER_CACHE);
+      // A getServerSideProps page keeps the draft-mode policy too.
+      const gssp = await get("/gssp", { cookie });
+      expect(gssp.status).toBe(200);
+      expect(gssp.cacheControl).toBe(PRIVATE_NEVER_CACHE);
     },
     TIMEOUT,
   );

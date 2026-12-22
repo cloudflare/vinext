@@ -141,6 +141,14 @@ export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
  */
 export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 
+/**
+ * Development-only Pages marker on a response Next.js's pages-handler.ts sends
+ * before its development `no-store`: a data redirect, a `notFound` data
+ * response, or a response user code sent. The page handler strips it and
+ * leaves that response's Cache-Control as it is.
+ */
+export const VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER = "x-vinext-pages-own-cache-control";
+
 /** Marks a local prerender-server 500 that originated from a thrown render error. */
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 

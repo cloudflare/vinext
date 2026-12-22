@@ -36,6 +36,7 @@ import { buildNextDataPropsJsonResponse } from "./pages-data-route.js";
 import {
   NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
+  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
@@ -247,6 +248,12 @@ export type ResolvePagesPageDataOptions = {
   applyRequestContexts: () => void;
   basePath?: string;
   /**
+   * Development: mark the data redirects and `notFound` data responses that
+   * keep their own Cache-Control, as Next.js's pages-handler.ts sends them
+   * before its development `no-store`.
+   */
+  isDev?: boolean;
+  /**
    * When true, this is a `/_next/data/<buildId>/<page>.json` request. Callers
    * that respond with a JSON envelope (`{ pageProps }`) instead of HTML must
    * bypass the HTML ISR cache: a cached HTML body cannot be reshaped into the
@@ -447,7 +454,7 @@ type ResolvePagesPageDataResult =
   | ResolvePagesPageDataResponseResult
   | ResolvePagesPageDataNotFoundResult;
 
-function buildPagesDataNotFoundResponse(deploymentId?: string): Response {
+function buildPagesDataNotFoundResponse(deploymentId?: string, isDev?: boolean): Response {
   // Next.js preserves the canonical notFound representation for data requests
   // so the client router can distinguish it from an unknown data route.
   // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on all
@@ -456,6 +463,7 @@ function buildPagesDataNotFoundResponse(deploymentId?: string): Response {
   if (deploymentId) {
     headers[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
   }
+  if (isDev) headers[VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER] = "1";
   return new Response('{"notFound":true}', {
     status: 404,
     headers,
@@ -463,7 +471,7 @@ function buildPagesDataNotFoundResponse(deploymentId?: string): Response {
 }
 
 function buildPagesNotFoundResult(
-  options: Pick<ResolvePagesPageDataOptions, "isDataReq" | "deploymentId">,
+  options: Pick<ResolvePagesPageDataOptions, "isDataReq" | "deploymentId" | "isDev">,
   revalidateSeconds?: number | false,
   cacheState?: "MISS" | "HIT" | "STALE",
   expireSeconds?: number,
@@ -473,7 +481,7 @@ function buildPagesNotFoundResult(
     return {
       kind: "response",
       response: mergePagesNotFoundSourceHeaders(
-        buildPagesDataNotFoundResponse(options.deploymentId),
+        buildPagesDataNotFoundResponse(options.deploymentId, options.isDev),
         responseHeaders,
       ),
     };
@@ -801,6 +809,7 @@ function buildPagesRedirectResponse(
   options: Pick<
     ResolvePagesPageDataOptions,
     | "isDataReq"
+    | "isDev"
     | "isBuildTimePrerendering"
     | "sanitizeDestination"
     | "safeJsonStringify"
@@ -841,6 +850,7 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
+    if (options.isDev) headers.set(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER, "1");
     return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, { headers });
   }
 
@@ -887,6 +897,7 @@ function buildCachedPagesRedirectResponse(
   options: Pick<
     ResolvePagesPageDataOptions,
     | "isDataReq"
+    | "isDev"
     | "sanitizeDestination"
     | "safeJsonStringify"
     | "deploymentId"

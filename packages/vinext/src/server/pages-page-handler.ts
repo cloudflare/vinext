@@ -46,6 +46,7 @@ import type { PagesI18nRenderContext } from "./pages-page-response.js";
 import type { RenderPageEnhancers } from "./pages-document-initial-props.js";
 import {
   BROWSER_REVALIDATE_CACHE_CONTROL,
+  DEV_DOCUMENT_CACHE_CONTROL,
   NEVER_CACHE_CONTROL,
   STATIC_CACHE_CONTROL,
   applyCdnResponseHeaders,
@@ -103,6 +104,7 @@ import {
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
@@ -165,6 +167,57 @@ export function finalizePagesPreviewResponse(
     applyCdnResponseHeaders(headers, { cacheControl: PAGES_PREVIEW_CACHE_CONTROL });
   }
   if (preview.shouldClear) appendPagesPreviewClearCookies(headers);
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
+}
+
+const PAGES_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Next.js's pages-handler.ts sends every page it renders in development, a
+ * document or a data response, with `no-store` over any value already set,
+ * then the private draft-mode policy under a preview; base-server.ts does the
+ * same for its error renders. A redirect, a `notFound` data response and a
+ * response user code sent leave before that, with their own Cache-Control, and
+ * a subresource miss keeps router-server.ts's never-cache policy.
+ */
+function withPagesDevCacheControl(response: Response, request: Request): Response {
+  const ownsPolicy = response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
+  let cacheControl: string | null = null;
+  if (!ownsPolicy && !PAGES_REDIRECT_STATUSES.has(response.status)) {
+    const preview = getPagesPreviewState(request.headers.get("cookie"), {
+      isOnDemandRevalidate: isOnDemandRevalidateRequest(
+        request.headers.get(PRERENDER_REVALIDATE_HEADER),
+      ),
+    });
+    const isErrorStatus = response.status === 404 || response.status === 500;
+    if (
+      (preview.data !== false || preview.shouldClear) &&
+      response.headers.get("cache-control") === PAGES_PREVIEW_CACHE_CONTROL
+    ) {
+      // finalizePagesPreviewResponse's draft-mode or cookie-cleanup policy.
+      cacheControl = null;
+    } else if (
+      response.status === 404 &&
+      isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+    ) {
+      cacheControl = NEVER_CACHE_CONTROL;
+    } else if (isErrorStatus && preview.data !== false) {
+      cacheControl = PAGES_PREVIEW_CACHE_CONTROL;
+    } else {
+      cacheControl = DEV_DOCUMENT_CACHE_CONTROL;
+    }
+  }
+  if (!ownsPolicy && cacheControl === null) return response;
+  const headers = new Headers(response.headers);
+  headers.delete(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
+  if (cacheControl !== null) applyCdnResponseHeaders(headers, { cacheControl });
   return preservePagesBodyMetadata(
     response,
     new Response(response.body, {
@@ -334,6 +387,11 @@ export function shouldEmitPagesClientTraceMetadata(
 export type CreatePagesPageHandlerOptions = {
   /** Full page route table (built by the generated entry). */
   pageRoutes: PageRoute[];
+  /**
+   * Development server: page responses carry the development Cache-Control,
+   * as Next.js's pages-handler.ts sends it for `routeModule.isDev`.
+   */
+  isDev?: boolean;
   /** The `_error` route when present; null otherwise. */
   errorPageRoute: PageRoute | null;
   /** Route matcher — same function the entry uses for `matchRoute`. */
@@ -495,6 +553,7 @@ export function createPagesPageHandler(
 ) => Promise<Response> {
   const {
     pageRoutes,
+    isDev = false,
     errorPageRoute,
     matchRoute,
     i18nConfig,
@@ -1085,6 +1144,15 @@ export function createPagesPageHandler(
             request,
             url: originalRequestPathAndSearch,
           });
+          if (isDev) {
+            // A response user code sends keeps its own Cache-Control, as
+            // Next.js's pages-handler.ts never reaches its development
+            // `no-store` once the response has ended.
+            reqRes.responsePromise = reqRes.responsePromise.then((response) => {
+              response.headers.set(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER, "1");
+              return response;
+            });
+          }
           if (typeof renderStatusCode === "number") {
             reqRes.res.statusCode = renderStatusCode;
           }
@@ -1232,6 +1300,7 @@ export function createPagesPageHandler(
 
         const pageDataResult = await resolvePagesPageData({
           isDataReq,
+          isDev,
           knownNoFallbackRejection: options?.noFallbackRejected === route.pattern,
           err: err instanceof Error ? err : undefined,
           applyRequestContexts: applySSRContext,
@@ -1665,13 +1734,11 @@ export function createPagesPageHandler(
   // handler's own rejection may carry it. A copy that user code set (through
   // getServerSideProps or getInitialProps response headers) is dropped.
   return async (...args: Parameters<typeof renderPage>): Promise<Response> => {
-    const response = await renderPage(...args);
-    if (
-      noFallbackRejections.has(response) ||
-      !response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
-    ) {
-      return response;
+    let response = await renderPage(...args);
+    if (noFallbackRejections.has(response)) return response;
+    if (response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)) {
+      response = withoutPagesNoFallbackHeader(response);
     }
-    return withoutPagesNoFallbackHeader(response);
+    return isDev ? withPagesDevCacheControl(response, args[0]) : response;
   };
 }

@@ -747,6 +747,7 @@ __setPagesClientAssets(__pagesClientAssets);
 function __createRenderPage() {
   return __createPagesPageHandler({
   pageRoutes,
+  isDev: process.env.NODE_ENV !== "production",
   errorPageRoute: _errorPageRoute,
   matchRoute: (url) => matchRoute(url, pageRoutes),
   i18nConfig,
