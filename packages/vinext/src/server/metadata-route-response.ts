@@ -12,7 +12,7 @@ import {
   type SitemapEntry,
 } from "./metadata-routes.js";
 import { notFoundResponse } from "./http-error-responses.js";
-import { isEdgeRuntime } from "./app-segment-config.js";
+import { isEdgeRuntime, resolveAppRouteHandlerFetchCacheMode } from "./app-segment-config.js";
 import {
   closeAfterResponse,
   createRequestContext,
@@ -44,6 +44,8 @@ import {
 import {
   ensureFetchPatch,
   getCollectedFetchTags,
+  setCurrentFetchCacheMode,
+  setCurrentForceDynamicFetchDefault,
   setCurrentFetchRoute,
   setCurrentFetchSoftTags,
 } from "vinext/shims/fetch-cache";
@@ -247,6 +249,17 @@ function beginMetadataRouteCacheability(route: MetadataRuntimeRoute): void {
     replaceHeadersContext(staticContext);
   }
   beginRouteCacheability("app-route", metadataRouteCacheabilityPattern(route));
+}
+
+/**
+ * Next.js serves a metadata route as an App Route whose module re-exports the
+ * file's config, so AppRouteRouteModule copies its `fetchCache` into the work
+ * store, and sets `forceDynamic` for `dynamic = "force-dynamic"`, before the
+ * handler runs (server/route-modules/app-route/module.ts).
+ */
+function applyMetadataRouteFetchConfig(route: MetadataRuntimeRoute): void {
+  setCurrentFetchCacheMode(resolveAppRouteHandlerFetchCacheMode(route.module ?? {}));
+  setCurrentForceDynamicFetchDefault(route.module?.dynamic === "force-dynamic");
 }
 
 function metadataRouteCacheabilityPattern(route: MetadataRuntimeRoute): string {
@@ -1309,6 +1322,7 @@ async function renderMetadataRouteRequest(
           const render = async (): Promise<RenderedMetadataRoute | null> => {
             setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
             setCurrentFetchRoute(patternToNextRoute(metadataRouteGeneratorPattern(route, true)));
+            applyMetadataRouteFetchConfig(route);
             const response = await handleGeneratedSitemap(route, options.cleanPathname, functions);
             return response
               ? captureRenderedMetadataRoute(response, route, options.cleanPathname)
@@ -1358,6 +1372,7 @@ async function renderMetadataRouteRequest(
     const render = async (): Promise<RenderedMetadataRoute> => {
       setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
       setCurrentFetchRoute(workStoreRoute);
+      applyMetadataRouteFetchConfig(route);
       const response = route.isDynamic
         ? await callDynamicMetadataRoute(route, match, options.makeThenableParams, functions)
         : serveStaticMetadataRoute(route);
@@ -1372,8 +1387,11 @@ async function renderMetadataRouteRequest(
     if (route.isDynamic && isImageMetadataRoute(route) && functions.dynamicParams === false) {
       const validationParams = { ...rawParams };
       canonicalizeAppPageParams(validationParams);
-      // The route's generateStaticParams runs with its work store too.
+      // The route's generateStaticParams runs with its work store too, which
+      // has only the segment's fetchCache (build/static-paths/app.ts).
       setCurrentFetchRoute(workStoreRoute);
+      setCurrentFetchCacheMode(resolveAppRouteHandlerFetchCacheMode(route.module ?? {}));
+      setCurrentForceDynamicFetchDefault(false);
       const {
         routePatternOptionalCatchAllParamNames,
         routePatternParamNames,

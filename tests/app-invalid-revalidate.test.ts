@@ -16,6 +16,18 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-p
 import { fetchRsc, startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-invalid-revalidate");
+const NOT_FOUND_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-invalid-revalidate-not-found",
+);
+
+function captureErrors(): string[] {
+  const errors: string[] = [];
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    errors.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(" "));
+  });
+  return errors;
+}
 
 describe("invalid revalidate values", () => {
   let server: Awaited<ReturnType<typeof startFixtureServer>>["server"];
@@ -34,10 +46,7 @@ describe("invalid revalidate values", () => {
   });
 
   async function request(pathname: string, init?: RequestInit) {
-    const errors: string[] = [];
-    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
-      errors.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(" "));
-    });
+    const errors = captureErrors();
     const response = await fetch(`${baseUrl}${pathname}`, init);
     const body = await response.text();
     return { status: response.status, body, errors: errors.join("\n") };
@@ -193,5 +202,52 @@ describe("invalid revalidate values", () => {
     const { status, body } = await request("/pages-fetch");
     expect(status).toBe(200);
     expect(body).toContain("pages-value");
+  });
+
+  it("applies a metadata route's fetchCache to its render", async () => {
+    const { status, body, errors } = await request("/no-store/icon");
+    expect(errors).not.toContain("Invalid revalidate value");
+    expect(status).toBe(200);
+    expect(body).toBe("no-store-icon");
+  });
+
+  it("applies a metadata route's fetchCache to its generateStaticParams", async () => {
+    const { status, body, errors } = await request("/no-store/1/opengraph-image");
+    expect(errors).not.toContain("Invalid revalidate value");
+    expect(status).toBe(200);
+    expect(body).toBe("no-store-image");
+  });
+
+  it("applies a generated sitemap's force-dynamic default to its fetches", async () => {
+    const { status, body, errors } = await request("/no-store/sitemap/0.xml");
+    expect(errors).not.toContain("Invalid revalidate value");
+    expect(status).toBe(200);
+    expect(body).toContain("https://example.com/no-store-sitemap");
+  });
+});
+
+describe("invalid revalidate values on a route miss below a force-no-store root layout", () => {
+  let server: Awaited<ReturnType<typeof startFixtureServer>>["server"];
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(NOT_FOUND_FIXTURE_DIR));
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("applies the root layout's fetchCache to the /_not-found page", async () => {
+    const errors = captureErrors();
+    const response = await fetch(`${baseUrl}/missing`);
+    const body = await response.text();
+    expect(errors.join("\n")).not.toContain("Invalid revalidate value");
+    expect(response.status).toBe(404);
+    expect(body).toContain("not-found-value");
   });
 });

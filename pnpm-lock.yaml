@@ -1566,6 +1566,8 @@ importers:
 
   tests/fixtures/app-invalid-revalidate: {}
 
+  tests/fixtures/app-invalid-revalidate-not-found: {}
+
   tests/fixtures/app-isr-post-shell-error: {}
 
   tests/fixtures/app-layout-error: {}

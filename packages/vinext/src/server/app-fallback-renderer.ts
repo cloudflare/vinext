@@ -24,6 +24,11 @@ import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import { setCurrentFetchRoute } from "vinext/shims/fetch-cache-state";
 import {
+  setCurrentFetchCacheMode,
+  setCurrentForceDynamicFetchDefault,
+} from "vinext/shims/fetch-cache";
+import { resolveAppPageSegmentConfig } from "./app-segment-config.js";
+import {
   NOT_FOUND_PAGE_ROUTE,
   runInPageRenderScope,
 } from "vinext/shims/internal/request-api-phase";
@@ -40,6 +45,29 @@ type AppPageBoundaryOnError = (
   requestInfo: unknown,
   errorContext: unknown,
 ) => unknown;
+
+/**
+ * Next.js renders a route miss's 404 as its own /_not-found page, whose loader
+ * tree is the root layout (global-not-found when enabled) over the not-found
+ * page. createComponentTree copies those modules' `fetchCache` into the work
+ * store, and sets `forceDynamic` for `dynamic = "force-dynamic"`, before they
+ * render (server/app-render/create-component-tree.tsx), so the page's fetches
+ * read them, not those of a route the miss came from.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+function applyNotFoundPageFetchConfig(
+  layouts: readonly (AppPageModule | null | undefined)[],
+  page: AppPageModule | null | undefined,
+): void {
+  const segment = (module: AppPageModule | null | undefined) =>
+    module ? { dynamic: module.dynamic, fetchCache: module.fetchCache } : null;
+  const config = resolveAppPageSegmentConfig({
+    layouts: layouts.map(segment),
+    page: segment(page),
+  });
+  setCurrentFetchCacheMode(config.fetchCache ?? null);
+  setCurrentForceDynamicFetchDefault(config.dynamicConfig === "force-dynamic");
+}
 
 type AppFallbackRendererRootBoundaries<TModule extends AppPageModule = AppPageModule> = {
   rootForbiddenModule?: TModule | null;
@@ -302,7 +330,8 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       );
       // Next.js renders a route miss's 404 as its own /_not-found/page entry,
       // whose work store route is /_not-found.
-      if (!route && statusCode === 404) setCurrentFetchRoute(NOT_FOUND_PAGE_ROUTE);
+      const isNotFoundPage = !route && statusCode === 404;
+      if (isNotFoundPage) setCurrentFetchRoute(NOT_FOUND_PAGE_ROUTE);
 
       // global-not-found.tsx replaces the root layout for route-miss 404s.
       // Only applies when:
@@ -328,6 +357,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         const globalNotFoundModule = await resolveGlobalNotFoundModule();
         const globalNotFoundComponent = globalNotFoundModule?.default ?? null;
         if (globalNotFoundComponent) {
+          applyNotFoundPageFetchConfig([globalNotFoundModule], null);
           return renderAppPageHttpAccessFallback({
             applyFileBasedMetadata,
             basePath,
@@ -374,6 +404,12 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         ? ((useGlobalNotFound ? null : standaloneAppNotFoundModule) ??
           (DEFAULT_GLOBAL_NOT_FOUND_MODULE as unknown as TModule))
         : effectiveRootNotFoundModule;
+      if (isNotFoundPage && !opts?.boundaryComponent) {
+        applyNotFoundPageFetchConfig(
+          useStandaloneNotFound ? [] : rootLayouts,
+          routeMissRootNotFoundModule,
+        );
+      }
 
       return renderAppPageHttpAccessFallback({
         applyFileBasedMetadata,
