@@ -5745,6 +5745,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 }),
               },
             },
+            // A Worker pinned to the `ssr` environment, as `vinext init` does,
+            // builds to `<build.outDir>/server` like the App Router's `rsc`
+            // Worker, where the generated Wrangler scripts read its config.
+            ...(config.environments?.ssr?.build?.outDir === undefined
+              ? { ssr: { build: { outDir: path.join(buildOutDir, "server") } } }
+              : {}),
           };
         } else if (shouldInjectPlainPagesEnvironments) {
           // Plain Pages Router (Node): define client + ssr environments so
