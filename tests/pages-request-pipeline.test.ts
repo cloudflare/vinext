@@ -508,6 +508,35 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-mw-seen")).toBe("1");
   });
 
+  // router-server.ts's 404 case sets its never-cache policy after middleware,
+  // and with middleware answers the data request before /404 renders, so the
+  // development `no-store` the deferred miss carries doesn't apply.
+  it("sends a development deferred data 404 with middleware the never-cache policy", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json"),
+      baseDeps({
+        isDev: true,
+        hasMiddleware: true,
+        dataNotFoundResponse: new Response("{}", {
+          status: 404,
+          headers: { "cache-control": "no-store" },
+        }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: [["cache-control", "public, max-age=3600"]],
+        }),
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+  });
+
   // Next.js routes a stale data URL through middleware to router-server.ts's
   // 404 case, which reads `Sec-Fetch-Dest` from the request as middleware
   // left it (`isNonHtmlSecFetchDest()`), and sets its status and content type

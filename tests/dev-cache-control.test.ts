@@ -103,6 +103,21 @@ describe("dev Cache-Control (Pages Router)", () => {
     TIMEOUT,
   );
 
+  // A stale build ID's data URL reaches the same router-server.ts 404 case,
+  // and the same middleware soft miss.
+  it(
+    "sends the never-cache policy for a stale build ID _next/data miss with middleware",
+    async () => {
+      const res = await fetch(`${baseUrl}/_next/data/stale-build-id/about.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      await res.text();
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
+    },
+    TIMEOUT,
+  );
+
   // A path a `fallback: false` page doesn't list makes Next.js throw
   // NoFallbackError and reach router-server.ts's 404 case, which sets its
   // never-cache policy; with middleware, the data request then gets the soft

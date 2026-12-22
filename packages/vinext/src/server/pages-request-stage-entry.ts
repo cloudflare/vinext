@@ -552,13 +552,14 @@ async function handleRequestImpl(
       // Next.js's router-server.ts renders /404 for a stale build ID's data
       // URL, which the development server sends as a page response. A
       // deferred miss carries the policy into the response the pipeline
-      // rebuilds for it. A subresource gets that 404 case's never-cache policy.
-      const cacheControl = isNonHtmlSubresourceRequest(
-        request.method,
-        request.headers.get("sec-fetch-dest"),
-      )
-        ? NEVER_CACHE_CONTROL
-        : pagesDevCacheControl(dataNorm.notFoundResponse, request);
+      // rebuilds for it. A subresource gets that 404 case's never-cache policy,
+      // and so does a data request in an app with middleware, which
+      // router-server.ts answers with its soft miss before /404 renders.
+      const cacheControl =
+        hasMiddleware ||
+        isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+          ? NEVER_CACHE_CONTROL
+          : pagesDevCacheControl(dataNorm.notFoundResponse, request);
       if (cacheControl) dataNorm.notFoundResponse.headers.set("Cache-Control", cacheControl);
     }
     if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {

@@ -833,11 +833,17 @@ export async function runPagesRequest(
       };
     }
     // The development server's deferred miss carries the policy Next.js sends
-    // with its rendered /404 there, set after middleware's.
+    // with its rendered /404 there, set after middleware's. With middleware,
+    // router-server.ts answers the data request before /404 renders, with the
+    // never-cache policy its 404 case set.
     const dataNotFound = buildNextDataNotFoundResponse();
     const deferredCacheControl = deps.dataNotFoundResponse.headers.get("cache-control");
     if (deferredCacheControl) dataNotFound.headers.set("Cache-Control", deferredCacheControl);
-    return { type: "response", response: mergeHeaders(dataNotFound, middlewareHeaders) };
+    const response = mergeHeaders(dataNotFound, middlewareHeaders);
+    if (deps.isDev && deps.hasMiddleware) {
+      response.headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+    }
+    return { type: "response", response };
   }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
     // The page handler reads the marker from this request, against the
