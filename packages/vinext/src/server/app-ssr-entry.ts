@@ -1114,7 +1114,7 @@ export async function handleSsr(
             // A hole outside <Suspense> left the route without a static shell,
             // which fails its build prerender.
             if (isPrerenderStaticShellHoleError(error)) {
-              reportPrerenderStaticShellMissing(error);
+              reportPrerenderStaticShellMissing();
               throw error;
             }
             let caughtRoot = prepareCaughtNotFoundRoot(error);
@@ -1138,7 +1138,7 @@ export async function handleSsr(
                   // The caught document's shell failed on a hole: the route has
                   // no static shell either, whichever error came first.
                   if (isPrerenderStaticShellHoleError(caughtRenderError)) {
-                    reportPrerenderStaticShellMissing(caughtRenderError);
+                    reportPrerenderStaticShellMissing();
                     throw caughtRenderError;
                   }
                   const widenedRoot = widenCaughtNotFoundRoot(error, caughtRenderError);

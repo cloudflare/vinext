@@ -51,7 +51,7 @@ describe("prerender static shell validation", () => {
       await later;
       return {
         validating: isInPrerenderStaticShellRender(),
-        hole: suspendForPrerenderStaticShell("dynamic", "connection()"),
+        hole: suspendForPrerenderStaticShell("connection()"),
         task: await trackPrerenderStaticShellTask(async () => "ran"),
       };
     });
@@ -60,7 +60,7 @@ describe("prerender static shell validation", () => {
     resumeLater();
 
     await expect(outlived).resolves.toEqual({ validating: false, hole: null, task: "ran" });
-    expect(render.holeKinds.size).toBe(0);
+    expect(render.hasHole).toBe(false);
     expect(render.abortTimer).toBeNull();
     expect(await aborted(render, 120)).toBe(false);
   });
@@ -71,7 +71,7 @@ describe("prerender static shell validation", () => {
     const { owner, render } = startRender();
     const settled: string[] = [];
     const hole = runInPrerenderStaticShellRender(render, () =>
-      suspendForPrerenderStaticShell<void>("dynamic", "connection()"),
+      suspendForPrerenderStaticShell<void>("connection()"),
     );
     if (!hole) throw new Error("expected a hole");
     // Kept past the render, such as in module scope for a later request.
@@ -99,7 +99,7 @@ describe("prerender static shell validation", () => {
     const order: string[] = [];
     render.abortController.signal.addEventListener("abort", () => order.push("abort"));
     const hole = runInPrerenderStaticShellRender(render, () =>
-      suspendForPrerenderStaticShell<void>("runtime", "cookies()"),
+      suspendForPrerenderStaticShell<void>("cookies()"),
     );
     if (!hole) throw new Error("expected a hole");
     const rejected = hole.catch(() => order.push("reject"));
@@ -109,7 +109,7 @@ describe("prerender static shell validation", () => {
     await rejected;
     expect(order).toEqual(["abort", "reject"]);
     expect(render.abortController.signal.reason).toMatchObject({
-      digest: "VINEXT_PRERENDER_STATIC_SHELL_HOLE:runtime",
+      digest: "VINEXT_PRERENDER_STATIC_SHELL_HOLE",
     });
   });
 
@@ -118,7 +118,7 @@ describe("prerender static shell validation", () => {
     // `const live = connection(); await cached(live)`: the hole opens first,
     // then the call starts and its argument never encodes.
     const call = runInPrerenderStaticShellRender(render, () => {
-      const live = suspendForPrerenderStaticShell<void>("dynamic", "connection()");
+      const live = suspendForPrerenderStaticShell<void>("connection()");
       return trackPrerenderStaticShellTask(
         async (inputReady) => {
           await live;
@@ -142,7 +142,7 @@ describe("prerender static shell validation", () => {
       finishFill = resolve;
     });
     const call = runInPrerenderStaticShellRender(render, () => {
-      void suspendForPrerenderStaticShell("dynamic", "connection()");
+      void suspendForPrerenderStaticShell("connection()");
       return trackPrerenderStaticShellTask(
         async (inputReady) => {
           inputReady();

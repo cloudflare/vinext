@@ -893,7 +893,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
     if (this.opensStaticShellHole) {
       // The build's static shell validation never issued this fetch: its
       // consumer suspends here, as on Next.js's hanging promise.
-      const hole = suspendForPrerenderStaticShell<T>("dynamic", "fetch()");
+      const hole = suspendForPrerenderStaticShell<T>("fetch()");
       if (hole) return hole.then(onfulfilled, onrejected);
     }
     // A derived promise, such as a memoized `fetch(url).then(r => r.json())`,
@@ -1001,7 +1001,7 @@ function recordAutoNoCacheFetchObservation(
  */
 function suspendUncachedPageFetch(): Promise<Response> | null {
   if (isInsideAnyCacheScope()) return null;
-  return suspendForPrerenderStaticShell<Response>("dynamic", "fetch()");
+  return suspendForPrerenderStaticShell<Response>("fetch()");
 }
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {

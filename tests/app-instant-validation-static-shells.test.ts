@@ -1,7 +1,12 @@
 /**
  * With `cacheComponents`, `next build` fails a route that must produce a static
  * shell but blocks on uncached data (`connection()`, a fetch with no cache
- * config) or runtime data (`cookies()`, `headers()`) outside <Suspense>. Walking
+ * config) or runtime data (`cookies()`, `headers()`, `searchParams`) outside
+ * <Suspense>. Like `next build`, which reports such a hole through
+ * `trackAllowedDynamicAccess` with `DynamicHoleKind.RuntimeOrDynamic`, the
+ * error is "Next.js encountered uncached or runtime data during prerendering"
+ * whatever the data was (see the build snapshots in Next.js's
+ * test/e2e/app-dir/cache-components-errors/dynamic-root-and-boundary.util.ts). Walking
  * from the root down, the first segment that exports `instant` decides whether
  * the route may block: `instant = false` allows it, and an `instant = true`
  * layout keeps the requirement for a page below it that sets `instant = false`.
@@ -9,6 +14,7 @@
  * Ported from Next.js: test/e2e/app-dir/instant-validation-static-shells/instant-validation-static-shells.test.ts
  * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/instant-validation-static-shells/instant-validation-static-shells.test.ts
  * Next.js source: packages/next/src/server/app-render/blocking-route-messages.ts,
+ * packages/next/src/server/app-render/dynamic-rendering-validation.ts,
  * packages/next/src/server/app-render/instant-validation/instant-config.tsx (isPageAllowedToBlock)
  */
 import { execFile } from "node:child_process";
@@ -67,7 +73,7 @@ describe("instant validation", () => {
     expect(exitCode, `the build should fail, but it printed:\n${output.slice(-3000)}`).not.toBe(0);
     expect(output).toContain("during prerendering");
     expect(output).toContain(
-      'Route "/blocking-page-below-static": Next.js encountered uncached data during prerendering.',
+      'Route "/blocking-page-below-static": Next.js encountered uncached or runtime data during prerendering.',
     );
   }, 240_000);
 
@@ -76,50 +82,45 @@ describe("instant validation", () => {
     expect(output, "the prerender must have run").toContain("Pre-rendering all routes");
     expect(exitCode, `the build should fail, but it printed:\n${output.slice(-3000)}`).not.toBe(0);
     expect(output).toContain(
-      'Route "/uncached-connection": Next.js encountered uncached data during prerendering.',
+      'Route "/uncached-connection": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).toContain(
-      'Route "/uncached-fetch": Next.js encountered uncached data during prerendering.',
+      'Route "/uncached-fetch": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).toContain(
-      'Route "/uncached-no-store": Next.js encountered uncached data during prerendering.',
+      'Route "/uncached-no-store": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).toContain(
-      'Route "/runtime-cookies": Next.js encountered runtime data during prerendering.',
+      'Route "/runtime-cookies": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).toContain(
-      'Route "/unanswered-fetch": Next.js encountered uncached data during prerendering.',
+      'Route "/unanswered-fetch": Next.js encountered uncached or runtime data during prerendering.',
     );
     // Catching around the access, or chaining catch()/finally() on a fetch,
     // can't complete the shell.
     expect(output).toContain(
-      'Route "/caught-connection": Next.js encountered uncached data during prerendering.',
+      'Route "/caught-connection": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).toContain(
-      'Route "/fetch-catch": Next.js encountered uncached data during prerendering.',
+      'Route "/fetch-catch": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).toContain(
-      'Route "/fetch-finally": Next.js encountered uncached data during prerendering.',
+      'Route "/fetch-finally": Next.js encountered uncached or runtime data during prerendering.',
     );
     // A "use cache" call whose argument waits on uncached data never starts
     // its fill, so the build doesn't wait on it.
     expect(output).toContain(
-      'Route "/cached-hole-input": Next.js encountered uncached data during prerendering.',
+      'Route "/cached-hole-input": Next.js encountered uncached or runtime data during prerendering.',
     );
     // A shell that first fails on a slot's caught notFound() still reports the
     // hole its caught document then fails on.
     expect(output).toContain(
-      'Route "/slot-not-found-hole": Next.js encountered runtime data during prerendering.',
+      'Route "/slot-not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
     );
-    // With both kinds open, one abort ends the render, so the hole that
-    // rejected the shell can't be told apart: Next.js's message for build-time
-    // validation that can't pinpoint the reason.
+    // Next.js's prerender leaves `searchParams` hanging.
     expect(output).toContain(
-      'Route "/mixed-runtime-outside": Next.js encountered uncached or runtime data during prerendering.',
+      'Route "/runtime-search-params": Next.js encountered uncached or runtime data during prerendering.',
     );
-    expect(output).toContain(
-      'Route "/mixed-dynamic-outside": Next.js encountered uncached or runtime data during prerendering.',
-    );
-    expect(output).toContain("Prerender failed: 12 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 11 routes errored during static generation.");
   }, 240_000);
 });

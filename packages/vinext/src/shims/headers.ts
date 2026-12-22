@@ -1064,7 +1064,7 @@ export function headers(): Promise<Headers> & Headers {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
-  const staticShellHole = suspendForPrerenderStaticShell<Headers>("runtime", "headers()");
+  const staticShellHole = suspendForPrerenderStaticShell<Headers>("headers()");
   if (staticShellHole) {
     return _decorateSuspendingRequestApiPromise(staticShellHole);
   }
@@ -1112,7 +1112,7 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
-  const staticShellHole = suspendForPrerenderStaticShell<RequestCookies>("runtime", "cookies()");
+  const staticShellHole = suspendForPrerenderStaticShell<RequestCookies>("cookies()");
   if (staticShellHole) {
     return _decorateSuspendingRequestApiPromise(staticShellHole);
   }

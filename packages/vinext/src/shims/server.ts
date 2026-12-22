@@ -1508,7 +1508,7 @@ async function connectionImpl(): Promise<void> {
   if (pendingProbe) {
     await pendingProbe;
   }
-  const staticShellHole = suspendForPrerenderStaticShell<void>("dynamic", "connection()");
+  const staticShellHole = suspendForPrerenderStaticShell<void>("connection()");
   if (staticShellHole) {
     await staticShellHole;
   }
