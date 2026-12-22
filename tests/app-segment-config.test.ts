@@ -559,6 +559,15 @@ describe("resolveAppPageSegmentConfig", () => {
         parallelBranches: [{ ...branch, isDefault: true }],
       }).prerenderDynamicBailout,
     ).toBe(true);
+    // Nor does their force-dynamic make Next.js bail out.
+    expect(
+      resolveAppPageSegmentConfig({
+        page: {},
+        parallelBranches: [
+          { isDefault: true, layout: { dynamic: "force-dynamic" }, page: {} },
+        ],
+      }).prerenderDynamicBailout,
+    ).toBeUndefined();
     // A matched slot's layouts are in the tree, so their force-static does.
     expect(
       resolveAppPageSegmentConfig({
