@@ -479,6 +479,67 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
+  it("keeps freeze, receiver and Proxy semantics of an assignable request.cf", () => {
+    const metadata = { country: "AU" };
+    const createRequest = () => {
+      const request = new NextRequest("https://example.com/demo");
+      Object.defineProperty(request, "cf", {
+        value: undefined,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      return request;
+    };
+
+    // A frozen request rejects the write and keeps its value, as a plain one does.
+    const plainFrozen = Object.freeze(createRequest());
+    const frozen = createTrackedAppRouteRequest(createRequest());
+    Object.freeze(frozen.request);
+    expect(Reflect.set(plainFrozen, "cf", metadata)).toBe(false);
+    expect(Reflect.set(frozen.request, "cf", metadata)).toBe(false);
+    expect(Reflect.get(frozen.request, "cf")).toBeUndefined();
+
+    // A cf setter runs with the receiver of the assignment, as on a plain request.
+    const createAccessorRequest = () => {
+      const request = new NextRequest("https://example.com/demo");
+      Object.defineProperty(request, "cf", {
+        configurable: true,
+        enumerable: true,
+        get(this: { _cf?: unknown }) {
+          return this._cf;
+        },
+        set(this: { _cf?: unknown }, value: unknown) {
+          this._cf = value;
+        },
+      });
+      return request;
+    };
+    const plainChild = Object.create(createAccessorRequest()) as { _cf?: unknown };
+    Reflect.set(plainChild, "cf", metadata);
+    expect(Object.hasOwn(plainChild, "_cf")).toBe(true);
+    const accessorTracked = createTrackedAppRouteRequest(createAccessorRequest());
+    const trackedChild = Object.create(accessorTracked.request) as { _cf?: unknown };
+    expect(Reflect.set(trackedChild, "cf", metadata)).toBe(true);
+    expect(Object.hasOwn(trackedChild, "_cf")).toBe(true);
+    expect(Object.hasOwn(accessorTracked.request, "_cf")).toBe(false);
+
+    // Assigning through a Proxy around the request doesn't remove the policy.
+    const proxied = createTrackedAppRouteRequest(createRequest());
+    expect(Reflect.set(new Proxy(proxied.request, {}), "cf", metadata)).toBe(true);
+    expect(Reflect.get(proxied.request, "cf")).toBe(metadata);
+    expect(proxied.didAccessDynamicRequest()).toBe(true);
+
+    const dynamicError = createTrackedAppRouteRequest(createRequest(), {
+      requestMode: "error",
+      staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+    });
+    try {
+      Reflect.set(new Proxy(dynamicError.request, {}), "cf", metadata);
+    } catch {}
+    expect(() => Reflect.get(dynamicError.request, "cf")).toThrow("dynamic access: request.cf");
+  });
+
   it("leaves request.cf untouched for force-dynamic route handlers", () => {
     for (const value of [undefined, { country: "AU" }]) {
       const request = new NextRequest("https://example.com/demo");

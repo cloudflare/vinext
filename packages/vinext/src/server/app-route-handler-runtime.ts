@@ -604,8 +604,8 @@ export function createTrackedAppRouteRequest(
    * getter or method of the request itself runs get the original value.
    * Returns false, changing nothing, when the request can't take it: it is
    * not extensible, an intercepted property is its own and would shadow the
-   * prototype's getter, or its own cf is non-configurable, so the runtime
-   * couldn't put its policy accessor there.
+   * prototype's getter, or its own cf is non-configurable or assignable, so
+   * the runtime left it in place instead of its policy accessor.
    */
   const interceptRequestReads = (
     request: NextRequest,
@@ -619,10 +619,15 @@ export function createTrackedAppRouteRequest(
     ) => unknown,
   ): boolean => {
     const prototype = Reflect.getPrototypeOf(request);
+    const ownCf = Reflect.getOwnPropertyDescriptor(request, "cf");
     if (
       prototype === null ||
       !Reflect.isExtensible(request) ||
-      Reflect.getOwnPropertyDescriptor(request, "cf")?.configurable === false ||
+      // An own cf other than the runtime's getter-only policy accessor (a
+      // non-configurable or assignable cf left in place) would shadow the
+      // prototype's cf getter.
+      (ownCf !== undefined &&
+        (ownCf.configurable === false || "value" in ownCf || ownCf.set !== undefined)) ||
       INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key))
     ) {
       return false;
@@ -692,7 +697,7 @@ export function createTrackedAppRouteRequest(
     // Next.js hands `force-dynamic` handlers the request unchanged, and the
     // route is never cached, so there is nothing to track, cf included.
     if (requestMode === "force-dynamic") return nextRequest;
-    let rawCfMetadata = sourceCfAccessor
+    const rawCfMetadata = sourceCfAccessor
       ? undefined
       : sourceCfMetadata === undefined
         ? Reflect.get(nextRequest, "cf", nextRequest)
@@ -716,32 +721,17 @@ export function createTrackedAppRouteRequest(
           : () => rawCfMetadata,
         undefined,
       );
-    // A writable cf (or one with a setter) stays writable, as on a plain
-    // request. The written value is kept behind the policy getter, so reading
-    // it back still follows the request's policy. Writing reads no request
-    // data, so it isn't tracked.
-    const originalCfWritable = originalCfDescriptor?.writable === true;
-    const sourceCfSetter = sourceCfDescriptor?.set;
-    let cfProxyReceiver: object | undefined;
-    const controlledCfSetter =
-      sourceCfSetter || originalCfWritable
-        ? function (this: unknown, value: unknown): void {
-            if (sourceCfSetter) {
-              Reflect.apply(sourceCfSetter, requestWithOverrides, [value]);
-            } else if (this === nextRequest || this === cfProxyReceiver) {
-              rawCfMetadata = value;
-            } else {
-              // Assigning through an object that inherits from the request
-              // gives that object its own cf, as a writable data property does.
-              Object.defineProperty(this, "cf", {
-                value,
-                writable: true,
-                enumerable: true,
-                configurable: true,
-              });
-            }
-          }
-        : undefined;
+    // An own cf that can be assigned (a writable data property, or an
+    // accessor with a setter) is left as it is: an accessor can't keep a data
+    // property's assignment and freeze semantics, so such a request falls back
+    // to the Proxy, which intercepts reads of it (see interceptRequestReads).
+    // Workers metadata is copied as a read-only data property, so it never
+    // takes this path. force-static rejects cf writes, so it always hides cf.
+    const ownCfDescriptor = Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
+    const leavesAssignableCf =
+      requestMode !== "force-static" &&
+      ownCfDescriptor !== undefined &&
+      (ownCfDescriptor.writable === true || ownCfDescriptor.set !== undefined);
     // Keep request-specific Workers metadata behind one target-owned policy
     // boundary. Request methods stay bound to this branded target, so indirect
     // reads from branded Web APIs still reach the controlled accessor.
@@ -753,14 +743,12 @@ export function createTrackedAppRouteRequest(
           configurable: true,
           enumerable: originalCfDescriptor?.enumerable ?? false,
           get: controlledCfGetter,
-          set: controlledCfSetter,
         });
-      } else if (Reflect.getOwnPropertyDescriptor(nextRequest, "cf")?.configurable !== false) {
+      } else if (!leavesAssignableCf && ownCfDescriptor?.configurable !== false) {
         Object.defineProperty(nextRequest, "cf", {
           configurable: true,
           enumerable: originalCfDescriptor?.enumerable ?? false,
           get: controlledCfGetter,
-          set: controlledCfSetter,
         });
       }
     }
@@ -779,20 +767,18 @@ export function createTrackedAppRouteRequest(
     };
     const cloneTrackedRequest = (): NextRequest => {
       const cloned = runOwn(() => nextRequest.clone());
-      if (controlsOwnCf) {
-        Object.defineProperty(
-          cloned,
-          "cf",
-          sourceCfDescriptor !== undefined && !("value" in sourceCfDescriptor)
-            ? sourceCfDescriptor
-            : {
-                value: rawCfMetadata,
-                writable: originalCfWritable,
-                enumerable: originalCfDescriptor?.enumerable ?? false,
-                configurable: true,
-              },
-        );
-      }
+      // An assignable cf the runtime left in place carries its current value
+      // (or its deletion) over to the clone.
+      const clonedCfDescriptor = leavesAssignableCf
+        ? Reflect.getOwnPropertyDescriptor(nextRequest, "cf")
+        : controlsOwnCf
+          ? (sourceCfDescriptor ?? {
+              value: rawCfMetadata,
+              enumerable: originalCfDescriptor?.enumerable ?? false,
+              configurable: true,
+            })
+          : undefined;
+      if (clonedCfDescriptor) Object.defineProperty(cloned, "cf", clonedCfDescriptor);
       return wrapRequest(cloned);
     };
 
@@ -1026,6 +1012,21 @@ export function createTrackedAppRouteRequest(
             return getTrackedRequestProperty(target, prop, receiver);
         }
       },
+      set(target, prop, value, receiver) {
+        // Assigning an own data cf on the request itself updates it as on a
+        // plain request (rejected once frozen), without the cf descriptor
+        // read that OrdinarySet would make through this Proxy's traps.
+        // Accessors and other receivers keep ordinary semantics.
+        if (
+          prop === "cf" &&
+          requestMode !== "force-static" &&
+          receiver === proxiedRequest &&
+          "value" in (Reflect.getOwnPropertyDescriptor(target, "cf") ?? {})
+        ) {
+          return Reflect.set(target, prop, value, target);
+        }
+        return Reflect.set(target, prop, value, receiver);
+      },
       defineProperty(target, prop, descriptor) {
         if (prop === "cf" && requestMode === "force-static") return false;
         const currentDescriptor = Reflect.getOwnPropertyDescriptor(target, prop);
@@ -1035,7 +1036,7 @@ export function createTrackedAppRouteRequest(
             configurable: true,
             enumerable: currentDescriptor.enumerable,
             value: rawCfMetadata,
-            writable: originalCfWritable,
+            writable: false,
           });
         }
         return Reflect.defineProperty(target, prop, descriptor);
@@ -1053,7 +1054,7 @@ export function createTrackedAppRouteRequest(
                   configurable: true,
                   enumerable: descriptor.enumerable,
                   value: rawCfMetadata,
-                  writable: originalCfWritable,
+                  writable: false,
                 }
               : descriptor,
           undefined,
@@ -1097,7 +1098,7 @@ export function createTrackedAppRouteRequest(
               configurable: true,
               enumerable: descriptor.enumerable,
               value: rawCfMetadata,
-              writable: originalCfWritable,
+              writable: false,
             });
           }
         }
@@ -1106,7 +1107,6 @@ export function createTrackedAppRouteRequest(
     };
 
     proxiedRequest = new Proxy(nextRequest, requestHandler);
-    cfProxyReceiver = proxiedRequest;
     return proxiedRequest;
   };
 
