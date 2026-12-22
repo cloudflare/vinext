@@ -75,6 +75,14 @@ for (const router of ["pages-router", "app-router"] as const) {
         expect(res.status).toBe(200);
         expect(readProps(html)).toEqual({ loadedFromPackage: true });
       });
+
+      it("renders a page whose addon is required through an extensionless require target", async () => {
+        const res = await fetch(`${baseUrl}/extensionless-require`);
+        const html = await res.text();
+        expect(html).not.toContain("bindings:");
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: true });
+      });
     }
   });
 }

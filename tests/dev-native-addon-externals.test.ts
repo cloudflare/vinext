@@ -21,6 +21,15 @@ const DUAL_REQUIRE_TARGET = toSlash(path.join(NODE_MODULES, "dual-exports-native
 // The id vinext:require-condition-resolution gives the exports map's
 // `require` target.
 const DUAL_SYNTHETIC_ID = `${DUAL_REQUIRE_TARGET}.vinext-require.js`;
+// An exports map's `require` target without an extension (`"./main"`).
+const EXTENSIONLESS_REQUIRE_TARGET = toSlash(
+  path.join(NODE_MODULES, "extensionless-native-addon/main"),
+);
+const EXTENSIONLESS_SYNTHETIC_ID = `${EXTENSIONLESS_REQUIRE_TARGET}.vinext-require.js`;
+const SYNTHETIC_TARGETS = new Map([
+  [DUAL_SYNTHETIC_ID, DUAL_REQUIRE_TARGET],
+  [EXTENSIONLESS_SYNTHETIC_ID, EXTENSIONLESS_REQUIRE_TARGET],
+]);
 
 async function load(id: string, bundledPackages: readonly string[] = []): Promise<unknown> {
   const plugin = createDevNativeAddonExternalsPlugin({
@@ -28,8 +37,7 @@ async function load(id: string, bundledPackages: readonly string[] = []): Promis
     isEnabled: () => true,
     getBundledPackages: () => new Set(bundledPackages),
     isCommonJsDependency: () => true,
-    conditionalRequireTargetFile: (id) =>
-      id === DUAL_SYNTHETIC_ID ? DUAL_REQUIRE_TARGET : undefined,
+    conditionalRequireTargetFile: (id) => SYNTHETIC_TARGETS.get(id),
   });
   const hook = plugin.load;
   if (!hook || typeof hook !== "object") throw new Error("expected a load hook object");
@@ -51,6 +59,14 @@ describe("vinext:dev-native-addon-externals", () => {
   it("loads the real file behind a synthetic require-condition id", async () => {
     const literal = JSON.stringify(DUAL_REQUIRE_TARGET);
     expect(await load(DUAL_SYNTHETIC_ID)).toBe(
+      `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
+    );
+  });
+
+  it("loads an extensionless file behind a synthetic require-condition id", async () => {
+    // Node loads a `require` target without an extension as CommonJS.
+    const literal = JSON.stringify(EXTENSIONLESS_REQUIRE_TARGET);
+    expect(await load(EXTENSIONLESS_SYNTHETIC_ID)).toBe(
       `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
     );
   });

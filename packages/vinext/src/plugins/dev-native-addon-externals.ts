@@ -20,7 +20,9 @@ const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gy
 // TypeScript stays in Vite's pipeline: Node won't strip types in node_modules.
 const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+\.c?js(?:\?v=[\w-]+)?$/;
 // The real file must be one Node loads as JavaScript, too, behind a
-// synthetic id that only ends in `.js`.
+// synthetic id that only ends in `.js`: a `.js` or `.cjs` file, or, as an
+// exports map's `require` target (`"require": "./main"`), a file without an
+// extension, which Node loads as CommonJS.
 const JAVASCRIPT_FILE_RE = /\.c?js$/;
 
 /**
@@ -151,9 +153,16 @@ export function createDevNativeAddonExternalsPlugin(options: {
       filter: { id: NODE_MODULES_FILE_RE },
       async handler(id) {
         // A `require` of a package whose exports map has a distinct `require`
-        // target loads that file under a synthetic id: use the real file.
-        const file = options.conditionalRequireTargetFile(id) ?? stripViteModuleQuery(id);
-        if (!JAVASCRIPT_FILE_RE.test(file)) return null;
+        // target loads that file under a synthetic id: use the real file,
+        // which may have no extension.
+        const targetFile = options.conditionalRequireTargetFile(id);
+        const file = targetFile ?? stripViteModuleQuery(id);
+        if (
+          !JAVASCRIPT_FILE_RE.test(file) &&
+          !(targetFile !== undefined && path.extname(file) === "")
+        ) {
+          return null;
+        }
         if (!path.isAbsolute(file)) return null;
         // The dependency optimizer's output is bundled ESM, not the package.
         const environment: Environment = this.environment;
