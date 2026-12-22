@@ -255,6 +255,8 @@ function writeGsspRedirect(
     basePath: string;
     method: "getStaticProps" | "getServerSideProps";
     routeUrl: string;
+    /** Status of a `_next/data` redirect response; defaults to 200. */
+    dataStatus?: number;
   },
 ): void {
   const resolved = resolvePagesRedirect(redirect, {
@@ -306,12 +308,9 @@ function writeGsspRedirect(
     if (deploymentId) {
       dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
     }
-    res.writeHead(200, dataHeaders);
-    res.end(
-      JSON.stringify({
-        ...redirectProps,
-      }),
-    );
+    // Serialize first, as for a data response.
+    const dataJson = JSON.stringify({ ...redirectProps });
+    endDevPagesDataResponse(res, options.dataStatus ?? 200, dataHeaders, dataJson);
     return;
   }
 
@@ -322,6 +321,31 @@ function writeGsspRedirect(
     ...(resolved.statusCode === 308 ? { Refresh: `0;url=${location}` } : {}),
   });
   res.end(location);
+}
+
+/**
+ * End a `_next/data` JSON response. Node drops the body for 204 and 304 but
+ * not for 205, which production sends with no body; there, framing headers
+ * getServerSideProps set would describe bytes that never arrive.
+ */
+function endDevPagesDataResponse(
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string | string[] | number>,
+  json: string,
+): void {
+  if (status !== 205) {
+    res.writeHead(status, headers);
+    res.end(json);
+    return;
+  }
+  const framing = new Set(["content-encoding", "content-length", "transfer-encoding"]);
+  const bodylessHeaders = Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !framing.has(name.toLowerCase())),
+  );
+  for (const name of framing) res.removeHeader(name);
+  res.writeHead(status, bodylessHeaders);
+  res.end();
 }
 
 function stripDevPagesNotFoundFramingHeaders(res: ServerResponse): void {
@@ -988,6 +1012,22 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
+    // Like Next.js (base-server.ts, then the route module's `prepare`), decide
+    // the data request's matched path before the page renders, and before a
+    // direct /404 or /500 request gets its status: a status getServerSideProps
+    // sets, a notFound or a failed render keeps it.
+    if (isDataReq && (statusCode ?? res.statusCode) === 200) {
+      // Like Next.js's removeTrailingSlash, a locale root is `/fr`, not `/fr/`.
+      const routePathname = patternToNextFormat(route.pattern);
+      res.setHeader(
+        "x-nextjs-matched-path",
+        locale
+          ? routePathname === "/"
+            ? `/${locale}`
+            : `/${locale}${routePathname}`
+          : routePathname,
+      );
+    }
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
     // with that status. Next exempts only /404 data requests. As in the prod
     // handler, a middleware rewrite status wins.
@@ -1452,6 +1492,10 @@ export function createSSRHandler(
               basePath,
               method: "getServerSideProps",
               routeUrl: url,
+              // Next.js ends a data redirect on the same res getServerSideProps
+              // wrote, so a status it set there is kept. A middleware rewrite
+              // status wins, as in production.
+              dataStatus: statusCode ?? res.statusCode,
             });
             return;
           }
@@ -1736,10 +1780,6 @@ export function createSSRHandler(
             dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
           }
-          if ((statusCode ?? 200) === 200) {
-            const matchedPathname = `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`;
-            dataHeaders["x-nextjs-matched-path"] = matchedPathname;
-          }
           if (gsspExtraHeaders) {
             for (const [k, v] of Object.entries(gsspExtraHeaders)) {
               dataHeaders[k] = v;
@@ -1759,8 +1799,10 @@ export function createSSRHandler(
               dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
             }
           }
-          res.writeHead(statusCode ?? 200, dataHeaders);
-          res.end(JSON.stringify(renderProps));
+          // Serialize first, so props JSON can't serialize still fail the
+          // request.
+          const dataJson = JSON.stringify(renderProps);
+          endDevPagesDataResponse(res, statusCode ?? 200, dataHeaders, dataJson);
           _renderEnd = now();
           return;
         }

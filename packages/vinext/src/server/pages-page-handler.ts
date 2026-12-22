@@ -119,6 +119,7 @@ import {
   hasPagesGetInitialProps,
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
+import { logPrerenderPageError } from "./prerender-error-log.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 import {
@@ -899,7 +900,19 @@ export function createPagesPageHandler(
       resolveSentResponse = resolve;
     });
     const reportSsrError = async (e: unknown) => {
-      logRequestError("[vinext] SSR error:", e);
+      // A build-time prerender reports the failed page as `next build` does
+      // (export/worker.ts), once: the forced /500 or _error render that follows
+      // a failure logs its own error without the page's line again. A served
+      // request logs as `next start` does.
+      if (
+        !isInternalErrorRender &&
+        typeof process !== "undefined" &&
+        process.env?.VINEXT_PRERENDER === "1"
+      ) {
+        logPrerenderPageError(url.split("?")[0] ?? url, e);
+      } else {
+        logRequestError("[vinext] SSR error:", e);
+      }
       await reportRequestError(
         e,
         {
@@ -1578,9 +1591,15 @@ export function createPagesPageHandler(
               headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, deploymentId);
             }
           }
+          // Next.js answers a data request on the same res getServerSideProps
+          // wrote, so a status it set there (seeded with the page's own
+          // status) reaches the client, as on the HTML response.
           return finalizePagesPreviewResponse(
             withBrowserPolicy(
-              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, { headers }),
+              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
+                headers,
+                status: gsspRes ? gsspRes.statusCode : undefined,
+              }),
             ),
             preview,
           );

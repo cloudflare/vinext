@@ -135,6 +135,13 @@ export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life
 export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
 
 /**
+ * Prerender-only App marker naming the route that answered past a
+ * `dynamicParams = false` route that rejected the path. The build seeds the
+ * render under that route's own cache entry, as runtime stores it.
+ */
+export const VINEXT_PRERENDER_RESUMED_ROUTE_HEADER = "x-vinext-prerender-resumed-route";
+
+/**
  * Pages page handler → request pipeline marker naming the `fallback: false`
  * route pattern that rejected the path. The pipeline strips it and resumes
  * routing past that route, as Next.js does on `NoFallbackError`.
@@ -347,6 +354,7 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
