@@ -109,6 +109,25 @@ function isEdgeRuntimePageModule(pageModule: PagesStaticPathsUsageModule): boole
 }
 
 /**
+ * Call a page's `getStaticPaths` export. Next.js treats any truthy export as
+ * present and then calls it: `next build` (build/utils.ts `isPageStatic`:
+ * `hasStaticPaths = !!getStaticPaths`) and `next dev` (base-server.ts:
+ * `components.getStaticPaths || isAppPath`, then server/dev/static-paths-worker.ts)
+ * both pass it to build/static-paths/pages.ts `buildPagesStaticPaths`, so an
+ * export that isn't a function throws a TypeError, which fails the build or
+ * the request.
+ */
+export function callPagesStaticPaths<T = unknown>(
+  getStaticPaths: unknown,
+  context: { locales: string[]; defaultLocale: string },
+): T | Promise<T> {
+  if (typeof getStaticPaths !== "function") {
+    throw new TypeError("getStaticPaths is not a function");
+  }
+  return getStaticPaths(context);
+}
+
+/**
  * The `getStaticPaths` checks `next build` runs on a `getStaticProps` page
  * while it collects page data, before any render, on every runtime. They
  * throw before render.tsx's checks would, with their own wording.

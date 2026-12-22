@@ -232,8 +232,8 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
   );
   fs.writeFileSync(path.join(stylesDir, "page.module.css"), ".pageText { margin-left: 29px; }\n");
   fs.writeFileSync(
-    path.join(stylesDir, "side-effect.css"),
-    ".side-effect-text { margin-bottom: 37px; }\n",
+    path.join(stylesDir, "side-effect.module.css"),
+    ".sideEffectText { margin-bottom: 37px; }\n",
   );
   fs.writeFileSync(
     path.join(stylesDir, "type-only.module.css"),
@@ -260,7 +260,15 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
     path.join(libDir, "reexport.ts"),
     'export { transitiveClassName } from "./transitive";\n',
   );
-  fs.writeFileSync(path.join(libDir, "side-effect.ts"), 'import "../styles/side-effect.css";\n');
+  // A Pages-only app may import global CSS only from pages/_app (Next.js
+  // css-global error), so the page's side-effect module uses a CSS Module.
+  fs.writeFileSync(
+    path.join(libDir, "side-effect.ts"),
+    'import sideEffectStyles from "../styles/side-effect.module.css";\n' +
+      'if (typeof document !== "undefined") {\n' +
+      "  document.documentElement.classList.add(sideEffectStyles.sideEffectText);\n" +
+      "}\n",
+  );
   fs.writeFileSync(
     path.join(libDir, "type-only.ts"),
     'import "../styles/type-only.module.css";\n' +
@@ -321,7 +329,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "/styles/app.module.css",
       "/styles/transitive.module.css",
       "/styles/page.module.css",
-      "/styles/side-effect.css",
+      "/styles/side-effect.module.css",
     ],
     isrDevStylesheetHrefs: [
       "/styles/global%20style.css",
@@ -340,7 +348,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "styles/app.module.css",
       "styles/transitive.module.css",
     ],
-    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.css"],
+    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.module.css"],
     isrManifestAssets: ["styles/isr.module.css"],
     errorManifestAssets: ["styles/error.module.css"],
     cssMarkers: [
@@ -8530,6 +8538,75 @@ describe("Production server middleware (Pages Router)", () => {
     expect(await revalidate({ "x-mw-drop-if-none-match": "1" })).toBe(200);
   });
 
+  // Next.js's optimizer fetches a public file through its static handler and
+  // serves it with that response's ETag base64url-encoded (extractEtag),
+  // unquoted, answering it with a 304 (sendEtagResponse).
+  it("sends a public /_next/image source's ETag encoded and answers it with a 304", async () => {
+    const direct = await fetch(`${prodUrl}/heart.png`);
+    const fileEtag = direct.headers.get("etag");
+    expect(fileEtag).toMatch(/^W\/"/);
+    await direct.arrayBuffer();
+
+    const imageUrl = new URL(`${prodUrl}/_next/image?url=%2Fheart.png&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from(fileEtag!).toString("base64url"));
+    expect(first.headers.get("last-modified")).toBeNull();
+    await first.arrayBuffer();
+
+    const revalidate = (url: URL, headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        httpGet(url, { headers }, (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode ?? 0));
+        }).on("error", reject);
+      });
+    expect(await revalidate(imageUrl, { "If-None-Match": etag! })).toBe(304);
+    expect(await revalidate(imageUrl, { "If-None-Match": `W/${etag}` })).toBe(304);
+    // The 304 has only the headers Next.js sets before sendEtagResponse ends it.
+    const notModifiedHeaders = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      httpGet(imageUrl, { headers: { "If-None-Match": etag! } }, (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.headers));
+      }).on("error", reject);
+    });
+    expect(notModifiedHeaders.etag).toBe(etag);
+    expect(notModifiedHeaders.vary).toBe("Accept");
+    expect(notModifiedHeaders["cache-control"]).toBe(first.headers.get("cache-control"));
+    for (const name of [
+      "content-security-policy",
+      "content-disposition",
+      "x-content-type-options",
+      "content-type",
+      "accept-ranges",
+    ]) {
+      expect(notModifiedHeaders[name], name).toBeUndefined();
+    }
+    expect(await revalidate(imageUrl, { "If-None-Match": fileEtag! })).toBe(200);
+    // Next.js's image response has no Last-Modified, so fresh() never matches
+    // If-Modified-Since, even beside a matching If-None-Match.
+    const lastModified = direct.headers.get("last-modified")!;
+    expect(await revalidate(imageUrl, { "If-Modified-Since": lastModified })).toBe(200);
+    expect(
+      await revalidate(imageUrl, { "If-None-Match": etag!, "If-Modified-Since": lastModified }),
+    ).toBe(200);
+    // The image handler reads the request headers after middleware's overrides.
+    expect(
+      await revalidate(imageUrl, { "If-None-Match": etag!, "x-mw-drop-if-none-match": "1" }),
+    ).toBe(200);
+
+    // Next.js's static handler keeps an ETag `headers()` set, and extractEtag
+    // encodes that one.
+    const stagedUrl = new URL(`${prodUrl}/_next/image?url=%2Fheart.png%3Fetag%3Dstaged&w=64&q=75`);
+    const staged = await fetch(stagedUrl);
+    expect(staged.status).toBe(200);
+    const stagedEtag = staged.headers.get("etag");
+    expect(stagedEtag).toBe(Buffer.from('"staged-source-etag"').toString("base64url"));
+    await staged.arrayBuffer();
+    expect(await revalidate(stagedUrl, { "If-None-Match": stagedEtag! })).toBe(304);
+  });
+
   // Next.js' fetchInternalImage runs the source with the image request's
   // method, and HEAD as GET.
   it("runs an API route /_next/image source with the image request's method", async () => {
@@ -12024,12 +12101,13 @@ describe("Pages production asset manifest reuse", () => {
         await fsp.writeFile(
           path.join(root, "pages", "index.tsx"),
           `
-import "./style.css";
+import styles from "./style.module.css";
 export const getServerSideProps = () => ({ props: {} });
-export default function Page() { return <p>manifest reuse</p>; }
+export default function Page() { return <p className={styles.text}>manifest reuse</p>; }
 `,
         );
-        await fsp.writeFile(path.join(root, "pages", "style.css"), "p { color: red }");
+        // A CSS Module: a Pages-only app may import global CSS only from _app.
+        await fsp.writeFile(path.join(root, "pages", "style.module.css"), ".text { color: red }");
         await fsp.copyFile(
           path.join(root, "pages", "index.tsx"),
           path.join(root, "pages", "other.tsx"),
