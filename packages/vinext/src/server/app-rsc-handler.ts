@@ -893,6 +893,7 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   hasInterceptionId: (interceptionId: string) => boolean;
   loadPrerenderPagesRoutes?: () => Promise<unknown>;
   loadPrerenderPagesAppComponent?: () => Promise<unknown>;
+  loadPrerenderPagesErrorPageRoute?: () => Promise<unknown>;
   matchInterceptRoute?: (
     pathname: string,
     sourcePathname: string,
@@ -1406,6 +1407,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       getMetadataRoutePaths: options.getPrerenderMetadataRoutePaths,
       loadPagesRoutes: options.loadPrerenderPagesRoutes,
       loadPagesAppComponent: options.loadPrerenderPagesAppComponent,
+      loadPagesErrorPageRoute: options.loadPrerenderPagesErrorPageRoute,
       pathname,
       rootParamNamesByPattern: options.rootParamNamesByPattern,
       staticParamsMap: options.staticParamsMap,

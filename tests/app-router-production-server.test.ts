@@ -2904,6 +2904,74 @@ describe("App Router Production server (startProdServer)", () => {
     }
   });
 
+  // Next.js's optimizer fetches a public file through its static handler and
+  // serves it with that response's ETag base64url-encoded (extractEtag),
+  // unquoted, answering it with a 304 (sendEtagResponse).
+  it("sends a public /_next/image source's ETag encoded and answers it with a 304", async () => {
+    const direct = await fetch(`${baseUrl}/heart.png`);
+    const fileEtag = direct.headers.get("etag");
+    expect(fileEtag).toMatch(/^W\/"/);
+    const fileBody = Buffer.from(await direct.arrayBuffer());
+
+    const imageUrl = new URL(`${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from(fileEtag!).toString("base64url"));
+    await first.arrayBuffer();
+
+    // fetch() adds `Cache-Control: no-cache` to conditional requests, so
+    // revalidate over raw HTTP like a browser does.
+    for (const ifNoneMatch of [etag!, `W/${etag}`, `other, ${etag}`]) {
+      const notModified = await rawHttpRequest(imageUrl, {
+        headers: { "If-None-Match": ifNoneMatch },
+      });
+      expect(notModified.status, ifNoneMatch).toBe(304);
+      expect(notModified.headers.etag).toBe(etag);
+      expect(notModified.body).toHaveLength(0);
+      // Only the headers Next.js sets before sendEtagResponse ends the response.
+      // (The fixture's headers() rule for /_next/image adds its own CSP and
+      // Content-Type to every response of the endpoint, as Next.js does.)
+      expect(notModified.headers.vary).toBe("Accept");
+      expect(notModified.headers["cache-control"]).toBe(first.headers.get("cache-control"));
+      expect(notModified.headers["content-security-policy"]).toBe("config-csp");
+      for (const name of ["content-disposition", "x-content-type-options", "accept-ranges"]) {
+        expect(notModified.headers[name], name).toBeUndefined();
+      }
+    }
+    const rawEtag = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": fileEtag! } });
+    expect(rawEtag.status).toBe(200);
+    expect(rawEtag.headers.etag).toBe(etag);
+    // Next.js's image response has no Last-Modified, so fresh() never matches
+    // If-Modified-Since, even beside a matching If-None-Match.
+    expect(rawEtag.headers["last-modified"]).toBeUndefined();
+    const lastModified = direct.headers.get("last-modified")!;
+    const revalidations: Record<string, string>[] = [
+      { "If-Modified-Since": lastModified },
+      { "If-None-Match": etag!, "If-Modified-Since": lastModified },
+      // The image handler reads the request headers after middleware's overrides.
+      { "If-None-Match": etag!, "x-mw-drop-if-none-match": "1" },
+    ];
+    for (const headers of revalidations) {
+      const revalidated = await rawHttpRequest(imageUrl, { headers });
+      expect(revalidated.status, JSON.stringify(headers)).toBe(200);
+      expect(revalidated.body).toEqual(fileBody);
+    }
+  });
+
+  // Next.js's static handler keeps an ETag `headers()` set, and extractEtag
+  // encodes that one.
+  it("encodes the ETag headers() stages for a public /_next/image source", async () => {
+    const imageUrl = new URL(`${baseUrl}/_next/image?url=%2Fheart.png%3Fetag%3Dstaged&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from('"staged-source-etag"').toString("base64url"));
+    await first.arrayBuffer();
+    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
+    expect(notModified.status).toBe(304);
+  });
+
   // Ported from Next.js: test/e2e/og-api/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/og-api/index.test.ts
   // ("should work in app route in node runtime after image optimization").
@@ -3028,6 +3096,31 @@ describe("App Router Production server (startProdServer)", () => {
     expect(html.status).toBe(400);
     expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
     expect(await html.text()).toBe("The requested resource isn't a valid image.");
+  });
+
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image"). Next.js' imageOptimizerTransform
+  // keeps the type-not-allowed message for SVG without dangerouslyAllowSVG.
+  it("refuses a public file that is no image as an invalid /_next/image source", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Ftest1.js&w=64&q=75`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+
+    const svg = await fetch(`${baseUrl}/_next/image?url=%2Ftransparent-image.svg&w=64&q=75`);
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  // Next.js' detectContentType types a source by its bytes, not its name.
+  it("answers a refused public file as its bytes are typed, not its extension", async () => {
+    const svgAsText = await fetch(`${baseUrl}/_next/image?url=%2Fsvg-as-text.txt&w=64&q=75`);
+    expect(svgAsText.status).toBe(400);
+    expect(await svgAsText.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const textAsSvg = await fetch(`${baseUrl}/_next/image?url=%2Ftext-as-image.svg&w=64&q=75`);
+    expect(textAsSvg.status).toBe(400);
+    expect(await textAsSvg.text()).toBe("The requested resource isn't a valid image.");
   });
 
   describe("with basePath", () => {

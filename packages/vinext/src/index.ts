@@ -298,6 +298,7 @@ import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.j
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
+import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
@@ -367,6 +368,11 @@ import {
   createGoogleFontsPlugin,
   createLocalFontsPlugin,
 } from "./plugins/fonts.js";
+import {
+  createFontCssPlugin,
+  createFontCssStore,
+  FONT_CSS_MODULE_ID_RE,
+} from "./plugins/font-css.js";
 import { computeClientRuntimeMetadata } from "./utils/client-runtime-metadata.js";
 import { assertSubresourceIntegrityAlgorithm } from "./build/subresource-integrity.js";
 import {
@@ -1953,6 +1959,19 @@ function createStaticImageAsset(imagePath: string): { fileName: string; source: 
 const _shimsDir = path.resolve(__dirname, "shims") + "/";
 const _serverDir = path.resolve(__dirname, "server");
 const _fontGoogleShimPath = resolveShimModulePath(_shimsDir, "font-google");
+
+/**
+ * Whether a module id is one a `next/font` import resolves to: a loader shim,
+ * or the Google fonts virtual module `vinext:google-fonts` points it at.
+ */
+function isFontLoaderModuleId(id: string): boolean {
+  if (id.startsWith(RESOLVED_VIRTUAL_GOOGLE_FONTS)) return true;
+  const file = stripViteModuleQuery(id);
+  return (
+    file.startsWith(_shimsDir) &&
+    /^font-(?:google|local)\.[cm]?[jt]sx?$/.test(file.slice(_shimsDir.length))
+  );
+}
 const _appBrowserServerActionClientPath = resolveShimModulePath(
   _serverDir,
   "app-browser-server-action-client",
@@ -2285,6 +2304,11 @@ type InternalVinextOptions = VinextOptions & {
   __pagesClientAssetsModule?: string | null;
   /** Build output root of the parent build, for the auxiliary Pages build. */
   __buildOutDir?: string;
+  /**
+   * Where the parent build's client output serves self-hosted Google font
+   * files (`_vinext_fonts/`), for the auxiliary Pages build to copy its own to.
+   */
+  __googleFontServedDir?: string | null;
 };
 
 type InternalUserConfig = UserConfig & {
@@ -2442,6 +2466,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // default RSC, SSR and client output directories and the server metadata
   // (BUILD_ID, vinext-server.json, prerender output) live below it.
   let buildOutDir = internalOptions.__buildOutDir ?? "dist";
+  // Where the client build serves self-hosted Google font files — see
+  // createGoogleFontsPlugin in src/plugins/fonts.ts.
+  const googleFontServedDir = { dir: internalOptions.__googleFontServedDir ?? null };
   let hasUserBuildOutDir = internalOptions.__buildOutDir !== undefined;
   let buildLifecycleEnabled = false;
   let hasPlainPagesBuildEnvironments = false;
@@ -2576,6 +2603,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let fontOwnerRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
   let fontOwnerGlobalNotFoundFiles: string[] = [];
   const fontOwnerKeys = new Set<string>();
+  // The CSS modules of the App Router's server font calls — see src/plugins/font-css.ts
+  const fontCss = { store: createFontCssStore() };
   const serverEntryKindsByEnvironment = new Map<string, Set<string>>();
   const serverRuntimeOutputDirs = new Set<string>();
 
@@ -3402,6 +3431,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           __skipBuildLifecycle: true,
           __pagesClientAssetsModule: pagesClientAssetsModule,
           __buildOutDir: buildOutDir,
+          __googleFontServedDir: googleFontServedDir.dir,
         } as InternalVinextOptions),
       emptyOutDir: buildEmptyOutDir,
       hasAppDir,
@@ -3899,6 +3929,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // `css-modules-data-urls` fixture. See plugins/css-data-url.ts.
     dataUrlCssPlugin(),
     createCssModuleImportCompatibilityPlugin(),
+    // Rejects first-party global CSS imported outside pages/_app in a
+    // Pages-only project, like next build. See plugins/pages-global-css-imports.ts.
+    createPagesGlobalCssImportsPlugin({
+      // Turbopack skips the check when an `app/` directory exists, even when
+      // vinext's App Router is disabled.
+      isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
+      pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
+      getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+      canonicalize,
+      includeExternalCssImports: () => nextConfig?.includeExternalCssImports ?? false,
+    }),
     // Pins `build.cssTarget` where the app leaves it unset. See plugins/css-target.ts.
     createCssTargetPlugin(),
     createDevServerLifecyclePlugin(
@@ -7073,7 +7114,11 @@ export const loadServerActionClient = ${
 
       transform: {
         filter: {
-          id: /\.(?:css|scss|sass|less|styl|stylus)(?:\?|$)/i,
+          id: {
+            include: /\.(?:css|scss|sass|less|styl|stylus)(?:\?|$)/i,
+            // A font CSS module names the files its preloads import.
+            exclude: FONT_CSS_MODULE_ID_RE,
+          },
           code: "url(",
         },
         handler(code, id) {
@@ -10140,9 +10185,10 @@ export const loadServerActionClient = ${
       ownerKeys: fontOwnerKeys,
     }),
     // Google Fonts import rewrite + self-hosting — see src/plugins/fonts.ts
-    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir),
+    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir, fontCss, googleFontServedDir),
     // Local font path resolution — see src/plugins/fonts.ts
-    createLocalFontsPlugin(_shimsDir),
+    createLocalFontsPlugin(_shimsDir, fontCss),
+    createFontCssPlugin(fontCss.store),
     // Barrel import optimization:
     // Rewrites `import { Slot } from "radix-ui"` → `import * as Slot from "@radix-ui/react-slot"`
     // for packages listed in optimizePackageImports or DEFAULT_OPTIMIZE_PACKAGES.
@@ -11049,6 +11095,8 @@ export const loadServerActionClient = ${
         getRoutelessFiles: () => clientReferenceRoutelessFiles,
         getGlobalNotFoundFiles: () => fontOwnerGlobalNotFoundFiles,
         ownerKeys: fontOwnerKeys,
+        fontCssStore: fontCss.store,
+        isFontLoaderModule: isFontLoaderModuleId,
       }),
     );
     plugins.push(createScanBuildCssPlugin());

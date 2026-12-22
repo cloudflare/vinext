@@ -337,7 +337,12 @@ async function imageEtag(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
  * of the bytes. Like Next.js, the value is sent as is, unquoted.
  */
 async function routeImageSourceEtag(upstreamEtag: string | null, bytes: Uint8Array<ArrayBuffer>) {
-  return upstreamEtag ? base64url(new TextEncoder().encode(upstreamEtag)) : imageEtag(bytes);
+  return upstreamEtag ? encodeUpstreamEtag(upstreamEtag) : imageEtag(bytes);
+}
+
+/** Next.js's `extractEtag` for a source that sent an ETag: it base64url-encodes it. */
+export function encodeUpstreamEtag(upstreamEtag: string): string {
+  return base64url(new TextEncoder().encode(upstreamEtag));
 }
 
 /**
@@ -390,11 +395,36 @@ async function bufferRouteImageSource(
  * that starts with a BOM, whitespace or a comment. Next.js' other fallback
  * detectors are not ported.
  */
-const SVG_ROOT_ELEMENT = /<svg\s([^>"']|"[^"]*"|'[^']*')*>/;
+const SVG_DETECTION_LENGTH = 1000;
 function detectSvgContentType(bytes: Uint8Array): string | null {
-  return SVG_ROOT_ELEMENT.test(new TextDecoder().decode(bytes.subarray(0, 1000)))
+  return hasSvgRootElement(new TextDecoder().decode(bytes.subarray(0, SVG_DETECTION_LENGTH)))
     ? "image/svg+xml"
     : null;
+}
+
+/**
+ * Whether `text` matches image-size's SVG root pattern,
+ * `/<svg\s([^>"']|"[^"]*"|'[^']*')*>/`, in one pass: every `<svg` and
+ * whitespace starts a scan outside quotes, and the scans are kept as the set
+ * of quote states they are in, so overlapping starts cost nothing extra.
+ */
+function hasSvgRootElement(text: string): boolean {
+  let outside = false;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (outside && char === ">") return true;
+    const nextOutside: boolean =
+      (outside && char !== '"' && char !== "'") ||
+      (inDouble && char === '"') ||
+      (inSingle && char === "'") ||
+      (i >= 4 && text.startsWith("<svg", i - 4) && /\s/.test(char));
+    inDouble = (outside && char === '"') || (inDouble && char !== '"');
+    inSingle = (outside && char === "'") || (inSingle && char !== "'");
+    outside = nextOutside;
+  }
+  return false;
 }
 
 type StreamRead = { bytes: Uint8Array<ArrayBuffer>; chunkCount: number };
@@ -661,12 +691,115 @@ const ANIMATABLE_IMAGE_CONTENT_TYPES = new Set(["image/webp", "image/png", "imag
 export const IMAGE_TYPE_NOT_ALLOWED_MESSAGE =
   '"url" parameter is valid but image type is not allowed';
 
-function imageTypeNotAllowedResponse(): Response {
-  return new Response(IMAGE_TYPE_NOT_ALLOWED_MESSAGE, { status: 400 });
-}
-
 function imageMediaType(contentType: string | null): string {
   return contentType?.split(";")[0].trim().toLowerCase() ?? "";
+}
+
+/**
+ * Next.js's 400 body for a source of a type vinext refuses to serve. Like
+ * Next.js' imageOptimizerTransform (image-optimizer/transform.ts), a source
+ * that is no image, such as a text file, a PDF or a page's HTML, is not a
+ * valid image; an image type vinext refuses, such as SVG without
+ * dangerouslyAllowSVG, is a type not allowed.
+ */
+export function refusedImageSourceMessage(contentType: string | null): string {
+  return imageMediaType(contentType).startsWith("image/")
+    ? IMAGE_TYPE_NOT_ALLOWED_MESSAGE
+    : INVALID_IMAGE_SOURCE_MESSAGE;
+}
+
+/** How many of a refused source's first bytes its type is detected from. */
+export const REFUSED_IMAGE_SOURCE_PROBE_LENGTH = SVG_DETECTION_LENGTH;
+
+/**
+ * Next.js's 400 body for a refused source, from the type its first bytes have,
+ * as Next.js' detectContentType types every source by its bytes, whatever type
+ * it was declared or named with: its signatures, then the SVG validator, which
+ * types an SVG whose root element follows a BOM, whitespace or a comment.
+ * `sourceLength` is the whole source's length, or Infinity when unknown.
+ */
+export function refusedImageSourceMessageForBytes(head: Uint8Array, sourceLength: number): string {
+  return refusedImageSourceMessage(
+    sniffImageContentType(head, sourceLength) ?? detectSvgContentType(head),
+  );
+}
+
+/**
+ * The 400 for a source `isSafeImageContentType` refused, typed by its first
+ * bytes, which only this error path reads: at most
+ * REFUSED_IMAGE_SOURCE_PROBE_LENGTH of them are kept. A head that declares an
+ * `ftyp` box past them is counted on, up to the box's size within `limit`, so
+ * the box is checked against the source's length as Next.js checks it against
+ * the whole source; a source read past `limit` answers 413, as Next.js does
+ * before typing it. An abort of `signal` cancels the source, so a stalled one
+ * stops, and nobody receives the answer.
+ */
+async function refusedImageSourceResponse(
+  source: Response,
+  signal: AbortSignal,
+  limit: number,
+): Promise<Response> {
+  const head = new Uint8Array(REFUSED_IMAGE_SOURCE_PROBE_LENGTH);
+  let length = 0;
+  let total = 0;
+  // Like the reader of a source bound for the optimizer, stop once the source
+  // crosses `limit`, even within the probe's bytes.
+  let needed = Math.min(head.byteLength, limit + 1);
+  let done = !source.body;
+  let failed = false;
+  let failure: unknown;
+  if (source.body) {
+    const reader = source.body.getReader();
+    const cancel = (reason?: unknown) => {
+      reader.cancel(reason).catch(() => {
+        /* the source is discarded either way */
+      });
+    };
+    const onAbort = () => cancel(signal.reason);
+    try {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      while (total < needed) {
+        const read = await reader.read();
+        if (read.done) {
+          done = true;
+          break;
+        }
+        if (length < head.byteLength) {
+          const prefix = read.value.subarray(0, head.byteLength - length);
+          head.set(prefix, length);
+          length += prefix.byteLength;
+          if (length === head.byteLength) {
+            needed = Math.max(needed, Math.min(ftypBoxSize(head), limit + 1));
+          }
+        }
+        total += read.value.byteLength;
+      }
+    } catch (error) {
+      // Like a source bound for the optimizer, one that fails while it is
+      // read is an invalid upstream response.
+      failed = true;
+      failure = error;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (!done) cancel();
+  }
+  if (signal.aborted) return upstreamImageSourceFailedResponse();
+  if (failed) {
+    console.error("[vinext] Image source response failed:", failure);
+    return upstreamImageSourceFailedResponse();
+  }
+  // Next.js reads a source within `limit` before typing it, so one that
+  // crosses it is too large, whatever its type.
+  if (total > limit) return sourceTooLargeResponse();
+  return new Response(
+    refusedImageSourceMessageForBytes(
+      head.subarray(0, length),
+      done ? total : Number.POSITIVE_INFINITY,
+    ),
+    { status: 400 },
+  );
 }
 
 /**
@@ -705,13 +838,16 @@ const IMAGE_SIGNATURE_LENGTH = 12;
  * text document, such as an SVG starting `<!--ftypavif-->`, from matching.
  */
 function hasFtypBox(bytes: Uint8Array, sourceLength: number, brand: readonly number[]): boolean {
-  if (bytes.byteLength < IMAGE_SIGNATURE_LENGTH) return false;
-  const boxSize = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+  const boxSize = ftypBoxSize(bytes);
   if (boxSize < 16 || boxSize > sourceLength) return false;
-  return (
-    [0x66, 0x74, 0x79, 0x70].every((byte, i) => bytes[i + 4] === byte) &&
-    brand.every((byte, i) => bytes[i + 8] === byte)
-  );
+  return brand.every((byte, i) => bytes[i + 8] === byte);
+}
+
+/** The size an `ftyp` box at the start of `bytes` declares, or 0 when there is none. */
+function ftypBoxSize(bytes: Uint8Array): number {
+  if (bytes.byteLength < IMAGE_SIGNATURE_LENGTH) return 0;
+  if (![0x66, 0x74, 0x79, 0x70].every((byte, i) => bytes[i + 4] === byte)) return 0;
+  return ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
 }
 
 /**
@@ -897,15 +1033,84 @@ export function sourceImageCacheControl(
   return `public, max-age=${maxAge}, must-revalidate`;
 }
 
+/**
+ * Next.js's `upstreamEtag` for a source that sent an ETag: the ETag,
+ * base64url-encoded by extractEtag. A route's buffered source already carries
+ * it. Null for a source without one, whose bytes servePassthroughImage hashes.
+ */
+function passthroughImageEtag(source: Response, routeSource: boolean): string | null {
+  const etag = source.headers.get("ETag");
+  // Like extractEtag's truthiness check, an empty ETag counts as none.
+  if (!etag) return null;
+  return routeSource ? etag : encodeUpstreamEtag(etag);
+}
+
+/**
+ * Serve a source as-is. Like Next.js, which buffers every source and hashes
+ * its bytes when it sent no ETag (extractEtag), a source without an ETag is
+ * read whole, within `images.maximumResponseBody`, so the image carries a
+ * validator; past the limit it answers 413, as Next.js does. A source with an
+ * ETag streams, unless the request's If-None-Match holds that ETag: Next.js
+ * reads the source within the limit before its ETag check, so the source is
+ * read whole first, and one past the limit or that fails answers as it would
+ * without the header rather than with a 304. A body that was already read
+ * throws, for the caller to fetch the source again.
+ */
+async function servePassthroughImage(
+  source: Response,
+  body: ReadableStream<Uint8Array>,
+  cacheControl: string,
+  etag: string | null,
+  options: {
+    config: ImageConfig | undefined;
+    limit: number;
+    request: Request;
+    readLength: number | null;
+  },
+): Promise<Response> {
+  const { config, limit, request, readLength } = options;
+  const { signal } = request;
+  if (etag !== null && !isFreshImageRequest(request, etag)) {
+    return createPassthroughImageResponse(source, body, cacheControl, etag, config, readLength);
+  }
+  // Like the streamed path, a body that is locked or was partly read (its
+  // reader released) throws here, so the caller fetches the source again
+  // rather than hashing a truncated image.
+  const unread = new Response(body).body!;
+  let read: StreamRead | null;
+  try {
+    read = await readStreamWhole(unread, signal, limit);
+  } catch (error) {
+    // A replayed source that grows past the limit while it is read.
+    if (error instanceof ImageSourceTooLargeError) return sourceTooLargeResponse();
+    console.error("[vinext] Image source response failed:", error);
+    return upstreamImageSourceFailedResponse();
+  }
+  // Nobody receives the response to an aborted request.
+  if (signal.aborted) return upstreamImageSourceFailedResponse();
+  if (read === null) return sourceTooLargeResponse();
+  const { bytes } = read;
+  return createPassthroughImageResponse(
+    source,
+    bytes,
+    cacheControl,
+    etag ?? (await imageEtag(bytes)),
+    config,
+    bytes.byteLength,
+  );
+}
+
 function createPassthroughImageResponse(
   source: Response,
   body: BodyInit | null,
   cacheControl: string,
+  etag: string | null,
   config?: ImageConfig,
   readLength: number | null = null,
 ): Response {
   const headers = new Headers(source.headers);
   setImageResponseHeaders(headers, cacheControl, config);
+  if (etag !== null) headers.set("ETag", etag);
   // A source read whole is sent at the length read, whatever it declared.
   if (readLength !== null) headers.set("Content-Length", String(readLength));
   return new Response(body, { status: 200, headers });
@@ -962,8 +1167,9 @@ const DEV_SOURCE_IMAGE_CACHE_CONTROL = "public, max-age=0, must-revalidate";
  *
  * Parses and validates the request, fetches the source image via the provided
  * handlers, optionally transforms it, and returns the response with appropriate
- * cache headers. Like Next.js's sendEtagResponse, an image made from a route's
- * source answers a request whose If-None-Match holds its ETag with a 304.
+ * cache headers. Like Next.js's sendEtagResponse, which every optimized image
+ * goes through, an image answers a request whose If-None-Match holds its ETag
+ * with a 304.
  */
 export async function handleImageOptimization(
   request: Request,
@@ -974,7 +1180,19 @@ export async function handleImageOptimization(
 ): Promise<Response> {
   const state = { routeSource: false, isDev: options.isDev === true };
   const response = await optimizeImageRequest(request, handlers, allowedWidths, imageConfig, state);
-  return state.routeSource ? notModifiedImageResponse(request, response) : response;
+  return notModifiedImageResponse(request, response);
+}
+
+/** Whether Next.js's sendEtagResponse would answer the request with a 304. */
+function isFreshImageRequest(request: Request, etag: string): boolean {
+  return isFreshForEtag(
+    {
+      cacheControl: request.headers.get("Cache-Control") ?? undefined,
+      ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
+      ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
+    },
+    etag,
+  );
 }
 
 /**
@@ -983,18 +1201,7 @@ export async function handleImageOptimization(
  */
 function notModifiedImageResponse(request: Request, response: Response): Response {
   const etag = response.headers.get("ETag");
-  if (
-    response.status !== 200 ||
-    etag === null ||
-    !isFreshForEtag(
-      {
-        cacheControl: request.headers.get("Cache-Control") ?? undefined,
-        ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
-        ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
-      },
-      etag,
-    )
-  ) {
+  if (response.status !== 200 || etag === null || !isFreshImageRequest(request, etag)) {
     return response;
   }
   response.body?.cancel().catch(() => {
@@ -1054,23 +1261,36 @@ async function optimizeImageRequest(
   // when dangerouslyAllowSVG is explicitly enabled in next.config.js.
   const sourceContentType = source.headers.get("Content-Type");
   if (!isSafeImageContentType(sourceContentType, imageConfig?.dangerouslyAllowSVG)) {
-    return imageTypeNotAllowedResponse();
+    return refusedImageSourceResponse(source, request.signal, limit);
   }
 
   // Like Next.js, serve a format it does not optimize as-is, SVG included
   // once dangerouslyAllowSVG admitted it above.
   const sourceMediaType = imageMediaType(sourceContentType);
-  const sourceCacheControl =
+  // In dev, Next.js revalidates every image that isn't a build asset.
+  const sourceCacheControlFor = (upstreamCacheControl: string | null) =>
     state.isDev && !isBuildAsset
       ? DEV_SOURCE_IMAGE_CACHE_CONTROL
-      : sourceImageCacheControl(isBuildAsset, source.headers.get("Cache-Control"), imageConfig);
-  if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
-    const response = createPassthroughImageResponse(
-      source,
-      source.body,
-      sourceCacheControl,
-      imageConfig,
+      : sourceImageCacheControl(isBuildAsset, upstreamCacheControl, imageConfig);
+  const sourceCacheControl = sourceCacheControlFor(source.headers.get("Cache-Control"));
+  // Serve a source as-is, with the ETag and headers of the response whose
+  // body is served.
+  const passthrough = (
+    served: Response,
+    body: ReadableStream<Uint8Array>,
+    cacheControl: string,
+    readLength: number | null = null,
+  ) =>
+    servePassthroughImage(
+      served,
+      body,
+      cacheControl,
+      passthroughImageEtag(served, state.routeSource),
+      { config: imageConfig, limit, request, readLength },
     );
+  if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
+    const response = await passthrough(source, source.body, sourceCacheControl);
+    if (response.status !== 200) return response;
     // Next.js labels an ICO by its detected type, `image/x-icon`, where
     // Workers static assets use the registered `image/vnd.microsoft.icon`.
     if (sourceMediaType === "image/vnd.microsoft.icon") {
@@ -1081,6 +1301,13 @@ async function optimizeImageRequest(
 
   // Transform if handler provided, otherwise serve original
   let reader: ImageSourceReader | null = null;
+  // The response whose body the reader reads: the source, or its refetch.
+  let readSource = source;
+  // The Cache-Control of the image made from the response the reader reads.
+  const readSourceCacheControl = () =>
+    readSource === source
+      ? sourceCacheControl
+      : sourceCacheControlFor(readSource.headers.get("Cache-Control"));
   if (handlers.transformImage) {
     try {
       let body: ReadableStream<Uint8Array> = source.body;
@@ -1098,17 +1325,27 @@ async function optimizeImageRequest(
         let sourceBody = reader.body();
         if (!sourceBody) {
           reader.cancel();
-          const refetched = await refetchSource();
+          const refetched = await withSniffedImageContentType(await refetchSource());
           if (!refetched.ok || !refetched.body) return invalidImageSourceResponse();
+          // The refetched response is served with its own headers, so it is
+          // checked like the first, as the fallback's refetch is.
+          if (
+            !isSafeImageContentType(
+              refetched.headers.get("Content-Type"),
+              imageConfig?.dangerouslyAllowSVG,
+            )
+          ) {
+            return await refusedImageSourceResponse(refetched, request.signal, limit);
+          }
+          readSource = refetched;
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;
         }
         if (animated) {
-          return createPassthroughImageResponse(
-            source,
+          return await passthrough(
+            readSource,
             sourceBody,
-            sourceCacheControl,
-            imageConfig,
+            readSourceCacheControl(),
             reader.completeLength,
           );
         }
@@ -1120,13 +1357,10 @@ async function optimizeImageRequest(
         quality,
       });
       const headers = new Headers(transformed.headers);
-      // Like Next.js, a route's transformed source is revalidated after the
-      // larger of images.minimumCacheTTL and the route's max-age.
-      setImageResponseHeaders(
-        headers,
-        state.routeSource ? sourceCacheControl : IMAGE_CACHE_CONTROL,
-        imageConfig,
-      );
+      // Like Next.js, a build asset stays immutable, and any other transformed
+      // source, a public file or a route's, is revalidated after the larger of
+      // images.minimumCacheTTL and the max-age of the response it was made from.
+      setImageResponseHeaders(headers, readSourceCacheControl(), imageConfig);
 
       // Verify the transformed response also has a safe Content-Type.
       // A malicious or buggy transform handler could return HTML.
@@ -1134,11 +1368,10 @@ async function optimizeImageRequest(
         headers.set("Content-Type", format);
       }
 
-      if (!state.routeSource) return new Response(transformed.body, { status: 200, headers });
       // Like Next.js, which hashes the optimized image (getImageEtag), a
-      // route's transformed source carries an ETag of its own bytes, so a
-      // conditional request can be answered with a 304. An abort of the image
-      // request cancels the optimized image while it is read.
+      // transformed source carries an ETag of its own bytes, so a conditional
+      // request can be answered with a 304. An abort of the image request
+      // cancels the optimized image while it is read.
       const bytes = transformed.body
         ? ((await readStreamWhole(transformed.body, request.signal))?.bytes ?? null)
         : new Uint8Array(0);
@@ -1159,19 +1392,16 @@ async function optimizeImageRequest(
   // the source is served as-is; after a failed transform Next.js keeps it
   // for the minimum TTL only.
   const fallbackCacheControl = handlers.transformImage
-    ? sourceImageCacheControl(isBuildAsset, null, imageConfig)
+    ? sourceCacheControlFor(null)
     : sourceCacheControl;
   // A source read whole replays; any other has been read, so a locked body
   // throws and the source is fetched again.
   const readLength = reader?.completeLength ?? null;
+  const replayed = readLength !== null ? reader?.body() : null;
   try {
-    return createPassthroughImageResponse(
-      source,
-      (readLength !== null && reader?.body()) || source.body,
-      fallbackCacheControl,
-      imageConfig,
-      readLength,
-    );
+    return await (replayed
+      ? passthrough(readSource, replayed, fallbackCacheControl, readLength)
+      : passthrough(source, source.body, fallbackCacheControl));
   } catch (e) {
     console.error("[vinext] Image fallback error, refetching source image:", e);
     reader?.cancel();
@@ -1182,7 +1412,7 @@ async function optimizeImageRequest(
 
     const refetchedContentType = refetchedSource.headers.get("Content-Type");
     if (!isSafeImageContentType(refetchedContentType, imageConfig?.dangerouslyAllowSVG)) {
-      return imageTypeNotAllowedResponse();
+      return refusedImageSourceResponse(refetchedSource, request.signal, limit);
     }
 
     // A source that was bound for the optimizer stays within the limit.
@@ -1194,7 +1424,7 @@ async function optimizeImageRequest(
       }
       body = new ImageSourceReader(body, limit).body()!;
     }
-    return createPassthroughImageResponse(refetchedSource, body, fallbackCacheControl, imageConfig);
+    return passthrough(refetchedSource, body, fallbackCacheControl);
   }
 }
 
