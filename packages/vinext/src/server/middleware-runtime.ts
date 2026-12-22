@@ -87,6 +87,11 @@ type ExecuteMiddlewareOptions = {
    * must set this explicitly.
    */
   hadBasePath?: boolean;
+  /**
+   * Whether the app has App Router modules. Next.js only patches fetch from
+   * them, so a Pages-only app's middleware fetches aren't validated.
+   */
+  hasAppRouter?: boolean;
   i18nConfig?: NextI18nConfig | null;
   includeErrorDetails?: boolean;
   /**
@@ -436,7 +441,10 @@ function releaseMiddlewareRequestBody(
 
 export function executeMiddleware(options: ExecuteMiddlewareOptions): Promise<MiddlewareResult> {
   // Next.js runs middleware with a work store, in Pages Router apps too.
-  return runInMiddlewareWorkStoreScope(() => executeMiddlewareModule(options));
+  return runInMiddlewareWorkStoreScope(
+    () => executeMiddlewareModule(options),
+    options.hasAppRouter === true,
+  );
 }
 
 async function executeMiddlewareModule(

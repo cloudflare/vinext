@@ -8764,6 +8764,8 @@ export const loadServerActionClient = ${
                         opts.isStaleDataRequest,
                         nextConfig?.skipTrailingSlashRedirect,
                         opts.restoreLocaleRootTrailingSlash,
+                        // Hybrid apps run middleware here too.
+                        hasAppDir,
                       );
 
                       // Forward middleware context to the RSC entry so it can

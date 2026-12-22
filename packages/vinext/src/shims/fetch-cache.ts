@@ -55,7 +55,7 @@ import { getRequestExecutionContext } from "./request-context.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import {
   isInsideMiddlewareWorkStoreScope,
-  isInsideWorkStoreScope,
+  isInsidePatchedFetchWorkStoreScope,
 } from "./internal/work-store-scope.js";
 import { isValidRevalidateValue, validateRevalidate } from "./internal/validate-revalidate.js";
 import {
@@ -1180,7 +1180,9 @@ function isInsideUnstableCacheCallback(): boolean {
 /**
  * Throw Next.js's "Invalid revalidate value" error for a `next.revalidate` it
  * rejects. Next.js validates only with a work store (App Router work and
- * middleware, not Pages Router), and only the value left after its overrides:
+ * middleware, not Pages Router) in an app whose App Router modules patched
+ * fetch, so not in a Pages-only app's middleware, and only the value left
+ * after its overrides:
  * a fetch that opts out of caching (`cache: "no-store"` or `"no-cache"`, a
  * no-store `fetchCache`, inside unstable_cache) or a falsy value under
  * `dynamic = "force-dynamic"` with no other cache config validates 0 instead.
@@ -1193,7 +1195,7 @@ function throwIfInvalidFetchRevalidate(
   revalidate: unknown,
   state: FetchCacheState,
 ): void {
-  if (isValidRevalidateValue(revalidate) || !isInsideWorkStoreScope()) return;
+  if (isValidRevalidateValue(revalidate) || !isInsidePatchedFetchWorkStoreScope()) return;
   // Middleware's work store is its own in Next.js: route "/", with no
   // `fetchCache` or force-dynamic default. Its `waitUntil` work shares the
   // request's fetch state with the page rendered after it, so it reads none

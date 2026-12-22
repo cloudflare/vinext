@@ -3304,6 +3304,7 @@ describe("fetch cache shim", () => {
 
       await runWithRequestContext(createRequestContext(), async () => {
         const result = await executeMiddleware({
+          hasAppRouter: true,
           isProxy: false,
           module: {
             default(_request: unknown, event: { waitUntil(promise: Promise<unknown>): void }) {
@@ -3336,6 +3337,28 @@ describe("fetch cache shim", () => {
       const message = 'Invalid revalidate value "1" on "/", must be a non-negative number or false';
       expect(outcomes).toEqual([message, message]);
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("doesn't validate a middleware fetch in a Pages-only app", async () => {
+      // Only App Router modules patch fetch in Next.js (`ComponentMod.patchFetch()`
+      // in packages/next/src/server/next-server.ts), so a Pages-only app's
+      // middleware fetch runs unpatched, though middleware has a work store.
+      const { executeMiddleware } =
+        await import("../packages/vinext/src/server/middleware-runtime.js");
+      let fetched: Response | undefined;
+      await executeMiddleware({
+        isProxy: false,
+        module: {
+          async default() {
+            fetched = await fetch("https://api.example.com/pages-middleware", {
+              next: { revalidate: "1" as unknown as number },
+            });
+          },
+        },
+        request: new Request("http://localhost:3000/"),
+      });
+      expect(fetched?.ok).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it("records an explicit cache: default fetch as uncached", async () => {
