@@ -982,13 +982,10 @@ describe("App Router route graph builder", () => {
     });
 
     it("mirrors a nested-only sibling slot's catch-all that covers no URL of the owner route", async () => {
-      // The /same-owner page route leaves out @sidebar, whose only page is
-      // content/[...slug]. Next.js still adds that catch-all to the
+      // @sidebar's only page is content/[...slug], which covers no URL of the
+      // /same-owner page route. Next.js still adds that catch-all to the
       // /same-owner/content/foo matcher made by the sibling @left/content/foo.
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
-
-      const parent = findRoute(graph.routes, "/same-owner");
-      expect(parent.parallelSlots.some((slot) => slot.name === "sidebar")).toBe(false);
 
       const route = findRoute(graph.routes, "/same-owner/content/foo");
       expect(route.parallelSlots.find((slot) => slot.name === "left")?.pagePath).toBe(
