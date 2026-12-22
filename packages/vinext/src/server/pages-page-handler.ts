@@ -72,6 +72,10 @@ import {
 } from "./http-error-responses.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import {
+  matchPrerenderRouteParamsPayload,
+  readTrustedPrerenderRouteParams,
+} from "./prerender-route-params.js";
+import {
   isrGet,
   isrSet,
   pagesI18nCacheVariant,
@@ -1278,6 +1282,15 @@ export function createPagesPageHandler(
         const pageDataResult = await resolvePagesPageData({
           isDataReq,
           knownNoFallbackRejection: options?.noFallbackRejected === route.pattern,
+          // The build names the page and params of each getStaticPaths path it
+          // renders. The entry that verified its secret re-attached them.
+          prerendersListedPath:
+            route.isDynamic &&
+            matchPrerenderRouteParamsPayload(
+              readTrustedPrerenderRouteParams(request),
+              route.pattern,
+              params,
+            )?.kind === "exact",
           err: err instanceof Error ? err : undefined,
           applyRequestContexts: applySSRContext,
           basePath: vinextConfig.basePath,

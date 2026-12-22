@@ -1,0 +1,65 @@
+// `next build` calls a dynamic SSG page's getStaticPaths once per page
+// (packages/next/src/build/utils.ts isPageStatic -> buildPagesStaticPaths) and
+// its export worker prerenders the paths it returned without calling it again.
+import fs from "node:fs";
+import path from "node:path";
+import { createBuilder } from "vite-plus";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
+
+const previousLog = process.env.VINEXT_GSP_CALL_LOG;
+afterEach(() => {
+  if (previousLog === undefined) delete process.env.VINEXT_GSP_CALL_LOG;
+  else process.env.VINEXT_GSP_CALL_LOG = previousLog;
+});
+
+describe.each([
+  { name: "Pages Router", fixture: "pages-get-static-paths-single-call", hybrid: false },
+  {
+    name: "hybrid App and Pages Router",
+    fixture: "hybrid-get-static-paths-single-call",
+    hybrid: true,
+  },
+])("$name: Pages prerender getStaticPaths", ({ fixture, hybrid }) => {
+  it("calls getStaticPaths once per page while prerendering its paths", async () => {
+    const root = await createIsolatedFixture(
+      path.resolve(import.meta.dirname, "fixtures", fixture),
+      "vinext-gsp-single-",
+    );
+    try {
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [vinext(hybrid ? { appDir: root } : { disableAppRouter: true })],
+      });
+      await builder.buildApp();
+
+      // The fixture's getStaticPaths appends a line to this file on every
+      // call, in whichever prerender process runs it.
+      const log = path.join(root, "calls.log");
+      fs.writeFileSync(log, "");
+      process.env.VINEXT_GSP_CALL_LOG = log;
+      // The prerender step `vite build` runs for `vinext({ prerender: true })`.
+      const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
+      await runPrerender({
+        root,
+        ...(hybrid ? {} : { pagesBundlePath: path.join(root, "dist/server/entry.js") }),
+      });
+
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(root, "dist/server/vinext-prerender.json"), "utf-8"),
+      ) as { routes: Array<{ route: string; path?: string; status: string }> };
+      const rendered = manifest.routes
+        .filter((route) => route.status === "rendered")
+        .map((route) => route.path ?? route.route);
+      expect(rendered).toEqual(expect.arrayContaining(["/posts/a", "/posts/b"]));
+
+      const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+      expect(calls).toBe(1);
+    } finally {
+      await removeIsolatedFixture(root);
+    }
+  }, 120_000);
+});

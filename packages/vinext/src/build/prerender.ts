@@ -1371,10 +1371,23 @@ export async function prerenderPages({
     const pageResults = await runWithConcurrency(
       pagesToRender,
       concurrency,
-      async ({ route, urlPath, revalidate, hasStaticProps, locale }) => {
+      async ({ route, urlPath, params, revalidate, hasStaticProps, locale }) => {
         let result: PrerenderRouteResult;
         try {
-          const response = await renderPage(urlPath);
+          // A dynamic page's path came from its getStaticPaths, called once
+          // above. Name the page and params so its render admits the path
+          // without calling getStaticPaths again, as Next.js's export worker
+          // renders the listed paths (build/utils.ts `buildPagesStaticPaths`
+          // is its only call).
+          const routeParamsHeader = route.isDynamic
+            ? serializePrerenderRouteParamsHeader(encodePrerenderRouteParams(route.pattern, params))
+            : null;
+          const response = await renderPage(
+            urlPath,
+            routeParamsHeader === null
+              ? undefined
+              : { [VINEXT_PRERENDER_ROUTE_PARAMS_HEADER]: routeParamsHeader },
+          );
           // Checked before any status handling: whatever answers a marked
           // render (an error page's 3xx, a `/500` page's 500) fails the build.
           // Only the page render for this exact URL counts, not a proxied one.

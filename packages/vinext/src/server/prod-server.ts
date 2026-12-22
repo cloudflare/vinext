@@ -3177,6 +3177,22 @@ async function createPagesRouterRequestHandler(
       // middleware sees them.
       const reqHeaders = filterInternalHeaders(rawReqHeaders);
       if (revalidationHostname) reqHeaders.set("host", revalidationHostname);
+      // The build's own render requests carry the secret. Next.js's export
+      // worker renders their pages without running middleware.
+      const isBuildPrerender =
+        purpose === "prerender" &&
+        !!prerenderSecret &&
+        req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret;
+      // Only such a request keeps the page and params of the getStaticPaths
+      // path it renders, re-serialized once verified, as nodeToWebRequest does.
+      const prerenderRouteParamsHeader = isBuildPrerender
+        ? serializePrerenderRouteParamsHeader(
+            readTrustedPrerenderRouteParamsFromHeaders(rawReqHeaders, prerenderSecret),
+          )
+        : null;
+      if (prerenderRouteParamsHeader !== null) {
+        reqHeaders.set(VINEXT_PRERENDER_ROUTE_PARAMS_HEADER, prerenderRouteParamsHeader);
+      }
       // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in
       // that Pages code maps back to the real method.
       const method = toFetchRequestMethod(req.method) ?? "GET";
@@ -3349,12 +3365,7 @@ async function createPagesRouterRequestHandler(
         isDataReq,
         isDataRequest,
         hasMiddleware,
-        // The build's own render requests carry the secret. Next.js's export
-        // worker renders their pages without running middleware.
-        isBuildPrerender:
-          purpose === "prerender" &&
-          !!prerenderSecret &&
-          req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret,
+        isBuildPrerender,
         middlewareRequest,
         dataNotFoundResponse,
         ctx: undefined, // Node has no platform ExecutionContext; each handler below creates its own
