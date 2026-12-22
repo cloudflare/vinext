@@ -420,7 +420,7 @@ type ConnectHandler = (
  * proxy, a middleware, a route) is the source, as for a direct request.
  */
 export function guardStaticFileMiddleware(handle: ConnectHandler): ConnectHandler {
-  return (req, res, next) => {
+  const guarded: ConnectHandler = (req, res, next) => {
     const mocked: unknown = res;
     if (!(mocked instanceof MockedResponse) || req.method === "GET" || req.method === "HEAD") {
       handle(req, res, next);
@@ -436,6 +436,10 @@ export function guardStaticFileMiddleware(handle: ConnectHandler): ConnectHandle
       mocked.setInStaticFileMiddleware(false);
     }
   };
+  // Vite's middlewares are found in the Connect stack by name, here and by the
+  // Cloudflare dev module URL plugin, so the wrapper keeps it.
+  Object.defineProperty(guarded, "name", { value: handle.name });
+  return guarded;
 }
 
 /**

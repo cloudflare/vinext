@@ -176,6 +176,14 @@ describe("createNodeImageSourceHost", () => {
         50_000_000,
       );
 
+    // The Cloudflare dev module URL plugin finds Vite's middlewares by name.
+    it("keeps the name of the middleware it wraps", () => {
+      function viteServeStaticMiddleware(): void {}
+      expect(guardStaticFileMiddleware(viteServeStaticMiddleware).name).toBe(
+        "viteServeStaticMiddleware",
+      );
+    });
+
     it("answers 405 to another method when a static file middleware serves it", async () => {
       sources.length = 0;
       const response = await fetchWith(stack(staticMiddleware), "/heart.png", "POST");
