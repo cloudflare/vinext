@@ -41,7 +41,10 @@ import {
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
 import { NEVER_CACHE_CONTROL } from "./cache-control.js";
-import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
+import {
+  pagesDevCacheControl,
+  withoutPagesOwnCacheControlHeader,
+} from "./pages-dev-cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -764,20 +767,27 @@ export async function runPagesRequest(
             headers.set(k, v);
           }
         }
+        // Middleware's terminal responses never reach the page handler, which
+        // strips the development marker's header from page responses, so a
+        // copy middleware or next.config set is dropped here.
         return {
           type: "response",
-          response: mergeConfigHeadersIntoEarlyResponse(
-            new Response(null, {
-              status: result.redirectStatus ?? 307,
-              headers,
-            }),
+          response: withoutPagesOwnCacheControlHeader(
+            mergeConfigHeadersIntoEarlyResponse(
+              new Response(null, {
+                status: result.redirectStatus ?? 307,
+                headers,
+              }),
+            ),
           ),
         };
       }
       if (result.response) {
         return {
           type: "response",
-          response: mergeConfigHeadersIntoEarlyResponse(result.response),
+          response: withoutPagesOwnCacheControlHeader(
+            mergeConfigHeadersIntoEarlyResponse(result.response),
+          ),
         };
       }
     }

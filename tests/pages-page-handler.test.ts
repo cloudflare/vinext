@@ -32,11 +32,13 @@ import {
   pagesIsrCacheKey,
   isrSet,
   PRERENDER_REVALIDATE_HEADER,
+  PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
 } from "../packages/vinext/src/server/isr-cache.js";
 import { after } from "../packages/vinext/src/shims/server.js";
 import { Main, NextScript } from "../packages/vinext/src/shims/document.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -594,6 +596,30 @@ describe("createPagesPageHandler — on-demand terminal responses", () => {
     expect(response.headers.get(VINEXT_REVALIDATED_CACHE_TAG_HEADER)).toBe(
       encodeURIComponent("_N_T_/redirect"),
     );
+  });
+
+  // Next.js's pages-handler.ts ends an unstable_onlyGenerated miss before its
+  // development `no-store`, so the response keeps the policy it had.
+  it("keeps an unstable_onlyGenerated miss's own policy in development", async () => {
+    const route = makeRoute(
+      "/only-generated-dev-miss",
+      makePageModule({ getStaticProps: async () => ({ props: {}, revalidate: 60 }) }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route], isDev: true }));
+    const request = new Request("http://localhost/only-generated-dev-miss", {
+      headers: {
+        [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret(),
+        [PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER]: "1",
+      },
+    });
+
+    const response = await handler(request, "/only-generated-dev-miss", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("This page could not be found");
+    expect(response.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+    expect(response.headers.get("cache-control")).toBeNull();
+    expect(response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER)).toBe(false);
   });
 });
 

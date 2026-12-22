@@ -1366,12 +1366,13 @@ export async function resolvePagesPageData(
     const pathname = options.isrCachePathname ?? options.routeUrl.split("?")[0];
     previousCacheEntry = await options.isrGet(options.isrCacheKey("pages", pathname));
     if (!previousCacheEntry) {
+      const headers = new Headers({ [NEXTJS_CACHE_HEADER]: "REVALIDATED" });
+      // Next.js's pages-handler.ts ends this response before its development
+      // `no-store`, so it keeps its own Cache-Control.
+      if (options.isDev) markPagesOwnCacheControl(headers);
       return {
         kind: "response",
-        response: new Response("This page could not be found", {
-          status: 404,
-          headers: { [NEXTJS_CACHE_HEADER]: "REVALIDATED" },
-        }),
+        response: new Response("This page could not be found", { status: 404, headers }),
       };
     }
   }

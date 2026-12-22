@@ -136,6 +136,70 @@ describe("missing static assets after routing", () => {
     },
   );
 
+  // The page handler strips the development own-Cache-Control marker from page
+  // responses; middleware's terminal responses never reach it, so the pipeline
+  // drops a copy middleware or next.config set on them.
+  describe("drops the development own-Cache-Control marker from terminal middleware responses", () => {
+    const configHeaders = [
+      {
+        source: "/:path*",
+        headers: [{ key: "X-Vinext-Pages-Own-Cache-Control", value: "config" }],
+      },
+    ];
+
+    it.each([
+      ["middleware", []],
+      ["next.config", configHeaders],
+    ])("on a redirect, set by %s", async (_name, headers) => {
+      const result = await runPagesRequest(
+        makeRequest("/from"),
+        baseDeps({
+          isDev: true,
+          hasMiddleware: true,
+          configHeaders: headers,
+          renderPage: makeRenderPage(),
+          runMiddleware: makeMiddleware({
+            continue: false,
+            redirectUrl: "http://localhost/to",
+            redirectStatus: 307,
+            responseHeaders: new Headers(
+              headers.length ? {} : { "x-vinext-pages-own-cache-control": "middleware" },
+            ),
+          }),
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(307);
+      expect(result.response.headers.get("location")).toBe("http://localhost/to");
+      expect(result.response.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
+    });
+
+    it.each([
+      ["middleware", []],
+      ["next.config", configHeaders],
+    ])("on a body response, set by %s", async (_name, headers) => {
+      const result = await runPagesRequest(
+        makeRequest("/page"),
+        baseDeps({
+          isDev: true,
+          hasMiddleware: true,
+          configHeaders: headers,
+          renderPage: makeRenderPage(),
+          runMiddleware: makeMiddleware({
+            continue: false,
+            response: new Response("from middleware", {
+              headers: headers.length ? {} : { "x-vinext-pages-own-cache-control": "middleware" },
+            }),
+          }),
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(200);
+      await expect(result.response.text()).resolves.toBe("from middleware");
+      expect(result.response.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
+    });
+  });
+
   it.each(["", "/assets", "https://cdn.example.test/assets"])(
     "classifies middleware rewrite destinations with assetPrefix %s",
     async (assetPrefix) => {
