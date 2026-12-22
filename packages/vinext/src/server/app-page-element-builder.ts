@@ -37,6 +37,7 @@ import {
   createAppPageLayoutEntries,
   createAppPageSourcePage,
   createAppPageTreePath,
+  getPrefetchLoadingEntry,
   resolveAppPageLoadingModuleAtOrAbove,
   resolveAppPageSkippedLayoutIds,
   type AppPageErrorModule,
@@ -504,9 +505,36 @@ export async function buildPageElements<
   // that each segment file the render uses default-exports a React component.
   // Production requests skip the check. Next.js also runs it when it renders a
   // static route at runtime (a cache miss or a regeneration, through
-  // prerenderAppPage), which vinext doesn't yet. The empty and loading-shell
-  // prefetches skip it too, as they stop short of the page: Next.js checks
-  // only the segments a render reaches.
+  // prerenderAppPage), which vinext doesn't yet. Next.js checks only the
+  // segments a render reaches: an empty prefetch reaches none, and a
+  // loading-shell prefetch only the route's segments down to its loading
+  // boundary (see below).
+  let checkRenderedSlotDefault:
+    | ((slot: { name: string; layoutIndex: number; default?: AppPageModule | null }) => void)
+    | undefined;
+  const prefetchLoadingEntryForCheck =
+    renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL &&
+    (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1")
+      ? getPrefetchLoadingEntry(route)
+      : null;
+  if (prefetchLoadingEntryForCheck) {
+    // Like Next.js's pre-PPR prefetch, the loading shell renders the route's
+    // segments down to the one holding its loading boundary, and no page.
+    const { assertAppPageSegmentDefaultExports, collectAppPageSegmentFiles } =
+      await import("./app-segment-default-export.js");
+    const { pagePath, files } = collectAppPageSegmentFiles({
+      route: { ...route, slots: null },
+      page: null,
+      rootNotFound: rootNotFoundModule,
+      rootForbidden: rootForbiddenModule,
+      rootUnauthorized: rootUnauthorizedModule,
+      authInterrupts: options.authInterrupts === true,
+    });
+    assertAppPageSegmentDefaultExports(
+      pagePath,
+      files.filter((file) => file.depth <= prefetchLoadingEntryForCheck.treePosition),
+    );
+  }
   if (
     (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") &&
     renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
@@ -538,6 +566,27 @@ export async function buildPageElements<
         skippedLayoutIdsForCheck.has(entry.id) ? [index] : [],
       ),
     );
+    // A soft navigation keeps a mounted slot's content in place of its
+    // default (see buildAppPageElements). The slot shell's identity isn't
+    // known before the render plan, so a slot the client names counts as
+    // kept here, as keepsMountedSlot treats a token without a hash.
+    const namedMountedSlot = mountedSlotsForCheck
+      ? (slot: { name: string; layoutIndex: number }) => {
+          const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
+          const ownerTreePath =
+            ownerIndex >= 0 && ownerIndex < route.layouts.length
+              ? createAppPageTreePath(
+                  route.routeSegments,
+                  route.layoutTreePositions?.[ownerIndex] ?? 0,
+                )
+              : "/";
+          return keepsMountedSlot(
+            mountedSlotsForCheck,
+            AppElementsWire.encodeSlotId(slot.name, ownerTreePath),
+            undefined,
+          );
+        }
+      : null;
     const { pagePath, files } = collectAppPageSegmentFiles({
       route,
       page: effectivePageModule,
@@ -550,30 +599,20 @@ export async function buildPageElements<
       // intercepted slot's owner (see `retainedSourceHead` below).
       retainsInterceptionSource:
         opts?.rendersInterceptionSource === true && !rendersWholeInterceptingRoute,
-      // A soft navigation keeps a mounted slot's content in place of its
-      // default (see buildAppPageElements). The slot shell's identity isn't
-      // known before the render plan, so a slot the client names counts as
-      // kept, as keepsMountedSlot treats a token without a hash.
       skippedLayoutIndices: skippedLayoutIndicesForCheck,
-      keepsMountedSlot: mountedSlotsForCheck
-        ? (slot) => {
-            const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
-            const ownerTreePath =
-              ownerIndex >= 0 && ownerIndex < route.layouts.length
-                ? createAppPageTreePath(
-                    route.routeSegments,
-                    route.layoutTreePositions?.[ownerIndex] ?? 0,
-                  )
-                : "/";
-            return keepsMountedSlot(
-              mountedSlotsForCheck,
-              AppElementsWire.encodeSlotId(slot.name, ownerTreePath),
-              undefined,
-            );
-          }
-        : undefined,
+      keepsMountedSlot: namedMountedSlot ?? undefined,
     });
     assertAppPageSegmentDefaultExports(pagePath, files);
+    // A slot the client names whose shell identity changed renders its
+    // default after all, which buildAppPageElements reports here.
+    if (namedMountedSlot) {
+      checkRenderedSlotDefault = (slot) => {
+        if (!namedMountedSlot(slot)) return;
+        assertAppPageSegmentDefaultExports(pagePath, [
+          { module: slot.default, convention: "page", depth: 0 },
+        ]);
+      };
+    }
   }
 
   // Surface a clear "no default export" error for whichever page will render:
@@ -1281,6 +1320,7 @@ export async function buildPageElements<
         : null,
       mountedLayouts,
       mountedSlots,
+      onRenderSlotDefault: checkRenderedSlotDefault,
       makeThenableParams,
       matchedParams: params,
       pageRenderDependency,

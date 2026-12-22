@@ -440,6 +440,12 @@ type BuildAppPageElementsOptions<
   mountedLayouts?: ReadonlySet<string> | null;
   /** The slots the navigating client holds (see app-mounted-slots-header.ts). */
   mountedSlots?: MountedSlots | null;
+  /**
+   * Called with each unmatched slot whose default the render shows, before
+   * it's wired, so dev can check the default renders a React component. A
+   * soft navigation leaves out a mounted slot's default, which isn't reported.
+   */
+  onRenderSlotDefault?: (slot: AppPageRouteWiringSlot<TModule>) => void;
   renderIdentity?: AppPageRenderIdentity;
   /**
    * The render has no PPR (see app-page-dispatch.ts), so a loading-shell
@@ -661,7 +667,7 @@ export function resolveAppPageLoadingModuleAtOrAbove<TModule extends AppPageModu
   return getDefaultExport(route.loading) === null ? null : (route.loading ?? null);
 }
 
-function getPrefetchLoadingEntry<TModule extends AppPageModule>(
+export function getPrefetchLoadingEntry<TModule extends AppPageModule>(
   route: Pick<
     AppPageRouteWiringRoute<TModule>,
     "loading" | "loadings" | "loadingTreePositions" | "routeSegments"
@@ -1802,13 +1808,14 @@ export function buildAppPageElements<
     // slot content rather than replacing it. When the slot is not yet mounted
     // (first entry into this layout), or its owner renders for other params,
     // include the key so default.tsx renders.
-    if (
-      !resolvedOverrideOrPageComponent &&
-      resolvedDefaultComponent &&
-      options.isRscRequest &&
-      keepsMountedSlot(options.mountedSlots, slotId, segmentPlan.bfcacheSegmentIdentities[slotId])
-    ) {
+    const keepsClientSlot =
+      options.isRscRequest === true &&
+      keepsMountedSlot(options.mountedSlots, slotId, segmentPlan.bfcacheSegmentIdentities[slotId]);
+    if (!resolvedOverrideOrPageComponent && resolvedDefaultComponent && keepsClientSlot) {
       continue;
+    }
+    if (!resolvedOverrideOrPageComponent && slot.default && !keepsClientSlot) {
+      options.onRenderSlotDefault?.(slot);
     }
 
     const slotComponent = resolvedOverrideOrPageComponent ?? resolvedDefaultComponent;

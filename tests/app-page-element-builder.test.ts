@@ -4802,6 +4802,39 @@ describe("buildPageElements", () => {
       );
     });
 
+    // Next.js's pre-PPR prefetch renders the route's segments down to the one
+    // holding its loading boundary, and checks those segments' files.
+    it("checks a loading-shell prefetch's segments down to its loading boundary", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildPrefetch = (layouts: AppPageModule[]) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts,
+            layoutTreePositions: [0, 1, 2],
+            loadings: [createSyntheticPageModule(() => null)],
+            loadingTreePositions: [1],
+            page: valid,
+            pattern: "/a/b",
+            routeSegments: ["a", "b"],
+          }),
+          routePath: "/a/b",
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: {
+            ...options.pageRequest,
+            isRscRequest: true,
+            renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+          },
+        });
+      };
+      const invalid = createSyntheticPageModuleWithoutDefault();
+      await expect(buildPrefetch([valid, invalid, valid])).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/layout"',
+      );
+      await expect(buildPrefetch([valid, valid, invalid])).resolves.toBeDefined();
+    });
+
     it("leaves out an unmatched slot's default that a soft navigation keeps mounted", async () => {
       vi.stubEnv("NODE_ENV", "development");
       const buildNavigation = (mountedSlotsHeader: string | null) => {
@@ -4832,6 +4865,11 @@ describe("buildPageElements", () => {
       };
       await expect(buildNavigation("slot:modal:/")).resolves.toBeDefined();
       await expect(buildNavigation(null)).rejects.toThrow(
+        'The default export is not a React Component in "/other/page"',
+      );
+      // A token whose shell identity changed (its owner renders for other
+      // params) doesn't keep the slot, so its default renders and is checked.
+      await expect(buildNavigation("0000000000000000#slot:modal:/")).rejects.toThrow(
         'The default export is not a React Component in "/other/page"',
       );
     });
