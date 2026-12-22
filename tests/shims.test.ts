@@ -29729,7 +29729,7 @@ describe("Pages Router _next/data client navigation", () => {
     }
   });
 
-  it("keeps HTML-fallback route patterns sorted by specificity", async () => {
+  it.each(["/posts/[id]", "/posts/[[...id]]"])("HTML fallback prioritizes %s", async (pattern) => {
     const previousWindow = (globalThis as any).window;
     const originalFetch = globalThis.fetch;
     const fixturePath = path.resolve(import.meta.dirname, "fixtures/client-navigation-page.tsx");
@@ -29738,7 +29738,7 @@ describe("Pages Router _next/data client navigation", () => {
       page: "/_error",
       pathname: "/missing",
       loaders: { "/_error": vi.fn(async () => makePageModule("error")) },
-      sspPatterns: ["/[...slug]", "/posts/[id]"],
+      sspPatterns: ["/[...slug]", pattern],
     });
     (globalThis as any).window = win;
     vi.resetModules();
@@ -29750,7 +29750,7 @@ describe("Pages Router _next/data client navigation", () => {
           headers: { "Content-Type": "application/json" },
         });
       }
-      const page = href.includes("/posts/") ? "/posts/[id]" : "/[...slug]";
+      const page = href.includes("/posts/") ? pattern : "/[...slug]";
       return new Response(buildNavHtmlLocal(page, pageModuleUrl, "test-build"), {
         headers: { "Content-Type": "text/html" },
       });
@@ -29760,18 +29760,16 @@ describe("Pages Router _next/data client navigation", () => {
     try {
       const Router = (await import("../packages/vinext/src/shims/router.js")).default;
       await expect(Router.push("/anything")).resolves.toBe(true);
-      await expect(Router.push({ pathname: "/posts/[id]", query: { id: "2" } })).resolves.toBe(
-        true,
-      );
+      await expect(Router.push({ pathname: pattern, query: { id: "2" } })).resolves.toBe(true);
 
-      expect(win.__VINEXT_PAGE_PATTERNS__).toEqual(["/_error", "/posts/[id]", "/[...slug]"]);
+      expect(win.__VINEXT_PAGE_PATTERNS__).toEqual(["/_error", pattern, "/[...slug]"]);
 
       await expect(Router.push("/posts/3")).resolves.toBe(true);
       expect(fetchMock).toHaveBeenLastCalledWith(
         "/_next/data/test-build/posts/3.json",
         expect.any(Object),
       );
-      expect(win.__NEXT_DATA__.page).toBe("/posts/[id]");
+      expect(win.__NEXT_DATA__.page).toBe(pattern);
     } finally {
       vi.resetModules();
       if (previousWindow === undefined) delete (globalThis as any).window;

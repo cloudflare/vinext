@@ -58,7 +58,7 @@ import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-ro
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
-import { decodePercentEncodedUnreserved, sortRoutes, splitPathSegments } from "../routing/utils.js";
+import { decodePercentEncodedUnreserved, splitPathSegments } from "../routing/utils.js";
 import {
   canonicalizeHrefPathname,
   isAbsoluteUrl,
@@ -86,7 +86,8 @@ import {
   parseQueryString,
   type UrlQuery,
 } from "../utils/query.js";
-import { matchRoutePattern, routePattern, routePatternParts } from "../routing/route-pattern.js";
+import { getSortedRoutes } from "../routing/route-validation.js";
+import { matchRoutePattern, routePatternParts } from "../routing/route-pattern.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
 import { scrollToHashTarget } from "./hash-scroll.js";
 import {
@@ -2870,15 +2871,8 @@ async function navigateClientHtml(
   pageLoaders[nextData.page] ??= () => Promise.resolve(pageModule);
   const pagePatterns = (window.__VINEXT_PAGE_PATTERNS__ ??= []);
   if (!pagePatterns.includes(nextData.page)) {
-    pagePatterns.push(nextData.page);
-    const sortedPatterns = sortRoutes(
-      pagePatterns.map((pagePattern) => ({ pagePattern, pattern: routePattern(pagePattern) })),
-    );
-    pagePatterns.splice(
-      0,
-      pagePatterns.length,
-      ...sortedPatterns.map(({ pagePattern }) => pagePattern),
-    );
+    const sortedPatterns = getSortedRoutes([...pagePatterns, nextData.page]);
+    pagePatterns.splice(0, pagePatterns.length, ...sortedPatterns);
     _cachedPagesRoutePatternKey = null;
     _cachedPagesRoutePattern = undefined;
   }

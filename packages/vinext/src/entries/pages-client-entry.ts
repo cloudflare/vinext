@@ -204,10 +204,8 @@ const appLoader = undefined;
 // Keys are route patterns in Next.js bracket format (matching __NEXT_DATA__.page
 // and the keys of pageLoaders above). The patterns list is the same as
 // Object.keys(pageLoaders), exposed separately so navigateClient() can iterate
-// it without re-keying the map. Ordering is the insertion order of pageRoutes,
-// which pagesRouter() has already sorted by specificity (static → dynamic →
-// catch-all → optional catch-all) via sortRoutes — so matchPagesPattern()
-// can iterate in order and trust the first match.
+// it without re-keying the map. pagesRouter() supplies Next.js route order,
+// so matchPagesPattern() can trust the first match.
 window.__VINEXT_PAGE_LOADERS__ = pageLoaders;
 window.__VINEXT_PAGE_PATTERNS__ = Object.keys(pageLoaders);
 // reactStrictMode flag — read by wrapWithRouterContext (next/router) so the
