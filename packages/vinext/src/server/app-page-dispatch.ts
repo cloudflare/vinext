@@ -1728,10 +1728,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             // stored follows the interception's own config (see the
             // response's Cache-Control below), not the matched target's. A
             // progressive action's rerender, a request that bypasses the
-            // interception-context cache or a mounted-slots RSC variant is
-            // never stored, as for the page.
+            // interception-context cache, a mounted-slots RSC variant or a path
+            // the Workers Cache manifest gives no state is never stored, as for
+            // the page.
             isStorableRender:
               isInterceptStorable() &&
+              !isNeverStoredPath &&
               options.isProgressiveActionRender !== true &&
               options.bypassInterceptionContextCache !== true &&
               !(options.isRscRequest && options.mountedSlotsHeader),

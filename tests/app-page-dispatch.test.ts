@@ -9525,6 +9525,60 @@ describe("app page dispatch", () => {
       },
     );
 
+    // Nor is one on a path its Workers Cache manifest gives no state, which
+    // admission never stores.
+    it("tells a production force-static interception's tree it isn't stored, on a path its Workers Cache manifest gives no state", async () => {
+      const manifest = parseCacheabilityManifest(
+        JSON.stringify({
+          buildId: "build-a",
+          routes: {
+            [cacheabilityManifestRouteKey("app-page", "/photos/[id]")]: {
+              kind: "app-page",
+              pattern: "/photos/[id]",
+              state: "runtime-check",
+              staticPaths: { "rsc-full": ["/photos/listed"] },
+            },
+          },
+          version: 1,
+        }),
+        "build-a",
+      );
+      const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
+      const storable: unknown[] = [];
+      for (const routePathname of ["/photos/1", "/photos/listed"]) {
+        const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+          React.createElement("main", null, "modal"),
+        );
+        const context: ExecutionContextLike = { waitUntil() {} };
+        const state: RouteCacheabilityState = {
+          admission: { manifest, policy: "manifest", representation: "rsc-full", routePathname },
+          captureDeadlineAt: Date.now() + 10_000,
+          mode: "admit",
+        };
+        Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
+        const { options } = createDispatchOptions({
+          buildPageElement,
+          cleanPathname: routePathname,
+          findIntercept: () => ({
+            matchedParams: { id: "1" },
+            page: { default: "photo-modal", dynamic: "force-static" },
+            slotKey: "modal@app/feed/@modal",
+            sourceRouteIndex: 1,
+          }),
+          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+          interceptionContext: "/feed",
+          isProduction: true,
+          isRscRequest: true,
+          params: { id: "1" },
+          route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
+        });
+
+        await runWithExecutionContext(context, () => dispatchAppPage(options));
+        storable.push(buildPageElement.mock.calls[0]?.[4]?.isStorableRender);
+      }
+      expect(storable).toEqual([false, true]);
+    });
+
     // A loading-shell prefetch checks its segments too (buildPageElements).
     it.each([
       ["a navigation", undefined],
