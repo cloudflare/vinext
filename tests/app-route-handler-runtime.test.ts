@@ -445,40 +445,32 @@ describe("app route handler runtime helpers", () => {
 
     for (const withCf of [false, true]) {
       for (const [index, read] of reads.entries()) {
-        // The handler gets the request itself, with cf served from its
-        // prototype whether or not it has Workers metadata. Checking for cf
-        // therefore answers the same for every request and reads nothing;
-        // reading its value is tracked (see above).
-        const tracked = createTrackedAppRouteRequest(createRequest(withCf));
-        expect(read(tracked.request)).toBe(index === 0);
-        expect(tracked.didAccessDynamicRequest()).toBe(false);
-
-        const forceStatic = createTrackedAppRouteRequest(createRequest(withCf), {
-          requestMode: "force-static",
-        });
-        expect(read(forceStatic.request)).toBe(false);
-        expect(forceStatic.didAccessDynamicRequest()).toBe(false);
-
-        const dynamicError = createTrackedAppRouteRequest(createRequest(withCf), {
-          requestMode: "error",
-          staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
-        });
-        expect(() => read(dynamicError.request)).toThrow("dynamic access: request.cf");
+        // In every mode, the handler gets the request itself, with cf served
+        // from its prototype whether or not it has Workers metadata. Checking
+        // for cf therefore answers the same for every request and reads
+        // nothing; reading its value is tracked, stubbed or rejected (see above).
+        for (const requestMode of ["auto", "force-static", "error"] as const) {
+          const tracked = createTrackedAppRouteRequest(createRequest(withCf), {
+            requestMode,
+            staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+          });
+          expect(read(tracked.request)).toBe(index === 0);
+          expect(tracked.didAccessDynamicRequest()).toBe(false);
+        }
       }
     }
 
     for (const withCf of [false, true]) {
-      const tracked = createTrackedAppRouteRequest(createRequest(withCf));
-      expect(Object.keys(tracked.request)).not.toContain("cf");
-      expect(Object.fromEntries(Object.entries(tracked.request))).not.toHaveProperty("cf");
-      expect(tracked.didAccessDynamicRequest()).toBe(false);
+      for (const requestMode of ["auto", "force-static", "error"] as const) {
+        const tracked = createTrackedAppRouteRequest(createRequest(withCf), {
+          requestMode,
+          staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+        });
+        expect(Object.keys(tracked.request)).not.toContain("cf");
+        expect(Object.fromEntries(Object.entries(tracked.request))).not.toHaveProperty("cf");
+        expect(tracked.didAccessDynamicRequest()).toBe(false);
+      }
     }
-
-    const absentDynamicError = createTrackedAppRouteRequest(createRequest(false), {
-      requestMode: "error",
-      staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
-    });
-    expect(() => Object.keys(absentDynamicError.request)).toThrow("dynamic access: request.cf");
   });
 
   it("keeps Object helpers inside the tracked request proxy", () => {
@@ -740,7 +732,7 @@ describe("app route handler runtime helpers", () => {
     expect(tracked.didAccessDynamicRequest()).toBe(true);
   });
 
-  it("rejects partial request.cf descriptor updates for dynamic error", () => {
+  it("keeps Workers metadata out of a partial request.cf definition for dynamic error", () => {
     const request = new Request("https://example.com/demo");
     Object.defineProperty(request, "cf", {
       value: { country: "AU" },
@@ -752,9 +744,16 @@ describe("app route handler runtime helpers", () => {
       staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
     });
 
-    expect(() => Object.defineProperty(dynamicError.request, "cf", { writable: true })).toThrow(
-      "dynamic access: request.cf",
-    );
+    expect(() => Reflect.get(dynamicError.request, "cf")).toThrow("dynamic access: request.cf");
+    // cf is not the request's own property, so a partial definition defines a
+    // new one and does not carry over the metadata.
+    Object.defineProperty(dynamicError.request, "cf", { writable: true });
+    expect(Object.getOwnPropertyDescriptor(dynamicError.request, "cf")).toEqual({
+      configurable: false,
+      enumerable: false,
+      value: undefined,
+      writable: true,
+    });
   });
 
   it("normalizes non-configurable request.cf before force-static tracking", () => {
@@ -785,7 +784,9 @@ describe("app route handler runtime helpers", () => {
       expect(() => lock(tracked.request)).not.toThrow();
       expect(Reflect.ownKeys(tracked.request)).not.toContain("cf");
       expect(Object.getOwnPropertyDescriptor(tracked.request, "cf")).toBeUndefined();
-      expect("cf" in tracked.request).toBe(false);
+      // Served from the prototype, as for every request, without the metadata.
+      expect("cf" in tracked.request).toBe(true);
+      expect(Reflect.get(tracked.request, "cf")).toBeUndefined();
     }
   });
 
@@ -996,6 +997,58 @@ describe("app route handler runtime helpers", () => {
         (patched.request as { headers: unknown }).headers = new Headers();
       }).toThrow(TypeError);
     }
+  });
+
+  it("hands force-static and error route handlers a request that new Request() can re-wrap", async () => {
+    const { types } = await import("node:util");
+    const create = (requestMode: "force-static" | "error") =>
+      createTrackedAppRouteRequest(
+        new Request("https://example.com/demo?x=1", {
+          method: "POST",
+          headers: { "x-test": "header" },
+          body: "payload",
+        }),
+        {
+          requestMode,
+          staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+        },
+      );
+
+    // force-static substitutes its reads of request data, and the request is
+    // rebuilt without request data, so a copy of it has none either.
+    const forceStatic = create("force-static");
+    expect(types.isProxy(forceStatic.request)).toBe(false);
+    expect(forceStatic.request.constructor).toBe(NextRequest);
+    expect(forceStatic.request.headers.get("x-test")).toBeNull();
+    expect(forceStatic.request.nextUrl.search).toBe("");
+    const copy = new Request(forceStatic.request);
+    expect(copy.url).toBe("http://localhost:3000/demo");
+    expect(copy.method).toBe("POST");
+    expect(copy.headers.get("x-test")).toBeNull();
+    await expect(copy.text()).resolves.toBe("");
+    expect(forceStatic.didAccessDynamicRequest()).toBe(false);
+    const forceStaticClone = create("force-static").request.clone();
+    expect(types.isProxy(forceStaticClone)).toBe(false);
+    expect(forceStaticClone.headers.get("x-test")).toBeNull();
+    expect(new Request(forceStaticClone).method).toBe("POST");
+    expect(new NextRequest(create("force-static").request).nextUrl.search).toBe("");
+
+    // error rejects its reads of request data, but not the reads a copy makes
+    // of the request's internal state, as in vercel/next.js#101334.
+    const dynamicError = create("error");
+    expect(types.isProxy(dynamicError.request)).toBe(false);
+    expect(dynamicError.request.constructor).toBe(NextRequest);
+    expect(() => dynamicError.request.headers).toThrow("dynamic access: request.headers");
+    const errorCopy = new Request(dynamicError.request);
+    expect(errorCopy.url).toBe("https://example.com/demo?x=1");
+    expect(errorCopy.headers.get("x-test")).toBe("header");
+    await expect(errorCopy.text()).resolves.toBe("payload");
+    const errorClone = create("error").request.clone();
+    expect(types.isProxy(errorClone)).toBe(false);
+    expect(() => errorClone.headers).toThrow("dynamic access: request.headers");
+    await expect(new Request(errorClone).text()).resolves.toBe("payload");
+    // NextRequest's constructor reads request.url, as Next.js's does.
+    expect(() => new NextRequest(create("error").request)).toThrow("dynamic access: request.url");
   });
 
   it("remembers known dynamic app routes for the process lifetime", () => {

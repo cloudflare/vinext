@@ -144,4 +144,38 @@ test.describe("Cloudflare Workers API Routes", () => {
       });
     });
   }
+
+  test("new Request(request) copies the static request in a force-static route", async ({
+    request,
+  }) => {
+    const response = await request.post(`${BASE}/api/rewrap-request-force-static?x=1`, {
+      data: "hello",
+      headers: { "x-test": "header" },
+    });
+
+    expect(response.status(), await response.text()).toBe(200);
+    expect(await response.json()).toEqual({
+      url: "http://localhost:3000/api/rewrap-request-force-static",
+      method: "POST",
+      body: "",
+      header: null,
+    });
+  });
+
+  test("new Request(request) copies the request in a dynamic = error route", async ({
+    request,
+  }) => {
+    const response = await request.post(`${BASE}/api/rewrap-request-error?x=1`, {
+      data: "hello",
+      headers: { "x-test": "header" },
+    });
+
+    expect(response.status(), await response.text()).toBe(200);
+    expect(await response.json()).toEqual({
+      url: `${BASE}/api/rewrap-request-error?x=1`,
+      method: "POST",
+      body: "hello",
+      error: expect.stringContaining("request.headers"),
+    });
+  });
 });

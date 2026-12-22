@@ -34,4 +34,37 @@ describe("route handler request re-wrapped with new Request()", () => {
     },
     60_000,
   );
+
+  it("copies the static request in a force-static route handler", async () => {
+    const res = await fetch(`${baseUrl}/api/rewrap-request-force-static?x=1`, {
+      method: "POST",
+      headers: { "x-test": "header" },
+      body: "hello",
+    });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    // The request is rebuilt without request data, so its copy has none either.
+    expect(JSON.parse(text)).toEqual({
+      url: "http://localhost:3000/api/rewrap-request-force-static",
+      method: "POST",
+      body: "",
+      header: null,
+    });
+  }, 60_000);
+
+  it("copies the request in a dynamic = error route handler", async () => {
+    const res = await fetch(`${baseUrl}/api/rewrap-request-error?x=1`, {
+      method: "POST",
+      headers: { "x-test": "header" },
+      body: "hello",
+    });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(JSON.parse(text)).toEqual({
+      url: `${baseUrl}/api/rewrap-request-error?x=1`,
+      method: "POST",
+      body: "hello",
+      error: expect.stringContaining("request.headers"),
+    });
+  }, 60_000);
 });

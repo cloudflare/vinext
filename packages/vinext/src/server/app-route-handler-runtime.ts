@@ -542,17 +542,23 @@ export function createTrackedAppRouteRequest(
   };
 
   /**
-   * Tracks the dynamic reads of `request` through an intercepting prototype
-   * (see getInterceptingRequestPrototype). Returns false, changing nothing,
-   * when the request can't take it: it is not extensible, or an intercepted
-   * property is its own and would shadow the prototype's getter.
+   * Hands the route handler's reads of `request` to `readIntercepted` through
+   * an intercepting prototype (see getInterceptingRequestPrototype). `cf` is
+   * always served by `readCf`, and reads made while a getter or method of the
+   * request itself runs get the original value. Returns false, changing
+   * nothing, when the request can't take it: it is not extensible, or an
+   * intercepted property is its own and would shadow the prototype's getter.
    */
-  const trackRequestReads = (
+  const interceptRequestReads = (
     request: NextRequest,
-    cloneTrackedRequest: () => NextRequest,
     isOwnRead: () => boolean,
     runOwn: <T>(read: () => T) => T,
     readCf: () => unknown,
+    readIntercepted: (
+      key: PropertyKey,
+      readOriginal: () => unknown,
+      bindOwn: (value: unknown) => unknown,
+    ) => unknown,
   ): boolean => {
     const prototype = Reflect.getPrototypeOf(request);
     const ownCf = Reflect.getOwnPropertyDescriptor(request, "cf");
@@ -571,25 +577,14 @@ export function createTrackedAppRouteRequest(
       if (typeof value !== "function") return value;
       return (...args: unknown[]) => runOwn(() => Reflect.apply(value, request, args));
     };
-    let trackedNextUrl: NextURL | null = null;
     requestReadInterceptors.set(request, (key, readOriginal) => {
       // NextRequest's ip/geo reading cf counted as a cf read before, too.
       if (key === "cf") return readCf();
       if (isOwnRead()) return readOriginal();
-      switch (key) {
-        case "nextUrl":
-          trackedNextUrl ??= wrapNextUrl(runOwn(readOriginal) as NextURL);
-          return trackedNextUrl;
-        case "clone":
-          return cloneTrackedRequest;
-        case NODE_INSPECT_CUSTOM:
-          // Node's console.log() unwraps a Proxy, so logging the request did
-          // not count as reading it. Keep it that way for the getters it calls.
-          return bindOwn(readOriginal());
-      }
-      const read = key as TrackedRequestRead<RequestDynamicAccess>;
-      markDynamicAccess(`request.${read}`, TRACKED_REQUEST_READS.get(read) ?? false);
-      return bindOwn(runOwn(readOriginal));
+      // Node's console.log() unwraps a Proxy, so logging the request did not
+      // count as reading it. Keep it that way for the getters it calls.
+      if (key === NODE_INSPECT_CUSTOM) return bindOwn(readOriginal());
+      return readIntercepted(key, readOriginal, bindOwn);
     });
     Object.setPrototypeOf(request, getInterceptingRequestPrototype(prototype));
     return true;
@@ -712,30 +707,89 @@ export function createTrackedAppRouteRequest(
     // route is never cached, so there is nothing to track.
     if (requestMode === "force-dynamic") return nextRequest;
 
-    // "auto" only observes reads, so the handler gets the request itself with
-    // tracking getters on an intercepting prototype. A Proxy has none of the
-    // internal state of a Request, so `new Request(request, init)` and
-    // `fetch(request)`, which fetch-router libraries do, throw for it on Node
-    // and turn its URL into "[object Request]" on Workers. Like on Next.js's
-    // edge runtime, those reads of internal state are not tracked.
-    if (
-      requestMode === "auto" &&
-      trackRequestReads(
-        nextRequest,
-        cloneTrackedRequest,
-        () => ownReadDepth > 0,
-        runOwn,
-        controlledCfGetter,
-      )
-    ) {
-      return nextRequest;
-    }
-
     let proxiedNextUrl: NextURL | null = null;
     let forceStaticNextUrl: NextURL | null = null;
     let requireStaticNextUrl: NextURL | null = null;
     let forceStaticHeaders: Headers | null = null;
     let forceStaticCookies: RequestCookies | null = null;
+
+    // The handler gets the request itself, with getters on an intercepting
+    // prototype that track ("auto"), substitute ("force-static") or reject
+    // ("error") its reads of request data. A Proxy has none of the internal
+    // state of a Request, so `new Request(request, init)` and
+    // `fetch(request)`, which fetch-router libraries do, throw for it on Node
+    // and turn its URL into "[object Request]" on Workers. Those reads of
+    // internal state are not intercepted, as in vercel/next.js#101334. The
+    // force-static request is rebuilt without request data, so a copy of it
+    // has none either.
+    const readIntercepted = (
+      key: PropertyKey,
+      readOriginal: () => unknown,
+      bindOwn: (value: unknown) => unknown,
+    ): unknown => {
+      if (key === "clone") return cloneTrackedRequest;
+      if (requestMode === "force-static") {
+        switch (key) {
+          case "nextUrl":
+            forceStaticNextUrl ??= wrapForceStaticNextUrl(runOwn(readOriginal) as NextURL);
+            return forceStaticNextUrl;
+          case "headers":
+            forceStaticHeaders ??= sealRequestHeaders(new Headers());
+            return forceStaticHeaders;
+          case "cookies":
+            forceStaticCookies ??= sealRequestCookies(new RequestCookies(new Headers()));
+            return forceStaticCookies;
+          case "url":
+            return cleanStaticUrl(runOwn(() => nextRequest.nextUrl.href));
+          case "ip":
+          case "geo":
+            return undefined;
+          case "body":
+            return null;
+          case "arrayBuffer":
+            return readEmptyBodyAsArrayBuffer;
+          case "blob":
+            return readEmptyBodyAsBlob;
+          case "bytes":
+            return readEmptyBodyAsBytes;
+          case "formData":
+            return readEmptyBodyAsFormData;
+          case "json":
+            return readEmptyBodyAsJson;
+          case "text":
+            return readEmptyBodyAsText;
+        }
+      }
+      if (requestMode === "error") {
+        if (key === "nextUrl") {
+          requireStaticNextUrl ??= wrapRequireStaticNextUrl(runOwn(readOriginal) as NextURL);
+          return requireStaticNextUrl;
+        }
+        // Deliberate vinext divergence from Next.js: ip/geo are exposed on
+        // NextRequest for Cloudflare compatibility, so require-static treats
+        // them as dynamic request APIs too.
+        return throwStaticGenerationError(`request.${String(key)}`);
+      }
+      if (key === "nextUrl") {
+        proxiedNextUrl ??= wrapNextUrl(runOwn(readOriginal) as NextURL);
+        return proxiedNextUrl;
+      }
+      const read = key as TrackedRequestRead<RequestDynamicAccess>;
+      markDynamicAccess(`request.${read}`, TRACKED_REQUEST_READS.get(read) ?? false);
+      return bindOwn(runOwn(readOriginal));
+    };
+    if (
+      interceptRequestReads(
+        nextRequest,
+        () => ownReadDepth > 0,
+        runOwn,
+        controlledCfGetter,
+        readIntercepted,
+      )
+    ) {
+      return nextRequest;
+    }
+
     let proxiedRequest: NextRequest;
     const builtInProperties = new Map<PropertyKey, PropertyDescriptor>();
     const shadowedBuiltInProperties = new Set<PropertyKey>();
