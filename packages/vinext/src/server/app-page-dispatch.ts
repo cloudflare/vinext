@@ -25,7 +25,6 @@ import {
 } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
-  bindRequestContext,
   closeAfterResponse,
   createRequestContext,
   runWithRequestContext,
@@ -85,13 +84,7 @@ import {
   resolveAppPageInterceptionSourceRootParams,
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
-import {
-  applyIneligibleRouteCachePolicy,
-  renderAppPageLifecycle,
-  resolveConfiguredDynamicStaleTimeSeconds,
-} from "./app-page-render.js";
-import { appendRscCompletionMetadata } from "./rsc-completion-metadata.js";
-import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
+import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
 import {
   consumeAppPageRenderObservationState,
   discardAppPageRenderState,
@@ -109,7 +102,6 @@ import {
 } from "./app-rsc-cache-busting.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
-  APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   APP_RSC_RENDER_MODE_NAVIGATION,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -121,7 +113,6 @@ import {
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
-  VINEXT_RSC_COMPLETION_METADATA_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
@@ -1725,47 +1716,6 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       mergeMiddlewareResponseHeaders(interceptHeaders, options.middlewareContext.headers);
       applyRscCompatibilityIdHeader(interceptHeaders);
       applyRscDeploymentIdHeader(interceptHeaders);
-      // A loading-shell prefetch carries the route's head, which the client
-      // keeps for the render's cacheLife stale time when it has one. That only
-      // resolves once the stream completes, so, as renderAppPageLifecycle does
-      // for a page's own shell, the footer carries it on a dynamic render that
-      // isn't force-static. The interception's own config gives its dynamic
-      // stale bound and whether it's known dynamic (force-dynamic or
-      // revalidate = 0) before it renders.
-      const isInterceptedLoadingShell =
-        options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL &&
-        interceptConfig?.dynamicConfig !== "force-static";
-      if (isInterceptedLoadingShell) {
-        const requestCacheLife = _captureRequestScopedCacheLifeAccessors();
-        const dynamicStaleTimeSeconds =
-          interceptConfig?.dynamicStaleTimeSeconds ??
-          options.dynamicStaleTimeSeconds ??
-          resolveConfiguredDynamicStaleTimeSeconds();
-        const isKnownDynamic = isInterceptKnownDynamic;
-        // The footer is written from the response stream's pull, outside this
-        // render's request scope, as renderAppPageLifecycle binds its reader.
-        const readDynamicUsage = bindRequestContext(consumeDynamicUsage);
-        interceptHeaders.set(VINEXT_RSC_COMPLETION_METADATA_HEADER, "1");
-        return new Response(
-          appendRscCompletionMetadata(interceptStream, () => {
-            const usedDynamicApi = readDynamicUsage();
-            const serverStaleTimeSeconds = resolveClientStaleTimeSeconds(requestCacheLife.peek());
-            // This response is never stored whole, so a cacheLife claim its
-            // render resolved, such as a "use cache" hit inside an
-            // interception that renders dynamically without reading the
-            // request, still bounds the head the client keeps.
-            if (!usedDynamicApi && !isKnownDynamic && serverStaleTimeSeconds === undefined) {
-              return undefined;
-            }
-            return {
-              dynamicStaleTimeSeconds,
-              serverStaleTimeSeconds:
-                serverStaleTimeSeconds === undefined ? null : Math.floor(serverStaleTimeSeconds),
-            };
-          }),
-          { status: options.middlewareContext.status ?? 200, headers: interceptHeaders },
-        );
-      }
       return new Response(interceptStream, {
         status: options.middlewareContext.status ?? 200,
         headers: interceptHeaders,

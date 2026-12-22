@@ -302,7 +302,7 @@ function readRequestCacheLifeForPrerender(
   return options.peekRequestCacheLife?.() ?? options.getRequestCacheLife();
 }
 
-export function resolveConfiguredDynamicStaleTimeSeconds(): number {
+function resolveConfiguredDynamicStaleTimeSeconds(): number {
   const seconds = Number(process.env.__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME);
   return Number.isInteger(seconds) && seconds >= 0 ? seconds : 0;
 }
