@@ -1141,6 +1141,9 @@ describe("bundled module identity on the Cloudflare development runtime", () => 
       // optimized deps mid-request.
       cacheDir: path.join(root, ".vite-cache"),
       configFile: false,
+      // node_modules is a symlink shared with other parallel tests: keep the
+      // dep optimizer's output in this fixture.
+      cacheDir: path.join(root, ".vite"),
       plugins: [
         vinext({ appDir: root }),
         identityResourcePlugin(),
