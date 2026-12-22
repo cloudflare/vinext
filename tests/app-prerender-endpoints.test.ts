@@ -407,7 +407,8 @@ describe("App prerender endpoint helpers", () => {
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/static-paths/app.ts
     const { getFetchCacheState } =
       await import("../packages/vinext/src/shims/fetch-cache-state.js");
-    const { setCurrentFetchCacheMode } = await import("../packages/vinext/src/shims/fetch-cache.js");
+    const { setCurrentFetchCacheMode } =
+      await import("../packages/vinext/src/shims/fetch-cache.js");
     const { createRequestContext, runWithRequestContext } =
       await import("../packages/vinext/src/shims/unified-request-context.js");
     const modes: Record<string, unknown> = {};
@@ -451,7 +452,8 @@ describe("App prerender endpoint helpers", () => {
   it("starts generateStaticParams without a fetchCache", async () => {
     const { getFetchCacheState } =
       await import("../packages/vinext/src/shims/fetch-cache-state.js");
-    const { setCurrentFetchCacheMode } = await import("../packages/vinext/src/shims/fetch-cache.js");
+    const { setCurrentFetchCacheMode } =
+      await import("../packages/vinext/src/shims/fetch-cache.js");
     const { createRequestContext, runWithRequestContext } =
       await import("../packages/vinext/src/shims/unified-request-context.js");
     let mode: unknown;
