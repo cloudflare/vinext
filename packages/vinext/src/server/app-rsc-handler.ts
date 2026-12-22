@@ -1412,7 +1412,6 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       loadPagesRoutes: options.loadPrerenderPagesRoutes,
       pathname,
       rootParamNamesByPattern: options.rootParamNamesByPattern,
-      staticPageGenerationTimeout: options.staticPageGenerationTimeout,
       staticParamsMap: options.staticParamsMap,
     });
     if (prerenderEndpointResponse) return prerenderEndpointResponse;

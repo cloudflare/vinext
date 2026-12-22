@@ -16,10 +16,7 @@ import {
   runInWorkStoreScope,
   runOutsideWorkStoreScope,
 } from "vinext/shims/internal/work-store-scope";
-import {
-  DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
-  runWithOwnAfterWork,
-} from "./after-task-runner.js";
+import { runWithOwnAfterWork } from "./after-task-runner.js";
 
 type GenerateStaticParams = (args: {
   params: RootParams;
@@ -49,8 +46,6 @@ type HandleAppPrerenderEndpointOptions = {
   loadPagesRoutes?: () => Promise<unknown>;
   pathname: string;
   rootParamNamesByPattern?: AppPrerenderRootParamNamesMap;
-  /** Seconds the generators' after() work may take. Defaults to 60. */
-  staticPageGenerationTimeout?: number;
   staticParamsMap: AppPrerenderStaticParamsMap;
 };
 
@@ -134,8 +129,8 @@ async function handleStaticParamsEndpoint(
     const params = parseParentParams(url.searchParams.get("parentParams"));
     // Next.js calls generateStaticParams with a work store, getStaticPaths
     // without, and awaits the generators' after() work, failing on a failed
-    // task, before it uses their params (build/static-paths/app.ts), within
-    // staticPageGenerationTimeout.
+    // task, before it uses their params (build/static-paths/app.ts). Unlike
+    // a page's export, that wait has no staticPageGenerationTimeout bound.
     const result = await runWithOwnAfterWork(
       () => {},
       () =>
@@ -149,10 +144,6 @@ async function handleStaticParamsEndpoint(
             rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
           }),
         ),
-      {
-        seconds: options.staticPageGenerationTimeout ?? DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
-        page: pattern,
-      },
     );
     if (result === null) return jsonNullResponse();
     return jsonResponse(staticParamsToJson(result));

@@ -88,13 +88,13 @@ export async function executeAfterWithin(
  * (build/static-paths/app.ts): the work finishes before `fn`'s result is used,
  * a failed task rejects, and when `fn` throws its callbacks never run, also
  * those its `after()` promises register later. `mutate` sets the child's other
- * state. Outside a request context, `fn` just runs. With `timeout`, the work
- * is bounded as {@link executeAfterWithin} says.
+ * state. Outside a request context, `fn` just runs. As in Next.js, the wait
+ * has no time limit: `staticPageGenerationTimeout` bounds a page's export
+ * (export/worker.ts), not static path collection.
  */
 export async function runWithOwnAfterWork<T>(
   mutate: (ctx: UnifiedRequestContext) => void,
   fn: () => Promise<T>,
-  timeout?: { seconds: number; page: string },
 ): Promise<T> {
   let runner: AfterTaskRunner | undefined;
   const result = await runWithUnifiedStateMutation(
@@ -119,10 +119,6 @@ export async function runWithOwnAfterWork<T>(
       }
     },
   );
-  if (runner) {
-    await (timeout
-      ? executeAfterWithin(runner, timeout.seconds, timeout.page)
-      : runner.executeAfter());
-  }
+  if (runner) await runner.executeAfter();
   return result;
 }

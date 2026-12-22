@@ -259,7 +259,7 @@ describe("after() errors in a redirecting 404 page at build time fail the build"
 // Next.js' export worker bounds a page's export, executeAfter() included, by
 // staticPageGenerationTimeout (export/worker.ts), so after() work that never
 // settles fails the route instead of hanging the build.
-describe("after() work that never settles at build time fails the route", () => {
+describe("staticPageGenerationTimeout and after() work at build time", () => {
   let outDir: string;
   let result: PrerenderResult;
 
@@ -281,16 +281,10 @@ describe("after() work that never settles at build time fails the route", () => 
     });
   });
 
-  it("fails a page whose generateStaticParams' after() work never settles as fatal", () => {
-    const entry = result.routes.find((r) => r.route === "/params-hang-in-after/:slug");
-    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({
-      status: "error",
-      fatal: true,
-    });
-    if (entry?.status === "error") {
-      expect(entry.error).toContain(
-        "Failed to build /params-hang-in-after/:slug because it took more than 1 seconds.",
-      );
-    }
+  it("waits for generateStaticParams' after() work without the timeout, as Next.js does", () => {
+    // build/static-paths/app.ts awaits executeAfter() with no time limit:
+    // staticPageGenerationTimeout bounds a page's export, not path collection.
+    const entry = result.routes.find((r) => r.route === "/params-slow-in-after/:slug");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({ status: "rendered" });
   });
 });
