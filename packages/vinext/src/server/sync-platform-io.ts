@@ -8,8 +8,9 @@
  * interrupts that prerender. The extensions never throw, and never change the
  * values they return.
  *
- * They are installed on the first Cache Components prerender, so an app that
- * never prerenders one pays nothing.
+ * The SSR entry installs them as it loads, before any Client Component module
+ * evaluates, so a reference a module captures (`const now = Date.now`) is
+ * tracked too. Only an app with `cacheComponents` on installs them.
  *
  * Ported from Next.js:
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/node-environment-extensions/date.tsx

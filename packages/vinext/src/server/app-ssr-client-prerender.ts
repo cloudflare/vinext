@@ -4,8 +4,10 @@
  *
  * Like Next.js, the render runs in a `prerender-client` work unit, whose
  * controller a Client Component's read of synchronous platform I/O (the
- * current time, randomness) aborts (see `sync-platform-io.ts`). React then
- * leaves the boundaries that haven't completed on their fallbacks. When the
+ * current time, randomness) aborts (see `sync-platform-io.ts`). What is still
+ * pending in the task after the Flight payload has fully arrived, such as a
+ * Client Component waiting on `io()`, is aborted then. React then leaves the
+ * boundaries that haven't completed on their fallbacks. When the
  * Flight render was static, nothing resumes the document later, so those
  * boundaries are handed to the browser: the postponed render is resumed with
  * an already aborted signal, which marks them client-rendered, and the
@@ -13,8 +15,11 @@
  *
  * Loaded only for those renders, so a request render never loads it.
  *
- * Ported from Next.js: prerenderToStream's final client prerender, and the
- * `resumeAndAbort` of a static Flight render whose client prerender postponed.
+ * Ported from Next.js: prerenderToStream's final client prerender, which it
+ * aborts in the task after the one it starts in (`runInSequentialTasks`), and
+ * the `resumeAndAbort` of a static Flight render whose client prerender
+ * postponed. Next.js starts that render with the whole Flight payload; vinext
+ * streams the payload into it, so the next task counts from the payload's end.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/render-in-browser.ts
  */
@@ -23,11 +28,26 @@ import { resume, type RenderToReadableStreamOptions } from "react-dom/server";
 import type { prerender as reactPrerender } from "react-dom/static";
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { BailoutToCSRError } from "vinext/shims/navigation-errors";
-import { installSyncPlatformIOTracking } from "./sync-platform-io.js";
 
 type StaticPrerender = typeof reactPrerender;
 
 const DOCUMENT_CLOSE_SUFFIX_BYTES = new TextEncoder().encode("</body></html>");
+
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Settles in the task after the first one the render has the whole Flight
+ * payload in: where Next.js, which starts its final client prerender with the
+ * whole payload, aborts it.
+ */
+async function afterFirstTaskWithPayload(flightComplete: Promise<void>): Promise<void> {
+  await flightComplete;
+  // The task React renders the payload's last chunks in.
+  await nextTask();
+  await nextTask();
+}
 
 /**
  * Run `render` as the client prerender that `controller` aborts: a
@@ -40,7 +60,6 @@ export function runInClientPrerender<T>(
   route: string | undefined,
   render: () => T,
 ): T {
-  installSyncPlatformIOTracking();
   return workUnitAsyncStorage.run(
     { type: "prerender-client", renderSignal, route, controller },
     render,
@@ -50,12 +69,16 @@ export function runInClientPrerender<T>(
 /**
  * Prerender the whole document. A boundary the prerender left on its fallback
  * stays on it, marked for the browser to render.
+ *
+ * @param flightComplete - Settles once the render's Flight client has been
+ *   handed the whole payload.
  */
 export async function prerenderClientDocument(
   prerender: StaticPrerender,
   root: ReactElement,
   renderOptions: RenderToReadableStreamOptions,
   route: string | undefined,
+  flightComplete: Promise<void>,
 ): Promise<ReadableStream<Uint8Array>> {
   const controller = new AbortController();
   const renderController = new AbortController();
@@ -84,6 +107,11 @@ export async function prerenderClientDocument(
         // what the render waits on rejects.
         controller.signal.addEventListener("abort", () => renderController.abort(), {
           once: true,
+        });
+        // What is still pending in the next task never completes in this
+        // render (Next.js's `runInSequentialTasks` abort).
+        void afterFirstTaskWithPayload(flightComplete).then(() => {
+          controller.abort();
         });
         return pending;
       },

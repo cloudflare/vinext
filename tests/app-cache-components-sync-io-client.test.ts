@@ -23,7 +23,13 @@ const FIXTURE_DIR = path.resolve(
 );
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
 
-it("leaves a Client Component that reads the time out of the prerendered HTML", async () => {
+function readPrerenderedHtml(root: string, files: string[], route: string): string {
+  const htmlFile = files.find((file) => file.endsWith(path.join("cases", `${route}.html`)));
+  expect(htmlFile, files.filter((file) => file.endsWith(".html")).join("\n")).toBeDefined();
+  return fs.readFileSync(path.join(root, htmlFile!), "utf8");
+}
+
+it("leaves a Client Component that reads the time or waits on io() out of the prerendered HTML", async () => {
   const root = await createIsolatedFixture(
     FIXTURE_DIR,
     "vinext-cc-sync-io-client-",
@@ -38,12 +44,8 @@ it("leaves a Client Component that reads the time out of the prerendered HTML", 
       maxBuffer: 4 * 1024 * 1024,
     });
     const files = fs.readdirSync(root, { recursive: true }).map(String);
-    const htmlFile = files.find((file) =>
-      file.endsWith(path.join("cases", "static-rsc-dynamic-client.html")),
-    );
-    expect(htmlFile, files.filter((file) => file.endsWith(".html")).join("\n")).toBeDefined();
-    const html = fs.readFileSync(path.join(root, htmlFile!), "utf8");
 
+    const html = readPrerenderedHtml(root, files, "static-rsc-dynamic-client");
     // The document is complete and the static parts are prerendered.
     expect(html).toContain("</body></html>");
     expect(html).toContain('<div id="layout">layout</div>');
@@ -54,6 +56,30 @@ it("leaves a Client Component that reads the time out of the prerendered HTML", 
     // The boundary is marked for the browser to render when it hydrates, as a
     // bailout to client rendering, which the browser doesn't report.
     expect(html).toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
+    // A time read through a reference the module captured when it loaded
+    // aborts the same way.
+    const capturedHtml = readPrerenderedHtml(root, files, "captured-time");
+    expect(capturedHtml).toContain("</body></html>");
+    expect(capturedHtml).toContain('<div id="page">static page</div>');
+    expect(capturedHtml).toContain('<span id="time-loading">Loading...</span>');
+    expect(capturedHtml).not.toContain('id="time"');
+    expect(capturedHtml).toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
+    // io() never resolves in a prerender: the client prerender ends in the
+    // task after its Flight payload completes, and the browser renders it.
+    const ioHtml = readPrerenderedHtml(root, files, "client-io");
+    expect(ioHtml).toContain("</body></html>");
+    expect(ioHtml).toContain('<div id="page">static page</div>');
+    expect(ioHtml).toContain('<span id="io-loading">Loading...</span>');
+    expect(ioHtml).not.toContain('id="after-io"');
+    expect(ioHtml).toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
+    // A next/dynamic() module that only the payload's last chunk renders
+    // still loads into the HTML.
+    const dynamicHtml = readPrerenderedHtml(root, files, "dynamic-import");
+    expect(dynamicHtml).toContain('<div id="lazy">lazy content: <!-- -->lazy label</div>');
+    expect(dynamicHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
   } finally {
     removeIsolatedFixtureSync(root);
   }

@@ -107,7 +107,7 @@ import { createRenderStreamCancellation, isAppRenderAbortError } from "./app-ren
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
 import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
-import { isPrerenderInterruptedError } from "./sync-platform-io.js";
+import { installSyncPlatformIOTracking, isPrerenderInterruptedError } from "./sync-platform-io.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
 import {
@@ -117,6 +117,13 @@ import {
 } from "./pages-client-assets.js";
 
 setPagesClientAssets(pagesClientAssets as PagesClientAssets);
+
+// Before any Client Component module evaluates, as Next.js installs its
+// platform extensions before the app loads, so a module that captures
+// `Date.now` or `Math.random` captures the tracked one.
+if (String(process.env.__NEXT_CACHE_COMPONENTS) === "true") {
+  installSyncPlatformIOTracking();
+}
 
 /**
  * The `integrity` of a framework script this render names, from the build's
@@ -722,6 +729,7 @@ export async function handleSsr(
             // queued with the one that completed it, so the tree it renders
             // doesn't stop at a chunk of the same flush (#4770).
             const flight = trackQueuedFlightRuns(ssrStream);
+            if (flightComplete) void flight.ended.then(settleFlightComplete);
             flightRoot = flight.afterCurrentRun(
               createFromReadableStream<AppWireElements>(flight.stream, SSR_FLIGHT_OPTIONS),
             );
@@ -853,6 +861,14 @@ export async function handleSsr(
             : null;
         const clientPrerenderRoute =
           options?.preloadRoutePattern ?? requiredNavigationContext.pathname;
+        // When the Flight client has the whole payload, for a client
+        // prerender's abort. The root renders after this, so it is set first.
+        let settleFlightComplete = (): void => {};
+        const flightComplete = clientPrerender
+          ? new Promise<void>((resolve) => {
+              settleFlightComplete = resolve;
+            })
+          : null;
         const htmlCancellation = createRenderStreamCancellation();
         // React emits a preload `Link` header (capped to `maxHeadersLength`)
         // via `onHeaders`. It fires before the shell resolves, so `linkHeader`
@@ -1130,6 +1146,7 @@ export async function handleSsr(
               root,
               renderOptions,
               clientPrerenderRoute,
+              flightComplete ?? Promise.resolve(),
             );
             return Object.assign(document, { allReady: Promise.resolve() });
           };
