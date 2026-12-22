@@ -565,6 +565,20 @@ describe("analyzeConfig", () => {
     expect(items.find((i) => i.name === "experimental.serverActions")?.status).toBe("supported");
   });
 
+  it("detects experimental.sri as supported", () => {
+    writeFile(
+      "next.config.mjs",
+      `export default {
+        experimental: {
+          sri: { algorithm: "sha384" },
+        },
+      };`,
+    );
+
+    const items = analyzeConfig(tmpDir);
+    expect(items.find((i) => i.name === "experimental.sri")?.status).toBe("supported");
+  });
+
   it("detects experimental.prefetchInlining as partial", () => {
     writeFile(
       "next.config.mjs",
@@ -908,6 +922,18 @@ describe("analyzeConfig", () => {
     );
   });
 
+  it("reports typedRoutes and its legacy experimental key as supported", () => {
+    writeFile(
+      "next.config.mjs",
+      `export default { typedRoutes: true, experimental: { typedRoutes: true } };`,
+    );
+    const items = analyzeConfig(tmpDir);
+    expect(items.find((i) => i.name === "typedRoutes")?.status).toBe("supported");
+    const legacy = items.find((i) => i.name === "experimental.typedRoutes");
+    expect(legacy?.status).toBe("supported");
+    expect(legacy?.detail).toContain("legacy alias of typedRoutes");
+  });
+
   it("reports the legacy experimental.cacheComponents as partially supported", () => {
     writeFile("next.config.mjs", `export default { experimental: { cacheComponents: true } };`);
     const items = analyzeConfig(tmpDir);
@@ -931,8 +957,7 @@ describe("analyzeConfig", () => {
         cacheHandlers: { default: "./handler.js" },
         reactCompiler: true,
         modularizeImports: {},
-        typedRoutes: true,
-        compiler: { relay: { src: "./" }, styledComponents: true, emotion: true },
+        compiler: { styledComponents: true, emotion: true },
         experimental: { dynamicIO: true, reactCompiler: true },
       };`,
     );
@@ -941,13 +966,11 @@ describe("analyzeConfig", () => {
     const status = (name: string) => items.find((i) => i.name === name)?.status;
     expect(status("cacheHandler")).toBe("unsupported");
     expect(status("cacheHandlers")).toBe("unsupported");
-    expect(status("compiler.relay")).toBe("unsupported");
     expect(status("experimental.dynamicIO")).toBe("unsupported");
     // Ignored, but the app still works — it only loses an optimization or type check.
     expect(status("reactCompiler")).toBe("partial");
     expect(status("experimental.reactCompiler")).toBe("partial");
     expect(status("modularizeImports")).toBe("partial");
-    expect(status("typedRoutes")).toBe("partial");
     expect(status("compiler.styledComponents")).toBe("partial");
     expect(status("compiler.emotion")).toBe("partial");
     // A parent object without its own entry is not reported.
@@ -970,7 +993,7 @@ describe("analyzeConfig", () => {
         reactMaxHeadersLength: 1000,
         turbopack: { resolveAlias: {} },
         instrumentationClientInject: ["./lib/rum.ts"],
-        compiler: { removeConsole: true, define: {} },
+        compiler: { removeConsole: true, define: {}, relay: { src: "./" } },
         experimental: {
           cacheLife: {},
           optimizePackageImports: ["my-lib"],
@@ -990,6 +1013,7 @@ describe("analyzeConfig", () => {
     expect(status("generateBuildId")).toBe("supported");
     expect(status("deploymentId")).toBe("supported");
     expect(status("compiler.removeConsole")).toBe("supported");
+    expect(status("compiler.relay")).toBe("supported");
     expect(status("cacheMaxMemorySize")).toBe("supported");
     expect(status("cacheLife")).toBe("supported");
     expect(status("experimental.cacheLife")).toBe("supported");

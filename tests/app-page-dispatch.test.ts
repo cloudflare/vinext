@@ -31,6 +31,7 @@ import {
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { after } from "../packages/vinext/src/shims/server.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { AppRouterScrollLeaf } from "../packages/vinext/src/shims/app-router-scroll.js";
 import { validateAppPageRouteDynamicParams } from "../packages/vinext/src/server/app-page-request.js";
 import type { AppPageMiddlewareContext } from "../packages/vinext/src/server/app-page-response.js";
 import type { AppPagePreparedRouteHead } from "../packages/vinext/src/server/app-page-head.js";
@@ -285,6 +286,9 @@ async function renderReactNodeText(node: unknown): Promise<string> {
   if (
     node.type === React.Fragment ||
     node.type === React.Suspense ||
+    // A "use client" wrapper: Flight serializes it as a client reference and
+    // renders its server children, never the component itself.
+    node.type === AppRouterScrollLeaf ||
     typeof node.type === "string"
   ) {
     return renderReactNodeText(node.props.children);
@@ -7775,6 +7779,72 @@ describe("app page dispatch", () => {
           null,
         );
       }
+    },
+  );
+
+  // The fallback's own RSC error handler reports an ordinary error, so the
+  // background reporter skips it, but not a value that handler skips.
+  it.each([
+    {
+      name: "an Error its handler reported",
+      fallbackError: new Error("not-found.tsx failed after its shell"),
+      reportedByFallback: true,
+    },
+    { name: "a thrown string", fallbackError: "not-found.tsx failed", reportedByFallback: false },
+    {
+      name: "a malformed navigation digest",
+      fallbackError: Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" }),
+      reportedByFallback: false,
+    },
+  ])(
+    "keeps the previous entry when a stale 404 regeneration's fallback fails with $name",
+    async ({ fallbackError, reportedByFallback }) => {
+      let scheduledRender: unknown = null;
+      let scheduledErrorContext:
+        | Parameters<DispatchOptions["scheduleBackgroundRegeneration"]>[2]
+        | undefined;
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const { options } = createDispatchOptions({
+        isProduction: true,
+        isrGet: vi.fn(async () =>
+          buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true),
+        ),
+        isrSet,
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef && captureOptions.sideStream) {
+              captureOptions.capturedRscDataRef.value = new Response(
+                captureOptions.sideStream,
+              ).arrayBuffer();
+            }
+            const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+            throw Object.assign(new Error(digest), { digest });
+          },
+        }),
+        renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn, errorContext) {
+          scheduledRender = renderFn;
+          scheduledErrorContext = errorContext;
+        },
+      });
+      // The fallback's own RSC error handler reports the failure as it calls
+      // onRenderFailure, then the document's shell still resolves as a 404.
+      options.renderHttpAccessFallbackPage = vi.fn(async (statusCode: number, fallbackOptions) => {
+        fallbackOptions?.onRenderFailure?.(fallbackError);
+        return new Response("<html>not found</html>", { status: statusCode });
+      });
+
+      const response = await dispatchAppPage(options);
+      await expect(response.text()).resolves.toBe("<html>stale</html>");
+      if (typeof scheduledRender !== "function") {
+        throw new Error("expected stale HTML response to schedule regeneration");
+      }
+
+      await expect(scheduledRender()).rejects.toBe(fallbackError);
+      expect(isrSet).not.toHaveBeenCalled();
+      expect(scheduledErrorContext?.shouldReport?.(fallbackError)).toBe(!reportedByFallback);
+      expect(scheduledErrorContext?.shouldReport?.(new Error("different failure"))).toBe(true);
     },
   );
 

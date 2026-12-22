@@ -308,8 +308,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "ignored, so imports resolve unoptimized; experimental.optimizePackageImports is supported",
   },
   typedRoutes: {
-    status: "partial",
-    detail: "typed Link hrefs are not generated; vinext typegen provides PageProps/LayoutProps",
+    status: "supported",
+    detail: "vinext dev, build and typegen write .next/types/link.d.ts",
   },
   "compiler.define": { status: "supported" },
   "compiler.defineServer": { status: "supported" },
@@ -350,8 +350,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "SWC transform not applied; @emotion/react still works at runtime, but component selectors need the transform",
   },
   "compiler.relay": {
-    status: "unsupported",
-    detail: "Relay graphql tag transform is not applied",
+    status: "supported",
+    detail: "graphql tagged templates are replaced with their generated artifacts",
   },
   "experimental.optimizePackageImports": {
     status: "supported",
@@ -378,8 +378,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     detail: "renamed to cacheComponents in Next.js 16 and ignored; use cacheComponents",
   },
   "experimental.typedRoutes": {
-    status: "partial",
-    detail: "typed Link hrefs are not generated; vinext typegen provides PageProps/LayoutProps",
+    status: "supported",
+    detail: "legacy alias of typedRoutes",
   },
   "experimental.serverActions": {
     status: "supported",
@@ -412,6 +412,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "supported",
     detail:
       "App Router production HTML inlines stylesheet links as <style> in <head>; next/font CSS is merged into the first inline style",
+  },
+  "experimental.sri": {
+    status: "supported",
+    detail:
+      "App Router production builds add integrity to the framework scripts the HTML names; as in Next.js, the Pages Router and chunks the client runtime loads later get none",
   },
   "experimental.varyParams": {
     status: "partial",

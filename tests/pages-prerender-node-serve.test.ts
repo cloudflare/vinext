@@ -15,7 +15,7 @@ import type {
   CacheHandlerValue,
   IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache-handler.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const MARKER = "<!--VINEXT_PRERENDER_MARKER-->";
 const FR_DOMAIN = "fr.example.test";
@@ -300,7 +300,7 @@ describe.each<Setup>([
     afterAll(async () => {
       if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
       await previewServer?.close();
-      if (root) await fs.rm(root, { recursive: true, force: true });
+      if (root) await removeIsolatedFixture(root);
       delete process.env[BUILD_ONLY_ENV];
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.cacheHandler")];
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.explicitCacheHandler")];

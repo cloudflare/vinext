@@ -565,6 +565,7 @@ import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head"
 import { flushPreloads } from "next/dynamic";
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
 import __DefaultPagesApp from "next/app";
+import { StyledJsxCollectorContext as __StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -670,6 +671,11 @@ ${errorImportCode}
 export const pageRoutes = [
 ${pageRouteEntries.join(",\n")}
 ];
+// The custom _app component (null without one), for the prerender's
+// static-paths endpoint, which decides whether next build prerenders a page.
+export function getPagesAppComponent() {
+  return AppComponent;
+}
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 const _pageRouteTrie = _buildRouteTrie(pageRoutes);
@@ -837,6 +843,7 @@ function __createRenderPage() {
   },
   AppComponent,
   DocumentComponent,
+  styledJsx: __StyledJsxCollectorContext,
   });
 }
 ${instrumentationPath ? "let _renderPage;" : "const _renderPage = __createRenderPage();"}
