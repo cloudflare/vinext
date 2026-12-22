@@ -172,10 +172,13 @@ describe("assertAppPageSegmentDefaultExports", () => {
     }
     expect(assertThrows(files)).toContain('"/blog/layout"');
     // A static export throws Next.js's export error at that segment instead,
-    // before checking its files.
-    vi.stubEnv("VINEXT_PRERENDER", "1");
+    // before checking its files, in dev too.
     vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
     try {
+      expect(assertThrows(files)).toContain(
+        'Page with `dynamic = "force-dynamic"` couldn\'t be exported.',
+      );
+      vi.stubEnv("VINEXT_PRERENDER", "1");
       expect(assertThrows(files)).toBe(
         'Page with `dynamic = "force-dynamic"` couldn\'t be exported. `output: "export"` requires all pages be renderable statically because there is no runtime server to dynamically render routes in this output format. Learn more: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
       );

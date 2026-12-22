@@ -254,6 +254,39 @@ describe("App Router root forbidden file without a default export in a Route Han
   });
 });
 
+// Next.js's createComponentTreeInternal throws its export error for a
+// force-dynamic segment with output: "export" before its prerender-only
+// checks, so dev does too, before checking that segment's files.
+describe('App Router force-dynamic segment with output: "export" (dev)', () => {
+  let root: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(FIXTURE_DIR, "vinext-undefined-default-export-dev-export-");
+    ({ server, baseUrl } = await startFixtureServer(root, { nextConfig: { output: "export" } }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (root) removeIsolatedFixtureSync(root);
+  });
+
+  it.each(["/force-dynamic-page/1", "/force-dynamic/1"])(
+    "errors for %s with Next.js' force-dynamic export error",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`);
+      const body = (await res.text())
+        .replace(/&quot;|&#34;|\\"/g, '"')
+        .replace(/&#x27;|&#39;/g, "'");
+      expect(res.status, body.slice(0, 300)).toBe(500);
+      expect(body).toContain('Page with `dynamic = "force-dynamic"` couldn\'t be exported.');
+      expect(body).not.toContain("The default export is not a React Component");
+    },
+    60_000,
+  );
+});
+
 // With output: "export", Next.js's createComponentTreeInternal throws its
 // export error at a force-dynamic segment, before checking that segment's
 // files. A revalidate = 0 segment still bails out as dynamic usage, which the

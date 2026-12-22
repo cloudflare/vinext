@@ -191,7 +191,7 @@ const CONVENTION_ORDER: Readonly<Record<SegmentConvention, number>> = {
  * in effect, before it checks that segment's files, so neither they nor the
  * files below it are checked: the route renders at runtime instead
  * (createComponentTreeInternal). In a static export, a force-dynamic segment
- * throws Next.js's export error there instead. Each segment that sets `dynamic`, other than
+ * throws Next.js's export error there instead, in dev too. Each segment that sets `dynamic`, other than
  * to "error", decides whether force-static is in effect from there down.
  */
 export function assertAppPageSegmentDefaultExports(
@@ -211,15 +211,21 @@ export function assertAppPageSegmentDefaultExports(
   const checked = new Set<object>();
   let forceStatic = false;
   for (const { module, convention } of ordered) {
+    // An export rejects a force-dynamic segment before the prerender-only
+    // bailouts below, so dev throws it too.
+    if (
+      isExport &&
+      module?.dynamic === "force-dynamic" &&
+      (convention === "layout" || convention === "page")
+    ) {
+      throw createForceDynamicExportError();
+    }
     if (isPrerendering && module && (convention === "layout" || convention === "page")) {
       const dynamic =
         isExport && (module.dynamic === undefined || module.dynamic === "auto")
           ? "error"
           : module.dynamic;
-      if (dynamic === "force-dynamic") {
-        if (isExport) throw createForceDynamicExportError();
-        return;
-      }
+      if (dynamic === "force-dynamic") return;
       // `dynamic = "error"` keeps the force-static it inherits.
       if (typeof dynamic === "string" && dynamic !== "error") {
         forceStatic = dynamic === "force-static";
