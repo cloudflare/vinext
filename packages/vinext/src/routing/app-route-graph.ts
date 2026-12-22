@@ -3351,9 +3351,14 @@ function matchInterceptConvention(name: string): { prefix: string; convention: s
  * other slots match the same URL or show their `default`. With no ordinary
  * children, next-app-loader gives an interception route's `children` the
  * built-in default that renders nothing.
+ *
+ * In a slot (`slotRootDir`), the slot's root layout and its layouts above the
+ * marker render around the intercepting route too, so their slots count as
+ * well, matched against the folders below each one (the marker included).
  */
 function findInterceptBranchSlots(
   interceptRoot: string,
+  slotRootDir: string | null,
   pagePath: string,
   layoutPaths: readonly string[],
   layoutSegments: readonly (readonly string[])[],
@@ -3361,12 +3366,20 @@ function findInterceptBranchSlots(
 ): InterceptBranchSlots | null {
   const pageSlots: InterceptBranchSlots["pageSlots"] = [];
   const nestedSlots: NestedParallelSlot[] = [];
-  for (const [index, layoutPath] of layoutPaths.entries()) {
+  const slotRootLayout = slotRootDir ? findFile(slotRootDir, "layout", matcher) : null;
+  const ownerLayouts = [
+    ...(slotRootLayout ? [{ layoutPath: slotRootLayout, ownerTreePosition: 0 }] : []),
+    ...layoutPaths.map((layoutPath, index) => ({
+      layoutPath,
+      ownerTreePosition: layoutSegments[index]?.length ?? 0,
+    })),
+  ];
+  for (const { layoutPath, ownerTreePosition } of ownerLayouts) {
     const layoutDir = path.dirname(layoutPath);
-    if (layoutDir !== interceptRoot && !layoutDir.startsWith(`${interceptRoot}${path.sep}`)) {
-      continue;
-    }
-    const ownerTreePosition = layoutSegments[index]?.length ?? 0;
+    const isInBranch =
+      layoutDir === interceptRoot || layoutDir.startsWith(`${interceptRoot}${path.sep}`);
+    // A sibling intercept's layouts above its marker are the route's own.
+    if (!isInBranch && !slotRootDir) continue;
     const segmentsBelow = path
       .relative(layoutDir, path.dirname(pagePath))
       .split(path.sep)
@@ -3501,6 +3514,7 @@ function collectInterceptingPages(
       });
       const branchSlots = findInterceptBranchSlots(
         interceptRoot,
+        slotRootDir ?? null,
         page,
         layoutPaths,
         layoutSegments,

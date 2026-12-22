@@ -77,6 +77,10 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(payload).not.toContain("Actual test-nested page");
     expect(payload).toContain("Intercepted test-nested sidebar");
     expect(payload).toContain("Intercepted panel default");
+    // @modal's root layout renders around the intercepting route, with its
+    // own @aside slot's default.
+    expect(payload).toContain("modal-root-layout");
+    expect(payload).toContain("Modal aside default");
   });
 
   it("matches each of an intercepting layout's slots for a deeper URL", async () => {
@@ -297,6 +301,13 @@ describe("nested parallel slots below a slot: route graph", () => {
         default: nested.defaultPath && path.relative(FIXTURE_DIR, nested.defaultPath),
       })),
     ).toEqual([
+      // @modal's root layout renders around the intercepting route too.
+      {
+        name: "aside",
+        ownerTreePosition: 0,
+        page: null,
+        default: "app/@modal/@aside/default.tsx",
+      },
       {
         name: "panel",
         ownerTreePosition: 1,
