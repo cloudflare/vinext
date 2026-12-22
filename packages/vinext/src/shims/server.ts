@@ -18,6 +18,7 @@ import { encodeMiddlewareRequestHeaders } from "../utils/middleware-request-head
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
+import { getHeadersShimState } from "./internal/headers-state.js";
 import { userAgent, userAgentFromString } from "./user-agent.js";
 import {
   bindRequestContextSnapshot,
@@ -1466,7 +1467,19 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
  * (not a static/cached response). Opts the page out of ISR caching
  * and sets Cache-Control: no-store on the response.
  */
-export async function connection(): Promise<void> {
+export function connection(): Promise<void> {
+  // Under a static export's `dynamic = "error"`, Next.js throws before it
+  // returns a promise, so the caller's try/catch sees it and `.catch()` on
+  // the result can't drop it. `force-static` returns before this.
+  // Ported from Next.js: packages/next/src/server/request/connection.ts
+  const headersContext = getHeadersShimState().headersContext;
+  if (headersContext?.markDynamicError && !headersContext.forceStatic) {
+    throw headersContext.markDynamicError("`connection()`");
+  }
+  return trackConnection();
+}
+
+async function trackConnection(): Promise<void> {
   const {
     getHeadersContext,
     markDynamicUsage,
@@ -1482,12 +1495,6 @@ export async function connection(): Promise<void> {
   }
   if (headersContext?.forceStatic) {
     return;
-  }
-  // Under a static export's `dynamic = "error"`, Next.js throws before
-  // tracking, so the caller can catch it.
-  // Ported from Next.js: packages/next/src/server/request/connection.ts
-  if (headersContext?.markDynamicError) {
-    throw headersContext.markDynamicError("`connection()`");
   }
   markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");

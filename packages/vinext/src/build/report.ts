@@ -252,17 +252,27 @@ function exportsPossibleFunctionInProgram(program: Program, name: string): boole
   );
 }
 
-/** Whether `export const <name> =` a falsy literal or `undefined`. */
 /**
  * Whether `name` is exported as a variable whose value is a falsy literal,
- * `undefined` or no initializer at all, directly (`export const`, `let` or
- * `var`) or through a local alias (`export { local as GET }`).
+ * `undefined`, `void <expression>` or no initializer at all, directly
+ * (`export const`, `let` or `var`) or through a local alias
+ * (`export { local as GET }`). A variable bound by destructuring
+ * (`export const { GET } = handlers`) counts too: its value can't be read
+ * reliably, so the caller keeps vinext's previous behavior for it.
  */
-function exportsFalsyValue(program: Program, name: string): boolean {
-  const isFalsy = (initializer: Expression | null | undefined): boolean => {
-    if (!initializer) return true;
-    const expression = unwrapStaticExpression(initializer);
+function exportsFalsyOrUnreadableValue(program: Program, name: string): boolean {
+  const isFalsyOrUnreadable = (
+    declarator: ESTree.VariableDeclarator,
+    binding: string,
+  ): boolean | null => {
+    if (declarator.id.type !== "Identifier") {
+      return patternBindsName(declarator.id, binding) ? true : null;
+    }
+    if (declarator.id.name !== binding) return null;
+    if (!declarator.init) return true;
+    const expression = unwrapStaticExpression(declarator.init);
     if (expression.type === "Identifier") return expression.name === "undefined";
+    if (expression.type === "UnaryExpression") return expression.operator === "void";
     return expression.type === "Literal" && !expression.value;
   };
   const topLevelBindingIsFalsy = (local: string): boolean => {
@@ -270,7 +280,8 @@ function exportsFalsyValue(program: Program, name: string): boolean {
       const declaration = node.type === "ExportNamedDeclaration" ? node.declaration : node;
       if (declaration?.type !== "VariableDeclaration") continue;
       for (const declarator of declaration.declarations) {
-        if (bindingName(declarator.id) === local) return isFalsy(declarator.init);
+        const result = isFalsyOrUnreadable(declarator, local);
+        if (result !== null) return result;
       }
     }
     return false;
@@ -279,7 +290,8 @@ function exportsFalsyValue(program: Program, name: string): boolean {
     if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
     if (node.declaration?.type === "VariableDeclaration") {
       for (const declarator of node.declaration.declarations) {
-        if (bindingName(declarator.id) === name) return isFalsy(declarator.init);
+        const result = isFalsyOrUnreadable(declarator, name);
+        if (result !== null) return result;
       }
     }
     if (node.source) continue;
@@ -1001,9 +1013,14 @@ export function getStaticExportRouteHandlerConfigError(
     return `export const dynamic = "force-dynamic" on page "${pathname}" cannot be used with "output: export". See more info here: https://nextjs.org/docs/advanced-features/static-html-export`;
   }
 
-  // Next.js checks `userland["GET"]`, so a GET exported as a falsy literal or
-  // `undefined`, directly or through a local alias, isn't one.
-  if (!hasRuntimeExportedNameInProgram(program, "GET") || exportsFalsyValue(program, "GET")) {
+  // Next.js checks `userland["GET"]`, so a GET exported as a falsy literal,
+  // `undefined` or `void`, directly or through a local alias, isn't one. A
+  // GET bound by destructuring can't be read, so it raises no error and is
+  // left out, as before static export handled Route Handlers.
+  if (
+    !hasRuntimeExportedNameInProgram(program, "GET") ||
+    exportsFalsyOrUnreadableValue(program, "GET")
+  ) {
     return null;
   }
   if (hasRuntimeExportAllInProgram(program)) return null;
