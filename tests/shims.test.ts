@@ -7413,14 +7413,14 @@ describe("next/cache shim", () => {
       io,
     );
     controller.abort();
-    await expect(hanging).rejects.toThrow(expected);
+    await expect(hanging).rejects.toHaveProperty("message", expected);
 
     // A promise created after the prerender ended rejects the same way.
     const late = workUnitAsyncStorage.run(
       { type: "prerender", renderSignal: controller.signal, route: "/test" },
       io,
     );
-    await expect(late).rejects.toThrow(expected);
+    await expect(late).rejects.toHaveProperty("message", expected);
   });
 
   it("io returns rejected promise when signal already aborted", async () => {
