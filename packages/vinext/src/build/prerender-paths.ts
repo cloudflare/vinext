@@ -10,6 +10,7 @@ import {
   appRouteHasMainTreeLoadingBoundary,
   appRouter,
   matchAppRoute,
+  type AppRoute,
 } from "../routing/app-router.js";
 import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
@@ -860,6 +861,15 @@ function appPageListingKey(routePattern: string, pathname: string): string {
   return `${routePattern}\0${pathname}`;
 }
 
+/**
+ * An App page under a dynamic root layout, which Cache Components requires to
+ * give its root params a value. Next.js checks only App pages, not route
+ * handlers (isRoutePPREnabled).
+ */
+function hasRootParamsToValidate(route: AppRoute): boolean {
+  return route.pagePath !== null && route.isDynamic && (route.rootParamNames?.length ?? 0) > 0;
+}
+
 async function collectAppPaths(options: {
   appDir: string;
   baseUrl: string | null;
@@ -868,6 +878,8 @@ async function collectAppPaths(options: {
   pageExtensions: readonly string[];
   retryOptions?: PathDiscoveryRetryOptions;
   root: string;
+  /** Visit only the App pages validateAppRootParams checks. */
+  rootParamRoutesOnly?: boolean;
   secretHeaders: Record<string, string>;
 }): Promise<{
   fallbackRoutePatterns: PrerenderRoutePattern[];
@@ -966,6 +978,7 @@ async function collectAppPaths(options: {
       ? await loadMdxEsmReader(options.root)
       : null;
   for (const route of routes) {
+    if (options.rootParamRoutesOnly && !hasRootParamsToValidate(route)) continue;
     const isRouteHandler = route.routePath !== null && route.pagePath === null;
     const renderEntryPath = isRouteHandler ? route.routePath : getAppRouteRenderEntryPath(route);
     if (!renderEntryPath) continue;
@@ -1711,22 +1724,24 @@ async function startPathDiscoveryServer(options: {
   );
 }
 
-export async function discoverPrerenderPathManifest(
-  options: PrerenderPathDiscoveryOptions,
-): Promise<PrerenderPathManifest | null> {
+/** The built server bundle path discovery loads, and where its manifests live. */
+function resolvePathDiscoveryBundle(
+  options: Pick<
+    PrerenderPathDiscoveryOptions,
+    "root" | "routeRootConfig" | "rscBundlePath" | "pagesBundlePath"
+  >,
+): {
+  manifestDir: string;
+  rscBundlePath: string;
+  pagesBundlePath: string;
+  bundleServerDir: string;
+} {
   const { root } = options;
-  const configuredRouteDirs = resolveConfiguredRouteDirs(root, options.routeRootConfig);
-  const appDir = options.appDir !== undefined ? options.appDir : configuredRouteDirs.appDir;
-  const pagesDir = options.pagesDir !== undefined ? options.pagesDir : configuredRouteDirs.pagesDir;
-
-  if (!appDir && !pagesDir) return null;
-
   const manifestDir = resolveManifestDir(root, options.routeRootConfig);
   const configuredRscServerDir = options.routeRootConfig?.rscOutDir
     ? path.resolve(root, options.routeRootConfig.rscOutDir)
     : manifestDir;
-  const defaultRscBundlePath = resolveBuiltRscEntryPath(configuredRscServerDir);
-  const rscBundlePath = options.rscBundlePath ?? defaultRscBundlePath;
+  const rscBundlePath = options.rscBundlePath ?? resolveBuiltRscEntryPath(configuredRscServerDir);
   const relativeRscEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
   const rscServerDir =
     !relativeRscEntryPath.startsWith("../") && !path.isAbsolute(relativeRscEntryPath)
@@ -1740,6 +1755,78 @@ export async function discoverPrerenderPathManifest(
   const bundleServerDir = fs.existsSync(rscBundlePath)
     ? rscServerDir
     : path.dirname(pagesBundlePath);
+  return { manifestDir, rscBundlePath, pagesBundlePath, bundleServerDir };
+}
+
+/**
+ * Next.js's Cache Components root-param check (build/static-paths/app.ts
+ * validateParams) for a build without path discovery. `next build` always
+ * collects static paths, so it raises the error with or without prerendering.
+ * A build with a prerender phase runs the same check during path discovery.
+ *
+ * Only an app with `cacheComponents` and an App page with root params pays for
+ * it: one discovery server, and generateStaticParams for those pages only.
+ */
+export async function validateAppRootParams(options: {
+  root: string;
+  nextConfig: ResolvedNextConfig;
+  routeRootConfig?: VinextRouteRootConfig | null;
+}): Promise<void> {
+  const { root, nextConfig } = options;
+  if (!nextConfig.cacheComponents) return;
+  const { appDir } = resolveConfiguredRouteDirs(root, options.routeRootConfig);
+  if (!appDir) return;
+  const routes = await appRouter(appDir, nextConfig.pageExtensions);
+  if (!routes.some(hasRootParamsToValidate)) return;
+
+  const { manifestDir, rscBundlePath, bundleServerDir } = resolvePathDiscoveryBundle(options);
+  const prerenderSecret = readPrerenderSecret(bundleServerDir) ?? readPrerenderSecret(manifestDir);
+  const secretHeaders: Record<string, string> = prerenderSecret
+    ? { [VINEXT_PRERENDER_SECRET_HEADER]: prerenderSecret }
+    : {};
+  await withPrerenderEndpoints(async () => {
+    let prodServer: PrerenderProdServer | null = null;
+    try {
+      prodServer = await startPathDiscoveryServer({ serverDir: bundleServerDir, rscBundlePath });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to start root param validation server: ${message}`, {
+        cause: error,
+      });
+    }
+    try {
+      await collectAppPaths({
+        appDir,
+        baseUrl: `http://127.0.0.1:${prodServer.port}`,
+        cacheComponents: true,
+        enumerateDynamicPaths: true,
+        pageExtensions: nextConfig.pageExtensions,
+        root,
+        rootParamRoutesOnly: true,
+        secretHeaders,
+      });
+      const server = prodServer;
+      prodServer = null;
+      await server.close();
+      server.assertHealthy();
+    } finally {
+      if (prodServer) await prodServer.close();
+    }
+  });
+}
+
+export async function discoverPrerenderPathManifest(
+  options: PrerenderPathDiscoveryOptions,
+): Promise<PrerenderPathManifest | null> {
+  const { root } = options;
+  const configuredRouteDirs = resolveConfiguredRouteDirs(root, options.routeRootConfig);
+  const appDir = options.appDir !== undefined ? options.appDir : configuredRouteDirs.appDir;
+  const pagesDir = options.pagesDir !== undefined ? options.pagesDir : configuredRouteDirs.pagesDir;
+
+  if (!appDir && !pagesDir) return null;
+
+  const { manifestDir, rscBundlePath, pagesBundlePath, bundleServerDir } =
+    resolvePathDiscoveryBundle(options);
   const config = options.nextConfig
     ? { ...options.nextConfig }
     : { ...(await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root)) };

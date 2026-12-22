@@ -336,6 +336,15 @@ async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContex
         isConfiguredCdnResponsePolicyHeader(context.cacheConfig, name),
       routeRootConfig: buildOutput,
     });
+  } else if (context.hasAppDir && context.nextConfig.cacheComponents) {
+    // Path discovery above already checks root params; without it, check them
+    // on their own, as `next build` always does.
+    const { validateAppRootParams } = await import("./prerender-paths.js");
+    await validateAppRootParams({
+      root: context.root,
+      nextConfig: context.nextConfig,
+      routeRootConfig: buildOutput,
+    });
   }
 
   // Next.js runs writeStandaloneDirectory after static generation and passes it

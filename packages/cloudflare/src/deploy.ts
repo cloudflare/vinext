@@ -20,6 +20,7 @@ import {
   DEFAULT_REMOTE_PATH_DISCOVERY_RETRY_DELAY_MS,
   discoverPrerenderPathManifest,
   emitPrerenderPathManifest,
+  validateAppRootParams,
 } from "vinext/internal/build/prerender-paths";
 import {
   VINEXT_BUILD_LIFECYCLE_CONFIG,
@@ -2696,6 +2697,14 @@ export async function deploy(options: DeployOptions): Promise<void> {
       responseVary: hasStrictResponseVary ? "verbatim" : undefined,
       isResponsePolicyHeader: (name) =>
         isConfiguredCdnResponsePolicyHeader(viteConfigMetadata.cacheConfig, name),
+      routeRootConfig: prerenderOutputDirs,
+    });
+  } else if (!options.skipBuild) {
+    // Local path discovery above checks Cache Components root params; without
+    // it, check them on their own, as `next build` always does.
+    await validateAppRootParams({
+      root: info.root,
+      nextConfig,
       routeRootConfig: prerenderOutputDirs,
     });
   }
