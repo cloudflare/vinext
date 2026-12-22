@@ -868,13 +868,67 @@ describe("public-file image sources", () => {
       expect(revalidated.headers.get("etag"), label).toBe(sentAssetEtag);
 
       // The source's own ETag isn't the one the image is sent with.
-      const stale = await handleImageOptimization(
+      const staleEtag = await handleImageOptimization(
         imageRequest({ "If-None-Match": ASSET_ETAG }),
         { fetchAsset: async () => source(), transformImage: transform },
         [64],
       );
-      expect(stale.status, label).toBe(200);
-      await stale.arrayBuffer();
+      expect(staleEtag.status, label).toBe(200);
+      await staleEtag.arrayBuffer();
     }
+  });
+
+  it("hashes the bytes of a public file served as-is that sent no ETag, and answers it with 304", async () => {
+    // Next.js' extractEtag: getImageEtag(buffer) when the source has no ETag.
+    const iconBytes = new TextEncoder().encode("icon");
+    const icon = () => new Response(iconBytes, { headers: { "Content-Type": "image/x-icon" } });
+    const failingTransform = async (body: ReadableStream) => {
+      await body.cancel();
+      throw new Error("transform failed");
+    };
+    const cases: [
+      string,
+      () => Response,
+      Uint8Array<ArrayBuffer>,
+      ImageHandlers["transformImage"],
+    ][] = [
+      ["bypass type", icon, iconBytes, transformImage],
+      ["no optimizer", () => publicFile(), PNG, undefined],
+      ["failed transform", () => publicFile(), PNG, failingTransform],
+    ];
+    for (const [label, source, bytes, transform] of cases) {
+      const expectedEtag = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+      const first = await handleImageOptimization(
+        imageRequest(),
+        { fetchAsset: async () => source(), transformImage: transform },
+        [64],
+      );
+      expect(first.status, label).toBe(200);
+      expect(first.headers.get("etag"), label).toBe(expectedEtag);
+      expect(first.headers.get("content-length"), label).toBe(String(bytes.byteLength));
+      expect(new Uint8Array(await first.arrayBuffer()), label).toEqual(bytes);
+
+      const revalidated = await handleImageOptimization(
+        imageRequest({ "If-None-Match": expectedEtag }),
+        { fetchAsset: async () => source(), transformImage: transform },
+        [64],
+      );
+      expect(revalidated.status, label).toBe(304);
+      expect(revalidated.headers.get("etag"), label).toBe(expectedEtag);
+    }
+  });
+
+  it("answers 413 for a public file without an ETag past images.maximumResponseBody", async () => {
+    const response = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () =>
+          new Response("icon-bytes", { headers: { "Content-Type": "image/x-icon" } }),
+      },
+      [64],
+      { maximumResponseBody: 4 },
+    );
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 });

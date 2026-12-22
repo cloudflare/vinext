@@ -903,13 +903,61 @@ export function sourceImageCacheControl(
 }
 
 /**
- * Next.js's `upstreamEtag`, the ETag of a source it serves as-is: the source's
- * own ETag, base64url-encoded by extractEtag. A route's buffered source already
- * carries it. A source without an ETag is served without one.
+ * Next.js's `upstreamEtag` for a source that sent an ETag: the ETag,
+ * base64url-encoded by extractEtag. A route's buffered source already carries
+ * it. Null for a source without one, whose bytes servePassthroughImage hashes.
  */
 function passthroughImageEtag(source: Response, routeSource: boolean): string | null {
   const etag = source.headers.get("ETag");
   return etag === null || routeSource ? etag : encodeUpstreamEtag(etag);
+}
+
+/**
+ * Serve a source as-is. Like Next.js, which buffers every source and hashes
+ * its bytes when it sent no ETag (extractEtag), a source without an ETag is
+ * read whole, within `images.maximumResponseBody`, so the image carries a
+ * validator; past the limit it answers 413, as Next.js does. A source with an
+ * ETag streams. A body that was already read throws, for the caller to fetch
+ * the source again.
+ */
+async function servePassthroughImage(
+  source: Response,
+  body: ReadableStream<Uint8Array>,
+  cacheControl: string,
+  etag: string | null,
+  options: {
+    config: ImageConfig | undefined;
+    limit: number;
+    signal: AbortSignal;
+    readLength: number | null;
+  },
+): Promise<Response> {
+  const { config, limit, signal, readLength } = options;
+  if (etag !== null) {
+    return createPassthroughImageResponse(source, body, cacheControl, etag, config, readLength);
+  }
+  if (body.locked) throw new TypeError("The image source body has already been read");
+  let read: StreamRead | null;
+  try {
+    read = await readStreamWhole(body, signal, limit);
+  } catch (error) {
+    // A replayed source that grows past the limit while it is read.
+    if (error instanceof ImageSourceTooLargeError) return sourceTooLargeResponse();
+    console.error("[vinext] Image source response failed:", error);
+    return upstreamImageSourceFailedResponse();
+  }
+  // Nobody receives the response to an aborted request.
+  if (signal.aborted) return upstreamImageSourceFailedResponse();
+  if (read === null) return sourceTooLargeResponse();
+  const { bytes } = read;
+  return createPassthroughImageResponse(
+    source,
+    bytes,
+    cacheControl,
+    await imageEtag(bytes),
+    config,
+    bytes.byteLength,
+  );
 }
 
 function createPassthroughImageResponse(
@@ -1065,15 +1113,24 @@ async function optimizeImageRequest(
     source.headers.get("Cache-Control"),
     imageConfig,
   );
-  const etagOf = (served: Response) => passthroughImageEtag(served, state.routeSource);
-  if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
-    const response = createPassthroughImageResponse(
-      source,
-      source.body,
-      sourceCacheControl,
-      etagOf(source),
-      imageConfig,
+  // Serve a source as-is, with the ETag and headers of the response whose
+  // body is served.
+  const passthrough = (
+    served: Response,
+    body: ReadableStream<Uint8Array>,
+    cacheControl: string,
+    readLength: number | null = null,
+  ) =>
+    servePassthroughImage(
+      served,
+      body,
+      cacheControl,
+      passthroughImageEtag(served, state.routeSource),
+      { config: imageConfig, limit, signal: request.signal, readLength },
     );
+  if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
+    const response = await passthrough(source, source.body, sourceCacheControl);
+    if (response.status !== 200) return response;
     // Next.js labels an ICO by its detected type, `image/x-icon`, where
     // Workers static assets use the registered `image/vnd.microsoft.icon`.
     if (sourceMediaType === "image/vnd.microsoft.icon") {
@@ -1084,6 +1141,8 @@ async function optimizeImageRequest(
 
   // Transform if handler provided, otherwise serve original
   let reader: ImageSourceReader | null = null;
+  // The response whose body the reader reads: the source, or its refetch.
+  let readSource = source;
   if (handlers.transformImage) {
     try {
       let body: ReadableStream<Uint8Array> = source.body;
@@ -1101,18 +1160,21 @@ async function optimizeImageRequest(
         let sourceBody = reader.body();
         if (!sourceBody) {
           reader.cancel();
-          const refetched = await refetchSource();
+          const refetched = await withSniffedImageContentType(await refetchSource());
           if (!refetched.ok || !refetched.body) return invalidImageSourceResponse();
+          readSource = refetched;
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;
         }
         if (animated) {
-          return createPassthroughImageResponse(
-            source,
+          return await passthrough(
+            readSource,
             sourceBody,
-            sourceCacheControl,
-            etagOf(source),
-            imageConfig,
+            sourceImageCacheControl(
+              isBuildAsset,
+              readSource.headers.get("Cache-Control"),
+              imageConfig,
+            ),
             reader.completeLength,
           );
         }
@@ -1164,15 +1226,11 @@ async function optimizeImageRequest(
   // A source read whole replays; any other has been read, so a locked body
   // throws and the source is fetched again.
   const readLength = reader?.completeLength ?? null;
+  const replayed = readLength !== null ? reader?.body() : null;
   try {
-    return createPassthroughImageResponse(
-      source,
-      (readLength !== null && reader?.body()) || source.body,
-      fallbackCacheControl,
-      etagOf(source),
-      imageConfig,
-      readLength,
-    );
+    return await (replayed
+      ? passthrough(readSource, replayed, fallbackCacheControl, readLength)
+      : passthrough(source, source.body, fallbackCacheControl));
   } catch (e) {
     console.error("[vinext] Image fallback error, refetching source image:", e);
     reader?.cancel();
@@ -1195,13 +1253,7 @@ async function optimizeImageRequest(
       }
       body = new ImageSourceReader(body, limit).body()!;
     }
-    return createPassthroughImageResponse(
-      refetchedSource,
-      body,
-      fallbackCacheControl,
-      etagOf(refetchedSource),
-      imageConfig,
-    );
+    return passthrough(refetchedSource, body, fallbackCacheControl);
   }
 }
 
