@@ -594,6 +594,22 @@ describe("app route handler runtime helpers", () => {
       }).toThrow(TypeError);
       expect(Object.hasOwn(child, "cf")).toBe(false);
     }
+    // A Proxy whose defineProperty trap rejects the definition rejects the
+    // assignment, and the request keeps its value.
+    for (const request of [plain(writable), track(writable)]) {
+      const defined: PropertyKey[] = [];
+      const rejecting = new Proxy(request, {
+        defineProperty(_target, key) {
+          defined.push(key);
+          return false;
+        },
+      });
+      expect(() => {
+        rejecting.cf = "proxied";
+      }).toThrow(TypeError);
+      expect(defined).toEqual(["cf"]);
+      expect(request.cf).toEqual({ country: "AU" });
+    }
     const sealed = Object.seal(track(writable));
     sealed.cf = "replaced";
     expect(sealed.cf).toBe("replaced");

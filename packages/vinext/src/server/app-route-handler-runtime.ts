@@ -704,14 +704,24 @@ export function createTrackedAppRouteRequest(
             if (Object.isFrozen(nextRequest)) {
               throw new TypeError("Cannot assign to read only property 'cf'");
             }
-            // The request itself, or a Proxy that resolves to it, replaces
-            // the value.
-            const isRequest =
-              this === nextRequest ||
-              (typeof this === "object" &&
-                this !== null &&
-                Reflect.getOwnPropertyDescriptor(this, TRACKED_REQUEST)?.value === nextRequest);
-            if (isRequest) {
+            // The request itself replaces the value.
+            if (this === nextRequest) {
+              rawCfMetadata = value;
+              return;
+            }
+            // A receiver whose own cf is the request's is a Proxy around the
+            // request. An ordinary assignment asks it for its own cf, then
+            // defines the value on it, so its defineProperty trap decides
+            // whether the value is replaced. The definition itself changes
+            // nothing, so the value stays behind the policy.
+            if (
+              typeof this === "object" &&
+              this !== null &&
+              Reflect.getOwnPropertyDescriptor(this, "cf")?.get === controlledCfGetter
+            ) {
+              if (!Reflect.defineProperty(this, "cf", {})) {
+                throw new TypeError("Cannot redefine property: cf");
+              }
               rawCfMetadata = value;
               return;
             }
