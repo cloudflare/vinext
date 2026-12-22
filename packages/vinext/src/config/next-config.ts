@@ -1147,6 +1147,9 @@ export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<
       node.type === "ContinueStatement"
     ) {
       if (node.label) notReads.add(node.label);
+    } else if (node.type === "TSExportAssignment") {
+      // TypeScript compiles `export = value` to `module.exports = value`.
+      if (!findAstBindingScope(scope, "module")) reads.add("module");
     } else if (
       node.type === "CallExpression" &&
       node.callee.type === "Identifier" &&
@@ -1241,7 +1244,8 @@ function cjsGlobalsInjectorPlugin(configPath: string): {
           ? `const __vinextInitialExports = {};\n` +
             `export const ${VINEXT_CJS_EXPORTS_KEY} = { exports: __vinextInitialExports };\n` +
             (reads.has("module") ? `const module = ${VINEXT_CJS_EXPORTS_KEY};\n` : "") +
-            (reads.has("exports") ? `const exports = __vinextInitialExports;\n` : "") +
+            // Writable, as in CommonJS: `exports = module.exports = …`.
+            (reads.has("exports") ? `let exports = __vinextInitialExports;\n` : "") +
             `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
           : "";
 

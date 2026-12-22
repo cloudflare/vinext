@@ -217,6 +217,16 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*red/);
   });
 
+  it("applies a .cts config's TypeScript export assignment", async () => {
+    // styles/export-assign's `.cts` config is `export = { plugins: [...] }`.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/export-assign/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*peru/);
+  });
+
   it("uses the default export of a .cts config marked __esModule", async () => {
     // styles/esmodule-cts sets `exports.__esModule` and `exports.default`, as
     // TypeScript compiles `export default`. Turbopack imports its default.

@@ -826,6 +826,11 @@ describe("readCjsGlobals", () => {
     ]);
   });
 
+  it("counts a TypeScript export assignment as a read of module", () => {
+    expect(reads(`export = { foo: 1 };`)).toEqual(["module"]);
+    expect(reads(`import * as module from "./x"; export = module;`)).toEqual([]);
+  });
+
   it("counts every global the source doesn't bind as read by a direct eval", () => {
     expect(reads(`eval("module.exports = {}");`)).toEqual([
       "__dirname",
@@ -897,6 +902,13 @@ describe("loadNextConfig CJS vs ESM unwrap", () => {
       path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/object-assign"),
     );
     expect(config?.env?.SHAPE).toBe("assigned");
+  });
+
+  it("reads the chained exports = module.exports form", async () => {
+    const config = await loadNextConfig(
+      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/chained-exports"),
+    );
+    expect(config?.env?.SHAPE).toBe("chained");
   });
 
   it("unwraps a CommonJS default export, as Next.js's interopDefault does", async () => {
