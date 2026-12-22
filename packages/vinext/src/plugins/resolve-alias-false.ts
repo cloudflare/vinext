@@ -94,6 +94,11 @@ export function createResolveAliasFalsePlugin(getAliases: () => Record<string, s
 
   return {
     name: "vinext:resolve-alias-false",
+    // The transform reads the module's imports, so it runs after the plugins
+    // that compile other languages to JavaScript, such as a user MDX plugin
+    // listed after vinext(). Plugins returned from `applyToEnvironment` take
+    // this plugin's place. Its `resolveId` hook still runs first (`order: "pre"`).
+    enforce: "post",
     configEnvironment() {
       const plugin = pluginFor();
       if (!plugin) return;
@@ -115,7 +120,7 @@ export function createResolveAliasFalsePlugin(getAliases: () => Record<string, s
  */
 export function createResolveAliasFalseWorkerPlugins(aliases: Record<string, string>): Plugin[] {
   const plugin = createEmptyAliasModulePlugin(falseAliasSpecifiers(aliases));
-  return plugin ? [plugin] : [];
+  return plugin ? [{ ...plugin, enforce: "post" }] : [];
 }
 
 function falseAliasSpecifiers(aliases: Record<string, string>): string[] {

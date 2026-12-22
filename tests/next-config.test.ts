@@ -2081,6 +2081,43 @@ module.exports = function withManifest(config = {}) {
     }
   });
 
+  it("probes every webpack compiler before invoking loader side effects", async () => {
+    // Next.js builds the client, Node.js and Edge server webpack configs
+    // together, before any loader runs, so no invocation of the hook sees a
+    // loader's `process.env` mutation.
+    tmpDir = makeTempDir();
+
+    const previous = process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+    delete process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+    try {
+      const rawConfig = {
+        webpack: (webpackConfig: any) => {
+          if (process.env.VINEXT_PROBE_ORDER_LOADER_RAN !== "yes") {
+            webpackConfig.resolve.alias["some-lib"] = false;
+          }
+          webpackConfig.module.rules.push({
+            test: /\.svg$/,
+            use: [
+              (source: string) => {
+                process.env.VINEXT_PROBE_ORDER_LOADER_RAN = "yes";
+                return source;
+              },
+            ],
+          });
+          return webpackConfig;
+        },
+      };
+
+      const config = await resolveNextConfig(rawConfig, tmpDir);
+
+      expect(process.env.VINEXT_PROBE_ORDER_LOADER_RAN).toBe("yes");
+      expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+      else process.env.VINEXT_PROBE_ORDER_LOADER_RAN = previous;
+    }
+  });
+
   it("extracts aliases and mdx while probing client and server webpack configs", async () => {
     tmpDir = makeTempDir();
 

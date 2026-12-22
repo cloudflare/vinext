@@ -23,11 +23,14 @@
 // - `overridden-lib`: a `false` alias a user Vite alias overrides;
 // - `/api/per-compiler` and `/client`: webpack aliases set to `false` for one
 //   compiler only (`isServer`), which vinext ignores;
-// - `#optional?query`: a package-internal specifier is aliased only exactly.
+// - `#optional?query`: a package-internal specifier is aliased only exactly;
+// - `/api/mdx`: imports in MDX, which the production build compiles with a
+//   user MDX plugin listed after vinext().
 
 import fs from "node:fs/promises";
 import type { Server } from "node:http";
 import path from "node:path";
+import mdx from "@mdx-js/rollup";
 import { isRunnableDevEnvironment, type ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { buildAppFixture, fetchHtml, startFixtureServer } from "./helpers.js";
@@ -345,7 +348,10 @@ describe("resolve-alias-false (production)", () => {
   beforeAll(async () => {
     // The build fails to resolve "some-lib" unless the `false` alias applies
     // in every environment (RSC, SSR and client) and in worker bundles.
-    const rscBundle = await buildAppFixture(FIXTURE_DIR);
+    // A user MDX plugin listed after vinext() compiles `lib/alias-values.mdx`
+    // after vinext's normal-order plugins, so its imports must be rewritten
+    // after that, or the build fails with MISSING_EXPORT.
+    const rscBundle = await buildAppFixture(FIXTURE_DIR, undefined, [mdx()]);
     outDir = path.dirname(path.dirname(rscBundle));
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     ({ server } = await startProdServer({
@@ -400,6 +406,10 @@ describe("resolve-alias-false (production)", () => {
 
   it("resolves a specifier spelled with an escape to the empty module", async () => {
     expect(await getJson(baseUrl, "/api/escaped")).toEqual(CLIENT_VALUES);
+  });
+
+  it("resolves an MDX module's imports compiled by a user MDX plugin", async () => {
+    expect(await getJson(baseUrl, "/api/mdx")).toEqual(HOISTING_VALUES);
   });
 
   it("server-renders the empty module's values in a client component", async () => {

@@ -3008,6 +3008,10 @@ async function probeWebpackConfig(
       isServer: true,
       nextRuntime: "nodejs",
     });
+    // Next.js builds the client, Node.js and Edge server webpack configs
+    // together, before any loader runs, so the Edge probe runs before loader
+    // side effects too.
+    const aliases = await resolveWebpackAliases(config, root, dev, clientProbe, serverProbe);
     // Invoke loader callbacks for any side effects on `process.env`.
     // Next.js webpack loaders sometimes mutate `process.env.X = ...` at
     // compile time (see issue #1500), and vinext otherwise never sees the
@@ -3017,7 +3021,7 @@ async function probeWebpackConfig(
     // server-side code during the same build.
     invokeLoaderSideEffects(clientProbe.rules, root);
     return {
-      aliases: await resolveWebpackAliases(config, root, dev, clientProbe, serverProbe),
+      aliases,
       mdx: extractMdxOptionsFromRules(clientProbe.rules),
       nextIntlCatalogLoader: extractNextIntlCatalogLoader(clientProbe.rules),
       resolveExtensions: clientProbe.resolveExtensions,

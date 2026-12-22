@@ -13,6 +13,7 @@ import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from 
 import { packageNameFromSpecifier } from "../utils/package-name.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isServerEnvironment } from "./environment.js";
+import { EMPTY_ALIAS_TARGET, falseAliasFind } from "./resolve-alias-false.js";
 
 type PagesNodeExternalsOptions = {
   getRoot: () => string;
@@ -68,7 +69,12 @@ function canNodeImport(file: string): boolean {
 }
 
 function matchesAlias(id: string, aliases: Readonly<Record<string, string>>): boolean {
-  return Object.keys(aliases).some((alias) => id === alias || id.startsWith(`${alias}/`));
+  return Object.entries(aliases).some(([alias, target]) =>
+    // A `false` alias matches only its exact key, as its Vite alias does.
+    target === EMPTY_ALIAS_TARGET
+      ? falseAliasFind(alias).test(id)
+      : id === alias || id.startsWith(`${alias}/`),
+  );
 }
 
 function moduleDependencySpecifiers(code: string, id: string): string[] {
