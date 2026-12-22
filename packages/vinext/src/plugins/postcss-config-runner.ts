@@ -191,7 +191,7 @@ export function pickCjsHelperNames(program: ESTree.Program): CjsHelperNames {
  */
 export type SpecifiedModuleType = "commonjs" | "module" | "automatic";
 
-export function specifiedModuleType(file: string): SpecifiedModuleType {
+function specifiedModuleType(file: string): SpecifiedModuleType {
   if (/\.c[jt]s$/.test(file)) return "commonjs";
   if (/\.m[jt]s$/.test(file)) return "module";
   for (let dir = path.dirname(file); ;) {
