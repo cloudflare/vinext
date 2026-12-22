@@ -442,6 +442,10 @@ function renderStageBoundary(api: RenderStageApi, caller: () => Promise<void>): 
   // vinext runs requests without a work unit when Cache Components is off.
   if (String(process.env.__NEXT_CACHE_COMPONENTS) !== "true") throw requiresCacheComponents();
   if (!workUnitStore) throw createMissingRequestStoreError(api);
+  // Like Next.js, it throws in the after() work of a page render, before the
+  // checks of its work unit.
+  const afterPhaseError = getAfterPhaseRequestApiError(api);
+  if (afterPhaseError) throw afterPhaseError;
 
   if (isInnermostUnstableCacheScope()) {
     throw createUnstableCacheStageError(api, route, purpose, reached);

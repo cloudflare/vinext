@@ -350,10 +350,11 @@ const AFTER_DOCS = "See more info here: https://nextjs.org/docs/app/api-referenc
  *
  * Ported from Next.js: isRequestApiAllowedInCurrentPhase in
  * packages/next/src/server/request/utils.ts, with the messages of
- * request/headers.ts, request/cookies.ts, request/connection.ts and request/io.ts.
+ * request/headers.ts, request/cookies.ts, request/connection.ts, request/io.ts and
+ * request/cache-stages.ts.
  */
 export function getAfterPhaseRequestApiError(
-  api: "headers" | "cookies" | "connection" | "io",
+  api: "headers" | "cookies" | "connection" | "io" | "prefetch" | "navigation",
 ): Error | null {
   const route = getAfterPhaseRoute();
   if (route === null || isInsideAnyCacheScope()) return null;
@@ -370,6 +371,14 @@ export function getAfterPhaseRequestApiError(
       );
     case "io":
       return new Error(`${used} The \`io()\` function is not allowed in this scope. ${AFTER_DOCS}`);
+    case "prefetch":
+      return new Error(
+        `${used} The \`prefetch()\` function is used to indicate the subsequent code must not run in the app shell, but \`after()\` executes after the request, so this function is not allowed in this scope. ${AFTER_DOCS}`,
+      );
+    case "navigation":
+      return new Error(
+        `${used} The \`navigation()\` function is used to indicate the subsequent code must only run during an actual navigation, but \`after()\` executes after the request, so this function is not allowed in this scope. ${AFTER_DOCS}`,
+      );
   }
 }
 
