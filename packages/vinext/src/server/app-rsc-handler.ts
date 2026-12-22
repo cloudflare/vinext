@@ -4249,11 +4249,13 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
           });
           if (serverActionResponses.has(response)) {
             // Next.js's app-page-runtime.ts sends the development `no-store`
-            // after the action render too. A streamed redirect keeps its
-            // target's policy.
-            return options.isDev && !isStreamedActionRedirectResponse(response)
-              ? withDevPageCacheControl(response)
-              : withServerActionCacheControl(response);
+            // after the action render, also over the target policy a streamed
+            // redirect copied. In production that redirect keeps it.
+            if (!options.isDev) return withServerActionCacheControl(response);
+            const devResponse = withDevPageCacheControl(response);
+            return isStreamedActionRedirectResponse(response)
+              ? markStreamedActionRedirectResponse(devResponse)
+              : devResponse;
           }
           if (unmatchedRouteResponses.has(response)) {
             return options.isDev && renderedUnmatchedRouteResponses.has(response)

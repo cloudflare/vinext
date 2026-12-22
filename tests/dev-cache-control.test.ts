@@ -895,6 +895,14 @@ describe("dev Cache-Control (App Router)", () => {
 
       const cases: Array<[string, Promise<Response>, number]> = [
         ["fetch action", fetchAction(actionId("setTheme")), 200],
+        // Both stream the target, whose own policy is `public, s-maxage=300`:
+        // a page's from next.config, a Route Handler's Flight body its own.
+        ["fetch action redirect", fetchAction(actionId("redirectToConfigPolicy")), 200],
+        [
+          "fetch action redirect to a Flight route",
+          fetchAction(actionId("redirectToRscRoute")),
+          200,
+        ],
         ["failed fetch action", fetchAction(actionId("failAction")), 500],
         // A well-formed id the dev server doesn't know: 409.
         ["unknown action", fetchAction("/app/actions/does-not-exist.ts#missingAction"), 409],
@@ -904,6 +912,13 @@ describe("dev Cache-Control (App Router)", () => {
       for (const [label, pending, status] of cases) {
         const res = await pending;
         await res.body?.cancel();
+        if (label.startsWith("fetch action redirect")) {
+          // The redirect streamed its target rather than falling back.
+          expect(res.headers.get("x-action-redirect")).toMatch(
+            /^\/action-cache-control\/(config-policy|rsc-route)$/,
+          );
+          expect(res.headers.get("content-type")).toContain("text/x-component");
+        }
         expect({
           label,
           status: res.status,
