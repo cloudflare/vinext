@@ -287,24 +287,24 @@ test.describe("Server Action queue", () => {
   });
 
   // A raw history.pushState dispatches ACTION_RESTORE in Next.js, which
-  // discards the action in flight: its revalidated tree, rendered for the URL
-  // before the write, is not applied, and the deferred refresh renders the
-  // URL the write set.
+  // discards the action in flight: the state its reducer returns, here the
+  // redirect's, is dropped. The caller still gets the redirect error.
   test("a shallow history.pushState discards the action in flight", async ({ page }) => {
-    const { gate, initialRender } = await openOrigin(page);
+    const { gate } = await openOrigin(page);
 
     const heldA = gate.holdNextAction();
-    await page.click("#dispatch-revalidate");
+    await page.click("#dispatch-redirect");
     const actionA = await heldA;
 
     await page.click("#shallow-push");
     await expect(page.locator("#search")).toHaveText("shallow=1");
 
     actionA.release();
-    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "revalidated");
-    await expect(page.locator("#stamp")).not.toHaveAttribute("data-render", initialRender);
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "redirected");
     await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
-    await expect(page.locator("#search")).toHaveText("shallow=1");
-    expect(new URL(page.url()).search).toBe("?shallow=1");
+    await expect(page.locator("#origin")).toHaveText("Origin page");
+    const url = new URL(page.url());
+    expect(url.pathname).toBe(ORIGIN);
+    expect(url.search).toBe("?shallow=1");
   });
 });
