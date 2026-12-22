@@ -169,7 +169,7 @@ describe("fetchWorkerImageSource", () => {
   // Next.js serves a static file to GET and HEAD only (router-server.ts
   // answers any other method with 405), and fetchInternalImage keeps that
   // status (packages/next/src/server/image-optimizer.ts).
-  it("answers build output requested with another method with 405, without the binding", async () => {
+  it("answers build output requested with another method with 405", async () => {
     for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
       const { options, assets, fetchPipelineSource } = sourceOptions({
         clientBuildFiles: new Set(["/client-build.png"]),
@@ -182,7 +182,9 @@ describe("fetchWorkerImageSource", () => {
 
       expect(response.status, source).toBe(405);
       expect(response.body, source).toBeNull();
-      expect(assets.fetch, source).not.toHaveBeenCalled();
+      // Only a `_next/static` file is looked up, to tell it from a missing one;
+      // a client build file is one the build emitted.
+      expect(assets.fetch.mock.calls.length, source).toBe(source === "/client-build.png" ? 0 : 1);
       expect(fetchPipelineSource, source).not.toHaveBeenCalled();
 
       const image = await handleImageOptimization(
@@ -197,6 +199,27 @@ describe("fetchWorkerImageSource", () => {
         '"url" parameter is valid but internal response is invalid',
       );
     }
+  });
+
+  // Next.js answers 405 only once a file matched (router-server.ts), so a
+  // `_next/static` path no file matches keeps its 404 for any method.
+  it("keeps the 404 of missing build output requested with another method", async () => {
+    const { options, fetchPipelineSource } = sourceOptions({
+      assets: { fetch: vi.fn(async () => new Response("Not Found", { status: 404 })) },
+    });
+    const source = "/_next/static/missing.png";
+
+    const image = await handleImageOptimization(
+      new Request(`https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`, {
+        method: "POST",
+      }),
+      { fetchAsset: (path, imageRequest) => fetchWorkerImageSource(path, imageRequest, options) },
+      [64],
+    );
+
+    expect(image.status).toBe(404);
+    expect(await image.text()).toBe('"url" parameter is valid but internal response is invalid');
+    expect(fetchPipelineSource).not.toHaveBeenCalled();
   });
 
   it("fetches build output as a GET for a GET or HEAD image request", async () => {

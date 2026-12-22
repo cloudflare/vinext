@@ -101,21 +101,25 @@ export async function fetchWorkerImageSource(
   // HEAD as GET.
   const method = imageSourceMethod(request);
   const nextStaticFile = resolveNextStaticFile(decodedPathname, options);
-  // Next.js serves a static file to GET and HEAD only (router-server.ts answers
-  // any other method with 405), so build output requested with another method
-  // is a 405 source, which the image handler reports with that status, never
-  // fetched from the asset binding.
+  // Next.js serves a static file to GET and HEAD only: router-server.ts
+  // answers any other method with 405 once a file matched, and a path no file
+  // matches keeps its 404. So build output requested with another method is a
+  // 405 source, which the image handler reports with that status, when the
+  // asset binding has the file, and otherwise the binding's own answer.
   if (nextStaticFile !== null) {
-    if (method !== "GET") return internalResponseStatusOnly(405);
-    return markImageBuildAsset(
+    const asset = markImageBuildAsset(
       await options.assets.fetch(new Request(new URL(nextStaticFile, request.url))),
     );
+    if (method === "GET" || !asset.ok) return asset;
+    cancelResponseBody(asset);
+    return internalResponseStatusOnly(405);
   }
   const clientBuildFile = resolveClientBuildFile(
     sourceUrl.pathname,
     options.basePath,
     options.clientBuildFiles,
   );
+  // A client build file is one the build emitted, so it always matches.
   if (clientBuildFile !== null) {
     if (method !== "GET") return internalResponseStatusOnly(405);
     return options.assets.fetch(new Request(new URL(clientBuildFile, request.url)));
