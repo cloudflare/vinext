@@ -171,6 +171,83 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
       ),
     ).rejects.toThrow(/false is not a PostCSS plugin/);
   });
+
+  it("rejects null plugins, as Turbopack's loader does", async () => {
+    await expect(
+      preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/null-plugins/x.css"),
+        server.config,
+      ),
+    ).rejects.toThrow(/PostCSS config plugins are null/);
+  });
+});
+
+describe("experimental.turbopackLocalPostcssConfig: true, dev server shutdown", () => {
+  let dir: string;
+  let server: ViteDevServer;
+
+  beforeAll(async () => {
+    ({ dir, server } = await startServer("app-postcss-local-configs"));
+  }, 60_000);
+
+  afterAll(async () => {
+    delete (globalThis as { __gatedPostcss?: unknown }).__gatedPostcss;
+    await server?.close();
+    if (dir) removeIsolatedFixtureSync(dir);
+  });
+
+  it("keeps a TypeScript config's runner open until every environment has closed", async () => {
+    // Vite closes a dev server's environments concurrently, each after only
+    // its own transforms. styles/gated's plugin waits on a gate, then imports
+    // a module through its config's runner, while one environment closes.
+    let reached!: () => void;
+    const reachedGate = new Promise<void>((resolve) => (reached = resolve));
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    (globalThis as { __gatedPostcss?: unknown }).__gatedPostcss = { reached, gate };
+
+    const compiled = preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/gated/x.css"),
+      server.config,
+    );
+    await reachedGate;
+    await server.environments.client.close();
+    open();
+    expect((await compiled).code).toMatch(/color\s*:\s*khaki/);
+  }, 60_000);
+});
+
+describe("experimental.turbopackLocalPostcssConfig: true, symlinked config", () => {
+  // styles/symlinked/postcss.config.js links to styles/symlink-target's, whose
+  // named plugin is installed only beside it. Like Turbopack, vinext loads the
+  // config through its real path, so the plugin resolves. The checked-in
+  // fixture is used as it is: isolated copies leave nested node_modules out.
+  const root = path.resolve(import.meta.dirname, "fixtures/app-postcss-local-configs");
+
+  it("resolves a symlinked config's plugins from its target's directory", async () => {
+    const perFile = resolvePerFilePostcssConfig(root, true, []);
+    try {
+      const config = await resolveConfig(
+        {
+          root,
+          configFile: false,
+          logLevel: "silent",
+          css: { postcss: perFile?.config as PostcssOption },
+        },
+        "serve",
+      );
+      const { code } = await preprocessCSS(
+        ".x { color: red; }",
+        path.join(root, "styles/symlinked/x.css"),
+        config,
+      );
+      expect(code).toMatch(/color\s*:\s*lime/);
+    } finally {
+      await perFile?.close();
+    }
+  });
 });
 
 describe("experimental.turbopackLocalPostcssConfig: true, production build", () => {
@@ -220,7 +297,10 @@ describe("TypeScript per-directory config, loaded by published vinext", () => {
     // styles/dir3's config imports `./color` without an extension, and an enum
     // through it. styles/dir5's `.cts` config uses `require` and
     // `module.exports`, and styles/dir6's sets `exports.plugins`. styles/dir7's
-    // `.mts` config has its own local binding named `exports`.
+    // `.mts` config has its own local binding named `exports`, and styles/dir9's
+    // imports one. styles/dir10's `.cts` config sets `exports.plugins ??= []`.
+    // styles/dir11's `.mjs` config imports a TypeScript module with an enum.
+    // styles/dir12's `.mts` config has its own `module` binding.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
@@ -245,6 +325,10 @@ console.log(
       dir5: await compile("dir5"),
       dir6: await compile("dir6"),
       dir7: await compile("dir7"),
+      dir9: await compile("dir9"),
+      dir10: await compile("dir10"),
+      dir11: await compile("dir11"),
+      dir12: await compile("dir12"),
     }),
 );
 `;
@@ -260,6 +344,10 @@ console.log(
     expect(css.dir5).toMatch(/color\s*:\s*teal/);
     expect(css.dir6).toMatch(/color\s*:\s*navy/);
     expect(css.dir7).toMatch(/color\s*:\s*olive/);
+    expect(css.dir9).toMatch(/color\s*:\s*silver/);
+    expect(css.dir10).toMatch(/color\s*:\s*maroon/);
+    expect(css.dir11).toMatch(/color\s*:\s*coral/);
+    expect(css.dir12).toMatch(/color\s*:\s*gold/);
   }, 60_000);
 
   it("lets a TypeScript config's plugin import a module when PostCSS runs it", async () => {

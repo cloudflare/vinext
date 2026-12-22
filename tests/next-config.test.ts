@@ -815,6 +815,26 @@ describe("reassignsModuleExports", () => {
     expect(reassignsModuleExports(`const exports = {}; module.exports = exports;`)).toBe(true);
   });
 
+  it("recognises an imported exports binding", () => {
+    expect(reassignsModuleExports(`import { exports } from "./x"; exports.foo = 1;`)).toBe(false);
+    expect(reassignsModuleExports(`import d, { a, exports } from "./x"; exports.foo = 1;`)).toBe(
+      false,
+    );
+    // `exports as b` binds `b`, not `exports`.
+    expect(reassignsModuleExports(`import { exports as b } from "./x"; exports.foo = 1;`)).toBe(
+      true,
+    );
+  });
+
+  it("returns true for compound assignments", () => {
+    expect(reassignsModuleExports(`exports.plugins ??= [];`)).toBe(true);
+    expect(reassignsModuleExports(`module.exports.plugins ||= [];`)).toBe(true);
+    expect(reassignsModuleExports(`module.exports ??= {};`)).toBe(true);
+    expect(reassignsModuleExports(`exports.count += 1;`)).toBe(true);
+    expect(reassignsModuleExports(`if (exports.count >= 1) {}`)).toBe(false);
+    expect(reassignsModuleExports(`if (module.exports.count != 1) {}`)).toBe(false);
+  });
+
   it("returns false for pure-ESM source", () => {
     expect(reassignsModuleExports(`export default { foo: 1 };`)).toBe(false);
     expect(reassignsModuleExports(`const x = module;`)).toBe(false);

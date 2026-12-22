@@ -2474,7 +2474,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const stopDevRouteTypeGeneration = new WeakMap<object, () => Promise<void>>();
   // Closes the module runners a dev server's TypeScript PostCSS configs were
   // loaded through, when the server closes. Keyed by its resolved config, for
-  // the same reason. The config hook leaves it pending until configResolved.
+  // the same reason. Every environment calls it from closeBundle, and Vite
+  // closes environments concurrently, each after only its own transforms, so
+  // it closes the runners on the last environment's call: another environment
+  // may still be running a config's plugins until then. The config hook leaves
+  // the closer pending until configResolved.
   const closePostcssConfigRunners = new WeakMap<ResolvedConfig, () => Promise<void>>();
   let pendingPostcssConfigRunnersClose: (() => Promise<void>) | undefined;
   // Workers must keep this module inside their deployable output directory.
@@ -5930,7 +5934,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
 
       async configResolved(config) {
         if (pendingPostcssConfigRunnersClose) {
-          closePostcssConfigRunners.set(config, pendingPostcssConfigRunnersClose);
+          const closeRunners = pendingPostcssConfigRunnersClose;
+          let openEnvironments = Object.keys(config.environments).length;
+          closePostcssConfigRunners.set(config, async () => {
+            openEnvironments -= 1;
+            if (openEnvironments === 0) await closeRunners();
+          });
           pendingPostcssConfigRunnersClose = undefined;
         }
         rscResolveConditions = config.environments.rsc?.resolve.conditions ?? [];

@@ -1044,29 +1044,39 @@ export function referencesCjsGlobals(source: string): boolean {
  * that happen to mention `module.exports` only in a string).
  */
 export function reassignsModuleExports(source: string): boolean {
-  // Match `module.exports` followed by `=` (not `==` / `===`), `.identifier =`,
-  // or `[...] =`, and the `exports` shorthand followed by `.identifier =` or
-  // `[...] =` (`exports.plugins = …`), which mutates the same object. The
-  // shorthand counts only when the source has no `exports` binding of its own.
-  // Whitespace allowed around the dot.
+  // Match `module.exports` followed by an assignment, `.identifier` and an
+  // assignment, or `[`, and the `exports` shorthand followed by
+  // `.identifier` and an assignment, or `[` (`exports.plugins = …`), which
+  // mutates the same object. The shorthand counts only when the source has no
+  // `exports` binding of its own. Whitespace allowed around the dot.
   return (
-    /\bmodule\s*\.\s*exports\b\s*(?:=(?!=)|\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source) ||
-    (!declaresOwnExportsBinding(source) &&
-      /(?<![.$]\s*)\bexports\s*(?:\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source))
+    MODULE_EXPORTS_ASSIGNMENT_RE.test(source) ||
+    (!declaresOwnBinding(source, "exports") && EXPORTS_SHORTHAND_ASSIGNMENT_RE.test(source))
   );
 }
 
+/** `=` or a compound assignment operator (`??=`, `||=`, `+=` …), not `==`. */
+const ASSIGNMENT_OPERATOR = String.raw`(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?!=)`;
+const PROPERTY_ASSIGNMENT = String.raw`\.\s*[A-Za-z_$][\w$]*\s*${ASSIGNMENT_OPERATOR}`;
+const MODULE_EXPORTS_ASSIGNMENT_RE = new RegExp(
+  String.raw`\bmodule\s*\.\s*exports\b\s*(?:${ASSIGNMENT_OPERATOR}|${PROPERTY_ASSIGNMENT}|\[)`,
+);
+const EXPORTS_SHORTHAND_ASSIGNMENT_RE = new RegExp(
+  String.raw`(?<![.$]\s*)\bexports\s*(?:${PROPERTY_ASSIGNMENT}|\[)`,
+);
+
 /**
- * Static heuristic: whether the source declares or imports its own binding
- * named `exports` (`const exports = …`, `function exports`, `import exports`,
- * `import { x as exports }`, `import * as exports`). Such a binding isn't
- * CommonJS's `exports`, and the injector must not declare a second one.
- * Destructured declarations (`const { exports } = …`) aren't recognised.
+ * Static heuristic: whether the source declares or imports its own top-level
+ * binding with this name (`const name = …`, `function name`, `class name`,
+ * `import name`, `import { name }`, `import { x as name }`,
+ * `import * as name`). The CJS globals injector must not declare a second
+ * one. Destructured declarations (`const { name } = …`) aren't recognised.
  */
-function declaresOwnExportsBinding(source: string): boolean {
-  return /\b(?:const|let|var|function|class)\s+exports\b|\bimport\s+exports\b|\bas\s+exports\b/.test(
-    source,
-  );
+function declaresOwnBinding(source: string, name: string): boolean {
+  return new RegExp(
+    String.raw`\b(?:const|let|var|function|class)\s+${name}\b|\bimport\s+${name}\b|\bas\s+${name}\b|` +
+      String.raw`\bimport\s+(?:[\w$]+\s*,\s*)?\{(?:[^}]*,)?\s*${name}\s*[,}]`,
+  ).test(source);
 }
 
 /**
@@ -1122,20 +1132,22 @@ function cjsGlobalsInjectorPlugin(configPath: string): {
       const filenameLiteral = JSON.stringify(normalizedTarget);
       const dirnameLiteral = JSON.stringify(dirname);
       const requireBaseLiteral = JSON.stringify(path.join(dirname, "package.json"));
-      const hasOwnDirname = /\b(?:const|let|var)\s+__dirname\b/.test(code);
-      const hasOwnFilename = /\b(?:const|let|var)\s+__filename\b/.test(code);
-      const hasOwnRequire = /\b(?:const|let|var)\s+require\b/.test(code);
+      // A config's own binding of a global's name keeps that name.
+      const hasOwnDirname = declaresOwnBinding(code, "__dirname");
+      const hasOwnFilename = declaresOwnBinding(code, "__filename");
+      const hasOwnRequire = declaresOwnBinding(code, "require");
 
       // Only wire up the wrapper `module` object — and the corresponding
       // named export read by unwrapConfig — when the source statically looks
       // like it assigns to module.exports. Pure-ESM configs avoid the extra
-      // export and the unwrap-by-wrapper code path.
-      const needsModuleWrapper = reassignsModuleExports(code);
-      // A config with its own `exports` binding keeps it.
+      // export and the unwrap-by-wrapper code path, and so does a config with
+      // its own `module` binding, whose `module.exports` is its own.
+      const needsModuleWrapper =
+        reassignsModuleExports(code) && !declaresOwnBinding(code, "module");
       const moduleLines = needsModuleWrapper
         ? `const __vinextInitialExports = {};\n` +
           `const module = { exports: __vinextInitialExports };\n` +
-          (declaresOwnExportsBinding(code) ? "" : `const exports = module.exports;\n`) +
+          (declaresOwnBinding(code, "exports") ? "" : `const exports = module.exports;\n`) +
           `export const ${VINEXT_CJS_EXPORTS_KEY} = module;\n` +
           `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
         : "";

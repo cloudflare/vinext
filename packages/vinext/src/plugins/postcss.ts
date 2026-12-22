@@ -202,6 +202,10 @@ function isFoundByVite(configPath: string): boolean {
   return !(name.startsWith("postcssrc") && path.basename(path.dirname(configPath)) === ".config");
 }
 
+function realpath(filePath: string): string {
+  return toSlash(fs.realpathSync(filePath));
+}
+
 function isFile(filePath: string): boolean {
   return fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() === true;
 }
@@ -289,21 +293,23 @@ const POSTCSS_CONFIG_CONTEXT = { env: "development" };
  * Import a JavaScript or TypeScript PostCSS config and return its value, with
  * a function config already called with `{ env: "development" }`.
  *
- * Turbopack runs configs through its own module pipeline. Node can't run every
- * TypeScript config: strip-only type stripping rejects syntax such as enums,
- * older Node 22 releases don't strip types by default, and TypeScript imports
- * need explicit extensions. So TypeScript configs are loaded only through
- * Vite's module runner, as vinext loads `next.config.ts`, with CommonJS interop
- * for `module.exports`, `exports` and `require`. The runner stays open, because the
- * config's plugins may import modules through it while PostCSS runs them;
- * `onRunnerKeptOpen` gets the function that closes it. JavaScript configs load
- * natively.
+ * Turbopack imports a `.js` config natively and runs every other config
+ * (`.mjs`, `.cjs`, TypeScript) through its module pipeline
+ * (turbopack-node/src/transforms/postcss.rs, `config_loader_source`). Node
+ * can't run every such config or what it imports: strip-only type stripping
+ * rejects syntax such as enums, older Node 22 releases don't strip types by
+ * default, and TypeScript imports need explicit extensions. So those configs
+ * are loaded through Vite's module runner, as vinext loads `next.config.ts`,
+ * with CommonJS interop for `module.exports`, `exports` and `require`. The
+ * runner stays open, because the config's plugins may import modules through
+ * it while PostCSS runs them; `onRunnerKeptOpen` gets the function that closes
+ * it. `.js` configs load natively.
  */
 async function importPostcssConfigValue(
   configPath: string,
   onRunnerKeptOpen: (close: () => Promise<void>) => void,
 ): Promise<unknown> {
-  if (/\.[cm]?ts$/.test(configPath)) {
+  if (!configPath.endsWith(".js")) {
     return importConfigValueThroughRunner(configPath, {
       root: path.dirname(configPath),
       virtualId: "virtual:vinext-resolved-postcss-config",
@@ -325,7 +331,8 @@ async function importPostcssConfigValue(
  * entries are plugins, names or `[name, options]` tuples, object entries are
  * `name: options` pairs (falsy options skip the plugin), and each named
  * plugin's factory is called with its options. Names resolve from the config
- * file's directory. Array entries are kept as they are, so PostCSS rejects a
+ * file's directory. A null config, or null `plugins`, throws, as there.
+ * Array entries are kept as they are, so PostCSS rejects a
  * falsy one (`false is not a PostCSS plugin`), as it does under Turbopack.
  */
 async function loadPostcssConfigPlugins(
@@ -341,8 +348,12 @@ async function loadPostcssConfigPlugins(
       `PostCSS config is undefined (make sure to export an function or object from config file): ${configPath}`,
     );
   }
+  // Turbopack's loader reads `config.plugins`, and `Object.entries` of an
+  // object-typed one, so both throw on null.
+  if (config === null) throw new Error(`PostCSS config is null: ${configPath}`);
 
   const plugins = isUnknownRecord(config) ? config.plugins : undefined;
+  if (plugins === null) throw new Error(`PostCSS config plugins are null: ${configPath}`);
   let entries: unknown[];
   if (Array.isArray(plugins)) {
     entries = plugins.map((plugin) => (typeof plugin === "string" ? [plugin, {}] : plugin));
@@ -453,8 +464,12 @@ export function resolvePerFilePostcssConfig(
   }
 
   async function select(file: string): Promise<PostcssConfigSelection | null> {
-    for (const configPath of candidates(file)) {
-      if (!configPath) continue;
+    for (const candidate of candidates(file)) {
+      if (!candidate) continue;
+      // Turbopack returns a found config through its real path
+      // (`realpath_with_links`), so a symlinked config loads, and resolves
+      // its plugins, from its target's directory.
+      const configPath = realpath(candidate);
       const plugins = await load(configPath);
       // A config vinext can't read leaves the stylesheet to the next one.
       if (plugins) return { configPath, plugins };
