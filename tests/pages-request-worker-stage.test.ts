@@ -26,7 +26,9 @@ import {
   type ExecutionContextLike,
 } from "../packages/vinext/src/shims/request-context.js";
 import {
+  beginRouteCacheability,
   CACHEABILITY_REQUEST_STATE,
+  readRouteCacheabilityState,
   type RouteCacheabilityState,
 } from "../packages/vinext/src/shims/cacheability-classification.js";
 import {
@@ -255,6 +257,82 @@ describe("Pages Worker request stage", () => {
       ["pages-api", { cache: "bypass" }],
     ]);
   });
+
+  // The single-entry Worker classifies the image response with the context it
+  // admits or probes the request through. A source route rendered for the
+  // image handler must not classify that response as its own.
+  it.each(["probe", "admission"] as const)(
+    "keeps an image source route out of the single-entry %s state",
+    async (mode) => {
+      if (mode === "admission") {
+        setCdnCacheAdapter({
+          buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+          ownsBackgroundRevalidation: false,
+          requiresCompletedResponseAdmission: true,
+          async get() {
+            return null;
+          },
+          async revalidateTag() {},
+          async set() {},
+        });
+      }
+      const sourceStates: Array<RouteCacheabilityState | null> = [];
+      // Like the response stage, the route begins classification in the
+      // context it is dispatched with.
+      mocks.renderResponse.mockImplementation(
+        async (_request: Request, _env: unknown, stageCtx: ExecutionContextLike, props) =>
+          runWithExecutionContext(stageCtx, () => {
+            beginRouteCacheability(props.kind, props.cacheability.resolvedRoutePathname);
+            sourceStates.push(readRouteCacheabilityState());
+            return new Response("source", { status: props.kind === "pages-api" ? 403 : 404 });
+          }),
+      );
+      const fetchAsset = vi.fn(async () => new Response(null, { status: 404 }));
+
+      const results = [];
+      for (const source of ["/gssp-missing", "/api/hello"]) {
+        const response = await worker.fetch(
+          new Request(
+            `https://example.com/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+            mode === "probe"
+              ? {
+                  headers: {
+                    [VINEXT_CACHEABILITY_PROBE_HEADER]: "identity",
+                    [VINEXT_PRERENDER_SECRET_HEADER]: "prerender-secret",
+                  },
+                }
+              : undefined,
+          ),
+          { ASSETS: { fetch: fetchAsset } },
+          { waitUntil() {} },
+        );
+        results.push(
+          mode === "probe"
+            ? await response.json()
+            : { status: response.status, body: await response.text() },
+        );
+      }
+
+      expect(sourceStates).toEqual([null, null]);
+      const body = '"url" parameter is valid but internal response is invalid';
+      const probeFailed = {
+        reason: "request did not resolve to a probeable page route",
+        state: "probe-failed",
+        version: 1,
+      };
+      expect(results).toEqual(
+        mode === "probe"
+          ? [
+              { ...probeFailed, status: 404 },
+              { ...probeFailed, status: 403 },
+            ]
+          : [
+              { status: 404, body },
+              { status: 403, body },
+            ],
+      );
+    },
+  );
 
   it("dispatches an ordinary page with a versioned build envelope", async () => {
     const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("remote"));

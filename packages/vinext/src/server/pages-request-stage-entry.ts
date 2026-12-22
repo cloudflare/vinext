@@ -240,6 +240,14 @@ export function isPagesClientBuildFileRequest(
   );
 }
 
+/** Derive a context whose renders don't classify into the caller's cacheability state. */
+function withoutCacheabilityState(ctx: ExecutionContextLike): ExecutionContextLike {
+  if (Reflect.get(ctx, CACHEABILITY_REQUEST_STATE) === undefined) return ctx;
+  return Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, {
+    [CACHEABILITY_REQUEST_STATE]: undefined,
+  });
+}
+
 function resolveAssetFetcher(
   assets: VinextAssetFetcher | undefined,
   env: PagesWorkerEnv | undefined,
@@ -859,12 +867,20 @@ async function handleRequestImpl(
 
     // A page or API route an image source reaches runs in the response stage,
     // outside this request's shared cache and cache state: only its status is
-    // read.
+    // read. The single-entry Worker admits or probes the image response through
+    // state on `ctx`, which a bypass dispatch would hand to the source route to
+    // classify, so the source runs with a context that carries none.
     const dispatchImageSourceStage = (
       stageRequest: Request,
       props: WorkerResponseStageProps,
     ): Promise<Response> =>
-      dispatchResponseStage(stageRequest, props, { cache: "bypass" }, env, ctx);
+      dispatchResponseStage(
+        stageRequest,
+        props,
+        { cache: "bypass" },
+        env,
+        withoutCacheabilityState(ctx),
+      );
     const imageSourceStageEnvelope = (
       stageRequest: Request,
       resolvedUrl: string,
