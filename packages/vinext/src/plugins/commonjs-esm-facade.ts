@@ -314,22 +314,37 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
     }
   }
   const accessorKeys = new Set<string>();
+  // The own keys of each literal that sets its prototype.
+  const prototypeLiteralKeys: Set<string>[] = [];
   for (const literal of literals) {
+    let setsPrototype = false;
+    const ownKeys = new Set<string>();
     for (const property of literal.properties) {
       if (property.type !== "Property") continue;
       // `__proto__: value` sets the object's prototype; it defines no key.
-      if (isPrototypeSetter(property)) continue;
+      if (isPrototypeSetter(property)) {
+        setsPrototype = true;
+        continue;
+      }
       const key = property.computed
         ? staticStringValue(property.key)
         : property.key.type === "Identifier"
           ? property.key.name
           : staticStringValue(property.key);
-      if (key !== null) (property.kind === "init" ? keys : accessorKeys).add(key);
+      if (key === null) continue;
+      ownKeys.add(key);
+      (property.kind === "init" ? keys : accessorKeys).add(key);
     }
+    if (setsPrototype) prototypeLiteralKeys.push(ownKeys);
   }
   // A key that any of the literals defines as an accessor may end up one, and
   // so may a key the module redefines.
   for (const key of accessorKeys) keys.delete(key);
+  // A key that a literal with a prototype of its own doesn't define may be
+  // inherited from that prototype, through a getter.
+  for (const ownKeys of prototypeLiteralKeys) {
+    for (const key of keys) if (!ownKeys.has(key)) keys.delete(key);
+  }
   if (keys.size === 0) return keys;
   if (!moduleExportsIsOnlyLiterals(program, assignments)) return new Set();
   const redefined = redefinedExportKeys(program);

@@ -287,6 +287,21 @@ describe("addModuleExportsObjectKeys", () => {
     expect(await exportedValues(added!)).toMatchObject({ foo: 1 });
   });
 
+  it("doesn't call a getter a later literal inherits for a key it doesn't define", async () => {
+    const source = [
+      `module.exports = { foo: 1 };`,
+      `module.exports = {`,
+      `  bar: 2,`,
+      `  __proto__: { get foo() { throw new Error("inherited getter ran"); } },`,
+      `};`,
+    ].join("\n");
+    const { added } = await transformAndAdd(source);
+
+    expect(added).toBeDefined();
+    expect(added).not.toMatch(/ as foo\b/);
+    expect(await exportedValues(added!)).toMatchObject({ bar: 2 });
+  });
+
   it.each([
     [
       `module.exports = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("trap ran"); } });`,
