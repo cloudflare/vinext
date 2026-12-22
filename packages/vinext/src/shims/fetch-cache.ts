@@ -1246,12 +1246,13 @@ function resolveSegmentCacheDirective(
   mode: FetchCacheMode | null,
   forceDynamicFetchDefault: boolean,
 ): RequestCache | undefined {
-  // Explicit segment fetchCache modes (e.g. default-cache/default-no-store)
-  // skip this guard and are handled below, taking precedence over the
-  // force-dynamic no-store default.
+  // Any explicit segment fetchCache mode, "auto" included, skips this guard
+  // and is handled below, taking precedence over the force-dynamic no-store
+  // default: Next.js's `noFetchConfigAndForceDynamic` requires
+  // `!pageFetchCacheMode` (server/lib/patch-fetch.ts).
   if (
     forceDynamicFetchDefault &&
-    (!mode || mode === "auto") &&
+    !mode &&
     (cacheDirective === undefined || cacheDirective === "default") &&
     isFalsyRevalidate(nextOpts)
   ) {
