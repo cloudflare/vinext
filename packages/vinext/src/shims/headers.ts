@@ -1037,13 +1037,17 @@ export function headersContextFromRequest(
  */
 export function headers(): Promise<Headers> & Headers {
   markRenderRequestApiUsage("headers");
+  const state = _getState();
   try {
     throwIfInsideCacheScope("headers()");
   } catch (error) {
+    // In a static export's build, Next.js throws the cache-scope error here,
+    // before its `dynamic = "error"` check, so an unawaited call fails too.
+    // Ported from Next.js: packages/next/src/server/request/headers.ts
+    if (state.headersContext?.markDynamicError) throw error;
     return _decorateRejectedRequestApiPromise<Headers>(error);
   }
 
-  const state = _getState();
   // Under a static export's `dynamic = "error"`, Next.js throws here, before
   // it returns a promise, so an unawaited call fails too.
   // Ported from Next.js: packages/next/src/server/request/headers.ts

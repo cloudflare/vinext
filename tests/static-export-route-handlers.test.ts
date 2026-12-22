@@ -113,6 +113,14 @@ describe("static export: Route Handlers", () => {
     ]);
   });
 
+  // Inside a cached function, revalidateTag() throws Next.js's cached-function
+  // error instead of making the route dynamic.
+  it("writes a handler that catches revalidateTag() from a cached function", async () => {
+    await expect(read("api/cached-revalidate-tag")).resolves.toBe(
+      "revalidated a tag in a cached function",
+    );
+  });
+
   it("writes the empty body of a handler that returns Response.error()", async () => {
     expect(await read("api/network-error")).toBe("");
   });
@@ -190,13 +198,14 @@ describe("static export: Route Handlers", () => {
 
   // Next.js's `userland["GET"]` check sees no GET in `export const GET =
   // undefined`, `export let GET = undefined`, an alias of an undefined local,
-  // `void 0`, or an undefined destructured GET.
+  // `void 0`, an undefined destructured GET, or an ambient `declare` GET.
   it.each([
     "undefined-get",
     "let-undefined-get",
     "aliased-undefined-get",
     "void-get",
     "destructured-get",
+    "declared-get",
   ])("leaves out a handler whose GET is undefined without failing the export: %s", async (name) => {
     await expect(fs.access(path.join(root, `dist/client/api/${name}`))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === `/api/${name}`)).toMatchObject({
@@ -258,6 +267,7 @@ describe("static export: Route Handlers", () => {
     expect(rendered?.map((route) => ("path" in route && route.path) || route.route).sort()).toEqual(
       [
         "/api/aliased/first",
+        "/api/cached-revalidate-tag",
         "/api/caught-no-store",
         "/api/collapsed/%25252F",
         "/api/data.json",
@@ -311,6 +321,9 @@ describe("static export: a Route Handler that throws", () => {
       "/api/unawaited-headers",
       "/api/unawaited-cookies",
       "/api/connection-catch",
+      // headers() not awaited inside unstable_cache, where Next.js throws its
+      // cache-scope error at the call site.
+      "/api/cached-headers",
     ]) {
       expect((error as Error).message).toContain(route);
       await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
