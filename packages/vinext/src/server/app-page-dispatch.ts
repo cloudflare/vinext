@@ -1817,7 +1817,6 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     }
     await options.pprRuntime!.warm({
       element: warmupBuildResult.element,
-      onError: options.createRscOnErrorHandler(options.cleanPathname, route.pattern),
       renderToReadableStream: options.renderToReadableStream,
       state: fallbackShellState,
     });
@@ -2008,6 +2007,29 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       options.request.method,
       renderResponse,
     );
+  }
+  // Next.js prerenders a Cache Components page after a prospective render
+  // whose errors it ignores. A fallback shell has had its warm-up render.
+  if (
+    options.pprRuntime !== undefined &&
+    isPrerender &&
+    !options.isRscRequest &&
+    activeFallbackShellState === null
+  ) {
+    const headersContext = getHeadersContext();
+    const { renderAppPagePrerenderWithRetry } = await import("./app-page-prerender-retry.js");
+    return renderAppPagePrerenderWithRetry({
+      render: renderResponse,
+      resetRenderState() {
+        discardAppPageRenderState();
+        // The discarded attempt may have cleared the request's context once
+        // its document was read. Setting it again also resets the render's
+        // dynamic usage.
+        if (headersContext) setHeadersContext(headersContext);
+        setRootParams(renderRootParams ?? null);
+      },
+      routePattern: route.pattern,
+    });
   }
   return renderResponse();
 }

@@ -2,6 +2,10 @@ import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
+import {
+  logOrDeferRenderError,
+  notePrerenderAttemptRenderError,
+} from "./prerender-attempt-errors.js";
 import { logRequestError } from "./request-error-log.js";
 import { rewriteClientHookError } from "vinext/shims/client-hook-error";
 
@@ -137,6 +141,9 @@ export function createRscOnErrorHandler(
     loggedErrors.add(error);
     return false;
   };
+  // A Cache Components prerender renders a page again when its first RSC
+  // render errors, so it records the RSC render's errors, not SSR's.
+  const isRscRender = options.errorContext?.renderSource !== "server-rendering";
   return (error) => {
     const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
     const reportableError =
@@ -147,6 +154,7 @@ export function createRscOnErrorHandler(
     // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
     // A thrown string is only hashed: not reported and not logged.
     if (typeof reportableError === "string") {
+      if (isRscRender) notePrerenderAttemptRenderError();
       return hasDigest(error) ? String(error.digest) : errorDigest(reportableError);
     }
 
@@ -165,6 +173,7 @@ export function createRscOnErrorHandler(
     if (wellKnownDigest !== undefined) {
       return wellKnownDigest;
     }
+    if (isRscRender) notePrerenderAttemptRenderError();
 
     if (
       nodeEnv !== "production" &&
@@ -226,11 +235,17 @@ export function createRscOnErrorHandler(
     // or user code, so deduplicate by the original error, not digest presence.
     if (process.env.VINEXT_PRERENDER === "1" && error) {
       if (!loggedPrerenderErrors?.has(reportableError)) {
-        (loggedPrerenderErrors ??= new Set()).add(reportableError);
+        const logged = (loggedPrerenderErrors ??= new Set());
+        logged.add(reportableError);
         const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
-        console.error(
-          `[vinext] Error prerendering route ${JSON.stringify(route)}:`,
+        logOrDeferRenderError(
           reportableError,
+          () =>
+            console.error(
+              `[vinext] Error prerendering route ${JSON.stringify(route)}:`,
+              reportableError,
+            ),
+          () => logged.delete(reportableError),
         );
       }
     } else if (
@@ -240,7 +255,15 @@ export function createRscOnErrorHandler(
     ) {
       // Like Next.js, log in production too: without an onRequestError hook,
       // reportRequestError is a no-op and the failure would leave no trace.
-      logRequestError("[vinext] Server render error:", properError);
+      logOrDeferRenderError(
+        reportableError,
+        () => logRequestError("[vinext] Server render error:", properError),
+        () => {
+          if (typeof reportableError === "object" && reportableError !== null) {
+            loggedErrors.delete(reportableError);
+          }
+        },
+      );
     }
 
     return digest;

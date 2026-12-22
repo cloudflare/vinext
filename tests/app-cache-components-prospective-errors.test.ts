@@ -1,0 +1,107 @@
+/**
+ * Ported from Next.js:
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components-errors/prospective-errors.test.ts
+ * (Cache Components Prospective Render Errors - Standard Build)
+ *
+ * With `cacheComponents`, `next build` prerenders each page and route handler
+ * with a prospective render whose errors are ignored, then a final render that
+ * decides the output. The fixture's pages and route handlers throw only on
+ * their first render, so Next.js logs nothing and prerenders all of them.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+ *
+ * vinext renders a page again only when its first render errors, so a page
+ * that renders without errors is rendered once.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { inspect } from "node:util";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import { server as mswServer } from "./_msw/server.js";
+import { buildAppFixture } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-cache-components-prospective-errors",
+);
+
+describe("cacheComponents prospective render errors (standard build)", () => {
+  let outDir: string;
+  let routes: PrerenderRouteResult[];
+  let logged = "";
+
+  beforeAll(async () => {
+    // The unit project's MSW interceptor stalls loopback 5xx bodies from the
+    // prerender server; this test only talks to that local server.
+    mswServer.close();
+    const rscBundlePath = await buildAppFixture(FIXTURE_DIR);
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-cc-prospective-"));
+
+    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+
+    const capture = (...args: unknown[]) => {
+      logged += args.map((a) => (typeof a === "string" ? a : inspect(a))).join(" ") + "\n";
+    };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(capture);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(capture);
+    try {
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath,
+        routes: await appRouter(path.join(FIXTURE_DIR, "app")),
+        outDir,
+        config: await resolveNextConfig({ cacheComponents: true }),
+      });
+      routes = result.routes;
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    // The shared MSW setup closes the server again after this file.
+    mswServer.listen({ onUnhandledRequest: "error" });
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("prerenders the control page /ok that never throws", () => {
+    expect(routes.find((r) => r.route === "/ok")).toMatchObject({ status: "rendered" });
+  });
+
+  it("renders a page that renders without errors once", () => {
+    const html = fs.readFileSync(path.join(outDir, "count.html"), "utf8");
+    expect(html).toMatch(/renders: (<!-- -->)?1</);
+  });
+
+  it.each(["/error", "/string", "/null", "/object"])(
+    "prerenders the page %s whose first render throws",
+    (route) => {
+      expect(routes.find((r) => r.route === route)).toMatchObject({ status: "rendered" });
+    },
+  );
+
+  // vinext skips non-metadata route handlers at build ("api"), whatever they
+  // do, so only the log assertions below cover the fixture's route handlers.
+
+  it("does not log the prospective render errors", () => {
+    expect(logged).not.toContain("BOOM (Error)");
+    expect(logged).not.toContain("BOOM (string)");
+    expect(logged).not.toContain("{ boom: '(Object)' }");
+    expect(logged).not.toContain("BOOM (Error route)");
+    expect(logged).not.toContain("BOOM (string route)");
+    expect(logged).not.toContain("{ boom: '(Object route)' }");
+    for (const route of ["/ok", "/count", "/error", "/string", "/null", "/object"]) {
+      expect(logged).not.toContain(`Error prerendering route ${JSON.stringify(route)}`);
+    }
+  });
+
+  it("still logs and skips a page whose final render errors too", () => {
+    expect(logged).toContain('Error prerendering route "/always-error"');
+    expect(logged).toContain("BOOM (every render)");
+    expect(routes.find((r) => r.route === "/always-error")).toMatchObject({ status: "skipped" });
+  });
+});

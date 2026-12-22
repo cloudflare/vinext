@@ -6,44 +6,56 @@ import {
   type PprFallbackShellState,
 } from "vinext/shims/ppr-fallback-shell";
 import { readAppPageBinaryStream } from "./app-page-execution.js";
+import { getDigestForWellKnownError } from "./app-rsc-errors.js";
+import {
+  isBuildDebugLoggingEnabled,
+  printDebugThrownValueForProspectiveRender,
+} from "./prospective-render-errors.js";
 
-type AppPageBoundaryOnError = (
-  error: unknown,
-  requestInfo: unknown,
-  errorContext: unknown,
-) => unknown;
+type AppPageProspectiveOnError = (error: unknown) => string | undefined;
 
 type AppPageRenderableElement = ReactNode | Record<string, ReactNode>;
 
+type AppPageProspectiveRenderToReadableStream = (
+  element: AppPageRenderableElement,
+  options: { onError: AppPageProspectiveOnError; signal?: AbortSignal },
+) => ReadableStream<Uint8Array>;
+
 export type WarmPprFallbackShellCachesOptions = {
   element: AppPageRenderableElement;
-  onError: AppPageBoundaryOnError;
-  renderToReadableStream: (
-    element: AppPageRenderableElement,
-    options: { onError: AppPageBoundaryOnError; signal?: AbortSignal },
-  ) => ReadableStream<Uint8Array>;
+  renderToReadableStream: AppPageProspectiveRenderToReadableStream;
   state: PprFallbackShellState;
 };
 
+/**
+ * Renders the RSC payload once to fill the caches the final render reads,
+ * then aborts it and discards its output, like the prospective render of
+ * Next.js's Cache Components prerender. Its errors are not the route's: they
+ * are ignored, as Next.js retries with the final render anyway.
+ *
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+ */
 export async function warmPprFallbackShellCaches(
   options: WarmPprFallbackShellCachesOptions,
 ): Promise<void> {
-  let warmupError: unknown = null;
+  const route = options.state.routePattern;
+  const isExpectedError = (error: unknown): boolean =>
+    options.state.abortController.signal.aborted || isPprFallbackShellAbortError(error);
   const warmupStream = options.renderToReadableStream(options.element, {
     signal: options.state.abortController.signal,
-    onError(error, requestInfo, errorContext) {
-      if (options.state.abortController.signal.aborted || isPprFallbackShellAbortError(error)) {
-        return undefined;
+    onError(error) {
+      const digest = getDigestForWellKnownError(error);
+      if (digest !== undefined) return digest;
+      if (!isExpectedError(error) && isBuildDebugLoggingEnabled()) {
+        printDebugThrownValueForProspectiveRender(error, route);
       }
-
-      return options.onError(error, requestInfo, errorContext);
+      return undefined;
     },
   });
   const warmupDrain = readAppPageBinaryStream(warmupStream).catch((error: unknown) => {
-    if (options.state.abortController.signal.aborted || isPprFallbackShellAbortError(error)) {
-      return;
+    if (!isExpectedError(error) && isBuildDebugLoggingEnabled()) {
+      printDebugThrownValueForProspectiveRender(error, route);
     }
-    warmupError = error;
   });
 
   try {
@@ -52,9 +64,5 @@ export async function warmPprFallbackShellCaches(
     options.state.abortController.abort();
     await warmupDrain;
     preparePprFallbackShellFinalRender(options.state);
-  }
-
-  if (warmupError) {
-    throw warmupError;
   }
 }

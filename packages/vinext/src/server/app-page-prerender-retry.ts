@@ -1,0 +1,101 @@
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
+import {
+  runWithPrerenderAttemptErrors,
+  type PrerenderAttemptErrors,
+} from "./prerender-attempt-errors.js";
+import {
+  isBuildDebugLoggingEnabled,
+  printDebugThrownValueForProspectiveRender,
+} from "./prospective-render-errors.js";
+
+export type RenderAppPagePrerenderWithRetryOptions = {
+  render: () => Promise<Response>;
+  /** Puts back the request state a discarded attempt changed. */
+  resetRenderState: () => void;
+  routePattern: string;
+};
+
+type PrerenderAttemptResult =
+  | { kind: "response"; response: Response; body: ArrayBuffer | null; bodyError?: undefined }
+  | { kind: "response"; response: Response; body: null; bodyError: { error: unknown } }
+  | { kind: "error"; error: unknown };
+
+/**
+ * Runs an attempt the way the prerender's work unit owner runs a render: its
+ * dynamic APIs hang until the response is ready, then reject, so reading its
+ * whole body never waits on them.
+ */
+async function runPrerenderAttempt(render: () => Promise<Response>): Promise<Response> {
+  const store = workUnitAsyncStorage.getStore();
+  if (store?.type !== "prerender") return render();
+  const controller = new AbortController();
+  try {
+    return await workUnitAsyncStorage.run({ ...store, renderSignal: controller.signal }, render);
+  } finally {
+    controller.abort();
+  }
+}
+
+async function readAttempt(render: () => Promise<Response>): Promise<PrerenderAttemptResult> {
+  let response: Response;
+  try {
+    response = await runPrerenderAttempt(render);
+  } catch (error) {
+    return { kind: "error", error };
+  }
+  if (!response.body) return { kind: "response", response, body: null };
+  try {
+    return { kind: "response", response, body: await response.arrayBuffer() };
+  } catch (error) {
+    return { kind: "response", response, body: null, bodyError: { error } };
+  }
+}
+
+function rebuildResponse(result: Extract<PrerenderAttemptResult, { kind: "response" }>): Response {
+  const { bodyError, response } = result;
+  const body = bodyError
+    ? new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(bodyError.error);
+        },
+      })
+    : result.body;
+  return new Response(body, {
+    headers: response.headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+}
+
+/**
+ * Prerenders a Cache Components page, rendering it again when its first RSC
+ * render reports an error. Next.js prerenders such a page after a prospective
+ * render whose errors it ignores, so an error only the first render throws
+ * never reaches the build's output or log. The first attempt is read whole,
+ * as the build reads the whole document anyway, and its error logs are held
+ * back until it is known whether the attempt is kept.
+ *
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+ */
+export async function renderAppPagePrerenderWithRetry(
+  options: RenderAppPagePrerenderWithRetryOptions,
+): Promise<Response> {
+  const attempt: PrerenderAttemptErrors = { deferredLogs: [], hasRenderError: false };
+  const result = await runWithPrerenderAttemptErrors(attempt, () => readAttempt(options.render));
+
+  if (!attempt.hasRenderError) {
+    for (const entry of attempt.deferredLogs) entry.log();
+    if (result.kind === "error") throw result.error;
+    return rebuildResponse(result);
+  }
+
+  const printsDiscardedErrors = isBuildDebugLoggingEnabled();
+  for (const entry of attempt.deferredLogs) {
+    entry.release?.();
+    if (printsDiscardedErrors) {
+      printDebugThrownValueForProspectiveRender(entry.error, options.routePattern);
+    }
+  }
+  options.resetRenderState();
+  return options.render();
+}

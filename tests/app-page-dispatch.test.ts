@@ -4,6 +4,7 @@ import React from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
 import { dispatchAppPage } from "../packages/vinext/src/server/app-page-dispatch.js";
+import { createRscOnErrorHandler } from "../packages/vinext/src/server/app-rsc-errors.js";
 import { renderAppPageHttpAccessFallback } from "../packages/vinext/src/server/app-page-boundary-render.js";
 import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
 import {
@@ -3536,6 +3537,101 @@ describe("app page dispatch", () => {
       expect.objectContaining({ routeHead: expect.objectContaining({ prepared: null }) }),
       null,
     );
+  });
+
+  // Next.js prerenders a Cache Components page after a prospective render
+  // whose errors it ignores, so an error only the first render throws never
+  // reaches the build's output or log.
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components-errors/prospective-errors.test.ts
+  describe("Cache Components prerender errors", () => {
+    async function prerender(options: {
+      failingRenders: (render: number) => boolean;
+      pprFallbackShell?: CreateDispatchOptionsOverrides["pprFallbackShell"];
+      pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
+    }) {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const renderedErrors: Error[] = [];
+      let renders = 0;
+      const { options: dispatchOptions } = createDispatchOptions({
+        createRscOnErrorHandler: (pathname, routePath) =>
+          createRscOnErrorHandler({
+            errorContext: {
+              routerKind: "App Router",
+              routePath,
+              routeType: "render",
+              revalidateReason: undefined,
+            },
+            reportRequestError() {},
+            requestInfo: { path: pathname, method: "GET", headers: {} },
+          }),
+        pprFallbackShell: options.pprFallbackShell,
+        pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
+        renderToReadableStream(_element, renderOptions) {
+          renders += 1;
+          if (options.failingRenders(renders)) {
+            const error = new Error(`render ${renders} failed`);
+            renderedErrors.push(error);
+            renderOptions?.onError?.(error, undefined, undefined);
+          }
+          return createStream(["flight"]);
+        },
+      });
+      try {
+        const response = await dispatchAppPage(dispatchOptions);
+        const body = await response.text();
+        return {
+          body,
+          loggedErrors: consoleError.mock.calls.map((call) => call[1]),
+          renderedErrors,
+          renders,
+          status: response.status,
+        };
+      } finally {
+        consoleError.mockRestore();
+      }
+    }
+
+    it("renders a page that renders without errors once", async () => {
+      const result = await prerender({ failingRenders: () => false });
+
+      expect(result.renders).toBe(1);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("renders a page again when its first render errors, without logging that error", async () => {
+      const result = await prerender({ failingRenders: (render) => render === 1 });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("logs only the error of the render it keeps when every render errors", async () => {
+      const result = await prerender({ failingRenders: () => true });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[1]]);
+    });
+
+    it("renders a prerender once without Cache Components", async () => {
+      const result = await prerender({ failingRenders: () => true, pprRuntime: undefined });
+
+      expect(result.renders).toBe(1);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("ignores the errors of a PPR fallback shell's warm-up render", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([]);
+    });
   });
 
   it("renders not-found HTML when a progressive action calls notFound()", async () => {
