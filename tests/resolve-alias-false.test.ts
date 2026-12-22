@@ -30,6 +30,8 @@
 // - `#optional?query`: a package-internal specifier is aliased only exactly;
 // - `/api/uri`: a URI specifier (`optional-uri:other?raw`) is aliased only
 //   exactly, its query included;
+// - `/api/data-uri`: a data URI specifier of another protocol
+//   (`optional-uri:text/plain,empty`) is aliased by its `data:` key;
 // - `/api/mdx`: imports in MDX, which the production build compiles with a
 //   user MDX plugin listed after vinext().
 
@@ -245,6 +247,35 @@ describe("resolve-alias-false (dev)", () => {
 
     it("resolves named and default imports of a URI key with a query", async () => {
       expect(await getJson(baseUrl, "/api/uri")).toEqual(CLIENT_VALUES);
+    });
+
+    it("matches a data URI request on `data:` and its remainder", async () => {
+      // Turbopack parses a URI request whose remainder is a data URI's as
+      // `Request::DataUri`, whose pattern is `data:` and that remainder
+      // (`request_pattern` and `stringify_data_uri`,
+      // turbopack-core/src/resolve/parse.rs). So a `data:` key matches the
+      // remainder under any protocol, and another protocol's key matches
+      // nothing.
+      const importer = path.join(FIXTURE_DIR, "app/api/data-uri/route.js");
+      const resolve = async (id: string) =>
+        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
+      expect(await resolve("data:text/plain,empty")).toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("optional-uri:text/plain,empty")).toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("optional-uri:text/plain,raw")).not.toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(falseAliasFind("data:text/plain,empty").test("x:text/plain,empty")).toBe(true);
+      expect(falseAliasFind("data:text/plain,empty").test("#x:text/plain,empty")).toBe(false);
+      expect(falseAliasFind("data:text/plain,empty").test("data:text/plain,empty?q")).toBe(false);
+      expect(falseAliasFind("data:/x,y").test("C:/x,y")).toBe(false);
+      expect(falseAliasFind("data:/x,y").test("cd:/x,y")).toBe(true);
+      expect(falseAliasFind("optional-uri:text/plain,raw").test("optional-uri:text/plain,raw")).toBe(
+        false,
+      );
+      // A remainder that isn't a data URI's keeps the request a `Request::Uri`.
+      expect(falseAliasFind("optional-uri:lib").test("optional-uri:lib")).toBe(true);
+    });
+
+    it("resolves named and default imports of a data URI of another protocol", async () => {
+      expect(await getJson(baseUrl, "/api/data-uri")).toEqual(CLIENT_VALUES);
     });
   });
 
@@ -501,6 +532,10 @@ describe("resolve-alias-false (production)", () => {
 
   it("resolves named and default imports of a URI key with a query", async () => {
     expect(await getJson(baseUrl, "/api/uri")).toEqual(CLIENT_VALUES);
+  });
+
+  it("resolves imports of a data URI of another protocol through a data: key", async () => {
+    expect(await getJson(baseUrl, "/api/data-uri")).toEqual(CLIENT_VALUES);
   });
 
   it("resolves a source-phase import to undefined", async () => {

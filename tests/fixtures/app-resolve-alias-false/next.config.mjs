@@ -14,6 +14,11 @@ const aliases = {
   // `optional-uri:lib?query` nor `optional-uri:other` is aliased.
   "optional-uri:lib": false,
   "optional-uri:other?raw": false,
+  // Data URI specifiers. Turbopack matches a data URI request of any protocol
+  // as `data:` and its remainder, so the `data:` key matches
+  // `optional-uri:text/plain,empty`, and the other key matches nothing.
+  "data:text/plain,empty": false,
+  "optional-uri:text/plain,raw": false,
   // A string alias, and a subpath of it set to `false` after it. Turbopack
   // matches each key exactly, so `overlap-lib/sub` is empty.
   "overlap-lib": "./lib/overlap-lib",

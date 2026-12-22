@@ -34,7 +34,9 @@ const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]|^\\\\/;
  * the request's path (`Request::request_pattern`,
  * turbopack-core/src/resolve/parse.rs). That is the whole request for a
  * package-internal (`#optional`) or URI (`node:fs`, `//host/x`, `data:…`)
- * request, so such a key matches only exactly, query and hash included.
+ * request, so such a key matches only exactly, query and hash included
+ * (except that a data URI matches on `data:` whatever its protocol:
+ * `uriKeyPattern`).
  * So is a request that starts with `?`, which has no module name
  * (`Request::Unknown`), and the empty request (`Request::Empty`, which the
  * empty key alone matches: `AliasMap::test_empty`,
@@ -52,12 +54,53 @@ function falseAliasKeyPattern(key: string): string {
     key.startsWith("./") ||
     key.startsWith("../") ||
     WINDOWS_PATH_RE.test(key);
-  if (!isPath && URI_REQUEST_RE.test(key)) return escapeRegExp(key);
+  if (!isPath && URI_REQUEST_RE.test(key)) return uriKeyPattern(key);
   if (/[?#]/.test(key)) return "(?!)";
   const suffix = "(?:[?#].*)?";
   return isPath
     ? `${escapeRegExp(key)}${suffix}`
     : `(?!${URI_REQUEST_PATTERN})${escapeRegExp(key)}${suffix}`;
+}
+
+/**
+ * The pattern of a URI key (`protocol:remainder`). Turbopack parses a URI
+ * request whose remainder matches `DATA_URI_REMAINDER` as `Request::DataUri`,
+ * whose path is `data:` and that remainder whatever the request's protocol
+ * (`request_pattern` and `stringify_data_uri`,
+ * turbopack-core/src/resolve/parse.rs). So a `data:` key with such a
+ * remainder matches the remainder under any protocol, and another protocol's
+ * key with one matches nothing. Any other URI key matches only exactly.
+ */
+function uriKeyPattern(key: string): string {
+  const remainder = dataUriKeyRemainder(key);
+  if (remainder === null) return escapeRegExp(key);
+  if (!key.startsWith("data:")) return "(?!)";
+  // The request must parse as a URI too: not `#…` (`Request::PackageInternal`)
+  // and not a Windows path (`C:/…`), which Turbopack checks first.
+  const notWindowsPath = /^[/\\]/.test(remainder) ? "(?![A-Za-z]:)" : "";
+  return `(?!#)${notWindowsPath}[^/\\\\:\\n]+:${escapeRegExp(remainder)}`;
+}
+
+// Turbopack's `DATA_URI_REMAINDER`. A URI request's remainder never holds a
+// newline (`URI_PATH`).
+const DATA_URI_REMAINDER_RE = /^[^;,\n]*(?:;[^,\n]+)?,[^\n]*$/;
+
+/** The remainder of a URI key that Turbopack would parse as a data URI, or `null`. */
+function dataUriKeyRemainder(key: string): string | null {
+  const remainder = key.slice(key.indexOf(":") + 1);
+  return DATA_URI_REMAINDER_RE.test(remainder) ? remainder : null;
+}
+
+/**
+ * The transform's hint for a key: the key as written, or, for a `data:` key
+ * that matches its remainder under any protocol, that remainder after a
+ * protocol.
+ */
+function falseAliasHintPattern(key: string): string {
+  const remainder = URI_REQUEST_RE.test(key) ? dataUriKeyRemainder(key) : null;
+  return remainder !== null && key.startsWith("data:")
+    ? `[^"'\`\\r\\n]*:${escapeRegExp(remainder)}`
+    : escapeRegExp(key);
 }
 
 /**
@@ -152,7 +195,7 @@ function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
 /** The plugin, or `null` when nothing is aliased to `false`. */
 function createEmptyAliasModulePlugin(specifiers: string[]): Plugin | null {
   if (specifiers.length === 0) return null;
-  const specifierPattern = `(?:${specifiers.map(escapeRegExp).join("|")})`;
+  const specifierPattern = `(?:${specifiers.map(falseAliasHintPattern).join("|")})`;
   const specifierRe = new RegExp(`^(?:${specifiers.map(falseAliasKeyPattern).join("|")})$`, "s");
   // A quoted aliased specifier. A static import or
   // re-export source with an escape (`from "some\u002dlib"`) may spell one
