@@ -1335,7 +1335,16 @@ export async function resolvePagesPageData(
       // For data requests (`/_next/data/...json`), return a JSON-shaped 404
       // so the client router can `res.json()` without blowing up — matches
       // Next.js' behavior. HTML navigations still get the configured 404 page.
-      return { ...buildPagesNotFoundResult(options), noFallback: true };
+      // Next.js throws NoFallbackError here instead of returning a notFound
+      // result, and the router renders /404, so this response isn't marked as
+      // keeping its own development Cache-Control.
+      return {
+        ...buildPagesNotFoundResult({
+          isDataReq: options.isDataReq,
+          deploymentId: options.deploymentId,
+        }),
+        noFallback: true,
+      };
     }
 
     // Render the fallback shell for unlisted paths under `fallback: true`.

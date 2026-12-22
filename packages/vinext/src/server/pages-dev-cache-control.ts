@@ -1,6 +1,5 @@
-import { DEV_DOCUMENT_CACHE_CONTROL, NEVER_CACHE_CONTROL } from "./cache-control.js";
+import { DEV_DOCUMENT_CACHE_CONTROL } from "./cache-control.js";
 import { VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER } from "./headers.js";
-import { isNonHtmlSubresourceRequest } from "./http-error-responses.js";
 import { getPagesPreviewState, PAGES_PREVIEW_CACHE_CONTROL } from "./pages-preview.js";
 import {
   isOnDemandRevalidateRequest,
@@ -41,8 +40,9 @@ function hasPagesOwnCacheControl(headers: Headers): boolean {
  * same for its error renders, including the /404 router-server.ts renders for
  * a route or `_next/data` miss. A redirect result, a `notFound` data response,
  * a response user code sent and base-server.ts's 405 leave before that, with
- * their own Cache-Control (marked with {@link markPagesOwnCacheControl}), and
- * a subresource miss keeps router-server.ts's never-cache policy.
+ * their own Cache-Control (marked with {@link markPagesOwnCacheControl}), as
+ * does the plain-text 404 router-server.ts sends a subresource no route
+ * matches. A matched page's 404 still gets `no-store`, whatever the request.
  */
 export function pagesDevCacheControl(response: Response, request: Request): string | null {
   if (hasPagesOwnCacheControl(response.headers)) return null;
@@ -57,12 +57,6 @@ export function pagesDevCacheControl(response: Response, request: Request): stri
   ) {
     // The draft-mode or cookie-cleanup policy the page handler applied.
     return null;
-  }
-  if (
-    response.status === 404 &&
-    isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-  ) {
-    return NEVER_CACHE_CONTROL;
   }
   if ((response.status === 404 || response.status === 500) && preview.data !== false) {
     return PAGES_PREVIEW_CACHE_CONTROL;

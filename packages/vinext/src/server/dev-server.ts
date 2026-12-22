@@ -1346,6 +1346,13 @@ export function createSSRHandler(
                 process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
               const notFoundHeaders: Record<string, string> = {
                 "Content-Type": "application/json",
+                // router-server.ts's 404 case sets its never-cache policy, then
+                // answers a data request with the middleware soft miss, or
+                // renders /404, which the development server sends with
+                // `no-store` (or the draft-mode policy).
+                "Cache-Control": hasMiddleware
+                  ? ISR_NEVER_CACHE_CONTROL
+                  : devPagesErrorCacheControl(req),
               };
               if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
               res.writeHead(404, notFoundHeaders);

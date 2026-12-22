@@ -738,6 +738,13 @@ export function createPagesPageHandler(
           ? null
           : matchPageRoute(routeUrl);
     let isRouteMissErrorRender = false;
+    // The plain-text 404 router-server.ts sends a subresource once routing
+    // finds no output, with its never-cache policy, before any page renders.
+    const subresourceNotFound = (): Response => {
+      const response = notFoundStaticAssetResponse(undefined, request.method);
+      if (isDev) markPagesOwnCacheControl(response.headers);
+      return response;
+    };
 
     let renderStatusCodeOverride = statusCode;
     let renderAsPath = asPath;
@@ -748,7 +755,7 @@ export function createPagesPageHandler(
       // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
       // its `_next/data` miss response too.
       if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
-        return notFoundStaticAssetResponse(undefined, request.method);
+        return subresourceNotFound();
       }
       if (isDataReq) {
         return buildNextDataNotFoundResponse();
@@ -1466,7 +1473,7 @@ export function createPagesPageHandler(
           pageDataResult.noFallback &&
           isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
         ) {
-          return notFoundStaticAssetResponse(undefined, request.method);
+          return subresourceNotFound();
         }
 
         if (pageDataResult.kind === "notFound") {
@@ -1533,7 +1540,15 @@ export function createPagesPageHandler(
               options?.__notFoundSourceHeaders,
             );
           }
-          return finalizePagesPreviewResponse(withBrowserPolicy(response), preview);
+          response = finalizePagesPreviewResponse(withBrowserPolicy(response), preview);
+          if (isDev && isDataReq && hasMiddleware && pageDataResult.noFallback) {
+            // Next.js routes a `fallback: false` miss to router-server.ts's 404
+            // case, which sets its never-cache policy and, with middleware,
+            // answers the data request with the soft miss before any render.
+            response.headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+            markPagesOwnCacheControl(response.headers);
+          }
+          return response;
         }
 
         const { pageProps, renderProps } = withErrorStatusCode(

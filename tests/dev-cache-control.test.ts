@@ -103,6 +103,23 @@ describe("dev Cache-Control (Pages Router)", () => {
     TIMEOUT,
   );
 
+  // A path a `fallback: false` page doesn't list makes Next.js throw
+  // NoFallbackError and reach router-server.ts's 404 case, which sets its
+  // never-cache policy; with middleware, the data request then gets the soft
+  // miss before any page renders.
+  it(
+    "sends the never-cache policy for a fallback: false _next/data miss with middleware",
+    async () => {
+      const res = await fetch(`${baseUrl}/_next/data/test-build-id/blog/nonexistent-post.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      await res.text();
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
+    },
+    TIMEOUT,
+  );
+
   // Next.js renders error documents through the same base-server.ts `pipe()`,
   // whose development branch sends `no-store` over renderError()'s policy.
   for (const [route, status] of [
@@ -535,6 +552,38 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
       TIMEOUT,
     );
   }
+
+  // Next.js only answers a subresource with its plain-text, never-cache 404
+  // when routing finds no output; a matched page that renders a 404 status
+  // reaches pages-handler.ts's development `no-store`.
+  it(
+    "sends no-store for a matched page's 404 to a subresource request",
+    async () => {
+      const { body, cacheControl, status } = await get("/status-404", {
+        "sec-fetch-dest": "image",
+      });
+      expect(status).toBe(404);
+      expect(body).toContain("status 404");
+      expect(cacheControl).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+
+  // Next.js throws NoFallbackError for a path a `fallback: false` page doesn't
+  // list, and the router renders /404, which the development server sends
+  // with `no-store`.
+  it(
+    "sends no-store for a fallback: false _next/data miss",
+    async () => {
+      const { cacheControl, status } = await get(
+        `/_next/data/${await buildId()}/fallback-false/unlisted.json`,
+        { "x-nextjs-data": "1" },
+      );
+      expect(status).toBe(404);
+      expect(cacheControl).toBe("no-store");
+    },
+    TIMEOUT,
+  );
 
   // base-server.ts answers a non-GET request to a static page with 405 before
   // the page renders, so it doesn't get the development `no-store`.

@@ -32,7 +32,10 @@ import {
   stripRequestUrlFragment,
   withRequestHeaders,
 } from "./request-pipeline.js";
-import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
 import { isExternalUrl } from "../utils/external-url.js";
@@ -62,6 +65,7 @@ import { resolveResponseStageCachePolicy } from "./config-headers.js";
 import {
   applyCdnResponseIdentityHeaders,
   captureCdnResponsePolicyOverrides,
+  NEVER_CACHE_CONTROL,
   reconcileCdnResponseHeadersAfterOuterPolicy,
   validateCdnRequest,
 } from "./cache-control.js";
@@ -548,8 +552,13 @@ async function handleRequestImpl(
       // Next.js's router-server.ts renders /404 for a stale build ID's data
       // URL, which the development server sends as a page response. A
       // deferred miss carries the policy into the response the pipeline
-      // rebuilds for it.
-      const cacheControl = pagesDevCacheControl(dataNorm.notFoundResponse, request);
+      // rebuilds for it. A subresource gets that 404 case's never-cache policy.
+      const cacheControl = isNonHtmlSubresourceRequest(
+        request.method,
+        request.headers.get("sec-fetch-dest"),
+      )
+        ? NEVER_CACHE_CONTROL
+        : pagesDevCacheControl(dataNorm.notFoundResponse, request);
       if (cacheControl) dataNorm.notFoundResponse.headers.set("Cache-Control", cacheControl);
     }
     if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {
