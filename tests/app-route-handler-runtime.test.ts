@@ -324,6 +324,7 @@ describe("app route handler runtime helpers", () => {
     Object.defineProperty(request, "cf", {
       value: { country: "AU", city: "Sydney" },
       enumerable: true,
+      configurable: true,
     });
     const accesses: string[] = [];
     const tracked = createTrackedAppRouteRequest(request, {
@@ -1049,6 +1050,47 @@ describe("app route handler runtime helpers", () => {
     await expect(new Request(errorClone).text()).resolves.toBe("payload");
     // NextRequest's constructor reads request.url, as Next.js's does.
     expect(() => new NextRequest(create("error").request)).toThrow("dynamic access: request.url");
+  });
+
+  it("keeps the request's URL and cookies out of its enumeration", async () => {
+    for (const requestMode of ["auto", "force-static", "error"] as const) {
+      const tracked = createTrackedAppRouteRequest(
+        new Request("https://example.com/demo?secret=query", {
+          headers: { cookie: "sid=secret-cookie" },
+        }),
+        {
+          requestMode,
+          staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+        },
+      );
+
+      // NextRequest keeps them in own properties; Next.js keeps them under a
+      // symbol, which enumeration skips too.
+      expect(Object.keys(tracked.request)).toEqual([]);
+      expect(Object.entries(tracked.request)).toEqual([]);
+      expect(JSON.stringify(Object.assign({}, tracked.request))).toBe("{}");
+      expect(JSON.stringify(tracked.request)).not.toContain("secret");
+      expect(tracked.didAccessDynamicRequest()).toBe(false);
+    }
+  });
+
+  it("falls back to the tracked Proxy for a request with a non-configurable cf", async () => {
+    const { types } = await import("node:util");
+    const request = new Request("https://example.com/demo");
+    const cf = { country: "AU" };
+    Object.defineProperty(request, "cf", { value: cf, enumerable: true });
+    const accesses: string[] = [];
+    const tracked = createTrackedAppRouteRequest(request, {
+      onDynamicAccess(access) {
+        accesses.push(access);
+      },
+    });
+
+    // NextRequest copies the descriptor as it is, so cf can't be replaced by
+    // the prototype's getter, and the request keeps the Proxy it had before.
+    expect(types.isProxy(tracked.request)).toBe(true);
+    expect(Reflect.get(tracked.request, "cf")).toBe(cf);
+    expect(accesses).toEqual(["request.cf"]);
   });
 
   it("remembers known dynamic app routes for the process lifetime", () => {

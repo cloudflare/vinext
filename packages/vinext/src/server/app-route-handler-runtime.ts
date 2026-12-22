@@ -546,8 +546,9 @@ export function createTrackedAppRouteRequest(
    * an intercepting prototype (see getInterceptingRequestPrototype). `cf` is
    * always served by `readCf`, and reads made while a getter or method of the
    * request itself runs get the original value. Returns false, changing
-   * nothing, when the request can't take it: it is not extensible, or an
-   * intercepted property is its own and would shadow the prototype's getter.
+   * nothing, when the request can't take it: it is not extensible, an
+   * intercepted property is its own and would shadow the prototype's getter,
+   * or one of its own enumerable properties can't be hidden (see below).
    */
   const interceptRequestReads = (
     request: NextRequest,
@@ -562,16 +563,27 @@ export function createTrackedAppRouteRequest(
   ): boolean => {
     const prototype = Reflect.getPrototypeOf(request);
     const ownCf = Reflect.getOwnPropertyDescriptor(request, "cf");
+    // NextRequest keeps its URL and cookies in own properties (Next.js keeps
+    // them under a symbol). Enumerating the request (Object.keys/entries,
+    // spreads, JSON.stringify) must not reveal them untracked, as it didn't
+    // through the Proxy, so they become non-enumerable.
+    const enumerableKeys = Object.keys(request).filter((key) => key !== "cf");
     if (
       prototype === null ||
       !Reflect.isExtensible(request) ||
       ownCf?.configurable === false ||
-      INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key))
+      INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key)) ||
+      enumerableKeys.some(
+        (key) => Reflect.getOwnPropertyDescriptor(request, key)?.configurable === false,
+      )
     ) {
       return false;
     }
     // The prototype's getter serves cf through readCf from now on.
     if (ownCf !== undefined) Reflect.deleteProperty(request, "cf");
+    for (const key of enumerableKeys) {
+      Object.defineProperty(request, key, { enumerable: false });
+    }
 
     const bindOwn = (value: unknown): unknown => {
       if (typeof value !== "function") return value;

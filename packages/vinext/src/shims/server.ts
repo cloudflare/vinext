@@ -226,9 +226,7 @@ export class NextRequest extends Request {
       super(input, initWithoutInputBody(input, requestInit));
       const cfDescriptor = Reflect.getOwnPropertyDescriptor(input, "cf");
       if (cfDescriptor) {
-        // The copy is this request's own, so keep it configurable even when
-        // the input's is not: route handlers replace it with a tracking getter.
-        Object.defineProperty(this, "cf", { ...cfDescriptor, configurable: true });
+        Object.defineProperty(this, "cf", cfDescriptor);
       } else {
         const cf = Reflect.get(input, "cf");
         if (cf !== undefined) {
