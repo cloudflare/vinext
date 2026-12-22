@@ -703,15 +703,21 @@ export function refusedImageSourceMessageForBytes(head: Uint8Array, sourceLength
 /**
  * The 400 for a source `isSafeImageContentType` refused, typed by its first
  * bytes, which only this error path reads: at most
- * REFUSED_IMAGE_SOURCE_PROBE_LENGTH of them are kept. An abort of `signal`
- * cancels the source, so a stalled one stops, and nobody receives the answer.
+ * REFUSED_IMAGE_SOURCE_PROBE_LENGTH of them are kept. A head that declares an
+ * `ftyp` box past them is counted on, up to the box's size within `limit`, so
+ * the box is checked against the source's length as Next.js checks it against
+ * the whole source. An abort of `signal` cancels the source, so a stalled one
+ * stops, and nobody receives the answer.
  */
 async function refusedImageSourceResponse(
   source: Response,
   signal: AbortSignal,
+  limit: number,
 ): Promise<Response> {
   const head = new Uint8Array(REFUSED_IMAGE_SOURCE_PROBE_LENGTH);
   let length = 0;
+  let total = 0;
+  let needed = head.byteLength;
   let done = !source.body;
   if (source.body) {
     const reader = source.body.getReader();
@@ -724,15 +730,21 @@ async function refusedImageSourceResponse(
     try {
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
-      while (length < head.byteLength) {
+      while (total < needed) {
         const read = await reader.read();
         if (read.done) {
           done = true;
           break;
         }
-        const prefix = read.value.subarray(0, head.byteLength - length);
-        head.set(prefix, length);
-        length += prefix.byteLength;
+        if (length < head.byteLength) {
+          const prefix = read.value.subarray(0, head.byteLength - length);
+          head.set(prefix, length);
+          length += prefix.byteLength;
+          if (length === head.byteLength) {
+            needed = Math.max(needed, Math.min(ftypBoxSize(head), limit + 1));
+          }
+        }
+        total += read.value.byteLength;
       }
     } catch {
       // A source that fails to stream is typed by the bytes it sent.
@@ -745,7 +757,7 @@ async function refusedImageSourceResponse(
   return new Response(
     refusedImageSourceMessageForBytes(
       head.subarray(0, length),
-      done ? length : Number.POSITIVE_INFINITY,
+      done ? total : Number.POSITIVE_INFINITY,
     ),
     { status: 400 },
   );
@@ -787,13 +799,16 @@ const IMAGE_SIGNATURE_LENGTH = 12;
  * text document, such as an SVG starting `<!--ftypavif-->`, from matching.
  */
 function hasFtypBox(bytes: Uint8Array, sourceLength: number, brand: readonly number[]): boolean {
-  if (bytes.byteLength < IMAGE_SIGNATURE_LENGTH) return false;
-  const boxSize = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+  const boxSize = ftypBoxSize(bytes);
   if (boxSize < 16 || boxSize > sourceLength) return false;
-  return (
-    [0x66, 0x74, 0x79, 0x70].every((byte, i) => bytes[i + 4] === byte) &&
-    brand.every((byte, i) => bytes[i + 8] === byte)
-  );
+  return brand.every((byte, i) => bytes[i + 8] === byte);
+}
+
+/** The size an `ftyp` box at the start of `bytes` declares, or 0 when there is none. */
+function ftypBoxSize(bytes: Uint8Array): number {
+  if (bytes.byteLength < IMAGE_SIGNATURE_LENGTH) return 0;
+  if (![0x66, 0x74, 0x79, 0x70].every((byte, i) => bytes[i + 4] === byte)) return 0;
+  return ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
 }
 
 /**
@@ -1189,7 +1204,7 @@ async function optimizeImageRequest(
   // when dangerouslyAllowSVG is explicitly enabled in next.config.js.
   const sourceContentType = source.headers.get("Content-Type");
   if (!isSafeImageContentType(sourceContentType, imageConfig?.dangerouslyAllowSVG)) {
-    return refusedImageSourceResponse(source, request.signal);
+    return refusedImageSourceResponse(source, request.signal, limit);
   }
 
   // Like Next.js, serve a format it does not optimize as-is, SVG included
@@ -1262,7 +1277,7 @@ async function optimizeImageRequest(
               imageConfig?.dangerouslyAllowSVG,
             )
           ) {
-            return await refusedImageSourceResponse(refetched, request.signal);
+            return await refusedImageSourceResponse(refetched, request.signal, limit);
           }
           readSource = refetched;
           reader = new ImageSourceReader(refetched.body, limit);
@@ -1339,7 +1354,7 @@ async function optimizeImageRequest(
 
     const refetchedContentType = refetchedSource.headers.get("Content-Type");
     if (!isSafeImageContentType(refetchedContentType, imageConfig?.dangerouslyAllowSVG)) {
-      return refusedImageSourceResponse(refetchedSource, request.signal);
+      return refusedImageSourceResponse(refetchedSource, request.signal, limit);
     }
 
     // A source that was bound for the optimizer stays within the limit.

@@ -964,6 +964,34 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     expect(cancelled).toBe(true);
   });
 
+  // Next.js' hasFtypBox (image-optimizer/detect-content-type.ts) rejects a box
+  // larger than the whole source, which it reads before typing it, so the box
+  // is checked against the source's length, not only the bytes it is typed by.
+  it("checks a refused source's ftyp box against its whole length", async () => {
+    const ftypSource = (boxSize: number, length: number) => {
+      const bytes = new Uint8Array(length);
+      new DataView(bytes.buffer).setUint32(0, boxSize);
+      bytes.set(new TextEncoder().encode("ftypavif"), 4);
+      return bytes;
+    };
+    for (const [boxSize, message] of [
+      [2000, "The requested resource isn't a valid image."],
+      [1200, IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+      [1500, IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+    ] as const) {
+      const bytes = ftypSource(boxSize, 1500);
+      const response = await handleImageOptimization(imageRequest("/img.svg"), {
+        fetchAsset: async () =>
+          new Response(chunkedSource(bytes, 100).body, {
+            status: 200,
+            headers: { "Content-Type": "image/svg+xml" },
+          }),
+      });
+      expect(response.status, String(boxSize)).toBe(400);
+      expect(await response.text(), String(boxSize)).toBe(message);
+    }
+  });
+
   it("cancels a refused source that stalls when the image request is aborted", async () => {
     const controller = new AbortController();
     let cancelReason: unknown;
