@@ -109,6 +109,17 @@ const projectServers = {
     ],
     use: { baseURL: "http://localhost:4174" },
     server: appRouterServer,
+    // The strict route matching specs need parallel routes whose incomplete
+    // matchers are pruned, which app-basic's other routes can't host.
+    additionalServers: [
+      {
+        command: "npx vp dev --port 4239",
+        cwd: "./tests/fixtures/app-strict-route-matching",
+        port: 4239,
+        reuseExistingServer: !process.env.CI,
+        timeout: 30_000,
+      },
+    ],
   },
   "app-router-isr-prod": {
     testDir: "./tests/e2e",

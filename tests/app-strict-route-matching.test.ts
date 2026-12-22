@@ -58,8 +58,10 @@ describe("strict route matching", () => {
     },
   );
 
+  // The RSC transport only; the browser commit of the destination 404 is in
+  // tests/e2e/app-strict-route-matching/client-navigation.spec.ts.
   it.each(prunedRoutes)(
-    "answers a client navigation to %s with the same 404",
+    "answers the RSC request for %s with the same 404",
     async (pathname, layoutId) => {
       const res = await fetchRsc(baseUrl, pathname);
       const payload = await res.text();
