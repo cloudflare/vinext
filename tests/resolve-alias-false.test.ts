@@ -20,7 +20,7 @@
 // - `app/alias.css`: a stylesheet's `@import` of the aliased module, also with a
 //   hash;
 // - `lib/assignment.js`: assignments to the imported bindings;
-// - `lib/source-phase.js`: a source-phase import, which is left as written;
+// - `/api/source-phase`: a source-phase import;
 // - `overridden-lib`: a `false` alias a user Vite alias overrides;
 // - `/api/per-compiler` and `/client`: webpack aliases set to `false` for one
 //   compiler only (`isServer`), which vinext ignores;
@@ -75,6 +75,9 @@ const PER_COMPILER_VALUES = {
 };
 
 const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
+
+// Rolldown links a source-phase import to the module's `default` export.
+const SOURCE_PHASE_VALUES = { sourceImportIsUndefined: true };
 
 const HOISTING_VALUES = {
   namedImportIsUndefined: true,
@@ -276,11 +279,14 @@ describe("resolve-alias-false (dev)", () => {
   });
 
   describe("source-phase imports", () => {
-    it("keeps a source-phase import of the aliased module as written", async () => {
-      // `import source x from "some-lib"` has no named or default binding to
-      // point elsewhere, so the rewrite leaves it alone.
+    it("points a source-phase import at a module that exports default", async () => {
+      // Rolldown links `import source x from "some-lib"` to the module's
+      // `default` export, which the empty module lacks (MISSING_EXPORT).
       const result = await server.environments.client.transformRequest("/lib/source-phase.js");
-      expect(result?.code).toMatch(/^import source someLibSource from "[^"]+";/m);
+      expect(result?.code).toMatch(
+        /^import source someLibSource from "[^"]*vinext:empty-alias-exports:ZGVmYXVsdA";/m,
+      );
+      expect(await getJson(baseUrl, "/api/source-phase")).toEqual(SOURCE_PHASE_VALUES);
     });
   });
 
@@ -416,6 +422,10 @@ describe("resolve-alias-false (production)", () => {
 
   it("resolves a specifier spelled with an escape to the empty module", async () => {
     expect(await getJson(baseUrl, "/api/escaped")).toEqual(CLIENT_VALUES);
+  });
+
+  it("resolves a source-phase import to undefined", async () => {
+    expect(await getJson(baseUrl, "/api/source-phase")).toEqual(SOURCE_PHASE_VALUES);
   });
 
   it("resolves an MDX module's imports compiled by a user MDX plugin", async () => {
