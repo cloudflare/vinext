@@ -151,6 +151,14 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
 
 /**
+ * Set by a static export's build on its request for a Route Handler. Next.js's
+ * export calls the handler directly, so a `public/` file at the same path
+ * doesn't answer in its place. Honored only on the build's own requests.
+ */
+export const VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER =
+  "x-vinext-prerender-route-handler-request";
+
+/**
  * The value of `VINEXT_PRERENDER_ROUTE_HANDLER_HEADER` for a route pattern.
  * A pattern keeps decoded static segments (`/日本`), which a header value
  * can't hold, so it is percent-encoded.

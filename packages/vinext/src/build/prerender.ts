@@ -67,6 +67,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -2296,7 +2297,12 @@ export async function prerenderApp({
             : `${config.basePath ?? ""}${routeRequestPath}`;
 
         if (kind === "route") {
-          const request = new Request(`http://localhost${requestPath}`);
+          // Next.js's export leaves a public file at the handler's path out
+          // of the export, so the handler answers, not the public file.
+          // Ported from Next.js: packages/next/src/export/index.ts
+          const request = new Request(`http://localhost${requestPath}`, {
+            headers: { [VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER]: "1" },
+          });
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );

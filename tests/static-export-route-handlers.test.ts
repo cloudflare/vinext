@@ -113,6 +113,11 @@ describe("static export: Route Handlers", () => {
     ]);
   });
 
+  // Next.js's export leaves out a public file at a handler's path.
+  it("writes a handler's body over a public file at its path", async () => {
+    await expect(read("api/public-collision")).resolves.toBe("handler body");
+  });
+
   // Inside a cached function, revalidateTag() throws Next.js's cached-function
   // error instead of making the route dynamic.
   it("writes a handler that catches revalidateTag() from a cached function", async () => {
@@ -248,6 +253,8 @@ describe("static export: Route Handlers", () => {
     // dynamic during the export.
     "/api/revalidate-tag",
     "/api/caught-revalidate-path",
+    // A caught revalidatePath() before a redirect().
+    "/api/caught-revalidate-redirect",
   ])("writes no file for %s, which is dynamic", async (route) => {
     await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
@@ -278,6 +285,7 @@ describe("static export: Route Handlers", () => {
         "/api/json",
         "/api/layout-params/own",
         "/api/network-error",
+        "/api/public-collision",
         "/api/txt",
       ],
     );
