@@ -2,7 +2,9 @@
  * The dev plugin that loads a native-addon package with Node's `require`
  * (see tests/dev-native-module.test.ts) must leave packages the server
  * bundles (`transpilePackages`, `optimizePackageImports`) in Vite's pipeline,
- * as `mergeServerExternalPackages` keeps them out of the external defaults.
+ * as `mergeServerExternalPackages` keeps them out of the external defaults,
+ * and must leave an ES module in a package without a `type` field to the
+ * module runner, as vinext:commonjs-module-runner does.
  */
 import path from "node:path";
 import { toSlash } from "pathslash";
@@ -13,8 +15,9 @@ const FIXTURE_ROOT = path.resolve(import.meta.dirname, "fixtures/dev-native-modu
 const NODE_MODULES = path.join(FIXTURE_ROOT, "node_modules");
 const NATIVE_ADDON_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon/index.js"));
 const WRAPPER_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon-wrapper/index.js"));
+const ESM_ENTRY = toSlash(path.join(NODE_MODULES, "esm-entry-native-addon/index.js"));
 
-function load(id: string, bundledPackages: readonly string[] = []): unknown {
+async function load(id: string, bundledPackages: readonly string[] = []): Promise<unknown> {
   const plugin = createDevNativeAddonExternalsPlugin({
     getRoot: () => FIXTURE_ROOT,
     isEnabled: () => true,
@@ -23,28 +26,33 @@ function load(id: string, bundledPackages: readonly string[] = []): unknown {
   });
   const hook = plugin.load;
   if (!hook || typeof hook !== "object") throw new Error("expected a load hook object");
-  return Reflect.apply(hook.handler, { environment: {} }, [id]);
+  return await Reflect.apply(hook.handler, { environment: {} }, [id]);
 }
 
 describe("vinext:dev-native-addon-externals", () => {
-  it("loads a native-addon package's CommonJS file with Node's require", () => {
+  it("loads a native-addon package's CommonJS file with Node's require", async () => {
     const literal = JSON.stringify(NATIVE_ADDON_ENTRY);
-    expect(load(`${NATIVE_ADDON_ENTRY}?v=1234abcd`)).toBe(
+    expect(await load(`${NATIVE_ADDON_ENTRY}?v=1234abcd`)).toBe(
       `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
     );
   });
 
-  it("leaves a package without a native addon to the module runner", () => {
-    expect(load(WRAPPER_ENTRY)).toBeNull();
+  it("leaves a package without a native addon to the module runner", async () => {
+    expect(await load(WRAPPER_ENTRY)).toBeNull();
   });
 
-  it("leaves a native-addon package listed in transpilePackages to Vite's pipeline", () => {
-    expect(load(NATIVE_ADDON_ENTRY, ["native-addon"])).toBeNull();
+  it("leaves an ESM file in a package without a type field to the module runner", async () => {
+    // Package scope alone would call it CommonJS (no `"type": "module"`).
+    expect(await load(ESM_ENTRY)).toBeNull();
   });
 
-  it("matches a transpilePackages alias by the package it resolves to", () => {
+  it("leaves a native-addon package listed in transpilePackages to Vite's pipeline", async () => {
+    expect(await load(NATIVE_ADDON_ENTRY, ["native-addon"])).toBeNull();
+  });
+
+  it("matches a transpilePackages alias by the package it resolves to", async () => {
     // node_modules/aliased-native-addon links to native-addon, as a pnpm
     // `npm:` alias does; Vite loads the package under its real path.
-    expect(load(NATIVE_ADDON_ENTRY, ["aliased-native-addon"])).toBeNull();
+    expect(await load(NATIVE_ADDON_ENTRY, ["aliased-native-addon"])).toBeNull();
   });
 });

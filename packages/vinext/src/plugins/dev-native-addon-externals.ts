@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "pathslash";
-import type { DevEnvironment, Environment, Plugin } from "vite";
+import { parse, type DevEnvironment, type Environment, type Plugin } from "vite";
 import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { runsOnModuleRunner } from "./commonjs-module-runner.js";
@@ -138,7 +138,7 @@ export function createDevNativeAddonExternalsPlugin(options: {
     },
     load: {
       filter: { id: NODE_MODULES_FILE_RE },
-      handler(id) {
+      async handler(id) {
         const file = stripViteModuleQuery(id);
         if (!path.isAbsolute(file)) return null;
         // The dependency optimizer's output is bundled ESM, not the package.
@@ -156,6 +156,24 @@ export function createDevNativeAddonExternalsPlugin(options: {
         if (!isNative || !options.isCommonJsDependency(id) || isBundledPackage(installed)) {
           return null;
         }
+        // The package scope says CommonJS, but an old-style `module` entry (ESM
+        // in a package without `"type": "module"`) is an ES module by Node's
+        // syntax detection. As vinext:commonjs-module-runner does, only a file
+        // that parses as CommonJS counts: ESM syntax doesn't.
+        let code: string;
+        try {
+          code = await fs.promises.readFile(file, "utf-8");
+        } catch {
+          // An unreadable file is left to Vite's own load, which reports it.
+          return null;
+        }
+        const lang = /\.[cm]?ts$/i.test(file) ? "ts" : "js";
+        const parsed = await parse("file.js", code, {
+          lang,
+          sourceType: "commonjs",
+          preserveParens: false,
+        });
+        if (parsed.errors.length > 0) return null;
         const literal = JSON.stringify(file);
         return `module.exports = require("node:module").createRequire(${literal})(${literal});\n`;
       },
