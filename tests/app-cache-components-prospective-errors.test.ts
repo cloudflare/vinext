@@ -104,4 +104,12 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     expect(logged).toContain("BOOM (every render)");
     expect(routes.find((r) => r.route === "/always-error")).toMatchObject({ status: "skipped" });
   });
+
+  it("does not let a discarded render change the error object the next render throws", () => {
+    // Next.js's prospective render gives a thrown error no digest, so a page
+    // that throws the same error object until it has one fails both renders.
+    expect(logged).toContain('Error occurred prerendering page "/reused-error"');
+    expect(logged).toContain("BOOM (reused error)");
+    expect(routes.find((r) => r.route === "/reused-error")).toMatchObject({ status: "skipped" });
+  });
 });

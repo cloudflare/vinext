@@ -87,15 +87,22 @@ function rebuildResponse(result: Extract<PrerenderAttemptResult, { kind: "respon
 export async function renderAppPagePrerenderWithRetry(
   options: RenderAppPagePrerenderWithRetryOptions,
 ): Promise<Response> {
-  const attempt: PrerenderAttemptErrors = { deferredLogs: [], hasRenderError: false };
+  const attempt: PrerenderAttemptErrors = {
+    deferredLogs: [],
+    discardEffects: [],
+    hasRenderError: false,
+    keptEffects: [],
+  };
   const result = await runWithPrerenderAttemptErrors(attempt, () => readAttempt(options.render));
 
   if (!attempt.hasRenderError) {
+    for (const effect of attempt.keptEffects) effect();
     for (const entry of attempt.deferredLogs) entry.log();
     if (result.kind === "error") throw result.error;
     return rebuildResponse(result);
   }
 
+  for (const undo of attempt.discardEffects) undo();
   const printsDiscardedErrors = isBuildDebugLoggingEnabled();
   for (const entry of attempt.deferredLogs) {
     entry.release?.();

@@ -3563,6 +3563,7 @@ describe("app page dispatch", () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       const renderedErrors: Error[] = [];
+      const reportedErrors: unknown[] = [];
       let renders = 0;
       const { options: dispatchOptions } = createDispatchOptions({
         createRscOnErrorHandler: (pathname, routePath) =>
@@ -3573,7 +3574,9 @@ describe("app page dispatch", () => {
               routeType: "render",
               revalidateReason: undefined,
             },
-            reportRequestError() {},
+            reportRequestError(error) {
+              reportedErrors.push(error);
+            },
             requestInfo: { path: pathname, method: "GET", headers: {} },
           }),
         pprFallbackShell: options.pprFallbackShell,
@@ -3610,6 +3613,7 @@ describe("app page dispatch", () => {
             .filter((value) => value instanceof Error),
           renderedErrors,
           renders,
+          reportedErrors,
           status: response.status,
         };
       } finally {
@@ -3639,6 +3643,29 @@ describe("app page dispatch", () => {
 
       expect(result.renders).toBe(2);
       expect(result.loggedErrors).toEqual([result.renderedErrors[1]]);
+    });
+
+    it("reports only the error of the render it keeps", async () => {
+      const result = await prerender({ failingRenders: () => true });
+
+      expect(result.reportedErrors).toEqual([result.renderedErrors[1]]);
+    });
+
+    it("leaves an error object the discarded attempt threw as it was", async () => {
+      // Next.js's prospective render attaches no digest and reports nothing.
+      const reused = new Error("reused");
+      let hadDigestAtRetry: boolean | undefined;
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [reused] : []),
+        failingRenders: () => false,
+        onRender(render) {
+          if (render === 2) hadDigestAtRetry = "digest" in reused;
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(hadDigestAtRetry).toBe(false);
+      expect(result.reportedErrors).toEqual([]);
     });
 
     it("renders a prerender once without Cache Components", async () => {

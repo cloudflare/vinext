@@ -9,6 +9,8 @@ import {
   deferPrerenderAttemptDebugError,
   logOrDeferRenderError,
   notePrerenderAttemptRenderError,
+  runWhenPrerenderAttemptKept,
+  undoIfPrerenderAttemptDiscarded,
 } from "./prerender-attempt-errors.js";
 import { logPrerenderPageError } from "./prerender-error-log.js";
 import { isReactLargeShellError } from "./react-large-shell-error.js";
@@ -298,6 +300,13 @@ export function createRscOnErrorHandler(
     ) {
       try {
         Object.assign(properError, { digest });
+        undoIfPrerenderAttemptDiscarded(() => {
+          try {
+            delete properError.digest;
+          } catch {
+            // As best-effort as attaching it.
+          }
+        });
       } catch {
         // Digest attachment is best-effort. User code can throw frozen or
         // otherwise non-extensible Error instances, and the onError handler
@@ -308,8 +317,11 @@ export function createRscOnErrorHandler(
     // the browser's error boundary and dev overlay get the actionable message.
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-error-handler.tsx
     if (nodeEnv !== "production") rewriteClientHookError(properError);
-    if (options.requestInfo && options.errorContext) {
-      options.reportRequestError(properError, options.requestInfo, options.errorContext);
+    const { errorContext, requestInfo } = options;
+    if (requestInfo && errorContext) {
+      runWhenPrerenderAttemptKept(() =>
+        options.reportRequestError(properError, requestInfo, errorContext),
+      );
     }
 
     if (isPrerender) {
