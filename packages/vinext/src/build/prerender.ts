@@ -1308,10 +1308,11 @@ export async function prerenderPages({
         try {
           const response = await renderPage(urlPath);
           // Checked before any status handling: whatever answers a marked
-          // render (an error page's 2xx or 3xx, a `/500` page's 500) fails the
-          // build in every output mode, as a page's render error fails `next
-          // build`. Only the page render for this exact URL counts, not a
-          // proxied one.
+          // render (an error page's 2xx or 3xx, a `/500` page's 500) is an
+          // error, as a page's render error fails `next build`. It is fatal to
+          // a default build; a static export fails for every error route, with
+          // its own message. Only the page render for this exact URL counts,
+          // not a proxied one.
           const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
           if (
             (renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR ||
@@ -1319,9 +1320,10 @@ export async function prerenderPages({
             response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
           ) {
             await response.body?.cancel();
-            throw new PrerenderPagesRenderError(
-              `renderPage returned ${response.status} for ${urlPath}`,
-            );
+            const message = `renderPage returned ${response.status} for ${urlPath}`;
+            throw renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR || mode === "default"
+              ? new PrerenderPagesRenderError(message)
+              : new Error(message);
           }
           // Only the page render for this exact URL confirms "0". Rewrites to other
           // pages, files, API routes, or proxies may be request-conditional, so
@@ -1470,10 +1472,11 @@ export async function prerenderPages({
           hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
         );
         // As in the page loop, a marked render (a custom `/404` or `_error`
-        // that threw, or whose data methods `next build` rejects) fails the
-        // build.
+        // that threw, or whose data methods `next build` rejects) is an
+        // error: fatal to a default build, and failing a static export.
+        const notFoundRenderError = notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
         if (
-          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== null &&
+          notFoundRenderError !== null &&
           notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
         ) {
           void notFoundRes.body?.cancel().catch(() => {});
@@ -1481,7 +1484,10 @@ export async function prerenderPages({
             route: "/404",
             status: "error",
             error: `renderPage returned ${notFoundRes.status} for ${localizePagesPath("/404", locale, config.i18n)}`,
-            fatal: true,
+            ...(notFoundRenderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR ||
+            mode === "default"
+              ? { fatal: true as const }
+              : {}),
           });
           continue;
         }
@@ -2536,14 +2542,14 @@ export async function prerenderApp({
         () => rscHandler(notFoundRequest),
       );
       if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== null) {
-        // The not-found page's render failed: like any other page, it fails
-        // the build, in every output mode.
+        // The not-found page's render failed: like any other page's, its
+        // error is fatal to a default build, and fails a static export.
         await notFoundRes.body?.cancel();
         results.push({
           route: "/404",
           status: "error",
           error: `RSC handler returned ${notFoundRes.status} for the not-found page`,
-          fatal: true,
+          ...(mode === "default" ? { fatal: true as const } : {}),
         });
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
