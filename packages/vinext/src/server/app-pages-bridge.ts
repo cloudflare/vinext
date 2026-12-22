@@ -18,6 +18,7 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
+import { isNextDataJsonResponse } from "./pages-data-route.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -146,6 +147,7 @@ type RenderPagesFallbackOptions = {
 function applyPagesMiddlewareContext(
   response: Response,
   middlewareContext: AppMiddlewareContext,
+  isJsonDataRender: boolean,
 ): Response {
   if (!middlewareContext.headers && middlewareContext.status === null) {
     return response;
@@ -173,7 +175,11 @@ function applyPagesMiddlewareContext(
     }
   }
 
-  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined);
+  // A page data response with a bodyless status (getServerSideProps set it)
+  // keeps its JSON Content-Type, as in the Pages request pipeline and Next.js.
+  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined, {
+    keepOwnBodylessContentType: isJsonDataRender,
+  });
 }
 
 /**
@@ -187,10 +193,19 @@ export function matchPagesFallbackRoute(
   pagesEntry: PagesEntry,
   pathname: string,
   request: Request,
+  // `fallback: false` pages that already rejected the path, which matching
+  // skips as `renderPagesFallback` does.
+  noFallbackRoutes?: ReadonlySet<string>,
 ): PagesRouteMatch | "indeterminate" | null {
   const isApiPathname = pathname.startsWith("/api/") || pathname === "/api";
-  const matchRoute = isApiPathname ? pagesEntry.matchApiRoute : pagesEntry.matchPageRoute;
-  if (typeof matchRoute === "function") return matchRoute(pathname, request);
+  if (isApiPathname && typeof pagesEntry.matchApiRoute === "function") {
+    return pagesEntry.matchApiRoute(pathname, request);
+  }
+  if (!isApiPathname && typeof pagesEntry.matchPageRoute === "function") {
+    return noFallbackRoutes?.size
+      ? pagesEntry.matchPageRoute(pathname, request, noFallbackRoutes)
+      : pagesEntry.matchPageRoute(pathname, request);
+  }
   const handler = isApiPathname ? pagesEntry.handleApiRoute : pagesEntry.renderPage;
   return typeof handler === "function" ? "indeterminate" : null;
 }
@@ -472,6 +487,8 @@ export async function renderPagesFallback(
           ...middlewareContext,
           status: null,
         },
+        // The body is replaced with the plain-text 404 below.
+        false,
       );
       merged.body?.cancel().catch(() => {});
       // The App request handler strips the marker; `plain-text` tells it the
@@ -484,7 +501,13 @@ export async function renderPagesFallback(
       );
     }
     const response = applyDraftModeCookie(
-      applyPagesMiddlewareContext(pagesRes, middlewareContext),
+      // Judged from the response, since an entry may have no matcher: `/500`
+      // answers a data URL with its HTML document.
+      applyPagesMiddlewareContext(
+        pagesRes,
+        middlewareContext,
+        isDataRequest && isNextDataJsonResponse(pagesRes),
+      ),
       getDraftModeCookieHeader(),
     );
     return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;

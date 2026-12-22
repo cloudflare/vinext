@@ -32,6 +32,7 @@ import {
 import {
   buildMiddlewarePrefetchSkipResponse,
   buildNextDataNotFoundResponse,
+  isNextDataJsonResponse,
 } from "./pages-data-route.js";
 import {
   cloneRequestWithHeaders,
@@ -1267,10 +1268,26 @@ export async function runPagesRequest(
           ? { isDataReq: true }
           : undefined;
 
+    // Next.js sets a data request's matched path in the route module's
+    // `prepare`, before the page renders, when the status so far is 200, so
+    // getServerSideProps sees it on `res`, and a status it sets, a notFound or
+    // a failed render keeps it.
+    // Next.js's base-server.ts sets it before it gives a direct `/404` or
+    // `/500` request its status, so their data requests keep it too.
+    const matchedPathForRender = (match: PageRouteMatch | null): string | null =>
+      (isDataReq || isDataRequest) && match && (middlewareStatus ?? 200) === 200
+        ? matchedPathnameForRoute(match.route.pattern)
+        : null;
     // Convert staged middleware headers to a Web Headers object for renderPage.
     // Adapters that need to inject per-request values (e.g. CSP nonces) into the
     // rendered HTML can access them via this argument.
-    let stagedHeaders = headersFromRecord(middlewareHeaders);
+    const stageRenderHeaders = (match: PageRouteMatch | null): Headers => {
+      const headers = headersFromRecord(middlewareHeaders);
+      const matchedPath = matchedPathForRender(match);
+      if (matchedPath !== null) headers.set("x-nextjs-matched-path", matchedPath);
+      return headers;
+    };
+    let stagedHeaders = stageRenderHeaders(renderPageMatch);
 
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
@@ -1356,7 +1373,7 @@ export async function runPagesRequest(
         renderPageMatch = resumed.match;
         resumedPastNoFallback = true;
       }
-      stagedHeaders = headersFromRecord(middlewareHeaders);
+      stagedHeaders = stageRenderHeaders(renderPageMatch);
       response = await renderPage(
         request,
         resolvedUrl,
@@ -1447,18 +1464,11 @@ export async function runPagesRequest(
         defaultContentType: "application/json",
       };
     }
-    // Next.js sets the matched path before a direct /404 render's status turns
-    // 404 (base-server.ts), so that 404 doesn't drop it.
-    if (
-      (isDataReq || isDataRequest) &&
-      renderPageMatch &&
-      (middlewareStatus ?? (renderPageMatch.route.pattern === "/404" ? 200 : response.status)) ===
-        200
-    ) {
-      matchedPathHeaders["x-nextjs-matched-path"] = matchedPathnameForRoute(
-        renderPageMatch?.route.pattern,
-      );
-    }
+    // Staged before the render too; this covers the responses that don't
+    // start from the staged headers (a notFound, a failed render, a page
+    // without getServerSideProps). One getServerSideProps replaced wins.
+    const matchedPath = matchedPathForRender(renderPageMatch);
+    if (matchedPath !== null) matchedPathHeaders["x-nextjs-matched-path"] = matchedPath;
     if (typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1") {
       // A build request can satisfy a request-conditional rewrite that real
       // visitors may not. Only an unrewritten page render may become a snapshot;
@@ -1473,7 +1483,13 @@ export async function runPagesRequest(
       matchedPathHeaders[VINEXT_PRERENDER_REWRITTEN_HEADER] =
         resolvedUrl === originalResolvedUrl && !resumedResultForRuntime ? "0" : "1";
     }
-    const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus);
+    // A page data response with a bodyless status (getServerSideProps set it)
+    // keeps its JSON Content-Type, as in Next.js. Judge it from the response,
+    // not the route match, which is optional: `/500` answers a data URL with
+    // its HTML document, whose ETag 304 carries none.
+    const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus, {
+      keepOwnBodylessContentType: (isDataReq || isDataRequest) && isNextDataJsonResponse(response),
+    });
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
     // mergeHeaders may create a new Response object (losing non-standard properties),
     // so we copy the marker from the original render response to the merged one.

@@ -116,6 +116,29 @@ describe("short-stale 'use cache' metadata in a PPR fallback shell", () => {
     expect(set).not.toHaveBeenCalled();
   });
 
+  // Next.js shares a failed fill's errored entry with its metadata, so a
+  // concurrent request leaves out a short-stale rejection like the leader does.
+  it("leaves out a short-stale rejection for a request that joins the failed fill", async () => {
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const cached = registerCachedFunction(async () => {
+      runs++;
+      cacheLife({ stale: 18, revalidate: 100, expire: 1000 });
+      await gate;
+      throw new Error("fill failed");
+    }, "test:short-stale-propagation-shared-rejection");
+
+    const leader = callInFallbackShell(cached);
+    const joiner = callInFallbackShell(cached);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    const omitted = { life: null, tags: [], omitted: true };
+    await expect(Promise.all([leader, joiner])).resolves.toEqual([omitted, omitted]);
+    expect(runs).toBe(1);
+  });
+
   it("still propagates a short-stale entry into an enclosing cache", async () => {
     const inner = registerCachedFunction(async () => {
       cacheLife({ stale: 18, revalidate: 100, expire: 1000 });

@@ -284,8 +284,10 @@ async function typegen() {
     root,
     mode: "production",
   });
+  // Like `next typegen`, whose loadConfig call is silent, so the config isn't
+  // validated.
   const resolvedNextConfig = await resolveNextConfig(
-    await loadNextConfig(root, PHASE_PRODUCTION_BUILD),
+    await loadNextConfig(root, PHASE_PRODUCTION_BUILD, { silent: true }),
     root,
   );
   const result = await generateRouteTypes({
