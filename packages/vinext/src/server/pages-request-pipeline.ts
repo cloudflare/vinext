@@ -1370,9 +1370,13 @@ export async function runPagesRequest(
     if (!renderPageMatch && response.status === 404 && isMissingBuildAsset()) {
       return {
         type: "response",
-        response: finalizeMissingStaticAssetResponse(
-          mergeHeaders(response, middlewareHeaders, middlewareStatus),
-          true,
+        // Through the adapter, like every route miss's 404 below, so it also
+        // clears a provider-owned policy middleware or next.config staged.
+        response: withRouteMissCacheControl(
+          finalizeMissingStaticAssetResponse(
+            mergeHeaders(response, middlewareHeaders, middlewareStatus),
+            true,
+          ),
         ),
       };
     }
@@ -1394,7 +1398,9 @@ export async function runPagesRequest(
       merged.body?.cancel().catch(() => {});
       return {
         type: "response",
-        response: notFoundStaticAssetResponse(merged.headers, request.method),
+        response: withRouteMissCacheControl(
+          notFoundStaticAssetResponse(merged.headers, request.method),
+        ),
       };
     }
 

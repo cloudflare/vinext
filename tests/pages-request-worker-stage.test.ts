@@ -630,6 +630,11 @@ describe("Pages Worker request stage", () => {
     ["a data request", "data", "none"],
     ["a data request", "data", "cache-control"],
     ["a data request", "data", "provider"],
+    // These return a plain-text 404 before the pipeline's route-miss step.
+    ["a missing build asset", "missing-asset", "cache-control"],
+    ["a missing build asset", "missing-asset", "provider"],
+    ["a subresource", "subresource", "cache-control"],
+    ["a subresource", "subresource", "provider"],
   ] as const)(
     "sends a route miss's 404 for %s (%s) out uncached past a shared stage, config policy: %s",
     async (_label, scenario, policy) => {
@@ -713,7 +718,10 @@ describe("Pages Worker request stage", () => {
         new Request(
           scenario === "data"
             ? "https://example.com/_next/data/request-build/.env.json"
-            : "https://example.com/.env",
+            : scenario === "missing-asset"
+              ? "https://example.com/_next/static/chunks/missing.js"
+              : "https://example.com/.env",
+          scenario === "subresource" ? { headers: { "sec-fetch-dest": "image" } } : undefined,
         ),
         undefined,
         undefined,
