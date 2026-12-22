@@ -249,15 +249,50 @@ describe("createNodeImageSourceHost", () => {
     expect(source!.destroyed).toBe(true);
   });
 
-  it("destroys a response with an invalid header", async () => {
-    let response: ServerResponse | undefined;
-    const result = await fetchSource((_req, res) => {
-      response = res;
-      res.setHeader("X-Invalid", "a\nb");
+  // As in Node, an invalid header name or value throws to the caller, which
+  // may recover from it.
+  it("throws an invalid header to the caller", async () => {
+    const thrown: string[] = [];
+    const response = await fetchSource((_req, res) => {
+      for (const set of [
+        () => res.setHeader("X-Invalid", "a\nb"),
+        () => res.setHeader("X-Invalid", ["a", "b\nc"]),
+        () => res.setHeader("Bad Name", "a"),
+        () => res.appendHeader("X-Invalid", "a\nb"),
+      ]) {
+        try {
+          set();
+        } catch (error) {
+          thrown.push((error as NodeJS.ErrnoException).code ?? "");
+        }
+      }
+      res.setHeader("X-Valid", "a");
       res.end(PNG);
     });
-    expect(result).toBeNull();
-    expect(response!.destroyed).toBe(true);
+    expect(thrown).toEqual([
+      "ERR_INVALID_CHAR",
+      "ERR_INVALID_CHAR",
+      "ERR_INVALID_HTTP_TOKEN",
+      "ERR_INVALID_CHAR",
+    ]);
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-valid")).toBe("a");
+    expect(response?.headers.has("x-invalid")).toBe(false);
+  });
+
+  // As Node's end(), its callback runs on an error, here a final chunk past
+  // maximumResponseBody, which destroys the response.
+  it("calls end's callback when its chunk passes maximumResponseBody", async () => {
+    let ended: Promise<unknown> | undefined;
+    const response = await fetchSource((_req, res) => {
+      res.writeHead(200);
+      ended = new Promise((resolve) =>
+        res.end(Buffer.alloc(200), (error?: Error | null) => resolve(error)),
+      );
+    }, 100);
+    expect(response?.status).toBe(200);
+    expect(new Uint8Array(await response!.arrayBuffer()).byteLength).toBe(101);
+    await expect(ended).resolves.toMatchObject({ code: "ERR_STREAM_DESTROYED" });
   });
 
   it("destroys a source piped into it after the image request was aborted", async () => {

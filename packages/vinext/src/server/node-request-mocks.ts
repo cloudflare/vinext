@@ -5,7 +5,13 @@
  * does for its image optimizer's local sources. The response streams what is
  * written to it into a Fetch Response.
  */
-import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
+import {
+  validateHeaderName,
+  validateHeaderValue,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import type { Socket } from "node:net";
 import { Readable, Writable } from "node:stream";
 import type { NodeImageSourceHost } from "./image-source-host.js";
@@ -134,6 +140,13 @@ class MockedResponse extends Writable {
   }
 
   setHeader(name: string, value: HeaderValue): this {
+    // As in Node, an invalid name or value throws to the caller.
+    validateHeaderName(name);
+    if (Array.isArray(value)) {
+      for (const item of value) validateHeaderValue(name, item);
+    } else {
+      validateHeaderValue(name, String(value));
+    }
     this.#headers.set(name.toLowerCase(), { name, value });
     return this;
   }
@@ -279,21 +292,35 @@ class MockedResponse extends Writable {
 
   override end(
     chunk?: unknown,
-    encoding?: BufferEncoding | (() => void),
-    callback?: () => void,
+    encoding?: BufferEncoding | ((error?: Error | null) => void),
+    callback?: (error?: Error | null) => void,
   ): this {
     if (typeof chunk === "function") {
-      callback = chunk as () => void;
+      callback = chunk as (error?: Error | null) => void;
       chunk = undefined;
     } else if (typeof encoding === "function") {
       callback = encoding;
       encoding = undefined;
     }
-    if (this.destroyed || this.finished) return this;
-    if (chunk != null) this.write(chunk, encoding);
-    if (this.destroyed) return this;
-    this.#commit();
-    if (this.destroyed) return this;
+    if (this.finished && !this.destroyed) {
+      super.end(callback);
+      return this;
+    }
+    if (!this.destroyed && chunk != null) this.write(chunk, encoding);
+    if (!this.destroyed) this.#commit();
+    if (this.destroyed) {
+      // As Node's end(), the callback runs on an error too, such as a final
+      // chunk past maximumResponseBody, which destroys the response. Writable
+      // would hold it until a finish that never comes.
+      if (callback) {
+        const error: NodeJS.ErrnoException = new Error(
+          "Cannot call end after a stream was destroyed",
+        );
+        error.code = "ERR_STREAM_DESTROYED";
+        process.nextTick(callback, error);
+      }
+      return this;
+    }
     this.finished = true;
     this.#closeBody();
     super.end(callback);
