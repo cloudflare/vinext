@@ -597,24 +597,31 @@ async function loadPostcssConfigPlugins(
   }
 
   const req = createRequire(configPath);
-  return Promise.all(
-    entries.map(async (entry) => {
-      if (!Array.isArray(entry)) return entry;
-      const [arg, options] = entry;
-      let factory: unknown =
-        typeof arg === "string" ? await requirePluginModule(req.resolve(arg)) : arg;
-      // As in Turbopack's loader, a truthy `default` wins, even on a function.
-      const factoryDefault =
-        typeof factory === "function" || isUnknownRecord(factory)
-          ? (factory as { default?: unknown }).default
-          : undefined;
-      if (factoryDefault) factory = factoryDefault;
-      if (typeof factory !== "function") {
-        throw new Error(`PostCSS plugin ${String(arg)} in ${configPath} is not a function`);
-      }
-      return factory(options);
-    }),
+  // Named plugin modules load first, ES modules asynchronously. Factories are
+  // then called synchronously, as in Turbopack's loader, so what one returns
+  // reaches PostCSS as it is: a Promise is `not a PostCSS plugin`.
+  const modules = await Promise.all(
+    entries.map((entry) =>
+      Array.isArray(entry) && typeof entry[0] === "string"
+        ? requirePluginModule(req.resolve(entry[0]))
+        : Promise.resolve(undefined),
+    ),
   );
+  return entries.map((entry, index) => {
+    if (!Array.isArray(entry)) return entry;
+    const [arg, options] = entry;
+    let factory: unknown = typeof arg === "string" ? modules[index] : arg;
+    // As in Turbopack's loader, a truthy `default` wins, even on a function.
+    const factoryDefault =
+      typeof factory === "function" || isUnknownRecord(factory)
+        ? (factory as { default?: unknown }).default
+        : undefined;
+    if (factoryDefault) factory = factoryDefault;
+    if (typeof factory !== "function") {
+      throw new Error(`PostCSS plugin ${String(arg)} in ${configPath} is not a function`);
+    }
+    return factory(options);
+  });
 }
 
 /**

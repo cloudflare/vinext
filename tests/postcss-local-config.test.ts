@@ -379,6 +379,19 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*orchid/);
   });
 
+  it("passes what an async plugin factory returns to PostCSS, which rejects it", async () => {
+    // styles/async-factory names a plugin whose factory returns a Promise.
+    // Turbopack's loader calls factories synchronously, so PostCSS gets the
+    // Promise.
+    await expect(
+      preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/async-factory/x.css"),
+        server.config,
+      ),
+    ).rejects.toThrow(/\[object Promise\] is not a PostCSS plugin/);
+  });
+
   it("rejects a null default export, as Turbopack's loader does", async () => {
     // styles/null-default's `.mts` config is `export default null`.
     await expect(
