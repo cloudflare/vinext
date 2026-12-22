@@ -34,16 +34,14 @@ import {
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import {
   buildAppPageElements,
-  createAppPageLayoutEntries,
   createAppPageSourcePage,
   createAppPageTreePath,
-  getPrefetchLoadingEntry,
   resolveAppPageLoadingModuleAtOrAbove,
-  resolveAppPageSkippedLayoutIds,
   type AppPageErrorModule,
   type AppPageModule,
   type AppPageRouteHead,
   type AppPageRouteWiringRoute,
+  type AppPageSegmentModuleRecorder,
   type AppPageSlotOverride,
 } from "./app-page-route-wiring.js";
 import {
@@ -60,7 +58,7 @@ import {
   traceGetLayoutOrPageModule,
 } from "./app-page-tracing.js";
 import { AppElementsWire, type AppElements } from "./app-elements.js";
-import { keepsMountedSlot, parseMountedSlotsHeader } from "./app-mounted-slots-header.js";
+import { parseMountedSlotsHeader } from "./app-mounted-slots-header.js";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   resolveOwnerLevelAccessFile,
@@ -78,7 +76,7 @@ import {
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
 import { createAppPageRenderIdentity } from "./app-page-render-identity.js";
-import { createAppPageLayoutIdentities } from "./app-page-segment-plan.js";
+import type { AppPageSegmentFile } from "./app-segment-default-export.js";
 import {
   createAppPageMetadataSearchParamsObserver,
   makeObservedAppPageSearchParamsThenable,
@@ -501,119 +499,33 @@ export async function buildPageElements<
       isSiblingIntercept || rendersWholeInterceptingRoute ? null : (opts?.interceptSlotId ?? null),
   });
 
-  // Like Next.js's createComponentTree, dev and the build's prerender check
-  // that each segment file the render uses default-exports a React component.
-  // Production requests skip the check. Next.js also runs it when it renders a
-  // static route at runtime (a cache miss or a regeneration, through
-  // prerenderAppPage), which vinext doesn't yet. Next.js checks only the
-  // segments a render reaches: an empty prefetch reaches none, and a
-  // loading-shell prefetch only the route's segments down to its loading
-  // boundary (see below).
-  let checkRenderedSlotDefault:
-    | ((slot: { name: string; layoutIndex: number; default?: AppPageModule | null }) => void)
-    | undefined;
-  const prefetchLoadingEntryForCheck =
-    renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL &&
-    (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1")
-      ? getPrefetchLoadingEntry(route, (module) => module != null)
+  // Like Next.js's createComponentTree, dev and prerendering renders check that
+  // each segment file the render uses default-exports a React component:
+  // the build's prerender, and, in production, a render of a page that may be
+  // stored (a cache miss or a regeneration, which Next.js renders through
+  // prerenderAppPage with isPrerendering). The route wiring reports each file
+  // as it wires it (see buildAppPageElements), so only the segments the render
+  // reaches are checked; an empty prefetch reaches none.
+  const isPrerenderingRender =
+    process.env.VINEXT_PRERENDER === "1" || (isProduction && !isUncacheableRender);
+  const segmentFiles: AppPageSegmentFile[] | null =
+    (process.env.NODE_ENV === "development" || isPrerenderingRender) &&
+    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY
+      ? []
       : null;
-  if (prefetchLoadingEntryForCheck) {
-    // Like Next.js's pre-PPR prefetch, the loading shell renders the route's
-    // segments down to the one holding its loading boundary, and no page.
-    const { assertAppPageSegmentDefaultExports, collectAppPageSegmentFiles } =
-      await import("./app-segment-default-export.js");
-    const { pagePath, files } = collectAppPageSegmentFiles({
-      route: { ...route, slots: null },
-      page: null,
-      rootNotFound: rootNotFoundModule,
-      rootForbidden: rootForbiddenModule,
-      rootUnauthorized: rootUnauthorizedModule,
-      authInterrupts: options.authInterrupts === true,
-    });
-    assertAppPageSegmentDefaultExports(
-      pagePath,
-      files.filter((file) => file.depth <= prefetchLoadingEntryForCheck.treePosition),
-    );
-  }
-  if (
-    (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") &&
-    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
-    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
-  ) {
-    const { assertAppPageSegmentDefaultExports, collectAppPageSegmentFiles } =
-      await import("./app-segment-default-export.js");
-    const mountedSlotsForCheck = isRscRequest ? parseMountedSlotsHeader(mountedSlotsHeader) : null;
-    // The same layouts buildAppPageElements leaves to the client.
-    const checkedLayoutEntries = createAppPageLayoutEntries(route);
-    const skippedLayoutIdsForCheck = resolveAppPageSkippedLayoutIds({
-      hasInterception: renderIdentity.interception !== null,
-      isRscRequest,
-      isUncacheableRender,
-      layoutEntries: checkedLayoutEntries,
-      layoutIdentities: () =>
-        createAppPageLayoutIdentities({
-          layoutEntries: checkedLayoutEntries,
-          resolveRoutePrefixStateKey: (treePosition) =>
-            resolveAppPageRouteStateKey((route.routeSegments ?? []).slice(0, treePosition), params),
-          rootLayoutTreePath: checkedLayoutEntries[0]?.treePath ?? null,
-          route,
-        }),
-      mountedLayouts,
-      renderMode,
-    });
-    const skippedLayoutIndicesForCheck = new Set(
-      checkedLayoutEntries.flatMap((entry, index) =>
-        skippedLayoutIdsForCheck.has(entry.id) ? [index] : [],
-      ),
-    );
-    // A soft navigation keeps a mounted slot's content in place of its
-    // default (see buildAppPageElements). The slot shell's identity isn't
-    // known before the render plan, so a slot the client names counts as
-    // kept here, as keepsMountedSlot treats a token without a hash.
-    const namedMountedSlot = mountedSlotsForCheck
-      ? (slot: { name: string; layoutIndex: number }) => {
-          const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
-          const ownerTreePath =
-            ownerIndex >= 0 && ownerIndex < route.layouts.length
-              ? createAppPageTreePath(
-                  route.routeSegments,
-                  route.layoutTreePositions?.[ownerIndex] ?? 0,
-                )
-              : "/";
-          return keepsMountedSlot(
-            mountedSlotsForCheck,
-            AppElementsWire.encodeSlotId(slot.name, ownerTreePath),
-            undefined,
-          );
+  const recordSegmentModule: AppPageSegmentModuleRecorder | undefined = segmentFiles
+    ? (module, convention, depth) => {
+        // Next.js loads forbidden and unauthorized files only with
+        // experimental.authInterrupts (createComponentTreeInternal).
+        if (
+          options.authInterrupts !== true &&
+          (convention === "forbidden" || convention === "unauthorized")
+        ) {
+          return;
         }
-      : null;
-    const { pagePath, files } = collectAppPageSegmentFiles({
-      route,
-      page: effectivePageModule,
-      rootNotFound: rootNotFoundModule,
-      rootForbidden: rootForbiddenModule,
-      rootUnauthorized: rootUnauthorizedModule,
-      authInterrupts: options.authInterrupts === true,
-      intercept: opts,
-      // Beneath its source, the client keeps the source's segments below the
-      // intercepted slot's owner (see `retainedSourceHead` below).
-      retainsInterceptionSource:
-        opts?.rendersInterceptionSource === true && !rendersWholeInterceptingRoute,
-      skippedLayoutIndices: skippedLayoutIndicesForCheck,
-      keepsMountedSlot: namedMountedSlot ?? undefined,
-    });
-    assertAppPageSegmentDefaultExports(pagePath, files);
-    // A slot the client names whose shell identity changed renders its
-    // default after all, which buildAppPageElements reports here.
-    if (namedMountedSlot) {
-      checkRenderedSlotDefault = (slot) => {
-        if (!namedMountedSlot(slot)) return;
-        assertAppPageSegmentDefaultExports(pagePath, [
-          { module: slot.default, convention: "page", depth: 0 },
-        ]);
-      };
-    }
-  }
+        segmentFiles.push({ module, convention, depth });
+      }
+    : undefined;
 
   // Surface a clear "no default export" error for whichever page will render:
   // the source route page on a normal request, the intercepting page for a
@@ -627,9 +539,12 @@ export async function buildPageElements<
   const wholeRouteInterceptPage = rendersWholeInterceptingRoute
     ? (opts?.interceptPage as AppPageModule | null | undefined)
     : null;
+  // A render that checks its segment files reports the page's error with the
+  // others instead, from the root down.
   if (
-    ((hasPageModule || isSiblingIntercept || rendersOwnerDefault) && !EffectivePageComponent) ||
-    (wholeRouteInterceptPage && !wholeRouteInterceptPage.default)
+    !segmentFiles &&
+    (((hasPageModule || isSiblingIntercept || rendersOwnerDefault) && !EffectivePageComponent) ||
+      (wholeRouteInterceptPage && !wholeRouteInterceptPage.default))
   ) {
     let noExportRootLayout: string | null = null;
     const noExportLayoutIds = route.layouts.map((_, index) =>
@@ -1270,7 +1185,61 @@ export async function buildPageElements<
       : element;
   };
 
-  return traceCreateComponentTree(() => {
+  // The page the render shows, and a sibling interception's own files, which
+  // the builder wires itself. The route wiring reports the rest.
+  if (recordSegmentModule) {
+    const leafTreePosition = route.routeSegments?.length ?? 0;
+    if (
+      !isSiblingIntercept &&
+      !retainsInterceptionSource &&
+      renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
+    ) {
+      recordSegmentModule(effectivePageModule, "page", leafTreePosition + 1);
+    }
+    if (isSiblingIntercept && renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL) {
+      // An interception's tree positions count from the folder holding its
+      // marker.
+      const markerIndex =
+        opts?.interceptSourcePageSegments?.findIndex((segment) =>
+          ["(.)", "(..)", "(...)"].some((marker) => segment.startsWith(marker)),
+        ) ?? -1;
+      const interceptBase = markerIndex >= 0 ? markerIndex : leafTreePosition;
+      const interceptLeaf = interceptBase + (opts?.interceptBranchSegments?.length ?? 0);
+      for (const [index, layoutModule] of (opts?.interceptLayouts ?? []).entries()) {
+        const layoutSegments = opts?.interceptLayoutSegments?.[index];
+        recordSegmentModule(
+          layoutModule,
+          "layout",
+          layoutSegments ? interceptBase + layoutSegments.length : interceptLeaf,
+        );
+      }
+      recordSegmentModule(opts?.interceptPage, "page", interceptLeaf + 1);
+      for (const [modules, treePositions, convention] of [
+        [opts?.interceptErrors, opts?.interceptErrorTreePositions, "error"],
+        [opts?.interceptLoadings, opts?.interceptLoadingTreePositions, "loading"],
+        [opts?.interceptNotFounds, opts?.interceptNotFoundTreePositions, "not-found"],
+        [opts?.interceptForbiddens, opts?.interceptForbiddenTreePositions, "forbidden"],
+        [opts?.interceptUnauthorizeds, opts?.interceptUnauthorizedTreePositions, "unauthorized"],
+      ] as const) {
+        for (const [index, module] of (modules ?? []).entries()) {
+          const treePosition = treePositions?.[index];
+          recordSegmentModule(
+            module,
+            convention,
+            treePosition === undefined ? interceptLeaf : interceptBase + treePosition,
+          );
+        }
+      }
+      recordSegmentModule(
+        opts?.interceptNotFound,
+        "not-found",
+        opts?.interceptNotFoundTreePosition == null
+          ? interceptLeaf
+          : interceptBase + opts.interceptNotFoundTreePosition,
+      );
+    }
+  }
+  const pageElements = traceCreateComponentTree(() => {
     if (effectivePageModule) {
       traceGetLayoutOrPageModule(APP_PAGE_SEGMENT_KEY, () => effectivePageModule);
     }
@@ -1320,7 +1289,7 @@ export async function buildPageElements<
         : null,
       mountedLayouts,
       mountedSlots,
-      onRenderSlotDefault: checkRenderedSlotDefault,
+      onRenderSegmentModule: recordSegmentModule,
       makeThenableParams,
       matchedParams: params,
       pageRenderDependency,
@@ -1356,6 +1325,22 @@ export async function buildPageElements<
         : null,
     });
   });
+
+  if (segmentFiles) {
+    const { assertAppPageSegmentDefaultExports, createAppPageSegmentPagePath } =
+      await import("./app-segment-default-export.js");
+    // Like Next.js, the render names every segment by its App path: an
+    // interception's is the intercepting route's.
+    const isIntercepting = !!opts?.interceptSlotKey && !!opts.interceptPage;
+    assertAppPageSegmentDefaultExports(
+      createAppPageSegmentPagePath(
+        (isIntercepting ? opts?.interceptSourcePageSegments : null) ?? route.routeSegments ?? [],
+      ),
+      segmentFiles,
+      { bailsOutOfDynamicSegments: isPrerenderingRender },
+    );
+  }
+  return pageElements;
 }
 
 /**

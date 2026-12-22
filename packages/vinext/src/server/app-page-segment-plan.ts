@@ -64,33 +64,6 @@ function requireGraphSequenceId(
 }
 
 /**
- * The BFCache identity of each of the route's layouts, by layout id: its graph
- * id (or its own id, without one) bound to the route prefix it renders for.
- */
-export function createAppPageLayoutIdentities(options: {
-  layoutEntries: readonly Pick<AppPageLayoutEntry, "id" | "treePosition">[];
-  /** The route's state key for the segments above a tree position. */
-  resolveRoutePrefixStateKey: (treePosition: number) => string;
-  rootLayoutTreePath: string | null;
-  route: Pick<AppPageRouteWiringRoute, "ids">;
-}): Record<string, string> {
-  const identities: Record<string, string> = {};
-  const graphIds = options.route.ids;
-  const rootBoundaryId = graphIds ? graphIds.rootBoundary : options.rootLayoutTreePath;
-  for (const [index, layoutEntry] of options.layoutEntries.entries()) {
-    identities[layoutEntry.id] = deriveBfcacheSegmentIdentity({
-      boundSegmentKey: options.resolveRoutePrefixStateKey(layoutEntry.treePosition),
-      graphId: graphIds
-        ? requireGraphSequenceId(graphIds.layouts, index, "layout")
-        : layoutEntry.id,
-      kind: "layout",
-      rootBoundaryId,
-    });
-  }
-  return identities;
-}
-
-/**
  * Serialise the resolved route/render model into the BFCache identities and
  * per-slot reset keys the browser treats as opaque. Route matching owns the
  * semantics — which segment intercepts, which params bind it — so this layer
@@ -144,15 +117,16 @@ export function createAppPageSegmentPlan<
     return stateKey;
   };
 
-  Object.assign(
-    identities,
-    createAppPageLayoutIdentities({
-      layoutEntries: options.layoutEntries,
-      resolveRoutePrefixStateKey,
-      rootLayoutTreePath: options.rootLayoutTreePath,
-      route: options.route,
-    }),
-  );
+  for (const [index, layoutEntry] of options.layoutEntries.entries()) {
+    identities[layoutEntry.id] = deriveBfcacheSegmentIdentity({
+      boundSegmentKey: resolveRoutePrefixStateKey(layoutEntry.treePosition),
+      graphId: graphIds
+        ? requireGraphSequenceId(graphIds.layouts, index, "layout")
+        : layoutEntry.id,
+      kind: "layout",
+      rootBoundaryId,
+    });
+  }
   for (const [index, templateEntry] of options.templateEntries.entries()) {
     identities[templateEntry.id] = deriveBfcacheSegmentIdentity({
       boundSegmentKey: resolveAppPageTemplateStateKey(

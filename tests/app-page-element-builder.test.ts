@@ -4843,6 +4843,75 @@ describe("buildPageElements", () => {
       );
     });
 
+    // Next.js checks a production render of a page that may be stored too (a
+    // cache miss or a regeneration, through prerenderAppPage with
+    // isPrerendering), but not a dynamic one.
+    it("checks a production render of a page that may be stored", async () => {
+      const buildProduction = (isUncacheableRender: boolean) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [createSyntheticPageModuleWithoutDefault()],
+            layoutTreePositions: [0],
+            page: valid,
+            pattern: "/blog",
+            routeSegments: ["blog"],
+          }),
+          routePath: "/blog",
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: { ...options.pageRequest, isProduction: true, isUncacheableRender },
+        });
+      };
+      await expect(buildProduction(false)).rejects.toThrow(
+        'The default export is not a React Component in "/blog/layout"',
+      );
+      await expect(buildProduction(true)).resolves.toBeDefined();
+    });
+
+    // The wiring reports the files a loading shell renders: a parallel slot's
+    // down to its own loading boundary too.
+    it("checks a loading-shell prefetch's slot down to its loading boundary", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildPrefetch = (slotLayout: AppPageModule) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [valid, valid],
+            layoutTreePositions: [0, 1],
+            loadings: [createSyntheticPageModule(() => null)],
+            loadingTreePositions: [1],
+            page: valid,
+            pattern: "/a/b",
+            routeSegments: ["a", "b"],
+            slots: {
+              "side@app/@side": {
+                name: "side",
+                layoutIndex: 0,
+                ownerTreePosition: 0,
+                layout: slotLayout,
+                loading: createSyntheticPageModule(() => null),
+                page: valid,
+                routeSegments: ["a", "b"],
+              },
+            },
+          }),
+          routePath: "/a/b",
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: {
+            ...options.pageRequest,
+            isRscRequest: true,
+            renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+          },
+        });
+      };
+      await expect(buildPrefetch(valid)).resolves.toBeDefined();
+      await expect(buildPrefetch(createSyntheticPageModuleWithoutDefault())).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/layout"',
+      );
+    });
+
     it("leaves out an unmatched slot's default that a soft navigation keeps mounted", async () => {
       vi.stubEnv("NODE_ENV", "development");
       const buildNavigation = (mountedSlotsHeader: string | null) => {

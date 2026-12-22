@@ -76,6 +76,7 @@ import {
 import { createAppPageLayoutGate, registerAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hashMountedLayoutIdentity } from "./app-mounted-layouts.js";
 import { keepsMountedSlot, type MountedSlots } from "./app-mounted-slots-header.js";
+import type { AppPageSegmentConvention } from "./app-segment-default-export.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { probeReactServerSubtree } from "./app-page-probe.js";
 import {
@@ -404,6 +405,12 @@ export type AppPageRouteHead = {
 
 type MakeThenableParams = (params: AppPageParams) => unknown;
 
+export type AppPageSegmentModuleRecorder = (
+  module: Readonly<Record<string, unknown>> | null | undefined,
+  convention: AppPageSegmentConvention,
+  depth: number,
+) => void;
+
 type BuildAppPageElementsOptions<
   TModule extends AppPageModule = AppPageModule,
   TErrorModule extends AppPageErrorModule = AppPageErrorModule,
@@ -441,11 +448,13 @@ type BuildAppPageElementsOptions<
   /** The slots the navigating client holds (see app-mounted-slots-header.ts). */
   mountedSlots?: MountedSlots | null;
   /**
-   * Called with each unmatched slot whose default the render shows, before
-   * it's wired, so dev can check the default renders a React component. A
-   * soft navigation leaves out a mounted slot's default, which isn't reported.
+   * Receives each segment file the render uses as it wires it, at the depth of
+   * its segment (the app directory is 0, a page one below its folder), so dev
+   * and prerendering renders can check that it default-exports a React
+   * component (see app-segment-default-export.ts). A file is reported even
+   * without a component, which the render would otherwise leave out.
    */
-  onRenderSlotDefault?: (slot: AppPageRouteWiringSlot<TModule>) => void;
+  onRenderSegmentModule?: AppPageSegmentModuleRecorder;
   renderIdentity?: AppPageRenderIdentity;
   /**
    * The render has no PPR (see app-page-dispatch.ts), so a loading-shell
@@ -667,14 +676,15 @@ export function resolveAppPageLoadingModuleAtOrAbove<TModule extends AppPageModu
   return getDefaultExport(route.loading) === null ? null : (route.loading ?? null);
 }
 
-export function getPrefetchLoadingEntry<TModule extends AppPageModule>(
+function getPrefetchLoadingEntry<TModule extends AppPageModule>(
   route: Pick<
     AppPageRouteWiringRoute<TModule>,
     "loading" | "loadings" | "loadingTreePositions" | "routeSegments"
   >,
   /**
-   * Which loading files count. The render uses those with a component; the
-   * default-export check, like Next.js, every file it finds, to check it.
+   * Which loading files count: those with a component, or, for a render that
+   * reports its segment files to check them, every file it finds, as Next.js
+   * reaches the segment from the file and then checks it.
    */
   isLoadingModule: (module: TModule | null | undefined) => boolean = (module) =>
     Boolean(getDefaultExport(module)),
@@ -1011,41 +1021,6 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
   );
 }
 
-/**
- * The layouts an uncacheable soft navigation leaves out of its payload, as the
- * client holds them: those above the first one it doesn't hold, as a layout
- * below a re-rendered one renders inside it.
- */
-export function resolveAppPageSkippedLayoutIds(options: {
-  hasInterception: boolean;
-  isRscRequest: boolean;
-  isUncacheableRender: boolean;
-  layoutEntries: readonly Pick<AppPageLayoutEntry, "id">[];
-  /** The layouts' BFCache identities, by layout id, read only when needed. */
-  layoutIdentities: () => Readonly<Record<string, string>>;
-  mountedLayouts: ReadonlySet<string> | null | undefined;
-  renderMode: AppRscRenderMode;
-}): Set<string> {
-  const skippedLayoutIds = new Set<string>();
-  if (
-    !options.mountedLayouts ||
-    !options.isRscRequest ||
-    !options.isUncacheableRender ||
-    options.renderMode !== APP_RSC_RENDER_MODE_NAVIGATION ||
-    options.hasInterception
-  ) {
-    return skippedLayoutIds;
-  }
-  const identities = options.layoutIdentities();
-  for (const layoutEntry of options.layoutEntries) {
-    const identity = identities[layoutEntry.id];
-    if (identity === undefined) break;
-    if (!options.mountedLayouts.has(hashMountedLayoutIdentity(identity))) break;
-    skippedLayoutIds.add(layoutEntry.id);
-  }
-  return skippedLayoutIds;
-}
-
 export function buildAppPageElements<
   TModule extends AppPageModule,
   TErrorModule extends AppPageErrorModule,
@@ -1102,7 +1077,10 @@ export function buildAppPageElements<
   // on a dependency that only the page invocation can release.
   const pageRenderDependency = isPrefetchLoadingShell ? null : options.pageRenderDependency;
   const prefetchLoadingEntry = isPrefetchLoadingShell
-    ? getPrefetchLoadingEntry(options.route)
+    ? getPrefetchLoadingEntry(
+        options.route,
+        options.onRenderSegmentModule ? (module) => module != null : undefined,
+      )
     : null;
   const layoutEntriesByTreePosition = new Map<number, AppPageLayoutEntry<TModule, TErrorModule>>();
   const templateEntriesByTreePosition = new Map<number, AppPageTemplateEntry<TModule>>();
@@ -1169,6 +1147,9 @@ export function buildAppPageElements<
       entry: AppPageLayoutEntry<TModule, TErrorModule>,
     ) => TModule | null | undefined,
     builtInComponent: AppPageComponent | null,
+    // Filled, for a render that reports its segment files, with every file
+    // found, with or without a component, where the boundaries render.
+    checkFiles?: Map<number, TModule>,
   ): Map<number, AppPageAccessBoundary<TModule>> => {
     const files = new Map<number, TModule>();
     if (segmentTreePositions) {
@@ -1191,6 +1172,41 @@ export function buildAppPageElements<
     const rootTreePosition = layoutEntriesByTreePosition.has(0)
       ? 0
       : (layoutEntries[0]?.treePosition ?? null);
+    if (checkFiles) {
+      const rawFiles = new Map<number, TModule>();
+      if (segmentTreePositions) {
+        for (const [index, treePosition] of segmentTreePositions.entries()) {
+          const module = segmentModules?.[index];
+          if (module) rawFiles.set(treePosition, module);
+        }
+      } else {
+        for (const entry of layoutEntries) {
+          const module = getLayoutModule(entry);
+          if (module) rawFiles.set(entry.treePosition, module);
+        }
+      }
+      // Above the root layout, only the file rendered as the root's counts.
+      let rawRootTreePosition: number | null = null;
+      for (const treePosition of rawFiles.keys()) {
+        if (
+          rootTreePosition !== null &&
+          treePosition <= rootTreePosition &&
+          (rawRootTreePosition === null || treePosition > rawRootTreePosition)
+        ) {
+          rawRootTreePosition = treePosition;
+        }
+      }
+      for (const [treePosition, module] of rawFiles) {
+        if (
+          rootTreePosition !== null &&
+          treePosition < rootTreePosition &&
+          treePosition !== rawRootTreePosition
+        ) {
+          continue;
+        }
+        checkFiles.set(treePosition, module);
+      }
+    }
     // The root layout holds <html>, so the deepest file at or above it renders
     // inside it.
     let rootModuleTreePosition = files.has(0) ? 0 : null;
@@ -1240,23 +1256,33 @@ export function buildAppPageElements<
   const rootUnauthorizedModule = options.route.segmentUnauthorizedTreePositions
     ? null
     : options.rootUnauthorizedModule;
+  const accessCheckFiles = options.onRenderSegmentModule
+    ? {
+        "not-found": new Map<number, TModule>(),
+        forbidden: new Map<number, TModule>(),
+        unauthorized: new Map<number, TModule>(),
+      }
+    : null;
   const notFoundBoundaries = resolveAccessBoundaries(
     options.route.segmentNotFounds,
     options.route.segmentNotFoundTreePositions,
     (entry) => entry.notFoundModule,
     rootNotFoundModule ? null : DEFAULT_NOT_FOUND_COMPONENT,
+    accessCheckFiles?.["not-found"],
   );
   const forbiddenBoundaries = resolveAccessBoundaries(
     options.route.segmentForbiddens,
     options.route.segmentForbiddenTreePositions,
     (entry) => entry.forbiddenModule,
     rootForbiddenModule ? null : DEFAULT_FORBIDDEN_COMPONENT,
+    accessCheckFiles?.forbidden,
   );
   const unauthorizedBoundaries = resolveAccessBoundaries(
     options.route.segmentUnauthorizeds,
     options.route.segmentUnauthorizedTreePositions,
     (entry) => entry.unauthorizedModule,
     rootUnauthorizedModule ? null : DEFAULT_UNAUTHORIZED_COMPONENT,
+    accessCheckFiles?.unauthorized,
   );
   const layoutGate = createAppPageLayoutGate();
   const layoutDependenciesByIndex = new Map<number, AppRenderDependency>();
@@ -1370,15 +1396,23 @@ export function buildAppPageElements<
     templateEntries,
   });
   const routeResetKey = segmentPlan.routeResetKey;
-  const skippedLayoutIds = resolveAppPageSkippedLayoutIds({
-    hasInterception: interception !== null,
-    isRscRequest: options.isRscRequest === true,
-    isUncacheableRender: options.isUncacheableRender === true,
-    layoutEntries,
-    layoutIdentities: () => segmentPlan.bfcacheSegmentIdentities,
-    mountedLayouts: options.mountedLayouts,
-    renderMode,
-  });
+  const skippedLayoutIds = new Set<string>();
+  if (
+    options.mountedLayouts &&
+    options.isRscRequest === true &&
+    options.isUncacheableRender === true &&
+    renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
+    interception === null
+  ) {
+    // Only the layouts above the first one the client doesn't hold, as a
+    // layout below a re-rendered one renders inside it.
+    for (const layoutEntry of layoutEntries) {
+      const identity = segmentPlan.bfcacheSegmentIdentities[layoutEntry.id];
+      if (identity === undefined) break;
+      if (!options.mountedLayouts.has(hashMountedLayoutIdentity(identity))) break;
+      skippedLayoutIds.add(layoutEntry.id);
+    }
+  }
   const routeHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`;
   const retainedElementIds = new Set<string>();
   const interceptionSourceRetention = options.interceptionSourceRetention ?? null;
@@ -1691,6 +1725,7 @@ export function buildAppPageElements<
     // The client keeps the one it holds.
     if (skippedLayoutIds.has(layoutEntry.id) || retainedElementIds.has(layoutEntry.id)) continue;
     if (!layoutEntry.layoutModule) continue;
+    options.onRenderSegmentModule?.(layoutEntry.layoutModule, "layout", layoutEntry.treePosition);
     const layoutComponent = traceGetLayoutOrPageModule(
       resolveAppPageModuleTraceSegment(routeSegments, layoutEntry.treePosition),
       () => getDefaultExport(layoutEntry.layoutModule),
@@ -1814,14 +1849,120 @@ export function buildAppPageElements<
     // slot content rather than replacing it. When the slot is not yet mounted
     // (first entry into this layout), or its owner renders for other params,
     // include the key so default.tsx renders.
-    const keepsClientSlot =
-      options.isRscRequest === true &&
-      keepsMountedSlot(options.mountedSlots, slotId, segmentPlan.bfcacheSegmentIdentities[slotId]);
-    if (!resolvedOverrideOrPageComponent && resolvedDefaultComponent && keepsClientSlot) {
+    if (
+      !resolvedOverrideOrPageComponent &&
+      resolvedDefaultComponent &&
+      options.isRscRequest &&
+      keepsMountedSlot(options.mountedSlots, slotId, segmentPlan.bfcacheSegmentIdentities[slotId])
+    ) {
       continue;
     }
-    if (!resolvedOverrideOrPageComponent && slot.default && !keepsClientSlot) {
-      options.onRenderSlotDefault?.(slot);
+
+    // The slot's files this render wires, for a render that reports its
+    // segment files, from the folder holding the slot down. An unmatched
+    // slot renders only its default, as Next.js's `__DEFAULT__` segment, and
+    // a slot the navigating client keeps renders none. A loading shell stops
+    // at the slot's loading boundary, or, owned at the route's cutoff, at the
+    // route's.
+    if (options.onRenderSegmentModule) {
+      const recordSlotModule = options.onRenderSegmentModule;
+      const slotBaseTreePosition = ownerTreePosition + 1;
+      const slotPageModule = slotOverride?.pageModule || slot.page;
+      const recordSlotFile = (
+        module: Readonly<Record<string, unknown>> | null | undefined,
+        convention: AppPageSegmentConvention,
+        treePosition: number | undefined,
+      ) => {
+        if (!module || treePosition === undefined) return;
+        if (
+          prefetchSlotLoadingEntry &&
+          (isOwnedAtRoutePrefetchCutoff || treePosition > prefetchSlotLoadingEntry.treePosition)
+        ) {
+          return;
+        }
+        recordSlotModule(module, convention, slotBaseTreePosition + treePosition);
+      };
+      const recordSlotFiles = (
+        modules:
+          | readonly (Readonly<Record<string, unknown>> | null | undefined)[]
+          | null
+          | undefined,
+        treePositions: readonly number[] | null | undefined,
+        convention: AppPageSegmentConvention,
+      ) => {
+        for (const [index, module] of (modules ?? []).entries()) {
+          recordSlotFile(module, convention, treePositions?.[index]);
+        }
+      };
+      if (!slotPageModule) {
+        const keepsClientSlot =
+          options.isRscRequest === true &&
+          keepsMountedSlot(
+            options.mountedSlots,
+            slotId,
+            segmentPlan.bfcacheSegmentIdentities[slotId],
+          );
+        if (!keepsClientSlot && !prefetchSlotLoadingEntry) {
+          recordSlotModule(slot.default, "page", slotBaseTreePosition + 1);
+        }
+      } else {
+        if (!prefetchSlotLoadingEntry) {
+          recordSlotModule(
+            slotPageModule,
+            "page",
+            slotBaseTreePosition + branchSegments.length + 1,
+          );
+        } else if (!isOwnedAtRoutePrefetchCutoff) {
+          recordSlotFile(
+            prefetchSlotLoadingEntry.loadingModule,
+            "loading",
+            prefetchSlotLoadingEntry.treePosition,
+          );
+        }
+        recordSlotFile(slot.layout, "layout", 0);
+        recordSlotFile(slot.error, "error", 0);
+        if (hasSlotTreeOverride) {
+          for (const [index, layoutModule] of (slotOverride?.layoutModules ?? []).entries()) {
+            recordSlotFile(
+              layoutModule,
+              "layout",
+              slotOverride?.layoutSegments?.[index]?.length ?? branchSegments.length,
+            );
+          }
+          recordSlotFiles(slotOverride?.errorModules, slotOverride?.errorTreePositions, "error");
+          recordSlotFiles(
+            slotOverride?.loadingModules,
+            slotOverride?.loadingTreePositions,
+            "loading",
+          );
+          recordSlotFiles(
+            slotOverride?.notFoundModules,
+            slotOverride?.notFoundTreePositions,
+            "not-found",
+          );
+          recordSlotFiles(
+            slotOverride?.forbiddenModules,
+            slotOverride?.forbiddenTreePositions,
+            "forbidden",
+          );
+          recordSlotFiles(
+            slotOverride?.unauthorizedModules,
+            slotOverride?.unauthorizedTreePositions,
+            "unauthorized",
+          );
+        } else {
+          recordSlotFiles(
+            slot.configLayouts,
+            slot.configLayoutTreePositions ?? slot.configLayouts?.map(() => 0),
+            "layout",
+          );
+          recordSlotFiles(slot.errors, slot.errorTreePositions, "error");
+          recordSlotFiles(slot.notFounds, slot.notFoundTreePositions, "not-found");
+        }
+        for (const entry of slotLoadingEntries) {
+          recordSlotFile(entry.loadingModule, "loading", entry.treePosition);
+        }
+      }
     }
 
     const slotComponent = resolvedOverrideOrPageComponent ?? resolvedDefaultComponent;
@@ -2486,6 +2627,71 @@ export function buildAppPageElements<
   const renderedTreePositions = isPrefetchLoadingShell
     ? spineTreePositions.filter(includesPrefetchTreePosition)
     : spineTreePositions;
+  // The route's own boundary files, for a render that reports its segment
+  // files, in the segments it renders: none the client keeps beneath an
+  // interception's source, and none past a loading shell's cutoff.
+  const recordSegmentModule = options.onRenderSegmentModule;
+  if (recordSegmentModule) {
+    const leafTreePosition = routeSegments.length;
+    const recordRouteFile = (
+      module: Readonly<Record<string, unknown>> | null | undefined,
+      convention: AppPageSegmentConvention,
+      treePosition: number,
+    ) => {
+      if (
+        module &&
+        !isRetainedSourceTreePosition(treePosition) &&
+        (!isPrefetchLoadingShell || includesPrefetchTreePosition(treePosition))
+      ) {
+        recordSegmentModule(module, convention, treePosition);
+      }
+    };
+    for (const entry of errorEntries)
+      recordRouteFile(entry.errorModule, "error", entry.treePosition);
+    for (const entry of layoutEntries)
+      recordRouteFile(entry.errorModule, "error", entry.treePosition);
+    recordRouteFile(options.route.error, "error", leafTreePosition);
+    if (isPrefetchLoadingShell) {
+      if (prefetchLoadingEntry) {
+        recordRouteFile(
+          prefetchLoadingEntry.loadingModule,
+          "loading",
+          prefetchLoadingEntry.treePosition,
+        );
+      }
+    } else {
+      for (const entry of loadingEntries) {
+        recordRouteFile(entry.loadingModule, "loading", entry.treePosition);
+      }
+      recordRouteFile(options.route.loading, "loading", leafTreePosition);
+    }
+    for (const [convention, files] of Object.entries(accessCheckFiles ?? {}) as [
+      AppPageSegmentConvention,
+      Map<number, TModule>,
+    ][]) {
+      for (const [treePosition, module] of files) recordRouteFile(module, convention, treePosition);
+    }
+    // The page's own boundaries, its nearest files walking up from its folder,
+    // and the manifest's root files where the route has no segment data.
+    recordRouteFile(
+      options.route.notFound,
+      "not-found",
+      options.route.notFoundTreePosition ?? leafTreePosition,
+    );
+    recordRouteFile(
+      options.route.forbidden,
+      "forbidden",
+      options.route.forbiddenTreePosition ?? leafTreePosition,
+    );
+    recordRouteFile(
+      options.route.unauthorized,
+      "unauthorized",
+      options.route.unauthorizedTreePosition ?? leafTreePosition,
+    );
+    recordRouteFile(rootNotFoundModule, "not-found", 0);
+    recordRouteFile(rootForbiddenModule, "forbidden", 0);
+    recordRouteFile(rootUnauthorizedModule, "unauthorized", 0);
+  }
   // The segment a layout's children render: the page, or the nearest layout
   // below. The list keyed by it sits one level above that segment. A loading
   // shell keys its levels like the full render, even past its cutoff, so the
