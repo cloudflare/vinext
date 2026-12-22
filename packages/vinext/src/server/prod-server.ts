@@ -3366,6 +3366,7 @@ async function createPagesRouterRequestHandler(
         isDataRequest,
         hasMiddleware,
         isBuildPrerender,
+        isStaticExport: vinextConfig?.output === "export",
         middlewareRequest,
         dataNotFoundResponse,
         ctx: undefined, // Node has no platform ExecutionContext; each handler below creates its own

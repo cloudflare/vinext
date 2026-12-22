@@ -251,6 +251,7 @@ type RequestContext = ReturnType<typeof requestContextFromRequest>;
 const HAS_CONFIG_HEADERS = process.env.__VINEXT_HAS_CONFIG_HEADERS !== "false";
 const HAS_CONFIG_REDIRECTS = process.env.__VINEXT_HAS_CONFIG_REDIRECTS !== "false";
 const HAS_CONFIG_REWRITES = process.env.__VINEXT_HAS_CONFIG_REWRITES !== "false";
+const NO_CONFIG_REWRITES = { afterFiles: [], beforeFiles: [], fallback: [] };
 type StaticParamsMap = AppPrerenderStaticParamsMap;
 type RootParamNamesMap = AppPrerenderRootParamNamesMap;
 
@@ -4145,7 +4146,14 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
 
           try {
             response = await handleAppRscRequest(
-              options,
+              // Next.js applies no next.config rewrites to an export
+              // (export/index.ts: "rewrites, redirects, and headers are not
+              // applied when exporting"): its export worker renders each path
+              // by its own page.
+              getRequestExecutionContext()?.isBuildPrerender === true &&
+                process.env.__NEXT_CONFIG_OUTPUT === "export"
+                ? { ...options, configRewrites: NO_CONFIG_REWRITES }
+                : options,
               request,
               preMiddlewareRequestContext,
               middlewareContext,

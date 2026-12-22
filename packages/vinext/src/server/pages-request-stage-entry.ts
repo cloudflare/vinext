@@ -589,6 +589,7 @@ async function handleRequestImpl(
       isDataRequest: isDataReq,
       hasMiddleware,
       isBuildPrerender,
+      isStaticExport: vinextConfig?.output === "export",
       ctx,
       recordCacheability: forceCacheBypass,
       restoreLocaleRootTrailingSlash,

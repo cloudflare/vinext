@@ -55,49 +55,72 @@ describe.each([
     rewritten: ["/rewrite-before/a", "/rewrite-after/a"],
     paths: ["/posts/a", "/posts/b", "/root-string", "/root-string/x", "/rewrite-to/a"],
   },
-])("$name: Pages prerender getStaticPaths", ({ fixture, hybrid, pages, rewritten, paths }) => {
-  it("calls getStaticPaths once per page while prerendering its paths", async () => {
-    const root = await createIsolatedFixture(
-      path.resolve(import.meta.dirname, "fixtures", fixture),
-      "vinext-gsp-single-",
-    );
-    try {
-      const builder = await createBuilder({
-        root,
-        configFile: false,
-        logLevel: "silent",
-        plugins: [vinext(hybrid ? { appDir: root } : { disableAppRouter: true })],
-      });
-      await builder.buildApp();
+  // Under `output: "export"` `next build` applies no rewrites (export/index.ts),
+  // so each listed path is exported by its own page.
+  ...[false, true].map((hybrid) => ({
+    name: `${hybrid ? "hybrid App and Pages Router" : "Pages Router"} with output: "export"`,
+    fixture: `${hybrid ? "hybrid" : "pages"}-get-static-paths-single-call-export`,
+    hybrid,
+    pages: ["rewrite-before", "rewrite-after", "rewrite-to"],
+    rewritten: [],
+    paths: ["/rewrite-before/a", "/rewrite-after/a", "/rewrite-to/a"],
+    exported: {
+      "rewrite-before/a.html": "rewrite-before",
+      "rewrite-after/a.html": "rewrite-after",
+      "rewrite-to/a.html": "rewrite-to",
+    } as Record<string, string>,
+  })),
+])(
+  "$name: Pages prerender getStaticPaths",
+  ({ fixture, hybrid, pages, rewritten, paths, exported }) => {
+    it("calls getStaticPaths once per page while prerendering its paths", async () => {
+      const root = await createIsolatedFixture(
+        path.resolve(import.meta.dirname, "fixtures", fixture),
+        "vinext-gsp-single-",
+      );
+      try {
+        const builder = await createBuilder({
+          root,
+          configFile: false,
+          logLevel: "silent",
+          plugins: [vinext(hybrid ? { appDir: root } : { disableAppRouter: true })],
+        });
+        await builder.buildApp();
 
-      // Each page's getStaticPaths appends its name to this file on every
-      // call, in whichever prerender process runs it.
-      const log = path.join(root, "calls.log");
-      fs.writeFileSync(log, "");
-      process.env.VINEXT_GSP_CALL_LOG = log;
-      // The prerender step `vite build` runs for `vinext({ prerender: true })`.
-      const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
-      await runPrerender({
-        root,
-        ...(hybrid ? {} : { pagesBundlePath: path.join(root, "dist/server/entry.js") }),
-      });
+        // Each page's getStaticPaths appends its name to this file on every
+        // call, in whichever prerender process runs it.
+        const log = path.join(root, "calls.log");
+        fs.writeFileSync(log, "");
+        process.env.VINEXT_GSP_CALL_LOG = log;
+        // The prerender step `vite build` runs for `vinext({ prerender: true })`.
+        const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
+        await runPrerender({
+          root,
+          ...(hybrid ? {} : { pagesBundlePath: path.join(root, "dist/server/entry.js") }),
+        });
 
-      const manifest = JSON.parse(
-        fs.readFileSync(path.join(root, "dist/server/vinext-prerender.json"), "utf-8"),
-      ) as { routes: Array<{ route: string; path?: string; status: string }> };
-      const withStatus = (status: string) =>
-        manifest.routes
-          .filter((route) => route.status === status)
-          .map((route) => route.path ?? route.route);
-      expect(withStatus("rendered")).toEqual(expect.arrayContaining(paths));
-      for (const rewrittenPath of rewritten) {
-        expect(withStatus("rendered")).not.toContain(rewrittenPath);
+        const manifest = JSON.parse(
+          fs.readFileSync(path.join(root, "dist/server/vinext-prerender.json"), "utf-8"),
+        ) as { routes: Array<{ route: string; path?: string; status: string }> };
+        const withStatus = (status: string) =>
+          manifest.routes
+            .filter((route) => route.status === status)
+            .map((route) => route.path ?? route.route);
+        expect(withStatus("rendered")).toEqual(expect.arrayContaining(paths));
+        for (const rewrittenPath of rewritten) {
+          expect(withStatus("rendered")).not.toContain(rewrittenPath);
+        }
+
+        for (const [file, page] of Object.entries(exported ?? {})) {
+          const html = fs.readFileSync(path.join(root, "dist/client", file), "utf8");
+          expect(html).toContain(`<p>${page} `);
+        }
+
+        const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).sort();
+        expect(calls).toEqual([...pages].sort());
+      } finally {
+        await removeIsolatedFixture(root);
       }
-
-      const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).sort();
-      expect(calls).toEqual([...pages].sort());
-    } finally {
-      await removeIsolatedFixture(root);
-    }
-  }, 120_000);
-});
+    }, 120_000);
+  },
+);
