@@ -9093,7 +9093,6 @@ export const loadServerActionClient = ${
                         imageConfig: nextConfig.images,
                         isDev: true,
                         basePath: nextConfig.basePath,
-                        assetPrefix: nextConfig.assetPrefix,
                         fetchSource: (sourceUrl, method, signal, maximumResponseBody) =>
                           imageSourceHost(req, sourceUrl, method, signal, maximumResponseBody),
                       },

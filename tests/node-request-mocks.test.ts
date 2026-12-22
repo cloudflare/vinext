@@ -95,7 +95,6 @@ describe("createNodeImageSourceHost", () => {
         imageConfig: { maximumResponseBody: 1000 },
         isDev: true,
         basePath: "",
-        assetPrefix: "",
         fetchSource: (sourceUrl, method, signal, maximumResponseBody) =>
           host(imageRequest, sourceUrl, method, signal, maximumResponseBody),
       },
@@ -115,7 +114,6 @@ describe("createNodeImageSourceHost", () => {
         imageConfig: { maximumResponseBody: PNG.byteLength },
         isDev: true,
         basePath: "",
-        assetPrefix: "",
         fetchSource: (sourceUrl, method, signal, maximumResponseBody) =>
           host(imageRequest, sourceUrl, method, signal, maximumResponseBody),
       },

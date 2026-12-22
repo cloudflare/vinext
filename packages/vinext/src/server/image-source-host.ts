@@ -9,14 +9,14 @@
  * conditional request.
  */
 import type { IncomingMessage } from "node:http";
-import { assetPrefixPathname, isNextStaticPath } from "../utils/asset-prefix.js";
 import {
   DEFAULT_MAXIMUM_RESPONSE_BODY,
   handleImageOptimization,
   imageSourceMethod,
   invalidImageSourceResponse,
   isRouteImageSourceStatus,
-  markImageBuildAsset,
+  isStaticImageSource,
+  markImageStaticSource,
   readImageOptimizationSignal,
   routeResponseImageSource,
   type ImageConfig,
@@ -63,7 +63,6 @@ export type NodeHostImageOptions = {
   /** The dev server's endpoint, with Next.js' dev rules. */
   isDev: boolean;
   basePath: string;
-  assetPrefix: string;
   /**
    * Fetch a source: `sourceUrl` is its path and query, `method` the method to
    * run it with, and `maximumResponseBody` the most of its body to hold.
@@ -81,13 +80,12 @@ export type NodeHostImageOptions = {
  * middleware and rewrites selected and whose headers are the request's after
  * middleware's overrides. Like Next.js' fetchInternalImage, a source runs with
  * the image request's method (HEAD as GET), any 2xx answer is the source, and
- * a build asset is served immutably.
+ * a static media source is served immutably.
  */
 export function serveNodeHostImageOptimization(
   imageRequest: Request,
   options: NodeHostImageOptions,
 ): Promise<Response> {
-  const assetPathPrefix = assetPrefixPathname(options.assetPrefix);
   const maximumResponseBody =
     options.imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   return handleImageOptimization(
@@ -106,14 +104,9 @@ export function serveNodeHostImageOptimization(
           return invalidImageSourceResponse();
         }
         const source = routeResponseImageSource(response);
-        let pathname: string;
-        try {
-          pathname = decodeURIComponent(new URL(imageUrl, "http://localhost").pathname);
-        } catch {
-          return source;
-        }
-        return isNextStaticPath(pathname, options.basePath, assetPathPrefix)
-          ? markImageBuildAsset(source)
+        // Like Next.js, only a static media href is immutable.
+        return isStaticImageSource(imageUrl, options.basePath)
+          ? markImageStaticSource(source)
           : source;
       },
     },
