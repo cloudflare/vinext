@@ -4675,19 +4675,22 @@ describe("Pages Router dev server origin check", () => {
   // As withImageSignalHeaders does on the App Router, only an image replaces a
   // staged Content-Encoding, so an error keeps it.
   it("keeps a staged Content-Encoding on a dev /_next/image error", async () => {
-    const headers = await new Promise<IncomingHttpHeaders & { status?: number }>(
-      (resolve, reject) => {
-        httpGet(
-          `${baseUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`,
-          { headers: { "x-representation-headers": "1" } },
-          (response) => {
-            response.resume();
-            response.on("end", () => resolve({ ...response.headers, status: response.statusCode }));
-          },
-        ).on("error", reject);
-      },
-    );
-    expect(headers.status).toBe(400);
+    const { status, headers } = await new Promise<{
+      status?: number;
+      headers: IncomingHttpHeaders;
+    }>((resolve, reject) => {
+      httpGet(
+        `${baseUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`,
+        { headers: { "x-representation-headers": "1" } },
+        (response) => {
+          response.resume();
+          response.on("end", () =>
+            resolve({ status: response.statusCode, headers: response.headers }),
+          );
+        },
+      ).on("error", reject);
+    });
+    expect(status).toBe(400);
     expect(headers["x-config-image"]).toBe("1");
     expect(headers["content-encoding"]).toBe("gzip");
     expect(headers["content-range"]).toBeUndefined();
