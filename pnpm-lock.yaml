@@ -1511,9 +1511,13 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-route-handler-errors: {}
+
   tests/fixtures/app-cache-components-segment-config: {}
 
   tests/fixtures/app-cache-components-static: {}
+
+  tests/fixtures/app-cache-consumer-foreground-revalidate: {}
 
   tests/fixtures/app-cjs-esmodule-default: {}
 
@@ -1551,6 +1555,8 @@ importers:
       vite-plus:
         specifier: 'catalog:'
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
+
+  tests/fixtures/app-dynamic-params-overlap: {}
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
@@ -1594,6 +1600,10 @@ importers:
   tests/fixtures/app-ppr-root-params-cloudflare-bindings: {}
 
   tests/fixtures/app-ppr-root-params-parallel-slot: {}
+
+  tests/fixtures/app-prerender-error-output: {}
+
+  tests/fixtures/app-prerender-metadata-error-output: {}
 
   tests/fixtures/app-proxy-headers-live-view: {}
 
@@ -1886,6 +1896,10 @@ importers:
   tests/fixtures/cf-static-export-trailing-slash: {}
 
   tests/fixtures/cjs-config-require-expression: {}
+
+  tests/fixtures/config-schema-check-default: {}
+
+  tests/fixtures/config-schema-check-invalid: {}
 
   tests/fixtures/css-url-assets-app: {}
 
@@ -2411,6 +2425,8 @@ importers:
 
   tests/fixtures/pages-isr-query-context: {}
 
+  tests/fixtures/pages-prerender-error-output: {}
+
   tests/fixtures/pages-prerender-node-serve: {}
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
@@ -2461,6 +2477,8 @@ importers:
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
 
   tests/fixtures/pages-split-react: {}
+
+  tests/fixtures/postcss-cjs-local-plugin: {}
 
   tests/fixtures/ppr-impact-demo:
     dependencies:

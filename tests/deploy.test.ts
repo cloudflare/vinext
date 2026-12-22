@@ -2466,6 +2466,28 @@ describe("readPagesRouterEntrySource", () => {
     }
   });
 
+  // Next.js keeps the Content-Type a page data response set on a 204 or 304,
+  // and only that: its HTML ETag 304 carries none, and `sendData()` removes it
+  // from a bodyless API response, so a staged one (middleware or next.config
+  // `headers()`) is not restored either.
+  it("mergeHeaders keeps a bodyless response's own content-type only when asked", () => {
+    const extra = { "content-type": "text/plain", "x-custom": "from-middleware" };
+    const keep = { keepOwnBodylessContentType: true };
+    for (const status of [204, 205, 304]) {
+      const own = () =>
+        new Response(null, { status, headers: { "content-type": "application/json" } });
+      expect(mergeHeaders(own(), extra, undefined, keep).headers.get("content-type")).toBe(
+        "application/json",
+      );
+      expect(mergeHeaders(own(), extra).headers.get("content-type")).toBeNull();
+
+      const staged = mergeHeaders(new Response(null, { status }), extra, undefined, keep);
+      expect(staged.status).toBe(status);
+      expect(staged.headers.get("x-custom")).toBe("from-middleware");
+      expect(staged.headers.get("content-type")).toBeNull();
+    }
+  });
+
   it("mergeHeaders cancels discarded body streams for no-body statuses", async () => {
     let started = false;
     let canceled = false;
