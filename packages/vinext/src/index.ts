@@ -246,7 +246,7 @@ import {
 } from "./server/image-source-host.js";
 import {
   createNodeImageSourceHost,
-  createViteStaticFileCheck,
+  createViteStaticFileResolver,
 } from "./server/node-request-mocks.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
@@ -8402,7 +8402,7 @@ export const loadServerActionClient = ${
           if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin) {
             const imageSourceHost = createNodeImageSourceHost(
               server.middlewares,
-              createViteStaticFileCheck({
+              createViteStaticFileResolver({
                 roots: [server.config.publicDir, server.config.root].filter(Boolean),
                 base: server.config.base,
                 rawFs: true,
@@ -9092,7 +9092,7 @@ export const loadServerActionClient = ${
                     // request receives.
                     const imageSourceHost = createNodeImageSourceHost(
                       server.middlewares,
-                      createViteStaticFileCheck({
+                      createViteStaticFileResolver({
                         roots: [server.config.publicDir, server.config.root].filter(Boolean),
                         base: server.config.base,
                         rawFs: true,
@@ -10818,7 +10818,7 @@ export const loadServerActionClient = ${
           // Its image endpoint response is replaced with the image, as in dev.
           const imageSourceHost = createNodeImageSourceHost(
             server.middlewares,
-            createViteStaticFileCheck({
+            createViteStaticFileResolver({
               roots: [clientDir],
               base: server.config.base,
               rawFs: false,

@@ -5,7 +5,7 @@
  * does for its image optimizer's local sources. The response streams what is
  * written to it into a Fetch Response.
  */
-import { statSync } from "node:fs";
+import { ReadStream, statSync } from "node:fs";
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { Readable, Writable } from "node:stream";
@@ -89,15 +89,22 @@ class MockedResponse extends Writable {
   // leave a file open.
   readonly #sources = new Set<Readable>();
 
+  // The file a static middleware would serve for this request's URL, when its
+  // method is one Next.js answers a static file with 405.
+  readonly #staticFile: string | null;
+  #servesStaticFile = false;
+
   constructor(
     req: MockedRequest,
     maximumResponseBody: number,
     onHead: (response: Response | null) => void,
+    staticFile: string | null = null,
   ) {
     super();
     this.req = req;
     this.#maximumResponseBody = maximumResponseBody;
     this.#onHead = onHead;
+    this.#staticFile = staticFile;
     this.#body = new ReadableStream<Uint8Array>({
       start: (controller) => {
         this.#controller = controller;
@@ -108,6 +115,14 @@ class MockedResponse extends Writable {
       },
     });
     this.on("pipe", (source: Readable) => {
+      // Vite's static middlewares (sirv) write the head, then pipe the file.
+      if (
+        this.#staticFile !== null &&
+        source instanceof ReadStream &&
+        path.resolve(String(source.path)) === this.#staticFile
+      ) {
+        this.#servesStaticFile = true;
+      }
       // Piped after an abort destroyed the response, while a middleware was
       // still resolving the source.
       if (this.destroyed) source.destroy();
@@ -339,13 +354,28 @@ class MockedResponse extends Writable {
       this.#fail();
       return;
     }
-    this.#onHead(
-      new Response(isNullBodyStatus(status) ? null : this.#body, {
-        status,
-        statusText: this.statusMessage,
-        headers,
-      }),
-    );
+    const response = new Response(isNullBodyStatus(status) ? null : this.#body, {
+      status,
+      statusText: this.statusMessage,
+      headers,
+    });
+    if (this.#staticFile === null) {
+      this.#onHead(response);
+      return;
+    }
+    // Whether the static middleware wins is known once it pipes the file,
+    // right after it writes the head.
+    queueMicrotask(() => {
+      if (!this.#servesStaticFile) {
+        this.#onHead(response);
+        return;
+      }
+      // Like Next.js' router (router-server.ts), a static file answers GET and
+      // HEAD only, where Vite's static middlewares serve it to any method.
+      this.#onHead(new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } }));
+      this.#closeBody();
+      this.destroy();
+    });
   }
 }
 
@@ -365,13 +395,13 @@ export type StaticFileCheckOptions = {
 };
 
 /**
- * Whether Vite's static middlewares (sirv over its public directory and root
- * in dev, over the client build in preview) serve a file for `sourceUrl`.
- * They serve it to any method.
+ * The file Vite's static middlewares (sirv over its public directory and root
+ * in dev, over the client build in preview) would serve for `sourceUrl`, or
+ * null. They serve it to any method.
  */
-export function createViteStaticFileCheck(
+export function createViteStaticFileResolver(
   options: StaticFileCheckOptions,
-): (sourceUrl: string) => boolean {
+): (sourceUrl: string) => string | null {
   const base = options.base.endsWith("/") ? options.base.slice(0, -1) : options.base;
   const roots = options.roots.map((root) => path.resolve(root));
   const isFile = (file: string): boolean => {
@@ -386,7 +416,7 @@ export function createViteStaticFileCheck(
     try {
       pathname = decodeURIComponent(new URL(sourceUrl, "http://vinext.invalid").pathname);
     } catch {
-      return false;
+      return null;
     }
     if (base && (pathname === base || pathname.startsWith(`${base}/`))) {
       pathname = pathname.slice(base.length) || "/";
@@ -394,12 +424,14 @@ export function createViteStaticFileCheck(
     if (options.rawFs && pathname.startsWith("/@fs/")) {
       const file = pathname.slice("/@fs".length);
       // `/@fs/C:/...` on Windows.
-      return isFile(/^\/[A-Za-z]:/.test(file) ? file.slice(1) : file);
+      const resolved = path.resolve(/^\/[A-Za-z]:/.test(file) ? file.slice(1) : file);
+      return isFile(resolved) ? resolved : null;
     }
-    return roots.some((root) => {
+    for (const root of roots) {
       const file = path.resolve(root, `.${pathname}`);
-      return file.startsWith(`${root}/`) && isFile(file);
-    });
+      if (file.startsWith(`${root}/`) && isFile(file)) return file;
+    }
+    return null;
   };
 }
 
@@ -410,12 +442,14 @@ export function createViteStaticFileCheck(
  * host check and the URL the handlers build read.
  *
  * Like Next.js' router, which answers a static file to GET and HEAD only
- * (router-server.ts), a source `isStaticFile` names is a 405 to any other
- * method: Vite's static middlewares would serve it to any method.
+ * (router-server.ts), a source is a 405 to any other method when a static
+ * middleware serves it the file `resolveStaticFile` names: Vite's serve a
+ * file to any method. Whatever answers first (a proxy, a middleware, a
+ * route) is the source, as for a direct request.
  */
 export function createNodeImageSourceHost(
   handler: ConnectHandler,
-  isStaticFile?: (sourceUrl: string) => boolean,
+  resolveStaticFile?: (sourceUrl: string) => string | null,
 ): NodeImageSourceHost {
   return (req, sourceUrl, method, signal, maximumResponseBody) =>
     new Promise<Response | null>((resolve) => {
@@ -423,14 +457,12 @@ export function createNodeImageSourceHost(
         resolve(null);
         return;
       }
-      if (method !== "GET" && method !== "HEAD" && isStaticFile?.(sourceUrl)) {
-        resolve(new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } }));
-        return;
-      }
       const headers: IncomingHttpHeaders = {};
       if (req.headers.host) headers.host = req.headers.host;
       const mockedReq = new MockedRequest(sourceUrl, method, headers, req.socket);
-      const mockedRes = new MockedResponse(mockedReq, maximumResponseBody, resolve);
+      const staticFile =
+        method !== "GET" && method !== "HEAD" ? (resolveStaticFile?.(sourceUrl) ?? null) : null;
+      const mockedRes = new MockedResponse(mockedReq, maximumResponseBody, resolve, staticFile);
       // Like Next.js, an aborted image request stops whatever is writing the
       // source.
       const onAbort = () => mockedRes.destroy();

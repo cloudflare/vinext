@@ -1,11 +1,12 @@
 import { createReadStream, type ReadStream } from "node:fs";
+import fs from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { serveNodeHostImageOptimization } from "../packages/vinext/src/server/image-source-host.js";
 import {
   createNodeImageSourceHost,
-  createViteStaticFileCheck,
+  createViteStaticFileResolver,
 } from "../packages/vinext/src/server/node-request-mocks.js";
 
 // The mocked request and response the Vite dev and preview hosts dispatch an
@@ -131,34 +132,64 @@ describe("createNodeImageSourceHost", () => {
 
   // Like Next.js' router-server.ts, a static file answers GET and HEAD only,
   // where Vite's static middlewares serve it to any method.
-  it("answers 405 for a static file source with another method, without dispatching it", async () => {
-    const dispatched: string[] = [];
-    const host = createNodeImageSourceHost(
-      (req, res) => {
-        dispatched.push(`${req.method} ${req.url}`);
+  describe("a static file source", () => {
+    const resolveStaticFile = createViteStaticFileResolver({
+      roots: [path.dirname(FILE)],
+      base: "/base/",
+      rawFs: true,
+    });
+    const fetchWith = (handler: Handler, sourceUrl: string, method: string) =>
+      createNodeImageSourceHost(handler, resolveStaticFile)(
+        imageRequest,
+        sourceUrl,
+        method,
+        new AbortController().signal,
+        50_000_000,
+      );
+
+    it("answers 405 to another method when a static middleware serves it", async () => {
+      const sources: ReadStream[] = [];
+      // As sirv's send() serves a file: the head, then the file piped.
+      const staticMiddleware: Handler = (_req, res) => {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        const source = createReadStream(FILE);
+        sources.push(source);
+        source.pipe(res);
+      };
+      for (const sourceUrl of ["/base/heart.png", "/base/heart.png?v=1", `/@fs${FILE}`]) {
+        const response = await fetchWith(staticMiddleware, sourceUrl, "POST");
+        expect(response?.status, sourceUrl).toBe(405);
+        expect(response?.headers.get("allow"), sourceUrl).toBe("GET, HEAD");
+      }
+      expect(sources.map((source) => source.destroyed)).toEqual([true, true, true]);
+
+      const get = await fetchWith(staticMiddleware, "/base/heart.png", "GET");
+      expect(get?.status).toBe(200);
+      const file = await fs.readFile(FILE);
+      expect(Buffer.from(await get!.arrayBuffer()).equals(file)).toBe(true);
+    });
+
+    // A proxy or middleware that answers before the static middleware is the
+    // source, as it is for a direct request.
+    it("keeps what answers before the static middleware, at the same path", async () => {
+      const proxy: Handler = (_req, res) => {
         res.writeHead(200, { "Content-Type": "image/png" });
         res.end(PNG);
-      },
-      createViteStaticFileCheck({
-        roots: [path.dirname(FILE)],
-        base: "/base/",
-        rawFs: true,
-      }),
-    );
-    const fetchWith = (sourceUrl: string, method: string) =>
-      host(imageRequest, sourceUrl, method, new AbortController().signal, 50_000_000);
+      };
+      const response = await fetchWith(proxy, "/base/heart.png", "POST");
+      expect(response?.status).toBe(200);
+      expect(new Uint8Array(await response!.arrayBuffer())).toEqual(new Uint8Array(PNG));
+    });
 
-    for (const sourceUrl of ["/base/heart.png", "/base/heart.png?v=1", `/@fs${FILE}`]) {
-      const response = await fetchWith(sourceUrl, "POST");
-      expect(response?.status, sourceUrl).toBe(405);
-      expect(response?.headers.get("allow"), sourceUrl).toBe("GET, HEAD");
-    }
-    expect(dispatched).toEqual([]);
-
-    expect((await fetchWith("/base/heart.png", "GET"))?.status).toBe(200);
-    // A route is dispatched with its method.
-    expect((await fetchWith("/base/api/image", "POST"))?.status).toBe(200);
-    expect(dispatched).toEqual(["GET /base/heart.png", "POST /base/api/image"]);
+    it("keeps a route that pipes another file for its path", async () => {
+      const route: Handler = (_req, res) => {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        createReadStream(FILE).pipe(res);
+      };
+      const response = await fetchWith(route, "/base/api/image", "POST");
+      expect(response?.status).toBe(200);
+      await response!.arrayBuffer();
+    });
   });
 
   it("destroys a source piped into it once it passes maximumResponseBody", async () => {
