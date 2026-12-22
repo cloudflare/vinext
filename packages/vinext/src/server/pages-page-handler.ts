@@ -505,6 +505,12 @@ type RenderPageOptions = {
   __notFoundSourceHeaders?: Record<string, string | number | boolean | string[]>;
   /** The notFound page renders for a `fallback: false` page's unlisted path. */
   __notFoundFromNoFallback?: boolean;
+  /**
+   * Development: the Cache-Control on the source page's res when it returned
+   * notFound, which `_app.getInitialProps` may have written before
+   * getStaticProps ran.
+   */
+  __notFoundSourceCacheControl?: string | number | boolean | string[];
   /** Internal recursion guard while a top-level on-demand request owns the batch. */
   __skipOnDemandCoalesce?: boolean;
   /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
@@ -1221,17 +1227,20 @@ export function createPagesPageHandler(
             options?.__forcedRoute !== undefined &&
             !reqRes.res.getHeader("Cache-Control")
           ) {
-            // A notFound result: pages-handler.ts fills the source route's
-            // missing terminal policy (the getServerSideProps `revalidate: 0`
+            // A notFound result: pages-handler.ts renders the 404 on the
+            // source page's res, keeping a policy already there (such as one
+            // `_app.getInitialProps` wrote), and otherwise fills the source
+            // route's terminal policy (the getServerSideProps `revalidate: 0`
             // default, or the getStaticProps lifetime) before
-            // `render404(..., false)`, which keeps it, so a response the
-            // error page's hooks end carries it.
+            // `render404(..., false)`. A response the error page's hooks end
+            // carries it.
             const revalidateSeconds = options.__notFoundRevalidateSeconds;
             reqRes.res.setHeader(
               "Cache-Control",
-              revalidateSeconds === undefined
-                ? ISR_NEVER_CACHE_CONTROL
-                : buildMissIsrCacheControl(revalidateSeconds, options.__notFoundExpireSeconds),
+              options.__notFoundSourceCacheControl ||
+                (revalidateSeconds === undefined
+                  ? ISR_NEVER_CACHE_CONTROL
+                  : buildMissIsrCacheControl(revalidateSeconds, options.__notFoundExpireSeconds)),
             );
           }
           pageReqRes = reqRes;
@@ -1527,6 +1536,9 @@ export function createPagesPageHandler(
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
                 __notFoundFromNoFallback: pageDataResult.noFallback === true,
+                __notFoundSourceCacheControl: isDev
+                  ? pageReqRes?.res.getHeader("Cache-Control")
+                  : undefined,
               },
               initialResponseHeaders,
             );
