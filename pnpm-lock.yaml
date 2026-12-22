@@ -2429,6 +2429,8 @@ importers:
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
 
+  tests/fixtures/pages-prod-error-gsp-i18n: {}
+
   tests/fixtures/pages-prod-error-next-data: {}
 
   tests/fixtures/pages-prod-error-not-found-500: {}

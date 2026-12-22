@@ -486,8 +486,9 @@ type RenderPageOptions = {
  *
  * build/index.ts prerenders an auto-exported pages/404 or pages/500, and
  * builds 404.html and 500.html from a static `_error`: one with no custom
- * getInitialProps (`hasCustomGetInitialProps`) and no getServerSideProps,
- * under an `_app` with no custom getInitialProps. Its pages manifest always
+ * getInitialProps (`hasCustomGetInitialProps`) and no getServerSideProps
+ * (`hasNonStaticErrorPage`; getStaticProps keeps it static), under an `_app`
+ * with no custom getInitialProps. Its pages manifest always
  * lists that 404, but lists the 500 only per locale, under i18n
  * (`updatePagesManifestForExportedPage` skips an unused status page).
  * Without i18n, base-server.ts finds no /500 and renders `_error` with the
@@ -505,7 +506,7 @@ function servesPrerenderedPagesStatusDocument(options: {
   if (routePattern === "/404" || routePattern === "/500") return options.autoExport;
   if (routePattern !== "/_error") return false;
   if (renderStatusCode !== 404 && !(renderStatusCode === 500 && options.hasI18n)) return false;
-  if (pageModule.getServerSideProps || pageModule.getStaticProps) return false;
+  if (pageModule.getServerSideProps) return false;
   const page = pageModule.default as
     | { getInitialProps?: unknown; origGetInitialProps?: unknown }
     | null
@@ -1117,9 +1118,12 @@ export function createPagesPageHandler(
           // That error stays on the request for a getStaticProps /500 that
           // returns notFound, so the 404 page rendered for it has it too. A
           // prerendered status document is served as is (base-server.ts
-          // serves a string `Component`), which has none.
+          // serves a string `Component`), which has none. An edge-runtime
+          // page's entry renders its error page without `renderOpts.err`
+          // (build/templates/edge-ssr.ts), so that one has none either.
           err:
             err instanceof Error &&
+            !isEdgeRuntime &&
             !servesPrerenderedPagesStatusDocument({
               routePattern,
               renderStatusCode,

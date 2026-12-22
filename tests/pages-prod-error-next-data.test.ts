@@ -17,6 +17,10 @@ const NOT_FOUND_500_FIXTURE_DIR = path.resolve(
   "fixtures/pages-prod-error-not-found-500",
 );
 const STATIC_FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-prod-error-static");
+const GSP_I18N_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-prod-error-gsp-i18n",
+);
 const STATIC_I18N_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-prod-error-static-i18n",
@@ -224,6 +228,40 @@ describe("Pages production error page __NEXT_DATA__.err with a static _error und
       expect(html).toContain("error page");
       const data = nextData(html);
       expect(data.page).toBe("/_error");
+      expect(data).not.toHaveProperty("err");
+      expect(html).not.toContain("secret detail");
+    },
+  );
+});
+
+// An `_error` with getStaticProps stays static for `next build`: build/index.ts
+// sets `hasNonStaticErrorPage` only for a custom getInitialProps or
+// getServerSideProps, so `useDefaultStatic500` builds the 500 from it, listed
+// per locale under i18n. Probed on Next.js 16.2.7: a getServerSideProps throw
+// answers with the prerendered `_error` document (`gsp: true`) and no `err`.
+describe("Pages production error page __NEXT_DATA__.err with a getStaticProps _error under i18n", () => {
+  let fixture: ProdFixture | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixture = await startProdFixture(GSP_I18N_FIXTURE_DIR, "vinext-pages-prod-error-gsp-i18n-");
+    baseUrl = fixture.baseUrl;
+  }, 120_000);
+
+  afterAll(async () => {
+    await stopProdFixture(fixture);
+  });
+
+  it.each(["/gssp-throw", "/fr/gssp-throw"])(
+    "serves the 500 document without err for %s",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`);
+      const html = await res.text();
+      expect(res.status).toBe(500);
+      expect(html).toContain('<p id="error-page">from getStaticProps</p>');
+      const data = nextData(html);
+      expect(data.page).toBe("/_error");
+      expect(data.gsp).toBe(true);
       expect(data).not.toHaveProperty("err");
       expect(html).not.toContain("secret detail");
     },
