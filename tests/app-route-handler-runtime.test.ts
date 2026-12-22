@@ -727,7 +727,8 @@ describe("app route handler runtime helpers", () => {
       Object.getPrototypeOf(tracked.request) as object,
       "cf",
     );
-    expect(descriptor).toMatchObject({ configurable: true, enumerable: false });
+    // The prototype is shared by every tracked request, so it is frozen.
+    expect(descriptor).toMatchObject({ configurable: false, enumerable: false });
     expect(tracked.didAccessDynamicRequest()).toBe(false);
     expect(descriptor?.get?.call(tracked.request)).toBe(cf);
     expect(tracked.didAccessDynamicRequest()).toBe(true);
@@ -1109,6 +1110,39 @@ describe("app route handler runtime helpers", () => {
     expect(forceStatic.request.url).not.toContain("secret");
     const staticCookies = Object.getOwnPropertyDescriptor(forceStatic.request, "_cookies")?.get?.();
     expect((staticCookies as NextRequest["cookies"]).get("sid")).toBeUndefined();
+  });
+
+  it("keeps the shared intercepting prototype from being redefined", () => {
+    const create = (requestMode: "auto" | "error") =>
+      createTrackedAppRouteRequest(
+        new Request("https://example.com/demo", { headers: { "x-secret": "live" } }),
+        {
+          requestMode,
+          staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+        },
+      );
+    const prototype = Object.getPrototypeOf(create("error").request) as object;
+    const nativeHeaders = Object.getOwnPropertyDescriptor(Request.prototype, "headers");
+    expect(nativeHeaders).toBeDefined();
+    expect(() => Object.defineProperty(prototype, "headers", nativeHeaders!)).toThrow(TypeError);
+    expect(Reflect.deleteProperty(prototype, "headers")).toBe(false);
+
+    // A later request with the same prototype keeps its policy.
+    const later = create("error");
+    expect(Object.getPrototypeOf(later.request)).toBe(prototype);
+    expect(() => later.request.headers).toThrow("dynamic access: request.headers");
+    const auto = create("auto");
+    expect(auto.request.headers.get("x-secret")).toBe("live");
+    expect(auto.didAccessDynamicRequest()).toBe(true);
+
+    // Assigning on the request itself still creates its own property.
+    const assigned = create("auto");
+    const clone = () => assigned.request;
+    assigned.request.clone = clone;
+    expect(Object.getOwnPropertyDescriptor(assigned.request, "clone")).toMatchObject({
+      value: clone,
+      enumerable: true,
+    });
   });
 
   it("reads the request through a transparent Proxy, with the same tracking", () => {

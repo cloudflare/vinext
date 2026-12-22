@@ -239,6 +239,10 @@ function getInterceptingRequestPrototype(base: object): object {
       set,
     });
   }
+  // Every tracked request with this base shares the prototype, so code that
+  // redefined one of its getters would bypass the policy of every later
+  // request. Its setters still let a request get its own property.
+  Object.freeze(prototype);
   interceptedRequestPrototypes.set(base, prototype);
   interceptingPrototypes.add(prototype);
   return prototype;
