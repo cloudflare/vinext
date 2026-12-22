@@ -1133,6 +1133,26 @@ export function projectRequiresRouteCacheabilityProbeManifest(
   );
 }
 
+/**
+ * Whether warm-up discovery against the staged Worker stands in for the local
+ * Cache Components root param check: it runs every route's
+ * generateStaticParams (not TPR's candidate paths alone), and its failures
+ * stop the deploy. Automatic TPR warming logs a discovery failure and deploys
+ * anyway, so it doesn't.
+ */
+export function warmupDiscoveryChecksRootParams(options: {
+  shouldWarmCdnCache: boolean;
+  candidatePathsOnly: boolean;
+  warmCdnCache?: boolean;
+  warmCdnCertify?: boolean;
+}): boolean {
+  return (
+    options.shouldWarmCdnCache &&
+    !options.candidatePathsOnly &&
+    (options.warmCdnCache === true || options.warmCdnCertify === true)
+  );
+}
+
 type CdnWarmDeployOptions = Pick<
   DeployOptions,
   | "preview"
@@ -2699,10 +2719,18 @@ export async function deploy(options: DeployOptions): Promise<void> {
         isConfiguredCdnResponsePolicyHeader(viteConfigMetadata.cacheConfig, name),
       routeRootConfig: prerenderOutputDirs,
     });
-  } else if (!options.skipBuild && !(shouldWarmCdnCache && !candidatePathsOnly)) {
+  } else if (
+    !options.skipBuild &&
+    !warmupDiscoveryChecksRootParams({
+      shouldWarmCdnCache,
+      candidatePathsOnly,
+      warmCdnCache: options.warmCdnCache,
+      warmCdnCertify: options.warmCdnCertify,
+    })
+  ) {
     // Local path discovery above, or warm-up discovery against the staged
-    // Worker below, checks Cache Components root params. Without either,
-    // check them on their own, as `next build` always does.
+    // Worker below when it stands in, checks Cache Components root params.
+    // Otherwise check them on their own, as `next build` always does.
     await validateAppRootParams({
       root: info.root,
       nextConfig,

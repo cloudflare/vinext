@@ -28,6 +28,7 @@ import {
   runCfDeploy,
   runWranglerDeploy,
   validateWranglerEnvName,
+  warmupDiscoveryChecksRootParams,
   withCloudflareEnv,
   withCloudflarePreviewBuild,
   wranglerSupportsVersionAnnotations,
@@ -1835,6 +1836,23 @@ describe("route cacheability probe manifest deployment", () => {
         null,
       ),
     ).toBe(false);
+  });
+});
+
+describe("warmupDiscoveryChecksRootParams", () => {
+  // Only full warm-up discovery whose failures stop the deploy runs the Cache
+  // Components root param check in place of the local one.
+  it.each([
+    [{ shouldWarmCdnCache: true, candidatePathsOnly: false, warmCdnCache: true }, true],
+    [{ shouldWarmCdnCache: true, candidatePathsOnly: false, warmCdnCertify: true }, true],
+    // Automatic TPR warming with full discovery: a discovery failure is logged
+    // and the deploy goes on, so the local check must still run.
+    [{ shouldWarmCdnCache: true, candidatePathsOnly: false }, false],
+    // TPR's candidate-only discovery doesn't run every generator.
+    [{ shouldWarmCdnCache: true, candidatePathsOnly: true, warmCdnCertify: true }, false],
+    [{ shouldWarmCdnCache: false, candidatePathsOnly: false }, false],
+  ])("%o -> %s", (options, expected) => {
+    expect(warmupDiscoveryChecksRootParams(options)).toBe(expected);
   });
 });
 

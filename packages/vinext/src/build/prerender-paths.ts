@@ -18,6 +18,7 @@ import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import {
   normalizeStaticPathname,
   normalizeStaticPathsEntry,
+  patternToNextRoute,
   type StaticPathsEntry,
 } from "../routing/route-pattern.js";
 import {
@@ -27,7 +28,7 @@ import {
   classifyPagesRoute,
   extractExportConstString,
   extractMiddlewareMatcherConfig,
-  hasRuntimeExportedName,
+  mayHaveRuntimeExportedName,
 } from "./report.js";
 import { classifyAppPageRouteStaticEligibility } from "./app-page-static-eligibility.js";
 import {
@@ -886,8 +887,8 @@ function appPageListingKey(routePattern: string, pathname: string): string {
  *
  * Next.js also composes the generateStaticParams of parallel slot segments
  * (collectAppPageSegments), which path discovery doesn't run. A route where a
- * slot may export one isn't checked, as before: its root values may come from
- * the slot.
+ * slot may export one (by name, or through an `export *`) isn't checked, as
+ * before: its root values may come from the slot.
  */
 function hasRootParamsToValidate(route: AppRoute): boolean {
   if (route.pagePath === null || !route.isDynamic || !route.rootParamNames?.length) return false;
@@ -901,7 +902,7 @@ function hasRootParamsToValidate(route: AppRoute): boolean {
       typeof filePath === "string" &&
       // An MDX source's exports can't be read without its parser.
       (filePath.toLowerCase().endsWith(".mdx") ||
-        hasRuntimeExportedName(fs.readFileSync(filePath, "utf8"), "generateStaticParams")),
+        mayHaveRuntimeExportedName(fs.readFileSync(filePath, "utf8"), "generateStaticParams")),
   );
 }
 
@@ -915,6 +916,11 @@ async function collectAppPaths(options: {
   root: string;
   /** Visit only the App pages validateAppRootParams checks. */
   rootParamRoutesOnly?: boolean;
+  /**
+   * Called, instead of failing, for a route whose generateStaticParams needs
+   * the Workers runtime, so the other routes are still visited.
+   */
+  onWorkersRuntimeRoute?: (route: string, message: string) => void;
   secretHeaders: Record<string, string>;
 }): Promise<{
   fallbackRoutePatterns: PrerenderRoutePattern[];
@@ -1157,6 +1163,11 @@ async function collectAppPaths(options: {
         addDiscoveredPath(buildUrlFromParams(route.pattern, params));
       }
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (options.onWorkersRuntimeRoute && needsWorkersRuntime(message)) {
+        options.onWorkersRuntimeRoute(patternToNextRoute(route.pattern), message);
+        continue;
+      }
       throwDiscoveryFailure(route.pattern, error);
     }
   }
@@ -1832,27 +1843,25 @@ export async function validateAppRootParams(options: {
       });
     }
     try {
-      try {
-        await collectAppPaths({
-          appDir,
-          baseUrl: `http://127.0.0.1:${prodServer.port}`,
-          cacheComponents: true,
-          enumerateDynamicPaths: true,
-          pageExtensions: nextConfig.pageExtensions,
-          root,
-          rootParamRoutesOnly: true,
-          secretHeaders,
-        });
-      } catch (error) {
-        // A generator that needs Cloudflare bindings can't run in Node. Such
-        // an app built before; keep building it and say what wasn't checked.
-        // `vinext-cloudflare deploy --warm-cache` checks it in the Worker.
-        const cause = error instanceof Error ? error.cause : undefined;
-        if (!(cause instanceof Error) || !needsWorkersRuntime(cause.message)) throw error;
-        console.warn(
-          `  Warning: skipped the Cache Components root param check. ${(error as Error).message}`,
-        );
-      }
+      await collectAppPaths({
+        appDir,
+        baseUrl: `http://127.0.0.1:${prodServer.port}`,
+        cacheComponents: true,
+        enumerateDynamicPaths: true,
+        pageExtensions: nextConfig.pageExtensions,
+        root,
+        rootParamRoutesOnly: true,
+        secretHeaders,
+        // A generator that needs Cloudflare bindings can't run in Node. Such a
+        // route built before; keep building it, say it wasn't checked, and go
+        // on checking the others. `vinext-cloudflare deploy --warm-cache`
+        // checks it in the Worker.
+        onWorkersRuntimeRoute(route, message) {
+          console.warn(
+            `  Warning: skipped the Cache Components root param check for ${route}: ${message}`,
+          );
+        },
+      });
       const server = prodServer;
       prodServer = null;
       await server.close();

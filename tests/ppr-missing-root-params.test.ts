@@ -97,6 +97,7 @@ it("builds a cacheComponents app that provides its root params without prerender
 // main tree (build/segment-config/app/app-segments.ts collectAppPageSegments),
 // so the slot's `lang` values satisfy the root param. Path discovery doesn't
 // run slot generators, so such a route isn't checked, and builds as before.
+// `/[lang]/star` gets its slot generator through `export * from "./params"`.
 it("builds a cacheComponents app whose root param values come from a parallel slot", async () => {
   const result = await build("app-ppr-root-params-parallel-slot");
   expect(result.ok, result.output.slice(-4000)).toBe(true);
@@ -105,12 +106,28 @@ it("builds a cacheComponents app whose root param values come from a parallel sl
 
 // A generator that reads a Cloudflare binding can't run in the local Node
 // build. The app built before; it still builds, with a warning that the check
-// was skipped (`vinext-cloudflare deploy --warm-cache` runs it in the Worker).
+// was skipped for that route (`vinext-cloudflare deploy --warm-cache` runs it
+// in the Worker).
 it("skips the check with a warning when generateStaticParams needs Cloudflare bindings", async () => {
-  const result = await build("app-ppr-root-params-cloudflare-bindings");
+  const result = await build("app-ppr-root-params-cloudflare-bindings", {
+    filter: (src) => !src.includes(`${path.sep}app${path.sep}docs`),
+  });
   expect(result.ok, result.output.slice(-4000)).toBe(true);
-  expect(result.output).toContain("Warning: skipped the Cache Components root param check.");
+  expect(result.output).toContain(
+    "Warning: skipped the Cache Components root param check for /[lang]:",
+  );
   expect(result.output).toContain("Cloudflare bindings are unavailable during build-time");
+}, 120_000);
+
+// Only the route whose generator needs the Workers runtime is skipped: the
+// check still runs for `/docs/[region]/[slug]`, visited after `/[lang]`, and
+// fails it.
+it("still checks the other routes when one route's generateStaticParams needs Cloudflare bindings", async () => {
+  const result = await build("app-ppr-root-params-cloudflare-bindings");
+  expect(result.ok, result.output.slice(-4000)).toBe(false);
+  expect(result.output).toContain(
+    "Error: A required root parameter (region) was not provided in generateStaticParams for /docs/[region]/[slug], please provide at least one value.",
+  );
 }, 120_000);
 
 // Next.js checks root params only for a route with partial prerendering
