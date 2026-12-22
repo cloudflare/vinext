@@ -2430,10 +2430,12 @@ export async function prerenderApp({
       );
       // Like next build's /_not-found prerender, an error of the not-found
       // page's own render fails the build, not one of a dynamic route the
-      // nonexistent path reached.
+      // nonexistent path reached. The fallback renderer answers that error
+      // with a 500 marked `not-found`.
       if (
+        notFoundRes.status === 500 &&
         notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-        VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR
+          VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR
       ) {
         const error = formatPrerenderRenderError(
           "/_not-found",

@@ -14,6 +14,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { ViteDevServer } from "vite-plus";
 import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "../packages/vinext/src/server/headers.js";
 import {
   buildAppFixture,
   createIsolatedFixture,
@@ -178,13 +179,26 @@ describe("App Router root not-found file without a default export (prerender)", 
   });
 });
 
+// A next.config header can't pose as the not-found page's render error marker:
+// this app's valid 404 is still written.
+const FORGED_RENDER_ERROR_CONFIG = {
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: [{ key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "not-found" }],
+      },
+    ];
+  },
+};
+
 describe("App Router segment file without a default export (prerender)", () => {
   let outDir: string;
   let routes: PrerenderRouteResult[];
   let loggedErrors: string[];
 
   beforeAll(async () => {
-    const rscBundlePath = await buildAppFixture(FIXTURE_DIR);
+    const rscBundlePath = await buildAppFixture(FIXTURE_DIR, FORGED_RENDER_ERROR_CONFIG);
     outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-undefined-default-export-out-"));
     const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
     const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
@@ -196,7 +210,7 @@ describe("App Router segment file without a default export (prerender)", () => {
         rscBundlePath,
         routes: await appRouter(path.join(FIXTURE_DIR, "app")),
         outDir,
-        config: await resolveNextConfig({}),
+        config: await resolveNextConfig(FORGED_RENDER_ERROR_CONFIG),
       });
       routes = result.routes;
       loggedErrors = consoleError.mock.calls.map((args) => args.map(String).join(" "));
@@ -211,6 +225,11 @@ describe("App Router segment file without a default export (prerender)", () => {
 
   it("still prerenders the valid root page", () => {
     expect(routes.find((route) => route.route === "/")).toMatchObject({ status: "rendered" });
+  });
+
+  it("writes the valid 404 page under a config header named like the render error marker", () => {
+    expect(routes.find((route) => route.route === "/404")).toMatchObject({ status: "rendered" });
+    expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(true);
   });
 
   it.each(FAILING_PATHS)(
