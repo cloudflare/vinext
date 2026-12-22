@@ -3033,6 +3033,10 @@ async function createPagesRouterRequestHandler(
           typeof serverEntry.getPagesAppComponent === "function"
             ? serverEntry.getPagesAppComponent()
             : null,
+        loadPagesErrorPageRoute: async () =>
+          typeof serverEntry.getPagesErrorPageRoute === "function"
+            ? serverEntry.getPagesErrorPageRoute()
+            : undefined,
         pathname,
         staticParamsMap: {},
       });
