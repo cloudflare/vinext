@@ -1176,6 +1176,35 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
+  it("accepts an assignment to a getter-only property made writable later, as a plain request does", () => {
+    const nativeHeaders = Object.getOwnPropertyDescriptor(Request.prototype, "headers");
+    expect(nativeHeaders).toBeDefined();
+    expect(nativeHeaders && "set" in nativeHeaders && nativeHeaders.set !== undefined).toBe(false);
+    // Create the shared intercepting prototype while `headers` is getter-only.
+    const tracked = createTrackedAppRouteRequest(new Request("https://example.com/demo"));
+    const plain = new NextRequest("https://example.com/demo");
+    try {
+      Object.defineProperty(Request.prototype, "headers", {
+        configurable: true,
+        enumerable: nativeHeaders?.enumerable,
+        writable: true,
+        value: undefined,
+      });
+      const headers = new Headers({ "x-assigned": "1" });
+      for (const request of [plain, tracked.request]) {
+        expect(Reflect.set(request, "headers", headers)).toBe(true);
+        expect(Object.getOwnPropertyDescriptor(request, "headers")).toEqual({
+          value: headers,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    } finally {
+      Object.defineProperty(Request.prototype, "headers", nativeHeaders!);
+    }
+  });
+
   it("reads the request through a transparent Proxy, with the same tracking", () => {
     const plain = new NextRequest("https://example.com/demo?x=1", {
       headers: { cookie: "sid=1" },

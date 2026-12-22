@@ -210,21 +210,6 @@ function getInterceptingRequestPrototype(base: object): object {
   for (const key of INTERCEPTED_REQUEST_KEYS) {
     const descriptor = getResolvedPropertyDescriptor(base, key);
     if (descriptor === undefined && key !== "cf") continue;
-    // Keep native assignment: a method assigned on the request becomes its
-    // own enumerable data property, and a getter-only property stays so.
-    let set: ((this: object, value: unknown) => void) | undefined;
-    if (
-      descriptor === undefined ||
-      (descriptor.get === undefined && descriptor.set === undefined)
-    ) {
-      set = function (value) {
-        Reflect.set(base, key, value, this);
-      };
-    } else if (descriptor.set !== undefined) {
-      set = function (value) {
-        descriptor.set?.call(this, value);
-      };
-    }
     Object.defineProperty(prototype, key, {
       configurable: true,
       enumerable: descriptor?.enumerable ?? false,
@@ -236,7 +221,16 @@ function getInterceptingRequestPrototype(base: object): object {
         const intercept = requestReadInterceptors.get(this);
         return intercept ? intercept(key, readOriginal) : readOriginal();
       },
-      set,
+      // Every accessor has a setter, even where `base` has none today: the
+      // prototype is frozen, and a Proxy whose target has a non-configurable
+      // accessor without a setter must not report a set as successful, so
+      // `base` redefining a getter-only property as writable later would
+      // make the trap below throw. Assignments reach the trap, not this.
+      set(this: object, value: unknown): void {
+        if (!Reflect.set(base, key, value, this)) {
+          throw new TypeError(`Cannot assign to read only property '${String(key)}'`);
+        }
+      },
     });
   }
   // Every tracked request with this base shares the prototype, so code that
@@ -247,8 +241,7 @@ function getInterceptingRequestPrototype(base: object): object {
   // go to `base` as they would on a plain request: a method assigned on the
   // request becomes its own data property, a getter-only property rejects it,
   // and a non-extensible request rejects a new property. Strict assignment
-  // then throws, and `Reflect.set` returns false. Reads are not trapped. The
-  // setters above only keep the prototype's descriptors consistent with this.
+  // then throws, and `Reflect.set` returns false. Reads are not trapped.
   const settingPrototype = new Proxy(prototype, {
     set(_target, key, value, receiver) {
       return Reflect.set(base, key, value, receiver);
