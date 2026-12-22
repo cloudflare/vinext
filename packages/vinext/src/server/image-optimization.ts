@@ -872,9 +872,11 @@ export function sniffImageContentType(
 /**
  * Label a source that arrives without an image Content-Type by its first
  * bytes, as Next.js types every source. Workers static assets have no type for
- * some formats Next.js serves, such as ICNS.
+ * some formats Next.js serves, such as ICNS. Returns null when the source
+ * fails while its first bytes are read: like any source that fails while it
+ * is read, it is an invalid upstream response.
  */
-async function withSniffedImageContentType(source: Response): Promise<Response> {
+async function withSniffedImageContentType(source: Response): Promise<Response | null> {
   if (
     !source.ok ||
     !source.body ||
@@ -887,12 +889,17 @@ async function withSniffedImageContentType(source: Response): Promise<Response> 
   const head: Uint8Array[] = [];
   const signature = new Uint8Array(IMAGE_SIGNATURE_LENGTH);
   let length = 0;
-  while (length < IMAGE_SIGNATURE_LENGTH) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    head.push(value);
-    signature.set(value.subarray(0, IMAGE_SIGNATURE_LENGTH - length), length);
-    length += Math.min(value.byteLength, IMAGE_SIGNATURE_LENGTH - length);
+  try {
+    while (length < IMAGE_SIGNATURE_LENGTH) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      head.push(value);
+      signature.set(value.subarray(0, IMAGE_SIGNATURE_LENGTH - length), length);
+      length += Math.min(value.byteLength, IMAGE_SIGNATURE_LENGTH - length);
+    }
+  } catch (error) {
+    console.error("[vinext] Image source response failed:", error);
+    return null;
   }
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -1231,6 +1238,7 @@ async function optimizeImageRequest(
     replayImageSource(bufferedSource) ?? handlers.fetchAsset(imageUrl, request);
   const isBuildAsset = isImageBuildAsset(fetchedSource);
   const source = await withSniffedImageContentType(fetchedSource);
+  if (source === null) return upstreamImageSourceFailedResponse();
   if (!source.ok || !source.body) {
     return invalidImageSourceResponse();
   }
@@ -1307,6 +1315,7 @@ async function optimizeImageRequest(
         if (!sourceBody) {
           reader.cancel();
           const refetched = await withSniffedImageContentType(await refetchSource());
+          if (refetched === null) return upstreamImageSourceFailedResponse();
           if (!refetched.ok || !refetched.body) return invalidImageSourceResponse();
           // The refetched response is served with its own headers, so it is
           // checked like the first, as the fallback's refetch is.
@@ -1387,6 +1396,7 @@ async function optimizeImageRequest(
     console.error("[vinext] Image fallback error, refetching source image:", e);
     reader?.cancel();
     const refetchedSource = await withSniffedImageContentType(await refetchSource());
+    if (refetchedSource === null) return upstreamImageSourceFailedResponse();
     if (!refetchedSource.ok || !refetchedSource.body) {
       return invalidImageSourceResponse();
     }

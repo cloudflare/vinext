@@ -86,6 +86,24 @@ function chunkedSource(bytes: Uint8Array, chunkSize: number) {
   return source;
 }
 
+/**
+ * A `text/html` source that fails with `reason` after 6 bytes: fewer than the
+ * 12 signature bytes, so it fails while its type is sniffed.
+ */
+function failingSignatureSource(reason: unknown): Response {
+  let sent = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent) return controller.error(reason);
+      sent = true;
+      controller.enqueue(new TextEncoder().encode("<!doct"));
+    },
+  });
+  return new Response(body, { headers: { "Content-Type": "text/html" } });
+}
+
+const UPSTREAM_INVALID_MESSAGE = '"url" parameter is valid but upstream response is invalid';
+
 // A GIF frame whose image data runs to about 2 MiB, past what detection holds.
 const LARGE_GIF_FRAME = [
   0x2c,
@@ -559,6 +577,29 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
+  it("answers 500 when the source fetched again fails inside its signature bytes", async () => {
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(bytes, 64).body, {
+              headers: { "Content-Type": "image/jpeg" },
+            })
+          : failingSignatureSource(new Error("source failed"));
+      },
+      transformImage: async (body) => {
+        const reader = body.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw new Error("transform failed after reading a chunk");
+      },
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(500);
+    expect(await response.text()).toBe(UPSTREAM_INVALID_MESSAGE);
+  });
+
   it("cancels the source detection read before fetching it again", async () => {
     const { fetched, fetchAsset } = source(null);
     const response = await handleImageOptimization(imageRequest, {
@@ -802,6 +843,25 @@ describe("handleImageOptimization animation detection memory", () => {
     expect(fetches).toBe(2);
     expect(response.status).toBe(400);
     expect(await response.text()).toBe("The requested resource isn't a valid image.");
+  });
+
+  it("answers 500 when a source fetched again fails inside its signature bytes", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(animatedGif, 65_536).body, {
+              headers: { "Content-Type": "image/gif" },
+            })
+          : failingSignatureSource(new Error("source failed"));
+      },
+      transformImage: async () => new Response("transformed"),
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(500);
+    expect(await response.text()).toBe(UPSTREAM_INVALID_MESSAGE);
   });
 });
 
@@ -1048,6 +1108,18 @@ describe("handleImageOptimization source without an image Content-Type", () => {
       expect(await response.text(), String(reason)).toBe(
         '"url" parameter is valid but upstream response is invalid',
       );
+    }
+  });
+
+  // A source that fails while its first 12 bytes are sniffed is an invalid
+  // upstream response too, not a rejection of handleImageOptimization.
+  it("answers 500 when a refused source fails inside its signature bytes", async () => {
+    for (const reason of [new Error("source failed"), undefined]) {
+      const response = await handleImageOptimization(imageRequest("/page"), {
+        fetchAsset: async () => failingSignatureSource(reason),
+      });
+      expect(response.status, String(reason)).toBe(500);
+      expect(await response.text(), String(reason)).toBe(UPSTREAM_INVALID_MESSAGE);
     }
   });
 
