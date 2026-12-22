@@ -2,7 +2,11 @@ import {
   ensureRenderDynamicLatch,
   type UnifiedRequestContext,
 } from "vinext/shims/unified-request-context";
-import type { AfterTaskRunner } from "./after-task-runner.js";
+import {
+  DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
+  executeAfterWithin,
+  type AfterTaskRunner,
+} from "./after-task-runner.js";
 import { markFullyBufferedBody } from "./fully-buffered-response.js";
 import { VINEXT_PRERENDER_AFTER_ERROR_HEADER } from "./headers.js";
 
@@ -35,12 +39,18 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * has its `after()` work dropped when its status is 400 or more, other than
  * 404: Next.js' exportAppRoute leaves such a route dynamic before it reads the
  * body or waits for that work. A page waits for it whatever its status.
+ *
+ * The wait is bounded by next.config `staticPageGenerationTimeout`, in
+ * seconds: work still running then fails the route with Next.js' message for
+ * `page`, instead of hanging the build.
  */
 export async function finishBuildPrerenderResponse(
   response: Response,
   runner: AfterTaskRunner,
   ctx: UnifiedRequestContext,
   isRouteHandler: boolean,
+  page: string,
+  timeoutSeconds: number = DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
 ): Promise<Response> {
   if (
     ensureRenderDynamicLatch(ctx).dynamic ||
@@ -62,7 +72,7 @@ export async function finishBuildPrerenderResponse(
   const body = response.body ? await response.arrayBuffer() : null;
   let taskError: { error: unknown } | null = null;
   try {
-    await runner.executeAfter();
+    await executeAfterWithin(runner, timeoutSeconds, page);
   } catch (error) {
     taskError = { error };
   }

@@ -3124,6 +3124,7 @@ describe("detectNextIntlConfig", () => {
       enablePrerenderSourceMaps: true,
       appShells: false,
       expireTime: 31_536_000,
+      staticPageGenerationTimeout: 60,
       reactMaxHeadersLength: 6000,
       buildId: "test-build-id",
       deploymentId: undefined,

@@ -34,6 +34,7 @@ const NOT_FOUND_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found",
 );
+const TIMEOUT_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-build-timeout");
 const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found-redirect",
@@ -238,5 +239,44 @@ describe("after() errors in a redirecting 404 page at build time fail the build"
       );
     }
     expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
+  });
+});
+
+// Next.js' export worker bounds a page's export, executeAfter() included, by
+// staticPageGenerationTimeout (export/worker.ts), so after() work that never
+// settles fails the route instead of hanging the build.
+describe("after() work that never settles at build time fails the route", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-timeout-"));
+    result = await prerenderFixture(TIMEOUT_FIXTURE, outDir, { staticPageGenerationTimeout: 1 });
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails a static page as fatal once staticPageGenerationTimeout runs out", () => {
+    expect(result.routes.find((r) => r.route === "/page-hangs-in-after")).toEqual({
+      route: "/page-hangs-in-after",
+      status: "error",
+      error: "Failed to build /page-hangs-in-after because it took more than 1 seconds.",
+      fatal: true,
+    });
+  });
+
+  it("fails a page whose generateStaticParams' after() work never settles as fatal", () => {
+    const entry = result.routes.find((r) => r.route === "/params-hang-in-after/:slug");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
+    if (entry?.status === "error") {
+      expect(entry.error).toContain(
+        "Failed to build /params-hang-in-after/:slug because it took more than 1 seconds.",
+      );
+    }
   });
 });

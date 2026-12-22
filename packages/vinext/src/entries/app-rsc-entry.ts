@@ -208,6 +208,8 @@ type AppRouterConfig = {
   crossOrigin?: "anonymous" | "use-credentials";
   /** Route-level expire fallback in seconds for ISR entries with numeric revalidate. */
   expireTime?: number;
+  /** next.config `staticPageGenerationTimeout`: bounds a build prerender's after() work. */
+  staticPageGenerationTimeout?: number;
   /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. `0` disables emission. Defaults to 6000.
@@ -2368,6 +2370,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   setNavigationContext,
   skipProxyUrlNormalize: ${JSON.stringify(config?.skipProxyUrlNormalize ?? false)},
   skipTrailingSlashRedirect: ${JSON.stringify(config?.skipTrailingSlashRedirect ?? false)},
+  staticPageGenerationTimeout: ${JSON.stringify(config?.staticPageGenerationTimeout ?? 60)},
   staticParamsMap: generateStaticParamsMap,
   trailingSlash: __trailingSlash,
   validateDevRequestOrigin: __validateDevRequestOrigin,

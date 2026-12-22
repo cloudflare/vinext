@@ -6655,6 +6655,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize,
                 skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect,
                 expireTime: nextConfig?.expireTime,
+                staticPageGenerationTimeout: nextConfig?.staticPageGenerationTimeout,
                 reactMaxHeadersLength: nextConfig?.reactMaxHeadersLength,
                 cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize,
                 inlineCss: nextConfig?.inlineCss,

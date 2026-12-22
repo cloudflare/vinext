@@ -51,17 +51,50 @@ export function installAfterTaskRunner(ctx: UnifiedRequestContext): AfterTaskRun
   };
 }
 
+/** Next.js' default `staticPageGenerationTimeout`, in seconds. */
+export const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
+
+/**
+ * Like `runner.executeAfter()`, but gives up after `timeoutSeconds`, as
+ * Next.js' export worker bounds a page's export, `executeAfter()` included, by
+ * `staticPageGenerationTimeout` (export/worker.ts). It then drops the
+ * remaining callbacks and rejects with Next.js' message for `page`, so work
+ * that never settles can't hang the build.
+ */
+export async function executeAfterWithin(
+  runner: AfterTaskRunner,
+  timeoutSeconds: number,
+  page: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      runner.cancel();
+      reject(
+        new Error(`Failed to build ${page} because it took more than ${timeoutSeconds} seconds.`),
+      );
+    }, timeoutSeconds * 1000);
+  });
+  try {
+    await Promise.race([runner.executeAfter(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Runs `fn` in a child of the current request context with `after()` work of
  * its own, as Next.js runs generateStaticParams at build
  * (build/static-paths/app.ts): the work finishes before `fn`'s result is used,
  * a failed task rejects, and when `fn` throws its callbacks never run, also
  * those its `after()` promises register later. `mutate` sets the child's other
- * state. Outside a request context, `fn` just runs.
+ * state. Outside a request context, `fn` just runs. With `timeout`, the work
+ * is bounded as {@link executeAfterWithin} says.
  */
 export async function runWithOwnAfterWork<T>(
   mutate: (ctx: UnifiedRequestContext) => void,
   fn: () => Promise<T>,
+  timeout?: { seconds: number; page: string },
 ): Promise<T> {
   let runner: AfterTaskRunner | undefined;
   const result = await runWithUnifiedStateMutation(
@@ -86,6 +119,10 @@ export async function runWithOwnAfterWork<T>(
       }
     },
   );
-  await runner?.executeAfter();
+  if (runner) {
+    await (timeout
+      ? executeAfterWithin(runner, timeout.seconds, timeout.page)
+      : runner.executeAfter());
+  }
   return result;
 }

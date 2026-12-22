@@ -920,6 +920,11 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   skipProxyUrlNormalize?: boolean;
   /** next.config `skipTrailingSlashRedirect`: serve both slash forms without a 308. */
   skipTrailingSlashRedirect?: boolean;
+  /**
+   * next.config `staticPageGenerationTimeout`, in seconds: how long a build
+   * prerender waits for its after() work. Defaults to 60.
+   */
+  staticPageGenerationTimeout?: number;
   staticParamsMap: StaticParamsMap;
   trailingSlash: boolean;
   validateDevRequestOrigin?: (request: Request) => Response | null;
@@ -1370,6 +1375,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       loadPagesRoutes: options.loadPrerenderPagesRoutes,
       pathname,
       rootParamNamesByPattern: options.rootParamNamesByPattern,
+      staticPageGenerationTimeout: options.staticPageGenerationTimeout,
       staticParamsMap: options.staticParamsMap,
     });
     if (prerenderEndpointResponse) return prerenderEndpointResponse;
@@ -4035,6 +4041,8 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
         buildPrerenderAfterTasks,
         requestContext,
         rawRequest.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER) === "1",
+        new URL(request.url).pathname,
+        options.staticPageGenerationTimeout,
       );
     }
     // A forwarded action's streamed redirect is read back through this wrapper.
