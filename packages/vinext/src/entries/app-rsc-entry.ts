@@ -27,7 +27,11 @@ import type {
 } from "../config/next-config.js";
 import type { ImageConfig } from "../server/image-optimization.js";
 import { appRouteHasMainTreeLoadingBoundary, type AppRoute } from "../routing/app-router.js";
-import { collectNestedParallelSlotFiles } from "../routing/app-route-graph.js";
+import {
+  collectNestedParallelSlotFiles,
+  type NestedParallelSlot,
+} from "../routing/app-route-graph.js";
+import type { AppPageNavigationParamNestedSlot } from "../server/app-page-navigation-params.js";
 import { routePatternParts } from "../routing/route-pattern.js";
 import { generateDevOriginCheckCode } from "../server/dev-origin-check.js";
 import { safeJsonStringify } from "../server/html.js";
@@ -431,6 +435,21 @@ function layoutTreeForcesDynamic(route: AppRoute, forcesDynamic: ForcesDynamic):
   ].some(forcesDynamic);
 }
 
+/**
+ * What resolveAppPageNavigationParams reads of a slot's nested slots: each
+ * page's pattern and the URL below its owner, recursively. The request stage
+ * never loads their modules.
+ */
+function nestedSlotParamMetadata(
+  nestedSlots: readonly NestedParallelSlot[] | undefined,
+): AppPageNavigationParamNestedSlot[] {
+  return (nestedSlots ?? []).map((nestedSlot) => ({
+    patternParts: nestedSlot.patternParts,
+    ownerUrlParts: nestedSlot.ownerUrlParts,
+    nestedSlots: nestedSlotParamMetadata(nestedSlot.nestedSlots),
+  }));
+}
+
 function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
   const readSource = createSegmentSourceReader();
   const forcesDynamic = createForcesDynamicReader(readSource);
@@ -478,6 +497,8 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
           __loadDefault: slot.defaultPath ? true : null,
           slotPatternParts: slot.slotPatternParts ?? null,
           slotParamNames: slot.slotParamNames ?? null,
+          // And the pattern params of the pages its nested slots match.
+          nestedSlots: nestedSlotParamMetadata(slot.nestedSlots),
           intercepts: slot.interceptingRoutes.map((intercept) => ({
             forceDynamic: interceptForcesDynamic(route, intercept, slot, forcesDynamic),
             wholeRouteForceDynamic: interceptForcesDynamic(
@@ -494,6 +515,13 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
             interceptLayouts: [],
             interceptLayoutSegments: intercept.layoutSegments ?? [],
             interceptBranchSegments: intercept.branchSegments ?? [],
+            // The intercepting route's own slots, for their pattern params.
+            interceptBranchSlots: intercept.branchSlots
+              ? {
+                  pageSlots: intercept.branchSlots.pageSlots,
+                  nestedSlots: nestedSlotParamMetadata(intercept.branchSlots.nestedSlots),
+                }
+              : null,
             interceptLoadings: [],
             interceptLoadingTreePositions: intercept.loadingTreePositions ?? [],
             interceptNotFounds: [],
