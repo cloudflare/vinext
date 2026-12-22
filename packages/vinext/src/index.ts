@@ -2380,9 +2380,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // auxiliary Workers are also server environments but must keep their own entries.
     if (hasAppDir) return environment.name === "rsc";
     // The Pages Router's Cloudflare entry Worker is `ssr` when the Cloudflare
-    // plugin builds a Worker under that name (`viteEnvironment: { name: "ssr" }`).
-    // Otherwise the entry Worker can't be told from auxiliary ones, so every
-    // server environment keeps the stages.
+    // plugin builds a Worker under that name (plugin v2's default, or
+    // `viteEnvironment: { name: "ssr" }`). The plugin exposes nothing else that
+    // tells its entry Worker from auxiliary ones, so the name is the contract,
+    // as `rsc` is for the App Router: an auxiliary Worker must not use it.
+    // Without an `ssr` Worker, every server environment keeps the stages.
     if (!hasCloudflarePlugin || environment.name === "ssr") return true;
     return !isCloudflareWorkerEnvironment(environment.getTopLevelConfig().environments.ssr);
   };
