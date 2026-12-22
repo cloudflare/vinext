@@ -421,6 +421,11 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   // Workers Cache revalidates through the edge purge API, whose rate limit is
   // shared with production, so deployed E2Es never call it.
   test.skip(backend === "workers-cache", "Workers Cache revalidation purges the edge");
+  // For the same reason the PR's Response Store service runs with
+  // WORKERS_RESPONSE_STORE_E2E_EDGE_PURGE_MODE=disabled, so its edge keeps
+  // serving the stored value until its max-age ends, and a revalidated tag can't
+  // be seen. The Response Store adapter test covers its stale-while-revalidate.
+  test.skip(backend === "response-store", "Response Store revalidation invalidates the edge");
   if (!baseURL) throw new Error("deployed test requires a base URL");
   test.setTimeout(270_000);
 
