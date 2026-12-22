@@ -3552,6 +3552,8 @@ describe("app page dispatch", () => {
       pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
       errorMessage?: (render: number) => string;
       onRender?: (render: number) => void;
+      /** Extra values a render reports to onError, after its own error. */
+      extraErrors?: (render: number) => unknown[];
     }) {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3578,6 +3580,9 @@ describe("app page dispatch", () => {
             const error = new Error(options.errorMessage?.(renders) ?? `render ${renders} failed`);
             renderedErrors.push(error);
             renderOptions?.onError?.(error, undefined, undefined);
+          }
+          for (const extra of options.extraErrors?.(renders) ?? []) {
+            renderOptions?.onError?.(extra, undefined, undefined);
           }
           return createStream(["flight"]);
         },
@@ -3654,6 +3659,29 @@ describe("app page dispatch", () => {
 
       expect(result.renders).toBe(1);
       expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("prints a discarded attempt's large-document warning", async () => {
+      const largeShellWarning = new Error("This rendered a large document (>512 kB).");
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [largeShellWarning] : []),
+        failingRenders: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([largeShellWarning]);
+    });
+
+    it("renders a page again when its first render throws a malformed navigation signal", async () => {
+      const result = await prerender({
+        extraErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+        failingRenders: () => false,
+      });
+
+      expect(result.renders).toBe(2);
     });
 
     it("prints a PPR fallback shell warm-up's large-document warning", async () => {

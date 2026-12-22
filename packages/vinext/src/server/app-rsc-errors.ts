@@ -1,5 +1,8 @@
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
-import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import {
+  isNavigationSignalError,
+  isValidNavigationSignalError,
+} from "../utils/navigation-signal.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
 import {
@@ -247,6 +250,11 @@ export function createRscOnErrorHandler(
     const wellKnownDigest =
       getDigestForWellKnownError(error) ?? getDigestForWellKnownError(reportableError);
     if (wellKnownDigest !== undefined) {
+      // A malformed navigation digest still fails the render, as the RSC
+      // error tracker classifies it.
+      if (isRscRender && isNavigationSignalError(error) && !isValidNavigationSignalError(error)) {
+        notePrerenderAttemptRenderError();
+      }
       return wellKnownDigest;
     }
     // React's large-document diagnostic is a warning, not a render failure.

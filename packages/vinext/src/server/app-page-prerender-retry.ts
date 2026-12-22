@@ -1,6 +1,7 @@
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
+import { isReactLargeShellError } from "./react-large-shell-error.js";
 import {
   runWithPrerenderAttemptErrors,
   type PrerenderAttemptErrors,
@@ -98,7 +99,11 @@ export async function renderAppPagePrerenderWithRetry(
   const printsDiscardedErrors = isBuildDebugLoggingEnabled();
   for (const entry of attempt.deferredLogs) {
     entry.release?.();
-    if (printsDiscardedErrors) {
+    // Like Next.js's prospective render, React's large-document warning is
+    // printed in any build.
+    if (isReactLargeShellError(entry.error)) {
+      console.error(entry.error);
+    } else if (printsDiscardedErrors) {
       printDebugThrownValueForProspectiveRender(entry.error, options.routePattern);
     }
   }
