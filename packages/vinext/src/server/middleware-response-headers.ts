@@ -177,7 +177,9 @@ export function withExternalRewriteResponseHeaders(
   // The proxied body owns its framing.
   staged.delete("content-length");
   for (const name of new Set(upstream.headers.keys())) {
-    if (name !== "set-cookie") staged.set(name, upstream.headers.get(name) ?? "");
+    // vinext's prerender render error marker, which an upstream can't forge.
+    if (name === "set-cookie" || name === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
+    staged.set(name, upstream.headers.get(name) ?? "");
   }
   const upstreamCookies = upstream.headers.getSetCookie();
   if (upstreamCookies.length > 0) {
