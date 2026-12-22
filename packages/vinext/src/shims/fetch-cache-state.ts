@@ -58,7 +58,9 @@ export type FetchCacheState = {
    * In-flight foreground refreshes of stale fetch entries, by cache key, like
    * Next.js's `workStore.pendingRevalidates`: concurrent reads of the same
    * stale entry in one request share one origin request and one cache write.
-   * Each request has its own: work with no request scope gets a throwaway one.
+   * Each request has its own (a Pages API route gets one from
+   * `runWithRequestFetchCacheState()`); work outside any request gets a
+   * throwaway one.
    */
   pendingForegroundFetchRefreshes: Map<string, Promise<BufferedFetchResponse>>;
   currentFetchDedupeEntries: Map<string, FetchDedupeEntry[]>;
@@ -109,10 +111,20 @@ export function getFetchCacheState(): FetchCacheState {
   const store = fetchCacheAls.getStore();
   if (store) return store;
   if (fallbackFetchCacheState.isFetchDedupeActive) return fallbackFetchCacheState;
-  // No request store (a Pages API route, middleware, or work outside any
-  // request): hand out a throwaway state so fetch URLs, tags and revalidate
+  // No request store (middleware, or work outside any request): hand out a throwaway state so fetch URLs, tags and revalidate
   // made here never accumulate in, or govern, the whole process.
   return createFetchCacheState();
+}
+
+/**
+ * Run a request that has no request-scoped fetch cache state of its own (a
+ * Pages API route) with one, so concurrent reads of the same stale fetch entry
+ * in it share one foreground refresh. Work already inside a request scope
+ * keeps it.
+ */
+export function runWithRequestFetchCacheState<T>(fn: () => T): T {
+  if (isInsideUnifiedScope() || fetchCacheAls.getStore()) return fn();
+  return fetchCacheAls.run(createFetchCacheState(), fn);
 }
 
 /**

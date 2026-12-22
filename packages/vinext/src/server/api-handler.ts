@@ -33,6 +33,7 @@ import {
 import { resolveRequestProtocol, resolveRequestHost } from "./proxy-trust.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
 import { NextRequest } from "vinext/shims/server";
+import { runWithRequestFetchCacheState } from "vinext/shims/fetch-cache-state";
 import { signalFromNodeResponse } from "./node-response-signal.js";
 import { isFetchForbiddenMethod } from "./fetch-forbidden-method.js";
 import {
@@ -481,8 +482,8 @@ export async function handleApiRoute(
             }
           : undefined,
       );
-      const handlerResponse = await tracePagesApiHandler(route.pattern, () =>
-        apiModule.default(nextRequest),
+      const handlerResponse = await runWithRequestFetchCacheState(() =>
+        tracePagesApiHandler(route.pattern, () => apiModule.default(nextRequest)),
       );
       if (!(handlerResponse instanceof Response)) {
         throw new Error("Edge API route did not return a Response");
@@ -540,8 +541,11 @@ export async function handleApiRoute(
       true,
     );
 
-    // Call the handler
-    await tracePagesApiHandler(route.pattern, () => handler(apiReq, apiRes));
+    // Call the handler, with request-scoped fetch cache state as in
+    // production (pages-api-route.ts).
+    await runWithRequestFetchCacheState(() =>
+      tracePagesApiHandler(route.pattern, () => handler(apiReq, apiRes)),
+    );
     return true;
   } catch (e) {
     if (e instanceof PagesBodyParseError) {

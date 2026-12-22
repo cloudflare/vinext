@@ -89,6 +89,7 @@ const { registerFrameworkTracingIntegration } =
   await import("../packages/vinext/src/server/tracer.js");
 const { _peekRequestScopedCacheLife } =
   await import("../packages/vinext/src/shims/cache-request-state.js");
+const { handlePagesApiRoute } = await import("../packages/vinext/src/server/pages-api-route.js");
 
 describe("fetch cache shim", () => {
   let cleanup: (() => void) | null = null;
@@ -1807,6 +1808,58 @@ describe("fetch cache shim", () => {
 
     expect((await reads).sort((a, b) => a - b)).toEqual([2, 3]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("shares one foreground refresh among concurrent stale reads in a Pages API route", async () => {
+    const url = "https://api.example.com/foreground-pages-api";
+    await fetch(url, { next: { revalidate: 1 } });
+    expireAllFetchEntries();
+    cleanup?.();
+    cleanup = null;
+    let releaseUpstream!: () => void;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = resolve;
+    });
+    fetchMock.mockImplementation(async (input, init) => {
+      await upstreamGate;
+      return defaultFetchMockImplementation(input, init);
+    });
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
+
+    const response = handlePagesApiRoute({
+      match: {
+        params: {},
+        route: {
+          pattern: "/api/stale",
+          module: {
+            default: async (_req, res) => {
+              const counts = await Promise.all(
+                Array.from({ length: 3 }, async () => {
+                  const fetched = await fetch(url, { next: { revalidate: 1 } });
+                  return ((await fetched.json()) as { count: number }).count;
+                }),
+              );
+              res.json(counts);
+            },
+          },
+        },
+      },
+      request: new Request("https://example.com/api/stale"),
+      url: "/api/stale",
+    });
+    // Every read has seen the stale entry before the origin answers.
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
+    await Promise.all(get.mock.results.map((result) => result.value));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    releaseUpstream();
+
+    expect(await (await response).json()).toEqual([2, 2, 2]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(set).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(set).toHaveBeenCalledTimes(1);
   });
 
   it("gives readers that joined a foreground refresh its response while its cache write is still running", async () => {
