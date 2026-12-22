@@ -107,13 +107,17 @@ export function appPageInterceptRouteName(
 /**
  * The route Next.js names an interception's work store, and so its errors:
  * its page's path as normalizeAppPath gives it, without groups and slots,
- * with the interception marker (`/feed/(.)photos/[id]`).
+ * with the interception marker (`/feed/(.)photos/[id]`), and with escaped
+ * underscores restored as in {@link appPageInterceptRouteName}.
  */
 export function appPageInterceptRoutePattern(
   config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
 ): string {
   return filesystemRoutePattern(
-    config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
+    config.routeSegments
+      .filter((segment) => !isInvisibleSegment(segment))
+      .join("/")
+      .replace(/%5F/g, "_"),
   );
 }
 

@@ -4494,6 +4494,48 @@ describe("app page dispatch", () => {
     expect(renderCacheScopeRoute).toBe("/feed/(.)photos/[id]");
   });
 
+  it("restores escaped underscores in the intercepting route cache-scope errors name", async () => {
+    // app/%5Ffeed/@modal/(.)photos/[id%41]/page.tsx: Next.js's
+    // normalizeAppPageEntryPathname restores only the escaped underscore.
+    let renderCacheScopeRoute: string | undefined;
+    const { options } = createDispatchOptions({
+      async buildPageElement(route) {
+        renderCacheScopeRoute = getCacheScopeRoute();
+        return route.pattern;
+      },
+      cleanPathname: "/photos/123",
+      findIntercept: () => ({
+        interceptBranchSegments: ["(.)photos", "[id%41]"],
+        matchedParams: { "id%41": "123" },
+        page: { default: "modal-page" },
+        slotKey: "modal@app/%5Ffeed/@modal",
+        sourceRouteIndex: 1,
+      }),
+      getSourceRoute: (sourceRouteIndex) =>
+        sourceRouteIndex === 1
+          ? createRoute({ params: [], pattern: "/_feed", routeSegments: ["%5Ffeed"] })
+          : undefined,
+      isRscRequest: true,
+      renderToReadableStream(element) {
+        return createStream([typeof element === "string" ? element : "unexpected-element"]);
+      },
+      route: createRoute({
+        isDynamic: true,
+        params: ["id"],
+        pattern: "/photos/[id]",
+        routeSegments: ["photos", "[id]"],
+      }),
+    });
+
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/photos/:id" }),
+      () => dispatchAppPage(options),
+    );
+
+    await expect(response.text()).resolves.toBe("/_feed");
+    expect(renderCacheScopeRoute).toBe("/_feed/(.)photos/[id%41]");
+  });
+
   it("names the intercepting route in cache-scope errors of an interception of the matched route and its regeneration", async () => {
     // app/shots/[id] beside app/shots/@modal/(.)[id], from /shots/1 to /shots/2:
     // Next.js renders the interception as its own page, /shots/(.)[id].
