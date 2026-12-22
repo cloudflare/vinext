@@ -335,6 +335,7 @@ describe("Pages ISR request query context in production", () => {
     });
     const html = await res.text();
     expect(res.status).toBe(500);
+    expect(res.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
     expect(html).toContain("Shared ISR 500");
     expect(html).not.toContain("Pages ISR query context fixture error");
     const data = nextData(html);

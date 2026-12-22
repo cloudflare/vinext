@@ -16,6 +16,7 @@ const NOT_FOUND_500_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-prod-error-not-found-500",
 );
+const STATIC_FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-prod-error-static");
 const STATIC_I18N_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-prod-error-static-i18n",
@@ -160,6 +161,37 @@ describe("Pages production error page __NEXT_DATA__.err through a notFound /500"
     const data = nextData(await res.text());
     expect(data.page).toBe("/_error");
     expect(data).not.toHaveProperty("err");
+  });
+});
+
+// Without i18n, `next build` leaves the 500.html it builds from a static
+// `_error` out of the pages manifest (build/index.ts
+// `updatePagesManifestForExportedPage`), so base-server.ts finds no /500 and
+// renders `_error` with the error. Probed on Next.js 16.2.7 (Turbopack and
+// webpack): a getServerSideProps throw answers 500 with `page: "/_error"`
+// and the generic `err`.
+describe("Pages production error page __NEXT_DATA__.err with a static _error", () => {
+  let fixture: ProdFixture | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixture = await startProdFixture(STATIC_FIXTURE_DIR, "vinext-pages-prod-error-static-");
+    baseUrl = fixture.baseUrl;
+  }, 120_000);
+
+  afterAll(async () => {
+    await stopProdFixture(fixture);
+  });
+
+  it("renders _error with the generic production error", async () => {
+    const res = await fetch(`${baseUrl}/gssp-throw`);
+    const html = await res.text();
+    expect(res.status).toBe(500);
+    expect(html).toContain("error page");
+    const data = nextData(html);
+    expect(data.page).toBe("/_error");
+    expect(data.err).toEqual(PROD_ERR);
+    expect(html).not.toContain("secret detail");
   });
 });
 

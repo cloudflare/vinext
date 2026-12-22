@@ -2433,6 +2433,8 @@ importers:
 
   tests/fixtures/pages-prod-error-not-found-500: {}
 
+  tests/fixtures/pages-prod-error-static: {}
+
   tests/fixtures/pages-prod-error-static-i18n: {}
 
   tests/fixtures/pages-proxy-headers-live-view: {}
