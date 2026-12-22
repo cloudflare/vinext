@@ -172,6 +172,40 @@ describe("assertAppPageSegmentDefaultExports", () => {
     }
     expect(assertThrows(files)).toContain('"/blog/layout"');
   });
+
+  // It bails out for `revalidate = 0` too, unless force-static is in effect:
+  // each segment that sets `dynamic` decides that from there down.
+  it("stops at a revalidate = 0 segment while prerendering, unless force-static is in effect", () => {
+    const page: Files[number] = { module: { revalidate: 0 }, convention: "page", depth: 2 };
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(assertThrows([page])).toBeNull();
+      expect(
+        assertThrows([
+          {
+            module: { dynamic: "force-static", default: Component },
+            convention: "layout",
+            depth: 0,
+          },
+          page,
+        ]),
+      ).toContain('"/blog/page"');
+      expect(
+        assertThrows([
+          {
+            module: { dynamic: "force-static", default: Component },
+            convention: "layout",
+            depth: 0,
+          },
+          { module: { dynamic: "auto", default: Component }, convention: "layout", depth: 1 },
+          page,
+        ]),
+      ).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(assertThrows([page])).toContain('"/blog/page"');
+  });
 });
 
 describe("collectAppPageSegmentFiles", () => {

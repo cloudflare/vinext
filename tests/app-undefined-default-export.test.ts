@@ -237,6 +237,29 @@ describe("App Router segment file without a default export (prerender)", () => {
     expect(routes.find((route) => route.route === "/")).toMatchObject({ status: "rendered" });
   });
 
+  // Likewise for a segment with `revalidate = 0`, unless force-static is in
+  // effect, as it is for the page below a force-static layout.
+  it("leaves a revalidate = 0 segment's files to runtime", () => {
+    expect(routes.find((result) => result.route === "/revalidate-zero/:id")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+    expect(loggedErrors.join("\n")).not.toContain("/revalidate-zero/[id]/layout");
+  });
+
+  it("checks a revalidate = 0 page below a force-static layout", () => {
+    const error =
+      'Error occurred prerendering page "/force-static-revalidate-zero/1". Read more: https://nextjs.org/docs/messages/prerender-error\n' +
+      'Error: The default export is not a React Component in "/force-static-revalidate-zero/[id]/page"';
+    expect(routes.find((result) => result.route === "/force-static-revalidate-zero/:id")).toEqual({
+      route: "/force-static-revalidate-zero/:id",
+      status: "error",
+      error,
+      fatal: true,
+    });
+    expect(loggedErrors).toContain(error);
+  });
+
   // Next.js's createComponentTree bails out of a force-dynamic segment while
   // prerendering, before it checks that segment's component and the ones below.
   it("leaves a force-dynamic segment's files to runtime", () => {
@@ -275,7 +298,7 @@ describe("App Router segment file without a default export (prerender)", () => {
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
     }
-    expect(message).toContain("Prerender failed: 3 routes errored during static generation.");
+    expect(message).toContain("Prerender failed: 4 routes errored during static generation.");
     for (const [pathname, segment] of FAILING_PATHS) {
       expect(message).toContain(
         `Error occurred prerendering page "${pathname}". Read more: https://nextjs.org/docs/messages/prerender-error

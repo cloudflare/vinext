@@ -162,9 +162,11 @@ const CONVENTION_ORDER: Readonly<Record<SegmentConvention, number>> = {
  * different branches at the same depth either can be reported.
  *
  * While prerendering, Next.js bails out of a segment whose layout (or page)
- * exports `dynamic = "force-dynamic"` before it checks that segment's files,
- * so neither they nor the files below it are checked: the route renders at
- * runtime instead (createComponentTreeInternal).
+ * exports `dynamic = "force-dynamic"`, or `revalidate = 0` without force-static
+ * in effect, before it checks that segment's files, so neither they nor the
+ * files below it are checked: the route renders at runtime instead
+ * (createComponentTreeInternal). Each segment that sets `dynamic` decides
+ * whether force-static is in effect from there down.
  */
 export function assertAppPageSegmentDefaultExports(
   pagePath: string,
@@ -177,13 +179,15 @@ export function assertAppPageSegmentDefaultExports(
       CONVENTION_ORDER[left.convention] - CONVENTION_ORDER[right.convention],
   );
   const checked = new Set<object>();
+  let forceStatic = false;
   for (const { module, convention } of ordered) {
-    if (
-      isPrerendering &&
-      (convention === "layout" || convention === "page") &&
-      module?.dynamic === "force-dynamic"
-    ) {
-      return;
+    if (isPrerendering && module && (convention === "layout" || convention === "page")) {
+      const dynamic = module.dynamic;
+      if (typeof dynamic === "string") {
+        if (dynamic === "force-dynamic") return;
+        forceStatic = dynamic === "force-static";
+      }
+      if (module.revalidate === 0 && !forceStatic) return;
     }
     if (!module || checked.has(module)) continue;
     checked.add(module);
