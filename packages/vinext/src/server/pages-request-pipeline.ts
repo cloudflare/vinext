@@ -158,21 +158,37 @@ function headersFromRecord(record: HeaderRecord): Headers {
 
 /**
  * The staged headers an image endpoint response keeps, as on the App Router
- * (withImageSignalHeaders): only an image replaces a staged Content-Encoding,
- * so an error keeps it.
+ * (withImageSignalHeaders): its representation headers are the image's own.
  */
-function withoutImageRepresentationHeaders(record: HeaderRecord, status: number): HeaderRecord {
+function withoutImageRepresentationHeaders(record: HeaderRecord): HeaderRecord {
   const kept: HeaderRecord = {};
   for (const [name, value] of Object.entries(record)) {
-    const lowerName = name.toLowerCase();
-    if (
-      !IMAGE_REPRESENTATION_HEADER_NAMES.has(lowerName) ||
-      (status >= 400 && lowerName === "content-encoding")
-    ) {
-      kept[name] = value;
-    }
+    if (!IMAGE_REPRESENTATION_HEADER_NAMES.has(name.toLowerCase())) kept[name] = value;
   }
   return kept;
+}
+
+/**
+ * An image endpoint error with the staged Content-Type and Content-Encoding,
+ * as on the App Router (withImageSignalHeaders): Next.js sets config and
+ * middleware headers before the image handler, so only an image replaces them.
+ */
+function withStagedImageErrorHeaders(response: Response, staged: HeaderRecord): Response {
+  const stagedHeaders = headersFromRecord(staged);
+  const headers = new Headers(response.headers);
+  let replaced = false;
+  for (const name of ["content-type", "content-encoding"]) {
+    const value = stagedHeaders.get(name);
+    if (value === null) continue;
+    headers.set(name, value);
+    replaced = true;
+  }
+  if (!replaced) return response;
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
 }
 
 type PageRouteMatch = {
@@ -703,15 +719,19 @@ export async function runPagesRequest(
       const merge = isImageEndpoint ? mergeHeaders : mergeStaticFileHeaders;
       const response = merge(
         served,
-        isImageEndpoint
-          ? withoutImageRepresentationHeaders(middlewareHeaders, served.status)
-          : middlewareHeaders,
+        isImageEndpoint ? withoutImageRepresentationHeaders(middlewareHeaders) : middlewareHeaders,
         isStaticMethodNotAllowed || !served.ok || served.status === 206
           ? undefined
           : middlewareStatus,
       );
       if (isStaticMethodNotAllowed) {
         sanitizeMethodNotAllowedHeaders(response.headers, "GET, HEAD");
+      }
+      if (isImageEndpoint && served.status >= 400) {
+        return {
+          type: "response",
+          response: withStagedImageErrorHeaders(response, middlewareHeaders),
+        };
       }
       return {
         type: "response",

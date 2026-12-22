@@ -285,6 +285,7 @@ class MockedResponse extends Writable {
     if (chunk != null) this.write(chunk, encoding);
     if (this.destroyed) return this;
     this.#commit();
+    if (this.destroyed) return this;
     this.finished = true;
     this.#closeBody();
     super.end(callback);
@@ -303,12 +304,20 @@ class MockedResponse extends Writable {
     callback();
   }
 
+  // A response that can't be committed is no source: stop its writer, as an
+  // aborted image request does, so nothing outlives the image request.
+  #fail(): void {
+    this.#onHead(null);
+    this.#closeBody();
+    this.destroy();
+  }
+
   #commit(): void {
     if (this.headersSent) return;
     this.headersSent = true;
     const status = this.statusCode;
     if (!Number.isInteger(status) || status < 200 || status > 599) {
-      this.#onHead(null);
+      this.#fail();
       return;
     }
     const headers = new Headers();
@@ -321,7 +330,7 @@ class MockedResponse extends Writable {
         }
       }
     } catch {
-      this.#onHead(null);
+      this.#fail();
       return;
     }
     this.#onHead(

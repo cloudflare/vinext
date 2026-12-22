@@ -4666,6 +4666,7 @@ describe("Pages Router dev server origin check", () => {
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("x-config-image")).toBe("1");
+    expect(res.headers.get("content-type")).toBe("image/png");
     expect(res.headers.get("content-encoding")).toBeNull();
     expect(res.headers.get("content-range")).toBeNull();
     const file = await fsp.readFile(path.join(FIXTURE_DIR, "public/heart.png"));
@@ -4673,8 +4674,8 @@ describe("Pages Router dev server origin check", () => {
   });
 
   // As withImageSignalHeaders does on the App Router, only an image replaces a
-  // staged Content-Encoding, so an error keeps it.
-  it("keeps a staged Content-Encoding on a dev /_next/image error", async () => {
+  // staged Content-Type and Content-Encoding, so an error keeps them.
+  it("keeps a staged Content-Type and Content-Encoding on a dev /_next/image error", async () => {
     const { status, headers } = await new Promise<{
       status?: number;
       headers: IncomingHttpHeaders;
@@ -4692,6 +4693,7 @@ describe("Pages Router dev server origin check", () => {
     });
     expect(status).toBe(400);
     expect(headers["x-config-image"]).toBe("1");
+    expect(headers["content-type"]).toBe("text/x-config");
     expect(headers["content-encoding"]).toBe("gzip");
     expect(headers["content-range"]).toBeUndefined();
   });

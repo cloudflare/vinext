@@ -119,6 +119,31 @@ describe("createNodeImageSourceHost", () => {
     await expect(response!.arrayBuffer()).rejects.toThrow();
   });
 
+  it("destroys a response, and a source piped into it, with an invalid status", async () => {
+    let response: ServerResponse | undefined;
+    let source: ReadStream | undefined;
+    const result = await fetchSource((_req, res) => {
+      response = res;
+      source = createReadStream(FILE);
+      source.pipe(res);
+      res.writeHead(600);
+    });
+    expect(result).toBeNull();
+    expect(response!.destroyed).toBe(true);
+    expect(source!.destroyed).toBe(true);
+  });
+
+  it("destroys a response with an invalid header", async () => {
+    let response: ServerResponse | undefined;
+    const result = await fetchSource((_req, res) => {
+      response = res;
+      res.setHeader("X-Invalid", "a\nb");
+      res.end(PNG);
+    });
+    expect(result).toBeNull();
+    expect(response!.destroyed).toBe(true);
+  });
+
   it("destroys a source piped into it after the image request was aborted", async () => {
     let response: ServerResponse | undefined;
     // A middleware still resolving the source when the request is aborted.
