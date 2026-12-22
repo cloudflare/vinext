@@ -1234,14 +1234,14 @@ function cjsGlobalsInjectorPlugin(configPath: string): {
       // every CommonJS export form (`module.exports = …`, `exports.x = …`,
       // `Object.assign(exports, …)`, `Object.defineProperty(module.exports,
       // …)`) lands on it. A config that only reads them falls through to its
-      // ESM exports, since the wrapper stays untouched.
+      // ESM exports, since the wrapper stays untouched. The exported binding
+      // is the wrapper itself, so it needs no local helper name of its own.
       const moduleLines =
         reads.has("module") || reads.has("exports")
           ? `const __vinextInitialExports = {};\n` +
-            `const __vinextModule = { exports: __vinextInitialExports };\n` +
-            (reads.has("module") ? `const module = __vinextModule;\n` : "") +
+            `export const ${VINEXT_CJS_EXPORTS_KEY} = { exports: __vinextInitialExports };\n` +
+            (reads.has("module") ? `const module = ${VINEXT_CJS_EXPORTS_KEY};\n` : "") +
             (reads.has("exports") ? `const exports = __vinextInitialExports;\n` : "") +
-            `export const ${VINEXT_CJS_EXPORTS_KEY} = __vinextModule;\n` +
             `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
           : "";
 

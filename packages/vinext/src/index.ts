@@ -2493,8 +2493,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // ssr), so `holdForBuildApp` keeps the configs loaded until `buildAppDone`.
   // It first drops what an earlier, failed buildApp() call on the same
   // builder loaded, as Vite runs no hook when buildApp() rejects.
-  // The post-ordered `vinext:postcss-config` config hook leaves the closer
-  // pending until configResolved.
+  // The post-ordered `vinext:postcss-config` config hook leaves its
+  // per-stylesheet config pending until configResolved.
   const closePostcssConfigRunners = new WeakMap<
     ResolvedConfig,
     {
@@ -2505,7 +2505,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       buildAppDone: (environmentsLeft: number) => Promise<void>;
     }
   >();
-  let pendingPostcssConfigRunnersClose: (() => Promise<void>) | undefined;
+  let pendingPerFilePostcss: ReturnType<typeof resolvePerFilePostcssConfig>;
   /** The resolved configs a builder's environments build with. */
   const builderConfigs = (builder: ViteBuilder): Set<ResolvedConfig> =>
     new Set([
@@ -3488,7 +3488,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         order: "post",
         async handler(config) {
           postcssConfigFailure = undefined;
-          pendingPostcssConfigRunnersClose = undefined;
+          pendingPerFilePostcss = undefined;
           if (config.css?.transformer === "lightningcss") return;
           const userPostcss = config.css?.postcss;
           // Like Turbopack, pick a PostCSS config per stylesheet when one can
@@ -3502,7 +3502,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               nextConfig.turbopackTranspilePackages,
             );
             if (perFilePostcss) {
-              pendingPostcssConfigRunnersClose = perFilePostcss.close;
+              pendingPerFilePostcss = perFilePostcss;
               return { css: { postcss: perFilePostcss.config } };
             }
           }
@@ -6034,8 +6034,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
 
       async configResolved(config) {
-        if (pendingPostcssConfigRunnersClose) {
-          const closeRunners = pendingPostcssConfigRunnersClose;
+        if (pendingPerFilePostcss) {
+          const perFilePostcss = pendingPerFilePostcss;
+          const closeRunners = perFilePostcss.close;
+          // A post-enforced plugin after vinext may set css.postcss in a
+          // post-ordered config hook of its own, after the per-stylesheet
+          // plugin went in: Vite merges the two, or the plugin's replaces it.
+          // An explicit PostCSS config turns per-stylesheet selection off.
+          const postcss: unknown = config.css.postcss;
+          const resolvedPlugins = isRecord(postcss) ? postcss.plugins : undefined;
+          const ownPlugins = perFilePostcss.config.plugins;
+          if (
+            !Array.isArray(resolvedPlugins) ||
+            resolvedPlugins.length !== ownPlugins.length ||
+            resolvedPlugins.some((plugin, index) => plugin !== ownPlugins[index])
+          ) {
+            perFilePostcss.deactivate();
+          }
           if (config.command === "serve") {
             let openEnvironments = Object.keys(config.environments).length;
             closePostcssConfigRunners.set(config, {
@@ -6084,7 +6099,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               },
             });
           }
-          pendingPostcssConfigRunnersClose = undefined;
+          pendingPerFilePostcss = undefined;
         }
         rscResolveConditions = config.environments.rsc?.resolve.conditions ?? [];
         // Config-loaded plugins claim only after Vite identifies the loaded

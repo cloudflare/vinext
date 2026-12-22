@@ -606,7 +606,12 @@ async function loadPostcssConfigPlugins(
       const [arg, options] = entry;
       let factory: unknown =
         typeof arg === "string" ? await loadPluginExport(req.resolve(arg)) : arg;
-      if (isUnknownRecord(factory) && factory.default) factory = factory.default;
+      // As in Turbopack's loader, a truthy `default` wins, even on a function.
+      const factoryDefault =
+        typeof factory === "function" || isUnknownRecord(factory)
+          ? (factory as { default?: unknown }).default
+          : undefined;
+      if (factoryDefault) factory = factoryDefault;
       if (typeof factory !== "function") {
         throw new Error(`PostCSS plugin ${String(arg)} in ${configPath} is not a function`);
       }
@@ -647,12 +652,15 @@ type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
  * `config`'s plugin runs the selected config's plugins on each stylesheet.
  * `close` closes the module runners TypeScript configs were loaded through,
  * once no more CSS is compiled with `config`; configs load again after it.
+ * `deactivate` makes the plugin leave every stylesheet alone.
  */
 export function resolvePerFilePostcssConfig(
   projectRoot: string,
   localFirst: boolean,
   transpiledPackages: readonly string[],
-): { config: { plugins: unknown[] }; close: () => Promise<void> } | undefined {
+):
+  | { config: { plugins: unknown[] }; close: () => Promise<void>; deactivate: () => void }
+  | undefined {
   const stopDir = toSlash(searchForWorkspaceRoot(projectRoot));
   // Search as widely as Vite does, so a config Vite would load is never dropped.
   const projectConfig = findPostcssConfig(projectRoot, stopDir, { packageJsonInParents: true });
@@ -664,6 +672,7 @@ export function resolvePerFilePostcssConfig(
     return undefined;
   }
 
+  let active = true;
   const loaded = new Map<string, Promise<unknown[] | null>>();
   const runnerClosers: Array<() => Promise<void>> = [];
   // Each server or build reads configs from their files as they are when it
@@ -729,6 +738,7 @@ export function resolvePerFilePostcssConfig(
         // Vite's postcss-import has already inlined the stylesheet's
         // `@import`s, so they go through the stylesheet's config with it.
         async Once(root: unknown, { result, postcss }: PostcssHelpers) {
+          if (!active) return;
           const { from, to, map } = result.opts;
           const file = from?.replace(/[?#].*$/, "");
           const selection = await select(file && path.isAbsolute(file) ? file : null);
@@ -741,5 +751,11 @@ export function resolvePerFilePostcssConfig(
       },
     ],
   };
-  return { config, close };
+  return {
+    config,
+    close,
+    deactivate: () => {
+      active = false;
+    },
+  };
 }
