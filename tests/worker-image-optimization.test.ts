@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   handleImageOptimization,
   IMAGE_TYPE_NOT_ALLOWED_MESSAGE as IMAGE_TYPE_NOT_ALLOWED,
+  type ImageHandlers,
   INVALID_IMAGE_SOURCE_MESSAGE as INVALID_IMAGE,
+  markImageBuildAsset,
   routeResponseImageSource,
 } from "../packages/vinext/src/server/image-optimization.js";
 import { createStaticFileSignal } from "../packages/vinext/src/server/static-file-signal.js";
@@ -734,5 +736,145 @@ describe("route-served image sources", () => {
     expect(response.status).toBe(200);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(PNG);
     expect(fetchAsset).toHaveBeenCalledOnce();
+  });
+});
+
+describe("public-file image sources", () => {
+  // Next.js gives every source that isn't its `_next/static/media` output
+  // `public, max-age=max(minimumCacheTTL, upstream max-age), must-revalidate`
+  // (setResponseHeaders in packages/next/src/server/image-optimizer.ts), and
+  // runs sendEtagResponse on every image it sends: an optimized image's ETag
+  // hashes its bytes (getImageEtag), and an image served as-is carries the
+  // source's ETag, base64url-encoded (extractEtag, `etag: upstreamEtag`).
+  const PNG = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+X8mN6QAAAABJRU5ErkJggg==",
+    ),
+    (char) => char.charCodeAt(0),
+  );
+  const imageRequest = (headers: HeadersInit = {}) =>
+    new Request("https://example.com/_next/image?url=%2Fhero.png&w=64&q=75", { headers });
+  const publicFile = (headers: Record<string, string> = {}) =>
+    new Response(PNG, { headers: { "Content-Type": "image/png", ...headers } });
+  const optimized = new TextEncoder().encode("optimized");
+  const transformImage = async (body: ReadableStream) => {
+    await body.cancel();
+    return new Response(optimized, { headers: { "Content-Type": "image/webp" } });
+  };
+  const base64url = (bytes: Uint8Array) =>
+    btoa(String.fromCharCode(...bytes))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+  // A Workers static asset's ETag, as the source sends it.
+  const ASSET_ETAG = '"0123abcd"';
+  const sentAssetEtag = base64url(new TextEncoder().encode(ASSET_ETAG));
+
+  it("revalidates a transformed public file after minimumCacheTTL or its max-age, not a year", async () => {
+    const defaultTtl = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => publicFile(), transformImage },
+      [64],
+    );
+    expect(defaultTtl.status).toBe(200);
+    expect(defaultTtl.headers.get("cache-control")).toBe("public, max-age=14400, must-revalidate");
+
+    const fileMaxAge = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () => publicFile({ "Cache-Control": "public, max-age=86400" }),
+        transformImage,
+      },
+      [64],
+    );
+    expect(fileMaxAge.headers.get("cache-control")).toBe("public, max-age=86400, must-revalidate");
+
+    const minimumTtl = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () =>
+          publicFile({ "Cache-Control": "public, max-age=0, must-revalidate" }),
+        transformImage,
+      },
+      [64],
+      { minimumCacheTTL: 60 },
+    );
+    expect(minimumTtl.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+  });
+
+  it("keeps a transformed build asset immutable", async () => {
+    const response = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => markImageBuildAsset(publicFile()), transformImage },
+      [64],
+    );
+    expect(response.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+  });
+
+  it("gives a transformed public file the ETag of its optimized bytes and answers it with 304", async () => {
+    const expectedEtag = base64url(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", optimized)),
+    );
+    const first = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => publicFile({ ETag: ASSET_ETAG }), transformImage },
+      [64],
+    );
+    expect(first.status).toBe(200);
+    expect(first.headers.get("etag")).toBe(expectedEtag);
+    expect(first.headers.get("content-length")).toBe(String(optimized.byteLength));
+    expect(new Uint8Array(await first.arrayBuffer())).toEqual(optimized);
+
+    const revalidated = await handleImageOptimization(
+      imageRequest({ "If-None-Match": expectedEtag }),
+      { fetchAsset: async () => publicFile({ ETag: ASSET_ETAG }), transformImage },
+      [64],
+    );
+    expect(revalidated.status).toBe(304);
+    expect(revalidated.body).toBeNull();
+    expect([...revalidated.headers.keys()].sort()).toEqual(["cache-control", "etag", "vary"]);
+    expect(revalidated.headers.get("etag")).toBe(expectedEtag);
+    expect(revalidated.headers.get("cache-control")).toBe("public, max-age=14400, must-revalidate");
+  });
+
+  it("answers the source's encoded ETag with 304 for a public file served as-is", async () => {
+    const icon = () =>
+      new Response("icon", { headers: { "Content-Type": "image/x-icon", ETag: ASSET_ETAG } });
+    const failingTransform = async (body: ReadableStream) => {
+      await body.cancel();
+      throw new Error("transform failed");
+    };
+    const cases: [string, () => Response, ImageHandlers["transformImage"]][] = [
+      ["bypass type", icon, transformImage],
+      ["no optimizer", () => publicFile({ ETag: ASSET_ETAG }), undefined],
+      ["failed transform", () => publicFile({ ETag: ASSET_ETAG }), failingTransform],
+    ];
+    for (const [label, source, transform] of cases) {
+      const first = await handleImageOptimization(
+        imageRequest(),
+        { fetchAsset: async () => source(), transformImage: transform },
+        [64],
+      );
+      expect(first.status, label).toBe(200);
+      expect(first.headers.get("etag"), label).toBe(sentAssetEtag);
+      await first.arrayBuffer();
+
+      const revalidated = await handleImageOptimization(
+        imageRequest({ "If-None-Match": sentAssetEtag }),
+        { fetchAsset: async () => source(), transformImage: transform },
+        [64],
+      );
+      expect(revalidated.status, label).toBe(304);
+      expect(revalidated.headers.get("etag"), label).toBe(sentAssetEtag);
+
+      // The source's own ETag isn't the one the image is sent with.
+      const stale = await handleImageOptimization(
+        imageRequest({ "If-None-Match": ASSET_ETAG }),
+        { fetchAsset: async () => source(), transformImage: transform },
+        [64],
+      );
+      expect(stale.status, label).toBe(200);
+      await stale.arrayBuffer();
+    }
   });
 });

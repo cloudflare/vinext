@@ -337,7 +337,12 @@ async function imageEtag(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
  * of the bytes. Like Next.js, the value is sent as is, unquoted.
  */
 async function routeImageSourceEtag(upstreamEtag: string | null, bytes: Uint8Array<ArrayBuffer>) {
-  return upstreamEtag ? base64url(new TextEncoder().encode(upstreamEtag)) : imageEtag(bytes);
+  return upstreamEtag ? encodeUpstreamEtag(upstreamEtag) : imageEtag(bytes);
+}
+
+/** Next.js's `extractEtag` for a source that sent an ETag: it base64url-encodes it. */
+function encodeUpstreamEtag(upstreamEtag: string): string {
+  return base64url(new TextEncoder().encode(upstreamEtag));
 }
 
 /**
@@ -897,15 +902,27 @@ export function sourceImageCacheControl(
   return `public, max-age=${maxAge}, must-revalidate`;
 }
 
+/**
+ * Next.js's `upstreamEtag`, the ETag of a source it serves as-is: the source's
+ * own ETag, base64url-encoded by extractEtag. A route's buffered source already
+ * carries it. A source without an ETag is served without one.
+ */
+function passthroughImageEtag(source: Response, routeSource: boolean): string | null {
+  const etag = source.headers.get("ETag");
+  return etag === null || routeSource ? etag : encodeUpstreamEtag(etag);
+}
+
 function createPassthroughImageResponse(
   source: Response,
   body: BodyInit | null,
   cacheControl: string,
+  etag: string | null,
   config?: ImageConfig,
   readLength: number | null = null,
 ): Response {
   const headers = new Headers(source.headers);
   setImageResponseHeaders(headers, cacheControl, config);
+  if (etag !== null) headers.set("ETag", etag);
   // A source read whole is sent at the length read, whatever it declared.
   if (readLength !== null) headers.set("Content-Length", String(readLength));
   return new Response(body, { status: 200, headers });
@@ -947,8 +964,9 @@ export type ImageHandlers = {
  *
  * Parses and validates the request, fetches the source image via the provided
  * handlers, optionally transforms it, and returns the response with appropriate
- * cache headers. Like Next.js's sendEtagResponse, an image made from a route's
- * source answers a request whose If-None-Match holds its ETag with a 304.
+ * cache headers. Like Next.js's sendEtagResponse, which every optimized image
+ * goes through, an image answers a request whose If-None-Match holds its ETag
+ * with a 304.
  */
 export async function handleImageOptimization(
   request: Request,
@@ -958,7 +976,7 @@ export async function handleImageOptimization(
 ): Promise<Response> {
   const state = { routeSource: false };
   const response = await optimizeImageRequest(request, handlers, allowedWidths, imageConfig, state);
-  return state.routeSource ? notModifiedImageResponse(request, response) : response;
+  return notModifiedImageResponse(request, response);
 }
 
 /**
@@ -1047,11 +1065,13 @@ async function optimizeImageRequest(
     source.headers.get("Cache-Control"),
     imageConfig,
   );
+  const etagOf = (served: Response) => passthroughImageEtag(served, state.routeSource);
   if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
     const response = createPassthroughImageResponse(
       source,
       source.body,
       sourceCacheControl,
+      etagOf(source),
       imageConfig,
     );
     // Next.js labels an ICO by its detected type, `image/x-icon`, where
@@ -1091,6 +1111,7 @@ async function optimizeImageRequest(
             source,
             sourceBody,
             sourceCacheControl,
+            etagOf(source),
             imageConfig,
             reader.completeLength,
           );
@@ -1103,13 +1124,10 @@ async function optimizeImageRequest(
         quality,
       });
       const headers = new Headers(transformed.headers);
-      // Like Next.js, a route's transformed source is revalidated after the
-      // larger of images.minimumCacheTTL and the route's max-age.
-      setImageResponseHeaders(
-        headers,
-        state.routeSource ? sourceCacheControl : IMAGE_CACHE_CONTROL,
-        imageConfig,
-      );
+      // Like Next.js, a build asset stays immutable, and any other transformed
+      // source, a public file or a route's, is revalidated after the larger of
+      // images.minimumCacheTTL and the source's max-age.
+      setImageResponseHeaders(headers, sourceCacheControl, imageConfig);
 
       // Verify the transformed response also has a safe Content-Type.
       // A malicious or buggy transform handler could return HTML.
@@ -1117,11 +1135,10 @@ async function optimizeImageRequest(
         headers.set("Content-Type", format);
       }
 
-      if (!state.routeSource) return new Response(transformed.body, { status: 200, headers });
       // Like Next.js, which hashes the optimized image (getImageEtag), a
-      // route's transformed source carries an ETag of its own bytes, so a
-      // conditional request can be answered with a 304. An abort of the image
-      // request cancels the optimized image while it is read.
+      // transformed source carries an ETag of its own bytes, so a conditional
+      // request can be answered with a 304. An abort of the image request
+      // cancels the optimized image while it is read.
       const bytes = transformed.body
         ? ((await readStreamWhole(transformed.body, request.signal))?.bytes ?? null)
         : new Uint8Array(0);
@@ -1152,6 +1169,7 @@ async function optimizeImageRequest(
       source,
       (readLength !== null && reader?.body()) || source.body,
       fallbackCacheControl,
+      etagOf(source),
       imageConfig,
       readLength,
     );
@@ -1177,7 +1195,13 @@ async function optimizeImageRequest(
       }
       body = new ImageSourceReader(body, limit).body()!;
     }
-    return createPassthroughImageResponse(refetchedSource, body, fallbackCacheControl, imageConfig);
+    return createPassthroughImageResponse(
+      refetchedSource,
+      body,
+      fallbackCacheControl,
+      etagOf(refetchedSource),
+      imageConfig,
+    );
   }
 }
 
