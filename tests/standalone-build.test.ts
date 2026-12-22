@@ -368,6 +368,49 @@ describe("emitStandaloneOutput", () => {
     ).toThrow('Failed to resolve required runtime dependency "missing-required"');
   });
 
+  it("skips a manifest package the app doesn't declare when it isn't installed", () => {
+    // Rolldown lists packages that bundled code only `require()`s, including
+    // guarded optional ones: a bundled sharp names `@img/sharp-libvips-dev`
+    // from `try { require("@img/sharp-libvips-dev/include") } catch {}`.
+    const appRoot = path.join(tmpDir, "app");
+    fs.mkdirSync(appRoot, { recursive: true });
+
+    writeFile(
+      appRoot,
+      "package.json",
+      JSON.stringify({ name: "app", dependencies: { "dep-a": "1.0.0" } }, null, 2),
+    );
+    writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
+    writeFile(appRoot, "dist/server/entry.js", "console.log('server');\n");
+    writeFile(
+      appRoot,
+      "dist/server/vinext-externals.json",
+      JSON.stringify(["dep-a", "@img/sharp-libvips-dev"]),
+    );
+    writePackage(appRoot, "dep-a");
+
+    const fakeVinextRoot = path.join(tmpDir, "fake-vinext");
+    writeFile(
+      fakeVinextRoot,
+      "package.json",
+      JSON.stringify({ name: "vinext", type: "module" }, null, 2),
+    );
+    writeFile(
+      fakeVinextRoot,
+      "dist/server/prod-server.js",
+      "export async function startProdServer() {}\n",
+    );
+
+    const result = emitStandaloneOutput({
+      root: appRoot,
+      outDir: path.join(appRoot, "dist"),
+      vinextPackageRoot: fakeVinextRoot,
+    });
+
+    expect(result.copiedPackages).toContain("dep-a");
+    expect(result.copiedPackages).not.toContain("@img/sharp-libvips-dev");
+  });
+
   it("copies vinext's own runtime dependencies into standalone node_modules", () => {
     const appRoot = path.join(tmpDir, "app");
     fs.mkdirSync(appRoot, { recursive: true });

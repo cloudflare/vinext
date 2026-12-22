@@ -151,12 +151,18 @@ function copyPackageAndRuntimeDeps(
   // own snapshot, or use the shared `alreadyCopied` set directly.
   const rootResolver = createRequire(path.join(root, "package.json"));
   const rootPkg = readPackageJson(path.join(root, "package.json"));
+  const rootRequired = new Set(Object.keys(rootPkg.dependencies ?? {}));
   const rootOptional = new Set(Object.keys(rootPkg.optionalDependencies ?? {}));
   const copied = alreadyCopied ?? new Set<string>();
   const queue: QueueEntry[] = initialPackages.map((packageName) => ({
     packageName,
     resolver: rootResolver,
-    optional: rootOptional.has(packageName),
+    // The bundler also lists packages that bundled code only `require()`s,
+    // including guarded optional ones such as sharp's
+    // `require("@img/sharp-libvips-dev/include")` in a try/catch. Only a
+    // package the root declares as a dependency must resolve; like Next.js's
+    // file trace, skip any other one that isn't installed.
+    optional: !rootRequired.has(packageName) || rootOptional.has(packageName),
   }));
 
   while (queue.length > 0) {
