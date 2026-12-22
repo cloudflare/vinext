@@ -82,18 +82,25 @@ function appPageRouteFiles(route: AppRoute): (string | null | undefined)[] {
     ...(route.segmentNotFoundPaths ?? []),
     ...(route.segmentForbiddenPaths ?? []),
     ...(route.segmentUnauthorizedPaths ?? []),
-    // A slot renders its page in the slot's layouts, or else its default
-    // (as fontRouteFiles and resolveAppPageRouteRuntime read it).
+    // A slot renders its page in the slot's layouts, with its branch's error
+    // and not-found boundaries, or else its default, which carries none of
+    // them (as fontRouteFiles, resolveAppPageRouteRuntime and the renderer in
+    // server/app-page-route-wiring.tsx read it). Its loading files and root
+    // error boundary wrap either.
     ...route.parallelSlots.flatMap((slot) => [
       ...(slot.pagePath
-        ? [slot.pagePath, slot.layoutPath, ...(slot.configLayoutPaths ?? [])]
+        ? [
+            slot.pagePath,
+            slot.layoutPath,
+            ...(slot.configLayoutPaths ?? []),
+            ...(slot.errorPaths ?? []),
+            slot.notFoundPath,
+            ...(slot.notFoundPaths ?? []),
+          ]
         : [slot.defaultPath]),
       slot.loadingPath,
       ...(slot.loadingPaths ?? []),
       slot.errorPath,
-      ...(slot.errorPaths ?? []),
-      slot.notFoundPath,
-      ...(slot.notFoundPaths ?? []),
     ]),
   ];
 }

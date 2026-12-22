@@ -8,10 +8,16 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
-const runtimeFetch = vi.fn(async (input: string | URL | Request) => {
+const runtimeFetch = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
   const url = input instanceof Request ? input.url : String(input);
   return new Response(`origin:${url}:${runtimeFetch.mock.calls.length}`);
 });
+
+// A wrapper the app installs over the runtime's fetch after fetch-cache loads,
+// as instrumentation's register() can, before route modules register assets.
+const appFetch = vi.fn((input: string | URL | Request, init?: RequestInit) =>
+  runtimeFetch(input, init),
+);
 
 let registerEdgeAsset: typeof import("../packages/vinext/src/shims/fetch-cache.js").registerEdgeAsset;
 
@@ -22,6 +28,7 @@ describe("registerEdgeAsset", () => {
     // Before fetch-cache captures the runtime's fetch.
     vi.stubGlobal("fetch", runtimeFetch);
     ({ registerEdgeAsset } = await import("../packages/vinext/src/shims/fetch-cache.js"));
+    vi.stubGlobal("fetch", appFetch);
   });
 
   afterAll(() => {
@@ -34,16 +41,19 @@ describe("registerEdgeAsset", () => {
     const res = await fetch(new URL(url));
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("first");
+    expect(appFetch).not.toHaveBeenCalled();
     expect(runtimeFetch).not.toHaveBeenCalled();
   });
 
-  it("leaves other fetches to the runtime, without the data cache", async () => {
+  it("leaves other fetches to the fetch it wraps, without the data cache", async () => {
     const url = "https://example.com/data";
     const first = await fetch(url, { cache: "force-cache" });
     const second = await fetch(url, { cache: "force-cache" });
-    // Each force-cache fetch reaches the runtime: nothing was cached.
+    // Each force-cache fetch reaches the app's wrapper and the runtime:
+    // nothing was cached.
     expect(await first.text()).toBe(`origin:${url}:1`);
     expect(await second.text()).toBe(`origin:${url}:2`);
+    expect(appFetch).toHaveBeenCalledTimes(2);
     expect(runtimeFetch).toHaveBeenCalledTimes(2);
   });
 

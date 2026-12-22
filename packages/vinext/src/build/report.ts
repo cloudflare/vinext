@@ -264,6 +264,9 @@ export function extractPagesRuntime(code: string): string | null {
   if (config === null) return null;
   const object = unwrapStaticExpression(config);
   if (object.type !== "ObjectExpression") return null;
+  // The last `runtime` property wins, as in the evaluated object and Next.js's
+  // static extractor.
+  let configRuntime: string | null = null;
   for (const property of object.properties) {
     if (
       property.type !== "Property" ||
@@ -272,9 +275,9 @@ export function extractPagesRuntime(code: string): string | null {
     ) {
       continue;
     }
-    return extractStringFromConstInitializer(property.value as Expression);
+    configRuntime = extractStringFromConstInitializer(property.value as Expression);
   }
-  return null;
+  return configRuntime;
 }
 
 function extractExportConstStringFromProgram(program: Program, name: string): string | null {

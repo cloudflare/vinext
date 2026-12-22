@@ -129,6 +129,19 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expect(body).toContain(`<p id="side-default-asset" data-protocol="blob:">${TEXT}`);
   });
 
+  it("serves assets to a slot's not-found boundary that only an edge route renders", async () => {
+    // `/inverse` (Node.js) renders the slot's default, without its boundaries.
+    const node = await fetch(`${getBaseUrl()}/inverse`);
+    const nodeBody = await node.text();
+    expect(node.status, nodeBody.slice(0, 500)).toBe(200);
+    expect(nodeBody).toContain(`<p id="aside-default">`);
+    expect(nodeBody).not.toContain(`id="aside-not-found-asset"`);
+
+    const res = await fetch(`${getBaseUrl()}/inverse/edge`);
+    const body = await res.text();
+    expect(body).toContain(`<p id="aside-not-found-asset" data-protocol="blob:">${TEXT}`);
+  });
+
   it("serves assets to an edge boundary in a segment without a layout", async () => {
     const res = await fetch(`${getBaseUrl()}/inherited/boundary/inner`);
     const body = await res.text();

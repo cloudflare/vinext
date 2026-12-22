@@ -13,6 +13,7 @@ import {
   hasExportedName,
   hasNamedExport,
   extractExportConstString,
+  extractPagesRuntime,
   extractExportConstBoolean,
   extractExportConstNumber,
   extractGetStaticPropsRevalidate,
@@ -106,6 +107,36 @@ describe("hasNamedExport", () => {
 export function getServerSideProps() {}
 */`;
     expect(hasNamedExport(code, "getServerSideProps")).toBe(false);
+  });
+});
+
+// ─── extractPagesRuntime ──────────────────────────────────────────────────────
+
+describe("extractPagesRuntime", () => {
+  it("reads `export const runtime` before `config.runtime`", () => {
+    expect(
+      extractPagesRuntime(
+        'export const runtime = "edge";\nexport const config = { runtime: "nodejs" };',
+      ),
+    ).toBe("edge");
+  });
+
+  it("reads `config.runtime`", () => {
+    expect(extractPagesRuntime('export const config = { runtime: "edge" };')).toBe("edge");
+  });
+
+  it("reads the last `runtime` property, as the evaluated object has it", () => {
+    expect(
+      extractPagesRuntime('export const config = { runtime: "edge", runtime: "nodejs" };'),
+    ).toBe("nodejs");
+    expect(
+      extractPagesRuntime('export const config = { runtime: "nodejs", runtime: "edge" };'),
+    ).toBe("edge");
+  });
+
+  it("returns null without a static runtime", () => {
+    expect(extractPagesRuntime("export const config = { maxDuration: 5 };")).toBeNull();
+    expect(extractPagesRuntime("export default function Page() {}")).toBeNull();
   });
 });
 

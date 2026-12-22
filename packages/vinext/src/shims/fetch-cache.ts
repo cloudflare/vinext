@@ -820,25 +820,30 @@ export function registerEdgeAsset(name: string, base64: string, fileId: string):
   }
   if (!_g[_PATCH_KEY] && !_g[_EDGE_ASSET_FETCH_KEY]) {
     _g[_EDGE_ASSET_FETCH_KEY] = true;
-    globalThis.fetch = (input, init) => fetchOrigin(input, init);
+    // Wrap the fetch in place now, which may be a wrapper the app installed
+    // (instrumentation's register() runs before route modules load).
+    const wrappedFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => fetchEdgeAsset(input) ?? wrappedFetch(input, init);
   }
   return `blob:${name}`;
 }
 
 /**
- * The fetch under the patch's caching. As Next.js's edge sandbox does
- * (server/web/sandbox/fetch-inline-assets.ts), a `blob:<name>` URL of a
- * registered edge asset gets the file's bytes, with status 200, no headers,
- * and `init` ignored. Anything else goes to the runtime's fetch.
+ * As Next.js's edge sandbox does (server/web/sandbox/fetch-inline-assets.ts),
+ * a `blob:<name>` URL of a registered edge asset gets the file's bytes, with
+ * status 200, no headers, and `init` ignored. Undefined for anything else.
  */
-function fetchOrigin(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+function fetchEdgeAsset(input: string | URL | Request): Promise<Response> | undefined {
   const registry = getEdgeAssetRegistry();
-  if (registry !== undefined && !(input instanceof Request)) {
-    const href = String(input);
-    const bytes = href.startsWith("blob:") ? registry.bytesByName.get(href.slice(5)) : undefined;
-    if (bytes !== undefined) return Promise.resolve(new Response(bytes.slice()));
-  }
-  return originalFetch(input, init);
+  if (registry === undefined || input instanceof Request) return undefined;
+  const href = String(input);
+  const bytes = href.startsWith("blob:") ? registry.bytesByName.get(href.slice(5)) : undefined;
+  return bytes === undefined ? undefined : Promise.resolve(new Response(bytes.slice()));
+}
+
+/** The fetch under the patch's caching: an edge asset, else the runtime's fetch. */
+function fetchOrigin(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  return fetchEdgeAsset(input) ?? originalFetch(input, init);
 }
 
 // workerd's fetch() and Request reject every `cache` mode except "no-store"
