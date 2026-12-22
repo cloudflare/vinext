@@ -967,6 +967,20 @@ export default { plugins: [vinext(), cloudflare()] };
 
       expect(output).not.toContain("viteEnvironment");
     });
+
+    it("leaves a legacy Wrangler config's Worker environment name alone", () => {
+      // The legacy Response Store is its own Wrangler Worker, not a Vite one.
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+export default { plugins: [vinext(), cloudflare({ viteEnvironment: { name: "app" } })] };
+`;
+      const legacy = { ...options, cache: { ...options.cache, legacyWrangler: true } };
+
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, legacy);
+
+      expect(output).toContain('viteEnvironment: { name: "app" }');
+      expect(updateViteConfigForCloudflare("vite.config.ts", output, legacy)).toBe(output);
+    });
   });
 
   it("updates a CommonJS Pages Router config", () => {

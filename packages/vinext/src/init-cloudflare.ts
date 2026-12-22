@@ -2188,14 +2188,16 @@ function endsWithCommaIgnoringWhitespaceAndComments(code: string): boolean {
  * The Vite environment name the Cloudflare entry Worker needs. vinext gives a
  * multi-stage adapter's entry exports to the `rsc` (App Router) or `ssr`
  * (Pages Router) Worker alone, so a Pages Router app with the Response Store
- * auxiliary Worker names its own Worker `ssr`.
+ * auxiliary Worker names its own Worker `ssr`. Legacy Wrangler setups deploy
+ * the Response Store from its own Wrangler config, not as a Vite Worker.
  */
 function requiredCloudflareViteEnvironment(
   isAppRouter: boolean,
   cache: CloudflareInitOptions | undefined,
 ): "rsc" | "ssr" | undefined {
   if (isAppRouter) return "rsc";
-  return cache?.cdnCache === "response-store" &&
+  return !cache?.legacyWrangler &&
+    cache?.cdnCache === "response-store" &&
     (cache.responseStoreMode ?? "service-binding") === "service-binding"
     ? "ssr"
     : undefined;

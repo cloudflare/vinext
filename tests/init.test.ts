@@ -883,6 +883,28 @@ describe("init — basic functionality", () => {
     expect(output).toContain("run deploy:response-store");
   });
 
+  it("reruns a legacy Pages Router Response Store setup without changing its Vite config", async () => {
+    // The legacy Response Store deploys from its own Wrangler config rather
+    // than as an auxiliary Vite Worker, so the Pages Router Worker keeps its name.
+    setupProject(tmpDir, { router: "pages" });
+    const options = {
+      install: false,
+      cloudflare: {
+        legacyWrangler: true,
+        dataCache: "none",
+        cdnCache: "response-store",
+        imageOptimization: "none",
+        responseStoreMode: "service-binding",
+      },
+    } as const;
+
+    await runInit(tmpDir, options);
+    const vite = readFile(tmpDir, "vite.config.ts");
+    expect(vite).not.toContain("viteEnvironment");
+    await runInit(tmpDir, options);
+    expect(readFile(tmpDir, "vite.config.ts")).toBe(vite);
+  });
+
   // Earlier releases enabled the Worker-wide cache; init now generates it disabled.
   it.each([{ cache: { enabled: true } }, { cache: { enabled: false } }, {}])(
     "uses an existing Response Store config without rewriting its resource names (%j)",
