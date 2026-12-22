@@ -4,6 +4,7 @@ import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
 import {
   isPagesResponseStageProps,
+  PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
   PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
   type WorkerResponseStageProps,
@@ -14,6 +15,7 @@ import type {
 } from "./multi-stage.js";
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
+import { isLocaleRedirect } from "./pages-i18n.js";
 import {
   applyResponseStagePolicyHeaders,
   stripInheritedResponseStageCookies,
@@ -207,8 +209,12 @@ export async function renderPagesResponse(
       ),
     );
   };
-  const handle = async (cacheabilityContext: ExecutionContextLike): Promise<Response> =>
-    stripInheritedResponseStageCookies(await render(cacheabilityContext), renderHeaders);
+  let localeRedirect = false;
+  const handle = async (cacheabilityContext: ExecutionContextLike): Promise<Response> => {
+    const rendered = await render(cacheabilityContext);
+    localeRedirect = isLocaleRedirect(rendered);
+    return stripInheritedResponseStageCookies(rendered, renderHeaders);
+  };
   const response = await withResponseStageCacheability(
     {
       buildId: pagesEntry.buildId,
@@ -240,6 +246,10 @@ export async function renderPagesResponse(
     PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
     runtimeDataKindIsRequestTime() ? "request-time" : "static",
   );
+  // The transport carries only HTTP response data, so a header carries the
+  // locale-detection redirect's mark to the request stage.
+  headers.delete(PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER);
+  if (localeRedirect) headers.set(PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER, "1");
   return preserveFullyBufferedBodyMetadata(
     response,
     new Response(response.body, {

@@ -5,6 +5,7 @@ import {
 } from "../packages/vinext/src/server/pages-request-stage-entry.js";
 import worker from "../packages/vinext/src/server/pages-router-entry.js";
 import {
+  PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
   PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
 } from "../packages/vinext/src/server/worker-stages.js";
@@ -97,7 +98,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 /** The Pages page handler of an app whose only page is an optional custom 404. */
-function createRouteMissPageHandler(hasCustom404: boolean) {
+function createRouteMissPageHandler(
+  hasCustom404: boolean,
+  i18nConfig: CreatePagesPageHandlerOptions["i18nConfig"] = null,
+) {
   type PageRoute = CreatePagesPageHandlerOptions["pageRoutes"][number];
   const pageRoutes: PageRoute[] = hasCustom404
     ? [
@@ -118,7 +122,7 @@ function createRouteMissPageHandler(hasCustom404: boolean) {
       const route = routes.find((candidate) => candidate.pattern === url.split("?")[0]);
       return route ? { route, params: {} } : null;
     },
-    i18nConfig: null,
+    i18nConfig,
     vinextConfig: {
       basePath: "",
       assetPrefix: "",
@@ -735,6 +739,63 @@ describe("Pages Worker request stage", () => {
       expect(response.headers.get(edgeHeader)).toBeNull();
       expect(dispatch).toHaveBeenCalled();
       for (const call of dispatch.mock.calls) expect(call[2]).toEqual({ cache: "bypass" });
+      await response.body?.cancel();
+    },
+  );
+
+  // Next.js answers locale detection before routing, so the redirect never
+  // reaches the route miss's "404 case" (router-server.ts) and its policy.
+  it.each(["GET", "HEAD"])(
+    "keeps a %s locale-detection redirect for a path without a page out of the route miss policy",
+    async (method) => {
+      const { handleResponseStage } = await vi.importActual<
+        typeof import("../packages/vinext/src/server/pages-response-stage-entry.js")
+      >("../packages/vinext/src/server/pages-response-stage-entry.js");
+      const handler = createRouteMissPageHandler(false, {
+        defaultLocale: "en",
+        locales: ["en", "fr"],
+      });
+      mocks.responseRenderPage.mockImplementation(
+        (
+          request: Request,
+          url: string,
+          manifest: null,
+          ctx: ExecutionContextLike,
+          headers: Headers,
+          options: Parameters<typeof handler>[4],
+          initialResponseHeaders: Headers,
+        ) =>
+          runWithExecutionContext(ctx, () =>
+            handler(request, url, manifest, headers, options, initialResponseHeaders),
+          ),
+      );
+      mocks.matchPageRoute.mockImplementation(() => null);
+      const dispatch = vi.fn<DispatchWorkerResponseStage>((request, props, options) =>
+        handleResponseStage(
+          request,
+          undefined,
+          undefined,
+          props,
+          async () => new Response(null),
+          options,
+        ),
+      );
+
+      const response = await handleRequestStage(
+        new Request("https://example.com/", {
+          method,
+          headers: { "accept-language": "fr" },
+        }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(response.status).toBe(307);
+      expect(response.headers.get("Location")).toBe("/fr");
+      expect(response.headers.get("Cache-Control")).toBeNull();
+      expect(response.headers.get(PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER)).toBeNull();
+      expect(dispatch).toHaveBeenCalledOnce();
       await response.body?.cancel();
     },
   );

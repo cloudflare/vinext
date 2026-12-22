@@ -1,9 +1,11 @@
 import { mergeVaryHeader } from "./middleware-response-headers.js";
 import { preserveFullyBufferedBodyMetadata } from "vinext/shims/unified-request-context";
 import {
+  PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
   type PagesResponseStagePolicyOwner,
 } from "./worker-stages.js";
+import { markLocaleRedirect } from "./pages-i18n.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
 /** Apply request-stage cache policy before response-stage admission. */
@@ -102,26 +104,29 @@ export function prependResponseStageAdditiveHeaders(
   }
 }
 
-/** Consume trusted Pages response-stage policy ownership before public egress. */
+/**
+ * Consume trusted Pages response-stage policy ownership, and the
+ * locale-detection redirect mark, before public egress.
+ */
 export function consumePagesResponseStagePolicyOwner(response: Response): {
   owner: PagesResponseStagePolicyOwner | null;
   response: Response;
 } {
   const value = response.headers.get(PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER);
   const owner = value === "request-time" || value === "static" ? value : null;
-  if (value === null) return { owner, response };
+  const localeRedirect = response.headers.has(PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER);
+  if (value === null && !localeRedirect) return { owner, response };
 
   const headers = new Headers(response.headers);
   headers.delete(PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER);
-  return {
-    owner,
-    response: preserveFullyBufferedBodyMetadata(
-      response,
-      new Response(response.body, {
-        headers,
-        status: response.status,
-        statusText: response.statusText,
-      }),
-    ),
-  };
+  headers.delete(PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER);
+  const consumed = preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
+  return { owner, response: localeRedirect ? markLocaleRedirect(consumed) : consumed };
 }

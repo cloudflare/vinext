@@ -51,6 +51,8 @@ import {
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import {
+  isLocaleRedirect,
+  markLocaleRedirect,
   normalizeDefaultLocalePathname,
   shouldRestoreLocaleRootTrailingSlash,
 } from "./pages-i18n.js";
@@ -756,11 +758,12 @@ async function handleRequestImpl(
         if (!isHeadRequest) return responsePromise;
         return responsePromise.then(async (response) => {
           await response.body?.cancel();
-          return new Response(null, {
+          const headResponse = new Response(null, {
             headers: response.headers,
             status: response.status,
             statusText: response.statusText,
           });
+          return isLocaleRedirect(response) ? markLocaleRedirect(headResponse) : headResponse;
         });
       },
       handleApi: (req, apiUrl, _ctx, stagedHeaders) => {

@@ -10,6 +10,11 @@ export const PAGES_RESPONSE_STAGE_PROTOCOL_VERSION = 7;
 export const PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER =
   "x-vinext-pages-response-stage-policy-owner";
 export type PagesResponseStagePolicyOwner = "request-time" | "static";
+/**
+ * Marks a locale-detection redirect across the response-stage transport, which
+ * carries only HTTP response data. The request stage consumes it.
+ */
+export const PAGES_RESPONSE_STAGE_LOCALE_REDIRECT_HEADER = "x-vinext-pages-locale-redirect";
 
 type PagesResponseStageEnvelope = {
   buildId: string | null;
