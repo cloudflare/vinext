@@ -759,6 +759,48 @@ describe("middleware", () => {
     },
   );
 
+  // Ported from Next.js: router-server.ts sets this in its "404 case" before
+  // rendering the error page, which only fills a missing Cache-Control, so a
+  // custom 404's redirect or a failed error render keeps it too.
+  it.each([
+    ["a custom 404 redirect", 307],
+    ["a failed error page render", 500],
+  ])("sends %s for a route miss out uncached under a provider policy", async (_label, status) => {
+    useEdgePolicyAdapter();
+    try {
+      const renderPage = vi.fn(async (_req: Request, _url: string, opts?: PagesRenderOptions) =>
+        opts?.renderErrorPageOnMiss === false
+          ? new Response("miss", { status: 404 })
+          : new Response("answer", {
+              status,
+              headers: status === 307 ? { location: "/target" } : undefined,
+            }),
+      );
+      const result = await runPagesRequest(
+        makeRequest("/unknown"),
+        baseDeps({
+          configHeaders: [
+            {
+              source: "/:path*",
+              headers: [{ key: EDGE_CACHE_HEADER, value: "public, max-age=60" }],
+            },
+          ],
+          matchPageRoute: vi.fn().mockReturnValue(null),
+          renderPage,
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(renderPage).toHaveBeenCalledTimes(2);
+      expect(result.response.status).toBe(status);
+      expect(result.response.headers.get("Cache-Control")).toBe(NEVER_CACHE);
+      expect(result.response.headers.get(EDGE_CACHE_HEADER)).toBeNull();
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    }
+  });
+
   it("rebuilds a route miss's 404 with immutable headers from the response itself", async () => {
     const rendered = new Response("missing", {
       status: 404,

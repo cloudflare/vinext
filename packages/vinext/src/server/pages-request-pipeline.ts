@@ -1452,10 +1452,12 @@ export async function runPagesRequest(
     let merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus, {
       keepOwnBodylessContentType: (isDataReq || isDataRequest) && isNextDataJsonResponse(response),
     });
-    // Next.js sets this on a route miss's 404 after middleware and next.config
-    // headers (router-server.ts, "404 case"). Through the adapter, so it also
-    // clears a provider-owned policy those headers staged.
-    if (deps.matchPageRoute && !renderPageMatch && response.status === 404) {
+    // Next.js sets this on a route miss after middleware and next.config
+    // headers (router-server.ts, "404 case"), before rendering the error page,
+    // so whatever that render answers (a 404, a custom 404's redirect, a 500)
+    // keeps it. Through the adapter, so it also clears a provider-owned policy
+    // those headers staged.
+    if (deps.matchPageRoute && !renderPageMatch) {
       merged = withRouteMissCacheControl(merged);
     }
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
