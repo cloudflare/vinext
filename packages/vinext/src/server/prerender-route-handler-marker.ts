@@ -37,31 +37,35 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-/** Reads the marker `markPrerenderRouteHandler` set, or null. */
+/** A stored Route Handler entry the build reads back, less its body. */
+export type PrerenderedRouteHandlerEntry = Omit<PrerenderRouteHandlerMarker, "headerNames"> & {
+  headers: Record<string, string | string[]>;
+};
+
+/**
+ * Reads the marker `markPrerenderRouteHandler` set, or null. The stored
+ * headers' values come from the response, by the names the marker lists.
+ */
 export function readPrerenderRouteHandlerMarker(
   headers: Headers,
-): PrerenderRouteHandlerMarker | null {
+): PrerenderedRouteHandlerEntry | null {
   const value = headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
   if (!value) return null;
   try {
     const parsed: unknown = JSON.parse(value);
     if (typeof parsed !== "object" || parsed === null) return null;
-    const {
-      headers: storedHeaders,
-      status,
-      revalidate,
-      expire,
-      tags,
-    } = parsed as Record<string, unknown>;
-    if (!isFiniteNumber(status) || typeof storedHeaders !== "object" || storedHeaders === null) {
-      return null;
-    }
+    const { headerNames, status, revalidate, expire, tags } = parsed as Record<string, unknown>;
+    if (!isFiniteNumber(status) || !Array.isArray(headerNames)) return null;
     const entryHeaders: Record<string, string | string[]> = {};
-    for (const [key, header] of Object.entries(storedHeaders)) {
-      if (typeof header === "string") entryHeaders[key] = header;
-      else if (Array.isArray(header) && header.every((item) => typeof item === "string")) {
-        entryHeaders[key] = header;
+    for (const name of headerNames) {
+      if (typeof name !== "string") continue;
+      if (name === "set-cookie") {
+        const cookies = headers.getSetCookie();
+        if (cookies.length > 0) entryHeaders[name] = cookies;
+        continue;
       }
+      const header = headers.get(name);
+      if (header !== null) entryHeaders[name] = header;
     }
     return {
       headers: entryHeaders,

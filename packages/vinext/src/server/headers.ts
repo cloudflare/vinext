@@ -133,8 +133,9 @@ export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life
 
 /**
  * Prerender-only marker: the server stored this Cache Components Route Handler
- * response. Its value is the JSON of the entry it stored, less the body
- * (`PrerenderRouteHandlerMarker`). Only the prerender server sets it, from the
+ * response. Its value is the JSON of the entry it stored, with the names of
+ * the stored headers rather than their values (`PrerenderRouteHandlerMarker`),
+ * so it stays small. Only the prerender server sets it, from the
  * entry it recorded, and it drops one that the response carries.
  */
 export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";

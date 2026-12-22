@@ -6,10 +6,7 @@ import {
   setHeadersContext,
   type HeadersAccessPhase,
 } from "vinext/shims/headers";
-import type {
-  ExecutionContextLike,
-  PrerenderRouteHandlerMarker,
-} from "vinext/shims/request-context";
+import type { ExecutionContextLike } from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import {
@@ -416,7 +413,7 @@ async function writeAppRouteHandlerEntry(
   options: ExecuteAppRouteHandlerOptions,
   write: {
     buildValue: () => Promise<CachedRouteValue> | CachedRouteValue;
-    entry: Pick<PrerenderRouteHandlerMarker, "headers" | "status">;
+    entry: Pick<CachedRouteValue, "headers" | "status">;
     expireSeconds: number | undefined;
     recordsPrerender: boolean;
     revalidateSeconds: number;
@@ -428,7 +425,8 @@ async function writeAppRouteHandlerEntry(
   const expireSeconds = resolveRouteExpireSeconds(revalidateSeconds, write.expireSeconds);
   if (write.recordsPrerender) {
     options.executionContext?.recordPrerenderRouteHandler?.({
-      ...write.entry,
+      headerNames: Object.keys(write.entry.headers),
+      status: write.entry.status,
       ...(Number.isFinite(revalidateSeconds) ? { revalidate: revalidateSeconds } : {}),
       ...(expireSeconds === undefined ? {} : { expire: expireSeconds }),
       tags: options.getCollectedFetchTags(),

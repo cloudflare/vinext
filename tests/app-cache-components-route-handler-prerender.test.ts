@@ -127,6 +127,15 @@ describe("cacheComponents GET Route Handler prerendering", () => {
     }
   });
 
+  it("prerenders a handler with a large response header, keeping the header", async () => {
+    expect(prerenderStatus("/routes/large-header")).toBe("rendered");
+    const res = await fetch(`${baseUrl}/routes/large-header`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
+    expect(res.headers.get("x-large")).toBe("a".repeat(10_000));
+    expect(((await res.json()) as { value: string }).value).toBe("at buildtime");
+  });
+
   it("fails the build for a handler that throws within the task", () => {
     // exportAppRoute rethrows every error but a dynamic-usage one
     // (export/routes/app-route.ts).
