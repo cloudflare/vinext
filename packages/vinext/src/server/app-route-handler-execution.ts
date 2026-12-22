@@ -425,7 +425,7 @@ async function writeAppRouteHandlerEntry(
   const expireSeconds = resolveRouteExpireSeconds(revalidateSeconds, write.expireSeconds);
   if (write.recordsPrerender) {
     options.executionContext?.recordPrerenderRouteHandler?.({
-      headerNames: Object.keys(write.entry.headers),
+      headers: write.entry.headers,
       status: write.entry.status,
       ...(Number.isFinite(revalidateSeconds) ? { revalidate: revalidateSeconds } : {}),
       ...(expireSeconds === undefined ? {} : { expire: expireSeconds }),

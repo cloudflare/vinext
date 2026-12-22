@@ -14,7 +14,6 @@ import {
   VINEXT_METADATA_ROUTE_CACHE_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
-  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
 } from "./headers.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
@@ -347,7 +346,6 @@ export function buildAppRouteCacheHeaders(
       key === NEXT_CACHE_TAGS_HEADER ||
       key === VINEXT_METADATA_ROUTE_CACHE_HEADER ||
       key === VINEXT_PRERENDER_CACHE_LIFE_HEADER ||
-      key === VINEXT_PRERENDER_ROUTE_HANDLER_HEADER ||
       key === VINEXT_CACHE_HEADER.toLowerCase() ||
       key === NEXTJS_CACHE_HEADER.toLowerCase() ||
       key === "cache-control" ||

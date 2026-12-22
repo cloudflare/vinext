@@ -103,7 +103,7 @@ import type {
   PrerenderRouteHandlerMarker,
   PrerenderSpecialErrorMarker,
 } from "vinext/shims/request-context";
-import { markPrerenderRouteHandler } from "./prerender-route-handler-marker.js";
+import { createPrerenderRouteHandlerEnvelopeResponse } from "./prerender-route-handler-marker.js";
 import { collectInlineCssManifest } from "../build/inline-css.js";
 import { readPrerenderSecret, readServerCompress } from "../build/server-manifest.js";
 import {
@@ -541,8 +541,6 @@ const OMIT_STATIC_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   "content-type",
   // Only a page's recorded special error carries it; see markPrerenderSpecialError.
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
-  // Only a recorded Route Handler entry carries it; see markPrerenderRouteHandler.
-  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
 ]);
 
 // Signal headers an App Router image endpoint 400 keeps but its image replaces.
@@ -2629,6 +2627,25 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         return;
       }
 
+      // The build's own Route Handler request gets what execution recorded,
+      // as the response body: no response header the handler sends reaches it.
+      if (
+        purpose === "prerender" &&
+        ctx.isBuildPrerender === true &&
+        req.headers[VINEXT_PRERENDER_ROUTE_HANDLER_HEADER] === "1"
+      ) {
+        await sendWebResponse(
+          await createPrerenderRouteHandlerEnvelopeResponse(response, {
+            entry: recorded.routeHandler,
+            threw: recorded.routeHandlerThrew,
+          }),
+          req,
+          res,
+          compress,
+        );
+        return;
+      }
+
       const imageSignal = readImageOptimizationSignal(response);
       if (imageSignal) {
         cancelResponseBody(response);
@@ -2671,13 +2688,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       await sendWebResponse(
         // A page's special error is never a public-file signal, which a
         // reconstructed response would lose.
-        purpose === "prerender"
-          ? markPrerenderRouteHandler(
-              markPrerenderSpecialError(response, recorded.marker),
-              recorded.routeHandler,
-              { threw: recorded.routeHandlerThrew },
-            )
-          : response,
+        purpose === "prerender" ? markPrerenderSpecialError(response, recorded.marker) : response,
         req,
         res,
         compress,

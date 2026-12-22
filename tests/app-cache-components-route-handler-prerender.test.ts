@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
+import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
 import { buildAppFixture } from "./helpers.js";
@@ -134,6 +135,37 @@ describe("cacheComponents GET Route Handler prerendering", () => {
     expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
     expect(res.headers.get("x-large")).toBe("a".repeat(10_000));
     expect(((await res.json()) as { value: string }).value).toBe("at buildtime");
+  });
+
+  it("stores an encoded body's bytes as the handler sent them", async () => {
+    expect(prerenderStatus("/routes/gzip")).toBe("rendered");
+    const res = await fetch(`${baseUrl}/routes/gzip`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
+    // On Node a Route Handler's body goes out unframed, as the live response
+    // does (app-route-handler-response.ts), so the hit carries the handler's
+    // own gzip bytes rather than a decoded copy.
+    const body = gunzipSync(Buffer.from(await res.arrayBuffer())).toString("utf-8");
+    expect((JSON.parse(body) as { value: string }).value).toBe("at buildtime");
+  });
+
+  it("prerenders a handler with many long header names, keeping them", async () => {
+    expect(prerenderStatus("/routes/many-headers")).toBe("rendered");
+    const res = await fetch(`${baseUrl}/routes/many-headers`);
+    expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
+    expect(res.headers.get(`x-89-${"n".repeat(93)}`)).toBe("1");
+  });
+
+  it("ignores the build-internal render-error header a static handler sends", () => {
+    expect(prerenderStatus("/routes/forged-render-error")).toBe("rendered");
+  });
+
+  it("fails the build for a Route Handler's generateStaticParams that leaves out a required param", () => {
+    // Partial params are a Cache Components page (PPR) feature only.
+    expect(routes.find((r) => r.route === "/routes/partial/:a/:b")).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
   });
 
   it("fails the build for a handler that throws within the task", () => {
@@ -267,5 +299,12 @@ describe("cacheComponents GET Route Handler prerendering with trailingSlash", ()
       expect(res.headers.get("x-nextjs-cache"), pathname).toBe("HIT");
       expect(((await res.json()) as { value: string }).value, pathname).toBe("at buildtime");
     }
+  });
+
+  it("serves a file-shaped path at the unslashed form the request pipeline keeps", async () => {
+    const res = await fetch(`${fixture!.baseUrl}/routes/feed.xml`, { redirect: "manual" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
+    expect(((await res.json()) as { value: string }).value).toBe("at buildtime");
   });
 });

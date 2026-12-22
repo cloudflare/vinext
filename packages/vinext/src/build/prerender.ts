@@ -22,7 +22,10 @@ import os from "node:os";
 import type { Route } from "../routing/pages-router.js";
 import { appRouteLayoutStaticParamsGroups, type AppRoute } from "../routing/app-router.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
-import { buildPregeneratedConcretePathTable } from "../server/prerender-manifest.js";
+import {
+  buildPregeneratedConcretePathTable,
+  prerenderedRouteHandlerCachePathname,
+} from "../server/prerender-manifest.js";
 import {
   paramsToJson,
   staticParamsFromJson,
@@ -63,6 +66,7 @@ import {
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -98,7 +102,7 @@ import {
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
-import { readPrerenderRouteHandlerMarker } from "../server/prerender-route-handler-marker.js";
+import { readPrerenderRouteHandlerEnvelope } from "../server/prerender-route-handler-marker.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -1991,7 +1995,9 @@ export async function prerenderApp({
             // against the route before building its URL.
             if (paramSets !== null) {
               paramSets = routeStaticParamSets(route, paramSets, {
-                partialPrerender: config.cacheComponents === true,
+                // Next.js enables Cache Components PPR param validation only for
+                // App Pages; Route Handlers get the full validation.
+                partialPrerender: config.cacheComponents === true && !prerendersRouteHandler,
                 staticExport: mode === "export",
               });
             }
@@ -2006,7 +2012,9 @@ export async function prerenderApp({
               results === null
                 ? null
                 : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
-                    partialPrerender: config.cacheComponents === true,
+                    // Next.js enables Cache Components PPR param validation only for
+                    // App Pages; Route Handlers get the full validation.
+                    partialPrerender: config.cacheComponents === true && !prerendersRouteHandler,
                     staticExport: mode === "export",
                   });
           }
@@ -2309,41 +2317,48 @@ export async function prerenderApp({
         }
 
         if (kind === "route") {
-          // The server runs the Route Handler as it does at runtime and marks
-          // a response it would store (app-route-handler-execution.ts); any
-          // other outcome leaves the route dynamic, as Next.js's
-          // exportAppRoute does for a dynamic or failed handler.
-          const routeRequestPath =
-            config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
+          // The server runs the Route Handler as it does at runtime and
+          // answers this request with what it recorded: the entry it stored,
+          // with that body, or that the handler threw within the task
+          // (prerender-route-handler-marker.ts). Any other outcome leaves the
+          // route dynamic, as Next.js's exportAppRoute does.
+          // The handler answers at the path the request pipeline normalizes
+          // its trailing slash to.
+          const routeRequestPath = prerenderedRouteHandlerCachePathname(
+            urlPath,
+            config.trailingSlash,
+          );
           const request = new Request(
             `http://localhost${
               config.basePath && routeRequestPath === "/" && !config.trailingSlash
                 ? config.basePath
                 : `${config.basePath ?? ""}${routeRequestPath}`
             }`,
+            { headers: { [VINEXT_PRERENDER_ROUTE_HANDLER_HEADER]: "1" } },
           );
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
-          // Only the prerender server sets this marker, from what it stored;
-          // it drops one a handler or middleware response carries.
+          const envelope = readPrerenderRouteHandlerEnvelope(await response.text());
           // A handler that threw within the task fails the build, as
-          // exportAppRoute rethrows every error but a dynamic-usage one.
-          if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
-            await response.body?.cancel();
+          // exportAppRoute rethrows every error but a dynamic-usage one. So
+          // does a failure the prerender server itself reports.
+          if (
+            envelope?.kind === "threw" ||
+            (envelope === null &&
+              response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1")
+          ) {
             return {
               route: routePattern,
               status: "error",
-              error: `Route handler for ${urlPath} threw while prerendering (status ${response.status})`,
+              error: `Route handler for ${urlPath} threw while prerendering`,
               fatal: true,
             };
           }
-          const entry = readPrerenderRouteHandlerMarker(response.headers);
-          if (entry === null) {
-            await response.body?.cancel();
+          if (envelope === null || envelope.kind !== "stored") {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
-          const body = new Uint8Array(await response.arrayBuffer());
+          const { entry, body } = envelope;
           const outputPath = getAppRouteOutputPath(urlPath);
           const fullPath = path.join(outDir, outputPath);
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });

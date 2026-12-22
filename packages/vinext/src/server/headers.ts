@@ -132,11 +132,11 @@ export const VINEXT_RENDERED_PATH_AND_SEARCH_HEADER = "X-Vinext-Rendered-Path-An
 export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life";
 
 /**
- * Prerender-only marker: the server stored this Cache Components Route Handler
- * response. Its value is the JSON of the entry it stored, with the names of
- * the stored headers rather than their values (`PrerenderRouteHandlerMarker`),
- * so it stays small. Only the prerender server sets it, from the
- * entry it recorded, and it drops one that the response carries.
+ * Prerender-only request header: "1" on the build's own request for a Cache
+ * Components Route Handler. The prerender server, for a request that also
+ * carries the prerender secret, answers it with the JSON envelope of what it
+ * recorded (prerender-route-handler-marker.ts) instead of the handler's
+ * response.
  */
 export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
 

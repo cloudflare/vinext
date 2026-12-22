@@ -111,12 +111,8 @@ export type PrerenderSpecialErrorMarker = {
 };
 
 export type PrerenderRouteHandlerMarker = {
-  /**
-   * The names of the headers its APP_ROUTE cache value stores. The build reads
-   * their values from the response itself, so the marker stays small whatever
-   * the handler's headers hold.
-   */
-  headerNames: string[];
+  /** The headers its APP_ROUTE cache value stores. */
+  headers: Record<string, string | string[]>;
   status: number;
   /** Finite revalidate seconds; absent for `revalidate: false`. */
   revalidate?: number;

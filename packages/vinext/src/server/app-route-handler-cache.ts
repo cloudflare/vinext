@@ -175,9 +175,14 @@ export async function readAppRouteHandlerCacheResponse(
               specialError && options.requiresTaskCompletion
                 ? storableAppRouteSpecialErrorValue(specialError)
                 : null;
-            if (!specialValue || !handlerSettledWithinTask || options.consumeDynamicUsage()) {
+            // Request data read before it makes the route dynamic, as a
+            // returned response's does below.
+            if (options.consumeDynamicUsage()) {
+              markKnownDynamicAppRoute(options.routePattern);
+              options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);
               return;
             }
+            if (!specialValue || !handlerSettledWithinTask) return;
             routeCacheValue = specialValue;
           } else {
             const {

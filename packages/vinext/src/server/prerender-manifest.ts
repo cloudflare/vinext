@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { normalizeTrailingSlashPathname } from "./request-pipeline.js";
 import {
   normalizePregeneratedPathname,
   resumedRouteCachePathname,
@@ -81,15 +82,17 @@ export function getRenderedMetadataRoutes(
 }
 
 /**
- * The cache pathname a prerendered Route Handler is served under. With
- * `trailingSlash`, the server answers it at its slash form, which keeps a
- * cache key of its own (`appIsrRouteKey`).
+ * The pathname a prerendered Route Handler is served, and cached, under: the
+ * form the request pipeline's trailing-slash redirect normalizes it to. With
+ * `trailingSlash`, that is the slash form, which keeps a cache key of its own
+ * (`appIsrRouteKey`), except for `/.well-known/*` and file-shaped paths.
  */
 export function prerenderedRouteHandlerCachePathname(
   pathname: string,
   trailingSlash: boolean,
 ): string {
-  return trailingSlash && pathname !== "/" && !pathname.endsWith("/") ? `${pathname}/` : pathname;
+  if (!trailingSlash) return pathname;
+  return normalizeTrailingSlashPathname(pathname, true) ?? pathname;
 }
 
 /** Prerendered Route Handler responses (Cache Components), stored as APP_ROUTE entries. */
