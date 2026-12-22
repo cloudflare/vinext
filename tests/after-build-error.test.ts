@@ -26,6 +26,7 @@ import { buildAppFixture } from "./helpers.js";
 import type { PrerenderResult } from "../packages/vinext/src/build/prerender.js";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import {
+  VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -41,6 +42,10 @@ const TIMEOUT_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-
 const TIMEOUT_NOT_FOUND_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-timeout-not-found",
+);
+const TIMEOUT_NOT_FOUND_THROWS_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-timeout-not-found-throws",
 );
 const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
   import.meta.dirname,
@@ -88,6 +93,12 @@ describe("after() errors at build time fail the build", () => {
           {
             source: "/page-after-succeeds",
             headers: [{ key: VINEXT_PRERENDER_AFTER_ERROR_HEADER, value: "spoofed" }],
+          },
+          // Nor does the build's after-dynamic header name on a page whose
+          // after() task failed.
+          {
+            source: "/page-throws-in-after/promise",
+            headers: [{ key: VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER, value: "1" }],
           },
           // A config no-store doesn't hide a failed after() task.
           {
@@ -187,6 +198,23 @@ describe("after() errors at build time fail the build", () => {
     const entry = result.routes.find((r) => r.route === "/special-error-after-runs-once");
     expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
   });
+
+  // Next.js' exportAppPage and exportAppRoute catch `isDynamicUsageError` from
+  // executeAfter() and leave the route dynamic (export/routes/app-page.ts,
+  // export/routes/app-route.ts): a redirect or HTTP access fallback thrown in
+  // after() doesn't fail the build.
+  for (const route of [
+    "/page-redirects-in-after",
+    "/page-not-found-in-after",
+    "/redirect-in-after-metadata/icon",
+  ]) {
+    it(`leaves ${route} dynamic when its after() task throws a dynamic usage error`, () => {
+      expect(
+        result.routes.find((r) => r.route === route),
+        JSON.stringify(result.routes.find((r) => r.route === route)),
+      ).toEqual({ route, status: "skipped", reason: "dynamic" });
+    });
+  }
 
   it("leaves a dynamic page whose after() work throws dynamic", () => {
     expect(result.routes.find((r) => r.route === "/dynamic-page-throws-in-after")).toMatchObject({
@@ -535,6 +563,48 @@ describe("staticPageGenerationTimeout and the 404 page's after() work at build t
       route: "/404",
       status: "error",
       error: "Failed to build /404 because it took more than 1 seconds.",
+      fatal: true,
+    });
+  });
+});
+
+describe("a 404 page that times out, then throws, at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+  const infoMessages: string[] = [];
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-timeout-not-found-throws-"));
+    const info = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      infoMessages.push(args.map(String).join(" "));
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      result = await prerenderFixture(TIMEOUT_NOT_FOUND_THROWS_FIXTURE, outDir, {
+        staticPageGenerationTimeout: 1,
+      });
+    } finally {
+      info.mockRestore();
+      error.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("retries its render errors within the 3 attempts, then fails it", () => {
+    // export/worker.ts exportPageWithRetry keeps `maxAttempts = 3` after the
+    // first timeout, for later ExportPageErrors too.
+    expect(infoMessages.filter((message) => message.includes("/404"))).toEqual([
+      "Failed to build /404 (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /404 (attempt 2 of 3). Retrying again shortly.",
+      "Failed to build /404 after 3 attempts.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/404")).toEqual({
+      route: "/404",
+      status: "error",
+      error: "RSC handler returned 500",
       fatal: true,
     });
   });

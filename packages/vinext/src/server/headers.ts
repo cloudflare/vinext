@@ -167,6 +167,15 @@ export const VINEXT_PRERENDER_AFTER_ERROR_HEADER = "x-vinext-prerender-after-err
 export const VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER = "x-vinext-prerender-after-timeout";
 
 /**
+ * Set by the App Router handler on a build prerender's response, with no body,
+ * when one of its `after()` tasks threw a dynamic usage error (a redirect, an
+ * HTTP access fallback or a dynamic server error). The build leaves the route
+ * dynamic, as Next.js' export does when `executeAfter()` rejects with one
+ * (`isDynamicUsageError`, export/routes/app-page.ts and app-route.ts).
+ */
+export const VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER = "x-vinext-prerender-after-dynamic";
+
+/**
  * Set by the prerender step on its request for a metadata route, which Next.js
  * exports as a route handler (export/routes/app-route.ts). Honored only on a
  * build prerender's request, where it tells the App Router handler to skip the

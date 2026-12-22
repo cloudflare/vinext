@@ -10,9 +10,15 @@ import {
 } from "./after-task-runner.js";
 import { markFullyBufferedBody } from "./fully-buffered-response.js";
 import {
+  VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
 } from "./headers.js";
+import {
+  isBailoutToCSRError,
+  isDynamicServerError,
+  isNextRouterError,
+} from "vinext/shims/navigation-errors";
 
 // Installed on a build prerender's request context before the route renders.
 export { installAfterTaskRunner } from "./after-task-runner.js";
@@ -54,6 +60,13 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * seconds: work still running then fails the route with Next.js' message for
  * `page`, instead of hanging the build, and is marked with
  * {@link VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER} so the build retries it.
+ *
+ * A task that throws a dynamic usage error (`redirect()`, `notFound()` and the
+ * other HTTP access fallbacks, a dynamic server error, and for a route handler
+ * a client-side rendering bailout) leaves the route dynamic instead, as
+ * Next.js' exportAppPage and exportAppRoute catch `isDynamicUsageError` from
+ * `executeAfter()`: the response then carries
+ * {@link VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER} and no body.
  */
 export async function finishBuildPrerenderResponse(
   response: Response,
@@ -70,15 +83,11 @@ export async function finishBuildPrerenderResponse(
     (isRouteHandler && response.status >= 400 && response.status !== 404)
   ) {
     runner.cancel();
-    if (
-      !response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER) &&
-      !response.headers.has(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER)
-    ) {
+    if (!BUILD_AFTER_HEADERS.some((name) => response.headers.has(name))) {
       return response;
     }
     const headers = new Headers(response.headers);
-    headers.delete(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
-    headers.delete(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER);
+    for (const name of BUILD_AFTER_HEADERS) headers.delete(name);
     return new Response(response.body, {
       headers,
       status: response.status,
@@ -92,16 +101,52 @@ export async function finishBuildPrerenderResponse(
   try {
     await executeAfterWithin(runner, timeoutSeconds, page);
   } catch (error) {
+    if (isAfterDynamicUsageError(error, isRouteHandler)) return afterDynamicResponse(response);
     return afterErrorResponse(response, error);
   }
   const headers = new Headers(response.headers);
-  // Only the runner reports a task error: drop a value next.config headers
-  // or middleware put on the response.
-  headers.delete(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
-  headers.delete(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER);
+  // Only the runner reports a task's outcome: drop a value next.config
+  // headers or middleware put on the response.
+  for (const name of BUILD_AFTER_HEADERS) headers.delete(name);
   return markFullyBufferedBody(
     new Response(body, {
       headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
+}
+
+/** The headers only this module sets on a build prerender's response. */
+const BUILD_AFTER_HEADERS = [
+  VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
+  VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+  VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
+] as const;
+
+/**
+ * Next.js' `isDynamicUsageError` (export/helpers/is-dynamic-usage-error.ts),
+ * which exportAppPage and exportAppRoute catch from `executeAfter()` to leave
+ * the route dynamic. exportAppPage rethrows a client-side rendering bailout,
+ * failing the page; exportAppRoute doesn't.
+ */
+function isAfterDynamicUsageError(error: unknown, isRouteHandler: boolean): boolean {
+  return (
+    isNextRouterError(error) ||
+    isDynamicServerError(error) ||
+    (isRouteHandler && isBailoutToCSRError(error))
+  );
+}
+
+/**
+ * The response the build gets for a route an after() task left dynamic: the
+ * route's status, no body and none of its headers, as the build stores
+ * nothing for it.
+ */
+function afterDynamicResponse(response: Response): Response {
+  return markFullyBufferedBody(
+    new Response(null, {
+      headers: { [VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER]: "1" },
       status: response.status,
       statusText: response.statusText,
     }),
