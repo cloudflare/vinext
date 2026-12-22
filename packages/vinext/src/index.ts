@@ -363,6 +363,7 @@ import {
   createLocalFontsPlugin,
 } from "./plugins/fonts.js";
 import { computeClientRuntimeMetadata } from "./utils/client-runtime-metadata.js";
+import { assertSubresourceIntegrityAlgorithm } from "./build/subresource-integrity.js";
 import {
   VINEXT_CLIENT_ENTRY_MANIFEST,
   VINEXT_CLIENT_REFERENCE_SOURCES,
@@ -10531,11 +10532,17 @@ export const loadServerActionClient = ${
           if (this.environment.name === "client") {
             const buildRoot = envConfig.root ?? process.cwd();
             const clientDir = path.resolve(buildRoot, envConfig.build.outDir);
+            // Only the App Router renders integrity, but an algorithm Node
+            // can't hash with fails a Pages Router build too, as in Next.js.
+            if (nextConfig.subresourceIntegrityAlgorithm) {
+              assertSubresourceIntegrityAlgorithm(nextConfig.subresourceIntegrityAlgorithm);
+            }
             const runtimeMetadata = computeClientRuntimeMetadata({
               clientDir,
               assetBase: envConfig.base ?? "/",
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
+              sriAlgorithm: hasAppDir ? nextConfig.subresourceIntegrityAlgorithm : undefined,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;
@@ -10561,6 +10568,7 @@ export const loadServerActionClient = ${
               dynamicPreloads: runtimeMetadata.dynamicPreloads ?? undefined,
               crossOrigin: nextConfig.crossOrigin ?? "",
               clientBuildFiles: clientBuildFiles.length > 0 ? clientBuildFiles : undefined,
+              subresourceIntegrity: runtimeMetadata.subresourceIntegrity,
             });
           }
 

@@ -22,6 +22,11 @@ export type PagesClientAssets = {
   crossOrigin?: AssetCrossOrigin;
   /** Client bundle files outside `_next/static`, as URL pathnames. */
   clientBuildFiles?: string[];
+  /**
+   * `integrity` of the App Router scripts the SSR render names itself, keyed
+   * by URL. Only production builds with `experimental.sri` have it.
+   */
+  subresourceIntegrity?: Record<string, string>;
 };
 
 let pagesClientAssets: PagesClientAssets = {};
@@ -32,4 +37,19 @@ export function setPagesClientAssets(assets: PagesClientAssets | undefined): voi
 
 export function getPagesClientAssets(): PagesClientAssets {
   return pagesClientAssets;
+}
+
+/**
+ * The `integrity` attribute value for a script URL, or undefined when the
+ * build has none for it. A deployment ID query on the URL doesn't change the
+ * file.
+ */
+export function getSubresourceIntegrity(
+  assets: PagesClientAssets,
+  url: string,
+): string | undefined {
+  const manifest = assets.subresourceIntegrity;
+  if (!manifest) return undefined;
+  const queryIndex = url.indexOf("?");
+  return manifest[url] ?? (queryIndex === -1 ? undefined : manifest[url.slice(0, queryIndex)]);
 }

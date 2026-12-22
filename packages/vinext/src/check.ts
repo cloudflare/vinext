@@ -413,6 +413,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     detail:
       "App Router production HTML inlines stylesheet links as <style> in <head>; next/font CSS is merged into the first inline style",
   },
+  "experimental.sri": {
+    status: "supported",
+    detail:
+      "App Router production builds add integrity to the framework scripts the HTML names; as in Next.js, the Pages Router and chunks the client runtime loads later get none",
+  },
   "experimental.varyParams": {
     status: "partial",
     detail: "config recognized; vinext does not implement root-param-aware cache keying",

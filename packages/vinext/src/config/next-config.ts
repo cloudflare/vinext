@@ -512,6 +512,11 @@ export type NextConfig = {
      * Deprecated in Next.js in favour of `cacheComponents`.
      */
     useCache?: boolean;
+    /**
+     * Subresource Integrity: production builds add `integrity` to the App
+     * Router's framework scripts.
+     */
+    sri?: { algorithm?: SubresourceIntegrityAlgorithm };
     [key: string]: unknown;
   };
   /**
@@ -756,6 +761,13 @@ export type ResolvedNextConfig = {
   /** Cross-origin mode applied to framework scripts and preload links. */
   crossOrigin: "anonymous" | "use-credentials" | undefined;
   /**
+   * Hash algorithm for Subresource Integrity (from `experimental.sri.algorithm`),
+   * or undefined when SRI is off. Usually one of the algorithms Next.js's
+   * config schema accepts; another one was warned about, and the build hashes
+   * with it or fails, as Next.js's webpack build does.
+   */
+  subresourceIntegrityAlgorithm: string | undefined;
+  /**
    * Resolved `reactStrictMode` from next.config, preserved as `boolean | null`
    * so each router can apply its own default (Next.js resolves `null` to OFF
    * for the Pages Router and ON for the App Router). When the effective value
@@ -857,6 +869,49 @@ const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
  * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/reactMaxHeadersLength
  */
 const DEFAULT_REACT_MAX_HEADERS_LENGTH = 6000;
+
+/** The algorithms Next.js's config schema accepts for `experimental.sri`. */
+export type SubresourceIntegrityAlgorithm = "sha256" | "sha384" | "sha512";
+
+function isSubresourceIntegrityAlgorithm(value: unknown): value is SubresourceIntegrityAlgorithm {
+  return value === "sha256" || value === "sha384" || value === "sha512";
+}
+
+/**
+ * Resolve `experimental.sri`. Next.js's config schema accepts
+ * `{ algorithm?: "sha256" | "sha384" | "sha512" }` and turns SRI on only when
+ * an algorithm is set. Anything else gets the schema warning, as Next.js only
+ * warns about an invalid config (packages/next/src/server/config.ts). Another
+ * algorithm is then still used, as webpack's SubresourceIntegrityPlugin hands
+ * it to `crypto.createHash`: the build hashes with it, or fails when Node
+ * can't (see build/subresource-integrity.ts). Without an object to read an
+ * algorithm from, or with a falsy algorithm, SRI stays off, as
+ * `config.experimental.sri?.algorithm` is then falsy in Next.js.
+ */
+function resolveSubresourceIntegrityAlgorithm(sri: unknown): string | undefined {
+  if (sri === undefined) return undefined;
+  const algorithm = isUnknownRecord(sri) ? sri.algorithm : undefined;
+  if (
+    isUnknownRecord(sri) &&
+    (algorithm === undefined || isSubresourceIntegrityAlgorithm(algorithm))
+  ) {
+    return algorithm;
+  }
+  console.warn(
+    "Invalid next.config options detected:\n" +
+      '    Invalid option at "experimental.sri": expected { algorithm: "sha256" | "sha384" | "sha512" }\n' +
+      "See more info here: https://nextjs.org/docs/messages/invalid-next-config",
+  );
+  // Webpack adds its plugin only under `!!config.experimental.sri?.algorithm`
+  // (packages/next/src/build/webpack-config.ts), so a falsy value (`false`,
+  // `0`, `""`, `null`) leaves SRI off.
+  if (!algorithm) return undefined;
+  // A truthy non-string value (a number, an object, a function, a symbol)
+  // can't name a hash, so the build fails on it, as webpack's
+  // `crypto.createHash` throws on it. Its type stands in for it, as some
+  // values (a function, a symbol, a bigint) have no JSON form.
+  return typeof algorithm === "string" ? algorithm : `[${typeof algorithm}]`;
+}
 
 /**
  * Check whether an error indicates a CJS module was loaded in an ESM context
@@ -2188,6 +2243,7 @@ export async function resolveNextConfig(
       removeConsole: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
+      subresourceIntegrityAlgorithm: undefined,
       reactStrictMode: null,
       scrollRestoration: false,
       compilerDefine: {},
@@ -2672,6 +2728,7 @@ export async function resolveNextConfig(
       config.crossOrigin === "anonymous" || config.crossOrigin === "use-credentials"
         ? config.crossOrigin
         : undefined,
+    subresourceIntegrityAlgorithm: resolveSubresourceIntegrityAlgorithm(experimental?.sri),
     // Preserve `null` (unset) so each router applies its own default — Next.js
     // resolves `null` to OFF for Pages Router, ON for App Router.
     reactStrictMode: typeof config.reactStrictMode === "boolean" ? config.reactStrictMode : null,
