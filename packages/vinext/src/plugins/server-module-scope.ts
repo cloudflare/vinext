@@ -36,7 +36,7 @@ export function realDirectoryPath(dir: string): string {
  * decides how Node and Vite treat `.js` files there. Node defaults to
  * CommonJS without one.
  */
-function readPackageScopeType(dir: string): string {
+export function readPackageScopeType(dir: string): string {
   let directory = realDirectoryPath(dir);
   for (;;) {
     const packageJsonPath = path.join(directory, "package.json");

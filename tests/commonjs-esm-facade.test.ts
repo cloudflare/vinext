@@ -167,7 +167,6 @@ describe("addModuleExportsObjectKeys", () => {
       `  foo: "foo",`,
       `  shorthand,`,
       `  "quoted": 1,`,
-      `  ["computed"]: 2,`,
       `  method() { return "method"; },`,
       `};`,
     ].join("\n");
@@ -179,170 +178,43 @@ describe("addModuleExportsObjectKeys", () => {
     expect(values.foo).toBe("foo");
     expect(values.shorthand).toBe("shorthand");
     expect(values.quoted).toBe(1);
-    expect(values.computed).toBe(2);
     expect((values.method as () => string)()).toBe("method");
     expect(values.default).toEqual(expect.objectContaining({ foo: "foo" }));
   });
 
-  it("reads keys of an object literal assigned in a declaration", async () => {
-    const { added } = await transformAndAdd(`const api = module.exports = { foo: 1 };`);
+  it("keeps the plugin's own exports once", async () => {
+    const source = [`module.exports = { foo: 1, member: 2 };`, `module.exports.member = 3;`].join(
+      "\n",
+    );
+    const { added } = await transformAndAdd(source);
 
     expect(added).toBeDefined();
-    expect((await exportedValues(added!)).foo).toBe(1);
+    expect(added!.match(/ as member\b/g)).toHaveLength(1);
+    expect(await exportedValues(added!)).toEqual(expect.objectContaining({ foo: 1, member: 3 }));
   });
 
-  it("reads keys when module.exports is spelled with comments", async () => {
-    const { added } = await transformAndAdd(`module /* c */ . exports = { foo: 1 };`);
-
-    expect(added).toBeDefined();
-    expect((await exportedValues(added!)).foo).toBe(1);
-  });
-
-  it("leaves accessors alone, so the module runs no getter while it initializes", async () => {
+  it("leaves accessors, computed keys, spreads, default and non-identifier keys alone", async () => {
     const source = [
+      `const key = "computed";`,
+      `var other = {};`,
       `module.exports = {`,
-      `  foo: 1,`,
-      `  get unused() { throw new Error("unused"); },`,
-      `  set written(value) {},`,
+      `  "not-an-identifier": 1,`,
+      `  [key]: 2,`,
+      `  ...other,`,
+      `  default: 3,`,
+      `  get getter() { return 4; },`,
       `};`,
     ].join("\n");
     const { added } = await transformAndAdd(source);
 
-    expect(added).toBeDefined();
-    expect(added).not.toMatch(/ as (?:unused|written)\b/);
-    // Evaluating the module doesn't call the getter.
-    expect((await exportedValues(added!)).foo).toBe(1);
-  });
-
-  it("leaves a key alone when an accessor in the same literal defines it", async () => {
-    const source = `module.exports = { foo: 1, get foo() { throw new Error("getter ran"); } };`;
-    const { added } = await transformAndAdd(source);
-
     expect(added).toBeUndefined();
   });
 
-  it("leaves a key alone when an accessor in a later literal defines it", async () => {
-    const source = [
-      `module.exports = { foo: 1 };`,
-      `module.exports = { bar: 2, get foo() { throw new Error("getter ran"); } };`,
-    ].join("\n");
-    const { added } = await transformAndAdd(source);
-
-    expect(added).toBeDefined();
-    expect(added).not.toMatch(/ as foo\b/);
-    // Evaluating the module doesn't call the getter.
-    expect((await exportedValues(added!)).bar).toBe(2);
-  });
-
-  it.each([
-    [`Object.defineProperty(module.exports, "foo", { get() { throw new Error("getter ran"); } });`],
-    [
-      `Reflect.defineProperty(module.exports, "foo", { get() { throw new Error("getter ran"); } });`,
-    ],
-    [
-      `Object.defineProperties(module.exports, { foo: { get() { throw new Error("getter ran"); } } });`,
-    ],
-    [
-      `(() => { Object.defineProperty(exports, "foo", { get() { throw new Error("getter ran"); } }); })();`,
-    ],
-    [
-      `Object["defineProperty"](module.exports, "foo", { get() { throw new Error("getter ran"); } });`,
-    ],
-    [
-      `Reflect[\`defineProperty\`](module["exports"], "foo", { get() { throw new Error("getter ran"); } });`,
-    ],
-    [
-      `Object['defineProperties'](module['exports'], { foo: { get() { throw new Error("getter ran"); } } });`,
-    ],
-  ])("leaves a key alone when the module redefines it: %s", async (redefinition) => {
-    const source = [`exports = module.exports = { foo: 1, bar: 2 };`, redefinition].join("\n");
-    const { added } = await transformAndAdd(source);
-
-    expect(added).toBeDefined();
-    expect(added).not.toMatch(/ as foo\b/);
-    // Evaluating the module doesn't call the getter.
-    expect((await exportedValues(added!)).bar).toBe(2);
-  });
-
-  it("leaves every key alone when the module redefines a key it doesn't name statically", async () => {
-    const source = [
-      `module.exports = { foo: 1, bar: 2 };`,
-      `const key = "foo";`,
-      `Object.defineProperty(module.exports, key, { get() { throw new Error("getter ran"); } });`,
-    ].join("\n");
-    const { added } = await transformAndAdd(source);
+  it("leaves module.exports assigned anything but an object literal alone", async () => {
+    const { added } = await transformAndAdd(`module.exports = makeExports();`);
 
     expect(added).toBeUndefined();
   });
-
-  it.each([
-    [
-      "a __proto__ setter",
-      [
-        `module.exports = {`,
-        `  foo: 1,`,
-        `  __proto__: { get __proto__() { throw new Error("getter ran"); } },`,
-        `};`,
-      ],
-    ],
-    [
-      "a key a later literal may inherit",
-      [
-        `module.exports = { foo: 1 };`,
-        `module.exports = {`,
-        `  bar: 2,`,
-        `  __proto__: { get foo() { throw new Error("inherited getter ran"); } },`,
-        `};`,
-      ],
-    ],
-    [
-      "a deleted key the prototype defines",
-      [
-        `module.exports = { foo: 1, __proto__: { get foo() { throw new Error("eager"); } } };`,
-        `delete module.exports.foo;`,
-      ],
-    ],
-  ])("leaves every key alone when a literal sets its prototype: %s", async (_name, lines) => {
-    const { added } = await transformAndAdd(lines.join("\n"));
-
-    expect(added).toBeUndefined();
-  });
-
-  it.each([[`get [key]() { throw new Error("getter ran"); }`], [`set [key](value) {}`]])(
-    "leaves every key alone when an accessor's name isn't static: %s",
-    async (accessor) => {
-      const source = [`const key = "foo";`, `module.exports = { foo: 1, ${accessor} };`].join("\n");
-      const { added } = await transformAndAdd(source);
-
-      expect(added).toBeUndefined();
-    },
-  );
-
-  it.each([
-    [
-      `module.exports = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("trap ran"); } });`,
-    ],
-    [
-      `module.exports = Object.create(null, { foo: { enumerable: true, get() { throw new Error("getter ran"); } } });`,
-    ],
-    [`(() => { module.exports = new Proxy({}, {}); })();`],
-    [`module["exports"] ||= new Proxy({}, {});`],
-    [`[module.exports] = [new Proxy({}, {})];`],
-    [`Object.assign(module, { exports: new Proxy({}, {}) });`],
-    [`const m = module; m.exports = new Proxy({}, {});`],
-    [`eval("module.exports = new Proxy({}, {})");`],
-    [
-      `Object.defineProperty(module?.exports, "foo", { get() { throw new Error("getter ran"); } });`,
-    ],
-  ])(
-    "leaves every key alone when module.exports may end up something else: %s",
-    async (replacement) => {
-      const source = [`module.exports = { foo: 1, bar: 2 };`, replacement].join("\n");
-      const { added } = await transformAndAdd(source);
-
-      expect(added).toBeUndefined();
-    },
-  );
 
   it.each([[`import "./dep.js";`], [`const url = import.meta.url;`], [`await Promise.resolve();`]])(
     "leaves every key alone in a module with ESM syntax: %s",
@@ -365,85 +237,4 @@ describe("addModuleExportsObjectKeys", () => {
       expect(addModuleExportsObjectKeys(source, output!, esmId)).toBeUndefined();
     },
   );
-
-  it("still exports the keys of a .js file whose query ends in .mjs", async () => {
-    const source = `module.exports = { foo: 1 };`;
-    const queryId = `${id}?source=dep.mjs`;
-    const output = (await transformCommonJs(source, queryId))?.code;
-
-    expect(output).toBeDefined();
-    const added = addModuleExportsObjectKeys(source, output!, queryId);
-    expect(added).toBeDefined();
-    expect(await exportedValues(added!)).toMatchObject({ foo: 1 });
-  });
-
-  it("still exports the keys when module.exports is only read, extended or checked", async () => {
-    const source = [
-      `module.exports = { foo: 1 };`,
-      `module.exports.bar = 2;`,
-      `const api = module.exports;`,
-      `globalThis.hasModule = typeof module === "object" && api === module["exports"];`,
-    ].join("\n");
-    const { added } = await transformAndAdd(source);
-
-    expect(added).toMatch(/ as foo\b/);
-    expect((await exportedValues(added!)).foo).toBe(1);
-  });
-
-  it("reads the keys even when the module binds Object itself", async () => {
-    const source = [`module.exports = { foo: 1 };`, `const Object = null;`].join("\n");
-    const { added } = await transformAndAdd(source);
-
-    expect(added).toMatch(/ as foo\b/);
-    expect((await exportedValues(added!)).foo).toBe(1);
-  });
-
-  it("doesn't export then, which would make the namespace thenable", async () => {
-    // A `then` that isn't a function: the test runner's own interop would
-    // resolve the import through a callable one on the default export.
-    const { added } = await transformAndAdd(`module.exports = { foo: 1, then: 2 };`);
-
-    expect(added).toBeDefined();
-    expect(added).not.toMatch(/ as then\b/);
-    expect((await exportedValues(added!)).foo).toBe(1);
-  });
-
-  it("reads keys through an assignment chain and keeps the plugin's own exports once", async () => {
-    const source = [
-      `exports = module.exports = { foo: 1, member: 2 };`,
-      `module.exports.member = 3;`,
-    ].join("\n");
-    const { added } = await transformAndAdd(source);
-
-    expect(added).toBeDefined();
-    expect(added!.match(/ as member\b/g)).toHaveLength(1);
-    expect(await exportedValues(added!)).toEqual(expect.objectContaining({ foo: 1, member: 3 }));
-  });
-
-  it("leaves keys that aren't identifier names, spreads and default to the default export", async () => {
-    const source = `module.exports = { "not-an-identifier": 1, ...other, default: 2 };\nvar other = {};`;
-    const { added } = await transformAndAdd(source);
-
-    expect(added).toBeUndefined();
-  });
-
-  it("leaves module.exports assigned anything but an object literal alone", async () => {
-    const { added } = await transformAndAdd(`module.exports = makeExports();`);
-
-    expect(added).toBeUndefined();
-  });
-
-  it("doesn't let a source identifier shadow the generated bindings", async () => {
-    const source = `const __vinext_cjs_export_foo__ = "local";\nmodule.exports = { foo: "exported" };`;
-    const { added } = await transformAndAdd(source);
-
-    expect((await exportedValues(added!)).foo).toBe("exported");
-  });
-
-  it("doesn't let an escaped identifier spelling shadow the generated bindings", async () => {
-    const source = `const \\u005f_vinext_cjs_export_foo__ = "local";\nmodule.exports = { foo: "exported" };`;
-    const { added } = await transformAndAdd(source);
-
-    expect((await exportedValues(added!)).foo).toBe("exported");
-  });
 });

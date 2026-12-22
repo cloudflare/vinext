@@ -15,8 +15,6 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/app-route-react-dom-server/deps/node_modules/
 !tests/fixtures/pages-cjs-dependency/node_modules/
 !tests/fixtures/pages-cjs-dependency-linked/node_modules/
-!tests/fixtures/pages-cjs-js-named-import/node_modules/
-!tests/fixtures/pages-cjs-js-named-import/after-init/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/
 !tests/fixtures/prod-server-rebuild/commonjs/*/node_modules/

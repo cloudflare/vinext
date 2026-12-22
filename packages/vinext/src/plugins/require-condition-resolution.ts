@@ -223,13 +223,7 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
  * not preserve a synthetic `kind: "require-call"` passed through `this.resolve`.
  */
 type IdResolverFactory = typeof createIdResolver;
-// Whether the CommonJS transforms convert module `id` (whose source is `code`)
-// in `environment`: true, false, or undefined for their default.
-type CommonJsTransformFilter = (
-  id: string,
-  environment: Environment,
-  code: string,
-) => boolean | undefined;
+type CommonJsTransformFilter = (id: string, environment: Environment) => boolean | undefined;
 
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
@@ -300,7 +294,7 @@ export function createRequireConditionResolutionPlugin(
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
-        const commonjsDisposition = commonjsTransformFilter?.(cleanId, this.environment, code);
+        const commonjsDisposition = commonjsTransformFilter?.(cleanId, this.environment);
         // Only pre-resolve calls that the following CommonJS transforms
         // (vite-plugin-commonjs, vinext:commonjs-module-runner) will turn into
         // imports. Ordinary dependencies and project
@@ -322,12 +316,11 @@ export function createRequireConditionResolutionPlugin(
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
         for (const { argument, specifier } of requires) {
-          // An import branch that doesn't resolve is absent: an exports map
-          // with only a `require` condition throws on the import side, and the
-          // import side is only compared with the require side here. A
-          // require-side error stays an error, where the `require()` runs when
-          // errors are deferred, as Node's `require` throws, rather than
-          // falling back to the import branch.
+          // Where errors are deferred, an import branch that doesn't resolve
+          // is absent: an exports map with only a `require` condition throws
+          // on the import side. A require-side error stays an error where the
+          // `require()` runs, as Node's `require` throws, rather than falling
+          // back to the import branch.
           const [requireResult, importResolution] = await Promise.all([
             defersErrors
               ? resolveRequire(this.environment, specifier, id).then(
@@ -335,7 +328,9 @@ export function createRequireConditionResolutionPlugin(
                   (error: unknown) => ({ error }),
                 )
               : resolveRequire(this.environment, specifier, id).then((resolved) => ({ resolved })),
-            resolveImport(this.environment, specifier, id).catch(() => undefined),
+            defersErrors
+              ? resolveImport(this.environment, specifier, id).catch(() => undefined)
+              : resolveImport(this.environment, specifier, id),
           ]);
           if ("error" in requireResult) {
             const { error } = requireResult;

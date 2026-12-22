@@ -23,13 +23,11 @@ import {
   transformWithOxc,
 } from "vite";
 import {
-  collectBindingNames,
   hasImportAttributes,
   isTypeOnlyImport,
   parseModuleRecord,
   parseProgram,
   TRIVIA_PATTERN,
-  walkAst,
   type ModuleRecord,
 } from "./plugins/ast-utils.js";
 import {
@@ -133,7 +131,11 @@ import {
   createPagesFontOwnerManifestPlugin,
 } from "./plugins/font-owner-manifest.js";
 import { fontOwnerKey } from "./build/font-owner-manifest.js";
-import { createServerModuleScopePlugin, realDirectoryPath } from "./plugins/server-module-scope.js";
+import {
+  createServerModuleScopePlugin,
+  readPackageScopeType,
+  realDirectoryPath,
+} from "./plugins/server-module-scope.js";
 import {
   createRscScanGlobImportsPlugin,
   isRscScanGlobImportsAffected,
@@ -1001,138 +1003,6 @@ function commonjsTransformFilter(
     return transformProjectLocalCommonJs;
   }
   return undefined;
-}
-
-// The extensions Node reads as CommonJS outside any package scope.
-const LOOSE_COMMONJS_EXTENSION_RE = /\.c?js$/i;
-// The parameters of Node's CommonJS module wrapper.
-const COMMONJS_WRAPPER_NAMES = new Set(["exports", "require", "module", "__filename", "__dirname"]);
-
-/**
- * Whether `program` binds `require` anywhere (a declaration, a parameter, a
- * catch binding, an assignment or a `for-in` / `for-of` target).
- * vite-plugin-commonjs isn't scope-aware: it would turn a call of that local
- * `require` into an import.
- */
-function bindsRequire(program: ESTree.Program): boolean {
-  const names = new Set<string>();
-  walkAst(program, (node) => {
-    // Only a few node types matter here.
-    // oxlint-disable-next-line typescript/switch-exhaustiveness-check
-    switch (node.type) {
-      case "VariableDeclarator":
-        collectBindingNames(node.id, names);
-        break;
-      case "FunctionDeclaration":
-      case "FunctionExpression":
-        collectBindingNames(node.id, names);
-        for (const param of node.params) collectBindingNames(param, names);
-        break;
-      case "ArrowFunctionExpression":
-        for (const param of node.params) collectBindingNames(param, names);
-        break;
-      case "ClassDeclaration":
-      case "ClassExpression":
-        collectBindingNames(node.id, names);
-        break;
-      case "CatchClause":
-        collectBindingNames(node.param, names);
-        break;
-      case "AssignmentExpression":
-        collectBindingNames(node.left, names);
-        break;
-      // `for (require of …)` assigns it; a declaration on the left is
-      // visited as its own VariableDeclarator.
-      case "ForInStatement":
-      case "ForOfStatement":
-        if (node.left.type !== "VariableDeclaration") collectBindingNames(node.left, names);
-        break;
-      default:
-        break;
-    }
-  });
-  return names.has("require");
-}
-
-/**
- * Whether the browser should get loose `node_modules` file `code` converted
- * from CommonJS. A `.js` file isn't CommonJS when it has the syntax Node's
- * module syntax detection reads as ESM: `import` / `export`, `import.meta` or
- * top-level `await` (oxc's `hasModuleSyntax`), or a top-level lexical
- * declaration of a CommonJS wrapper parameter (`const require = …`), which
- * can't compile inside the wrapper. Code that the script parse rejects is
- * left as it is: if it parses as a module (such as a top-level `for await`,
- * which `hasModuleSyntax` doesn't report) it is ESM, as Node retries it, and
- * otherwise it isn't valid CommonJS either. CommonJS that binds `require`
- * itself ({@link bindsRequire}) is left as it is too.
- */
-function shouldConvertLooseCommonJs(code: string, isCjsExtension: boolean): boolean {
-  // `vinext:jsx-in-js` lowers JSX in a `node_modules` file with a React
-  // directive before the conversion sees it, but after
-  // `vinext:require-condition-resolution` does. Parse such a file as JSX, so
-  // both hooks reach the same answer from the raw and the lowered source.
-  const lang = hasReactDirective(code) ? "jsx" : "js";
-  const record = parseModuleRecord(code, lang);
-  if (record === null || (!isCjsExtension && record.hasModuleSyntax)) return false;
-  let program: ESTree.Program;
-  try {
-    program = parseProgram(code, { lang });
-  } catch {
-    return false;
-  }
-  if (!isCjsExtension) {
-    const names = new Set<string>();
-    for (const statement of program.body) {
-      if (statement.type === "ClassDeclaration") {
-        collectBindingNames(statement.id, names);
-      } else if (statement.type === "VariableDeclaration" && statement.kind !== "var") {
-        for (const declarator of statement.declarations) collectBindingNames(declarator.id, names);
-      }
-    }
-    for (const name of names) if (COMMONJS_WRAPPER_NAMES.has(name)) return false;
-  }
-  return !bindsRequire(program);
-}
-
-/**
- * Whether `file` (slash-normalized, without a query) is a CommonJS `.js` or
- * `.cjs` file in a `node_modules` directory that doesn't belong to a package
- * there, like Next.js's module-ids fixture's
- * `node_modules/external-module-with-long-name.js`. Node's package scope
- * lookup stops at a `node_modules` directory, so such a `.cjs` file is
- * CommonJS, and so is a `.js` one unless its syntax makes it ESM
- * ({@link shouldConvertLooseCommonJs}); an `.mjs` one stays ESM. No
- * dependency pre-bundle covers it: the browser would get its `module.exports`
- * as is.
- */
-function isLooseCommonJsNodeModulesFile(file: string, code: string): boolean {
-  if (!LOOSE_COMMONJS_EXTENSION_RE.test(file) || !file.includes("/node_modules/")) return false;
-  let directory = path.dirname(file);
-  while (path.basename(directory) !== "node_modules") {
-    if (fs.existsSync(path.join(directory, "package.json"))) return false;
-    const parent = path.dirname(directory);
-    if (parent === directory) return false;
-    directory = parent;
-  }
-  return shouldConvertLooseCommonJs(code, /\.cjs$/i.test(file));
-}
-
-/**
- * Whether vite-plugin-commonjs converts module `id` (with source `code`) in
- * `environment` as a loose `node_modules` CommonJS file
- * ({@link isLooseCommonJsNodeModulesFile}): only for the browser in dev, and
- * never an optimized dependency, which the pre-bundle already converted.
- * `vinext:require-condition-resolution` asks too, so the file's `require()`
- * calls keep the `require` condition once they become imports.
- */
-function convertsLooseCommonJsNodeModulesFile(
-  environment: Environment,
-  id: string,
-  code: string,
-): boolean {
-  if (environment.mode !== "dev" || environment.config.consumer === "server") return false;
-  if ((environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) return false;
-  return isLooseCommonJsNodeModulesFile(toSlash(stripViteModuleQuery(id)), code);
 }
 
 // Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's
@@ -3322,7 +3192,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // that vite-plugin-commonjs requires to initialize its resolver.
   let transformProjectLocalCommonJs = false;
   let transformBundledCommonJsDependencies = false;
-  let looseNodeModulesFileId: string | undefined;
   const commonJsPlugin = commonjs({
     filter(id: string) {
       // vite-plugin-commonjs's optimizeDeps pre-bundle plugin calls this filter
@@ -3330,7 +3199,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // runtime there too: its inlined dependencies (dist/deps) are already ESM,
       // and a second export facade breaks the whole dependency scan.
       if (isPathInside(__dirname, toSlash(stripViteModuleQuery(id)))) return false;
-      if (id === looseNodeModulesFileId) return true;
       return commonjsTransformFilter(
         id,
         transformProjectLocalCommonJs,
@@ -3419,27 +3287,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.
-      // The browser gets a loose node_modules file as it is in dev, so convert
-      // it as a project file. Builds leave it to Rolldown's CommonJS interop,
-      // and the dev module runner converts it for server environments.
-      const looseNodeModulesFile =
-        !bundledDependency && convertsLooseCommonJsNodeModulesFile(this.environment, id, code);
-      const userCondition =
-        looseNodeModulesFile ||
-        commonjsTransformFilter(
-          id,
-          projectLocal && isDev,
-          bundledDependency,
-          importMetaUrlCapability.isBundledCommonJsDependencyId,
-        );
+      const userCondition = commonjsTransformFilter(
+        id,
+        projectLocal && isDev,
+        bundledDependency,
+        importMetaUrlCapability.isBundledCommonJsDependencyId,
+      );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
       const previousProjectLocal = transformProjectLocalCommonJs;
       const previous = transformBundledCommonJsDependencies;
-      const previousLooseFileId = looseNodeModulesFileId;
       transformProjectLocalCommonJs = projectLocal && isDev;
       transformBundledCommonJsDependencies = bundledDependency;
-      looseNodeModulesFileId = looseNodeModulesFile ? id : undefined;
       let result: ReturnType<typeof commonJsTransform>;
       try {
         // Do not await here: the filter is consulted synchronously while this
@@ -3449,7 +3308,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       } finally {
         transformProjectLocalCommonJs = previousProjectLocal;
         transformBundledCommonJsDependencies = previous;
-        looseNodeModulesFileId = previousLooseFileId;
       }
       return Promise.resolve(result).then((transformed) => {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
@@ -3458,7 +3316,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
         if (stripped !== undefined) return { ...transformed, code: stripped };
         const withObjectKeys = addModuleExportsObjectKeys(code, transformed.code, id);
-        return withObjectKeys === undefined
+        if (withObjectKeys === undefined) return transformed;
+        // Turbopack reads a `.js` file in a `"type": "module"` package as ESM,
+        // whatever its syntax, so `module.exports` gives it no named exports.
+        // A `.cjs` file stays CommonJS there.
+        const file = toSlash(stripViteModuleQuery(id));
+        return !/\.c[jt]s$/i.test(file) && readPackageScopeType(path.dirname(file)) === "module"
           ? transformed
           : { ...transformed, code: withObjectKeys };
       });
@@ -3789,10 +3652,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // outside the root).
     createRequireConditionResolutionPlugin(
       createIdResolver,
-      (id, environment, code) => {
+      (id, environment) => {
         if (convertsCommonJsOnModuleRunner(environment, id)) return true;
         if (ownsRequireTarget(environment, id)) return false;
-        if (convertsLooseCommonJsNodeModulesFile(environment, id, code)) return true;
         return commonjsTransformFilter(id, false, false);
       },
       conditionalRequireTargets,
