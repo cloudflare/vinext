@@ -18,6 +18,7 @@ import {
   buildAppFixture,
   buildCloudflareAppFixture,
   createIsolatedFixture,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 import {
   extractRscPayloadFromPrerenderedHtml,
@@ -1862,16 +1863,22 @@ describe("prerenderApp — default mode (app-basic)", () => {
   // the destination's body on every document request to the redirecting
   // route, instead of emitting an HTTP 307 with a Location header.
   //
+  // As in Next.js's build, which prerenders every page and writes a status
+  // above 300 into its route metadata, the page's own redirect is stored with
+  // its 307 and location instead.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/routes/app-page.ts
+  //
   // See: https://github.com/cloudflare/vinext/issues/1530
-  it("skips /redirect-test instead of capturing the destination HTML", () => {
+  it("stores /redirect-test's 307 instead of capturing the destination HTML", () => {
     const r = findRoute(results, "/redirect-test");
-    expect(r).toBeDefined();
-    expect(r?.status).toBe("skipped");
-    // No HTML/RSC must be written for the redirecting route — otherwise the
-    // prod server serves the cached destination body with status 200 for
-    // every document request to /redirect-test.
-    expect(fs.existsSync(path.join(outDir, "redirect-test.html"))).toBe(false);
-    expect(fs.existsSync(path.join(outDir, "redirect-test.rsc"))).toBe(false);
+    expect(r).toMatchObject({ status: "rendered", responseStatus: 307 });
+    if (r?.status !== "rendered") throw new Error("expected /redirect-test to render");
+    expect(r.headers?.location).toBe("/about");
+    const html = fs.readFileSync(path.join(outDir, "redirect-test.html"), "utf8");
+    expect(html).not.toContain("This is the about page.");
+    const rsc = fs.readFileSync(path.join(outDir, "redirect-test.rsc"), "utf8");
+    expect(rsc).toContain("NEXT_REDIRECT;");
+    expect(rsc).not.toContain("This is the about page.");
   });
 
   // As in Next.js's build, a page's special error that escapes the shell is
@@ -3228,7 +3235,7 @@ describe("runPrerender — output: 'export' wiring", () => {
   }, 120_000);
 
   afterAll(() => {
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("throws when next.config output: 'export' and SSR routes exist", async () => {
@@ -3347,9 +3354,11 @@ describe("assertNoFatalPrerenderRoutes (#1982)", () => {
 describe("Cloudflare Workers hybrid build (cf-app-basic)", () => {
   let outDir: string;
   let allResults: PrerenderRouteResult[];
+  let root: string | undefined;
 
   beforeAll(async () => {
-    const { root, rscBundlePath } = await buildCloudflareAppFixture(CF_FIXTURE);
+    let rscBundlePath: string;
+    ({ root, rscBundlePath } = await buildCloudflareAppFixture(CF_FIXTURE));
     outDir = path.join(root, "dist", "server", "prerendered-routes");
 
     const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
@@ -3357,6 +3366,10 @@ describe("Cloudflare Workers hybrid build (cf-app-basic)", () => {
     const result = await runPrerender({ root, rscBundlePath });
     allResults = result?.routes ?? [];
   }, 180_000);
+
+  afterAll(() => {
+    if (root) removeIsolatedFixtureSync(root);
+  });
 
   // ── App Router ──────────────────────────────────────────────────────────────
 

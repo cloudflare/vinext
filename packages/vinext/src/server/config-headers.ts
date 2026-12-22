@@ -14,6 +14,9 @@ import { isCdnResponsePolicyHeader, isNonCacheableCdnResponsePolicy } from "./ca
 import {
   NEXTJS_CACHE_HEADER,
   VINEXT_CACHE_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -213,7 +216,10 @@ export function applyConfigHeadersToResponse(
     // vinext's own markers, which a config header can't forge.
     if (
       lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
-      lowerName === VINEXT_ROUTE_MISS_HEADER
+      lowerName === VINEXT_ROUTE_MISS_HEADER ||
+      lowerName === VINEXT_PRERENDER_RESUMED_ROUTE_HEADER ||
+      lowerName === VINEXT_PRERENDER_REWRITTEN_HEADER ||
+      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER
     ) {
       continue;
     }

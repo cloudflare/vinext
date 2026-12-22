@@ -120,7 +120,9 @@ describe("CSS Modules discovery", () => {
       const config = readFile(tmpDir, "vite.config.ts");
       expect(config).toContain('patchCssModules({ exportMode: "default" })');
       expect(config).toContain('localsConvention: "camelCase"');
-      expect(config).toContain("cloudflare()");
+      expect(config).toContain(
+        legacyWrangler ? 'cloudflare({ viteEnvironment: { name: "ssr" } })' : "cloudflare()",
+      );
     },
   );
 
@@ -885,7 +887,8 @@ describe("init — basic functionality", () => {
 
   it("reruns a legacy Pages Router Response Store setup without changing its Vite config", async () => {
     // The legacy Response Store deploys from its own Wrangler config rather
-    // than as an auxiliary Vite Worker, so the Pages Router Worker keeps its name.
+    // than as an auxiliary Vite Worker; the Pages Router Worker is pinned to
+    // `ssr` only so it builds to dist/server.
     setupProject(tmpDir, { router: "pages" });
     const options = {
       install: false,
@@ -900,7 +903,8 @@ describe("init — basic functionality", () => {
 
     await runInit(tmpDir, options);
     const vite = readFile(tmpDir, "vite.config.ts");
-    expect(vite).not.toContain("viteEnvironment");
+    expect(vite).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+    expect(vite).not.toContain("auxiliaryWorkers");
     await runInit(tmpDir, options);
     expect(readFile(tmpDir, "vite.config.ts")).toBe(vite);
   });

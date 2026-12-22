@@ -1677,6 +1677,16 @@ ${plugins.join("\n")}
 `;
 }
 
+/**
+ * Pins a Pages Router Worker to the `ssr` environment. vinext builds it to
+ * `dist/server`, where the legacy Wrangler start and deploy scripts read the
+ * generated `wrangler.json`; unpinned, the Worker environment takes the
+ * Worker's name and builds to `dist/<name>`. Beside the Response Store
+ * auxiliary Worker, the name also tells vinext which Worker gets the CDN
+ * adapter's entry exports.
+ */
+const PAGES_WORKER_VITE_ENVIRONMENT = `viteEnvironment: { name: "ssr" }`;
+
 /** Generate vite.config.ts for Pages Router */
 export function generatePagesRouterViteConfig(
   options: CloudflareInitOptions = DEFAULT_CLOUDFLARE_INIT_OPTIONS,
@@ -1720,7 +1730,7 @@ ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    $
     assetsBinding,
     assetsDirectory,
   ).replace(/\n/g, "\n    ")},
-    cloudflare(${legacyStaticAssets ? '{ viteEnvironment: { name: "ssr" } }' : serviceBinding ? '{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], viteEnvironment: { name: "ssr" } }' : ""}),
+    cloudflare(${options.legacyWrangler ? `{ ${PAGES_WORKER_VITE_ENVIRONMENT} }` : serviceBinding ? `{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], ${PAGES_WORKER_VITE_ENVIRONMENT} }` : ""}),
   ],${hasCssModules ? cssModulesConfigSource() : ""}
 });
 `;
@@ -2184,60 +2194,73 @@ function endsWithCommaIgnoringWhitespaceAndComments(code: string): boolean {
   return lastToken === ",";
 }
 
+type CloudflareViteEnvironment = { name: "rsc" | "ssr"; requirement: string };
+
 /**
- * The Vite environment name the Cloudflare entry Worker needs. vinext gives a
- * multi-stage adapter's entry exports to the `rsc` (App Router) or `ssr`
- * (Pages Router) Worker alone, so a Pages Router app with the Response Store
- * auxiliary Worker names its own Worker `ssr`. Legacy Wrangler setups deploy
- * the Response Store from its own Wrangler config, not as a Vite Worker.
+ * The Vite environment the Cloudflare entry Worker needs. The App Router's
+ * Worker is always `rsc`. A Pages Router Worker is pinned to `ssr` when legacy
+ * Wrangler scripts read its output from `dist/server`, and beside the Response
+ * Store auxiliary Worker, because vinext gives a multi-stage adapter's entry
+ * exports to the `ssr` Worker alone.
  */
 function requiredCloudflareViteEnvironment(
   isAppRouter: boolean,
   cache: CloudflareInitOptions | undefined,
-): "rsc" | "ssr" | undefined {
-  if (isAppRouter) return "rsc";
-  return !cache?.legacyWrangler &&
-    cache?.cdnCache === "response-store" &&
+): CloudflareViteEnvironment | undefined {
+  if (isAppRouter) {
+    return { name: "rsc", requirement: 'name: "rsc" and include "ssr" in childEnvironments' };
+  }
+  if (cache?.legacyWrangler) {
+    return {
+      name: "ssr",
+      requirement:
+        'name: "ssr" so the legacy Wrangler scripts find the Pages Router Worker in dist/server',
+    };
+  }
+  return cache?.cdnCache === "response-store" &&
     (cache.responseStoreMode ?? "service-binding") === "service-binding"
-    ? "ssr"
+    ? {
+        name: "ssr",
+        requirement: 'name: "ssr" so the Response Store auxiliary Worker keeps its own entry',
+      }
     : undefined;
 }
 
 function cloudflarePluginExpression(
-  environment: "rsc" | "ssr" | undefined,
+  environment: CloudflareViteEnvironment | undefined,
   binding: string,
 ): string {
-  return environment === "rsc"
+  return environment?.name === "rsc"
     ? `${binding}({\n  viteEnvironment: {\n    name: "rsc",\n    childEnvironments: ["ssr"],\n  },\n})`
-    : environment === "ssr"
-      ? `${binding}({ viteEnvironment: { name: "ssr" } })`
+    : environment?.name === "ssr"
+      ? `${binding}({ ${PAGES_WORKER_VITE_ENVIRONMENT} })`
       : `${binding}()`;
 }
 
 /**
  * An existing `cloudflare()` call is left as-is by `ensurePlugins`, which
  * only adds plugins that are absent. For the App Router that silently drops
- * `viteEnvironment`, so the RSC environment never runs in workerd. For a
- * Pages Router app with the Response Store auxiliary Worker, vinext couldn't
+ * `viteEnvironment`, so the RSC environment never runs in workerd. For a legacy
+ * Wrangler Pages Router app, the Worker environment would take the Worker's
+ * name and build to `dist/<name>`, not the `dist/server` the scripts read. For
+ * a Pages Router app with the Response Store auxiliary Worker, vinext couldn't
  * tell its Worker from the auxiliary one.
  */
 function ensureCloudflareViteEnvironment(
   output: MagicString,
   config: AstObject,
   binding: string,
-  environment: "rsc" | "ssr" | undefined,
+  environment: CloudflareViteEnvironment | undefined,
   code: string,
 ): void {
   if (!environment) return;
   const call = findPluginCall(config, binding);
   if (!call) return;
-  const isAppRouter = environment === "rsc";
+  const isAppRouter = environment.name === "rsc";
   const viteEnvironment = isAppRouter
     ? `viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }`
-    : `viteEnvironment: { name: "ssr" }`;
-  const requirement = isAppRouter
-    ? 'name: "rsc" and include "ssr" in childEnvironments'
-    : 'name: "ssr" so the Response Store auxiliary Worker keeps its own entry';
+    : PAGES_WORKER_VITE_ENVIRONMENT;
+  const { requirement } = environment;
   const firstArgument = call.arguments[0];
   if (!firstArgument) {
     output.appendLeft(call.end - 1, `{ ${viteEnvironment} }`);
@@ -2245,7 +2268,9 @@ function ensureCloudflareViteEnvironment(
   }
   if (firstArgument.type === "SpreadElement" || firstArgument.type !== "ObjectExpression") {
     throw new Error(
-      `The cloudflare() plugin options must be a static object for vinext init to configure the ${isAppRouter ? "App Router" : "Pages Router"} Vite environment.`,
+      isAppRouter
+        ? "The cloudflare() plugin options must be a static object for vinext init to configure the App Router Vite environment."
+        : "The cloudflare() plugin options must be a static object for vinext init to configure the Pages Router Worker environment.",
     );
   }
   const argumentObject = firstArgument as AstObject;
@@ -2267,7 +2292,9 @@ function ensureCloudflareViteEnvironment(
     }
     if (existingViteEnvironment.value.type !== "ObjectExpression") {
       throw new Error(
-        `The cloudflare() viteEnvironment option must statically set ${requirement}.`,
+        isAppRouter
+          ? 'The cloudflare() viteEnvironment option must be a static object with name: "rsc" and childEnvironments containing "ssr".'
+          : 'The cloudflare() viteEnvironment option must be a static object with name: "ssr".',
       );
     }
     const environmentObject = existingViteEnvironment.value as AstObject;
@@ -2297,7 +2324,7 @@ function ensureCloudflareViteEnvironment(
       hasSpread ||
       nameProperties.length !== 1 ||
       (isAppRouter && childEnvironmentProperties.length !== 1);
-    const hasRequiredName = name?.value.type === "Literal" && name.value.value === environment;
+    const hasRequiredName = name?.value.type === "Literal" && name.value.value === environment.name;
     const hasRequiredChild =
       !isAppRouter ||
       (childEnvironments?.value.type === "ArrayExpression" &&

@@ -488,3 +488,78 @@ describe("legacy Wrangler cache migration", () => {
     expect(staticAssets.defaultEntrypointCached).toBe(false);
   }, 280_000);
 });
+
+describe("legacy Wrangler init for the Pages Router", () => {
+  const fixture = path.resolve(import.meta.dirname, "fixtures/init-cf-legacy-pages");
+
+  function emittedWranglerConfigs(root: string): string[] {
+    const dist = path.join(root, "dist");
+    return fs
+      .readdirSync(dist)
+      .filter((entry) => fs.existsSync(path.join(dist, entry, "wrangler.json")))
+      .map((entry) => `dist/${entry}/wrangler.json`);
+  }
+
+  // The fixture's Worker is named `my-app`. Unpinned, @cloudflare/vite-plugin
+  // names the Worker environment `my_app` and builds it to dist/my_app, while
+  // the scripts legacy init writes read dist/server/wrangler.json.
+  it.each([
+    { name: "without a Vite config", viteConfig: undefined },
+    { name: "with an existing bare cloudflare() call", viteConfig: "bare-cloudflare.ts" },
+  ])(
+    "points start:vinext and deploy:vinext at the wrangler.json the build emits, $name",
+    async ({ viteConfig }) => {
+      const root = path.join(tempRoot, `legacy-pages-${viteConfig ?? "generated"}`);
+      fs.cpSync(path.join(fixture, "project"), root, { recursive: true });
+      if (viteConfig) {
+        fs.copyFileSync(
+          path.join(fixture, "vite-configs", viteConfig),
+          path.join(root, "vite.config.ts"),
+        );
+      }
+      // Legacy init installs @cloudflare/vite-plugin; reuse the workspace copy.
+      fs.mkdirSync(path.join(root, "node_modules/@cloudflare"), { recursive: true });
+      symlinkDir(
+        path.resolve(
+          import.meta.dirname,
+          "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin",
+        ),
+        path.join(root, "node_modules/@cloudflare/vite-plugin"),
+      );
+
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await init({
+          root,
+          platform: "cloudflare",
+          skipCheck: true,
+          install: false,
+          _today: "2026-09-23",
+          cloudflare: {
+            dataCache: "none",
+            cdnCache: "none",
+            legacyWrangler: true,
+            imageOptimization: "none",
+          },
+        });
+      } finally {
+        log.mockRestore();
+      }
+
+      const build = spawnSync(process.execPath, [VINEXT_CLI, "build"], {
+        cwd: root,
+        encoding: "utf-8",
+        timeout: 120_000,
+        env: { ...process.env, CI: "true" },
+      });
+      expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+      const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+      const configOf = (script: string | undefined) => script?.match(/--config (\S+)/)?.[1];
+      const emitted = emittedWranglerConfigs(root);
+      expect(emitted).toEqual([configOf(pkg.scripts["deploy:vinext"])]);
+      expect(emitted).toEqual([configOf(pkg.scripts["start:vinext"])]);
+    },
+    150_000,
+  );
+});

@@ -1,4 +1,10 @@
-import { VINEXT_ROUTE_MISS_HEADER, VINEXT_SPECIAL_ERROR_STATUS_HEADER } from "./headers.js";
+import {
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+} from "./headers.js";
 
 const ADDITIVE_RESPONSE_HEADER_NAMES = new Set(["set-cookie", "vary"]);
 
@@ -50,7 +56,10 @@ export function mergeMiddlewareResponseHeaders(
     // vinext's own markers, which middleware can't forge.
     if (
       lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
-      lowerName === VINEXT_ROUTE_MISS_HEADER
+      lowerName === VINEXT_ROUTE_MISS_HEADER ||
+      lowerName === VINEXT_PRERENDER_RESUMED_ROUTE_HEADER ||
+      lowerName === VINEXT_PRERENDER_REWRITTEN_HEADER ||
+      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER
     ) {
       continue;
     }

@@ -6,13 +6,12 @@
 // Ported from Next.js: test/production/app-dir/route-scoped-cache/route-scoped-cache.test.ts
 // https://github.com/vercel/next.js/blob/canary/test/production/app-dir/route-scoped-cache/route-scoped-cache.test.ts
 // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-server.ts
-import fs from "node:fs/promises";
 import type http from "node:http";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/hybrid-fallback-false-next-route");
 
@@ -39,7 +38,7 @@ const targets: Array<[string, () => Promise<Target>]> = [
         baseUrl,
         async close() {
           await server.close();
-          await fs.rm(root, { recursive: true, force: true });
+          await removeIsolatedFixture(root);
         },
       };
     },
@@ -68,7 +67,7 @@ const targets: Array<[string, () => Promise<Target>]> = [
         baseUrl: `http://127.0.0.1:${address.port}`,
         async close() {
           await new Promise<void>((resolve) => server.close(() => resolve()));
-          await fs.rm(root, { recursive: true, force: true });
+          await removeIsolatedFixture(root);
         },
       };
     },
@@ -115,6 +114,32 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
     const { status, html } = await render("/pages-closed/unlisted");
     expect(status).toBe(200);
     expect(routeText(html)).toBe("pages closed rest: [unlisted]");
+  });
+
+  it("renders the next matching Pages route for a path a closed App route does not list", async () => {
+    const listed = await render("/app-closed/listed");
+    expect(listed.status).toBe(200);
+    expect(routeText(listed.html)).toBe("app closed slug: listed");
+
+    const unlisted = await render("/app-closed/unlisted");
+    expect(unlisted.status).toBe(200);
+    expect(routeText(unlisted.html)).toBe("pages app-closed rest: [unlisted]");
+  });
+
+  it("skips a rejecting page when a closed App route rejects the path after it", async () => {
+    // A `fallback: false` page rejects first, then the closed App route, and
+    // the Pages catch-all after both answers.
+    const pageListed = await render("/chain/a/b/c/listed");
+    expect(pageListed.status).toBe(200);
+    expect(routeText(pageListed.html)).toBe("pages chain id: listed");
+
+    const appListed = await render("/chain/a/b/c/app-listed");
+    expect(appListed.status).toBe(200);
+    expect(routeText(appListed.html)).toBe("app chain rest: [app-listed]");
+
+    const unlisted = await render("/chain/a/b/c/unlisted");
+    expect(unlisted.status).toBe(200);
+    expect(routeText(unlisted.html)).toBe("pages chain all: [b|c|unlisted]");
   });
 
   it("answers with the App not-found page when no other route matches", async () => {
@@ -169,7 +194,7 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
   }, 180_000);
 
   afterAll(async () => {
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("assigns a warm path to the route of either router that answers it", async () => {
