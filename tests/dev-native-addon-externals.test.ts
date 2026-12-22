@@ -16,6 +16,7 @@ const NODE_MODULES = path.join(FIXTURE_ROOT, "node_modules");
 const NATIVE_ADDON_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon/index.js"));
 const WRAPPER_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon-wrapper/index.js"));
 const ESM_ENTRY = toSlash(path.join(NODE_MODULES, "esm-entry-native-addon/index.js"));
+const TYPESCRIPT_FILE = toSlash(path.join(NODE_MODULES, "native-addon/typed.cts"));
 
 async function load(id: string, bundledPackages: readonly string[] = []): Promise<unknown> {
   const plugin = createDevNativeAddonExternalsPlugin({
@@ -26,6 +27,10 @@ async function load(id: string, bundledPackages: readonly string[] = []): Promis
   });
   const hook = plugin.load;
   if (!hook || typeof hook !== "object") throw new Error("expected a load hook object");
+  // Vite runs the handler only for ids its native filter matches.
+  const filter = hook.filter?.id;
+  if (!(filter instanceof RegExp)) throw new Error("expected a load filter regex");
+  if (!filter.test(id)) return null;
   return await Reflect.apply(hook.handler, { environment: {} }, [id]);
 }
 
@@ -44,6 +49,11 @@ describe("vinext:dev-native-addon-externals", () => {
   it("leaves an ESM file in a package without a type field to the module runner", async () => {
     // Package scope alone would call it CommonJS (no `"type": "module"`).
     expect(await load(ESM_ENTRY)).toBeNull();
+  });
+
+  it("leaves a native-addon package's TypeScript file to Vite's pipeline", async () => {
+    // Node refuses to strip types in node_modules, so `require` can't load it.
+    expect(await load(TYPESCRIPT_FILE)).toBeNull();
   });
 
   it("leaves a native-addon package listed in transpilePackages to Vite's pipeline", async () => {

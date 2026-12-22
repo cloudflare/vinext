@@ -15,8 +15,10 @@ import { runsOnModuleRunner } from "./commonjs-module-runner.js";
  */
 const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gyp", "node-pre-gyp"];
 
-// A file under node_modules, with no query or only Vite's `?v=` dep version.
-const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+(?:\?v=[\w-]+)?$/;
+// A `.js` or `.cjs` file under node_modules, with no query or only Vite's
+// `?v=` dep version: the files Node itself loads as CommonJS JavaScript.
+// TypeScript stays in Vite's pipeline: Node won't strip types in node_modules.
+const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+\.c?js(?:\?v=[\w-]+)?$/;
 
 /**
  * The installed package that owns `file`: its name, and its root, the
@@ -167,9 +169,8 @@ export function createDevNativeAddonExternalsPlugin(options: {
           // An unreadable file is left to Vite's own load, which reports it.
           return null;
         }
-        const lang = /\.[cm]?ts$/i.test(file) ? "ts" : "js";
         const parsed = await parse("file.js", code, {
-          lang,
+          lang: "js",
           sourceType: "commonjs",
           preserveParens: false,
         });
