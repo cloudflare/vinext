@@ -26,11 +26,11 @@
 /** What a running action can tell, and ask, the queue. */
 export type ServerActionQueueControl = {
   /** Keeps the action at the head of the queue, after its caller settles, until the promise settles. */
-  hold(until: Promise<unknown>): void;
+  hold: (until: Promise<unknown>) => void;
   /** The action's router state is known: the next action may start. */
-  release(): void;
+  release: () => void;
   /** A navigation discarded the action: its result must not be applied. */
-  isDiscarded(): boolean;
+  isDiscarded: () => boolean;
 };
 
 type QueuedServerAction = {
