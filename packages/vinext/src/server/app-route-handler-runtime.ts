@@ -911,6 +911,13 @@ export function createTrackedAppRouteRequest(
       };
     };
 
+    // A cf descriptor carries the cf value when it is a data property or an
+    // accessor with a getter other than the policy accessor's.
+    const carriesCfValue = (descriptor: PropertyDescriptor | undefined): boolean =>
+      descriptor !== undefined &&
+      ("value" in descriptor ||
+        (descriptor.get !== undefined && descriptor.get !== controlledCfGetter));
+
     const requestHandler: ProxyHandler<NextRequest> = {
       get(target, prop, receiver): unknown {
         if (prop === "cf") {
@@ -1031,17 +1038,20 @@ export function createTrackedAppRouteRequest(
         if (prop === "cf" && requestMode === "force-static") return false;
         return Reflect.defineProperty(target, prop, descriptor);
       },
-      // Checking the request's shape (Object.keys, Object.hasOwn, `in`, a
-      // descriptor lookup, Object.freeze) reads no cf, as on a request that
-      // isn't proxied: its own cf is reported as it is, the policy accessor
-      // included, and reading its value goes through the get trap above.
+      // `in` and the request's keys read no cf. A cf descriptor is reported
+      // as it is only when it carries no cf value: the policy accessor, whose
+      // getter applies the policy itself, or an accessor without a getter. A
+      // descriptor with the value (an own data cf) or with the cf's own getter
+      // is a cf read, under the policy, because the engine reads a trap
+      // result's `value` at once (Object.keys and Object.hasOwn included).
       // force-static hides cf instead.
       getOwnPropertyDescriptor(target, prop) {
         const descriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-        if (prop !== "cf" || requestMode !== "force-static" || descriptor?.configurable === false) {
-          return descriptor;
+        if (prop !== "cf") return descriptor;
+        if (requestMode === "force-static") {
+          return descriptor?.configurable === false ? descriptor : undefined;
         }
-        return undefined;
+        return carriesCfValue(descriptor) ? accessCf(() => descriptor, undefined) : descriptor;
       },
       has(target, prop) {
         if (prop !== "cf" || requestMode !== "force-static") return Reflect.has(target, prop);
@@ -1063,14 +1073,17 @@ export function createTrackedAppRouteRequest(
         return keys.filter((key) => key !== "cf");
       },
       preventExtensions(target) {
-        // A locked request can't hide an own configurable cf, so force-static
-        // removes its getter first.
-        if (
-          requestMode === "force-static" &&
-          Reflect.getOwnPropertyDescriptor(target, "cf")?.get === controlledCfGetter &&
-          !Reflect.deleteProperty(target, "cf")
-        ) {
-          return false;
+        const descriptor = Reflect.getOwnPropertyDescriptor(target, "cf");
+        if (requestMode === "force-static") {
+          // A locked request can't hide an own configurable cf, so
+          // force-static removes its getter first.
+          if (descriptor?.get === controlledCfGetter && !Reflect.deleteProperty(target, "cf")) {
+            return false;
+          }
+        } else if (carriesCfValue(descriptor)) {
+          // Object.freeze reads the cf descriptor right after this, so apply
+          // the policy first: "error" then throws before the request changes.
+          accessCf(() => undefined, undefined);
         }
         return Reflect.preventExtensions(target);
       },

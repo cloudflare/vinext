@@ -676,42 +676,61 @@ describe("app route handler runtime helpers", () => {
     // cf (a writable data property, or an accessor with a setter) stays in
     // place, and an own intercepted property would shadow the prototype's.
     const fallbacks = [
-      (request: Request) =>
-        Object.defineProperty(request, "cf", {
-          value: metadata,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        }),
-      (request: Request) => {
-        let cf: unknown = metadata;
-        return Object.defineProperty(request, "cf", {
-          get: () => cf,
-          set: (value) => {
-            cf = value;
-          },
-          enumerable: true,
-          configurable: true,
-        });
+      {
+        carriesValue: true,
+        create: (request: Request) =>
+          Object.defineProperty(request, "cf", {
+            value: metadata,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          }),
       },
-      (request: Request) => {
-        Object.defineProperty(request, "cf", {
-          value: metadata,
-          enumerable: true,
-          configurable: true,
-        });
-        return Object.defineProperty(request, "ip", { value: undefined, configurable: true });
+      {
+        carriesValue: true,
+        create: (request: Request) => {
+          let cf: unknown = metadata;
+          return Object.defineProperty(request, "cf", {
+            get: () => cf,
+            set: (value) => {
+              cf = value;
+            },
+            enumerable: true,
+            configurable: true,
+          });
+        },
+      },
+      {
+        // Workers metadata, behind the runtime's policy getter.
+        carriesValue: false,
+        create: (request: Request) => {
+          Object.defineProperty(request, "cf", {
+            value: metadata,
+            enumerable: true,
+            configurable: true,
+          });
+          return Object.defineProperty(request, "ip", { value: undefined, configurable: true });
+        },
       },
     ];
-    const reads = [
+    // Checks that only reveal whether cf is there.
+    const shapeReads = [
       (request: NextRequest) => "cf" in request,
+      (request: NextRequest) => Reflect.ownKeys(request).includes("cf"),
+    ];
+    // Checks that read the cf descriptor, which may carry the cf value.
+    const descriptorReads = [
       (request: NextRequest) => Object.hasOwn(request, "cf"),
       (request: NextRequest) => request.propertyIsEnumerable("cf"),
       (request: NextRequest) => Object.getOwnPropertyDescriptor(request, "cf") !== undefined,
       (request: NextRequest) => Object.keys(request).includes("cf"),
     ];
+    const readCfThroughDescriptor = (request: NextRequest): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(request, "cf");
+      return descriptor?.get ? descriptor.get.call(request) : descriptor?.value;
+    };
 
-    for (const createFallback of fallbacks) {
+    for (const { carriesValue, create: createFallback } of fallbacks) {
       for (const requestMode of ["auto", "error"] as const) {
         const create = () =>
           createTrackedAppRouteRequest(
@@ -722,19 +741,46 @@ describe("app route handler runtime helpers", () => {
             },
           );
 
-        for (const read of reads) {
+        for (const read of shapeReads) {
           const tracked = create();
           expect(read(tracked.request)).toBe(true);
           expect(tracked.didAccessDynamicRequest()).toBe(false);
         }
 
-        // Freezing reads no cf either, and leaves the request fully frozen.
-        const frozen = create();
-        expect(() => Object.freeze(frozen.request)).not.toThrow();
-        expect(Object.isFrozen(frozen.request)).toBe(true);
-        expect(frozen.didAccessDynamicRequest()).toBe(false);
+        for (const read of descriptorReads) {
+          const tracked = create();
+          if (carriesValue && requestMode === "error") {
+            expect(() => read(tracked.request)).toThrow("dynamic access: request.cf");
+          } else {
+            expect(read(tracked.request)).toBe(true);
+            expect(tracked.didAccessDynamicRequest()).toBe(carriesValue);
+          }
+        }
 
-        // Reading the value still follows the request's policy.
+        // The value, from the descriptor or its getter, follows the policy.
+        const viaDescriptor = create();
+        if (requestMode === "error") {
+          expect(() => readCfThroughDescriptor(viaDescriptor.request)).toThrow(
+            "dynamic access: request.cf",
+          );
+        } else {
+          expect(readCfThroughDescriptor(viaDescriptor.request)).toBe(metadata);
+          expect(viaDescriptor.didAccessDynamicRequest()).toBe(true);
+        }
+
+        // Freezing reads the cf descriptor. In "error" mode, a descriptor
+        // with the value throws before the request changes.
+        const frozen = create();
+        if (carriesValue && requestMode === "error") {
+          expect(() => Object.freeze(frozen.request)).toThrow("dynamic access: request.cf");
+          expect(Object.isExtensible(frozen.request)).toBe(true);
+        } else {
+          expect(() => Object.freeze(frozen.request)).not.toThrow();
+          expect(Object.isFrozen(frozen.request)).toBe(true);
+          expect(frozen.didAccessDynamicRequest()).toBe(carriesValue);
+        }
+
+        // Reading the value follows the request's policy.
         const tracked = create();
         if (requestMode === "error") {
           expect(() => Reflect.get(tracked.request, "cf")).toThrow("dynamic access: request.cf");
