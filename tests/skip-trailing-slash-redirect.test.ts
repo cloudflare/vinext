@@ -1,9 +1,8 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
 
 // use-params-app-pages enables skipTrailingSlashRedirect and hosts the ported
 // Pages routes under /skip-trailing-slash/ and the App routes under /with-app-dir/.
@@ -63,7 +62,7 @@ describe.each(["development", "production"] as const)("skipTrailingSlashRedirect
 
   afterAll(async () => {
     await close?.();
-    await fs.rm(fixtureRoot, { recursive: true, force: true });
+    await removeIsolatedFixture(fixtureRoot);
   });
 
   // Next.js runs these against both routers to ensure the behavior is the same.

@@ -25,6 +25,7 @@ import {
   createIsolatedFixture,
   startWorkerdWorker,
   type WorkerdWorker,
+  removeIsolatedFixture,
 } from "./helpers.js";
 
 const CLOUDFLARE_NODE_MODULES = path.resolve(
@@ -159,7 +160,7 @@ export const config = { matcher: ["/robots.txt"] };
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("preserves Content-Length on a metadata route file convention response (robots.txt)", async () => {

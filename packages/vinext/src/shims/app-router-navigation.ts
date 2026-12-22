@@ -52,7 +52,6 @@ import {
 import {
   createRscRequestHeaders,
   createRscRequestUrl,
-  formatRscRequestPath,
   parseRscRequestPath,
   stripRscCacheBustingSearchParam,
   VINEXT_RSC_COMPATIBILITY_ID_HEADER,
@@ -97,7 +96,7 @@ import {
   type HybridClientOwner,
 } from "./internal/hybrid-client-route-owner-direct.js";
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
-import { retryScrollTo, scrollToHashTarget } from "./hash-scroll.js";
+import { retryScrollTo, scrollToAppRouterHashTarget } from "./hash-scroll.js";
 import {
   beginAppRouterScrollIntent,
   clearAppRouterScrollIntent,
@@ -112,6 +111,12 @@ import {
   releaseAppPrefetchFetchSlot,
   scheduleAppPrefetchFetch,
 } from "./internal/app-prefetch-fetch-queue.js";
+import {
+  beginPrefetchSetup,
+  cancelPendingPrefetchSetups,
+  endPrefetchSetup,
+  toAppPrefetchDestination,
+} from "./internal/app-prefetch-setup.js";
 
 const HAS_PAGES_ROUTER = process.env.__VINEXT_HAS_PAGES_ROUTER !== "false";
 const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
@@ -809,75 +814,6 @@ function evictPrefetchCacheIfNeeded(): void {
   }
 }
 
-/**
- * `router.prefetch()` calls whose asynchronous setup is still running. Each one
- * registers a token before its first `await` and re-checks `cancelled` after,
- * so superseded setup cannot register a cache entry or start a request.
- *
- * Cancellation is sticky and scoped to the destination:
- *   - a navigation to the same href (`notifyAppNavigationStart`) will fetch that
- *     route itself, so a late prefetch would duplicate the request. Navigations
- *     elsewhere leave the prefetch alone — nothing else is going to fetch it,
- *     and dropping it would make an explicit prefetch timing-dependent.
- *   - invalidating the whole cache (`invalidatePrefetchCache`, reached via
- *     `router.refresh()`) cancels every pending setup, which would otherwise
- *     repopulate one route from the pre-refresh generation.
- *
- * Sticky matters: a navigation to `/a` followed by one to `/b` must leave a
- * pending `/a` prefetch cancelled, which comparing against a "current
- * destination" value would not.
- *
- * `linkPrefetchNavigationEpoch` in link.tsx still uses a global counter for the
- * navigation case; unifying the two is tracked separately.
- */
-type PendingPrefetchSetup = { readonly destination: string; cancelled: boolean };
-const pendingPrefetchSetups = new Set<PendingPrefetchSetup>();
-
-function beginPrefetchSetup(destination: string): PendingPrefetchSetup {
-  const setup: PendingPrefetchSetup = { destination, cancelled: false };
-  pendingPrefetchSetups.add(setup);
-  return setup;
-}
-
-/** Passing `null` cancels every pending setup regardless of destination. */
-function cancelPendingPrefetchSetups(destination: string | null): void {
-  for (const setup of pendingPrefetchSetups) {
-    if (destination === null || setup.destination === destination) {
-      setup.cancelled = true;
-    }
-  }
-}
-
-/**
- * Normalize a navigation or prefetch target to the browser href both sides
- * compare on. Returns null when the target is not same-origin — no same-origin
- * prefetch can be a duplicate of it — and on the server, where
- * `navigateClientSide` can still be reached but there is nothing to cancel.
- */
-function toAppPrefetchDestination(href: string): string | null {
-  if (isServer) return null;
-  let localHref = href;
-  if (isExternalUrl(href)) {
-    const localPath = toSameOriginAppPath(href, __basePath);
-    if (localPath == null) return null;
-    localHref = localPath;
-  }
-  const browserHref = toCanonicalBrowserNavigationHref(
-    localHref,
-    window.location.href,
-    __basePath,
-    __trailingSlash,
-  );
-  try {
-    // A pathname that starts with "//" must not come back as a
-    // protocol-relative reference: the prefetch path resolves this value
-    // against the current URL again and would read its first segment as a host.
-    return formatRscRequestPath(new URL(browserHref, window.location.href));
-  } catch {
-    return browserHref.split("#", 1)[0];
-  }
-}
-
 function clearPrefetchInvalidation(entry: PrefetchCacheEntry): void {
   if (entry.invalidationTimer !== undefined) {
     clearTimeout(entry.invalidationTimer);
@@ -1483,7 +1419,19 @@ export async function fetchRouteTreeGatedPrefetch(options: {
   const routeTreeHeaders = new Headers(headers);
   routeTreeHeaders.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
   routeTreeHeaders.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
-  const routeTreeRscUrl = await createRscRequestUrl(fullHref, routeTreeHeaders);
+  // The caller's setup has already registered the payload entry and may have
+  // released its token, so this step registers its own: a cache invalidation
+  // must not let it insert a route-tree entry afterwards. Once cancelled, the
+  // payload request still goes ahead, since a navigation may be waiting on it.
+  const destination = toAppPrefetchDestination(fullHref);
+  const setup = destination === null ? null : beginPrefetchSetup(destination);
+  let routeTreeRscUrl: string;
+  try {
+    routeTreeRscUrl = await createRscRequestUrl(fullHref, routeTreeHeaders);
+  } finally {
+    if (setup !== null) endPrefetchSetup(setup);
+  }
+  if (setup?.cancelled) return fetchFullRscPayload();
   const routeTreeCacheKey = AppElementsWire.encodeCacheKey(routeTreeRscUrl, interceptionContext);
   let routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
   if (routeTreeEntry === undefined) {
@@ -2094,20 +2042,9 @@ export function applyAppRouterScrollFallback(intent: AppRouterScrollIntent): voi
     requestAnimationFrame(() => {
       if (!isLatestAppRouterScrollIntent(intent)) return;
       disableSmoothScrollDuringRouteTransition(() => {
-        scrollToHashTarget(hash);
+        scrollToAppRouterHashTarget(hash);
       });
     });
-    return;
-  }
-
-  // Next's legacy App Router scroll handler can fail to scroll when the
-  // target route's first DOM child is a React-hoisted stylesheet in <head>.
-  // The committed AppRouterScrollTarget detects that case for this navigation
-  // and marks the intent, so we must not mask the observable old-handler
-  // behavior by synthesizing a document-top scroll. The flag is per-intent: a
-  // hoisted stylesheet merely present in <head> for an unrelated navigation
-  // does not suppress this fallback.
-  if (intent.targetHoistedInHead) {
     return;
   }
 
@@ -2120,6 +2057,10 @@ function scheduleAppRouterScrollFallback(intent: AppRouterScrollIntent): void {
   queueMicrotask(() => {
     const pendingIntent = getPendingAppRouterScrollIntent();
     if (pendingIntent === null || pendingIntent.id !== intent.id) return;
+    // The route was scrolled, or had nothing to scroll, while its page is still
+    // suspended. The hash stays pending for the scroll target once the page
+    // mounts.
+    if (pendingIntent.routeScrolled || pendingIntent.heldForPage) return;
     const fallbackIntent = consumeAppRouterScrollIntent(intent);
     if (fallbackIntent) applyAppRouterScrollFallback(fallbackIntent);
   });
@@ -2320,7 +2261,7 @@ export async function navigateClientSide(
     clearAppNavigationFailureTarget(fullHref);
     commitClientNavigationState();
     if (earlyIntent.scroll) {
-      scrollToHashTarget(earlyIntent.hash);
+      scrollToAppRouterHashTarget(earlyIntent.hash);
     }
     return;
   }
@@ -2828,7 +2769,7 @@ const _appRouter: AppRouterInstance = {
         console.error("[vinext] RSC prefetch setup error:", error);
       })
       .finally(() => {
-        pendingPrefetchSetups.delete(setup);
+        endPrefetchSetup(setup);
       });
   },
 };
@@ -2892,6 +2833,44 @@ export const appRouterInstance = _appRouter;
 // Helpers
 // ---------------------------------------------------------------------------
 
+type NavigationEntryIdentity = { id: string; key: string };
+
+function readCurrentNavigationEntry(): NavigationEntryIdentity | null {
+  const navigation = (
+    window as Window & { navigation?: { currentEntry?: NavigationEntryIdentity | null } }
+  ).navigation;
+  return navigation?.currentEntry ?? null;
+}
+
+// Runs a History API write that isn't the router's own and keeps the marks
+// the App Router's missed-traversal check (readMissedTraversalActivationHref)
+// reads: a raw write marks the Navigation API entry it landed on, and a
+// replace with an App Router state clears its entry's mark, as Next.js's
+// `__NA` passthrough makes that entry the router's again. The original method
+// may be a wrapper installed before boot that drops the write, or makes it and
+// then throws, so the write counts as landed when the current entry's id
+// changed: a push makes a new entry, a replace a new id under the same key.
+function writeTrackedHistoryEntry(
+  state: ClientNavigationState,
+  kind: "raw" | "app-owned",
+  write: () => void,
+): void {
+  if (state.rawHistoryEntryKeys === null) {
+    write();
+    return;
+  }
+  const entryIdBeforeWrite = readCurrentNavigationEntry()?.id;
+  try {
+    write();
+  } finally {
+    const entry = readCurrentNavigationEntry();
+    if (entry !== null && entry.id !== entryIdBeforeWrite) {
+      if (kind === "raw") state.rawHistoryEntryKeys?.add(entry.key);
+      else state.rawHistoryEntryKeys?.delete(entry.key);
+    }
+  }
+}
+
 // Listen for popstate on the client
 if (!isServer) {
   const state = getClientNavigationState();
@@ -2952,11 +2931,13 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.originalPushState.call(
-        window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
-        unused,
-        url,
+      writeTrackedHistoryEntry(state, "raw", () =>
+        state.originalPushState.call(
+          window.history,
+          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          unused,
+          url,
+        ),
       );
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "push",
@@ -2986,7 +2967,9 @@ if (!isServer) {
       }
       if (isAppOwnedHistoryState(data)) {
         const previousHistoryState = window.history.state;
-        state.originalReplaceState.call(window.history, data, unused, url);
+        writeTrackedHistoryEntry(state, "app-owned", () =>
+          state.originalReplaceState.call(window.history, data, unused, url),
+        );
         getNavigationRuntime()?.functions.commitAppOwnedHistoryStateWrite?.(
           "replace",
           previousHistoryState,
@@ -2994,11 +2977,13 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      state.originalReplaceState.call(
-        window.history,
-        createExternalHistoryStatePreservingMetadata(data, window.history.state),
-        unused,
-        url,
+      writeTrackedHistoryEntry(state, "raw", () =>
+        state.originalReplaceState.call(
+          window.history,
+          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          unused,
+          url,
+        ),
       );
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "replace",

@@ -3,7 +3,6 @@ import { UnrecognizedActionError } from "vinext/shims/unrecognized-action-error"
 
 const SERVER_ACTION_NOT_FOUND_DOCS =
   "https://nextjs.org/docs/messages/failed-to-find-server-action";
-const SERVER_ACTION_NOT_FOUND_BODY = "Server action not found.";
 
 function getServerActionNotFoundPrefix(actionId: string | null): string {
   return `Failed to find Server Action${actionId ? ` "${actionId}"` : ""}.`;
@@ -44,7 +43,7 @@ export function isServerActionNotFoundError(error: unknown, actionId: string | n
   // `@vitejs/plugin-rsc` raises two different "no such server reference"
   // errors depending on the build mode. Both mean the same thing — the
   // referenced server action id isn't in the runtime manifest — and must
-  // surface as Next.js' 404 + action-not-found header rather than a generic
+  // surface as Next.js' 400/409 + action-not-found header rather than a generic
   // 500. The progressive (no-JS) path also hits this in `decodeAction(body)`
   // before it has any actionId in hand, so match these patterns whether or
   // not the caller has resolved an action id from request headers.
@@ -90,27 +89,80 @@ export function isServerActionNotFoundError(error: unknown, actionId: string | n
   );
 }
 
-export function createServerActionNotFoundResponse(): Response {
-  return new Response(SERVER_ACTION_NOT_FOUND_BODY, {
-    status: 404,
-    headers: {
-      [SERVER_ACTION_NOT_FOUND_HEADER]: "1",
-      "content-type": "text/plain",
-    },
-  });
+/**
+ * Next.js' Server Reference id length. Next.js treats any id of this length as
+ * plausible (`mightBeServerReferenceId`):
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/server-reference-info.ts
+ */
+const NEXTJS_SERVER_REFERENCE_ID_LENGTH = 42;
+
+/**
+ * Whether `id` has the shape of a `@vitejs/plugin-rsc` Server Action id, the
+ * only ids this deployment can load: `<referenceKey>#<exportName>`, where the
+ * reference key is a 12-hex-digit hash in builds and a Vite module URL (always
+ * starting with `/`) in dev. plugin-rsc loads an action with `id.split("#")`,
+ * so exactly one `#` separates the two parts.
+ */
+export function isPluginRscServerActionId(id: string): boolean {
+  return /^(?:[0-9a-f]{12}|\/[^#]+)#[^#]+$/.test(id);
 }
 
 /**
- * Log the unknown action id, clear the request context, and build the 404.
- * Shared by action forwarding, action execution, and the RSC handler.
+ * Whether `id` has the shape of a Server Action id a deployment of this app
+ * could have produced. The counterpart of Next.js' `mightBeServerReferenceId`.
+ *
+ * Besides plugin-rsc's ids, an id in Next.js' own format (any 42 characters)
+ * is plausible, as in Next.js: a client still running the app's earlier
+ * Next.js build sends one, and it gets the 409 deployment-skew answer, not 400.
+ */
+export function mightBeServerActionId(id: string): boolean {
+  return id.length === NEXTJS_SERVER_REFERENCE_ID_LENGTH || isPluginRscServerActionId(id);
+}
+
+/** 400 for a malformed Server Action request, 409 for an unavailable action. */
+export type UnrecognizedServerActionStatus = 400 | 409;
+
+/**
+ * Next.js answers a malformed action id with 400, and a well-formed id that
+ * isn't in the current deployment (or a request without an id) with 409.
+ *
+ * Mirrors `getUnrecognizedActionStatusCode` in Next.js:
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
+ */
+export function getUnrecognizedServerActionStatus(
+  actionId: string | null,
+): UnrecognizedServerActionStatus {
+  return actionId !== null && !mightBeServerActionId(actionId) ? 400 : 409;
+}
+
+export function createServerActionNotFoundResponse(
+  status: UnrecognizedServerActionStatus = 409,
+): Response {
+  return new Response(
+    status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+    {
+      status,
+      headers: {
+        [SERVER_ACTION_NOT_FOUND_HEADER]: "1",
+        "content-type": "text/plain",
+      },
+    },
+  );
+}
+
+/**
+ * Log the unknown action id, clear the request context, and build the 400 or
+ * 409 response. Shared by action forwarding, action execution, and the RSC
+ * handler. The status defaults to the classification of `actionId`.
  */
 export function respondServerActionNotFound(
   actionId: string | null,
   clearRequestContext: () => void,
+  status: UnrecognizedServerActionStatus = getUnrecognizedServerActionStatus(actionId),
 ): Response {
   console.warn(getServerActionNotFoundMessage(actionId));
   clearRequestContext();
-  return createServerActionNotFoundResponse();
+  return createServerActionNotFoundResponse(status);
 }
 
 function isServerActionNotFoundResponse(response: Pick<Response, "headers">): boolean {

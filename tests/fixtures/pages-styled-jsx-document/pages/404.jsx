@@ -1,0 +1,13 @@
+// A status page renders through the error-page path, under the custom document.
+export default function NotFound() {
+  return (
+    <main>
+      <style jsx>{`
+        h1 {
+          color: crimson;
+        }
+      `}</style>
+      <h1>styled-jsx not found</h1>
+    </main>
+  );
+}

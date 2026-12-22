@@ -22,13 +22,14 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable, pipeline } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
+import { REBUILD_IMPORT_PARAM } from "./rebuild-import-param.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -137,6 +138,7 @@ import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal, type NodeStaticFileHost } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
+import { prerenderEndpointErrorBody } from "./prerender-error-log.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
@@ -180,16 +182,20 @@ function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: 
  * diverge between the two copies. See
  * https://github.com/cloudflare/vinext/issues/1923.
  *
- * A `?t=<mtime>` query string is appended only when the same path is
- * imported again after a rebuild (different mtime) — e.g. test suites that
- * rebuild a fixture to the same output path within one process — where the
- * bare URL's cache entry would return the stale previous build. Note this
- * rebuild branch trades the single-instance guarantee back: chunks that
- * import the entry by bare path still resolve to the FIRST build's cache
- * entry, so freshness and single-instance only hold together on the first
- * import of a path. Production processes import each entry path exactly
- * once and always get both. {@link importServerEntryModule} refreshes the
- * fixed-name per-build values module itself.
+ * A `?vinext-rebuild=<mtime>` query string is appended only when the same
+ * path is imported again after a rebuild (different mtime) — e.g. test suites
+ * that rebuild a fixture to the same output path within one process — where
+ * the bare URL's cache entry would return the stale previous build.
+ * {@link importServerEntryModule} then passes the query on to every module
+ * the entry loads from its output roots (see enableRebuildImportScope), so
+ * the rebuilt entry, its chunks and the fixed-name SSR entry form a module
+ * graph of their own, and chunks importing the entry back resolve to the
+ * rebuilt instance, and drops the output's CommonJS modules from the
+ * `require` cache. Production processes import each entry path exactly once
+ * and never take this branch. {@link importServerEntryModule} also refreshes
+ * the fixed-name per-build values module itself, for loaders that bypass
+ * Node's resolve hooks (the Vitest module runner), where only the entry is
+ * reloaded.
  *
  * The entry is imported via its canonical real path: the bundler
  * canonicalizes module ids with fs.realpathSync.native, so chunks evaluate
@@ -217,9 +223,9 @@ export function resolveServerEntryImportUrl(
   }
   bare.buildValuesVersion ??= buildValuesVersion;
   if (bare.buildValuesVersion === buildValuesVersion || buildValuesVersion === undefined) {
-    return bare.mtime === mtime ? href : `${href}?t=${mtime}`;
+    return bare.mtime === mtime ? href : `${href}?${REBUILD_IMPORT_PARAM}=${mtime}`;
   }
-  return `${href}?t=${mtime}-${buildValuesVersion}`;
+  return `${href}?${REBUILD_IMPORT_PARAM}=${mtime}-${buildValuesVersion}`;
 }
 
 export function rememberCurrentServerEntryImportMtime(entryPath: string): void {
@@ -330,7 +336,15 @@ export async function importServerEntryModule(
   const entryRequire = createServerEntryRequire(entryPath);
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
-  return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  if (!entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) return load();
+  // The entry is imported under its real path, whose directory a symlinked
+  // entry file does not share.
+  const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];
+  // Loaded only for a same-path rebuild, so a server that imports each entry
+  // once never loads the hook or `node:worker_threads`.
+  const { importRebuiltServerEntry } = await import("./rebuild-import-scope.js");
+  return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
@@ -2526,6 +2540,21 @@ function readPagesServerEntryPageRoutes(value: unknown): PagesServerEntryPageRou
   return Array.isArray(value) && value.every(isPagesServerEntryPageRoute) ? value : undefined;
 }
 
+// The staged headers a page's `res` starts from: its cache policy, and a data
+// request's matched path, which Next.js sets on `res` before the page renders.
+const INITIAL_PAGE_RESPONSE_HEADERS = ["Cache-Control", "x-nextjs-matched-path"] as const;
+
+function initialPageResponseHeaders(stagedHeaders: Headers | undefined): Headers | undefined {
+  let headers: Headers | undefined;
+  for (const name of INITIAL_PAGE_RESPONSE_HEADERS) {
+    const value = stagedHeaders?.get(name);
+    if (value === null || value === undefined) continue;
+    headers ??= new Headers();
+    headers.set(name, value);
+  }
+  return headers;
+}
+
 /**
  * Start the Pages Router production server.
  *
@@ -2824,8 +2853,11 @@ async function createPagesRouterRequestHandler(
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
-        res.writeHead(500);
-        res.end((e as Error).message);
+        // The build prints the error with its stack, as `next build` does.
+        // Build the body before the head, so nothing can fail in between.
+        const body = JSON.stringify(prerenderEndpointErrorBody(e));
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(body);
       }
       return;
     }
@@ -3134,9 +3166,7 @@ async function createPagesRouterRequestHandler(
                     ...options,
                     originalUrl: originalRenderUrl,
                   },
-                  stagedHeaders?.has("Cache-Control")
-                    ? new Headers({ "Cache-Control": stagedHeaders.get("Cache-Control")! })
-                    : undefined,
+                  initialPageResponseHeaders(stagedHeaders),
                 )
             : null,
         handleApi:

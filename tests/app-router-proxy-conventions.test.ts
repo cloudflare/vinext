@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { ViteDevServer } from "vite";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/proxy-conventions");
 const APP_FIXTURE_NODE_MODULES = path.resolve(
@@ -58,7 +58,7 @@ async function startFixture(
 afterEach(async () => {
   await server?.close();
   server = undefined;
-  if (fixtureDir) await fs.rm(fixtureDir, { recursive: true, force: true });
+  if (fixtureDir) await removeIsolatedFixture(fixtureDir);
   fixtureDir = undefined;
 });
 

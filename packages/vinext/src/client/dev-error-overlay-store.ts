@@ -8,7 +8,16 @@ export type Source =
   | "uncaught"
   | "caught"
   | "window-error"
-  | "unhandledrejection";
+  | "unhandledrejection"
+  | "console-error"
+  // A Pages Router console.error of an Error, which Next.js shows as a
+  // Runtime Error.
+  | "pages-console-error";
+
+// Whether a report came from console.error, in either router.
+export function isConsoleErrorSource(source: Source): boolean {
+  return source === "console-error" || source === "pages-console-error";
+}
 
 export type ReportedError = {
   id: number;
@@ -20,6 +29,10 @@ export type ReportedError = {
   projectRoot: string | undefined;
   codeFrame: OverlayCodeFrame | undefined;
   componentStack: string | undefined;
+  // The React environment a replayed log came from ("Server", "Prerender").
+  environmentName?: string;
+  // Reports with the same key are one issue; the later ones are dropped.
+  dedupeKey?: string;
 };
 
 export type OverlayCodeFrame = {
@@ -66,10 +79,28 @@ export function getOverlaySnapshot(): OverlayState {
   return snapshot;
 }
 
-export function reportToOverlay(error: Omit<ReportedError, "id">): number {
-  // Any new error pops the dialog open, regardless of source or current
-  // state. The developer can minimize once they've taken stock; subsequent
-  // failures will re-expand.
+export function reportToOverlay(
+  error: Omit<ReportedError, "id">,
+  options: { expand?: boolean } = {},
+): { id: number; inserted: boolean } {
+  // A new error pops the dialog open, whatever the current state. The
+  // developer can minimize once they've taken stock; subsequent failures will
+  // re-expand. An error reported with `expand: false` (a console error, which
+  // Next.js shows collapsed) leaves a minimized or closed overlay minimized.
+  const expand = options.expand ?? true;
+  // As in Next.js's mergeErrorEvent, a duplicate leaves the overlay as it is.
+  // Returns the entry it matched (inserted: false), else the new entry's id.
+  // A key matches when either side came from console.error; runtime reports
+  // stay one entry each, as before (selectUnreportedInitialDevServerErrors
+  // counts them per React report).
+  if (error.dedupeKey !== undefined) {
+    const existing = snapshot.errors.find(
+      (entry) =>
+        entry.dedupeKey === error.dedupeKey &&
+        (isConsoleErrorSource(entry.source) || isConsoleErrorSource(error.source)),
+    );
+    if (existing) return { id: existing.id, inserted: false };
+  }
   const id = nextErrorId++;
   const next = [...snapshot.errors, { ...error, id }];
   const dropped = next.length > MAX_DEV_OVERLAY_ERRORS ? next.length - MAX_DEV_OVERLAY_ERRORS : 0;
@@ -77,10 +108,10 @@ export function reportToOverlay(error: Omit<ReportedError, "id">): number {
   snapshot = {
     errors,
     index: errors.length - 1,
-    minimized: false,
+    minimized: expand ? false : snapshot.errors.length === 0 || snapshot.minimized,
   };
   emit();
-  return id;
+  return { id, inserted: true };
 }
 
 export function updateOverlayErrorStack(
