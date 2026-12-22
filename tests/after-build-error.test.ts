@@ -232,11 +232,14 @@ describe("after() errors at build time fail the build", () => {
   // during the build's prerender, before any component renders or
   // executeAfter() runs (server/app-render/create-component-tree.tsx).
   // A layout's `revalidate = 0` wins over its page's `force-static`, as the
-  // layout is visited first.
+  // layout is visited first. An unmatched slot's default is a bare
+  // `__DEFAULT__` node, so its slot layout's `force-static` doesn't cover the
+  // default's `revalidate = 0`.
   for (const route of [
     "/force-dynamic-page-throws-in-after/:id",
     "/revalidate-zero-layout/page-throws-in-after",
     "/revalidate-zero-layout/force-static-page-throws-in-after",
+    "/default-slot-config",
   ]) {
     it(`leaves ${route}, dynamic by its segment config, dynamic without running its after() work`, () => {
       expect(result.routes.find((r) => r.route === route)).toMatchObject({
