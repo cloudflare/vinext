@@ -224,6 +224,38 @@ describe("Pages Worker request stage", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  // Ported from Next.js: fetchInternalImage runs the route a local source
+  // reaches and rejects its status outside 200-299
+  // (packages/next/src/server/image-optimizer.ts).
+  it("keeps the status a page or API route answers an image source with", async () => {
+    const fetchAsset = vi.fn(async () => new Response(null, { status: 404 }));
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async (_request, props) =>
+        new Response("source", { status: props.kind === "pages-api" ? 403 : 404 }),
+    );
+    const results = [];
+    for (const source of ["/gssp-missing", "/api/hello"]) {
+      const response = await handleRequestStage(
+        new Request(`https://example.com/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`),
+        undefined,
+        { waitUntil() {}, assets: { fetch: fetchAsset } },
+        dispatch,
+      );
+      results.push({ source, status: response.status, body: await response.text() });
+    }
+
+    const body = '"url" parameter is valid but internal response is invalid';
+    expect(results).toEqual([
+      { source: "/gssp-missing", status: 404, body },
+      { source: "/api/hello", status: 403, body },
+    ]);
+    // The source runs outside the image request's shared cache.
+    expect(dispatch.mock.calls.map(([, props, options]) => [props.kind, options])).toEqual([
+      ["pages-page", { cache: "bypass" }],
+      ["pages-api", { cache: "bypass" }],
+    ]);
+  });
+
   it("dispatches an ordinary page with a versioned build envelope", async () => {
     const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("remote"));
     const response = await handleRequestStage(

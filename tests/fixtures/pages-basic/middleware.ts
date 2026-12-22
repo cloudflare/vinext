@@ -285,7 +285,7 @@ export function middleware(request: NextRequest) {
     return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });
   }
 
-  // The same rewrite for an image source: the matched page can override
+  // The same rewrite for an image source: the matched page overrides
   // middleware's status, so the image handler must not send that 404.
   if (url.pathname === "/middleware-status-gssp-redirect.png") {
     return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });

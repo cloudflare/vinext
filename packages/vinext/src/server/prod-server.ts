@@ -71,7 +71,6 @@ import {
 import { notFoundResponse } from "./http-error-responses.js";
 import {
   isServableFilesystemRoute,
-  pagesPipelineResultStatus,
   runPagesRequest,
   wrapMiddlewareWithBasePath,
   type PagesPipelineDeps,
@@ -3057,10 +3056,37 @@ async function createPagesRouterRequestHandler(
           ? (request, _ctx, opts) => runMiddleware(request, middlewareCtx, opts)
           : null;
 
+      // Render a page for a request whose URL before `_next/data`
+      // normalization is `originalUrl`, which the page sees as `req.url`.
+      const renderPagesRoute = (originalUrl: string): PagesPipelineDeps["renderPage"] =>
+        typeof renderPage === "function"
+          ? (
+              request: Request,
+              resolvedUrl: string,
+              options?: PagesRenderOptions,
+              stagedHeaders?: Headers,
+            ) =>
+              renderPage(
+                request,
+                resolvedUrl,
+                ssrManifest,
+                // Background ISR work goes to its waitUntil, which a
+                // graceful shutdown waits for.
+                createNodeExecutionContext(),
+                stagedHeaders,
+                { ...options, originalUrl },
+                stagedHeaders?.has("Cache-Control")
+                  ? new Headers({ "Cache-Control": stagedHeaders.get("Cache-Control")! })
+                  : undefined,
+              )
+          : null;
+
       // The public file the pipeline serves for an anonymous GET of an image
-      // source, with the Cache-Control staged for it; the pipeline's status
-      // (and a redirect's Location) when that is outside 200-299; or null when
-      // it answers 2xx without a public file.
+      // source, with the Cache-Control staged for it; the status (and a
+      // redirect's Location) the source answers with when that is outside
+      // 200-299, a page or API route it reaches included; or null when it
+      // answers 2xx without a public file. Like Next.js' fetchInternalImage,
+      // a route the source reaches runs, so its own status is kept.
       const resolvePublicImageSource = async (
         sourceUrl: URL,
       ): Promise<
@@ -3103,8 +3129,7 @@ async function createPagesRouterRequestHandler(
             runMiddleware: runNodeMiddleware
               ? wrapMiddlewareWithBasePath(runNodeMiddleware, basePath, sourceHadBasePath)
               : null,
-            renderPage: null,
-            handleApi: null,
+            renderPage: renderPagesRoute(strippedSourcePathname + sourceUrl.search),
             serveFilesystemRoute: async (
               candidate,
               stagedHeaders,
@@ -3140,13 +3165,12 @@ async function createPagesRouterRequestHandler(
             },
           },
         );
-        if (result.type === "response") cancelResponseBody(result.response);
-        const status = pagesPipelineResultStatus(result);
-        if (status === null) return null;
+        // With every callback supplied, the pipeline answers with a response.
+        if (result.type !== "response") return null;
+        cancelResponseBody(result.response);
+        const { status } = result.response;
         if (status < 200 || status > 299) {
-          const location =
-            result.type === "response" ? result.response.headers.get("Location") : null;
-          return { status, location };
+          return { status, location: result.response.headers.get("Location") };
         }
         return isImageSourceBodyStatus(status) ? source : null;
       };
@@ -3190,31 +3214,7 @@ async function createPagesRouterRequestHandler(
         runMiddleware: runNodeMiddleware
           ? wrapMiddlewareWithBasePath(runNodeMiddleware, basePath, hadBasePath)
           : null,
-        renderPage:
-          typeof renderPage === "function"
-            ? (
-                request: Request,
-                resolvedUrl: string,
-                options?: PagesRenderOptions,
-                stagedHeaders?: Headers,
-              ) =>
-                renderPage(
-                  request,
-                  resolvedUrl,
-                  ssrManifest,
-                  // Background ISR work goes to its waitUntil, which a
-                  // graceful shutdown waits for.
-                  createNodeExecutionContext(),
-                  stagedHeaders,
-                  {
-                    ...options,
-                    originalUrl: originalRenderUrl,
-                  },
-                  stagedHeaders?.has("Cache-Control")
-                    ? new Headers({ "Cache-Control": stagedHeaders.get("Cache-Control")! })
-                    : undefined,
-                )
-            : null,
+        renderPage: renderPagesRoute(originalRenderUrl),
         handleApi:
           typeof handleApi === "function"
             ? (request: Request, apiUrl: string, _ctx: unknown, stagedHeaders: Headers) => {

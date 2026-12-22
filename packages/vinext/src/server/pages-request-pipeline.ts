@@ -470,11 +470,6 @@ export type PagesPipelineResult =
   | {
       type: "render";
       resolvedUrl: string;
-      /**
-       * Whether a page route matches the resolved URL, so the render is not
-       * the 404 of a miss. Undefined without a `matchPageRoute` dependency.
-       */
-      pageMatched: boolean | undefined;
       renderOptions: PagesRenderOptions | undefined;
       stagedHeaders: HeaderRecord;
       /** Post-middleware request headers — dev adapters apply these to req.headers before SSR. */
@@ -503,19 +498,6 @@ export type PagesPipelineResult =
   // `render`/`api` intent via `hasAppDir`, not here. Kept as forward-compat surface
   // for a future pipeline-level passthrough; prod/worker adapters never observe it.
   | { type: "next" };
-
-/**
- * The status a pipeline result answers with, when it is known without running
- * a page or API route: a response's own status, or, for a render no page
- * matches, middleware's status or else the 404 it answers. Null when a matched
- * page, an API route or the adapter decides it: a matched page can override
- * middleware's status (a getServerSideProps redirect keeps its 307).
- */
-export function pagesPipelineResultStatus(result: PagesPipelineResult): number | null {
-  if (result.type === "response") return result.response.status;
-  if (result.type !== "render" || result.pageMatched !== false) return null;
-  return result.middlewareStatus ?? 404;
-}
 
 /**
  * Run the Pages Router request pipeline.
@@ -1459,10 +1441,9 @@ export async function runPagesRequest(
   refreshDataRewriteHeader();
   if (devPageMatch) setFrameworkRequestRoute(matchedPathnameForRoute(devPageMatch.route.pattern));
 
-  const devRenderIntent = (match: PageRouteMatch | null): PagesPipelineResult => ({
+  const devRenderIntent = (): PagesPipelineResult => ({
     type: "render",
     resolvedUrl,
-    pageMatched: deps.matchPageRoute ? match !== null : undefined,
     renderOptions:
       noFallbackRoutes.length > 0
         ? { ...(isDataReq ? { isDataReq: true } : {}), noFallbackRoutes: [...noFallbackRoutes] }
@@ -1478,8 +1459,8 @@ export async function runPagesRequest(
       const resumed = await resumePastNoFallback(pattern);
       if (!resumed) return null;
       if ("result" in resumed) return resumed.result;
-      return buildMiddlewarePrefetchSkipResult(resumed.match) ?? devRenderIntent(resumed.match);
+      return buildMiddlewarePrefetchSkipResult(resumed.match) ?? devRenderIntent();
     },
   });
-  return devRenderIntent(devPageMatch);
+  return devRenderIntent();
 }

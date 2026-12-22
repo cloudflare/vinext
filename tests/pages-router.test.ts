@@ -8974,10 +8974,30 @@ describe("Production server middleware (Pages Router)", () => {
     expect(await res.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
-  it("does not answer an image source with middleware's status when a matched page can override it", async () => {
-    // The image handler doesn't render the page, so its own 307 is unknown
-    // here. Middleware's 404 is not final and must not be sent; the source
-    // keeps the generic invalid-image 400.
+  // Ported from Next.js: fetchInternalImage runs the route a local source
+  // reaches and rejects its status outside 200-299
+  // (packages/next/src/server/image-optimizer.ts).
+  it("keeps the status a page or API route answers an image source with", async () => {
+    for (const [source, status] of [
+      // getServerSideProps returns `notFound: true`.
+      ["/posts/missing", 404],
+      // The API route answers 400 without a `kind`.
+      ["/api/custom-revalidate-cache", 400],
+    ] as const) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      expect(res.status, source).toBe(status);
+      expect(await res.text(), source).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
+  });
+
+  it("does not answer an image source with middleware's status when a matched page overrides it", async () => {
+    // Middleware's 404 is not final: the page's getServerSideProps redirect
+    // keeps its 307, which is followed to an HTML page, an invalid image.
     const res = await fetch(
       `${prodUrl}/_next/image?url=${encodeURIComponent("/middleware-status-gssp-redirect.png")}&w=640&q=75`,
       { headers: { accept: "image/webp" } },

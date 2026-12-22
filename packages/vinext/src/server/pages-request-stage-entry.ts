@@ -7,7 +7,6 @@
 
 import {
   fetchWorkerFilesystemRoute,
-  pagesPipelineResultStatus,
   runPagesRequest,
   wrapMiddlewareWithBasePath,
 } from "./pages-request-pipeline.js";
@@ -858,10 +857,38 @@ async function handleRequestImpl(
       },
     };
 
+    // A page or API route an image source reaches runs in the response stage,
+    // outside this request's shared cache and cache state: only its status is
+    // read.
+    const dispatchImageSourceStage = (
+      stageRequest: Request,
+      props: WorkerResponseStageProps,
+    ): Promise<Response> =>
+      dispatchResponseStage(stageRequest, props, { cache: "bypass" }, env, ctx);
+    const imageSourceStageEnvelope = (
+      stageRequest: Request,
+      resolvedUrl: string,
+      stagedHeaders: Headers | undefined,
+    ): Omit<
+      PagesPageResponseStageProps,
+      "kind" | "renderOptions" | "resolvedUrl" | "sharedAcrossHosts"
+    > => ({
+      buildId: pagesEntry.buildId,
+      cacheability: {
+        policyHeaders: null,
+        probeMode: null,
+        resolvedRoutePathname: new URL(resolvedUrl, stageRequest.url).pathname,
+      },
+      protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+      requestHost: new URL(stageRequest.url).host,
+      stagedHeaders: [...(stagedHeaders ?? new Headers())],
+    });
+
     // Run an image source through the pipeline as a direct request without the
     // caller's headers, like Next.js' fetchInternalImage, so middleware admits
     // it. Only a public file the pipeline selects with a 2xx outcome is served;
-    // a status outside 200-299 is returned for the image handler to report.
+    // a status outside 200-299 is returned for the image handler to report,
+    // including the one a page or API route the source reaches answers with.
     const resolvePublicImageSource = async (
       sourceRequest: Request,
       sourceAssets: AssetFetcher,
@@ -898,8 +925,20 @@ async function handleRequestImpl(
             typeof runMiddleware === "function"
               ? wrapMiddlewareWithBasePath(runMiddleware, basePath, sourceHadBasePath)
               : null,
-          renderPage: null,
-          handleApi: null,
+          renderPage: (stageRequest, resolvedUrl, options, stagedHeaders) =>
+            dispatchImageSourceStage(stageRequest, {
+              ...imageSourceStageEnvelope(stageRequest, resolvedUrl, stagedHeaders),
+              kind: "pages-page",
+              renderOptions: options ?? null,
+              resolvedUrl,
+              sharedAcrossHosts: false,
+            }),
+          handleApi: (stageRequest, apiUrl, _ctx, stagedHeaders) =>
+            dispatchImageSourceStage(stageRequest, {
+              ...imageSourceStageEnvelope(stageRequest, apiUrl, stagedHeaders),
+              apiUrl,
+              kind: "pages-api",
+            }),
           serveFilesystemRoute: async (
             candidate,
             _stagedHeaders,
@@ -926,24 +965,23 @@ async function handleRequestImpl(
           },
         },
       );
-      if (sourceResult.type === "response") {
-        await sourceResult.response.body?.cancel().catch(() => {});
+      // With every callback supplied, the pipeline answers with a response.
+      if (sourceResult.type !== "response") {
+        await sourceAsset?.body?.cancel().catch(() => {});
+        return null;
       }
-      const sourceStatus = pagesPipelineResultStatus(sourceResult);
-      if (sourceStatus !== null && (sourceStatus < 200 || sourceStatus > 299)) {
+      await sourceResult.response.body?.cancel().catch(() => {});
+      const sourceStatus = sourceResult.response.status;
+      if (sourceStatus < 200 || sourceStatus > 299) {
         await sourceAsset?.body?.cancel().catch(() => {});
         // The image handler reports a status outside 200-299 as the source's,
         // or follows a redirect's Location.
         return internalResponseStatusOnly(
           sourceStatus,
-          sourceResult.type === "response" ? sourceResult.response.headers.get("Location") : null,
+          sourceResult.response.headers.get("Location"),
         );
       }
-      if (
-        sourceResult.type === "response" &&
-        isImageSourceBodyStatus(sourceResult.response.status) &&
-        sourceAsset !== null
-      ) {
+      if (isImageSourceBodyStatus(sourceStatus) && sourceAsset !== null) {
         // The pipeline staged middleware and `headers()` values on its response.
         const { withStagedCacheControl } = await import("./worker-image-optimization.js");
         return withStagedCacheControl(

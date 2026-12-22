@@ -60,28 +60,22 @@ type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
 const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 
-// An image source is served only as a public file, so it never renders a page.
-// A miss keeps the 404 its not-found page answers, which the image endpoint
-// reports. A route it reaches answers as a 2xx that is not a public file,
-// which the image endpoint rejects as an invalid image: the status composed
-// over that placeholder is not read, since a real render can override
-// middleware's status.
-async function fetchImageSourceWithoutRender(
+// An image source is served only as a public file. A route it reaches runs,
+// like Next.js' fetchInternalImage, so the image endpoint reports the status
+// it answers with outside 200-299, and rejects any 2xx as an invalid image.
+// The route runs outside this request's shared cache and cacheability probe:
+// only its status is read.
+async function fetchImageSource(
   sourceRequest: Request,
   ctx: ExecutionContextLike,
+  dispatchResponseStage: DispatchAppWorkerResponseStage,
   assets: VinextAssetFetcher,
 ): Promise<Response | null> {
-  let routeMatched = false;
-  const rejectResponseStage: DispatchAppWorkerResponseStage = (_request, props) => {
-    if (props.kind === "app-not-found") return Promise.resolve(new Response(null, { status: 404 }));
-    routeMatched = true;
-    return Promise.resolve(new Response(null));
-  };
+  const dispatchSourceStage: DispatchAppWorkerResponseStage = (stageRequest, props) =>
+    dispatchResponseStage(stageRequest, props, { cache: "bypass" });
   const response = await runWithExecutionContext(ctx, () =>
-    requestRscHandler(sourceRequest, ctx, rejectResponseStage, null, false, null),
+    requestRscHandler(sourceRequest, ctx, dispatchSourceStage, null, false, null),
   );
-  // The placeholder has no body to cancel.
-  if (routeMatched) return null;
   const { fetchSignalledPublicFile } = await import("./worker-image-optimization.js");
   return fetchSignalledPublicFile(response, sourceRequest, assets);
 }
@@ -266,7 +260,7 @@ async function handleRequest(
         clientBuildFiles,
         // The source runs outside this request's cacheability probe.
         fetchPublicFile: (sourceRequest) =>
-          fetchImageSourceWithoutRender(sourceRequest, requestCtx, assets),
+          fetchImageSource(sourceRequest, requestCtx, dispatchResponseStage, assets),
       },
     );
   } else if (assets) {
