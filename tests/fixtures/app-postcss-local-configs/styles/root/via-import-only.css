@@ -1,5 +1,0 @@
-@import "../dir4/only-imports.css";
-
-.root-via-import-only {
-  background-color: red;
-}

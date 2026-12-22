@@ -1,7 +1,0 @@
-/* Comments and @layer statements may come before @import. */
-@layer base;
-@import "../dir1/imported.css";
-
-.dir4-importer {
-  color: red;
-}

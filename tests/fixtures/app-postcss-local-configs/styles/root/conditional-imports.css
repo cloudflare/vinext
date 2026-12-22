@@ -1,8 +1,0 @@
-@import "../dir4/plain.css";
-@import "../dir4/child.css" screen;
-@import "../dir4/child.css" supports(display: grid);
-@import "../dir4/child.css" layer(base);
-
-.root-conditional-imports {
-  background-color: red;
-}
