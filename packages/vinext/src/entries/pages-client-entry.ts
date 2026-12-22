@@ -263,6 +263,7 @@ async function hydrate() {
   let hydrateRootOptions;
   if (import.meta.env.DEV) {
     const overlay = await import("vinext/dev-error-overlay");
+    overlay.interceptPagesDevConsoleErrors();
     overlay.installDevErrorOverlay();
     overlay.installViteHmrErrorHandler(import.meta.hot);
     overlay.reportInitialDevServerErrors();
