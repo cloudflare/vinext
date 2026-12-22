@@ -316,11 +316,14 @@ describe("resolve-alias-false (dev, user Vite alias)", () => {
 
   beforeAll(async () => {
     // `overridden-lib` is aliased to `false` in next.config.mjs, and to a real
-    // module here. Explicit Vite aliases take precedence over next.config ones.
+    // module here, and so is `per-compiler-lib/server`, which only the server
+    // compiler aliases to `false`. Explicit Vite aliases take precedence over
+    // next.config ones.
+    const userAliasTarget = path.join(FIXTURE_DIR, "lib/user-alias-target.js");
     ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
       appRouter: true,
       resolve: {
-        alias: { "overridden-lib": path.join(FIXTURE_DIR, "lib/user-alias-target.js") },
+        alias: { "overridden-lib": userAliasTarget, "per-compiler-lib/server": userAliasTarget },
       },
     }));
   }, 60_000);
@@ -332,6 +335,17 @@ describe("resolve-alias-false (dev, user Vite alias)", () => {
   it("resolves a dependency's import to the user alias target during SSR", async () => {
     const { html } = await fetchHtml(baseUrl, "/client");
     expect(html).toContain("from-user-alias");
+  });
+
+  it("resolves a specifier aliased to false for one compiler to the user alias target", async () => {
+    const importer = path.join(FIXTURE_DIR, "app/api/per-compiler/route.js");
+    for (const env of ["rsc", "ssr"] as const) {
+      const resolved = await server.environments[env].pluginContainer.resolveId(
+        "per-compiler-lib/server",
+        importer,
+      );
+      expect(resolved?.id).toMatch(/\/lib\/user-alias-target\.js(?:\?|$)/);
+    }
   });
 
   it("pre-bundles a dependency for the browser against the user alias target", async () => {
