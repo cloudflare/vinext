@@ -287,7 +287,7 @@ const explicitColorPlugin = {
   },
 };
 
-type LatePostcssHook = (config: { css?: { postcss?: unknown } }) => unknown;
+type LatePostcssHook = (config: { css?: { postcss?: unknown } }) => UserConfig | void;
 const returnPostcss =
   (postcss: object): LatePostcssHook =>
   () => ({ css: { postcss } });
