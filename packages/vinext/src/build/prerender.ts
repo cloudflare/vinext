@@ -2242,11 +2242,15 @@ export async function prerenderApp({
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
             // A page's own render error fails a default build, as in
-            // `next build`; a static export fails for every error anyway.
+            // `next build`; a static export fails for every error anyway. A
+            // speculative render that failed is skipped: its error may follow
+            // a dynamic API read, which makes the page dynamic in Next.js.
             const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
             const fatal =
               renderError === "1" ||
-              (mode === "default" && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR);
+              (mode === "default" &&
+                !isSpeculative &&
+                renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR);
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's

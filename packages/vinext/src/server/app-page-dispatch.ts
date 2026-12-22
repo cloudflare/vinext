@@ -783,7 +783,7 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
     response = await options.pprRuntime.run(options.pprFallbackShell, dispatch);
   }
   if (response.status >= 500) {
-    response = markAppPagePrerenderRenderError(response, options.request);
+    response = markAppPagePrerenderRenderError(response);
   }
 
   return options.isRscRequest ? response : traceResponseStart(response);
@@ -794,14 +794,15 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
  * prerender, so the build fails for it. Next.js throws any render error while
  * it prerenders at build time (app-render.tsx: `if (renderError !== undefined
  * && renderOpts.isBuildTimePrerendering) throw renderError.thrownValue`).
- * A speculative prerender, of a page without segment config, is skipped when
- * it fails instead: its error may follow a dynamic API read, which makes the
- * page dynamic in Next.js.
+ * The prerender step decides whether the mark is fatal: it skips a failed
+ * speculative prerender, of a page without segment config, whose error may
+ * follow a dynamic API read, which makes the page dynamic in Next.js. The
+ * speculative request header doesn't reach every server entry (a Cloudflare
+ * Workers bundle filters it out), so it isn't read here.
  */
-function markAppPagePrerenderRenderError(response: Response, request: Request): Response {
+function markAppPagePrerenderRenderError(response: Response): Response {
   if (
     process.env.VINEXT_PRERENDER !== "1" ||
-    request.headers.get(VINEXT_PRERENDER_SPECULATIVE_HEADER) === "1" ||
     response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)
   ) {
     return response;
