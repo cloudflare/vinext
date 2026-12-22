@@ -1089,4 +1089,12 @@ describe("isAppNotFoundPagePrerenderDynamic", () => {
     // built-in page.
     expect(isAppNotFoundPagePrerenderDynamic([{ runtime: "edge" }], null)).toBe(false);
   });
+
+  it("ignores a global-not-found page's runtime, but not its revalidate or dynamic", () => {
+    expect(isAppNotFoundPagePrerenderDynamic([], { runtime: "edge" }, true)).toBe(false);
+    expect(isAppNotFoundPagePrerenderDynamic([], { revalidate: 0, runtime: "edge" }, true)).toBe(
+      true,
+    );
+    expect(isAppNotFoundPagePrerenderDynamic([], { dynamic: "force-dynamic" }, true)).toBe(true);
+  });
 });

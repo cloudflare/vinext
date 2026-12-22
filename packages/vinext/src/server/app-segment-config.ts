@@ -419,11 +419,15 @@ export function isEdgeRuntime(runtime: string | undefined): boolean {
  * as any page's does (server/app-render/create-component-tree.tsx). A user's
  * not-found file also inherits `runtime` from its layouts, though a built-in
  * page (`page` null) doesn't (build/get-static-info-including-layouts.ts), and
- * the build never exports an edge-runtime page (build/index.ts).
+ * the build never exports an edge-runtime page (build/index.ts). A
+ * global-not-found page's `runtime` is ignored (`ignoreRuntime`): Next.js
+ * still builds and prerenders it as a Node page
+ * (test/production/segment-config-precedence/segment-config-precedence-global-not-found.test.ts).
  */
 export function isAppNotFoundPagePrerenderDynamic(
   layouts: readonly (Readonly<Record<string, unknown>> | null | undefined)[],
   page: Readonly<Record<string, unknown>> | null,
+  ignoreRuntime = false,
 ): boolean {
   const segments: (AppRouteSegmentConfigModule | null | undefined)[] = [...layouts, page];
   if (
@@ -432,6 +436,7 @@ export function isAppNotFoundPagePrerenderDynamic(
   ) {
     return true;
   }
+  if (ignoreRuntime) return false;
   const runtime = resolveAppPageStaticGenerationRuntime(
     (page === null ? [] : segments).map((segment) => segment?.runtime),
   );

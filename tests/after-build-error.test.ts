@@ -313,6 +313,37 @@ for (const variant of ["force-dynamic", "edge"] as const) {
   });
 }
 
+// Next.js ignores a runtime export in global-not-found: /_not-found still
+// builds as a Node page and is prerendered, so its after() work runs and a
+// failed task fails the build.
+// test/production/segment-config-precedence/segment-config-precedence-global-not-found.test.ts
+describe("after() errors in an edge-runtime global-not-found page at build time fail the build", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-global-not-found-edge-"));
+    result = await prerenderFixture(
+      path.resolve(import.meta.dirname, "./fixtures/app-after-build-error-global-not-found-edge"),
+      outDir,
+      { experimental: { globalNotFound: true } },
+    );
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails /404 as fatal", () => {
+    expect(result.routes.find((r) => r.route === "/404")).toEqual({
+      route: "/404",
+      status: "error",
+      error: 'My cool error thrown inside after on route "/_not-found"',
+      fatal: true,
+    });
+  });
+});
+
 // Next.js' exportAppPage awaits afterRunner.executeAfter() right after it
 // buffers the render, before it reads the status, so a 404 page that
 // redirects still fails the build on a failed after() task.
