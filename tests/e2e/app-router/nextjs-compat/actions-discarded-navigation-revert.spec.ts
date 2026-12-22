@@ -261,4 +261,50 @@ test.describe("Server Action queue", () => {
     expect(new URL(page.url()).pathname).toBe(ORIGIN);
     await expect(page.locator("#stamp")).toHaveAttribute("data-render", initialRender);
   });
+  // Like Next.js, whose redirecting action keeps the head of the queue until
+  // its reducer returns the redirect's state, B runs from the redirect
+  // target, though A's caller already rejected.
+  test("an action queued behind a redirecting action runs from the redirect target", async ({
+    page,
+  }) => {
+    const { gate } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-redirect");
+    const actionA = await heldA;
+
+    await expectNoNewActionRequest(page, gate, async () => {
+      await page.click("#dispatch-b");
+      await expect(page.locator("#status-b")).toHaveAttribute("data-status", "pending");
+    });
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "redirected");
+    await expect(page.locator("#status-b")).toHaveAttribute("data-status", "b-result");
+    expect(gate.actionRequests).toHaveLength(2);
+    expect(new URL(gate.actionRequests[1].url()).pathname).toBe(DEST);
+    await expectOnDestination(page);
+  });
+
+  // A raw history.pushState dispatches ACTION_RESTORE in Next.js, which
+  // discards the action in flight: its revalidated tree, rendered for the URL
+  // before the write, is not applied, and the deferred refresh renders the
+  // URL the write set.
+  test("a shallow history.pushState discards the action in flight", async ({ page }) => {
+    const { gate, initialRender } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-revalidate");
+    const actionA = await heldA;
+
+    await page.click("#shallow-push");
+    await expect(page.locator("#search")).toHaveText("shallow=1");
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "revalidated");
+    await expect(page.locator("#stamp")).not.toHaveAttribute("data-render", initialRender);
+    await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
+    await expect(page.locator("#search")).toHaveText("shallow=1");
+    expect(new URL(page.url()).search).toBe("?shallow=1");
+  });
 });

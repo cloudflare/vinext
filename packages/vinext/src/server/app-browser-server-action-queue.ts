@@ -10,21 +10,31 @@
  * - Like Next.js' navigate reducer, a navigation holds the queue until its
  *   new router state is known: here, until its payload is dispatched (or it
  *   settles without one). The waiting actions then run against that state,
- *   while React may still be rendering it.
+ *   while React may still be rendering it. A newer navigation takes the place
+ *   of an older one, as it does at the head of Next.js' queue.
+ * - An action can keep its place at the head after its caller settles, until
+ *   the state it produces is known (a redirect's render), as Next.js rejects
+ *   the caller of a redirecting action while its reducer still runs.
  * - A refresh requested by a discarded action that revalidated runs once,
  *   when nothing is in flight, nothing waits and no navigation is still
  *   pending: the refresh re-renders the URL the page shows.
  */
 
+/** Keeps the action at the head of the queue until the promise settles. */
+export type HoldServerActionQueue = (until: Promise<unknown>) => void;
+
 type QueuedServerAction = {
-  start: () => Promise<unknown>;
+  start: (holdQueue: HoldServerActionQueue) => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
 };
 
 export type ServerActionQueue = {
   /** Starts the action once every action before it and every pending navigation settled. */
-  run<T>(start: () => Promise<T>): Promise<T>;
+  run<T>(start: (holdQueue: HoldServerActionQueue) => Promise<T>): Promise<T>;
+  /** Whether an action runs that no navigation has discarded. */
+  hasActionInFlight(): boolean;
+  hasPendingNavigation(): boolean;
   /** A navigation started: it discards the action in flight and holds the queue. */
   markNavigationStart(navigationId: number): void;
   /** The navigation's new router state was dispatched: it no longer holds the queue. */
@@ -46,8 +56,9 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
   // discarded action is no longer here and doesn't advance the queue when it
   // settles.
   let inFlight: QueuedServerAction | null = null;
-  // Navigations whose new router state isn't known yet: they hold the queue.
-  const holdingNavigations = new Set<number>();
+  // The latest navigation, while its new router state isn't known: it holds
+  // the queue.
+  let holdingNavigation: number | null = null;
   // Navigations that haven't settled yet: they hold the deferred refresh.
   const activeNavigations = new Set<number>();
   let refreshPending = false;
@@ -80,33 +91,39 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
   }
 
   function runNext(): void {
-    if (inFlight !== null || holdingNavigations.size > 0) return;
+    if (inFlight !== null || holdingNavigation !== null) return;
     const action = waiting.shift();
     if (action === undefined) {
       if (refreshPending && isIdle()) queueRefreshFlush();
       return;
     }
     inFlight = action;
+    const holds: Promise<unknown>[] = [];
     let result: Promise<unknown>;
     try {
-      result = action.start();
+      result = action.start((until) => holds.push(until));
     } catch (error) {
       result = Promise.reject(error);
     }
+    // The caller settles with the action's result; the queue moves on once
+    // the holds the action registered settle too.
+    const settleAfterHolds = (settleCaller: () => void) => {
+      if (holds.length === 0) {
+        settle(action);
+        settleCaller();
+        return;
+      }
+      settleCaller();
+      void Promise.allSettled(holds).then(() => settle(action));
+    };
     result.then(
-      (value) => {
-        settle(action);
-        action.resolve(value);
-      },
-      (error: unknown) => {
-        settle(action);
-        action.reject(error);
-      },
+      (value) => settleAfterHolds(() => action.resolve(value)),
+      (error: unknown) => settleAfterHolds(() => action.reject(error)),
     );
   }
 
   return {
-    run<T>(start: () => Promise<T>): Promise<T> {
+    run<T>(start: (holdQueue: HoldServerActionQueue) => Promise<T>): Promise<T> {
       return new Promise<T>((resolve, reject) => {
         waiting.push({
           start,
@@ -116,16 +133,24 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
         runNext();
       });
     },
+    hasActionInFlight() {
+      return inFlight !== null;
+    },
+    hasPendingNavigation() {
+      return activeNavigations.size > 0;
+    },
     markNavigationStart(navigationId) {
-      holdingNavigations.add(navigationId);
+      holdingNavigation = navigationId;
       activeNavigations.add(navigationId);
       inFlight = null;
     },
     markNavigationDispatched(navigationId) {
-      if (holdingNavigations.delete(navigationId)) runNext();
+      if (holdingNavigation !== navigationId) return;
+      holdingNavigation = null;
+      runNext();
     },
     markNavigationSettled(navigationId) {
-      holdingNavigations.delete(navigationId);
+      if (holdingNavigation === navigationId) holdingNavigation = null;
       activeNavigations.delete(navigationId);
       runNext();
     },

@@ -1,12 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
-import { echo, reject, revalidate } from "./actions";
+import { useRouter, useSearchParams } from "next/navigation";
+import { echo, redirectToDest, reject, revalidate } from "./actions";
 
 // Rendered in the layout so the statuses survive navigations.
 export function Controls() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const [a, setA] = useState("idle");
   const [b, setB] = useState("idle");
   const [c, setC] = useState("idle");
@@ -36,6 +37,17 @@ export function Controls() {
       setA(await revalidate());
     } catch {
       setA("rejected");
+    }
+  }
+
+  async function dispatchRedirect() {
+    setA("pending");
+    try {
+      await redirectToDest();
+      setA("resolved");
+    } catch {
+      // The redirect rejects the caller while the router follows it.
+      setA("redirected");
     }
   }
 
@@ -77,6 +89,9 @@ export function Controls() {
       <button id="dispatch-revalidate" onClick={dispatchRevalidate}>
         dispatch revalidating action
       </button>
+      <button id="dispatch-redirect" onClick={dispatchRedirect}>
+        dispatch redirecting action
+      </button>
       <button id="dispatch-b" onClick={dispatchB}>
         dispatch queued action
       </button>
@@ -89,6 +104,10 @@ export function Controls() {
       <button id="dispatch-c" onClick={dispatchC}>
         dispatch probe action
       </button>
+      <button id="shallow-push" onClick={() => window.history.pushState(null, "", "?shallow=1")}>
+        shallow push
+      </button>
+      <div id="search">{searchParams.toString()}</div>
       <div id="status-a" data-status={a}>
         a:{a}
       </div>
