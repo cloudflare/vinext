@@ -38,6 +38,17 @@ export type PrerenderStore = {
    * before it accepts a prerender.
    */
   readonly trackPrerenderCacheRead?: (settled: Promise<void>) => void;
+  /**
+   * Counts a `"use cache"` call's read from once its key is built until
+   * `settled` resolves, like Next.js's `cacheSignal.beginRead()` and
+   * `endRead()`, for `prerenderCacheInputReady`.
+   */
+  readonly trackPrerenderCacheLookup?: (settled: Promise<void>) => void;
+  /**
+   * Resolves once no read counted by `trackPrerenderCacheLookup` is pending,
+   * after a microtask and a tick, like Next.js's `cacheSignal.inputReady()`.
+   */
+  readonly prerenderCacheInputReady?: () => Promise<void>;
 };
 
 export type CacheStore = {

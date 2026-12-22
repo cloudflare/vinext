@@ -195,11 +195,13 @@ describe("prerender cache reads", () => {
     );
   });
 
-  it("accepts a call whose argument is another call that settles later", async () => {
+  it("accepts a call whose argument is another call whose lookup outlasts the timeout", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
-    // Each lookup takes 50ms, so the argument resolves well after a tick.
-    const { prerender } = await setUp(50);
+    // Each lookup takes 400ms, longer than the 300ms timeout, while each fill
+    // is quick. Like Next.js's `cacheSignal.inputReady()`, the outer call's
+    // input isn't cut off while the inner call's read is still running.
+    const { prerender } = await setUp(400);
     const inner = registerCachedFunction(
       async () => "data",
       "test:prerender-cache-read-input-inner",

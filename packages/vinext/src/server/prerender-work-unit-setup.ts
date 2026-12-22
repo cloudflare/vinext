@@ -39,6 +39,14 @@ function waitForImmediateThenTimer(): Promise<void> {
   });
 }
 
+function nextTick(callback: () => void): void {
+  if (typeof process !== "undefined" && typeof process.nextTick === "function") {
+    process.nextTick(callback);
+  } else {
+    queueMicrotask(callback);
+  }
+}
+
 function runWithWorkUnit(
   fn: () => Promise<Response>,
   options?: { cacheComponents?: boolean; route?: string | (() => string) },
@@ -80,6 +88,35 @@ async function runWithPrerenderWorkUnitOwner(
     pendingReads.add(settled);
     void settled.then(() => pendingReads.delete(settled));
   };
+  // The reads of calls whose key is built, for `prerenderCacheInputReady`.
+  // Ported from Next.js: `inputReady()` and `noMorePendingCaches()` in
+  // packages/next/src/server/app-render/cache-signal.ts.
+  let pendingLookups = 0;
+  const inputReadyListeners: Array<() => void> = [];
+  let inputCheckPending = false;
+  const checkInputReady = () => {
+    if (inputCheckPending) return;
+    inputCheckPending = true;
+    queueMicrotask(() =>
+      nextTick(() => {
+        inputCheckPending = false;
+        if (pendingLookups !== 0) return;
+        for (const listener of inputReadyListeners.splice(0)) listener();
+      }),
+    );
+  };
+  const trackPrerenderCacheLookup = (settled: Promise<void>) => {
+    pendingLookups++;
+    void settled.then(() => {
+      pendingLookups--;
+      if (pendingLookups === 0) checkInputReady();
+    });
+  };
+  const prerenderCacheInputReady = () =>
+    new Promise<void>((resolve) => {
+      inputReadyListeners.push(resolve);
+      if (pendingLookups === 0) checkInputReady();
+    });
   const render = workUnitAsyncStorage.run(
     {
       type: "prerender",
@@ -88,6 +125,8 @@ async function runWithPrerenderWorkUnitOwner(
       signalPrerenderBailout: signalBailout,
       signalPrerenderError: signalError,
       trackPrerenderCacheRead,
+      trackPrerenderCacheLookup,
+      prerenderCacheInputReady,
     },
     fn,
   );

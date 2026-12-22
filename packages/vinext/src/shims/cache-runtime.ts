@@ -339,6 +339,14 @@ type UseCacheFillTimeoutCall = {
    * (`beginPrerenderCacheRead`).
    */
   endRead?: () => void;
+  /** Resolves when the call's read of the owning prerender ends. */
+  readSettled?: Promise<void>;
+  /** Counts the call's read for the prerender's `inputReady`, once its key is built. */
+  trackLookup?: (settled: Promise<void>) => void;
+  /** Set once `trackLookup` counted the call's read. */
+  lookupTracked?: boolean;
+  /** Resolves once no call whose key is built is still reading. */
+  inputReady?: () => Promise<void>;
   /** Set once the call's fill arms it: a nested fill doesn't arm it again. */
   armed: boolean;
 };
@@ -370,6 +378,8 @@ function prepareUseCacheFillTimeout(
   let route: string | undefined;
   let record: (error: Error) => void;
   let track: ((settled: Promise<void>) => void) | undefined;
+  let trackLookup: ((settled: Promise<void>) => void) | undefined;
+  let inputReady: (() => Promise<void>) | undefined;
   switch (workUnit?.type) {
     case "prerender":
     case "prerender-runtime": {
@@ -381,6 +391,8 @@ function prepareUseCacheFillTimeout(
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
       track = workUnit.trackPrerenderCacheRead;
+      trackLookup = workUnit.trackPrerenderCacheLookup;
+      inputReady = workUnit.prerenderCacheInputReady;
       break;
     }
     case "request":
@@ -413,7 +425,7 @@ function prepareUseCacheFillTimeout(
   } else {
     error = new UseCacheTimeoutError(route ?? "unknown route");
   }
-  return { error, record, track, armed: false };
+  return { error, record, track, trackLookup, inputReady, armed: false };
 }
 
 /**
@@ -428,11 +440,23 @@ function prepareUseCacheFillTimeout(
  */
 function beginPrerenderCacheRead(timeout: UseCacheFillTimeoutCall | undefined): void {
   if (!timeout?.track || timeout.endRead) return;
-  timeout.track(
-    new Promise<void>((resolve) => {
-      timeout.endRead = resolve;
-    }),
-  );
+  timeout.readSettled = new Promise<void>((resolve) => {
+    timeout.endRead = resolve;
+  });
+  timeout.track(timeout.readSettled);
+}
+
+/**
+ * Once the call's key is built, counts its read for the prerender's
+ * `inputReady`, like the `cacheSignal.beginRead()` Next.js makes after
+ * `encodeReply` of the key: the inputs of other calls aren't cut off while it
+ * runs (`startUseCacheInputTimeout`).
+ */
+function beginPrerenderCacheLookup(timeout: UseCacheFillTimeoutCall | undefined): void {
+  beginPrerenderCacheRead(timeout);
+  if (!timeout?.readSettled || timeout.lookupTracked) return;
+  timeout.lookupTracked = true;
+  timeout.trackLookup?.(timeout.readSettled);
 }
 
 function boundUseCacheInput<T>(
@@ -459,31 +483,43 @@ type UseCacheInputTimeout = {
  * then times out on the missing input. vinext has no prospective render that
  * fills the caches an input waits on first, so it can't cut inputs off early
  * without failing pages whose inputs are other cache calls. The input gets the
- * fill's timeout instead, and fails with the same error. The call's read of
- * the owning prerender opens here, so a page that doesn't wait on the call
- * still fails.
+ * fill's timeout instead, and fails with the same error. Like Next.js's
+ * prospective render, which aborts only once `cacheSignal.inputReady()`
+ * resolves, the timer starts once no other call whose key is built is still
+ * reading, so an input backed by another cache call can settle first. The
+ * call's read of the owning prerender opens here, so a page that doesn't wait
+ * on the call still fails.
  */
 function startUseCacheInputTimeout(
   timeout: UseCacheFillTimeoutCall | undefined,
 ): UseCacheInputTimeout | undefined {
   if (!timeout) return undefined;
   beginPrerenderCacheRead(timeout);
-  const { error, record } = timeout;
+  const { error, record, inputReady } = timeout;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let cleared = false;
   const timedOut = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      record(error);
-      reject(error);
-      controller.abort(error);
-    }, getUseCacheFillTimeoutMs());
+    const arm = () => {
+      if (cleared) return;
+      timer = setTimeout(() => {
+        record(error);
+        reject(error);
+        controller.abort(error);
+      }, getUseCacheFillTimeoutMs());
+    };
+    if (inputReady) void inputReady().then(arm);
+    else arm();
   });
   // Only a race that is still pending observes the rejection.
   timedOut.catch(() => {});
   return {
     signal: controller.signal,
     bound: (input) => Promise.race([input, timedOut]),
-    clear: () => clearTimeout(timer),
+    clear: () => {
+      cleared = true;
+      clearTimeout(timer);
+    },
   };
 }
 
@@ -1524,7 +1560,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         keySeed,
         flightArgumentsKey(flightArguments),
       );
-      beginPrerenderCacheRead(fillTimeout);
+      beginPrerenderCacheLookup(fillTimeout);
       let callArgs = (await rsc.decodeReply(restoreFlightReply(flightArguments), {
         temporaryReferences: serverReferences,
       })) as TArgs;
