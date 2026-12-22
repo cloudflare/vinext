@@ -5,9 +5,11 @@
  * does for its image optimizer's local sources. The response streams what is
  * written to it into a Fetch Response.
  */
+import { statSync } from "node:fs";
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { Readable, Writable } from "node:stream";
+import path from "pathslash";
 import type { NodeImageSourceHost } from "./image-source-host.js";
 
 class MockedRequest extends Readable {
@@ -171,10 +173,12 @@ class MockedResponse extends Writable {
     statusMessage?: string | Record<string, HeaderValue> | readonly unknown[],
     headers?: Record<string, HeaderValue> | readonly unknown[],
   ): this {
+    // As in Node, a status message in the headers' place stands for them only
+    // when no headers follow it: writeHead(200, undefined, headers) keeps them.
     if (typeof statusMessage === "string") {
       this.statusMessage = statusMessage;
     } else {
-      headers = statusMessage;
+      headers ??= statusMessage;
     }
     // As in Node, headers passed to writeHead replace those set with
     // setHeader.
@@ -237,7 +241,9 @@ class MockedResponse extends Writable {
           : ArrayBuffer.isView(chunk)
             ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
             : new Uint8Array(chunk as ArrayBuffer);
-      if (bytes.byteLength > 0 && !isNullBodyStatus(this.statusCode)) {
+      // Like Next.js' MockedResponse, an empty write is still a chunk: the
+      // reader tells a body that emits none from one that emits an empty one.
+      if (!isNullBodyStatus(this.statusCode)) {
         const room = this.#maximumResponseBody + 1 - this.#bodySize;
         const overLimit = bytes.byteLength >= room;
         // A copy, since a writer may reuse its buffer.
@@ -349,17 +355,76 @@ type ConnectHandler = (
   next: (error?: unknown) => void,
 ) => void;
 
+export type StaticFileCheckOptions = {
+  /** Directories Vite's static middlewares serve files from. */
+  roots: readonly string[];
+  /** Vite's `base`, which its base middleware strips before them. */
+  base: string;
+  /** Whether `/@fs/<absolute path>` serves a file, as in Vite's dev server. */
+  rawFs: boolean;
+};
+
+/**
+ * Whether Vite's static middlewares (sirv over its public directory and root
+ * in dev, over the client build in preview) serve a file for `sourceUrl`.
+ * They serve it to any method.
+ */
+export function createViteStaticFileCheck(
+  options: StaticFileCheckOptions,
+): (sourceUrl: string) => boolean {
+  const base = options.base.endsWith("/") ? options.base.slice(0, -1) : options.base;
+  const roots = options.roots.map((root) => path.resolve(root));
+  const isFile = (file: string): boolean => {
+    try {
+      return statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  return (sourceUrl) => {
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(new URL(sourceUrl, "http://vinext.invalid").pathname);
+    } catch {
+      return false;
+    }
+    if (base && (pathname === base || pathname.startsWith(`${base}/`))) {
+      pathname = pathname.slice(base.length) || "/";
+    }
+    if (options.rawFs && pathname.startsWith("/@fs/")) {
+      const file = pathname.slice("/@fs".length);
+      // `/@fs/C:/...` on Windows.
+      return isFile(/^\/[A-Za-z]:/.test(file) ? file.slice(1) : file);
+    }
+    return roots.some((root) => {
+      const file = path.resolve(root, `.${pathname}`);
+      return file.startsWith(`${root}/`) && isFile(file);
+    });
+  };
+}
+
 /**
  * Dispatch local image sources through a Connect middleware stack, such as a
  * Vite dev or preview server's, as Next.js' fetchInternalImage dispatches them
  * through its router. The request carries no header but Host, which Vite's
  * host check and the URL the handlers build read.
+ *
+ * Like Next.js' router, which answers a static file to GET and HEAD only
+ * (router-server.ts), a source `isStaticFile` names is a 405 to any other
+ * method: Vite's static middlewares would serve it to any method.
  */
-export function createNodeImageSourceHost(handler: ConnectHandler): NodeImageSourceHost {
+export function createNodeImageSourceHost(
+  handler: ConnectHandler,
+  isStaticFile?: (sourceUrl: string) => boolean,
+): NodeImageSourceHost {
   return (req, sourceUrl, method, signal, maximumResponseBody) =>
     new Promise<Response | null>((resolve) => {
       if (signal.aborted) {
         resolve(null);
+        return;
+      }
+      if (method !== "GET" && method !== "HEAD" && isStaticFile?.(sourceUrl)) {
+        resolve(new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } }));
         return;
       }
       const headers: IncomingHttpHeaders = {};

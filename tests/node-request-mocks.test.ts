@@ -3,7 +3,10 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { serveNodeHostImageOptimization } from "../packages/vinext/src/server/image-source-host.js";
-import { createNodeImageSourceHost } from "../packages/vinext/src/server/node-request-mocks.js";
+import {
+  createNodeImageSourceHost,
+  createViteStaticFileCheck,
+} from "../packages/vinext/src/server/node-request-mocks.js";
 
 // The mocked request and response the Vite dev and preview hosts dispatch an
 // image source with, ported from Next.js' createRequestResponseMocks
@@ -62,6 +65,43 @@ describe("createNodeImageSourceHost", () => {
     expect(object?.headers.get("etag")).toBe('"new"');
   });
 
+  it("keeps writeHead's headers after an undefined status message", async () => {
+    const response = await fetchSource((_req, res) => {
+      res.writeHead(200, undefined, { ETag: '"x"' });
+      res.end(PNG);
+    });
+    expect(response?.headers.get("etag")).toBe('"x"');
+  });
+
+  // Like Next.js' check of `mocked.res.buffers.length`, a source that writes an
+  // empty chunk goes on to type checking, unlike one that writes nothing.
+  it("passes an empty write on as a chunk", async () => {
+    const serve = (write: boolean) => {
+      const host = createNodeImageSourceHost((_req, res) => {
+        res.writeHead(200);
+        if (write) res.write(Buffer.alloc(0));
+        res.end();
+      });
+      return serveNodeHostImageOptimization(
+        new Request("http://localhost/_next/image?url=%2Fsource.png&w=64&q=75"),
+        {
+          allowedWidths: [64],
+          imageConfig: undefined,
+          isDev: true,
+          basePath: "",
+          fetchSource: (sourceUrl, method, signal, maximumResponseBody) =>
+            host(imageRequest, sourceUrl, method, signal, maximumResponseBody),
+        },
+      );
+    };
+    const empty = await serve(true);
+    expect(empty.status).toBe(400);
+    expect(await empty.text()).toBe("The requested resource isn't a valid image.");
+    const none = await serve(false);
+    expect(none.status).toBe(400);
+    expect(await none.text()).not.toBe("The requested resource isn't a valid image.");
+  });
+
   it("holds no more than one byte past maximumResponseBody and stops the writer", async () => {
     const writable: boolean[] = [];
     let destroyed = false;
@@ -88,6 +128,38 @@ describe("createNodeImageSourceHost", () => {
   // .pipe(res). Destroying a writable only unpipes its sources, which would
   // leave the file open.
   const FILE = path.join(import.meta.dirname, "fixtures/pages-basic/public/heart.png");
+
+  // Like Next.js' router-server.ts, a static file answers GET and HEAD only,
+  // where Vite's static middlewares serve it to any method.
+  it("answers 405 for a static file source with another method, without dispatching it", async () => {
+    const dispatched: string[] = [];
+    const host = createNodeImageSourceHost(
+      (req, res) => {
+        dispatched.push(`${req.method} ${req.url}`);
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(PNG);
+      },
+      createViteStaticFileCheck({
+        roots: [path.dirname(FILE)],
+        base: "/base/",
+        rawFs: true,
+      }),
+    );
+    const fetchWith = (sourceUrl: string, method: string) =>
+      host(imageRequest, sourceUrl, method, new AbortController().signal, 50_000_000);
+
+    for (const sourceUrl of ["/base/heart.png", "/base/heart.png?v=1", `/@fs${FILE}`]) {
+      const response = await fetchWith(sourceUrl, "POST");
+      expect(response?.status, sourceUrl).toBe(405);
+      expect(response?.headers.get("allow"), sourceUrl).toBe("GET, HEAD");
+    }
+    expect(dispatched).toEqual([]);
+
+    expect((await fetchWith("/base/heart.png", "GET"))?.status).toBe(200);
+    // A route is dispatched with its method.
+    expect((await fetchWith("/base/api/image", "POST"))?.status).toBe(200);
+    expect(dispatched).toEqual(["GET /base/heart.png", "POST /base/api/image"]);
+  });
 
   it("destroys a source piped into it once it passes maximumResponseBody", async () => {
     let source: ReadStream | undefined;

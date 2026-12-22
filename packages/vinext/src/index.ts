@@ -244,7 +244,10 @@ import {
   attachNodeImageSourceHost,
   serveNodeHostImageOptimization,
 } from "./server/image-source-host.js";
-import { createNodeImageSourceHost } from "./server/node-request-mocks.js";
+import {
+  createNodeImageSourceHost,
+  createViteStaticFileCheck,
+} from "./server/node-request-mocks.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
@@ -8397,7 +8400,14 @@ export const loadServerActionClient = ${
           // its source dispatched through this server as Next.js dispatches it
           // through its router.
           if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin) {
-            const imageSourceHost = createNodeImageSourceHost(server.middlewares);
+            const imageSourceHost = createNodeImageSourceHost(
+              server.middlewares,
+              createViteStaticFileCheck({
+                roots: [server.config.publicDir, server.config.root].filter(Boolean),
+                base: server.config.base,
+                rawFs: true,
+              }),
+            );
             server.middlewares.use((req, _res, next) => {
               attachNodeImageSourceHost(req, imageSourceHost);
               next();
@@ -9080,7 +9090,14 @@ export const loadServerActionClient = ${
                     // Like Next.js' fetchInternalImage, the source is
                     // dispatched through this server, so it is what a direct
                     // request receives.
-                    const imageSourceHost = createNodeImageSourceHost(server.middlewares);
+                    const imageSourceHost = createNodeImageSourceHost(
+                      server.middlewares,
+                      createViteStaticFileCheck({
+                        roots: [server.config.publicDir, server.config.root].filter(Boolean),
+                        base: server.config.base,
+                        rawFs: true,
+                      }),
+                    );
                     return serveNodeHostImageOptimization(
                       // The request headers after middleware's overrides.
                       new Request(imageRequestUrl, {
@@ -10793,15 +10810,20 @@ export const loadServerActionClient = ${
           // is. Serve the public file a rewrite reaches from the client build
           // output, as `vinext start` serves it.
           const { createNodeStaticFileHost } = await import("./server/prod-server.js");
-          const staticFileHost = await createNodeStaticFileHost(
-            path.resolve(
-              root,
-              environments.client?.build.outDir ?? path.join(build.outDir, "client"),
-            ),
-            { cache: true },
+          const clientDir = path.resolve(
+            root,
+            environments.client?.build.outDir ?? path.join(build.outDir, "client"),
           );
+          const staticFileHost = await createNodeStaticFileHost(clientDir, { cache: true });
           // Its image endpoint response is replaced with the image, as in dev.
-          const imageSourceHost = createNodeImageSourceHost(server.middlewares);
+          const imageSourceHost = createNodeImageSourceHost(
+            server.middlewares,
+            createViteStaticFileCheck({
+              roots: [clientDir],
+              base: server.config.base,
+              rawFs: false,
+            }),
+          );
           return () => {
             server.middlewares.use((req, _res, next) => {
               attachNodeStaticFileHost(req, staticFileHost);

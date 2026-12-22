@@ -224,6 +224,18 @@ describe("App Router integration", () => {
     expect(res.headers.get("content-type")).toBe("image/png");
   });
 
+  // Like Next.js' router-server.ts, a static file answers GET and HEAD only,
+  // where Vite's static middleware serves it to any method.
+  it("refuses a dev /_next/image static file source for a POST", async () => {
+    const res = await fetch(
+      `${baseUrl}/_next/image?url=${encodeURIComponent("/app/metadata-icons-object/object-icon.png")}&w=64&q=75`,
+      { method: "POST", body: "ignored", redirect: "manual" },
+    );
+    expect(res.status).toBe(400);
+    expect(res.headers.get("content-type")).not.toBe("image/png");
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   it("refuses an SVG or a non-image dev /_next/image source without dangerouslyAllowSVG", async () => {
     const svg = await fetch(`${baseUrl}/_next/image?url=%2Fheart-mask.svg&w=64&q=75`, {
       redirect: "manual",
