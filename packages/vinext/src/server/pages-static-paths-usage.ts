@@ -128,9 +128,42 @@ export function callPagesStaticPaths<T = unknown>(
 }
 
 /**
+ * The `getStaticPaths` checks `next build` runs on a `getStaticProps` page
+ * while it collects page data, before any render, on every runtime. They
+ * throw before render.tsx's checks would, with their own wording.
+ *
+ * Ported from Next.js: `packages/next/src/build/utils.ts` (`isPageStatic`, the
+ * checks after `SERVER_PROPS_SSG_CONFLICT`).
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/utils.ts
+ */
+function assertPagesStaticPathsBuildUsage(
+  pageModule: PagesStaticPathsUsageModule,
+  page: string,
+  pageIsDynamic: boolean,
+): void {
+  const hasStaticProps = !!pageModule.getStaticProps;
+  const hasStaticPaths = !!pageModule.getStaticPaths;
+
+  if (hasStaticProps && hasStaticPaths && !pageIsDynamic) {
+    throw new PagesStaticPathsUsageError(
+      `getStaticPaths can only be used with dynamic pages, not '${page}'.` +
+        `\nLearn more: https://nextjs.org/docs/routing/dynamic-routes`,
+    );
+  }
+
+  if (hasStaticProps && pageIsDynamic && !hasStaticPaths) {
+    throw new PagesStaticPathsUsageError(
+      `getStaticPaths is required for dynamic SSG pages and is missing for '${page}'.` +
+        `\nRead more: https://nextjs.org/docs/messages/invalid-getstaticpaths-value`,
+    );
+  }
+}
+
+/**
  * Check a page before the prerender calls its `getStaticPaths`. Throws the
  * usage error when it fails `next build`, and returns false when Next.js
- * builds the page but never calls its `getStaticPaths`.
+ * builds the page but never calls its `getStaticPaths`. Never returns true for
+ * a page without dynamic segments that has `getStaticPaths`.
  */
 export function shouldCallPagesStaticPathsForBuild(
   pageModule: PagesStaticPathsUsageModule,
@@ -138,6 +171,8 @@ export function shouldCallPagesStaticPathsForBuild(
   pathname: string,
   pageIsDynamic: boolean,
 ): boolean {
+  // Always fails the build: these checks only fire for a getStaticProps page.
+  assertPagesStaticPathsBuildUsage(pageModule, pathname, pageIsDynamic);
   try {
     assertPagesStaticPathsUsage(pageModule, pathname, pageIsDynamic);
   } catch (error) {
