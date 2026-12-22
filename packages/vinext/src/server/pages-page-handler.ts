@@ -904,6 +904,8 @@ export function createPagesPageHandler(
     const sendsEarly =
       isStaticPropsRoute &&
       !isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER));
+    const isBuildPrerender =
+      typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1";
     let resolveSentResponse: (response: Response) => void = () => {};
     const sentResponse = new Promise<Response>((resolve) => {
       resolveSentResponse = resolve;
@@ -1650,10 +1652,6 @@ export function createPagesPageHandler(
       } catch (e) {
         await reportSsrError(e);
 
-        // Next.js keeps a response `_app` or `_document` already sent for a
-        // getStaticProps page and only reports the error.
-        if (sendsEarly && pageResponseSent()) return sentResponse;
-
         // A render error marks whatever answers it, so the prerender fails
         // the build for this page. A data-method error that `next build`
         // rejects keeps its own mark, which fails a static export too.
@@ -1664,6 +1662,14 @@ export function createPagesPageHandler(
             : VINEXT_PRERENDER_PAGE_RENDER_ERROR;
         const markPageError = (response: Response) =>
           markPagesPrerenderPageError(response, pageErrorKind);
+
+        // Next.js keeps a response `_app` or `_document` already sent for a
+        // getStaticProps page and only reports the error. A build prerender
+        // waits for the render (below), so the sent response it gets is
+        // marked, and the build fails as Next.js's export worker does.
+        if (sendsEarly && pageResponseSent()) {
+          return isBuildPrerender ? markPageError(await sentResponse) : sentResponse;
+        }
 
         // Data requests can't render HTML, except `/500`, which renders its
         // HTML document; avoid recursion if already rendering the error page.
@@ -1710,10 +1716,15 @@ export function createPagesPageHandler(
     });
     if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);
 
-    const settled = await Promise.race([
-      rendering.then((response) => ({ response, rendered: true })),
-      sentResponse.then((response) => ({ response, rendered: false })),
-    ]);
+    // A build prerender has no visitor to answer early: it waits for the
+    // render, so a render that fails after the response was sent still fails
+    // the build.
+    const settled = isBuildPrerender
+      ? { response: await rendering, rendered: true }
+      : await Promise.race([
+          rendering.then((response) => ({ response, rendered: true })),
+          sentResponse.then((response) => ({ response, rendered: false })),
+        ]);
     if (pageResponseSent()) {
       // The ISR entry is stored separately; the sent response itself is
       // request-specific and must not become the shared page response.

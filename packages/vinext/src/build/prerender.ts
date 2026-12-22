@@ -1308,14 +1308,14 @@ export async function prerenderPages({
         try {
           const response = await renderPage(urlPath);
           // Checked before any status handling: whatever answers a marked
-          // render (an error page's 3xx, a `/500` page's 500) fails the build.
-          // A page's own render error fails a default build, as in `next
-          // build`; a static export fails for every error anyway. Only the
-          // page render for this exact URL counts, not a proxied one.
+          // render (an error page's 2xx or 3xx, a `/500` page's 500) fails the
+          // build in every output mode, as a page's render error fails `next
+          // build`. Only the page render for this exact URL counts, not a
+          // proxied one.
           const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
           if (
             (renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR ||
-              (mode === "default" && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR)) &&
+              renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR) &&
             response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
           ) {
             await response.body?.cancel();
@@ -1470,10 +1470,10 @@ export async function prerenderPages({
           hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
         );
         // As in the page loop, a marked render (a custom `/404` or `_error`
-        // whose data methods `next build` rejects) fails the build.
+        // that threw, or whose data methods `next build` rejects) fails the
+        // build.
         if (
-          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-            VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== null &&
           notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
         ) {
           void notFoundRes.body?.cancel().catch(() => {});
@@ -2120,6 +2120,21 @@ export async function prerenderApp({
     // ── Render each URL via direct RSC handler invocation ─────────────────────
 
     /**
+     * Whether a page response's render error fails the build. A page's own
+     * render error fails a default build, as in `next build`; a static export
+     * fails for every error anyway. A speculative render that failed is
+     * skipped: its error may follow a dynamic API read, which makes the page
+     * dynamic in Next.js.
+     */
+    function isFatalAppRenderError(response: Response, isSpeculative: boolean): boolean {
+      const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+      return (
+        renderError === "1" ||
+        (mode === "default" && !isSpeculative && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR)
+      );
+    }
+
+    /**
      * Render a single URL and return its result.
      * `onProgress` is intentionally not called here; the outer loop calls it
      * exactly once per URL after this function returns, keeping the callback
@@ -2241,16 +2256,7 @@ export async function prerenderApp({
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
-            // A page's own render error fails a default build, as in
-            // `next build`; a static export fails for every error anyway. A
-            // speculative render that failed is skipped: its error may follow
-            // a dynamic API read, which makes the page dynamic in Next.js.
-            const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
-            const fatal =
-              renderError === "1" ||
-              (mode === "default" &&
-                !isSpeculative &&
-                renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR);
+            const fatal = isFatalAppRenderError(response, isSpeculative);
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's
@@ -2382,9 +2388,12 @@ export async function prerenderApp({
           );
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
-            throw new Error(
-              `[vinext] prerenderApp: RSC fallback returned ${rscRes.status} for ${urlPath}`,
-            );
+            const error = `[vinext] prerenderApp: RSC fallback returned ${rscRes.status} for ${urlPath}`;
+            // The page's own render error fails the build here too.
+            if (isFatalAppRenderError(rscRes, isSpeculative)) {
+              return { route: routePattern, status: "error", error, fatal: true };
+            }
+            throw new Error(error);
           }
           rscData = new Uint8Array(await rscRes.arrayBuffer());
         }
@@ -2526,7 +2535,17 @@ export async function prerenderApp({
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      if (notFoundRes.status === 404) {
+      if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== null) {
+        // The not-found page's render failed: like any other page, it fails
+        // the build, in every output mode.
+        await notFoundRes.body?.cancel();
+        results.push({
+          route: "/404",
+          status: "error",
+          error: `RSC handler returned ${notFoundRes.status} for the not-found page`,
+          fatal: true,
+        });
+      } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
           route: "/404",

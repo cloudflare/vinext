@@ -54,20 +54,27 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).toContain("boom from force-static page after the shell");
   expect(output).toContain("boom from listed page render: a");
   expect(output).toContain("boom from pages render");
+  expect(output).toContain("boom from getStaticProps after _app sent the response");
+  expect(output).toContain("boom from not-found render");
+  expect(output).toContain("boom from pages 404 render");
   // ...and, as in `next build`, the build fails for each of them: a static
-  // page, one whose error follows its shell, a generateStaticParams path, and
-  // a Pages Router page that its custom 500 page answers.
+  // page, one whose error follows its shell, a generateStaticParams path, a
+  // Pages Router page that its custom 500 page answers, one whose `_app` sent
+  // a redirect before it threw, and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 4 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 7 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
     "/listed/:slug",
     "/pages-throws",
+    "/sent-then-throws",
   ];
   for (const route of failedRoutes) {
     expect(output).toMatch(new RegExp(`\\n\\s+${route}: `));
   }
+  expect(output).toContain("/404: RSC handler returned 500 for the not-found page");
+  expect(output).toMatch(/\n\s+\/404: renderPage returned 500 for \/404/);
   // A page without segment config is prerendered speculatively, and skipped
   // when its render fails.
   expect(output).not.toMatch(/\n\s+\/speculative-throws: /);
