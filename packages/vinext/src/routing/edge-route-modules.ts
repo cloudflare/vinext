@@ -61,7 +61,7 @@ const NODE_ONLY_PAGES = new Set(["/404", "/500"]);
 
 /**
  * The files of an App page route's tree: its layouts, page, boundaries (also
- * those of segments without a layout) and slots.
+ * those of segments without a layout) and the branch each slot renders.
  */
 function appPageRouteFiles(route: AppRoute): (string | null | undefined)[] {
   return [
@@ -82,11 +82,12 @@ function appPageRouteFiles(route: AppRoute): (string | null | undefined)[] {
     ...(route.segmentNotFoundPaths ?? []),
     ...(route.segmentForbiddenPaths ?? []),
     ...(route.segmentUnauthorizedPaths ?? []),
+    // A slot renders its page in the slot's layouts, or else its default
+    // (as fontRouteFiles and resolveAppPageRouteRuntime read it).
     ...route.parallelSlots.flatMap((slot) => [
-      slot.pagePath,
-      slot.defaultPath,
-      slot.layoutPath,
-      ...(slot.configLayoutPaths ?? []),
+      ...(slot.pagePath
+        ? [slot.pagePath, slot.layoutPath, ...(slot.configLayoutPaths ?? [])]
+        : [slot.defaultPath]),
       slot.loadingPath,
       ...(slot.loadingPaths ?? []),
       slot.errorPath,

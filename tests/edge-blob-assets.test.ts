@@ -115,6 +115,20 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expect(body).toContain(`<p id="slot-asset">${TEXT}`);
   });
 
+  it("serves assets to a slot default that only an edge route renders", async () => {
+    // `/parallel/node` (Node.js) renders the slot's page, not its default.
+    const node = await fetch(`${getBaseUrl()}/parallel/node`);
+    const nodeBody = await node.text();
+    expect(node.status, nodeBody.slice(0, 500)).toBe(200);
+    expect(nodeBody).toContain(`<p id="side-node">`);
+    expect(nodeBody).not.toContain(`id="side-default-asset"`);
+
+    const res = await fetch(`${getBaseUrl()}/parallel`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain(`<p id="side-default-asset" data-protocol="blob:">${TEXT}`);
+  });
+
   it("serves assets to an edge boundary in a segment without a layout", async () => {
     const res = await fetch(`${getBaseUrl()}/inherited/boundary/inner`);
     const body = await res.text();
