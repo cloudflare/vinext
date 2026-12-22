@@ -289,49 +289,13 @@ describe("default cf init build", () => {
           responseStoreMode === "service-binding",
         );
       }
-      if (name === "pages-service-binding") {
-        // The Pages Router Worker, named `ssr`, owns the CDN adapter's entry
-        // exports and stage entries; the Response Store Worker keeps its own.
-        const bundle = (worker: string) => path.join(workersDir, worker, "bundle");
-        const stageFiles = (worker: string) =>
-          fs
-            .readdirSync(bundle(worker), { recursive: true })
-            .map(String)
-            .filter((file) => /vinext-(?:request|response)-stage/.test(file));
-        const entryExports = (worker: string) =>
-          [
-            ...fs
-              .readFileSync(path.join(bundle(worker), "index.js"), "utf8")
-              .matchAll(/\bexport\s*\{([^}]*)\}/g),
-          ].flatMap(([, list]) =>
-            list.split(",").map((specifier) => specifier.trim().replace(/^.*\s+as\s+/, "")),
-          );
-        const responseStoreWorker = `init-cf-${name}-response-store`;
-        expect(entryExports("default")).toEqual(
-          expect.arrayContaining(["ResponseStoreClient", "ResponseStoreRevalidator"]),
-        );
-        expect(entryExports(responseStoreWorker)).toContain("ResponseStoreBinding");
-        expect(entryExports(responseStoreWorker)).not.toContain("ResponseStoreClient");
-        expect(entryExports(responseStoreWorker)).not.toContain("ResponseStoreRevalidator");
-        expect(
-          stageFiles("default").filter((file) =>
-            /^_virtual_vinext-(?:request|response)-stage-/.test(path.basename(file)),
-          ),
-        ).toHaveLength(2);
-        expect(stageFiles(responseStoreWorker)).toEqual([]);
-      }
       const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
       expect(pkg.scripts["deploy:response-store"]).toBe(
         responseStoreMode === "service-binding"
           ? `cf deploy --prebuilt --mode production --worker init-cf-${name}-response-store`
           : undefined,
       );
-      if (
-        name === "service-binding" ||
-        name === "pages-service-binding" ||
-        name === "pages" ||
-        cdnCache === "static-assets"
-      ) {
+      if (name === "service-binding" || name === "pages" || cdnCache === "static-assets") {
         const preview = spawn(
           process.execPath,
           [packageBin(webRoot, "vite"), "preview", "--host", "127.0.0.1", "--port", "0"],

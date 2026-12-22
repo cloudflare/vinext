@@ -663,15 +663,18 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 180_000);
   });
 
-  // The Pages Router's entry Worker, named `ssr`, must own the CDN adapter's
-  // host-entry exports alone, as the App Router's `rsc` environment does.
+  // The Pages Router's entry Worker must own the CDN adapter's host-entry
+  // exports alone, as the App Router's `rsc` environment does, whatever its
+  // auxiliary Workers' environments are named.
   describe("Cloudflare Pages Router with an auxiliary Worker", () => {
+    let fixtureDir: string | undefined;
     let devFixtureDir: string | undefined;
     let devServer: ViteDevServer | undefined;
 
     afterAll(async () => {
       await devServer?.close();
-      if (devFixtureDir) fs.rmSync(devFixtureDir, { recursive: true, force: true });
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (devFixtureDir) removeIsolatedFixtureSync(devFixtureDir);
     });
 
     it("keeps the CDN adapter's exports out of the auxiliary Worker's entry in dev", async () => {
@@ -694,8 +697,10 @@ describe('A root package.json with "type": "commonjs"', () => {
       )) as {
         cloudflare: (options?: {
           inspectorPort?: false;
-          viteEnvironment?: { name: string };
-          auxiliaryWorkers?: { config: { name: string; main: string } }[];
+          auxiliaryWorkers?: {
+            config: { name: string; main: string };
+            viteEnvironment?: { name: string };
+          }[];
         }) => Plugin;
       };
       const workerEntry = "virtual:cloudflare/worker-entry";
@@ -711,8 +716,14 @@ describe('A root package.json with "type": "commonjs"', () => {
           vinext({ appDir: devFixtureDir, cache: { cdn: workersCacheCdnAdapter() } }),
           cloudflare({
             inspectorPort: false,
-            viteEnvironment: { name: "ssr" },
-            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+            // The entry Worker keeps the environment name the plugin derives
+            // from its Wrangler name; the auxiliary Worker takes `ssr`.
+            auxiliaryWorkers: [
+              {
+                config: { name: "aux-worker", main: "./aux-worker.js" },
+                viteEnvironment: { name: "ssr" },
+              },
+            ],
           }),
           sourceVinextWorkerDeps(),
           {
@@ -732,12 +743,66 @@ describe('A root package.json with "type": "commonjs"', () => {
         return undefined;
       });
 
-      expect(hostEntries.get("ssr")).toMatch(/VinextCachedResponse/);
-      expect(hostEntries.get("aux_worker")).toBeDefined();
-      expect(hostEntries.get("aux_worker")).not.toMatch(
-        /VinextCachedResponse|VinextUncachedResponse/,
-      );
+      expect(hostEntries.get("vinext_cf_pages_cjs_package_scope")).toMatch(/VinextCachedResponse/);
+      expect(hostEntries.get("ssr")).toBeDefined();
+      expect(hostEntries.get("ssr")).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
       expect(startError).toBeUndefined();
+    }, 180_000);
+
+    it("builds the request/response stages into the entry Worker alone", async () => {
+      fixtureDir = await createIsolatedFixture(
+        CF_PAGES_FIXTURE_SOURCE_DIR,
+        "vinext-cf-pages-aux-worker-build-",
+        undefined,
+        path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+      );
+      const { cloudflare } = (await import(
+        pathToFileURL(path.join(fixtureDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"))
+          .href
+      )) as {
+        cloudflare: (options?: {
+          inspectorPort?: false;
+          auxiliaryWorkers?: { config: { name: string; main: string } }[];
+        }) => Plugin;
+      };
+      const builder = await createBuilder({
+        root: fixtureDir,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: fixtureDir, cache: { cdn: workersCacheCdnAdapter() } }),
+          cloudflare({
+            inspectorPort: false,
+            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+          }),
+        ],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const output = (environment: string) => {
+        const dir = path.resolve(
+          fixtureDir!,
+          builder.environments[environment]!.config.build.outDir,
+        );
+        const files = fs.readdirSync(dir, { recursive: true }).map(String);
+        const entry = files.find((file) => /^index\.m?js$/.test(file));
+        return {
+          entry: entry ? fs.readFileSync(path.join(dir, entry), "utf-8") : undefined,
+          stages: files.filter((file) => /vinext-(?:request|response)-stage/.test(file)),
+        };
+      };
+      const app = output("vinext_cf_pages_cjs_package_scope");
+      expect(app.entry).toMatch(/VinextCachedResponse/);
+      expect(app.stages).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/vinext-request-stage/),
+          expect.stringMatching(/vinext-response-stage/),
+        ]),
+      );
+      const aux = output("aux_worker");
+      expect(aux.entry).toBeDefined();
+      expect(aux.entry).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
+      expect(aux.stages).toEqual([]);
     }, 180_000);
   });
 

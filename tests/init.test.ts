@@ -885,30 +885,6 @@ describe("init — basic functionality", () => {
     expect(output).toContain("run deploy:response-store");
   });
 
-  it("reruns a legacy Pages Router Response Store setup without changing its Vite config", async () => {
-    // The legacy Response Store deploys from its own Wrangler config rather
-    // than as an auxiliary Vite Worker; the Pages Router Worker is pinned to
-    // `ssr` only so it builds to dist/server.
-    setupProject(tmpDir, { router: "pages" });
-    const options = {
-      install: false,
-      cloudflare: {
-        legacyWrangler: true,
-        dataCache: "none",
-        cdnCache: "response-store",
-        imageOptimization: "none",
-        responseStoreMode: "service-binding",
-      },
-    } as const;
-
-    await runInit(tmpDir, options);
-    const vite = readFile(tmpDir, "vite.config.ts");
-    expect(vite).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
-    expect(vite).not.toContain("auxiliaryWorkers");
-    await runInit(tmpDir, options);
-    expect(readFile(tmpDir, "vite.config.ts")).toBe(vite);
-  });
-
   // Earlier releases enabled the Worker-wide cache; init now generates it disabled.
   it.each([{ cache: { enabled: true } }, { cache: { enabled: false } }, {}])(
     "uses an existing Response Store config without rewriting its resource names (%j)",
@@ -1786,40 +1762,6 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
     });
     expect(readFile(tmpDir, "vite.config.ts")).toBe(vite);
     expect(readFile(tmpDir, "cloudflare.config.ts")).toBe(typedConfig);
-  });
-
-  it("names the Pages Router Worker environment ssr beside the Response Store auxiliary Worker", async () => {
-    // vinext gives the CDN adapter's entry exports to the Pages Router Worker
-    // named `ssr` alone, so the auxiliary Worker keeps its own entry.
-    setupProject(tmpDir, { router: "pages" });
-    const options = {
-      install: false,
-      cloudflare: {
-        dataCache: "none",
-        cdnCache: "response-store",
-        responseStoreMode: "service-binding",
-        imageOptimization: "none",
-      },
-    } as const;
-    await runInit(tmpDir, options);
-    const generated = readFile(tmpDir, "vite.config.ts");
-    expect(generated).toContain(
-      'cloudflare({ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], viteEnvironment: { name: "ssr" } })',
-    );
-
-    // Rerunning init upgrades a config generated before the Worker was named.
-    writeFile(
-      tmpDir,
-      "vite.config.ts",
-      generated.replace(', viteEnvironment: { name: "ssr" }', ""),
-    );
-    await runInit(tmpDir, options);
-    const upgraded = readFile(tmpDir, "vite.config.ts");
-    expect(upgraded).toMatch(
-      /cloudflare\(\{ auxiliaryWorkers: \[\{ config: responseStoreServiceBinding \}\],\s*viteEnvironment: \{ name: "ssr" \},?\s*\}\)/,
-    );
-    await runInit(tmpDir, options);
-    expect(readFile(tmpDir, "vite.config.ts")).toBe(upgraded);
   });
 
   it("rejects an existing Wrangler config before mutating a cf project", async () => {

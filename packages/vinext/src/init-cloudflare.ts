@@ -1678,12 +1678,10 @@ ${plugins.join("\n")}
 }
 
 /**
- * Pins a Pages Router Worker to the `ssr` environment. vinext builds it to
+ * Pins a Pages Router Worker to the `ssr` environment, which vinext builds to
  * `dist/server`, where the legacy Wrangler start and deploy scripts read the
- * generated `wrangler.json`; unpinned, the Worker environment takes the
- * Worker's name and builds to `dist/<name>`. Beside the Response Store
- * auxiliary Worker, the name also tells vinext which Worker gets the CDN
- * adapter's entry exports.
+ * generated `wrangler.json`. Unpinned, the Worker environment takes the
+ * Worker's name and builds to `dist/<name>`.
  */
 const PAGES_WORKER_VITE_ENVIRONMENT = `viteEnvironment: { name: "ssr" }`;
 
@@ -1730,7 +1728,7 @@ ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    $
     assetsBinding,
     assetsDirectory,
   ).replace(/\n/g, "\n    ")},
-    cloudflare(${options.legacyWrangler ? `{ ${PAGES_WORKER_VITE_ENVIRONMENT} }` : serviceBinding ? `{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], ${PAGES_WORKER_VITE_ENVIRONMENT} }` : ""}),
+    cloudflare(${options.legacyWrangler ? `{ ${PAGES_WORKER_VITE_ENVIRONMENT} }` : serviceBinding ? "{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] }" : ""}),
   ],${hasCssModules ? cssModulesConfigSource() : ""}
 });
 `;
@@ -2194,73 +2192,39 @@ function endsWithCommaIgnoringWhitespaceAndComments(code: string): boolean {
   return lastToken === ",";
 }
 
-type CloudflareViteEnvironment = { name: "rsc" | "ssr"; requirement: string };
-
-/**
- * The Vite environment the Cloudflare entry Worker needs. The App Router's
- * Worker is always `rsc`. A Pages Router Worker is pinned to `ssr` when legacy
- * Wrangler scripts read its output from `dist/server`, and beside the Response
- * Store auxiliary Worker, because vinext gives a multi-stage adapter's entry
- * exports to the `ssr` Worker alone.
- */
-function requiredCloudflareViteEnvironment(
-  isAppRouter: boolean,
-  cache: CloudflareInitOptions | undefined,
-): CloudflareViteEnvironment | undefined {
-  if (isAppRouter) {
-    return { name: "rsc", requirement: 'name: "rsc" and include "ssr" in childEnvironments' };
-  }
-  if (cache?.legacyWrangler) {
-    return {
-      name: "ssr",
-      requirement:
-        'name: "ssr" so the legacy Wrangler scripts find the Pages Router Worker in dist/server',
-    };
-  }
-  return cache?.cdnCache === "response-store" &&
-    (cache.responseStoreMode ?? "service-binding") === "service-binding"
-    ? {
-        name: "ssr",
-        requirement: 'name: "ssr" so the Response Store auxiliary Worker keeps its own entry',
-      }
-    : undefined;
-}
-
 function cloudflarePluginExpression(
-  environment: CloudflareViteEnvironment | undefined,
+  isAppRouter: boolean,
   binding: string,
+  pinPagesWorker: boolean,
 ): string {
-  return environment?.name === "rsc"
+  return isAppRouter
     ? `${binding}({\n  viteEnvironment: {\n    name: "rsc",\n    childEnvironments: ["ssr"],\n  },\n})`
-    : environment?.name === "ssr"
+    : pinPagesWorker
       ? `${binding}({ ${PAGES_WORKER_VITE_ENVIRONMENT} })`
       : `${binding}()`;
 }
 
 /**
- * An existing `cloudflare()` call is left as-is by `ensurePlugins`, which
+ * An existing bare `cloudflare()` call is left as-is by `ensurePlugins`, which
  * only adds plugins that are absent. For the App Router that silently drops
  * `viteEnvironment`, so the RSC environment never runs in workerd. For a legacy
  * Wrangler Pages Router app, the Worker environment would take the Worker's
- * name and build to `dist/<name>`, not the `dist/server` the scripts read. For
- * a Pages Router app with the Response Store auxiliary Worker, vinext couldn't
- * tell its Worker from the auxiliary one.
+ * name and build to `dist/<name>`, not the `dist/server` the scripts read.
  */
 function ensureCloudflareViteEnvironment(
   output: MagicString,
   config: AstObject,
   binding: string,
-  environment: CloudflareViteEnvironment | undefined,
+  isAppRouter: boolean,
+  pinPagesWorker: boolean,
   code: string,
 ): void {
-  if (!environment) return;
+  if (!isAppRouter && !pinPagesWorker) return;
   const call = findPluginCall(config, binding);
   if (!call) return;
-  const isAppRouter = environment.name === "rsc";
   const viteEnvironment = isAppRouter
     ? `viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }`
     : PAGES_WORKER_VITE_ENVIRONMENT;
-  const { requirement } = environment;
   const firstArgument = call.arguments[0];
   if (!firstArgument) {
     output.appendLeft(call.end - 1, `{ ${viteEnvironment} }`);
@@ -2302,41 +2266,39 @@ function ensureCloudflareViteEnvironment(
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === "name",
     );
+    if (!isAppRouter) {
+      const name = nameProperties[0];
+      if (
+        environmentObject.properties.some((property) => property.type === "SpreadElement") ||
+        nameProperties.length !== 1 ||
+        name?.value.type !== "Literal" ||
+        name.value.value !== "ssr"
+      ) {
+        throw new Error(
+          'The cloudflare() viteEnvironment option must statically set name: "ssr" so the legacy Wrangler scripts find the Pages Router Worker in dist/server.',
+        );
+      }
+      return;
+    }
     const childEnvironmentProperties = environmentObject.properties.filter(
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === "childEnvironments",
     );
     const name = nameProperties[0];
     const childEnvironments = childEnvironmentProperties[0];
-    // A spread, or (for the Pages Router Worker) a computed key, may set the
-    // name in a way init can't read.
-    const hasSpread = environmentObject.properties.some(
-      (property) =>
-        property.type === "SpreadElement" || (!isAppRouter && property.computed === true),
-    );
-    if (!isAppRouter && !hasSpread && nameProperties.length === 0) {
-      // Plugin v2 resolves an omitted name to `ssr`; plugin v1 doesn't, so
-      // write it out. Other names stay rejected below.
-      output.appendLeft(
-        environmentObject.start + 1,
-        environmentObject.properties.length === 0 ? ' name: "ssr" ' : ' name: "ssr",',
-      );
-      return;
-    }
     const hasAmbiguousProperties =
-      hasSpread ||
+      environmentObject.properties.some((property) => property.type === "SpreadElement") ||
       nameProperties.length !== 1 ||
-      (isAppRouter && childEnvironmentProperties.length !== 1);
-    const hasRequiredName = name?.value.type === "Literal" && name.value.value === environment.name;
+      childEnvironmentProperties.length !== 1;
+    const hasRequiredName = name?.value.type === "Literal" && name.value.value === "rsc";
     const hasRequiredChild =
-      !isAppRouter ||
-      (childEnvironments?.value.type === "ArrayExpression" &&
-        childEnvironments.value.elements.some(
-          (element) => element?.type === "Literal" && element.value === "ssr",
-        ));
+      childEnvironments?.value.type === "ArrayExpression" &&
+      childEnvironments.value.elements.some(
+        (element) => element?.type === "Literal" && element.value === "ssr",
+      );
     if (hasAmbiguousProperties || !hasRequiredName || !hasRequiredChild) {
       throw new Error(
-        `The cloudflare() viteEnvironment option must statically set ${requirement}.`,
+        'The cloudflare() viteEnvironment option must statically set name: "rsc" and include "ssr" in childEnvironments.',
       );
     }
     return;
@@ -2929,6 +2891,8 @@ export function updateViteConfigForCloudflare(
 
   const output = new MagicString(code);
   const commonJs = usesCommonJsViteConfig(filePath, code);
+  // Legacy Wrangler scripts read `dist/server/wrangler.json`.
+  const pinPagesWorker = cacheOptions.legacyWrangler === true;
   const bindings = collectTopLevelBindings(program);
   const existingVinextBinding = commonJs
     ? findRequiredBinding(program, "vinext", "default")
@@ -3169,10 +3133,6 @@ export function updateViteConfigForCloudflare(
       imageOptimizerExpression = `${imageBinding}(${bindingOption})`;
     }
   }
-  const cloudflareEnvironment = requiredCloudflareViteEnvironment(
-    options.isAppRouter,
-    options.cache,
-  );
   const existingCloudflareBinding = commonJs
     ? findRequiredBinding(program, "@cloudflare/vite-plugin", "cloudflare")
     : findImportedBinding(program, "@cloudflare/vite-plugin", "cloudflare");
@@ -3203,13 +3163,24 @@ export function updateViteConfigForCloudflare(
         binding: vinextBinding,
       },
       {
-        expression: cloudflarePluginExpression(cloudflareEnvironment, cloudflareBinding),
+        expression: cloudflarePluginExpression(
+          options.isAppRouter,
+          cloudflareBinding,
+          pinPagesWorker,
+        ),
         binding: cloudflareBinding,
       },
     ],
     code,
   );
-  ensureCloudflareViteEnvironment(output, config, cloudflareBinding, cloudflareEnvironment, code);
+  ensureCloudflareViteEnvironment(
+    output,
+    config,
+    cloudflareBinding,
+    options.isAppRouter,
+    pinPagesWorker,
+    code,
+  );
   if (existingVinextCall) {
     if (
       existingVinextCall.arguments.length === 0 &&
