@@ -91,6 +91,7 @@ export default {
         "src/server/app-route-module-loader.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
+        "src/server/parallel-route-default.ts",
         // Loaded by the Pages Router dev server through the dev module runner
         // (`runner.import("vinext/pages-dev-react")`), so knip can't trace it.
         "src/server/pages-dev-react.ts",
