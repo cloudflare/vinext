@@ -1052,7 +1052,7 @@ describe("app route handler runtime helpers", () => {
     expect(() => new NextRequest(create("error").request)).toThrow("dynamic access: request.url");
   });
 
-  it("keeps the request's URL and cookies out of its enumeration", async () => {
+  it("keeps the request's URL and cookies out of its enumeration and reflection", async () => {
     for (const requestMode of ["auto", "force-static", "error"] as const) {
       const tracked = createTrackedAppRouteRequest(
         new Request("https://example.com/demo?secret=query", {
@@ -1064,12 +1064,20 @@ describe("app route handler runtime helpers", () => {
         },
       );
 
-      // NextRequest keeps them in own properties; Next.js keeps them under a
-      // symbol, which enumeration skips too.
+      // NextRequest keeps them in private fields, out of every own-key
+      // reflection, so none of these reads them past the request's policy.
       expect(Object.keys(tracked.request)).toEqual([]);
       expect(Object.entries(tracked.request)).toEqual([]);
       expect(JSON.stringify(Object.assign({}, tracked.request))).toBe("{}");
       expect(JSON.stringify(tracked.request)).not.toContain("secret");
+      expect(Object.getOwnPropertyNames(tracked.request)).toEqual([]);
+      const ownValues = Reflect.ownKeys(tracked.request).map((key) =>
+        String(Object.getOwnPropertyDescriptor(tracked.request, key)?.value),
+      );
+      expect(ownValues.join(" ")).not.toContain("secret");
+      for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(tracked.request))) {
+        expect(String(descriptor.value)).not.toContain("secret");
+      }
       expect(tracked.didAccessDynamicRequest()).toBe(false);
     }
   });
@@ -1090,6 +1098,9 @@ describe("app route handler runtime helpers", () => {
     // the prototype's getter, and the request keeps the Proxy it had before.
     expect(types.isProxy(tracked.request)).toBe(true);
     expect(Reflect.get(tracked.request, "cf")).toBe(cf);
+    expect(accesses).toEqual(["request.cf"]);
+    // NextRequest's getters read its private fields on the target, not the Proxy.
+    expect(tracked.request.buildId).toBeUndefined();
     expect(accesses).toEqual(["request.cf"]);
   });
 
