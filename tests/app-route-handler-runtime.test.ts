@@ -1145,18 +1145,35 @@ describe("app route handler runtime helpers", () => {
     });
   });
 
-  it("throws for an assignment a non-extensible request rejects, as a plain request does", () => {
+  it("rejects an assignment a non-extensible request rejects, as a plain request does", () => {
     const plain = Object.preventExtensions(new NextRequest("https://example.com/demo"));
     const tracked = createTrackedAppRouteRequest(new Request("https://example.com/demo"));
     Object.preventExtensions(tracked.request);
     const clone = () => tracked.request;
-    expect(() => {
-      plain.clone = clone;
-    }).toThrow(TypeError);
-    expect(() => {
-      tracked.request.clone = clone;
-    }).toThrow(TypeError);
-    expect(Object.hasOwn(tracked.request, "clone")).toBe(false);
+    for (const request of [plain, tracked.request]) {
+      expect(() => {
+        request.clone = clone;
+      }).toThrow(TypeError);
+      expect(Reflect.set(request, "clone", clone)).toBe(false);
+      expect(Reflect.set(request, "headers", new Headers())).toBe(false);
+      expect(Object.hasOwn(request, "clone")).toBe(false);
+    }
+  });
+
+  it("reports assignments through Reflect.set as a plain request does", () => {
+    const plain = new NextRequest("https://example.com/demo");
+    const tracked = createTrackedAppRouteRequest(new Request("https://example.com/demo"));
+    const clone = () => tracked.request;
+    for (const request of [plain, tracked.request]) {
+      expect(Reflect.set(request, "headers", new Headers())).toBe(false);
+      expect(Reflect.set(request, "clone", clone)).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(request, "clone")).toEqual({
+        value: clone,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
   });
 
   it("reads the request through a transparent Proxy, with the same tracking", () => {

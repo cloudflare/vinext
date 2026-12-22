@@ -218,11 +218,7 @@ function getInterceptingRequestPrototype(base: object): object {
       (descriptor.get === undefined && descriptor.set === undefined)
     ) {
       set = function (value) {
-        // Assignment in a module is strict, so a rejected one (on a
-        // non-extensible request) throws, as it does on a plain request.
-        if (!Reflect.set(base, key, value, this)) {
-          throw new TypeError(`Cannot assign to property ${String(key)} of the request`);
-        }
+        Reflect.set(base, key, value, this);
       };
     } else if (descriptor.set !== undefined) {
       set = function (value) {
@@ -245,11 +241,22 @@ function getInterceptingRequestPrototype(base: object): object {
   }
   // Every tracked request with this base shares the prototype, so code that
   // redefined one of its getters would bypass the policy of every later
-  // request. Its setters still let a request get its own property.
+  // request.
   Object.freeze(prototype);
-  interceptedRequestPrototypes.set(base, prototype);
-  interceptingPrototypes.add(prototype);
-  return prototype;
+  // An accessor's setter can't report a rejected assignment, so assignments
+  // go to `base` as they would on a plain request: a method assigned on the
+  // request becomes its own data property, a getter-only property rejects it,
+  // and a non-extensible request rejects a new property. Strict assignment
+  // then throws, and `Reflect.set` returns false. Reads are not trapped. The
+  // setters above only keep the prototype's descriptors consistent with this.
+  const settingPrototype = new Proxy(prototype, {
+    set(_target, key, value, receiver) {
+      return Reflect.set(base, key, value, receiver);
+    },
+  });
+  interceptedRequestPrototypes.set(base, settingPrototype);
+  interceptingPrototypes.add(settingPrototype);
+  return settingPrototype;
 }
 
 function bindMethodIfNeeded<T>(value: T, target: object): T {
