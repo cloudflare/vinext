@@ -1807,33 +1807,39 @@ function buildResolveAliasEntries(
       })),
   ];
   const passThrough = new Set(tsconfigPassThrough);
+  const entries = Object.entries(aliasMap);
   return [
+    // A `false` alias matches only its exact key (and a query or hash after
+    // it, where Turbopack ignores one), as Turbopack's `AliasPattern::Exact`
+    // does, where a string find would also match `key/...`. Turbopack's exact
+    // keys never overlap, so these go ahead of the broader string finds: an
+    // earlier `pkg` string alias doesn't take a `pkg/sub` set to `false`.
+    ...entries
+      .filter(([, replacement]) => replacement === EMPTY_ALIAS_TARGET)
+      .map(([find, replacement]) => ({ find: falseAliasFind(find), replacement })),
     ...exactEntries,
-    ...Object.entries(aliasMap).map(([find, replacement]) =>
-      passThrough.has(find) && !Object.hasOwn(explicitAliases, find)
-        ? {
-            // A `foo/*` key keeps its `/`, so it matches `foo/...` but not bare
-            // `foo`, which a string find would also match.
-            find: new RegExp(`^${escapeRegExp(find)}/`),
-            replacement: `${find}/`,
-            customResolver: resolveTsconfigPassThrough,
-          }
-        : Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
+    ...entries
+      .filter(([, replacement]) => replacement !== EMPTY_ALIAS_TARGET)
+      .map(([find, replacement]) =>
+        passThrough.has(find) && !Object.hasOwn(explicitAliases, find)
           ? {
-              find,
-              replacement,
-              customResolver: createTsconfigAliasCustomResolver(
-                replacement,
-                tsconfigPathFallbacks[find],
-              ),
+              // A `foo/*` key keeps its `/`, so it matches `foo/...` but not bare
+              // `foo`, which a string find would also match.
+              find: new RegExp(`^${escapeRegExp(find)}/`),
+              replacement: `${find}/`,
+              customResolver: resolveTsconfigPassThrough,
             }
-          : replacement === EMPTY_ALIAS_TARGET
-            ? // A `false` alias matches only its exact key (and a query or
-              // hash after it, where Turbopack ignores one), where a string
-              // find would also match `key/...`.
-              { find: falseAliasFind(find), replacement }
+          : Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
+            ? {
+                find,
+                replacement,
+                customResolver: createTsconfigAliasCustomResolver(
+                  replacement,
+                  tsconfigPathFallbacks[find],
+                ),
+              }
             : { find, replacement },
-    ),
+      ),
   ];
 }
 

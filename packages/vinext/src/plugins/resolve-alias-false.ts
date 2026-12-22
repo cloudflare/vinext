@@ -35,19 +35,27 @@ const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]|^\\\\/;
  * turbopack-core/src/resolve/parse.rs). That is the whole request for a
  * package-internal (`#optional`) or URI (`node:fs`, `//host/x`, `data:…`)
  * request, so such a key matches only exactly, query and hash included.
- * Otherwise it is the request without its query or fragment, so the key matches
- * with an optional query or hash after it, unless that suffix makes the request
- * a URI (`some-lib?a:b`).
+ * So is a request that starts with `?`, which has no module name
+ * (`Request::Unknown`). Otherwise it is the request up to its first `?` or `#`
+ * (`split_off_query_fragment`), so the key matches with an optional query or
+ * hash after it, unless that suffix makes the request a URI (`some-lib?a:b`),
+ * and a key with a `?` or `#` of its own (`some-lib?raw`) matches nothing.
  */
 function falseAliasKeyPattern(key: string): string {
-  if (key.startsWith("#") || key.startsWith("//")) return escapeRegExp(key);
-  const suffix = "(?:[?#].*)?";
-  if (key.startsWith("/") || key.startsWith("./") || key.startsWith("../")) {
-    return `${escapeRegExp(key)}${suffix}`;
+  if (key.startsWith("#") || key.startsWith("//") || key.startsWith("?")) {
+    return escapeRegExp(key);
   }
-  if (WINDOWS_PATH_RE.test(key)) return `${escapeRegExp(key)}${suffix}`;
-  if (URI_REQUEST_RE.test(key)) return escapeRegExp(key);
-  return `(?!${URI_REQUEST_PATTERN})${escapeRegExp(key)}${suffix}`;
+  const isPath =
+    key.startsWith("/") ||
+    key.startsWith("./") ||
+    key.startsWith("../") ||
+    WINDOWS_PATH_RE.test(key);
+  if (!isPath && URI_REQUEST_RE.test(key)) return escapeRegExp(key);
+  if (/[?#]/.test(key)) return "(?!)";
+  const suffix = "(?:[?#].*)?";
+  return isPath
+    ? `${escapeRegExp(key)}${suffix}`
+    : `(?!${URI_REQUEST_PATTERN})${escapeRegExp(key)}${suffix}`;
 }
 
 /**

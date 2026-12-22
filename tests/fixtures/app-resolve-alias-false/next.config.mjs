@@ -14,6 +14,14 @@ const aliases = {
   // `optional-uri:lib?query` nor `optional-uri:other` is aliased.
   "optional-uri:lib": false,
   "optional-uri:other?raw": false,
+  // A string alias, and a subpath of it set to `false` after it. Turbopack
+  // matches each key exactly, so `overlap-lib/sub` is empty.
+  "overlap-lib": "./lib/overlap-lib",
+  "overlap-lib/sub": false,
+  // Keys with a query or hash of their own. Turbopack matches a module request
+  // on its path, which ends at its first `?` or `#`, so these match nothing.
+  "partly-aliased-lib/sub?query": false,
+  "partly-aliased-lib/sub#fragment": false,
 };
 
 export default {

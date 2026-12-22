@@ -13,7 +13,10 @@
 // - `/api/escaped`: an escaped specifier;
 // - `/api/subpath`: a query on an aliased specifier, which is aliased too, and
 //   a subpath of an aliased package, which resolves as usual, and a `#optional`
-//   package-internal specifier aliased to `false`;
+//   package-internal specifier aliased to `false`, and a key with a query of
+//   its own (`partly-aliased-lib/sub?query`), which matches nothing;
+// - `/api/overlap`: a `false` alias for `overlap-lib/sub` declared after a
+//   string alias for `overlap-lib`;
 // - `/client`: the same imports in a client component, a dependency
 //   pre-bundled for the browser (with an escaped specifier, also after a
 //   comment) and a worker;
@@ -64,7 +67,19 @@ const SUBPATH_VALUES = {
   queried: {},
   queriedNamedIsUndefined: true,
   subValue: "from-subpath",
+  // A key with a query of its own never matches: a module request's path ends
+  // at its first `?` or `#` (`split_off_query_fragment`).
+  queriedSubValue: "from-subpath",
   internalNamedIsUndefined: true,
+};
+
+// `overlap-lib` is aliased to a directory, and `overlap-lib/sub`, declared
+// after it, to `false`. Turbopack's keys are exact, so the string alias doesn't
+// match `overlap-lib/sub`, and the `false` alias does.
+const OVERLAP_VALUES = {
+  overlapValue: "from-overlap-root",
+  sub: {},
+  subValueIsUndefined: true,
 };
 
 // The webpack hook aliases `per-compiler-lib/client` to `false` for the client
@@ -161,6 +176,20 @@ describe("resolve-alias-false (dev)", () => {
   describe("subpaths", () => {
     it("aliases the exact specifier with or without a query, and not a subpath", async () => {
       expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
+    });
+
+    it("never matches a key with a query or hash of its own", async () => {
+      const importer = path.join(FIXTURE_DIR, "app/api/subpath/route.js");
+      const resolve = async (id: string) =>
+        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
+      expect(await resolve("partly-aliased-lib/sub?query")).toMatch(
+        /\/partly-aliased-lib\/sub\.js\?query$/,
+      );
+      expect(await resolve("partly-aliased-lib/sub#fragment")).not.toBe(EMPTY_ALIAS_MODULE_ID);
+    });
+
+    it("matches a false alias ahead of an earlier string alias of its parent", async () => {
+      expect(await getJson(baseUrl, "/api/overlap")).toEqual(OVERLAP_VALUES);
     });
   });
 
@@ -442,6 +471,10 @@ describe("resolve-alias-false (production)", () => {
 
   it("aliases the exact specifier with or without a query, and not a subpath", async () => {
     expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
+  });
+
+  it("matches a false alias ahead of an earlier string alias of its parent", async () => {
+    expect(await getJson(baseUrl, "/api/overlap")).toEqual(OVERLAP_VALUES);
   });
 
   it("resolves a specifier spelled with an escape to the empty module", async () => {
