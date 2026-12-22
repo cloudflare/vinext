@@ -116,6 +116,32 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
     expect(routeText(html)).toBe("pages closed rest: [unlisted]");
   });
 
+  it("renders the next matching Pages route for a path a closed App route does not list", async () => {
+    const listed = await render("/app-closed/listed");
+    expect(listed.status).toBe(200);
+    expect(routeText(listed.html)).toBe("app closed slug: listed");
+
+    const unlisted = await render("/app-closed/unlisted");
+    expect(unlisted.status).toBe(200);
+    expect(routeText(unlisted.html)).toBe("pages app-closed rest: [unlisted]");
+  });
+
+  it("skips a rejecting page when a closed App route rejects the path after it", async () => {
+    // A `fallback: false` page rejects first, then the closed App route, and
+    // the Pages catch-all after both answers.
+    const pageListed = await render("/chain/a/b/c/listed");
+    expect(pageListed.status).toBe(200);
+    expect(routeText(pageListed.html)).toBe("pages chain id: listed");
+
+    const appListed = await render("/chain/a/b/c/app-listed");
+    expect(appListed.status).toBe(200);
+    expect(routeText(appListed.html)).toBe("app chain rest: [app-listed]");
+
+    const unlisted = await render("/chain/a/b/c/unlisted");
+    expect(unlisted.status).toBe(200);
+    expect(routeText(unlisted.html)).toBe("pages chain all: [b|c|unlisted]");
+  });
+
   it("answers with the App not-found page when no other route matches", async () => {
     const { status, html } = await render("/only-closed/unlisted");
     expect(status).toBe(404);

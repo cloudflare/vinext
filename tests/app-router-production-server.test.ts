@@ -4000,13 +4000,23 @@ describe("App Router Production server (startProdServer)", () => {
   // Ported from Next.js:
   // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   // Production ids are `<12-hex reference key>#<export>`: a malformed id is a
-  // 400, a well-formed id that isn't in this build is a 409.
+  // 400, a well-formed id that isn't in this build is a 409. Any 42-character
+  // id (Next.js' own format, `'0'.repeat(42)` in those tests) is well-formed
+  // too, as a client still running the app's earlier Next.js build sends one.
   it.each([
     { idType: "malformed", actionId: "123", status: 400, body: "Invalid Server Action request." },
     {
       idType: "well-formed but unavailable",
       actionId: "0123456789ab#missingAction",
+      status: 409,
+      body: "Server Action unavailable.",
+    },
+    {
+      idType: "Next.js-format but unavailable",
+      actionId: "0".repeat(42),
       status: 409,
       body: "Server Action unavailable.",
     },

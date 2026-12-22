@@ -971,6 +971,44 @@ describe("createPagesPageHandler — _next/data", () => {
     expect(response.headers.getSetCookie()).toEqual(stagedHeaders.getSetCookie());
   });
 
+  // The hybrid App/Pages bridge returns this response as is when no middleware
+  // ran, so a payload dropped for a bodyless status must not keep the framing
+  // headers getServerSideProps set, or a Node client waits for those bytes.
+  it.each([
+    ["props", {}],
+    ["redirect", { redirect: { destination: "/", permanent: false } }],
+  ])(
+    "drops gSSP framing headers with the body of a bodyless %s data response",
+    async (_kind, result) => {
+      const route = makeRoute(
+        "/about",
+        makePageModule({
+          getServerSideProps: async ({
+            res,
+          }: {
+            res: { statusCode: number; setHeader(name: string, value: string): void };
+          }) => {
+            res.statusCode = 205;
+            res.setHeader("Content-Length", "7");
+            res.setHeader("Content-Encoding", "gzip");
+            res.setHeader("Transfer-Encoding", "chunked");
+            return "redirect" in result ? result : { props: {} };
+          },
+        }),
+      );
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+      const dataUrl = "/_next/data/test-build-id/about.json";
+      const response = await handler(makeRequest(dataUrl), dataUrl, null, null, null);
+
+      expect(response.status).toBe(205);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("content-type")).toContain("application/json");
+      expect(response.headers.get("content-length")).toBeNull();
+      expect(response.headers.get("content-encoding")).toBeNull();
+      expect(response.headers.get("transfer-encoding")).toBeNull();
+    },
+  );
+
   it("returns 404 JSON for _next/data with wrong buildId", async () => {
     const handler = createPagesPageHandler(makeOpts());
     const badUrl = "/_next/data/wrong-build-id/about.json";
