@@ -1,6 +1,10 @@
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { test, expect } from "@playwright/test";
 import { getWithHost, startRewriteUpstream } from "../helpers";
+
+const FIXTURE_PUBLIC = path.resolve(process.cwd(), "tests/fixtures/app-router-nitro-server/public");
 
 // tests/fixtures/app-router-nitro-server built with `vite build` and served by
 // Nitro's Node server, which serves the static output itself.
@@ -145,5 +149,23 @@ test.describe("App Router on Nitro (node server)", () => {
       status: 200,
       body: "Hello from public/\n",
     });
+  });
+  // Like the App Router Worker and `vinext start`, and Next.js'
+  // fetchInternalImage, the image endpoint serves the source it fetches
+  // in-process instead of redirecting to it.
+  test("serves a /_next/image source with the image headers instead of redirecting", async ({
+    request,
+  }) => {
+    const response = await request.get("/_next/image?url=%2Fpixel.png&w=64&q=75", {
+      maxRedirects: 0,
+    });
+    expect(response.status()).toBe(200);
+    expect(response.headers()["location"]).toBeUndefined();
+    expect(response.headers()["content-type"]).toBe("image/png");
+    expect(response.headers()["x-content-type-options"]).toBe("nosniff");
+    // Middleware ran for the image endpoint, and its headers go with the image.
+    expect(response.headers()["x-vinext-middleware"]).toBe("active");
+    const file = fs.readFileSync(path.join(FIXTURE_PUBLIC, "pixel.png"));
+    expect(Buffer.from(await response.body()).equals(file)).toBe(true);
   });
 });
