@@ -992,6 +992,28 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     }
   });
 
+  // Next.js enforces images.maximumResponseBody while it fetches a source,
+  // before detectContentType, so a refused source read past it answers 413.
+  it("answers 413 when a refused source's ftyp box takes the read past maximumResponseBody", async () => {
+    const bytes = new Uint8Array(1500);
+    new DataView(bytes.buffer).setUint32(0, 2000);
+    bytes.set(new TextEncoder().encode("ftypavif"), 4);
+    const response = await handleImageOptimization(
+      imageRequest("/img.svg"),
+      {
+        fetchAsset: async () =>
+          new Response(chunkedSource(bytes, 100).body, {
+            status: 200,
+            headers: { "Content-Type": "image/svg+xml" },
+          }),
+      },
+      undefined,
+      { maximumResponseBody: 1000 },
+    );
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
   it("cancels a refused source that stalls when the image request is aborted", async () => {
     const controller = new AbortController();
     let cancelReason: unknown;

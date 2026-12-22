@@ -706,7 +706,8 @@ export function refusedImageSourceMessageForBytes(head: Uint8Array, sourceLength
  * REFUSED_IMAGE_SOURCE_PROBE_LENGTH of them are kept. A head that declares an
  * `ftyp` box past them is counted on, up to the box's size within `limit`, so
  * the box is checked against the source's length as Next.js checks it against
- * the whole source. An abort of `signal` cancels the source, so a stalled one
+ * the whole source; a source read past `limit` answers 413, as Next.js does
+ * before typing it. An abort of `signal` cancels the source, so a stalled one
  * stops, and nobody receives the answer.
  */
 async function refusedImageSourceResponse(
@@ -754,6 +755,9 @@ async function refusedImageSourceResponse(
     if (!done) cancel();
   }
   if (signal.aborted) return upstreamImageSourceFailedResponse();
+  // Next.js reads a source within `limit` before typing it, so one that
+  // crosses it is too large, whatever its type.
+  if (total > limit) return sourceTooLargeResponse();
   return new Response(
     refusedImageSourceMessageForBytes(
       head.subarray(0, length),
