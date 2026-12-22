@@ -2750,7 +2750,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     const addNestedSlotDefaults = (
       nestedSlots: readonly NestedParallelSlot[] | undefined,
       pathname: string,
-      valueOnly: { dynamic: boolean; valueOnly: true },
+      valueOnly: { dynamic: boolean; valueOnly: boolean },
     ): void => {
       for (const nestedSlot of nestedSlots ?? []) {
         if (!nestedSlot.pagePath) add(nestedSlot.defaultPath, pathname, valueOnly);
