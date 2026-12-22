@@ -21,8 +21,22 @@ describe.each([
     hybrid: false,
     // Optional catch-all roots listed as a string path, `slug: []` and
     // `slug: null`: the root renders with no slug param.
-    pages: ["posts", "root-string", "root-empty", "root-null"],
+    // `next.config.mjs` rewrites the listed `/rewrite-before/a` (beforeFiles)
+    // and `/rewrite-after/a` (afterFiles) to `/rewrite-to/a`. The build leaves
+    // a rewritten path to runtime, and its render must not call the
+    // destination's getStaticPaths again.
+    pages: [
+      "posts",
+      "root-string",
+      "root-empty",
+      "root-null",
+      "rewrite-before",
+      "rewrite-after",
+      "rewrite-to",
+    ],
+    rewritten: ["/rewrite-before/a", "/rewrite-after/a"],
     paths: [
+      "/rewrite-to/a",
       "/posts/a",
       "/posts/b",
       "/root-string",
@@ -37,10 +51,11 @@ describe.each([
     name: "hybrid App and Pages Router",
     fixture: "hybrid-get-static-paths-single-call",
     hybrid: true,
-    pages: ["posts", "root-string"],
-    paths: ["/posts/a", "/posts/b", "/root-string", "/root-string/x"],
+    pages: ["posts", "root-string", "rewrite-before", "rewrite-after", "rewrite-to"],
+    rewritten: ["/rewrite-before/a", "/rewrite-after/a"],
+    paths: ["/posts/a", "/posts/b", "/root-string", "/root-string/x", "/rewrite-to/a"],
   },
-])("$name: Pages prerender getStaticPaths", ({ fixture, hybrid, pages, paths }) => {
+])("$name: Pages prerender getStaticPaths", ({ fixture, hybrid, pages, rewritten, paths }) => {
   it("calls getStaticPaths once per page while prerendering its paths", async () => {
     const root = await createIsolatedFixture(
       path.resolve(import.meta.dirname, "fixtures", fixture),
@@ -70,10 +85,14 @@ describe.each([
       const manifest = JSON.parse(
         fs.readFileSync(path.join(root, "dist/server/vinext-prerender.json"), "utf-8"),
       ) as { routes: Array<{ route: string; path?: string; status: string }> };
-      const rendered = manifest.routes
-        .filter((route) => route.status === "rendered")
-        .map((route) => route.path ?? route.route);
-      expect(rendered).toEqual(expect.arrayContaining(paths));
+      const withStatus = (status: string) =>
+        manifest.routes
+          .filter((route) => route.status === status)
+          .map((route) => route.path ?? route.route);
+      expect(withStatus("rendered")).toEqual(expect.arrayContaining(paths));
+      for (const rewrittenPath of rewritten) {
+        expect(withStatus("rendered")).not.toContain(rewrittenPath);
+      }
 
       const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).sort();
       expect(calls).toEqual([...pages].sort());

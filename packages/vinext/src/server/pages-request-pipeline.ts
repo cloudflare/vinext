@@ -1245,6 +1245,27 @@ export async function runPagesRequest(
     };
     let stagedHeaders = stageRenderHeaders(renderPageMatch);
 
+    // The build leaves a path a config rewrite moves to runtime outside
+    // `output: "export"` (below), so it never uses such a render. Next.js's
+    // export worker renders a listed path by its own page and never reaches
+    // the rewrite's destination, so the destination's getStaticPaths runs only
+    // for its own paths. Don't render a dynamic destination for the build.
+    const discardedBuildRender = (match: PageRouteMatch | null): PagesPipelineResult | null =>
+      deps.isBuildPrerender === true &&
+      resolvedUrl !== originalResolvedUrl &&
+      match?.route.isDynamic === true &&
+      process.env.__NEXT_CONFIG_OUTPUT !== "export"
+        ? {
+            type: "response",
+            response: new Response(null, {
+              status: 200,
+              headers: { [VINEXT_PRERENDER_REWRITTEN_HEADER]: "1" },
+            }),
+          }
+        : null;
+    const discardedInitialRender = discardedBuildRender(renderPageMatch);
+    if (discardedInitialRender) return discardedInitialRender;
+
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
     }
@@ -1277,6 +1298,8 @@ export async function runPagesRequest(
         renderPageMatch = deps.matchPageRoute
           ? deps.matchPageRoute(resolvedPathname, request)
           : null;
+        const discardedFallbackRender = discardedBuildRender(renderPageMatch);
+        if (discardedFallbackRender) return discardedFallbackRender;
         if (renderPageMatch) {
           setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
         }
