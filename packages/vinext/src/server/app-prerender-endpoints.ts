@@ -6,6 +6,7 @@ import {
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
 import { PrerenderPageDataError, prerenderEndpointErrorBody } from "./prerender-error-log.js";
+import { createPrerenderValidationError } from "./prerender-validation-error.js";
 import {
   paramsFromJson,
   staticParamsToJson,
@@ -138,7 +139,20 @@ async function handleStaticParamsEndpoint(
       }),
     );
     if (result === null) return jsonNullResponse();
-    return jsonResponse(staticParamsToJson(result));
+    let body: string;
+    try {
+      body = JSON.stringify(staticParamsToJson(result));
+    } catch (error) {
+      // Param values that can't be sent (a BigInt, nested in an array or not)
+      // are malformed output, which Next.js rejects in every mode: vinext's
+      // own check, not a failure of the app's code.
+      throw createPrerenderValidationError(
+        `generateStaticParams returned params that can't be serialized for ${pattern}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    return new Response(body, { headers: JSON_HEADERS, status: 200 });
   } catch (error) {
     return jsonResponse(prerenderEndpointErrorBody(error), 500);
   }

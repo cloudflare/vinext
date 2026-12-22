@@ -140,15 +140,41 @@ it("still checks the other routes when one route's generateStaticParams needs Cl
   );
 }, 120_000);
 
-// Only a failure of the app's own generator is skipped. Malformed output is
-// vinext's own check, which Next.js runs in every mode, so the plain build
-// still fails on it.
-it("fails a plain build when generateStaticParams returns malformed output", async () => {
-  const result = await build("app-ppr-root-params-invalid-result");
-  expect(result.ok, result.output.slice(-4000)).toBe(false);
-  expect(result.output).toContain("generateStaticParams must return an array of objects");
-  expect(result.output).not.toContain("Warning: skipped the Cache Components root param check");
-}, 120_000);
+// Only a failure of the app's own generator is skipped. vinext's own checks,
+// which Next.js runs in every mode, still fail the plain build. Each case
+// builds one of the fixture's root layouts.
+const INVALID_RESULT_ROOTS = ["[lang]", "bigint", "esm"];
+const onlyRoot =
+  (root: string) =>
+  (src: string): boolean =>
+    !INVALID_RESULT_ROOTS.some(
+      (other) => other !== root && src.includes(`${path.sep}app${path.sep}${other}`),
+    );
+
+it.each([
+  // Malformed output.
+  { root: "[lang]", message: "generateStaticParams must return an array of objects" },
+  // A param value that can't be serialized, nested in an array.
+  {
+    root: "bigint",
+    message: "generateStaticParams returned params that can't be serialized for",
+  },
+  // The root param error, whose route names a Node module error code.
+  {
+    root: "esm",
+    message:
+      "Error: A required root parameter (ERR_UNSUPPORTED_ESM_URL_SCHEME) was not provided in generateStaticParams for /esm/[ERR_UNSUPPORTED_ESM_URL_SCHEME], please provide at least one value.",
+  },
+])(
+  "fails a plain build on vinext's own check ($root)",
+  async ({ root, message }) => {
+    const result = await build("app-ppr-root-params-invalid-result", { filter: onlyRoot(root) });
+    expect(result.ok, result.output.slice(-4000)).toBe(false);
+    expect(result.output).toContain(message);
+    expect(result.output).not.toContain("Warning: skipped the Cache Components root param check");
+  },
+  120_000,
+);
 
 // Next.js checks root params only for a route with partial prerendering
 // (build/static-paths/app.ts validateParams), so the same app without

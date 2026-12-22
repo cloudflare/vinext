@@ -127,6 +127,30 @@ describe("App prerender endpoint helpers", () => {
     });
   });
 
+  // A param value JSON can't carry, nested in an array, is malformed output
+  // too: vinext's own check, never an app failure path discovery may skip.
+  it("marks params that can't be serialized as vinext's own validation", async () => {
+    const response = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/static-params?pattern=%2F%3Aregion"),
+      {
+        isPrerenderEnabled: () => true,
+        pathname: "/__vinext/prerender/static-params",
+        staticParamsMap: {
+          "/:region": createAppPrerenderStaticParamsResolver([() => [{ region: [1n] }]]),
+        },
+      },
+    );
+
+    expect(response?.status).toBe(500);
+    await expect(response?.json()).resolves.toEqual({
+      error: expect.stringContaining(
+        "Error: generateStaticParams returned params that can't be serialized for /:region:",
+      ),
+      stack: expect.any(String),
+      validation: true,
+    });
+  });
+
   // Next.js names its work store's route, the page being built, in a root
   // param error (server/request/root-params.ts), not the layout's segment.
   it("names the requested route in a shared layout's root param error", async () => {

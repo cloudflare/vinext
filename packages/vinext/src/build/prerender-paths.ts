@@ -261,16 +261,16 @@ function isCloudflareRuntimeError(message: string): boolean {
 }
 
 /**
- * A failure of the app's own generateStaticParams, which may need the Workers
- * runtime the local Node server lacks: an unresolvable `cloudflare:` import, a
- * binding from the build-time stub (prerender-cloudflare-loader.ts), or a
- * Workers global such as `caches`. vinext's own checks on its results don't
- * count.
+ * A failure of the app's own generateStaticParams, as the discovery endpoint
+ * reports it (PathDiscoveryUserError), which may need the Workers runtime the
+ * local Node server lacks: an unresolvable `cloudflare:` import, a binding
+ * from the build-time stub (prerender-cloudflare-loader.ts), or a Workers
+ * global such as `caches`. vinext's own checks, on the server (a marked
+ * envelope) or here (root params, empty results), never count, whatever their
+ * message names.
  */
 function isGeneratorFailure(error: unknown): boolean {
-  if (error instanceof PathDiscoveryUserError) return true;
-  const message = error instanceof Error ? error.message : String(error);
-  return isCloudflareRuntimeError(message);
+  return error instanceof PathDiscoveryUserError;
 }
 
 function throwDiscoveryFailure(route: string, error: unknown): never {
@@ -450,11 +450,15 @@ async function fetchDiscoveryEndpoint(
         userFailure?.message ??
         (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(text) ? text.trim() : "");
       const message = `path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
+      // The app's own code failed: its unmarked `{ error }` envelope, or a
+      // `cloudflare:` module failure outside one. A marked one is vinext's
+      // own validation, whatever its text.
+      const appFailure = userFailure !== null ? !userFailure.validation : detail !== "";
       lastError = redirected
         ? new Error(
             `path discovery returned a redirect (HTTP ${res.status}); refusing to follow it with the prerender secret`,
           )
-        : userFailure !== null && !userFailure.validation
+        : appFailure
           ? new PathDiscoveryUserError(message)
           : new Error(message);
       // A newly applied route can briefly reach the previous Worker (404, or a
