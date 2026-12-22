@@ -126,7 +126,6 @@ import {
   type AppPageNavigationParamSlot,
 } from "./app-page-navigation-params.js";
 import { buildNextDataNotFoundResponse, normalizePagesDataRequest } from "./pages-data-route.js";
-import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   isLocaleRedirect,
   normalizeDefaultLocalePathname,
@@ -4117,11 +4116,16 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
         // subresource gets that 404 case's never-cache policy, and so does a
         // data request in an app with middleware, which router-server.ts
         // answers with its soft miss before /404 renders.
+        // The Pages preview helper loads only here, so App requests never
+        // pull the Pages runtime (and its node:crypto use) into their path.
         const cacheControl =
           typeof options.runMiddleware === "function" ||
           isNonHtmlSubresourceRequest(rawRequest.method, rawRequest.headers.get("sec-fetch-dest"))
             ? NEVER_CACHE_CONTROL
-            : pagesDevCacheControl(notFoundResponse, rawRequest);
+            : (await import("./pages-dev-cache-control.js")).pagesDevCacheControl(
+                notFoundResponse,
+                rawRequest,
+              );
         if (cacheControl) notFoundResponse.headers.set("Cache-Control", cacheControl);
       }
       return notFoundResponse;
