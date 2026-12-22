@@ -980,9 +980,10 @@ function lowerCurrentFetchRevalidate(revalidateSeconds: number): void {
 }
 
 // Like Next.js's patch-fetch ("wait for fresh data so it doesn't persist a
-// stale value"), a render that persists its output refetches a stale entry in
-// the foreground. The request-level mode shared with "use cache" and
-// unstable_cache decides it.
+// stale value", `willConsumerServerCache`), a render that persists its output,
+// or a read in a "use cache" or unstable_cache scope (even in a dynamic
+// request), refetches a stale entry in the foreground. The request-level check
+// shared with "use cache" and unstable_cache decides it.
 function shouldRefreshStaleFetchInForeground(): boolean {
   return !shouldServeStaleCacheEntry();
 }

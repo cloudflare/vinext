@@ -497,7 +497,7 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
    * Called on a dynamicParams = false miss. When it returns true, routing
    * resumes with the fallback rewrites, so the miss renders no 404.
    */
-  resumeRoutingAfterMiss?: () => boolean;
+  resumeRoutingAfterMiss?: () => boolean | Promise<boolean>;
   skipStaticParamsValidation?: boolean;
   staticParamsValidationParams?: AppPageParams;
   /**
@@ -1503,7 +1503,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       setCurrentFetchRevalidate(null);
       setCurrentForceDynamicFetchDefault(false);
       // Routing discards this response, so it marks nothing for the request.
-      if (options.resumeRoutingAfterMiss?.()) return new Response(null, { status: 404 });
+      if (await options.resumeRoutingAfterMiss?.()) return new Response(null, { status: 404 });
       // Next.js routes the rejection on to router-server.ts's 404 case, where a
       // subresource (an image, a font...) gets the plain-text 404 instead of
       // the not-found page (`isNonHtmlSecFetchDest()`).

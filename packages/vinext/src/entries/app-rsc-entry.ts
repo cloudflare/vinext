@@ -660,9 +660,9 @@ const __routeMatcher = __createAppRscRouteMatcher(__routes, ${JSON.stringify(bui
 const __metadataRouteMatchers = ${JSON.stringify(metadataRouteMatchers)};
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(pathname) { return __routeMatcher.matchRoute(pathname); }
-function matchRequestRoute(pathname) { return __routeMatcher.matchRequestRoute(pathname); }
-function matchRawRequestRoute(pathname) { return __routeMatcher.matchRawRequestRoute(pathname); }
+function matchRoute(pathname, excludedPatterns) { return __routeMatcher.matchRoute(pathname, excludedPatterns); }
+function matchRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRequestRoute(pathname, excludedPatterns); }
+function matchRawRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRawRequestRoute(pathname, excludedPatterns); }
 function hasInterceptionId(interceptionId) { return __routeMatcher.hasInterceptionId(interceptionId); }
 function __isMetadataPath(pathname) {
   const parts = pathname.split("/").filter(Boolean);
@@ -775,8 +775,8 @@ const __requestHandler = createAppRscRequestHandler({
   renderNotFound: async () => null,
   ${
     hasPagesDir
-      ? `matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
+      ? `matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
@@ -1489,16 +1489,16 @@ ${
 
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(url) {
-  return __routeMatcher.matchRoute(url);
+function matchRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRoute(url, excludedPatterns);
 }
 
-function matchRequestRoute(url) {
-  return __routeMatcher.matchRequestRoute(url);
+function matchRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRequestRoute(url, excludedPatterns);
 }
 
-function matchRawRequestRoute(url) {
-  return __routeMatcher.matchRawRequestRoute(url);
+function matchRawRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRawRequestRoute(url, excludedPatterns);
 }
 
 /**
@@ -1982,6 +1982,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       decodeFormState: _decodeFormState,
       getAndClearPendingCookies,
       getDraftModeCookieHeader,
+      // Without an action-owner manifest (dev), the action the form runs is
+      // checked by loading it before the form is decoded.
+      loadServerAction: __VINEXT_ACTION_OWNERS() ? undefined : loadServerAction,
       forwardAction(__progressiveActionId) {
         return __forwardServerActionIfNeeded({
           actionId: __progressiveActionId,
@@ -2321,8 +2324,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   },
   ${
     hasPagesDir
-      ? `async matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
+      ? `async matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(

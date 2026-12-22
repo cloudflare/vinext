@@ -1,6 +1,6 @@
 import { getCdnCacheAdapter } from "./cdn-cache.js";
 import { type CacheLifeConfig, parseCacheLifeProfiles } from "../utils/cache-life-profiles.js";
-import { getHeadersAccessPhase } from "./internal/headers-state.js";
+import { getHeadersAccessPhase, isInsideAnyCacheScope } from "./internal/headers-state.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import {
   getRequestContext,
@@ -370,7 +370,17 @@ export function runWithDetachedCacheObservations<T>(fn: () => Promise<T>): Promi
   );
 }
 
-/** Whether a stale persistent cache entry may be served as is (see `cacheRevalidationMode`). */
+/**
+ * Whether a stale persistent cache entry ("use cache", unstable_cache or
+ * fetch) may be served as is while it regenerates in the background (see
+ * `cacheRevalidationMode`). Like Next.js's `willConsumerServerCache`, it may
+ * not when its immediate consumer will persist the result in a server cache: a
+ * "use cache" (shared or private) or unstable_cache scope, even in a dynamic
+ * request, or a request that regenerates in the foreground. That consumer
+ * would store the stale value and extend its lifetime, so the entry is
+ * regenerated first.
+ * Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/work-unit-async-storage.external.ts
+ */
 export function shouldServeStaleCacheEntry(): boolean {
-  return getCacheState().cacheRevalidationMode === "background";
+  return getCacheState().cacheRevalidationMode === "background" && !isInsideAnyCacheScope();
 }

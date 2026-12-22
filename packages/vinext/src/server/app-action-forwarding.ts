@@ -17,7 +17,11 @@ import {
 } from "./headers.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import { VINEXT_RSC_CONTENT_TYPE } from "./app-rsc-cache-busting.js";
-import { respondServerActionNotFound } from "./server-action-not-found.js";
+import {
+  createServerActionNotFoundResponse,
+  getUnrecognizedServerActionStatus,
+  respondServerActionNotFound,
+} from "./server-action-not-found.js";
 import {
   attachRequestCfMetadata,
   processMiddlewareHeaders,
@@ -252,6 +256,22 @@ export async function forwardServerActionIfNeeded(
     return emptyActionForwardResponse(options.middlewareContext);
   }
 
+  if (forwardResponse.headers.get(NEXTJS_ACTION_NOT_FOUND_HEADER) === "1") {
+    // Like Next.js' createForwardedActionResponse(), derive the 400/409 from
+    // the requested action id rather than trusting the owner's status.
+    void forwardResponse.body?.cancel().catch(() => {});
+    const notFoundResponse = createServerActionNotFoundResponse(
+      getUnrecognizedServerActionStatus(options.actionId),
+    );
+    // Keep the owner's other headers, but the marker and content type are the
+    // generated response's, as Next.js sets them.
+    const headers = new Headers(forwardResponse.headers);
+    for (const [key, value] of notFoundResponse.headers) headers.set(key, value);
+    forwardResponse = new Response(notFoundResponse.body, {
+      headers,
+      status: notFoundResponse.status,
+    });
+  }
   if (
     forwardResponse.headers.get(NEXTJS_ACTION_NOT_FOUND_HEADER) === "1" ||
     forwardResponse.headers.has(ACTION_REDIRECT_HEADER) ||

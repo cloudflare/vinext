@@ -112,7 +112,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
         const error = await build(root);
         expect(error, "the build should fail").toBeDefined();
         const text = errorText(error);
-        expect(text).toContain(`app/${dir}/${file}`);
+        expect(text).toContain(`./app/${dir}/${file}`);
         for (const name of exportNames) expect(text).toContain(incompatibleMessage(name));
       } finally {
         removeIsolatedFixtureSync(root);
@@ -127,7 +127,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       const error = await build(root, { plugins: [mdx()] });
       expect(error, "the build should fail").toBeDefined();
       const text = errorText(error);
-      expect(text).toContain("app/mdx-page/page.mdx");
+      expect(text).toContain("./app/mdx-page/page.mdx");
       expect(text).toContain(incompatibleMessage("revalidate"));
     } finally {
       removeIsolatedFixtureSync(root);
@@ -161,7 +161,7 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       const error = await build(root, { plugins: [mdx({ recmaPlugins: [injectRuntimeExport] })] });
       expect(error, "the build should fail").toBeDefined();
       const text = errorText(error);
-      expect(text).toContain("app/md-recma/page.md");
+      expect(text).toContain("./app/md-recma/page.md");
       expect(text).toContain(incompatibleMessage("runtime"));
     } finally {
       removeIsolatedFixtureSync(root);
@@ -199,9 +199,14 @@ describe("cacheComponents rejects incompatible route segment config", () => {
       const res = await fetch(`${baseUrl}/revalidate`);
       const body = await res.text();
       expect(res.status).toBe(500);
-      // Vite's error overlay page carries the transform error as JSON.
-      expect(body).toContain(JSON.stringify(incompatibleMessage("revalidate")).slice(1, -1));
-      expect(body).toContain("app/revalidate/page.tsx");
+      // Vite's error overlay page carries the transform error as JSON. As in
+      // Next.js's redbox, the message is only the incompatibility text, and the
+      // module's project-relative path is its location, the overlay's file.
+      const json = /const error = (\{.*\});?\s*$/m.exec(body)?.[1];
+      expect(json, "the overlay's error JSON").toBeDefined();
+      const error = JSON.parse(json!) as { message: string; id?: string };
+      expect(error.message).toBe(incompatibleMessage("revalidate"));
+      expect(error.id).toBe("./app/revalidate/page.tsx");
     } finally {
       await server.close();
       removeIsolatedFixtureSync(root);
@@ -219,7 +224,7 @@ describe("experimental.useCache rejects the runtime route segment config", () =>
       const error = await build(root, { nextConfig: useCacheOnly });
       expect(error, "the build should fail").toBeDefined();
       const text = errorText(error);
-      expect(text).toContain("app/multiple/page.tsx");
+      expect(text).toContain("./app/multiple/page.tsx");
       expect(text).toContain(USE_CACHE_RUNTIME_MESSAGE);
       expect(text).not.toContain("Read more");
       expect(text).not.toContain('"dynamic"');
@@ -235,7 +240,7 @@ describe("experimental.useCache rejects the runtime route segment config", () =>
       const error = await build(root, { nextConfig: useCacheOnly });
       expect(error, "the build should fail").toBeDefined();
       const text = errorText(error);
-      expect(text).toContain("app/metadata-icon/icon.tsx");
+      expect(text).toContain("./app/metadata-icon/icon.tsx");
       expect(text).toContain(USE_CACHE_RUNTIME_MESSAGE);
     } finally {
       removeIsolatedFixtureSync(root);
@@ -275,7 +280,7 @@ describe("the instant route segment config requires cacheComponents", () => {
       const error = await build(root, { nextConfig: {} });
       expect(error, "the build should fail").toBeDefined();
       const text = errorText(error);
-      expect(text).toContain("app/instant/page.tsx");
+      expect(text).toContain("./app/instant/page.tsx");
       expect(text).toContain(INSTANT_REQUIRES_CACHE_COMPONENTS_MESSAGE);
     } finally {
       removeIsolatedFixtureSync(root);
