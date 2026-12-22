@@ -2491,6 +2491,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // Within createBuilder().buildApp(), environments build one after another,
   // some more than once (@vitejs/plugin-rsc builds rsc, ssr, rsc, client and
   // ssr), so `holdForBuildApp` keeps the configs loaded until `buildAppDone`.
+  // It first drops what an earlier, failed buildApp() call on the same
+  // builder loaded, as Vite runs no hook when buildApp() rejects.
   // The post-ordered `vinext:postcss-config` config hook leaves the closer
   // pending until configResolved.
   const closePostcssConfigRunners = new WeakMap<
@@ -2498,7 +2500,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     {
       start: (environment: object) => void;
       end: (environment: object) => Promise<void>;
-      holdForBuildApp: () => void;
+      holdForBuildApp: () => Promise<void>;
       /** `environmentsLeft`: builds Vite still runs after the buildApp hooks. */
       buildAppDone: (environmentsLeft: number) => Promise<void>;
     }
@@ -6042,7 +6044,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 openEnvironments -= 1;
                 if (openEnvironments === 0) await closeRunners();
               },
-              holdForBuildApp: () => {},
+              holdForBuildApp: async () => {},
               buildAppDone: async () => {},
             });
           } else {
@@ -6063,8 +6065,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 }
                 if (!held && building.size === 0) await closeRunners();
               },
-              holdForBuildApp: () => {
+              holdForBuildApp: async () => {
+                // A failed buildApp() call on the same builder skipped its
+                // cleanup: drop what it loaded, so this one reads the files.
+                // None of the builder's environments is building now.
+                building.clear();
+                buildsLeft = 0;
                 held = true;
+                await closeRunners();
               },
               buildAppDone: async (environmentsLeft) => {
                 if (environmentsLeft > 0) {
@@ -9534,11 +9542,10 @@ export const loadServerActionClient = ${
       // Runs before the other buildApp hooks, which may build environments.
       buildApp: {
         order: "pre",
-        handler(builder) {
+        async handler(builder) {
           for (const config of builderConfigs(builder)) {
-            closePostcssConfigRunners.get(config)?.holdForBuildApp();
+            await closePostcssConfigRunners.get(config)?.holdForBuildApp();
           }
-          return Promise.resolve();
         },
       },
 

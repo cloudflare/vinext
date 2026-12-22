@@ -683,6 +683,24 @@ export async function buildAppFixture(
   fixtureDir: string,
   nextConfig?: NextConfigInput,
 ): Promise<string> {
+  const { builder, outDir } = await createAppFixtureBuilder(fixtureDir, nextConfig);
+  await builder.buildApp();
+
+  // The SSR bundle externalizes React packages (react, react-dom) so that
+  // Node loads them natively. When the bundle lives in a temp dir, Node can't
+  // find react-dom via normal node_modules traversal. Symlink the project's
+  // node_modules into the temp dir so the external imports resolve correctly.
+  const projectNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+  await fs.symlink(projectNodeModules, path.join(outDir, "node_modules"));
+
+  return path.join(outDir, "server", "index.js");
+}
+
+/**
+ * The Vite builder `buildAppFixture` builds an App Router fixture with, and
+ * the isolated output directory it writes to (`client/` and `server/`).
+ */
+export async function createAppFixtureBuilder(fixtureDir: string, nextConfig?: NextConfigInput) {
   const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-app-build-"));
 
   const rscOutDir = path.join(outDir, "server");
@@ -697,16 +715,7 @@ export async function buildAppFixture(
     plugins: [vinext({ appDir: fixtureDir, rscOutDir, ssrOutDir, clientOutDir, nextConfig })],
     logLevel: "silent",
   });
-  await builder.buildApp();
-
-  // The SSR bundle externalizes React packages (react, react-dom) so that
-  // Node loads them natively. When the bundle lives in a temp dir, Node can't
-  // find react-dom via normal node_modules traversal. Symlink the project's
-  // node_modules into the temp dir so the external imports resolve correctly.
-  const projectNodeModules = path.resolve(import.meta.dirname, "../node_modules");
-  await fs.symlink(projectNodeModules, path.join(outDir, "node_modules"));
-
-  return path.join(outDir, "server", "index.js");
+  return { builder, outDir };
 }
 
 /**

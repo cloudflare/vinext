@@ -31,6 +31,7 @@ import type { NextConfigInput } from "../packages/vinext/src/config/next-config.
 import { resolvePerFilePostcssConfig } from "../packages/vinext/src/plugins/postcss.js";
 import {
   buildAppFixture,
+  createAppFixtureBuilder,
   createIsolatedFixture,
   removeIsolatedFixtureSync,
   startFixtureServer,
@@ -379,6 +380,10 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     const serverEntry = await buildAppFixture(dir);
     const outDir = path.dirname(path.dirname(serverEntry));
     outDirs.push(outDir);
+    return readBuiltCss(outDir);
+  }
+
+  async function readBuiltCss(outDir: string): Promise<string> {
     const cssDir = path.join(outDir, "client/_next/static/css");
     const cssFiles = (await fs.readdir(cssDir)).filter((file) => file.endsWith(".css"));
     return (
@@ -431,7 +436,8 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
 
   it("loads an edited config again after a failed build in the same process", async () => {
     // A failed buildApp() runs none of its cleanup. styles/dir1's config
-    // loads, then its plugin fails the build; the retry reads the file again.
+    // loads, then its plugin fails the build; a retry, on the same builder or
+    // a new one, reads the file again.
     const configPath = path.join(dir, "styles/dir1/postcss.config.js");
     const source = await fs.readFile(configPath, "utf8");
     const pluginCall = /require\("\.\.\/postcss-plugin\.js"\)\(\{ color: "\w+" \}\)/;
@@ -443,17 +449,39 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
         '{ postcssPlugin: "fail", Once() { throw new Error("dir1 plugin failed"); } }',
       ),
     );
-    await expect(buildCss()).rejects.toThrow(/dir1 plugin failed/);
-    expect((globalThis as { __dir1PostcssConfigLoads?: number }).__dir1PostcssConfigLoads).toBe(1);
+    // The retry calls buildApp() again on the same builder, and on a new one.
+    const { builder, outDir } = await createAppFixtureBuilder(dir);
+    outDirs.push(outDir);
+    const counter = globalThis as { __dir1PostcssConfigLoads?: number };
+    counter.__dir1PostcssConfigLoads = 0;
+    await expect(builder.buildApp()).rejects.toThrow(/dir1 plugin failed/);
+    expect(counter.__dir1PostcssConfigLoads).toBe(1);
 
     await fs.writeFile(
       configPath,
       source.replace(pluginCall, 'require("../postcss-plugin.js")({ color: "fuchsia" })'),
     );
+    counter.__dir1PostcssConfigLoads = 0;
+    await builder.buildApp();
+    expect(await readBuiltCss(outDir)).toMatch(/color\s*:\s*(fuchsia|#f0f|#ff00ff)/);
+    expect(counter.__dir1PostcssConfigLoads).toBe(1);
+
+    await fs.writeFile(
+      configPath,
+      source.replace(
+        pluginCall,
+        '{ postcssPlugin: "fail", Once() { throw new Error("dir1 plugin failed"); } }',
+      ),
+    );
+    await expect(buildCss()).rejects.toThrow(/dir1 plugin failed/);
+    await fs.writeFile(
+      configPath,
+      source.replace(pluginCall, 'require("../postcss-plugin.js")({ color: "teal" })'),
+    );
     const rebuilt = await buildCss();
-    expect(rebuilt).toMatch(/color\s*:\s*(fuchsia|#f0f|#ff00ff)/);
-    expect((globalThis as { __dir1PostcssConfigLoads?: number }).__dir1PostcssConfigLoads).toBe(1);
-  }, 120_000);
+    expect(rebuilt).toMatch(/color\s*:\s*(teal|#008080)/);
+    expect(counter.__dir1PostcssConfigLoads).toBe(1);
+  }, 180_000);
 });
 
 describe("TypeScript per-directory config, loaded by published vinext", () => {
