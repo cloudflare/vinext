@@ -17,6 +17,7 @@ import type http from "node:http";
 import path from "node:path";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { classifyAppPageRouteStaticEligibility } from "../packages/vinext/src/build/app-page-static-eligibility.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
 import {
   buildAppFixture,
@@ -270,6 +271,18 @@ describe("nested parallel slots below a slot: route graph", () => {
         default: "app/@modal/(.)test-nested/@panel/default.tsx",
       },
     ]);
+  });
+
+  it("doesn't let a nested slot's generator, which isn't run, keep a route from every-param", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const route = routes.find((candidate) => candidate.pattern === "/nested-params/:id");
+    // Only @outer/@inner/[slug] has a generator; the route sets dynamicParams = false.
+    const outerSlot = route?.parallelSlots.find((slot) => slot.name === "outer");
+    expect(outerSlot?.nestedSlots?.[0]?.pagePath).toBe(
+      path.join(FIXTURE_DIR, "app/nested-params/@outer/@inner/[slug]/page.tsx"),
+    );
+    expect(classifyAppPageRouteStaticEligibility(route!, null)).toBe("every-param");
   });
 });
 
