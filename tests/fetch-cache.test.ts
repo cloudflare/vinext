@@ -112,9 +112,20 @@ describe("fetch cache shim", () => {
   }
 
   // An ordinary App Router request serves a stale fetch entry and refetches it
-  // in the background; every other scope fails closed and refetches first.
+  // in the background.
   function inOrdinaryAppRequest<T>(fn: () => Promise<T>): Promise<T> {
     return runWithRequestContext(createRequestContext({ cacheRevalidationMode: "background" }), fn);
+  }
+
+  // An App Router ISR regeneration refetches a stale fetch entry first, so it
+  // stores fresh data.
+  function inRegeneration<T>(fn: () => Promise<T>): Promise<T> {
+    return runWithRequestContext(createRequestContext({ cacheRevalidationMode: "foreground" }), fn);
+  }
+
+  async function readCount(url: string): Promise<number> {
+    const response = await fetch(url, { next: { revalidate: 1 } });
+    return ((await response.json()) as { count: number }).count;
   }
 
   function startNewFetchCacheScope(): void {
@@ -1415,7 +1426,7 @@ describe("fetch cache shim", () => {
     const get = vi.spyOn(handler, "get");
     const set = vi.spyOn(handler, "set");
 
-    await runWithRequestContext(createRequestContext(), async () => {
+    await inRegeneration(async () => {
       const res2 = await fetch("https://api.example.com/foreground-stale", {
         next: { revalidate: 1 },
       });
@@ -1454,7 +1465,7 @@ describe("fetch cache shim", () => {
     });
     const get = vi.spyOn(handler, "get");
 
-    const reads = runWithRequestContext(createRequestContext(), () =>
+    const reads = inRegeneration(() =>
       Promise.all(
         Array.from({ length: 3 }, async () => {
           const response = await fetch("https://api.example.com/foreground-concurrent", {
@@ -1480,7 +1491,7 @@ describe("fetch cache shim", () => {
       entry.revalidateAt = Date.now() - 1000;
     }
     startNewFetchCacheScope();
-    await runWithRequestContext(createRequestContext(), async () => {
+    await inRegeneration(async () => {
       const response = await fetch("https://api.example.com/foreground-concurrent", {
         next: { revalidate: 1 },
       });
@@ -1507,7 +1518,7 @@ describe("fetch cache shim", () => {
     }
     startNewFetchCacheScope();
 
-    await runWithRequestContext(createRequestContext(), async () => {
+    await inRegeneration(async () => {
       const response = await fetch("https://api.example.com/foreground-head", {
         method: "HEAD",
         next: { revalidate: 1 },
@@ -1543,7 +1554,7 @@ describe("fetch cache shim", () => {
     const get = vi.spyOn(handler, "get");
     const controller = new AbortController();
 
-    const reads = runWithRequestContext(createRequestContext(), () =>
+    const reads = inRegeneration(() =>
       Promise.all([
         fetch("https://api.example.com/foreground-signal", {
           next: { revalidate: 1 },
@@ -1585,7 +1596,7 @@ describe("fetch cache shim", () => {
     fetchMock.mockRejectedValueOnce(new Error("upstream reset"));
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await runWithRequestContext(createRequestContext(), async () => {
+    await inRegeneration(async () => {
       const res2 = await fetch("https://api.example.com/foreground-stale-retry", {
         next: { revalidate: 1 },
       });
@@ -1626,7 +1637,7 @@ describe("fetch cache shim", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
     try {
-      const reads = runWithRequestContext(createRequestContext(), () =>
+      const reads = inRegeneration(() =>
         Promise.allSettled(
           Array.from({ length: 3 }, () =>
             fetch("https://api.example.com/foreground-concurrent-failure", {
@@ -1696,7 +1707,7 @@ describe("fetch cache shim", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
     try {
-      await runWithRequestContext(createRequestContext(), async () => {
+      await inRegeneration(async () => {
         const response = await fetch(makeRequest(), makeInit());
         expect(((await response.json()) as { count: number }).count).toBe(2);
       });
@@ -1733,7 +1744,7 @@ describe("fetch cache shim", () => {
     await read();
     expireAllFetchEntries();
     seen.length = 0;
-    await runWithRequestContext(createRequestContext(), async () => {
+    await inRegeneration(async () => {
       expect(((await (await read()).json()) as { count: number }).count).toBe(2);
     });
     expect(seen).toEqual(["POST init-body"]);
@@ -1767,9 +1778,7 @@ describe("fetch cache shim", () => {
             fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } }),
           ),
         );
-      const reads = runWithRequestContext(createRequestContext(), () =>
-        memoized ? runWithFetchDedupe(readAll) : readAll(),
-      );
+      const reads = inRegeneration(() => (memoized ? runWithFetchDedupe(readAll) : readAll()));
       await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
       await Promise.all(get.mock.results.map((result) => result.value));
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1781,91 +1790,50 @@ describe("fetch cache shim", () => {
     },
   );
 
-  // Like Next.js's per-request `workStore.pendingRevalidates`, a refresh is
-  // shared only within a request. Work with no request scope, such as a Pages
-  // API route, shares none.
-  it("doesn't share a foreground refresh among stale reads with no request scope", async () => {
-    await fetch("https://api.example.com/foreground-no-scope", { next: { revalidate: 1 } });
-    expireAllFetchEntries();
-    cleanup?.();
-    cleanup = null;
-    let releaseUpstream!: () => void;
-    const upstreamGate = new Promise<void>((resolve) => {
-      releaseUpstream = resolve;
-    });
-    fetchMock.mockImplementation(async (input, init) => {
-      await upstreamGate;
-      return defaultFetchMockImplementation(input, init);
-    });
-    const get = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "get");
-
-    const reads = Promise.all(
-      Array.from({ length: 2 }, async () => {
-        const response = await fetch("https://api.example.com/foreground-no-scope", {
-          next: { revalidate: 1 },
+  // Next.js's patch-fetch has no fetch cache outside the App Router, so where no
+  // App Router request set a revalidation mode (no request scope, a Pages
+  // render's request context, a Pages API route), a stale entry is served as is
+  // and refetched in the background.
+  it.each<{ name: string; read: (url: string) => Promise<number> }>([
+    { name: "no request scope", read: (url) => readCount(url) },
+    {
+      name: "a request context with no mode",
+      read: (url) => runWithRequestContext(createRequestContext(), () => readCount(url)),
+    },
+    {
+      name: "a Pages API route",
+      read: async (url) => {
+        const response = await handlePagesApiRoute({
+          match: {
+            params: {},
+            route: {
+              pattern: "/api/stale",
+              module: {
+                default: async (_req, res) => {
+                  res.json({ count: await readCount(url) });
+                },
+              },
+            },
+          },
+          request: new Request("https://example.com/api/stale"),
+          url: "/api/stale",
         });
         return ((await response.json()) as { count: number }).count;
-      }),
-    );
-    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
-    await Promise.all(get.mock.results.map((result) => result.value));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    releaseUpstream();
-
-    expect((await reads).sort((a, b) => a - b)).toEqual([2, 3]);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-  });
-
-  it("shares one foreground refresh among concurrent stale reads in a Pages API route", async () => {
-    const url = "https://api.example.com/foreground-pages-api";
+      },
+    },
+  ])("serves a stale entry and refetches it in the background in $name", async ({ name, read }) => {
+    const url = `https://api.example.com/stale-background/${encodeURIComponent(name)}`;
     await fetch(url, { next: { revalidate: 1 } });
     expireAllFetchEntries();
     cleanup?.();
     cleanup = null;
-    let releaseUpstream!: () => void;
-    const upstreamGate = new Promise<void>((resolve) => {
-      releaseUpstream = resolve;
-    });
-    fetchMock.mockImplementation(async (input, init) => {
-      await upstreamGate;
-      return defaultFetchMockImplementation(input, init);
-    });
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const get = vi.spyOn(handler, "get");
-    const set = vi.spyOn(handler, "set");
+    const set = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "set");
 
-    const response = handlePagesApiRoute({
-      match: {
-        params: {},
-        route: {
-          pattern: "/api/stale",
-          module: {
-            default: async (_req, res) => {
-              const counts = await Promise.all(
-                Array.from({ length: 3 }, async () => {
-                  const fetched = await fetch(url, { next: { revalidate: 1 } });
-                  return ((await fetched.json()) as { count: number }).count;
-                }),
-              );
-              res.json(counts);
-            },
-          },
-        },
-      },
-      request: new Request("https://example.com/api/stale"),
-      url: "/api/stale",
-    });
-    // Every read has seen the stale entry before the origin answers.
-    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
-    await Promise.all(get.mock.results.map((result) => result.value));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    releaseUpstream();
-
-    expect(await (await response).json()).toEqual([2, 2, 2]);
+    expect(await read(url)).toBe(1);
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    await vi.waitFor(() => expect(set).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(set).toHaveBeenCalledTimes(1);
+    expect(await read(url)).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("keeps an uncached fetch's policy out of later fetches in a Pages API route", async () => {
@@ -1926,7 +1894,7 @@ describe("fetch cache shim", () => {
     const get = vi.spyOn(handler, "get");
 
     try {
-      const reads = runWithRequestContext(createRequestContext(), () =>
+      const reads = inRegeneration(() =>
         Promise.all(
           Array.from({ length: 3 }, async () => {
             const response = await fetch(url, { next: { revalidate: 1 } });
@@ -1970,7 +1938,7 @@ describe("fetch cache shim", () => {
         ),
     );
 
-    await runWithRequestContext(createRequestContext(), async () => {
+    await inRegeneration(async () => {
       // Resolves while the origin body is still open.
       const response = await fetch("https://api.example.com/foreground-streaming-error", {
         next: { revalidate: 1 },
@@ -2008,7 +1976,7 @@ describe("fetch cache shim", () => {
     }
     startNewFetchCacheScope();
 
-    await runWithRequestContext(createRequestContext(), async () => {
+    await inRegeneration(async () => {
       const res2 = await fetch("https://api.example.com/foreground-shorter-revalidate", {
         next: { revalidate: 1 },
       });

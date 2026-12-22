@@ -28,7 +28,6 @@ import {
   runWithExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
-import { runWithRequestFetchRefreshes } from "vinext/shims/fetch-cache-state";
 import { NextRequest } from "vinext/shims/server";
 import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cacheability-classification";
 import { hasCdnResponsePolicy } from "./cache-control.js";
@@ -172,14 +171,11 @@ function withInitialResponseHeaders(
 }
 
 export async function handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promise<Response> {
-  // Concurrent reads of the same stale fetch entry in the route share one
-  // foreground refresh.
-  const run = () =>
-    runWithRequestFetchRefreshes(async () => {
-      const response = await _handlePagesApiRoute(options);
-      if (hasCdnResponsePolicy(response.headers)) markRouteCacheabilityExplicitResponsePolicy();
-      return response;
-    });
+  const run = async () => {
+    const response = await _handlePagesApiRoute(options);
+    if (hasCdnResponsePolicy(response.headers)) markRouteCacheabilityExplicitResponsePolicy();
+    return response;
+  };
   return options.ctx ? runWithExecutionContext(options.ctx, run) : run();
 }
 

@@ -50,7 +50,7 @@ import {
   _hasPendingRevalidatedTag,
   _isOnDemandRevalidate,
   _setRequestScopedCacheLife,
-  shouldServeStaleCacheEntry,
+  shouldRefreshStaleFetchFirst,
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import {
@@ -979,15 +979,6 @@ function lowerCurrentFetchRevalidate(revalidateSeconds: number): void {
   }
 }
 
-// Like Next.js's patch-fetch ("wait for fresh data so it doesn't persist a
-// stale value", `willConsumerServerCache`), a render that persists its output,
-// or a read in a "use cache" or unstable_cache scope (even in a dynamic
-// request), refetches a stale entry in the foreground. The request-level check
-// shared with "use cache" and unstable_cache decides it.
-function shouldRefreshStaleFetchInForeground(): boolean {
-  return !shouldServeStaleCacheEntry();
-}
-
 async function buildFetchCacheValue(
   response: Response,
   tags: string[],
@@ -1874,12 +1865,12 @@ function createPatchedFetch(): typeof globalThis.fetch {
         return recordFetchOutcome(buildCachedFetchResponse(cachedData, input), "hit", cacheReason);
       }
 
-      // Stale entry: a render that persists its output (ISR regeneration, a
-      // fail-closed context) refetches it first; an ordinary App Router
-      // request returns it and refetches in the background.
+      // Stale entry: an App Router render that persists its output (ISR
+      // regeneration) or a cache scope refetches it first; anything else
+      // returns it and refetches in the background.
       if (cached?.value && cached.value.kind === "FETCH" && cached.cacheState === "stale") {
         staleEntry = cached;
-        if (shouldRefreshStaleFetchInForeground()) {
+        if (shouldRefreshStaleFetchFirst()) {
           // Concurrent reads of this stale entry in the request share one
           // refresh.
           const staleForWrite = cached;

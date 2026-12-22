@@ -156,7 +156,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     serverContext: null,
     serverInsertedHTMLCallbacks: [],
     requestScopedCacheLife: null,
-    cacheRevalidationMode: "foreground",
+    cacheRevalidationMode: null,
     _privateCache: null,
     currentRequestTags: [],
     currentFetchSoftTags: [],
