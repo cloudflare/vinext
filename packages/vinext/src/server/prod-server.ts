@@ -49,7 +49,7 @@ import {
   parseImageParams,
   isImageSourceBodyStatus,
   isRouteImageSourceStatus,
-  IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
+  refusedImageSourceMessage,
   isSafeImageContentType,
   sourceImageCacheControl,
   readImageOptimizationSignal,
@@ -2252,11 +2252,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // of the file actually served, not the `url` text, whose query or hash
     // could carry an image extension. SVG is only allowed when
     // dangerouslyAllowSVG is enabled in next.config.js.
-    const sendUnsafeContentType = () => {
-      sendBadRequest(IMAGE_TYPE_NOT_ALLOWED_MESSAGE);
+    // A file that is no image, such as `/robots.txt`, is not a valid image.
+    const admitSourcePath = (sourcePath: string): boolean => {
+      const contentType = contentTypeForPath(sourcePath);
+      if (isSafeImageContentType(contentType, imageConfig?.dangerouslyAllowSVG)) return true;
+      sendBadRequest(refusedImageSourceMessage(contentType));
+      return false;
     };
-    const isSafeSourcePath = (sourcePath: string) =>
-      isSafeImageContentType(contentTypeForPath(sourcePath), imageConfig?.dangerouslyAllowSVG);
     // Serve the original image with CSP and security headers
     const imageSecurityHeaders: Record<string, string> = {
       "Content-Security-Policy":
@@ -2300,9 +2302,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // typed by what the application serves for it, below.
     if (
       (sourcePathname === null || assetLookupPath !== null) &&
-      !isSafeSourcePath(sourcePathname ?? params.imageUrl)
+      !admitSourcePath(sourcePathname ?? params.imageUrl)
     ) {
-      sendUnsafeContentType();
       return;
     }
     if (assetLookupPath && (await serveSource(assetLookupPath))) return;
@@ -2343,10 +2344,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       if (request.signal.aborted) return;
       if (sourceSignal !== null && isImageSourceBodyStatus(sourceResponse.status)) {
         // Middleware can rewrite the source to a file of another type.
-        if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
-          sendUnsafeContentType();
-          return;
-        }
+        if (!admitSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) return;
         // The signal is the file's URL pathname, which tryServeStatic decodes.
         if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
       }
@@ -3344,16 +3342,17 @@ async function createPagesRouterRequestHandler(
               return true;
             }
             // Check the extension of the file actually served, not the `url`
-            // text, whose query or hash could carry an image extension.
-            const sendUnsafeContentType = () => {
+            // text, whose query or hash could carry an image extension. A file
+            // that is no image, such as `/robots.txt`, is not a valid image.
+            const admitSourcePath = (sourcePath: string): boolean => {
+              const contentType = contentTypeForPath(sourcePath);
+              if (isSafeImageContentType(contentType, pagesImageConfig?.dangerouslyAllowSVG)) {
+                return true;
+              }
               res.writeHead(400);
-              res.end(IMAGE_TYPE_NOT_ALLOWED_MESSAGE);
+              res.end(refusedImageSourceMessage(contentType));
+              return false;
             };
-            const isSafeSourcePath = (sourcePath: string) =>
-              isSafeImageContentType(
-                contentTypeForPath(sourcePath),
-                pagesImageConfig?.dangerouslyAllowSVG,
-              );
             const imageSecurityHeaders: Record<string, string> = {
               "Content-Security-Policy":
                 pagesImageConfig?.contentSecurityPolicy ?? IMAGE_CONTENT_SECURITY_POLICY,
@@ -3403,9 +3402,8 @@ async function createPagesRouterRequestHandler(
             // is typed by what the pipeline serves for it, below.
             if (
               (sourcePathname === null || assetLookupPath !== null) &&
-              !isSafeSourcePath(sourcePathname ?? params.imageUrl)
+              !admitSourcePath(sourcePathname ?? params.imageUrl)
             ) {
-              sendUnsafeContentType();
               return true;
             }
             if (assetLookupPath && (await serveSource(assetLookupPath))) return true;
@@ -3442,10 +3440,7 @@ async function createPagesRouterRequestHandler(
             }
             if (source !== null) {
               // Middleware can rewrite the source to a file of another type.
-              if (!isSafeSourcePath(staticCacheLookupPath(source.path) ?? source.path)) {
-                sendUnsafeContentType();
-                return true;
-              }
+              if (!admitSourcePath(staticCacheLookupPath(source.path) ?? source.path)) return true;
               if (await serveSource(source.path, source.cacheControl)) return true;
             }
             res.writeHead(400);

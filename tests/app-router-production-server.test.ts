@@ -3030,6 +3030,20 @@ describe("App Router Production server (startProdServer)", () => {
     expect(await html.text()).toBe("The requested resource isn't a valid image.");
   });
 
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image"). Next.js' imageOptimizerTransform
+  // keeps the type-not-allowed message for SVG without dangerouslyAllowSVG.
+  it("refuses a public file that is no image as an invalid /_next/image source", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Ftest1.js&w=64&q=75`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+
+    const svg = await fetch(`${baseUrl}/_next/image?url=%2Ftransparent-image.svg&w=64&q=75`);
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
   describe("with basePath", () => {
     const fixtureRoot = useFixtureBuild(() =>
       copyIsolatedFixture(APP_PUBLIC_BASEPATH_FIXTURE_DIR, "vinext-app-public-basepath-"),

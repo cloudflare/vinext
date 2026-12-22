@@ -391,8 +391,9 @@ async function bufferRouteImageSource(
  * detectors are not ported.
  */
 const SVG_ROOT_ELEMENT = /<svg\s([^>"']|"[^"]*"|'[^']*')*>/;
+const SVG_DETECTION_LENGTH = 1000;
 function detectSvgContentType(bytes: Uint8Array): string | null {
-  return SVG_ROOT_ELEMENT.test(new TextDecoder().decode(bytes.subarray(0, 1000)))
+  return SVG_ROOT_ELEMENT.test(new TextDecoder().decode(bytes.subarray(0, SVG_DETECTION_LENGTH)))
     ? "image/svg+xml"
     : null;
 }
@@ -661,12 +662,57 @@ const ANIMATABLE_IMAGE_CONTENT_TYPES = new Set(["image/webp", "image/png", "imag
 export const IMAGE_TYPE_NOT_ALLOWED_MESSAGE =
   '"url" parameter is valid but image type is not allowed';
 
-function imageTypeNotAllowedResponse(): Response {
-  return new Response(IMAGE_TYPE_NOT_ALLOWED_MESSAGE, { status: 400 });
-}
-
 function imageMediaType(contentType: string | null): string {
   return contentType?.split(";")[0].trim().toLowerCase() ?? "";
+}
+
+/**
+ * Next.js's 400 body for a source of a type vinext refuses to serve. Like
+ * Next.js' imageOptimizerTransform (image-optimizer/transform.ts), a source
+ * that is no image, such as a text file, a PDF or a page's HTML, is not a
+ * valid image; an image type vinext refuses, such as SVG without
+ * dangerouslyAllowSVG, is a type not allowed.
+ */
+export function refusedImageSourceMessage(contentType: string | null): string {
+  return imageMediaType(contentType).startsWith("image/")
+    ? IMAGE_TYPE_NOT_ALLOWED_MESSAGE
+    : INVALID_IMAGE_SOURCE_MESSAGE;
+}
+
+/**
+ * The 400 for a source `isSafeImageContentType` refused. A source still
+ * without an image type after sniffing may be an SVG whose root element
+ * follows a BOM, whitespace or a comment, which Next.js' detectContentType
+ * also types as SVG, so its first bytes are read for one. Only this error
+ * path reads them.
+ */
+async function refusedImageSourceResponse(source: Response): Promise<Response> {
+  const contentType = source.headers.get("Content-Type");
+  if (imageMediaType(contentType).startsWith("image/") || !source.body) {
+    source.body?.cancel().catch(() => {});
+    return new Response(refusedImageSourceMessage(contentType), { status: 400 });
+  }
+  const reader = source.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (length < SVG_DETECTION_LENGTH) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      length += value.byteLength;
+    }
+  } catch {
+    // A source that fails to stream is typed by the bytes it sent.
+  }
+  reader.cancel().catch(() => {});
+  const head = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    head.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new Response(refusedImageSourceMessage(detectSvgContentType(head)), { status: 400 });
 }
 
 /**
@@ -1036,7 +1082,7 @@ async function optimizeImageRequest(
   // when dangerouslyAllowSVG is explicitly enabled in next.config.js.
   const sourceContentType = source.headers.get("Content-Type");
   if (!isSafeImageContentType(sourceContentType, imageConfig?.dangerouslyAllowSVG)) {
-    return imageTypeNotAllowedResponse();
+    return refusedImageSourceResponse(source);
   }
 
   // Like Next.js, serve a format it does not optimize as-is, SVG included
@@ -1165,7 +1211,7 @@ async function optimizeImageRequest(
 
     const refetchedContentType = refetchedSource.headers.get("Content-Type");
     if (!isSafeImageContentType(refetchedContentType, imageConfig?.dangerouslyAllowSVG)) {
-      return imageTypeNotAllowedResponse();
+      return refusedImageSourceResponse(refetchedSource);
     }
 
     // A source that was bound for the optimizer stays within the limit.

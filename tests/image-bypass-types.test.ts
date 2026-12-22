@@ -708,14 +708,51 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
-  it("still rejects a source whose bytes are not an allowed image", async () => {
-    for (const body of ["<!DOCTYPE html><p>page</p>", "<svg onload=alert(1)></svg>"]) {
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image", "should not allow pdf
+  // format", "should not allow html because detectContentType returns null").
+  // Next.js' imageOptimizerTransform (image-optimizer/transform.ts) answers a
+  // source that is no image as not a valid image, and keeps the type-not-allowed
+  // message for SVG without dangerouslyAllowSVG.
+  it("rejects a source that is no image as not a valid image", async () => {
+    for (const [source, body, contentType] of [
+      ["/text.txt", "This is not an image.\n", "text/plain; charset=utf-8"],
+      ["/test.pdf", "%PDF-1.4\n%not really a pdf\n", "application/pdf"],
+      // A PDF's bytes are typed as one whatever its Content-Type says.
+      ["/test.pdf", "%PDF-1.4\n%not really a pdf\n", "text/plain"],
+      ["/test.html", "<!DOCTYPE html><p>page</p>", "text/html"],
+      ["/page", "<!DOCTYPE html><p>page</p>", "text/html"],
+      ["/data.bin", "\x00\x01\x02", "application/octet-stream"],
+    ]) {
+      const response = await handleImageOptimization(imageRequest(source), {
+        fetchAsset: async () =>
+          new Response(body, { status: 200, headers: { "Content-Type": contentType } }),
+      });
+      expect(response.status, `${source} ${contentType}`).toBe(400);
+      expect(await response.text(), `${source} ${contentType}`).toBe(
+        "The requested resource isn't a valid image.",
+      );
+    }
+  });
+
+  it("keeps rejecting SVG bytes as a type not allowed, whatever their Content-Type", async () => {
+    for (const body of [
+      "<svg onload=alert(1)></svg>",
+      '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      // detectContentType also types an SVG whose root element follows a BOM,
+      // whitespace or a comment, even in a later chunk.
+      '\uFEFF\n  <!-- a comment --><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    ]) {
+      const bytes = new TextEncoder().encode(body);
       const response = await handleImageOptimization(imageRequest("/page"), {
         fetchAsset: async () =>
-          new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
+          new Response(chunked(bytes), { status: 200, headers: { "Content-Type": "text/html" } }),
       });
       expect(response.status, body).toBe(400);
-      expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
+      expect(await response.text(), body).toBe(
+        '"url" parameter is valid but image type is not allowed',
+      );
     }
   });
 });
