@@ -274,8 +274,9 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
   ) => ReactNode;
   searchParams: unknown;
   /**
-   * In a loading-shell prefetch whose loading boundary is the owner's
-   * segment, each slot's prop is that fallback, without its page or layouts.
+   * In a loading-shell prefetch, each slot's prop holds what this returns
+   * (the loading fallback when the boundary is the owner's segment, nothing
+   * above it), without its page or layouts.
    */
   renderLoadingShell?: () => ReactNode;
 }): NestedSlotLayoutProps | null {
@@ -2406,52 +2407,57 @@ export function buildAppPageElements<
             )?.name
           : undefined;
       // In a loading-shell prefetch, Next.js's createComponentTree still gives
-      // the layout at the loading boundary a prop for each parallel route,
-      // each showing that segment's loading fallback.
+      // a layout in the shell a prop for each parallel route: at the loading
+      // boundary, each shows that segment's loading fallback; above it, a
+      // nested slot's subtree isn't sent, and renders nothing, as a slot of
+      // the route's without loading of its own isn't sent in the shell.
       const PrefetchShellLoadingComponent =
         prefetchSlotLoadingEntry && treePosition === prefetchSlotLoadingEntry.treePosition
           ? getDefaultExport(prefetchSlotLoadingEntry.loadingModule)
           : null;
-      const nestedSlotLayoutProps =
-        (prefetchSlotLoadingEntry && !PrefetchShellLoadingComponent) ||
-        !(overrideOrPageComponent || rendersDefaultInLayout)
-          ? null
-          : createNestedSlotLayoutProps({
-              nestedSlots: hasSlotTreeOverride
-                ? slotOverride?.branchSlots?.nestedSlots
-                : slot.nestedSlots,
-              ownerTreePosition: treePosition,
-              ownerSegments: layoutSegmentsOfBranch.slice(0, treePosition),
-              branchParams: slotParams,
-              rootParams: slotOwnerParams,
-              providerId: slotSegmentElementKey(slotId, treePosition),
-              makeThenableParams: options.makeThenableParams,
-              // A named slot's notFound() isn't caught at its owner's
-              // segment, so it reaches the boundary above the owner's layout.
-              renderPage: (component, props) =>
-                options.createPageElement
-                  ? options.createPageElement(
-                      component,
-                      props,
-                      targetIndex >= 0 ? targetIndex : undefined,
-                      resolveSlotNotFoundBoundary(treePosition),
-                    )
-                  : (() => {
-                      const NestedSlotComponent = component;
-                      return <NestedSlotComponent {...props} />;
-                    })(),
-              renderLayout: (component, props) =>
-                createSlotLayoutElement(
-                  component,
-                  withUseCacheLayoutMarker(component, props),
-                  targetIndex >= 0 ? targetIndex : undefined,
-                  resolveSlotNotFoundBoundary(treePosition),
-                ),
-              searchParams: options.searchParams,
-              ...(PrefetchShellLoadingComponent
-                ? { renderLoadingShell: () => <PrefetchShellLoadingComponent /> }
-                : null),
-            });
+      const renderNestedSlotLoadingShell = prefetchSlotLoadingEntry
+        ? PrefetchShellLoadingComponent
+          ? () => <PrefetchShellLoadingComponent />
+          : () => null
+        : undefined;
+      const nestedSlotLayoutProps = !(overrideOrPageComponent || rendersDefaultInLayout)
+        ? null
+        : createNestedSlotLayoutProps({
+            nestedSlots: hasSlotTreeOverride
+              ? slotOverride?.branchSlots?.nestedSlots
+              : slot.nestedSlots,
+            ownerTreePosition: treePosition,
+            ownerSegments: layoutSegmentsOfBranch.slice(0, treePosition),
+            branchParams: slotParams,
+            rootParams: slotOwnerParams,
+            providerId: slotSegmentElementKey(slotId, treePosition),
+            makeThenableParams: options.makeThenableParams,
+            // A named slot's notFound() isn't caught at its owner's
+            // segment, so it reaches the boundary above the owner's layout.
+            renderPage: (component, props) =>
+              options.createPageElement
+                ? options.createPageElement(
+                    component,
+                    props,
+                    targetIndex >= 0 ? targetIndex : undefined,
+                    resolveSlotNotFoundBoundary(treePosition),
+                  )
+                : (() => {
+                    const NestedSlotComponent = component;
+                    return <NestedSlotComponent {...props} />;
+                  })(),
+            renderLayout: (component, props) =>
+              createSlotLayoutElement(
+                component,
+                withUseCacheLayoutMarker(component, props),
+                targetIndex >= 0 ? targetIndex : undefined,
+                resolveSlotNotFoundBoundary(treePosition),
+              ),
+            searchParams: options.searchParams,
+            ...(renderNestedSlotLoadingShell
+              ? { renderLoadingShell: renderNestedSlotLoadingShell }
+              : null),
+          });
       if (nestedSlotLayoutProps) {
         for (const [slotName, element] of Object.entries(nestedSlotLayoutProps.props)) {
           nestedSlotLayoutProps.props[slotName] = wrapInSegmentBoundaries(

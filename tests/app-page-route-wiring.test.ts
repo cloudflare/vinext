@@ -3729,6 +3729,76 @@ describe("app page route wiring helpers", () => {
     }
   });
 
+  it("still gives a layout above a loading-shell prefetch's boundary a prop for each nested slot", () => {
+    // @outer/layout owns @inner, and the first boundary is
+    // @outer/foo/loading.tsx, below it. The layout renders in the shell with
+    // every parallel route's prop; @inner's subtree isn't sent, so it renders
+    // nothing.
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.inner as ReactNode);
+    }
+    function FooLoading() {
+      return createElement("p", null, "foo loading");
+    }
+    function InnerPage() {
+      return createElement("p", null, "inner page");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo"],
+        slots: {
+          outer: {
+            default: null,
+            error: null,
+            layout: { default: OuterLayout },
+            layoutIndex: -1,
+            loading: null,
+            loadings: [{ default: FooLoading }],
+            loadingTreePositions: [1],
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { default: InnerPage },
+                routeSegments: ["foo"],
+              },
+            ],
+            page: { default: SlotPage },
+            routeSegments: ["foo"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo",
+      rootNotFoundModule: null,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("outer", "/")];
+    const layout = findElement(slot, (element) => element.type === OuterLayout);
+    if (!layout) throw new Error("expected @outer's layout");
+    expect(
+      findElement(layout.props.children, (element) => element.type === FooLoading),
+    ).not.toBeNull();
+    expect(layout.props.inner).toBeDefined();
+    expect(findElement(layout.props.inner, (element) => element.type === FooLoading)).toBeNull();
+    expect(findElement(slot, (element) => element.type === InnerPage)).toBeNull();
+  });
+
   it("retains matching intercepted layouts with marker-bearing branch segments", () => {
     function PhotosLayout(props: { children?: ReactNode }) {
       return createElement("section", { "data-photos-layout": true }, props.children);

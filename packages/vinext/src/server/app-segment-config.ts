@@ -822,9 +822,14 @@ function collectActiveSlotSegments(
     },
   ];
   // Each folder inside the slot has one child: the next folder, then the page.
-  // A slot's root page inside a route group has no segments, but the group's
-  // layout still has a tree position.
-  const depth = Math.max(branchSegments.length, ...(branch.configLayoutTreePositions ?? []));
+  // Route groups are folders too, though `routeSegments` omits them: the
+  // page sits below its own folder (`pageTreePosition`), and a group's layout
+  // has a tree position.
+  const depth = Math.max(
+    branch.pageTreePosition ?? 0,
+    branchSegments.length,
+    ...(branch.configLayoutTreePositions ?? []),
+  );
   let treePath = [...slotPath];
   for (let index = 0; index < depth; index++) {
     treePath = [...treePath, 0];
@@ -912,7 +917,11 @@ function collectNestedSlotSegments(
   ];
   const branchSegments = nestedSlot.page ? (nestedSlot.routeSegments ?? []) : [];
   const depth = nestedSlot.page
-    ? Math.max(branchSegments.length, ...(nestedSlot.layoutTreePositions ?? []))
+    ? Math.max(
+        nestedSlot.pageTreePosition ?? 0,
+        branchSegments.length,
+        ...(nestedSlot.layoutTreePositions ?? []),
+      )
     : 0;
   let treePath = [...slotPath];
   for (let index = 0; index < depth; index++) {

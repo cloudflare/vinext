@@ -1030,6 +1030,44 @@ describe("hasAppPageGenerateStaticParamsAtLastDynamicSegment", () => {
     ).toBe(false);
   });
 
+  it("places a slot page below its route-group folders, after a shallower nested slot's dynamic segment", () => {
+    // app/[id]/page.tsx and app/@outer/[id]/(a)/(b)/page.tsx export it; the
+    // root-owned nested slot app/@outer/@inner/[slug]/page.tsx doesn't. The
+    // groups are loader-tree segments, so the outer page is visited after
+    // @inner's [slug], and its generator is the last word.
+    const walk = (pageTreePosition: number | undefined) =>
+      lastDynamicSegmentHasGenerateStaticParams(
+        collectAppPageStaticParamsWalkSegments({
+          layouts: [{}],
+          layoutTreePositions: [0],
+          page: { generateStaticParams: () => [] },
+          parallelBranches: [
+            {
+              layout: {},
+              name: "outer",
+              nestedSlots: [
+                {
+                  name: "inner",
+                  ownerTreePosition: 0,
+                  page: {},
+                  pageTreePosition: 1,
+                  routeSegments: ["[slug]"],
+                },
+              ],
+              ownerTreePosition: 0,
+              page: { generateStaticParams: () => [] },
+              pageTreePosition,
+              routeSegments: ["[id]"],
+            },
+          ],
+          routeSegments: ["[id]"],
+        }),
+      );
+    expect(walk(3)).toBe(true);
+    // Without route groups, the outer page sits beside [slug], and comes first.
+    expect(walk(1)).toBe(false);
+  });
+
   it("orders slot folder names by UTF-8 bytes", () => {
     // @豈 (U+F900) sorts before @𐀀 (U+10000) by UTF-8 bytes, but after it by
     // UTF-16 code units.
