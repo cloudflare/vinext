@@ -20,6 +20,7 @@
 // - `app/alias.css`: a stylesheet's `@import` of the aliased module, also with a
 //   hash;
 // - `lib/assignment.js`: assignments to the imported bindings;
+// - `lib/source-phase.js`: a source-phase import, which is left as written;
 // - `overridden-lib`: a `false` alias a user Vite alias overrides;
 // - `/api/per-compiler` and `/client`: webpack aliases set to `false` for one
 //   compiler only (`isServer`), which vinext ignores;
@@ -271,6 +272,15 @@ describe("resolve-alias-false (dev)", () => {
         expect(res.status, code.slice(0, 500)).toBe(200);
         expect(code).toMatch(new RegExp(`export \\{ _0 as ${exportedNames[index]} \\}`));
       }
+    });
+  });
+
+  describe("source-phase imports", () => {
+    it("keeps a source-phase import of the aliased module as written", async () => {
+      // `import source x from "some-lib"` has no named or default binding to
+      // point elsewhere, so the rewrite leaves it alone.
+      const result = await server.environments.client.transformRequest("/lib/source-phase.js");
+      expect(result?.code).toMatch(/^import source someLibSource from "[^"]+";/m);
     });
   });
 

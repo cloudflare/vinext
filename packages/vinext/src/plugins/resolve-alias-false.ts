@@ -262,6 +262,9 @@ async function rewriteEmptyAliasImports(
   for (const statement of record.staticImports) {
     const request = statement.moduleRequest;
     const entries = statement.entries.filter((entry) => !entry.isType);
+    // A source-phase import (`import source x from "…"`) has no named or
+    // default binding to point elsewhere, so it is left as written.
+    if (entries.some((entry) => entry.importName.kind === "Source")) continue;
     const bindings = entries.filter((entry) => entry.importName.kind !== "NamespaceObject");
     if (bindings.length === 0 || !mayBeAliased(request)) continue;
     if (!(await isEmptyAliasModule(request.value))) continue;
