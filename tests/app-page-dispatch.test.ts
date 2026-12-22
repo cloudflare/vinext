@@ -9490,6 +9490,7 @@ describe("app page dispatch", () => {
     it.each([
       ["a progressive action's rerender", { isProgressiveActionRender: true }],
       ["a cache-bypassing request", { bypassInterceptionContextCache: true }],
+      ["a mounted-slot navigation", { mountedSlotsHeader: "slot:modal:/feed" }],
     ] as const)(
       "tells a production force-static interception's tree it isn't stored, for %s",
       async (_name, overrides) => {
