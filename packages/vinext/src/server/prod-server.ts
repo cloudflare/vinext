@@ -1138,7 +1138,10 @@ async function tryServeStatic(
       res.writeHead(
         304,
         imageSourceNotModifiedHeaders(
-          readHeaderCaseInsensitive({ ...notModifiedBaseHeaders, ...extraHeaders }, "cache-control"),
+          readHeaderCaseInsensitive(
+            { ...notModifiedBaseHeaders, ...extraHeaders },
+            "cache-control",
+          ),
           effectiveEtag,
         ),
       );
