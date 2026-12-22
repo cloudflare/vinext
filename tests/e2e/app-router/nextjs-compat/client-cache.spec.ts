@@ -72,11 +72,6 @@ function trackRscRequests(page: Page): RscRequest[] {
   page.on("request", (request: Request) => {
     const url = new URL(request.url());
     if (!url.searchParams.has("_rsc") || request.headers()["rsc"] !== "1") return;
-    // A route without a loading boundary prefetches its head on its own, as
-    // Next.js's `metadata-only` request. It renders no segment, so it is
-    // neither a route-tree prefetch nor a page render
-    // (metadata-streaming-head-prefetch.spec.ts covers it).
-    if (request.headers()["x-vinext-rsc-render-mode"] === "prefetch-head") return;
     requests.push({
       partial: request.headers()["x-vinext-rsc-render-mode"] === "prefetch-loading-shell",
       pathname: url.pathname,
@@ -266,24 +261,13 @@ test.describe("Next.js compat: client cache", () => {
   }) => {
     // Next.js's automatic prefetch of a route it renders dynamically stops at
     // the route tree when no loading.js is below the shared layout, and keeps
-    // it for staleTimes.static. Its head is prefetched once beside it, as
-    // Next.js's `metadata-only` request. Hovers don't fetch again; the click
-    // fetches the page because staleTimes.dynamic is 0.
+    // it for staleTimes.static. Hovers don't fetch again; the click fetches the
+    // page because staleTimes.dynamic is 0.
     const target = "/nextjs-compat/client-cache-full-render/1";
     const requests = trackRscRequests(page);
-    let headRequests = 0;
-    page.on("request", (request: Request) => {
-      if (
-        new URL(request.url()).pathname === target &&
-        request.headers()["x-vinext-rsc-render-mode"] === "prefetch-head"
-      ) {
-        headRequests++;
-      }
-    });
     await openHome(page);
     await expect.poll(() => requestsFor(requests, target).length).toBe(1);
     expect(requestsFor(requests, target)[0]?.partial).toBe(true);
-    await expect.poll(() => headRequests).toBe(1);
 
     for (let hover = 0; hover < 3; hover++) {
       await page.hover("#client-cache-full-render-auto");
@@ -292,7 +276,6 @@ test.describe("Next.js compat: client cache", () => {
     }
     await page.waitForTimeout(500);
     expect(requestsFor(requests, target)).toHaveLength(1);
-    expect(headRequests).toBe(1);
 
     await page.click("#client-cache-full-render-auto");
     await expect(page.locator("#client-cache-full-render-id")).toHaveText("1");

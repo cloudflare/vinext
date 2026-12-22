@@ -4330,38 +4330,6 @@ describe("outgoing RSC payload metadata", () => {
     ).toBe("no-store, must-revalidate");
   });
 
-  // A head-only prefetch is Next.js's `metadata-only` request, a dynamic
-  // request that no cache stores, even on a route whose own render is stored.
-  it("never stores or shares a head-only prefetch payload", async () => {
-    const render = async (renderMode?: "prefetch-head") => {
-      const common = createCommonOptions();
-      const response = await renderAppPageLifecycle({
-        ...common.options,
-        element: { "page:/test": null },
-        isCacheCandidate: true,
-        isProduction: true,
-        isRscRequest: true,
-        isStaticEligible: true,
-        renderMode,
-        revalidateSeconds: 60,
-      });
-      await response.text();
-      await Promise.all(common.waitUntilPromises);
-      return { cacheControl: response.headers.get("cache-control"), isrSet: common.isrSet };
-    };
-
-    const navigation = await render();
-    expect(navigation.isrSet).toHaveBeenCalledWith(
-      "rsc:/posts/post",
-      expect.objectContaining({ kind: "APP_PAGE" }),
-      expect.anything(),
-    );
-
-    const head = await render("prefetch-head");
-    expect(head.cacheControl).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
-    expect(head.isrSet).not.toHaveBeenCalled();
-  });
-
   it("sends a partial payload the header its whole dynamic render sends", async () => {
     const render = async (element: Record<string, ReactNode>) => {
       const common = createCommonOptions();

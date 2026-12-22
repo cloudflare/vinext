@@ -828,8 +828,8 @@ async function learnOptimisticRouteTemplateFromPrefetch(options: {
 }
 
 /**
- * The elements of a head prefetched on its own (`prefetchAppRouteHead`), once
- * its response has arrived, or null when it failed or came from another
+ * The elements of a prefetched loading shell, which carry the route's head,
+ * once its response has arrived, or null when it failed or came from another
  * deployment.
  */
 async function decodePrefetchedHead(
@@ -863,7 +863,7 @@ async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
     });
     if (optimisticRouteTemplates.hasSource(sourceKey)) continue;
     if (!isSettledPrefetchCacheEntry(entry)) continue;
-    if (entry.prefetchKind === "route-tree" || entry.prefetchKind === "head") continue;
+    if (entry.prefetchKind === "route-tree") continue;
 
     learning.push(
       optimisticRouteTemplates.learn(sourceKey, () =>
@@ -3291,9 +3291,10 @@ function bootstrapHydration(
 
         if (!browserNavigationController.isCurrentNavigation(navId)) return;
 
-        // A head prefetched on its own shows until this payload's own
-        // metadata streams in. A consumed prefetch already holds its
-        // metadata, and an optimistic shell shows the metadata it carries.
+        // The head a prefetched loading shell carries shows until this
+        // payload's own metadata streams in. A consumed prefetch already
+        // holds its metadata, and an optimistic shell shows the metadata it
+        // carries.
         const prefetchedHeadEntry =
           navigationKind === "navigate" &&
           !shouldBypassNavigationCache &&

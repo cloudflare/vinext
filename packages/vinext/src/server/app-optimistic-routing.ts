@@ -582,8 +582,9 @@ export function keepOptimisticStreamingMetadata(
 }
 
 /**
- * Like `keepOptimisticStreamingMetadata`, for a head prefetched on its own
- * (`prefetch-head`): the payload's streamed metadata renders in a new
+ * Like `keepOptimisticStreamingMetadata`, for the head a prefetched loading
+ * shell carries without a loading boundary to render optimistically
+ * (`findPrefetchedHead`): the payload's streamed metadata renders in a new
  * boundary whose fallback is the prefetched head's, once that arrives, so the
  * page commits as it streams and the prefetched title shows until the
  * payload's own arrives. A prefetch still in flight is shown when it lands,

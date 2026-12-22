@@ -108,7 +108,7 @@ import {
 } from "./app-rsc-cache-busting.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
-  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
+  APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   APP_RSC_RENDER_MODE_NAVIGATION,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -1068,9 +1068,6 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
 
   const isCacheEligibleRender =
     options.bypassInterceptionContextCache !== true &&
-    // A head-only prefetch is Next.js's `metadata-only` request, a dynamic
-    // request that no cache stores.
-    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_HEAD &&
     shouldReadAppPageCache({
       isDraftMode,
       isForceDynamic,
@@ -1713,12 +1710,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       // production, so is any other interception that can read the request:
       // this response is never stored and can still reach a dynamic API as it
       // streams. Middleware's policy still wins, merged after, as in the RSC
-      // builder. A head-only prefetch is never stored either, as on the
-      // page's own render path (renderAppPageLifecycle).
+      // builder.
       const isInterceptStaticEligible =
         options.pprRuntime !== undefined || interceptConfig?.isStaticEligible === true;
       if (
-        options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_HEAD ||
         !isInterceptStaticEligible ||
         isDraftMode ||
         isInterceptKnownDynamic ||
@@ -1729,14 +1724,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       mergeMiddlewareResponseHeaders(interceptHeaders, options.middlewareContext.headers);
       applyRscCompatibilityIdHeader(interceptHeaders);
       applyRscDeploymentIdHeader(interceptHeaders);
-      // The client keeps a head prefetch for the render's cacheLife stale time
-      // when it has one, which only resolves once the stream completes. As
-      // renderAppPageLifecycle does for a page's own head, the footer carries
-      // it on a dynamic render that isn't force-static.
-      const isHeadOnlyIntercept =
-        options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_HEAD &&
+      // A loading-shell prefetch carries the route's head, which the client
+      // keeps for the render's cacheLife stale time when it has one. That only
+      // resolves once the stream completes, so, as renderAppPageLifecycle does
+      // for a page's own shell, the footer carries it on a dynamic render that
+      // isn't force-static.
+      const isInterceptedLoadingShell =
+        options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL &&
         interceptConfig?.dynamicConfig !== "force-static";
-      if (isHeadOnlyIntercept) {
+      if (isInterceptedLoadingShell) {
         const requestCacheLife = _captureRequestScopedCacheLifeAccessors();
         const dynamicStaleTimeSeconds =
           options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();

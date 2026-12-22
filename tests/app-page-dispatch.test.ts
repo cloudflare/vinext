@@ -27,7 +27,6 @@ import {
 } from "../packages/vinext/src/server/cache-proof.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
-  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { after } from "../packages/vinext/src/shims/server.js";
@@ -4500,64 +4499,10 @@ describe("app page dispatch", () => {
     await productionResponse.text();
   });
 
-  it("sends the never-cache header on a head-only prefetch of a static interception", async () => {
-    // A head-only prefetch is Next.js's `metadata-only` request, a dynamic
-    // request that no cache stores, even when the interception it renders the
-    // head of could be static.
-    const sourceRoute = createRoute({
-      layouts: [{ default: () => null, dynamic: "force-static" }],
-      page: { default: () => null },
-      params: [],
-      pattern: "/feed",
-      routeSegments: ["feed"],
-    });
-    const currentRoute = createRoute({
-      isDynamic: true,
-      params: ["id"],
-      pattern: "/photos/[id]",
-      routeSegments: ["photos", "[id]"],
-    });
-    const dispatchInterception = async (overrides: Partial<DispatchOptions>) => {
-      const { options } = createDispatchOptions({
-        async buildPageElement(route) {
-          return route.pattern;
-        },
-        cleanPathname: "/photos/123",
-        findIntercept: () => ({
-          matchedParams: { id: "123" },
-          page: { default: "modal-page", generateStaticParams: async () => [{ id: "123" }] },
-          slotKey: "modal@app/feed/@modal",
-          sourceRouteIndex: 1,
-        }),
-        getSourceRoute(sourceRouteIndex) {
-          return sourceRouteIndex === 1 ? sourceRoute : undefined;
-        },
-        isRscRequest: true,
-        renderToReadableStream(element) {
-          return createStream([typeof element === "string" ? element : "unexpected-element"]);
-        },
-        route: currentRoute,
-        ...overrides,
-      });
-      const response = await dispatchAppPage(options);
-      await expect(response.text()).resolves.toBe("/feed");
-      return response.headers.get("cache-control");
-    };
-
-    // The interception's own render can be stored.
-    await expect(dispatchInterception({ isProduction: true })).resolves.toBeNull();
-    await expect(
-      dispatchInterception({ isProduction: false, renderMode: APP_RSC_RENDER_MODE_PREFETCH_HEAD }),
-    ).resolves.toBe("no-store, must-revalidate");
-    await expect(
-      dispatchInterception({ isProduction: true, renderMode: APP_RSC_RENDER_MODE_PREFETCH_HEAD }),
-    ).resolves.toBe("private, no-cache, no-store, max-age=0, must-revalidate");
-  });
-
-  it("sends a head-only prefetch of an interception the cacheLife stale time its render resolves", async () => {
-    // The client keeps a head prefetch for that stale time, which resolves
-    // only once the stream completes, so it travels in the completion footer
-    // as for a page's own head-only render.
+  it("sends a loading-shell prefetch of an interception the cacheLife stale time its render resolves", async () => {
+    // The shell carries the route's head, which the client keeps for that
+    // stale time. It resolves only once the stream completes, so it travels
+    // in the completion footer, as for a page's own loading shell.
     const sourceRoute = createRoute({
       layouts: [{ default: () => null }],
       page: { default: () => null },
@@ -4581,7 +4526,7 @@ describe("app page dispatch", () => {
       },
       isProduction: true,
       isRscRequest: true,
-      renderMode: APP_RSC_RENDER_MODE_PREFETCH_HEAD,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
       // generateMetadata() reads the request and a "use cache" scope with a
       // short cacheLife while the head streams.
       renderToReadableStream(element) {

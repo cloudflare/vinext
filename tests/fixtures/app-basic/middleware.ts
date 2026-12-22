@@ -155,7 +155,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     return NextResponse.rewrite(new URL("/about", request.url));
   }
   // The same for a dynamically rendered route with no loading boundary: its
-  // head is prefetched once the server has resolved the route.
+  // loading-shell prefetch carries the head of the route it rewrites to.
   // Coverage: tests/e2e/app-router-prod/metadata-streaming-head-prefetch.spec.ts
   if (pathname === "/metadata-streaming-rewritten-slow") {
     return NextResponse.rewrite(new URL("/metadata-streaming-prefetch/slow", request.url));

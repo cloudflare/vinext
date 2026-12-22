@@ -23,11 +23,6 @@ function trackRscRequests(page: Page): RscRequest[] {
   page.on("request", (request: Request) => {
     const url = new URL(request.url());
     if (!url.searchParams.has("_rsc") || request.headers()["rsc"] !== "1") return;
-    // A route without a loading boundary prefetches its head on its own, as
-    // Next.js's `metadata-only` request. It renders no segment, so it is
-    // neither a route-tree prefetch nor a page render
-    // (metadata-streaming-head-prefetch.spec.ts covers it).
-    if (request.headers()["x-vinext-rsc-render-mode"] === "prefetch-head") return;
     requests.push({
       partial: request.headers()["x-vinext-rsc-render-mode"] === "prefetch-loading-shell",
       pathname: url.pathname,

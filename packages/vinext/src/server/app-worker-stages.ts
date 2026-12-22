@@ -16,7 +16,7 @@ import {
 } from "./multi-stage.js";
 import { isTrustedPrerenderState, type TrustedPrerenderState } from "./prerender-route-params.js";
 
-export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 15;
+export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 14;
 export const APP_METADATA_RESPONSE_STAGE_NO_MATCH_HEADER = "x-vinext-app-metadata-stage-no-match";
 const STATIC_FILE_SIGNAL_TOKEN_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -405,8 +405,7 @@ export function isAppWorkerResponseStageProps(
       (special.renderMode === "navigation" ||
         special.renderMode === "prefetch-empty" ||
         special.renderMode === "prefetch-dynamic-shell" ||
-        special.renderMode === "prefetch-loading-shell" ||
-        special.renderMode === "prefetch-head")
+        special.renderMode === "prefetch-loading-shell")
     );
   }
   return (
@@ -438,8 +437,7 @@ export function isAppWorkerResponseStageProps(
     (props.renderMode === "navigation" ||
       props.renderMode === "prefetch-empty" ||
       props.renderMode === "prefetch-dynamic-shell" ||
-      props.renderMode === "prefetch-loading-shell" ||
-      props.renderMode === "prefetch-head")
+      props.renderMode === "prefetch-loading-shell")
   );
 }
 

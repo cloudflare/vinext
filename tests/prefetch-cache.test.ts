@@ -319,93 +319,24 @@ describe("prefetch cache eviction", () => {
 
     navigation.appRouterInstance.prefetch("/dashboard");
     navigation.appRouterInstance.prefetch("/dashboard?tab=usage");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 4);
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
 
-    // Each href also prefetches its head on its own, as Next.js's legacy
-    // prefetch fetches the head with a full prefetch, without the prefetch
-    // header, which the loading shell without a boundary doesn't carry.
-    expect(fetch).toHaveBeenCalledTimes(4);
-    expect(navigation.getPrefetchCache().size).toBe(4);
-    const requests = fetch.mock.calls.map(([input, init]) => ({
-      headers: new Headers(init?.headers),
-      url: toRscUrlString(input),
-    }));
-    const shells = requests.filter(
-      ({ headers }) => headers.get("x-vinext-rsc-render-mode") === "prefetch-loading-shell",
-    );
-    const heads = requests.filter(
-      ({ headers }) => headers.get("x-vinext-rsc-render-mode") === "prefetch-head",
-    );
-    expect(shells).toHaveLength(2);
-    expect(heads).toHaveLength(2);
-    for (const { headers } of shells) {
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(navigation.getPrefetchCache().size).toBe(2);
+    for (const [, init] of fetch.mock.calls) {
+      const headers = new Headers(init?.headers);
       expect(headers.get("next-router-prefetch")).toBe("1");
+      expect(headers.get("x-vinext-rsc-render-mode")).toBe("prefetch-loading-shell");
     }
-    // A shell-stage task's `metadata-only` request carries the prefetch
-    // header, without the segment one (segment-cache/cache.ts).
-    for (const { headers } of heads) {
-      expect(headers.get("next-router-prefetch")).toBe("1");
-      expect(headers.get("next-router-segment-prefetch")).toBeNull();
-    }
-    expect(
-      heads.map(({ url }) => new URL(url, "http://localhost").search.includes("tab=usage")),
-    ).toEqual(expect.arrayContaining([true, false]));
     for (const entry of navigation.getPrefetchCache().values()) {
       expect(entry.cacheForNavigation).toBe(false);
     }
-    expect(
-      [...navigation.getPrefetchCache().values()].filter((entry) => entry.prefetchKind === "head"),
-    ).toHaveLength(2);
   });
 
-  it("automatic router.prefetch sends its head with the call-time request context of its shell", async () => {
-    // router.prefetch() captures nextUrl and the router tree when it is called.
-    // The head goes out after the shell, so a URL change in between must not
-    // make the two requests come from different source routes.
-    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
-      {
-        canPrefetchLoadingShell: false,
-        patternParts: ["dashboard"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-    ];
-    const location = (globalThis as any).window.location;
-    Object.assign(location, { pathname: "/source", href: "http://localhost/source" });
-    let routerState = { pathAndSearch: "/source", routeId: "route:/source" };
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const fetch = vi.fn(
-      async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response("flight", { headers: { "content-type": "text/x-component" } }),
-    );
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate: vi.fn(), getPrefetchRouterState: () => routerState },
-    };
-
-    navigation.appRouterInstance.prefetch("/dashboard");
-    Object.assign(location, { pathname: "/elsewhere", href: "http://localhost/elsewhere" });
-    routerState = { pathAndSearch: "/elsewhere", routeId: "route:/elsewhere" };
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
-
-    const requestHeaders = (renderMode: string) =>
-      fetch.mock.calls
-        .map(([, init]) => new Headers(init?.headers))
-        .find((headers) => headers.get("x-vinext-rsc-render-mode") === renderMode);
-    const shell = requestHeaders("prefetch-loading-shell");
-    const head = requestHeaders("prefetch-head");
-    expect(shell?.get("next-url")).toBe("/source");
-    expect(head?.get("next-url")).toBe("/source");
-    expect(head?.get("next-router-state-tree")).toBe(shell?.get("next-router-state-tree"));
-    expect(head?.get("next-router-prefetch")).toBe("1");
-  });
-
-  it("automatic router.prefetch attaches onInvalidate to its head entry and calls it once", async () => {
-    // Next.js attaches a prefetch task's onInvalidate to every cache entry the
-    // task reads, and calls it once, whichever is invalidated first
-    // (attachInvalidationListener in segment-cache/cache.ts).
+  it("automatic router.prefetch sends one request for a dynamically rendered route without a loading boundary, and a navigation finds its head in it", async () => {
+    // Next.js's scheduler asks for the head in the same request as the
+    // loading-boundary prefetch when both are pending (scheduler.ts), so the
+    // shell carries it and no request of its own follows.
     (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
       {
         canPrefetchLoadingShell: false,
@@ -425,543 +356,91 @@ describe("prefetch cache eviction", () => {
       bootstrap: { routeManifest: null, rsc: undefined },
       functions: { navigate: vi.fn() },
     };
-    const headEntry = () =>
-      [...navigation.getPrefetchCache().values()].find((entry) => entry.prefetchKind === "head");
-
-    const onInvalidate = vi.fn();
-    navigation.appRouterInstance.prefetch("/dashboard", { onInvalidate });
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
-    await headEntry()?.pending;
-    expect(headEntry()?.onInvalidateCallbacks?.size).toBe(1);
-
-    // A later prefetch that reuses the fresh head subscribes to it too.
-    const onReusedInvalidate = vi.fn();
-    navigation.appRouterInstance.prefetch("/dashboard", { onInvalidate: onReusedInvalidate });
-    await waitForPrefetchSetup(() => headEntry()?.onInvalidateCallbacks?.size === 2);
-    expect(fetch).toHaveBeenCalledTimes(2);
-
-    // The head is invalidated first, then the whole cache: each prefetch's
-    // callback runs once.
-    for (const callback of headEntry()?.onInvalidateCallbacks ?? []) callback();
-    navigation.invalidatePrefetchCache();
-    expect(onInvalidate).toHaveBeenCalledTimes(1);
-    expect(onReusedInvalidate).toHaveBeenCalledTimes(1);
-  });
-
-  it("automatic router.prefetch skips a head beside a fresh learning shell while a navigation would reuse its visited response", async () => {
-    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
-      {
-        canPrefetchLoadingShell: false,
-        patternParts: ["dashboard"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-    ];
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const isHeadRequest = (init?: RequestInit) =>
-      new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head";
-    let failHead = true;
-    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (isHeadRequest(init) && failHead) throw new TypeError("network error");
-      return new Response("flight", { headers: { "content-type": "text/x-component" } });
-    });
-    (globalThis as any).fetch = fetch;
-    let navigationFreshUntil: number | null = null;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: {
-        navigate: vi.fn(),
-        readVisitedResponseForFullPrefetch: () => ({
-          navigatedAt: Date.now(),
-          navigationFreshUntil,
-          response: {
-            buffer: new TextEncoder().encode("visited").buffer,
-            contentType: "text/x-component",
-            paramsHeader: null,
-            renderedPathAndSearch: null,
-            url: "/dashboard",
-          },
-        }),
-      },
-    };
-    const headRequestCount = () =>
-      fetch.mock.calls.filter(([, init]) => isHeadRequest(init)).length;
 
     navigation.appRouterInstance.prefetch("/dashboard");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
-    await Promise.all(
-      [...navigation.getPrefetchCache().values()].map((entry) =>
-        (entry.pending ?? Promise.resolve()).catch(() => {}),
-      ),
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    const [shell] = [...navigation.getPrefetchCache().values()];
+    await shell!.pending;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(new Headers(fetch.mock.calls[0]![1]?.headers).get("x-vinext-rsc-render-mode")).toBe(
+      "prefetch-loading-shell",
     );
-    // The head failed, while its learning shell stays fresh.
-    expect(
-      [...navigation.getPrefetchCache().values()].some((entry) => entry.prefetchKind === "head"),
-    ).toBe(false);
-    failHead = false;
-
-    // A navigation to it would reuse its visited response, which has the head.
-    navigationFreshUntil = Date.now() + 180_000;
-    navigation.appRouterInstance.prefetch("/dashboard");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(headRequestCount()).toBe(1);
-
-    // Once it wouldn't, the head is fetched again.
-    navigationFreshUntil = null;
-    navigation.appRouterInstance.prefetch("/dashboard");
-    await waitForPrefetchSetup(() => headRequestCount() === 2);
-    expect(fetch).toHaveBeenCalledTimes(3);
+    const navigationRscUrl = await createRscRequestUrl("/dashboard", new Headers());
+    expect(navigation.findPrefetchedHead(navigationRscUrl, null, null)).toBe(shell);
   });
 
-  it("automatic router.prefetch ends a prefetch whose head a visited response covers when that response goes stale", async () => {
-    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
-      {
-        canPrefetchLoadingShell: false,
-        patternParts: ["dashboard"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-    ];
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const isHeadRequest = (init?: RequestInit) =>
-      new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head";
-    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (isHeadRequest(init)) throw new TypeError("network error");
-      return new Response("flight", { headers: { "content-type": "text/x-component" } });
-    });
-    (globalThis as any).fetch = fetch;
-    let navigationFreshUntil: number | null = null;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: {
-        navigate: vi.fn(),
-        readVisitedResponseForFullPrefetch: () => ({
-          navigatedAt: Date.now(),
-          navigationFreshUntil,
-          response: {
-            buffer: new TextEncoder().encode("visited").buffer,
-            contentType: "text/x-component",
-            paramsHeader: null,
-            renderedPathAndSearch: null,
-            url: "/dashboard",
-          },
-        }),
-      },
-    };
-
-    navigation.appRouterInstance.prefetch("/dashboard");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
-    await Promise.all(
-      [...navigation.getPrefetchCache().values()].map((entry) =>
-        (entry.pending ?? Promise.resolve()).catch(() => {}),
-      ),
-    );
-
-    // The learning shell stays fresh far longer than the visited response,
-    // which stands in for the head.
-    navigationFreshUntil = Date.now() + 50;
-    const onInvalidate = vi.fn();
-    navigation.appRouterInstance.prefetch("/dashboard", { onInvalidate });
-    await vi.waitFor(() => expect(onInvalidate).toHaveBeenCalledTimes(1), { timeout: 2_000 });
-
-    navigation.invalidatePrefetchCache();
-    expect(onInvalidate).toHaveBeenCalledTimes(1);
-  });
-
-  it("findPrefetchedHead passes over a stale head to a fresh one for another URL of the target", async () => {
-    // A navigation to a rewritten URL accepts the head of the source or of its
-    // destination; a stale one can sit before the fresh one.
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const fetch = vi.fn(
-      async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response("head", { headers: { "content-type": "text/x-component" } }),
-    );
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate: vi.fn() },
-    };
-    for (const fullHref of ["/source", "/destination"]) {
-      await navigation.prefetchAppRouteHead({
-        fetchHead: (rscUrl, headers) => fetch(rscUrl, { headers }),
-        fullHref,
-        interceptionContext: null,
-        mountedSlotsHeader: null,
-        shellHeaders: new Headers(),
-      });
-    }
-    const [sourceHead, destinationHead] = [...navigation.getPrefetchCache().values()].filter(
-      (entry) => entry.prefetchKind === "head",
-    );
-    await Promise.all([sourceHead.pending, destinationHead.pending]);
-    expect(destinationHead.snapshot).toBeDefined();
-    sourceHead.expiresAt = Date.now() - 1;
-
-    const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
-    const destinationRscUrl = await createRscRequestUrl("/destination", new Headers());
-    expect(navigation.findPrefetchedHead(sourceRscUrl, null, null, [destinationRscUrl])).toBe(
-      destinationHead,
-    );
-    expect([...navigation.getPrefetchCache().values()]).not.toContain(sourceHead);
-  });
-
-  it("findPrefetchedHead prefers the requested URL's fresh head over an older one for its rewrite destination", async () => {
+  it("findPrefetchedHead prefers the requested URL's fresh shell over an older one for its rewrite destination", async () => {
     // As the navigation payload lookup does, the requested URL comes before the
-    // destinations a rewrite maps it onto, whatever their cache order: the two
+    // destinations a rewrite maps it onto, whatever their cache order: their
     // heads can differ (middleware can set a header generateMetadata() reads).
-    vi.resetModules();
     const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const fetch = vi.fn(
-      async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response("head", { headers: { "content-type": "text/x-component" } }),
-    );
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate: vi.fn() },
-    };
-    for (const fullHref of ["/destination", "/source"]) {
-      await navigation.prefetchAppRouteHead({
-        fetchHead: (rscUrl, headers) => fetch(rscUrl, { headers }),
-        fullHref,
-        interceptionContext: null,
-        mountedSlotsHeader: null,
-        shellHeaders: new Headers(),
-      });
+    for (const href of ["/destination", "/source"]) {
+      prefetchRscResponse(
+        await createRscRequestUrl(href, new Headers({ "X-Vinext-Rsc-Render-Mode": "shell" })),
+        Promise.resolve(new Response("shell", { headers: { "content-type": "text/x-component" } })),
+        null,
+        null,
+        undefined,
+        { cacheForNavigation: false, optimisticRouteShell: true },
+      );
     }
-    const [destinationHead, sourceHead] = [...navigation.getPrefetchCache().values()].filter(
-      (entry) => entry.prefetchKind === "head",
-    );
-    await Promise.all([destinationHead.pending, sourceHead.pending]);
+    const [destinationShell, sourceShell] = [...getPrefetchCache().values()];
+    await Promise.all([destinationShell!.pending, sourceShell!.pending]);
 
     const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
     const destinationRscUrl = await createRscRequestUrl("/destination", new Headers());
     expect(navigation.findPrefetchedHead(sourceRscUrl, null, null, [destinationRscUrl])).toBe(
-      sourceHead,
+      sourceShell,
     );
     expect(navigation.findPrefetchedHead(destinationRscUrl, null, null, [sourceRscUrl])).toBe(
-      destinationHead,
+      destinationShell,
     );
   });
 
-  it("a head prefetch whose stale-entry lookup refreshes the router registers nothing", async () => {
-    // Dropping a stale head runs its onInvalidate callbacks synchronously. A
-    // callback that refreshes the router voids the cache generation, so the
-    // prefetch that found the stale head must not repopulate it afterwards.
-    vi.resetModules();
+  it("findPrefetchedHead passes over a stale shell and drops it", async () => {
     const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const fetch = vi.fn(
-      async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response("head", { headers: { "content-type": "text/x-component" } }),
+    prefetchRscResponse(
+      await createRscRequestUrl("/stale", new Headers({ "X-Vinext-Rsc-Render-Mode": "shell" })),
+      Promise.resolve(new Response("shell", { headers: { "content-type": "text/x-component" } })),
+      null,
+      null,
+      undefined,
+      { cacheForNavigation: false, optimisticRouteShell: true },
     );
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate: vi.fn() },
-    };
-    const prefetchHead = (onInvalidate?: () => void) =>
-      navigation.prefetchAppRouteHead({
-        fetchHead: (rscUrl, headers) => fetch(rscUrl, { headers }),
-        fullHref: "/dashboard",
-        interceptionContext: null,
-        mountedSlotsHeader: null,
-        onInvalidate,
-        shellHeaders: new Headers(),
-      });
-    const refresh = vi.fn(() => navigation.invalidatePrefetchCache({ pingVisibleLinks: false }));
-    await prefetchHead(refresh);
-    const [staleHead] = [...navigation.getPrefetchCache().values()].filter(
-      (entry) => entry.prefetchKind === "head",
-    );
-    await staleHead.pending;
-    staleHead.expiresAt = Date.now() - 1;
+    const [shell] = [...getPrefetchCache().values()];
+    await shell!.pending;
+    shell!.expiresAt = Date.now() - 1;
 
-    await prefetchHead();
-    expect(refresh).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledTimes(1);
     expect(
-      [...navigation.getPrefetchCache().values()].filter((entry) => entry.prefetchKind === "head"),
-    ).toHaveLength(0);
-  });
-
-  it("a navigation waiting on a queued head prefetch starts it and claims it", async () => {
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const queue = await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
-    const deferredResponses: Array<(response: Response) => void> = [];
-    const fetch = vi.fn(
-      (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Promise<Response>((resolve) => deferredResponses.push(resolve)),
-    );
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate: vi.fn() },
-    };
-    // Every low-priority slot is busy.
-    for (let index = 0; index < 4; index++) {
-      void queue.scheduleAppPrefetchFetch(() => fetch(`/occupy-${index}.rsc`), "low");
-    }
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 4);
-
-    // The head's owner (a Link that left) no longer wants it once a slot frees.
-    let headRequest: Promise<Response> | undefined;
-    await navigation.prefetchAppRouteHead({
-      fetchHead: (rscUrl, headers) =>
-        (headRequest = queue.scheduleAppPrefetchFetch(
-          (signal) => fetch(rscUrl, { headers, signal }),
-          "low",
-          () => false,
-        )),
-      fullHref: "/dashboard",
-      interceptionContext: null,
-      mountedSlotsHeader: null,
-      shellHeaders: new Headers(),
-    });
-    const navigationRscUrl = await createRscRequestUrl("/dashboard", new Headers());
-    const entry = navigation.findPrefetchedHead(navigationRscUrl, null, null);
-    expect(entry?.pending).toBeDefined();
-    expect(fetch).toHaveBeenCalledTimes(4);
-
-    const waiting = navigation.waitForPrefetchedHead(entry!, () => true);
-    expect(fetch).toHaveBeenCalledTimes(5);
-    expect(queue.isAppPrefetchFetchClaimed(headRequest)).toBe(true);
-
-    deferredResponses[4](new Response("head", { headers: { "content-type": "text/x-component" } }));
-    await waiting;
-    expect(entry?.snapshot).toBeDefined();
-    expect(queue.isAppPrefetchFetchClaimed(headRequest)).toBe(false);
-    for (const resolve of deferredResponses.slice(0, 4)) {
-      resolve(new Response("flight", { headers: { "content-type": "text/x-component" } }));
-    }
-  });
-
-  it("automatic router.prefetch fetches the head of the route a server rewrite renders an unmatched href onto", async () => {
-    // No manifest route matches /source, so its route is known only once the
-    // server has rendered its loading shell (a middleware or proxy rewrite).
-    // Next.js decides on the `metadata-only` request once the server has
-    // resolved the route tree (scheduler.ts).
-    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
-      {
-        canPrefetchLoadingShell: false,
-        patternParts: ["dashboard"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-      {
-        canPrefetchLoadingShell: true,
-        patternParts: ["settings"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-    ];
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const renderedPaths: Record<string, string> = {
-      "/source": "/dashboard",
-      "/source-with-boundary": "/settings",
-    };
-    const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
-      const pathname = new URL(toRscUrlString(input), "http://localhost").pathname;
-      const renderedPath = renderedPaths[pathname];
-      return new Response("flight", {
-        headers: {
-          "content-type": "text/x-component",
-          ...(renderedPath === undefined
-            ? {}
-            : { "x-vinext-rendered-path-and-search": encodeURIComponent(renderedPath) }),
-        },
-      });
-    });
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate: vi.fn() },
-    };
-    const headRequests = () =>
-      fetch.mock.calls.filter(
-        ([, init]) =>
-          new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head",
-      );
-
-    navigation.appRouterInstance.prefetch("/source");
-    navigation.appRouterInstance.prefetch("/source-with-boundary");
-    navigation.appRouterInstance.prefetch("/unrewritten");
-    await waitForPrefetchSetup(() => headRequests().length === 1);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    // Only the href rendered onto a dynamic route without a loading boundary.
-    expect(headRequests()).toHaveLength(1);
-    const [headInput, headInit] = headRequests()[0]!;
-    expect(new URL(toRscUrlString(headInput), "http://localhost").pathname).toBe("/source");
-    expect(new Headers(headInit?.headers).get("next-router-prefetch")).toBe("1");
-    expect(fetch).toHaveBeenCalledTimes(4);
-    await Promise.all(
-      [...navigation.getPrefetchCache().values()].map(
-        (entry) => entry.pending ?? Promise.resolve(),
-      ),
-    );
-    const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
-    expect(navigation.findPrefetchedHead(sourceRscUrl, null, null)?.snapshot).toBeDefined();
-  });
-
-  it("automatic router.prefetch sends no head for a server-resolved href once a navigation to it starts", async () => {
-    // A navigation to the same href renders its own metadata, so a head
-    // prefetch still waiting on the learning shell must not go out after it.
-    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
-      {
-        canPrefetchLoadingShell: false,
-        patternParts: ["dashboard"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-    ];
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const shell = createDeferredResponse();
-    const fetch = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => shell.promise);
-    const navigate = vi.fn(async (_href: string) => {});
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate },
-    };
-
-    navigation.appRouterInstance.prefetch("/source");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
-    await settlePrefetchSetup();
-    navigation.appRouterInstance.push("/source");
-    await waitForPrefetchSetup(() => navigate.mock.calls.length === 1);
-
-    shell.resolve(
-      new Response("flight", {
-        headers: {
-          "content-type": "text/x-component",
-          "x-vinext-rendered-path-and-search": encodeURIComponent("/dashboard"),
-        },
-      }),
-    );
-    await settlePrefetchSetup();
-
-    expect(fetch).toHaveBeenCalledTimes(1);
-    const sourceRscUrl = await createRscRequestUrl("/source", new Headers());
-    expect(navigation.findPrefetchedHead(sourceRscUrl, null, null)).toBeNull();
-  });
-
-  it("automatic router.prefetch keeps a head fresh from when it arrived", async () => {
-    // generateMetadata() can take longer than the stale window. Next.js dates a
-    // fulfilled entry from the response (resolveStaleAt(now, ...) in
-    // segment-cache/cache.ts), so a slow head is still fresh when it lands.
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
-        {
-          canPrefetchLoadingShell: false,
-          patternParts: ["dashboard"],
-          isDynamic: false,
-          rendersDynamically: true,
-        },
-      ];
-      vi.resetModules();
-      const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-      const head = createDeferredResponse();
-      const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
-        new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head"
-          ? head.promise
-          : new Response("flight", { headers: { "content-type": "text/x-component" } }),
-      );
-      (globalThis as any).fetch = fetch;
-      (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-        bootstrap: { routeManifest: null, rsc: undefined },
-        functions: { navigate: vi.fn() },
-      };
-
-      navigation.appRouterInstance.prefetch("/dashboard");
-      await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
-      const navigationRscUrl = await createRscRequestUrl("/dashboard", new Headers());
-      const entry = navigation.findPrefetchedHead(navigationRscUrl, null, null);
-      expect(entry?.pending).toBeDefined();
-
-      vi.setSystemTime(Date.now() + 10 * 60_000);
-      head.resolve(new Response("head", { headers: { "content-type": "text/x-component" } }));
-      await entry?.pending;
-
-      expect(navigation.findPrefetchedHead(navigationRscUrl, null, null)).toBe(entry);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("automatic router.prefetch keeps a head prefetch for navigations and doesn't repeat it", async () => {
-    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
-      {
-        canPrefetchLoadingShell: false,
-        patternParts: ["dashboard"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-      {
-        canPrefetchLoadingShell: true,
-        patternParts: ["settings"],
-        isDynamic: false,
-        rendersDynamically: true,
-      },
-    ];
-    vi.resetModules();
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const fetch = vi.fn(
-      async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response("flight", { headers: { "content-type": "text/x-component" } }),
-    );
-    (globalThis as any).fetch = fetch;
-    (globalThis as any).window[Symbol.for("vinext.navigationRuntime")] = {
-      bootstrap: { routeManifest: null, rsc: undefined },
-      functions: { navigate: vi.fn() },
-    };
-
-    navigation.appRouterInstance.prefetch("/dashboard");
-    // A loading shell with a boundary carries the head already.
-    navigation.appRouterInstance.prefetch("/settings");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 3);
-    const headEntries = () =>
-      [...navigation.getPrefetchCache().values()].filter((entry) => entry.prefetchKind === "head");
-    await Promise.all(headEntries().map((entry) => entry.pending ?? Promise.resolve()));
-
-    const navigationRscUrl = await createRscRequestUrl("/dashboard", new Headers());
-    const head = navigation.findPrefetchedHead(navigationRscUrl, null, null);
-    expect(head).not.toBeNull();
-    expect(head?.snapshot).toBeDefined();
-    // It is fresh for the static window, and a navigation doesn't consume it.
-    expect(head!.expiresAt! - head!.timestamp).toBe(
-      Math.max(navigation.PREFETCH_CACHE_TTL, 30_000),
-    );
-    expect(navigation.findPrefetchedHead(navigationRscUrl, null, null)).toBe(head);
-    expect(
-      navigation.findPrefetchedHead(
-        await createRscRequestUrl("/settings", new Headers()),
-        null,
-        null,
-      ),
+      navigation.findPrefetchedHead(await createRscRequestUrl("/stale", new Headers()), null, null),
     ).toBeNull();
-    // A head prefetch is never a navigation's payload.
-    expect(navigation.hasPrefetchCacheEntryForNavigation(navigationRscUrl, null, null)).toBe(false);
+    expect([...getPrefetchCache().values()]).not.toContain(shell);
+  });
 
-    // A fresh head is not fetched again.
-    navigation.appRouterInstance.prefetch("/dashboard?again=1");
-    navigation.appRouterInstance.prefetch("/dashboard");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 5);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    const headRequests = fetch.mock.calls.filter(
-      ([, init]) => new Headers(init?.headers).get("x-vinext-rsc-render-mode") === "prefetch-head",
+  it("dates a loading shell from when its response arrives", async () => {
+    // The shell carries the head, which waits on generateMetadata(). Like
+    // Next.js's resolveStaleAt(now, ...), it stays fresh from its arrival.
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    let resolveShell: (response: Response) => void = () => {};
+    prefetchRscResponse(
+      "/slow-head.rsc",
+      new Promise<Response>((resolve) => {
+        resolveShell = resolve;
+      }),
+      null,
+      null,
+      undefined,
+      { cacheForNavigation: false, optimisticRouteShell: true },
     );
-    expect(
-      headRequests.map(([input]) =>
-        new URL(toRscUrlString(input), "http://localhost").searchParams.get("again"),
-      ),
-    ).toEqual([null, "1"]);
+    const [shell] = [...getPrefetchCache().values()];
+    expect(shell!.timestamp).toBe(1_000);
+
+    now.mockReturnValue(61_000);
+    resolveShell(new Response("shell", { headers: { "content-type": "text/x-component" } }));
+    await shell!.pending;
+    expect(shell!.timestamp).toBe(61_000);
   });
 
   it("router.prefetch keeps a full prefetch whose page rendered dynamically for the static window", async () => {
@@ -2284,13 +1763,9 @@ describe("prefetch cache eviction", () => {
     await waitForPrefetchSetup(() => getPrefetchCache().get(cacheKey)?.outcome === "cache-seeded");
 
     // A second programmatic prefetch while the entry is fresh must not issue
-    // another request. It subscribes to the entry it reuses as it finishes, so
-    // wait for that rather than a fixed number of tasks: a setup still running
-    // when the entry is consumed below would fetch during a later test.
-    appRouterInstance.prefetch("/dashboard", { onInvalidate: vi.fn() });
-    await vi.waitFor(() =>
-      expect(getPrefetchCache().get(cacheKey)?.onInvalidateCallbacks?.size).toBe(1),
-    );
+    // another request.
+    appRouterInstance.prefetch("/dashboard");
+    await settlePrefetchSetup();
     expect(fetch).toHaveBeenCalledTimes(1);
 
     const consumed = consumePrefetchResponse(fetchedUrl, null, null);
@@ -3681,30 +3156,6 @@ describe("prefetch cache eviction", () => {
     expect(cache.has("/page-1.rsc")).toBe(true);
     expect(getPrefetchedUrls().has("/page-0.rsc")).toBe(false);
     expect(getPrefetchedUrls().has("/page-1.rsc")).toBe(true);
-  });
-
-  it("keeps a recently reused head entry during byte LRU cleanup", async () => {
-    const now = 1_000_000;
-    const oneMiB = 1024 * 1024;
-    const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
-
-    fillCache(51, now, "/page-", oneMiB);
-    getPrefetchCache().get("/page-1.rsc")!.prefetchKind = "head";
-
-    vi.spyOn(Date, "now").mockReturnValue(now);
-    expect(nav.findPrefetchedHead("/page-1.rsc", null, null)).not.toBeNull();
-    seedPrefetchResponseSnapshot("/new.rsc", {
-      buffer: new ArrayBuffer(oneMiB),
-      contentType: "text/x-component",
-      mountedSlotsHeader: null,
-      paramsHeader: null,
-      renderedPathAndSearch: null,
-      url: "/new.rsc",
-    });
-
-    const cache = getPrefetchCache();
-    expect(cache.has("/page-0.rsc")).toBe(false);
-    expect(cache.has("/page-1.rsc")).toBe(true);
   });
 
   it("skips pending prefetches when byte LRU cleanup needs to free memory", async () => {

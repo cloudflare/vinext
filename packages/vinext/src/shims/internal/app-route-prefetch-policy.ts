@@ -52,17 +52,6 @@ export type AppRoutePrefetchPolicy = {
   fallbackTtl: "dynamic" | "static";
   prefetchShellFirst: boolean;
   /**
-   * Also prefetch the route's head on its own (`prefetch-head`), since this
-   * prefetch carries none a navigation can show.
-   */
-  prefetchesHead?: true;
-  /**
-   * No manifest route matches the href, so only the server resolves its route
-   * (a middleware or proxy rewrite). Whether to prefetch the head is decided
-   * from the path the server rendered for the loading shell.
-   */
-  routeResolvedByServer?: true;
-  /**
    * The route renders dynamically (`rendersDynamically`), so the prefetch
    * never renders its page: an href with search params fetches the loading
    * shell instead of the page with empty search params.
@@ -112,7 +101,6 @@ const UNMATCHED_APP_ROUTE_PREFETCH: AppRoutePrefetchPolicy = {
   dynamicStaleTime: "ignore",
   fallbackTtl: "static",
   prefetchShellFirst: false,
-  routeResolvedByServer: true,
   shouldPrefetch: true,
 };
 
@@ -231,20 +219,6 @@ export function resolveAutoAppRoutePrefetch(
       (!route.canPrefetchLoadingShell &&
         route.requiresDynamicNavigationRequest !== true &&
         !rendersDynamically));
-  // Next.js's legacy prefetch of such a route always fetches the head with a
-  // full prefetch, whose segments only get the loading-boundary prefetch: "The
-  // head always uses the legacy full prefetch: it has no loading boundary, so
-  // a loading-boundary request would skip it" (scheduler.ts). A loading shell
-  // that renders a loading boundary carries the head already, as Next.js's
-  // single request for both does. One without a boundary carries only the
-  // route, so the head takes a request of its own, as Next.js's `metadata-only`
-  // request when the head is all a prefetch still needs
-  // (`fetchSegmentPrefetchesUsingRuntimeRequest` in segment-cache/cache.ts).
-  const prefetchesHead =
-    !cacheForNavigation &&
-    rendersDynamically &&
-    !route.canPrefetchLoadingShell &&
-    String(process.env.__NEXT_CACHE_COMPONENTS) !== "true";
   return {
     // Vinext does not yet have Next.js's per-segment runtime-prefetch hints.
     // Routes with loading boundaries prefetch a shell first so navigation can
@@ -264,7 +238,6 @@ export function resolveAutoAppRoutePrefetch(
         : "learning-only",
     fallbackTtl: "static",
     prefetchShellFirst: requiresRouteTreePrefetch || hasSearchParams || !route.isDynamic,
-    ...(prefetchesHead ? { prefetchesHead: true } : {}),
     ...(rendersDynamically ? { rendersDynamically: true } : {}),
     ...(requiresRouteTreePrefetch ? { requiresRouteTreePrefetch: true } : {}),
     shouldPrefetch: true,

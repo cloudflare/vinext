@@ -57,11 +57,7 @@ import {
   renderAppPageHtmlStreamWithRecovery,
   type AppPageSsrHandler,
 } from "./app-page-stream.js";
-import {
-  APP_RSC_RENDER_MODE_NAVIGATION,
-  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
-  type AppRscRenderMode,
-} from "./app-rsc-render-mode.js";
+import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
 import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import {
   createArtifactCompatibilityEnvelope,
@@ -731,13 +727,7 @@ async function renderAppPageLifecycleImpl(
     options.isRscRequest &&
     isAppElementsRecord(options.element) &&
     Object.hasOwn(options.element, AppElementsWire.keys.skippedLayoutIds);
-  // A head-only prefetch is Next.js's `metadata-only` request, a dynamic
-  // request that no cache stores, whatever the route's own cache policy.
-  const isHeadOnlyPayload =
-    options.isRscRequest && options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_HEAD;
-  const isNeverStoredPayload = isPartialPayload || isHeadOnlyPayload;
-  const shouldBypassRscCache =
-    options.bypassInterceptionContextCache === true || isNeverStoredPayload;
+  const shouldBypassRscCache = options.bypassInterceptionContextCache === true || isPartialPayload;
   const dynamicStaleTimeSeconds =
     options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();
   const outgoingElement = AppElementsWire.encodeOutgoingPayload({
@@ -1014,12 +1004,12 @@ async function renderAppPageLifecycleImpl(
     }
 
     const dynamicUsedDuringBuild = consumeRenderDynamicUsage();
-    // An unverified interception context, a partial payload or a head-only
-    // prefetch omits cacheState, as the response is not a shared-cache MISS/HIT artifact. The
+    // An unverified interception context or a partial payload omits
+    // cacheState, as the response is not a shared-cache MISS/HIT artifact. The
     // absence also keeps finalizeAppPageRscCacheResponse from overwriting
     // no-store. A partial payload only comes from a render that's never
     // stored, so it keeps that render's uncacheable header.
-    const rscResponsePolicy = isNeverStoredPayload
+    const rscResponsePolicy = isPartialPayload
       ? { cacheControl: resolveUncacheableCacheControl(options.isProduction) }
       : shouldBypassRscCache
         ? { cacheControl: NO_STORE_CACHE_CONTROL }
@@ -1036,11 +1026,9 @@ async function renderAppPageLifecycleImpl(
           });
     if (shouldBypassRscCache) {
       options.isrDebug?.(
-        isHeadOnlyPayload
-          ? "RSC cache write skipped (head-only prefetch)"
-          : isPartialPayload
-            ? "RSC cache write skipped (partial payload)"
-            : "RSC cache write skipped (unverified interception context)",
+        isPartialPayload
+          ? "RSC cache write skipped (partial payload)"
+          : "RSC cache write skipped (unverified interception context)",
         options.cleanPathname,
       );
     }

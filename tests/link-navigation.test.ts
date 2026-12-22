@@ -11,7 +11,6 @@ import {
 } from "../packages/vinext/src/shims/link-prefetch.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
-  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import {
@@ -2157,8 +2156,7 @@ describe("Link prefetch scheduling", () => {
     // Next.js's automatic prefetch of a route it renders dynamically never
     // renders the page, with or without search params. It is kept for the
     // static period, so a hover doesn't fetch again, and a cache invalidation
-    // re-prefetches the same cheap shell. The route has no loading boundary,
-    // so its head follows the shell in a request of its own.
+    // re-prefetches the same cheap shell.
     const renderModeOf = (call: unknown[] | undefined) =>
       new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
         VINEXT_RSC_RENDER_MODE_HEADER,
@@ -2180,184 +2178,22 @@ describe("Link prefetch scheduling", () => {
         expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
           APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
-        await waitForFetchCalls(result.fetch, 2);
-        expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
         const entry = Array.from(getPrefetchCache().values())[0];
         await entry?.pending;
         expect(entry?.cacheForNavigation).toBe(false);
 
         result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
         await flushPrefetchTasks();
-        expect(result.fetch).toHaveBeenCalledTimes(2);
+        expect(result.fetch).toHaveBeenCalledTimes(1);
 
         invalidatePrefetchCache();
-        await waitForFetchCalls(result.fetch, 4);
-        expect(renderModeOf(result.fetch.mock.calls[2])).toBe(
+        await waitForFetchCalls(result.fetch, 2);
+        expect(renderModeOf(result.fetch.mock.calls[1])).toBe(
           APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
-        expect(renderModeOf(result.fetch.mock.calls[3])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
       } finally {
         result.restoreNodeEnv();
       }
-    }
-  });
-
-  it("never makes a head prefetch a navigation's payload on unstable_dynamicOnHover intent", async () => {
-    // The route has no loading boundary, so its head goes out on its own.
-    // Hover promotes the prefetches a navigation would consume: never the
-    // head, which holds no page.
-    const observer = stubIntersectionObserver();
-    const result = await renderIsolatedLink({
-      href: "/products/1",
-      nodeEnv: "production",
-      props: { unstable_dynamicOnHover: true },
-    });
-    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const renderModeOf = (call: unknown[] | undefined) =>
-      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
-        VINEXT_RSC_RENDER_MODE_HEADER,
-      );
-
-    try {
-      observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 2);
-      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
-      const headEntry = () =>
-        Array.from(navigation.getPrefetchCache().values()).find(
-          (entry) => entry.prefetchKind === "head",
-        );
-      await Promise.all(
-        Array.from(navigation.getPrefetchCache().values()).map(
-          (entry) => entry.pending ?? Promise.resolve(),
-        ),
-      );
-      expect(headEntry()?.snapshot).toBeDefined();
-
-      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
-      // The full prefetch still goes out, as the head can't stand in for it.
-      await waitForFetchCalls(result.fetch, 3);
-      expect(renderModeOf(result.fetch.mock.calls[2])).toBeNull();
-      expect(headEntry()?.cacheForNavigation).toBe(false);
-      const { createRscRequestUrl } =
-        await import("../packages/vinext/src/server/app-rsc-cache-busting.js");
-      const navigationRscUrl = await createRscRequestUrl("/products/1", new Headers());
-      await flushPrefetchTasks();
-      const snapshot = await navigation.consumePrefetchResponseForNavigation(
-        navigationRscUrl,
-        null,
-        null,
-      );
-      expect(snapshot).not.toBeNull();
-      expect(snapshot).not.toBe(headEntry()?.snapshot);
-    } finally {
-      await flushPrefetchTasks();
-      result.restoreNodeEnv();
-    }
-  });
-
-  it("skips a Link's head beside a fresh learning shell while a navigation would reuse its visited response", async () => {
-    const observer = stubIntersectionObserver();
-    const result = await renderIsolatedLink({ href: "/products/1", nodeEnv: "production" });
-    const { getPrefetchCache, getPrefetchedUrls } =
-      await import("../packages/vinext/src/shims/app-router-navigation.js");
-    const renderModeOf = (call: unknown[] | undefined) =>
-      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
-        VINEXT_RSC_RENDER_MODE_HEADER,
-      );
-
-    try {
-      observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 2);
-      await Promise.all(
-        Array.from(getPrefetchCache().values()).map((entry) => entry.pending ?? Promise.resolve()),
-      );
-      // The head failed or was canceled, while its learning shell stays fresh.
-      for (const [cacheKey, entry] of getPrefetchCache()) {
-        if (entry.prefetchKind !== "head") continue;
-        getPrefetchCache().delete(cacheKey);
-        getPrefetchedUrls().delete(cacheKey);
-      }
-
-      // Back on the source after visiting the destination: a navigation would
-      // reuse its visited response, which carries the head.
-      let navigationFreshUntil: number | null = Date.now() + 180_000;
-      const runtime = Reflect.get(
-        window,
-        Symbol.for("vinext.navigationRuntime"),
-      ) as NavigationRuntime;
-      runtime.functions.readVisitedResponseForFullPrefetch = () => ({
-        navigatedAt: Date.now(),
-        navigationFreshUntil,
-        response: {
-          buffer: new TextEncoder().encode("visited").buffer,
-          contentType: "text/x-component",
-          paramsHeader: null,
-          renderedPathAndSearch: null,
-          url: "/products/1",
-        },
-      });
-      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
-      await flushPrefetchTasks();
-      expect(result.fetch).toHaveBeenCalledTimes(2);
-
-      // Once a navigation wouldn't reuse it, the head is fetched again.
-      navigationFreshUntil = null;
-      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
-      await waitForFetchCalls(result.fetch, 3);
-      expect(renderModeOf(result.fetch.mock.calls[2])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
-    } finally {
-      result.restoreNodeEnv();
-    }
-  });
-
-  it("fetches the head of a server-resolved href for a Link that left and came back while its shell was pending", async () => {
-    // No manifest route matches the href, so its head prefetch waits on the
-    // loading shell to learn the route the server rendered (a rewrite). The
-    // prefetch dropped when the Link left must not leave an entry the visible
-    // Link's prefetch then reuses instead of fetching the head. Without
-    // `crypto.subtle` (a non-secure context), the request URL is hashed
-    // synchronously, so both prefetches resume in the same microtask drain.
-    const observer = stubIntersectionObserver();
-    const result = await renderIsolatedLink({
-      href: "/rewritten-source",
-      nodeEnv: "production",
-    });
-    vi.stubGlobal("crypto", {});
-    let resolveShell: (response: Response) => void = () => {};
-    result.fetch.mockImplementationOnce(
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveShell = resolve;
-        }),
-    );
-    const renderModeOf = (call: unknown[] | undefined) =>
-      new Headers((call?.[1] as RequestInit | undefined)?.headers).get(
-        VINEXT_RSC_RENDER_MODE_HEADER,
-      );
-
-    try {
-      observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 1);
-      expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
-        APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
-      );
-      observer.dispatchIntersectingEntry(result.anchor, false);
-      await flushPrefetchTasks();
-      observer.dispatchIntersectingEntry(result.anchor);
-      await flushPrefetchTasks();
-
-      resolveShell(
-        createFlightResponse("", {
-          "x-vinext-rendered-path-and-search": encodeURIComponent("/products/1"),
-        }),
-      );
-      await waitForFetchCalls(result.fetch, 2);
-      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
-      await flushPrefetchTasks();
-      expect(result.fetch).toHaveBeenCalledTimes(2);
-    } finally {
-      await flushPrefetchTasks();
-      result.restoreNodeEnv();
     }
   });
 
@@ -2462,15 +2298,14 @@ describe("Link prefetch scheduling", () => {
 
     try {
       observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 2);
+      await waitForFetchCalls(result.fetch, 1);
       expect(renderModeOf(result.fetch.mock.calls[0])).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
       );
-      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(APP_RSC_RENDER_MODE_PREFETCH_HEAD);
 
       invalidatePrefetchCache();
-      await waitForFetchCalls(result.fetch, 3);
-      expect(renderModeOf(result.fetch.mock.calls[2])).toBe(
+      await waitForFetchCalls(result.fetch, 2);
+      expect(renderModeOf(result.fetch.mock.calls[1])).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
       );
     } finally {

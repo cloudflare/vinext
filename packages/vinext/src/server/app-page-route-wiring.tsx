@@ -81,7 +81,6 @@ import { probeReactServerSubtree } from "./app-page-probe.js";
 import {
   APP_RSC_RENDER_MODE_NAVIGATION,
   APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
-  APP_RSC_RENDER_MODE_PREFETCH_HEAD,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -1438,32 +1437,6 @@ export function buildAppPageElements<
     slotBindings,
     wholeInterceptionSource: options.wholeInterceptionSource ?? null,
   });
-  // Next.js's `metadata-only` request renders only the head: no layout,
-  // template, slot or page (walkTreeWithFlightRouterState() in
-  // server/app-render/walk-tree-with-flight-router-state.tsx). The client keeps
-  // its streamed tags to show while a navigation's own metadata streams.
-  if (renderMode === APP_RSC_RENDER_MODE_PREFETCH_HEAD) {
-    const headBodyId =
-      headRef && metadataPlacement === "body"
-        ? `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${routeId}`
-        : null;
-    return {
-      ...metadataEntries,
-      ...(headRef && headBodyId
-        ? {
-            [headBodyId]: (
-              <AppPageStreamingMetadata
-                head={headRef}
-                pathname={options.resolvedMetadataPathname ?? options.routePath}
-                scriptNonce={options.scriptNonce}
-              />
-            ),
-          }
-        : {}),
-      [pageElementId]: null,
-      [routeId]: null,
-    };
-  }
   if (isPrefetchEmpty) {
     return {
       ...metadataEntries,
@@ -1475,21 +1448,41 @@ export function buildAppPageElements<
   }
   // A loading-shell prefetch with no loading boundary is the counterpart of
   // Next.js's pre-PPR no-loading prefetch, which sends only the router state
-  // and a [null, null] head (walkTreeWithFlightRouterState() in
+  // (walkTreeWithFlightRouterState() in
   // server/app-render/walk-tree-with-flight-router-state.tsx). The client only
-  // learns the route from it, so no layout, template, slot or head renders.
+  // learns the route from it, so no layout, template, slot or page renders.
   // A static route's shell does the same, as it's learning-only too, where
   // Next.js serves the route's prerendered payload. With PPR, Next.js renders
   // the layouts.
+  //
+  // The head comes in the same request: Next.js's scheduler adds the head to
+  // the request tree of the loading-boundary prefetch whenever it's pending
+  // (scheduler.ts), so its streamed tags arrive beside the route. A
+  // navigation shows them until its own metadata streams in.
   if (
     isPrefetchLoadingShell &&
     !shouldRenderPrefetchLoadingShell &&
     options.routeTreeOnlyPrefetchShell === true
   ) {
+    const headBodyId =
+      headRef && metadataPlacement === "body"
+        ? `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${routeId}`
+        : null;
     return {
       ...metadataEntries,
       ...(options.route.staticSiblings && options.route.staticSiblings.length > 0
         ? { [APP_STATIC_SIBLINGS_KEY]: options.route.staticSiblings }
+        : {}),
+      ...(headRef && headBodyId
+        ? {
+            [headBodyId]: (
+              <AppPageStreamingMetadata
+                head={headRef}
+                pathname={options.resolvedMetadataPathname ?? options.routePath}
+                scriptNonce={options.scriptNonce}
+              />
+            ),
+          }
         : {}),
       [pageElementId]: null,
       [routeId]: null,

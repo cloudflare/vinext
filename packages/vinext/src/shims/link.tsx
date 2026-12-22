@@ -495,7 +495,6 @@ function prefetchUrl(
           promotePrefetchCacheEntryForNavigation,
           seedFullPrefetchFromVisitedResponse,
           hasNavigationFreshVisitedResponse,
-          prefetchAppRouteHead,
           DYNAMIC_NAVIGATION_CACHE_TTL,
           PREFETCH_CACHE_TTL,
         } = navigation;
@@ -529,47 +528,6 @@ function prefetchUrl(
             ? resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
             : resolveFullAppRoutePrefetch();
         if (!autoPrefetch.shouldPrefetch) return;
-        // The head goes out after the loading shell, as Next.js sends its
-        // `metadata-only` request once the route tree has arrived, and only
-        // while the shell is wanted: a navigation that would reuse a visited
-        // response has its head already.
-        const prefetchHead = (shellHeaders: Headers, shellRscUrl: string) => {
-          if (mode !== "auto") return;
-          if (autoPrefetch.prefetchesHead !== true && autoPrefetch.routeResolvedByServer !== true) {
-            return;
-          }
-          const ownerLeaveCount = owner?.leaveCount;
-          void prefetchAppRouteHead({
-            fetchHead: (headRscUrl, headHeaders) => {
-              const headOwned = createOwnedLinkPrefetch(owner);
-              const headFetchPromise = scheduleOwnedLinkPrefetch(
-                headOwned,
-                (signal) =>
-                  fetchAppPrefetch(headRscUrl, { headers: headHeaders, priority, signal }),
-                priority,
-              );
-              trackOwnedLinkPrefetch(headOwned, headFetchPromise);
-              return headFetchPromise;
-            },
-            fullHref,
-            interceptionContext,
-            // The Link left meanwhile, so this prefetch was dropped.
-            isWanted: () => !owner || owner.leaveCount === ownerLeaveCount,
-            mountedSlotsHeader,
-            onReuse: (entry) => joinOwnedLinkPrefetch(entry.fetchPromise, owner),
-            ...(autoPrefetch.routeResolvedByServer === true
-              ? {
-                  renderedRoute: {
-                    prefetchesHead: (renderedPathAndSearch: string) =>
-                      resolveAutoAppRoutePrefetch(renderedPathAndSearch, interceptionContext)
-                        .prefetchesHead === true,
-                    shellRscUrl,
-                  },
-                }
-              : {}),
-            shellHeaders,
-          }).catch(() => {});
-        };
 
         const isOptimisticRouteShellPrefetch = !autoPrefetch.cacheForNavigation;
         const hasSearchParams = new URL(fullHref, window.location.href).search !== "";
@@ -635,18 +593,6 @@ function prefetchUrl(
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
           joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner);
-          // A learning shell can outlive a visited response's arrival. A
-          // navigation that would reuse that response has its head already.
-          if (
-            !hasNavigationFreshVisitedResponse(
-              rscUrl,
-              interceptionContext,
-              mountedSlotsHeader,
-              additionalRscUrls,
-            )
-          ) {
-            prefetchHead(headers, rscUrl);
-          }
           return;
         }
         if (autoPrefetch.cacheForNavigation) {
@@ -878,7 +824,6 @@ function prefetchUrl(
             searchAgnosticShell: fetchesDynamicShell,
           },
         );
-        prefetchHead(headers, rscUrl);
       } else if (HAS_PAGES_ROUTER && window.__NEXT_DATA__) {
         // Pages Router prefetch. When a code-split loader is registered for
         // the target route (prod builds expose them on window via the

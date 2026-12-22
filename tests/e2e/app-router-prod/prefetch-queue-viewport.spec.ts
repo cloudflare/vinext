@@ -215,11 +215,11 @@ test("prefetches a Form's destination while a Link's prefetch for it is queued",
   page.on("request", (request) => {
     const headers = request.headers();
     const { pathname } = new URL(request.url());
-    // Unlike a Link's, the Form's prefetch has no router state header.
+    // Unlike a Link's, the Form's prefetch has no router state headers.
     if (
       pathname === `${TARGET_PREFIX}9` &&
       headers["x-vinext-rsc-render-mode"] === "prefetch-loading-shell" &&
-      headers["next-router-state-tree"] === undefined
+      headers["next-router-prefetch"] === undefined
     ) {
       formPrefetches.push(request.url());
     }

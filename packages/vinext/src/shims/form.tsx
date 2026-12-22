@@ -33,35 +33,20 @@ import {
 } from "../client/navigation-runtime.js";
 import { useMergedRef } from "./use-merged-ref.js";
 import {
-  beginPrefetchSetup,
-  endPrefetchSetup,
-  toAppPrefetchDestination,
-  type PendingPrefetchSetup,
-} from "./internal/app-prefetch-setup.js";
-import {
   getMountedSlotsHeader,
   getPrefetchInterceptionContext,
   getPrefetchInterceptionSource,
   getPrefetchedUrls,
-  hasNavigationFreshVisitedResponse,
   hasPrefetchCacheEntryForNavigation,
   navigateClientSide,
-  preloadHybridClientRouteOwner,
-  prefetchAppRouteHead,
   prefetchRscResponse,
-  resolveHybridClientRouteOwner,
-  resolveLoadedHybridClientRewriteHref,
 } from "./app-router-navigation.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { withBasePath } from "./url-utils.js";
 import { createRscRequestHeaders, createRscRequestUrl } from "../server/app-rsc-cache-busting.js";
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../server/app-rsc-render-mode.js";
 import { AppElementsWire } from "../server/app-elements.js";
-import {
-  NEXT_ROUTER_PREFETCH_HEADER,
-  NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
-  VINEXT_MOUNTED_SLOTS_HEADER,
-} from "../server/headers.js";
+import { VINEXT_MOUNTED_SLOTS_HEADER } from "../server/headers.js";
 import { isBotUserAgent } from "../utils/html-limited-bots.js";
 
 // Mirrors `__NEXT_ROUTER_BASEPATH` exposure in `next/link` / `next/router`.
@@ -70,7 +55,6 @@ import { isBotUserAgent } from "../utils/html-limited-bots.js";
 // upstream `form.tsx` notes "this should not have basePath added, because we
 // can't add it before hydration").
 const __basePath: string = process.env.__NEXT_ROUTER_BASEPATH ?? "";
-const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
 
 // Props that <Form> does not allow users to set directly, matching Next.js's
 // DISALLOWED_FORM_PROPS in packages/next/src/client/form-shared.tsx.
@@ -333,30 +317,10 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
     if (!node) return;
     if (typeof IntersectionObserver === "undefined") return;
 
-    // Next.js cancels a Form's prefetch task when the Form unmounts, its action
-    // changes or it leaves the viewport (`unmountPrefetchableInstance` and
-    // `rescheduleLinkPrefetch` in client/components/links.ts). The head request
-    // waits on the loading shell, so it checks these before it goes out.
-    // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/links.ts
-    let disposed = false;
-    let visible = false;
-    let prefetchStarted = false;
-    const isHeadWanted = () => !disposed && visible;
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          visible = entry.isIntersecting || entry.intersectionRatio > 0;
-          // Next.js reschedules the task each time the Form comes back into
-          // view. A run whose head was dropped while the Form was away sends
-          // it on re-entry; the shell and a fresh head are reused, not fetched
-          // again.
-          if (!visible) {
-            prefetchStarted = false;
-            continue;
-          }
-          if (!prefetchStarted) {
-            prefetchStarted = true;
-            let setup: PendingPrefetchSetup | null = null;
+          if (entry.isIntersecting || entry.intersectionRatio > 0) {
             void (async () => {
               if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
               // Mirror the Link/router prefetch computation so the cache key the
@@ -370,11 +334,6 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               const resolvedAction = new URL(actionHref, window.location.href);
               const prefetchHref = resolvedAction.pathname + resolvedAction.search;
               const mountedSlotsHeader = getMountedSlotsHeader();
-              // Registered before the first await, as Link and router.prefetch()
-              // do: a submission to the same destination, or a cache
-              // invalidation, while this awaits cancels it.
-              const destination = toAppPrefetchDestination(prefetchHref);
-              if (destination !== null) setup = beginPrefetchSetup(destination);
               const routeManifestLoad = loadNavigationRuntimeRouteManifest();
               if (routeManifestLoad !== null && !(await routeManifestLoad)) return;
               const interceptionContext = getPrefetchInterceptionContext(
@@ -385,77 +344,10 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                 interceptionContext,
                 renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
               });
-              // An automatic prefetch's loading shell, as Link sends it: its
-              // head request carries `Next-Router-Prefetch` too, so middleware
-              // that reads it resolves both to the same route.
-              headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
-              headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
               if (mountedSlotsHeader) {
                 headers.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
               }
-              // Next.js's Form prefetches through the same shell-stage path as
-              // an automatic Link prefetch, which fetches the head of a route
-              // without Partial Prefetching too, after the loading shell.
-              // As Link and router.prefetch() do, the policy describes the
-              // destination a configured rewrite maps the action onto.
-              const [{ resolveAutoAppRoutePrefetch }] = await Promise.all([
-                import("./internal/app-route-prefetch-policy.js"),
-                HAS_CLIENT_REWRITES ? preloadHybridClientRouteOwner() : null,
-              ]);
-              const prefetchPolicyHref =
-                (HAS_CLIENT_REWRITES
-                  ? resolveLoadedHybridClientRewriteHref(prefetchHref, __basePath)
-                  : null) ?? prefetchHref;
-              // Pages or a document owns the destination, so no App head
-              // renders there (an App catch-all may still match it).
-              const hybridOwner = resolveHybridClientRouteOwner(prefetchHref);
-              const policy =
-                hybridOwner === "pages" || hybridOwner === "document"
-                  ? null
-                  : resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext);
-              const prefetchHead = (shellRscUrl: string) => {
-                if (policy?.prefetchesHead !== true && policy?.routeResolvedByServer !== true) {
-                  return;
-                }
-                // As Link and router.prefetch() do: a navigation that would
-                // reuse the visited response has its head already.
-                if (
-                  hasNavigationFreshVisitedResponse(
-                    shellRscUrl,
-                    interceptionContext,
-                    mountedSlotsHeader,
-                  )
-                ) {
-                  return;
-                }
-                void prefetchAppRouteHead({
-                  fetchHead: (headRscUrl, headHeaders) =>
-                    fetch(headRscUrl, {
-                      headers: headHeaders,
-                      credentials: "include",
-                      priority: "low",
-                      // @ts-expect-error — purpose is a valid fetch option in some browsers
-                      purpose: "prefetch",
-                    }),
-                  fullHref: prefetchHref,
-                  interceptionContext,
-                  isWanted: isHeadWanted,
-                  mountedSlotsHeader,
-                  ...(policy.routeResolvedByServer === true
-                    ? {
-                        renderedRoute: {
-                          prefetchesHead: (renderedPathAndSearch: string) =>
-                            resolveAutoAppRoutePrefetch(renderedPathAndSearch, interceptionContext)
-                              .prefetchesHead === true,
-                          shellRscUrl,
-                        },
-                      }
-                    : {}),
-                  shellHeaders: headers,
-                }).catch(() => {});
-              };
               const rscUrl = await createRscRequestUrl(prefetchHref, headers);
-              if (setup?.cancelled) return;
               const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
               // Dedup: skip if already in-flight or a fresh cache entry exists,
               // matching the gate link.tsx applies to avoid double-fetching a
@@ -463,10 +355,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               // prefetch is not reused: this Form prefetches only once, and the
               // Link cancels its request if it leaves before the request starts.
               const prefetched = getPrefetchedUrls();
-              if (prefetched.has(cacheKey)) {
-                prefetchHead(rscUrl);
-                return;
-              }
+              if (prefetched.has(cacheKey)) return;
               if (
                 hasPrefetchCacheEntryForNavigation(
                   rscUrl,
@@ -499,10 +388,8 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
                   optimisticRouteShell: true,
                 },
               );
-              prefetchHead(rscUrl);
-            })().finally(() => {
-              if (setup !== null) endPrefetchSetup(setup);
-            });
+            })();
+            observer.unobserve(node);
           }
         }
       },
@@ -510,7 +397,6 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
     );
     observer.observe(node);
     return () => {
-      disposed = true;
       observer.unobserve(node);
     };
     // `actionHref` is derived purely from `action` (+ the module-constant
