@@ -3457,12 +3457,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
         if (stripped !== undefined) return { ...transformed, code: stripped };
-        const withObjectKeys = addModuleExportsObjectKeys(
-          code,
-          { code: transformed.code, map: transformed.map },
-          id,
-        );
-        return withObjectKeys === undefined ? transformed : { ...transformed, ...withObjectKeys };
+        const withObjectKeys = addModuleExportsObjectKeys(code, transformed.code, id);
+        return withObjectKeys === undefined
+          ? transformed
+          : { ...transformed, code: withObjectKeys };
       });
     };
     // Modules without any syntax vite-plugin-commonjs could rewrite never

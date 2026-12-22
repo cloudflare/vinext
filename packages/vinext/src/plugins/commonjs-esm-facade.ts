@@ -1,5 +1,5 @@
 import MagicString from "magic-string";
-import type { ESTree, Plugin, Rollup } from "vite";
+import type { ESTree, Plugin } from "vite";
 import {
   forEachAstChild,
   parseProgram,
@@ -11,8 +11,6 @@ import {
   commonJsPrependedBlocksEnd,
   EXPORT_FACADE_END,
   EXPORT_FACADE_START,
-  HELPERS_BLOCK_END,
-  HELPERS_BLOCK_START,
 } from "./commonjs-markers.js";
 
 // The word `export`, but not the plugin's `export-runtime-S/E` marker comments.
@@ -363,28 +361,21 @@ function decodeUnicodeEscapes(source: string): string {
  * with MISSING_EXPORT and dev gives `undefined`. Next.js's bundlers (webpack
  * and Turbopack) read any named import of a CommonJS module from its
  * `module.exports`. Every key of the literal becomes an export that reads
- * `module.exports` once the module has run, as the plugin's own exports do,
- * but only an own data property of it, so no getter runs there.
- * A key that isn't an identifier name, an accessor, a `__proto__` setter, a
- * spread, or a value
- * assigned any other way is left as before, and so is `then`: the module
- * runner resolves every namespace through a promise, so a `then` export would
- * make the import resolve to whatever `then` gives (as in
- * `commonjs-module-runner.ts`).
+ * `module.exports` once the module has run, exactly as the plugin's own
+ * exports do. A key that isn't an identifier name, an accessor, a `__proto__`
+ * setter, a spread, or a value assigned any other way is left as before, and
+ * so is `then`: the module runner resolves every namespace through a promise,
+ * so a `then` export would make the import resolve to whatever `then` gives
+ * (as in `commonjs-module-runner.ts`).
  *
- * The exports go at the end of the facade, after the module's code. The
- * descriptor helper they read through is captured on a new first line, before
- * the module's code runs, so the module can't replace it; `map` (the plugin's
- * source map) is shifted down by that line. The line is marked as a prepended
- * block, so `commonJsProloguePlugin` moves it after a hashbang or directives
- * with the plugin's blocks.
+ * The additions go at the end of the facade, after the module's code, so the
+ * plugin's source map stays valid.
  */
 export function addModuleExportsObjectKeys(
   source: string,
-  transformed: { code: string; map?: Rollup.SourceMapInput },
+  output: string,
   id: string,
-): { code: string; map?: Rollup.SourceMapInput } | undefined {
-  const output = transformed.code;
+): string | undefined {
   const start = output.lastIndexOf(EXPORT_FACADE_START);
   if (start === -1) return undefined;
   const end = output.indexOf(EXPORT_FACADE_END, start);
@@ -411,47 +402,12 @@ export function addModuleExportsObjectKeys(
   const decodedSource = decodeUnicodeEscapes(source);
   let prefix = OBJECT_KEY_BINDING;
   while (decodedSource.includes(prefix)) prefix += "$";
-  // Reads only an own data property, so no getter (inherited, or one the
-  // static checks above can't see, such as one defined through an alias of
-  // `module.exports`) runs while the module initializes. The first line
-  // captures `Object.getOwnPropertyDescriptor` before the module's code runs,
-  // so the module can't replace it, and reaches it through an object literal,
-  // which a binding named `Object` in the module can't shadow. Every key
-  // binding ends in `__`, so none can be named like these helpers.
-  const descriptorOf = `${prefix}descriptor`;
-  const read = `${prefix}read`;
-  // `commonJsProloguePlugin` moves this line after a hashbang or directives
-  // together with the plugin's own blocks.
-  const capture = `${HELPERS_BLOCK_START} const ${descriptorOf} = ({}).constructor.getOwnPropertyDescriptor; ${HELPERS_BLOCK_END}`;
-  const declarations = [
-    `function ${read}(key) { const exports = module.exports; const descriptor = exports == null ? undefined : ${descriptorOf}(exports, key); return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined; }`,
-    ...names.map((name) => `const ${prefix}${name}__ = ${read}(${JSON.stringify(name)});`),
-  ];
+  // The same read as the plugin's own `__CJS__export_<name>__` bindings.
+  const declarations = names.map(
+    (name) => `const ${prefix}${name}__ = (module.exports == null ? {} : module.exports).${name};`,
+  );
   const exports = names.map((name) => `${prefix}${name}__ as ${name}`);
-  return {
-    code: `${capture}${output.slice(0, end)}${declarations.join("\n")}\nexport { ${exports.join(", ")} };\n${output.slice(end)}`,
-    map: shiftSourceMapOneLine(transformed.map),
-  };
-}
-
-/**
- * `map` for code that gained one line at its start: an empty first line of
- * mappings. A map without mappings is returned as it is.
- */
-function shiftSourceMapOneLine(
-  map: Rollup.SourceMapInput | undefined,
-): Rollup.SourceMapInput | undefined {
-  const parsed = typeof map === "string" ? (JSON.parse(map) as unknown) : map;
-  if (
-    parsed === null ||
-    typeof parsed !== "object" ||
-    !("mappings" in parsed) ||
-    typeof parsed.mappings !== "string" ||
-    parsed.mappings === ""
-  ) {
-    return map;
-  }
-  return { ...(parsed as Rollup.ExistingRawSourceMap), mappings: `;${parsed.mappings}` };
+  return `${output.slice(0, end)}${declarations.join("\n")}\nexport { ${exports.join(", ")} };\n${output.slice(end)}`;
 }
 
 /**
