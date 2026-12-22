@@ -30,7 +30,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import MagicString from "magic-string";
 import path from "pathslash";
-import type { Alias, ESTree, Plugin } from "vite";
+import type { ESTree, Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { findInNodeModules } from "../utils/project.js";
 import { VIRTUAL_MODULE_ID_RE, VIRTUAL_PREFIX } from "../utils/virtual-module.js";
@@ -152,16 +152,24 @@ function isUnexportedSubpathError(error: unknown, request: string): boolean {
 }
 
 /**
- * Whether one of the project's aliases applies to `request`, as Vite's alias
- * plugin matches an entry: a regular expression that matches it, or a string
- * that equals it or is a leading path of it.
+ * Whether `file`, the resolver's answer to the bare `request`, is a file of
+ * the package the request names, in the nearest `node_modules/<name>` above
+ * `importerDir`: an answer of package resolution, not of an alias or resolver
+ * plugin that maps the request elsewhere.
  */
-function matchesAlias(aliases: readonly Alias[], request: string): boolean {
-  return aliases.some(({ find }) =>
-    typeof find === "string"
-      ? request === find || request.startsWith(find.endsWith("/") ? find : `${find}/`)
-      : find.test(request),
-  );
+function isPackageFile(file: string, request: string, importerDir: string): boolean {
+  const name = request
+    .split("/")
+    .slice(0, request.startsWith("@") ? 2 : 1)
+    .join("/");
+  const packageDir = findInNodeModules(importerDir, name);
+  if (packageDir === null) return false;
+  try {
+    const inPackage = path.relative(fs.realpathSync(packageDir), fs.realpathSync(file));
+    return inPackage !== "" && !inPackage.startsWith("..") && !path.isAbsolute(inPackage);
+  } catch {
+    return false;
+  }
 }
 
 // The id of the external module the Cloudflare plugin resolves a `.txt`,
@@ -251,32 +259,28 @@ export function createEdgeAssetUrlsPlugin(options: {
           }
           // Resolved as webpack resolves a `url` dependency, with
           // `preferRelative` (as Vite's client transform resolves a bare
-          // one): the project's aliases first, which apply to the request
-          // as written, then the file at the importer-relative path, then a
-          // package path (`my-pkg/data.json`).
+          // one): the project's aliases and resolver plugins (tsconfig
+          // `paths`) first, which apply to the request as written, then the
+          // file at the importer-relative path, then a package path
+          // (`my-pkg/data.json`). So the resolver's answer wins, except that
+          // a bare request's importer-relative file wins over package
+          // resolution; that file is also taken, as the URL resolves, when
+          // the resolver finds nothing.
           const isRelative = request.startsWith(".");
           const relative = path.resolve(path.dirname(modulePath), request);
-          // A bare request no alias matches names the importer-relative file
-          // when there is one, over a package of the same name.
-          if (
-            !isRelative &&
-            isFile(relative) &&
-            !matchesAlias(this.environment.config.resolve.alias, request)
-          ) {
-            return relative;
-          }
-          // Otherwise the resolver's answer wins: an alias or resolver
-          // plugin over the importer-relative file, which is taken, as the
-          // URL resolves, when the resolver finds nothing.
+          const prefersRelative = !isRelative && isFile(relative);
           let resolved: Awaited<ReturnType<typeof this.resolve>>;
           try {
             resolved = await this.resolve(request, id, { skipSelf: true });
           } catch (error) {
             // A subpath a package's `exports` map leaves out names no file the
-            // package exposes: the URL stays as written rather than failing
-            // the build, and the package-file lookup below doesn't bypass the
-            // map. Any other resolver error fails the transform.
-            if (!isRelative && isUnexportedSubpathError(error, request)) return null;
+            // package exposes: the URL stays as written (unless a bare
+            // request's importer-relative file answers it) rather than
+            // failing the build, and the package-file lookup below doesn't
+            // bypass the map. Any other resolver error fails the transform.
+            if (!isRelative && isUnexportedSubpathError(error, request)) {
+              return prefersRelative ? relative : null;
+            }
             throw error;
           }
           if (resolved) {
@@ -289,9 +293,12 @@ export function createEdgeAssetUrlsPlugin(options: {
             const resolvedPath = resolved.external
               ? cloudflareModuleFile(resolved.id)
               : stripViteModuleQuery(resolved.id);
-            return resolvedPath !== null && path.isAbsolute(resolvedPath) && isFile(resolvedPath)
-              ? resolvedPath
-              : null;
+            if (resolvedPath === null || !path.isAbsolute(resolvedPath) || !isFile(resolvedPath)) {
+              return null;
+            }
+            return prefersRelative && isPackageFile(resolvedPath, request, path.dirname(modulePath))
+              ? relative
+              : resolvedPath;
           }
           if (isFile(relative)) return relative;
           if (isRelative) return null;

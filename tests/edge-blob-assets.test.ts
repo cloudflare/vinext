@@ -46,6 +46,9 @@ const RESOLVER_ERROR_MESSAGE = "test resolver rejects resolver-error-pkg";
 // edge-external-resolution.ts make, which the dev test's resolver plugin
 // resolves to a virtual module, and to an external one.
 const VIRTUAL_RESOLUTION_REQUEST = "my-pkg/hello/world.json";
+// The bare request pages/api/edge.ts's `bare-sibling` handler makes, which the
+// dev test's resolver plugin maps to src/text-file.txt.
+const PLUGIN_MAPPED_REQUEST = "my-pkg/hello/shadowed.json";
 
 /**
  * Copy the fixture with its own `node_modules`: the shared one's entries,
@@ -321,6 +324,12 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
               ) {
                 return { id: "\0virtual:test-my-pkg-world-external", external: true };
               }
+              // A bare request that names a file next to the edge API route
+              // (pages/api/my-pkg/hello/shadowed.json), mapped elsewhere, as
+              // tsconfig `paths` would map it.
+              if (source === PLUGIN_MAPPED_REQUEST && importer?.endsWith("pages/api/edge.ts")) {
+                return path.join(root, "src/text-file.txt");
+              }
             },
           },
         ],
@@ -349,6 +358,16 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
       const body = await res.text();
       expect(res.status, body.slice(0, 500)).toBe(200);
       expect(body).toBe("file:");
+    });
+
+    it("resolves a bare request through a resolver plugin over the file it names", async () => {
+      // The route's handler fetches the bare request its file next to the
+      // route answers, but the plugin's mapping wins, as webpack runs
+      // resolver plugins before `preferRelative`.
+      const res = await fetch(`${baseUrl}/api/edge?handler=bare-sibling`);
+      const body = await res.text();
+      expect(res.status, body.slice(0, 500)).toBe(200);
+      expect(body).toContain(TEXT);
     });
 
     it("leaves a request the resolver resolves to an external module as written", async () => {
