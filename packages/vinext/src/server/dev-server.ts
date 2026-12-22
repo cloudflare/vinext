@@ -1269,8 +1269,15 @@ export function createSSRHandler(
         // respect `fallback: false` (return 404 for unlisted paths), and
         // render the loading shell for unlisted paths under `fallback: true`.
         // Next.js dev calls any truthy export (base-server.ts), so one that
-        // isn't a function fails the request.
-        if (pageModule.getStaticPaths && route.isDynamic) {
+        // isn't a function fails the request. An edge page never reaches that
+        // call (next-server.ts `renderPageComponent` runs it as an edge
+        // function first), so it keeps its previous behaviour: only a function
+        // is called.
+        if (
+          pageModule.getStaticPaths &&
+          route.isDynamic &&
+          (!isEdgeRuntimeRender || typeof pageModule.getStaticPaths === "function")
+        ) {
           const pathsResult = await callPagesStaticPaths<
             { fallback?: boolean | "blocking"; paths?: PagesStaticPathsEntry[] } | undefined
           >(pageModule.getStaticPaths, {

@@ -60,6 +60,11 @@ describe("getStaticPaths export that isn't a function", () => {
       const ok = await fetch(`${baseUrl}/ok/a`);
       expect(ok.status).toBe(200);
       expect(await ok.text()).toContain("ok <!-- -->a");
+
+      // Next.js never calls the export for an edge page, so it renders.
+      const edge = await fetch(`${baseUrl}/edge/1`);
+      expect(edge.status).toBe(200);
+      expect(await edge.text()).toContain("edge page");
     } finally {
       await server.close();
     }
@@ -80,6 +85,10 @@ describe("getStaticPaths export that isn't a function", () => {
       const ok = await fetch(`http://127.0.0.1:${port}/ok/a`);
       expect(ok.status).toBe(200);
       expect(await ok.text()).toContain("ok <!-- -->a");
+
+      const edge = await fetch(`http://127.0.0.1:${port}/edge/1`);
+      expect(edge.status).toBe(200);
+      expect(await edge.text()).toContain("edge page");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(outDir, { recursive: true, force: true });

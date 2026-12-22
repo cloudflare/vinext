@@ -1284,11 +1284,16 @@ export async function resolvePagesPageData(
   // (`hasStaticPaths && !isDraftMode` in pages-handler.ts, where
   // `hasStaticPaths = Boolean(getStaticPaths)`). Any truthy export is called,
   // so one that isn't a function fails the request, as `next build` fails.
+  // An edge page keeps its previous behaviour (only a function is called):
+  // Next.js never calls the export for one on request (next-server.ts runs it
+  // as an edge function, and build/templates/edge-ssr.ts passes only
+  // getServerSideProps to the render).
   if (
     !hasStoredEntry &&
     previewData === false &&
     options.pageModule.getStaticPaths &&
-    options.route.isDynamic
+    options.route.isDynamic &&
+    (options.isEdgeRuntime !== true || typeof options.pageModule.getStaticPaths === "function")
   ) {
     const staticPathsI18n = {
       ...options.i18n,
