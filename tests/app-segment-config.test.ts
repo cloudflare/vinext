@@ -3,6 +3,7 @@ import {
   collectAppPageStaticGenerationRuntimes,
   collectAppPageStaticParamsWalkSegments,
   hasAppPageGenerateStaticParamsAtLastDynamicSegment,
+  isAppNotFoundPagePrerenderDynamic,
   isAppPageStaticEligible,
   isEdgeRuntime,
   lastDynamicSegmentHasGenerateStaticParams,
@@ -1062,5 +1063,30 @@ describe("isAppPageStaticEligible", () => {
         isAppPageStaticEligible({ ...base, ...config, isStaticGenerationEdgeRuntime: true }),
       ).toBe(false);
     }
+  });
+});
+
+describe("isAppNotFoundPagePrerenderDynamic", () => {
+  it("bails out of the 404 page's prerender on its layouts' or its own config, in segment order", () => {
+    expect(isAppNotFoundPagePrerenderDynamic([{ dynamic: "force-dynamic" }], null)).toBe(true);
+    expect(isAppNotFoundPagePrerenderDynamic([{ revalidate: 0 }], {})).toBe(true);
+    expect(isAppNotFoundPagePrerenderDynamic([{}], { revalidate: 0 })).toBe(true);
+    // A layout's force-static, visited first, keeps a page's revalidate = 0
+    // from bailing out (create-component-tree.tsx).
+    expect(
+      isAppNotFoundPagePrerenderDynamic([{ dynamic: "force-static" }], { revalidate: 0 }),
+    ).toBe(false);
+    expect(isAppNotFoundPagePrerenderDynamic([{ revalidate: 60 }], {})).toBe(false);
+  });
+
+  it("leaves a user's not-found page dynamic on an edge runtime inherited from its layouts, but not the built-in page", () => {
+    expect(isAppNotFoundPagePrerenderDynamic([{ runtime: "edge" }], {})).toBe(true);
+    expect(isAppNotFoundPagePrerenderDynamic([{}], { runtime: "edge" })).toBe(true);
+    expect(isAppNotFoundPagePrerenderDynamic([{ runtime: "edge" }], { runtime: "nodejs" })).toBe(
+      false,
+    );
+    // get-static-info-including-layouts.ts skips layout inheritance for a
+    // built-in page.
+    expect(isAppNotFoundPagePrerenderDynamic([{ runtime: "edge" }], null)).toBe(false);
   });
 });

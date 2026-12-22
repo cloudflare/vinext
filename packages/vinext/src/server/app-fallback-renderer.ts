@@ -21,6 +21,9 @@ import type { AppElements } from "./app-elements.js";
 import type { AppPageFallbackRouteHead, ApplyAppPageFileBasedMetadata } from "./app-page-head.js";
 import type { AppPageInterceptOptions } from "./app-page-element-builder.js";
 import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
+import { isAppNotFoundPagePrerenderDynamic } from "./app-segment-config.js";
+import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { getRequestContext } from "vinext/shims/unified-request-context";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import type { FontOwners } from "vinext/shims/font-utils";
@@ -235,6 +238,19 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
   const effectiveRootNotFoundModule: TModule | null =
     rootNotFoundModule ?? (DEFAULT_NOT_FOUND_MODULE as unknown as TModule);
 
+  // Like app-page-dispatch.ts for a page, the build's prerender drops the
+  // after() work of a route-miss 404 page Next.js leaves dynamic. `page` is
+  // the user's not-found module, or null for the built-in one.
+  function dropDynamicNotFoundPageAfterWork(
+    layouts: readonly (TModule | null | undefined)[],
+    page: TModule | null | undefined,
+  ): void {
+    if (getRequestExecutionContext()?.isBuildPrerender !== true) return;
+    if (isAppNotFoundPagePrerenderDynamic(layouts, page ?? null)) {
+      getRequestContext().afterContext.cancelled = true;
+    }
+  }
+
   // Cache the result of `loadGlobalNotFoundModule()` so subsequent route-miss
   // 404s in the same worker hit a warm import instead of re-resolving the
   // dynamic chunk. The loader itself is invoked at most once per worker;
@@ -314,6 +330,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         const globalNotFoundModule = await resolveGlobalNotFoundModule();
         const globalNotFoundComponent = globalNotFoundModule?.default ?? null;
         if (globalNotFoundComponent) {
+          dropDynamicNotFoundPageAfterWork([], globalNotFoundModule);
           return renderAppPageHttpAccessFallback({
             applyFileBasedMetadata,
             basePath,
@@ -354,6 +371,17 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             statusCode,
           });
         }
+      }
+
+      if (statusCode === 404 && !route && !opts?.boundaryComponent) {
+        dropDynamicNotFoundPageAfterWork(
+          useStandaloneNotFound ? [] : rootLayouts,
+          useStandaloneNotFound
+            ? useGlobalNotFound
+              ? null
+              : appNotFoundModule
+            : rootNotFoundModule,
+        );
       }
 
       const routeMissRootNotFoundModule = useStandaloneNotFound

@@ -280,6 +280,39 @@ describe("after() errors in the 404 page at build time fail the build", () => {
   });
 });
 
+// Next.js builds the route-miss 404 page as /_not-found, the root layout over
+// not-found.tsx, so the root layout's config leaves it dynamic as it does any
+// page: its after() work never runs at build.
+for (const variant of ["force-dynamic", "edge"] as const) {
+  describe(`after() work of the 404 page under a ${variant} root layout at build time`, () => {
+    let outDir: string;
+    let result: PrerenderResult;
+
+    beforeAll(async () => {
+      outDir = fs.mkdtempSync(path.join(os.tmpdir(), `vinext-after-build-not-found-${variant}-`));
+      result = await prerenderFixture(
+        path.resolve(import.meta.dirname, `./fixtures/app-after-build-error-not-found-${variant}`),
+        outDir,
+      );
+    }, 180_000);
+
+    afterAll(() => {
+      if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+    });
+
+    it("doesn't run it or fail /404", () => {
+      // Whether the build then writes 404.html is outside this test.
+      const entry = result.routes.find((r) => r.route === "/404");
+      expect(entry, JSON.stringify(result.routes, null, 2)).toBeDefined();
+      expect(entry?.status).not.toBe("error");
+      expect(result.routes.find((r) => r.route === "/")).toMatchObject({
+        status: "skipped",
+        reason: "dynamic",
+      });
+    });
+  });
+}
+
 // Next.js' exportAppPage awaits afterRunner.executeAfter() right after it
 // buffers the render, before it reads the status, so a 404 page that
 // redirects still fails the build on a failed after() task.

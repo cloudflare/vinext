@@ -413,6 +413,32 @@ export function isEdgeRuntime(runtime: string | undefined): boolean {
 }
 
 /**
+ * Whether Next.js' build leaves the route-miss 404 page (/_not-found) dynamic,
+ * so it never runs that page's `after()` work. Next.js builds the page as
+ * `layouts` over the not-found `page`. Their config bails out of the prerender
+ * as any page's does (server/app-render/create-component-tree.tsx). A user's
+ * not-found file also inherits `runtime` from its layouts, though a built-in
+ * page (`page` null) doesn't (build/get-static-info-including-layouts.ts), and
+ * the build never exports an edge-runtime page (build/index.ts).
+ */
+export function isAppNotFoundPagePrerenderDynamic(
+  layouts: readonly (Readonly<Record<string, unknown>> | null | undefined)[],
+  page: Readonly<Record<string, unknown>> | null,
+): boolean {
+  const segments: (AppRouteSegmentConfigModule | null | undefined)[] = [...layouts, page];
+  if (
+    segments.some((segment) => segment?.dynamic === "force-dynamic") ||
+    bailsOutOfPrerenderOnSegmentConfig(segments)
+  ) {
+    return true;
+  }
+  const runtime = resolveAppPageStaticGenerationRuntime(
+    (page === null ? [] : segments).map((segment) => segment?.runtime),
+  );
+  return isEdgeRuntime(runtime);
+}
+
+/**
  * Resolve a `runtime` from a chain of segment values, outermost first: the
  * last valid value wins, as a child's value wins over its parent's.
  * `collectAppPageStaticGenerationRuntimes` supplies the value Next.js uses to
