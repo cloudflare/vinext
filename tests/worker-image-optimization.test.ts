@@ -164,8 +164,10 @@ describe("fetchWorkerImageSource", () => {
     }
   });
 
-  // Next.js serves a static file to GET and HEAD only (router-server.ts).
-  it("refuses build output requested with another method, without the binding", async () => {
+  // Next.js serves a static file to GET and HEAD only (router-server.ts
+  // answers any other method with 405), and fetchInternalImage keeps that
+  // status (packages/next/src/server/image-optimizer.ts).
+  it("answers build output requested with another method with 405, without the binding", async () => {
     for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
       const { options, assets, fetchPipelineSource } = sourceOptions({
         clientBuildFiles: new Set(["/client-build.png"]),
@@ -176,10 +178,22 @@ describe("fetchWorkerImageSource", () => {
 
       const response = await fetchWorkerImageSource(source, request, options);
 
-      expect(response.status, source).toBe(400);
-      expect(await response.text(), source).toBe("The requested resource isn't a valid image.");
+      expect(response.status, source).toBe(405);
+      expect(response.body, source).toBeNull();
       expect(assets.fetch, source).not.toHaveBeenCalled();
       expect(fetchPipelineSource, source).not.toHaveBeenCalled();
+
+      const image = await handleImageOptimization(
+        new Request(`https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`, {
+          method: "POST",
+        }),
+        { fetchAsset: (path, imageRequest) => fetchWorkerImageSource(path, imageRequest, options) },
+        [64],
+      );
+      expect(image.status, source).toBe(405);
+      expect(await image.text(), source).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
     }
   });
 

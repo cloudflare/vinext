@@ -103,9 +103,10 @@ export async function fetchWorkerImageSource(
   const nextStaticFile = resolveNextStaticFile(decodedPathname, options);
   // Next.js serves a static file to GET and HEAD only (router-server.ts answers
   // any other method with 405), so build output requested with another method
-  // is a non-2xx source, never fetched from the asset binding.
+  // is a 405 source, which the image handler reports with that status, never
+  // fetched from the asset binding.
   if (nextStaticFile !== null) {
-    if (method !== "GET") return invalidImageSourceResponse();
+    if (method !== "GET") return internalResponseStatusOnly(405);
     return markImageBuildAsset(
       await options.assets.fetch(new Request(new URL(nextStaticFile, request.url))),
     );
@@ -116,7 +117,7 @@ export async function fetchWorkerImageSource(
     options.clientBuildFiles,
   );
   if (clientBuildFile !== null) {
-    if (method !== "GET") return invalidImageSourceResponse();
+    if (method !== "GET") return internalResponseStatusOnly(405);
     return options.assets.fetch(new Request(new URL(clientBuildFile, request.url)));
   }
 

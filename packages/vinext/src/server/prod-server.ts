@@ -2361,6 +2361,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       // A missing build asset goes through the pipeline, which answers its
       // 404 before any type check, as in Next.js.
       if (assetLookupPath !== null && hasStaticFile(staticCache, assetLookupPath)) {
+        // Next.js serves a static file to GET and HEAD only (router-server.ts
+        // answers any other method with 405), and fetchInternalImage keeps
+        // that status.
+        if (imageSourceMethod(request) !== "GET") {
+          sendImageError(405, INTERNAL_RESPONSE_INVALID_MESSAGE);
+          return;
+        }
         if (!isSafeSourcePath(assetLookupPath)) {
           sendUnsafeContentType();
           return;
@@ -3532,6 +3539,14 @@ async function createPagesRouterRequestHandler(
               // A missing build asset goes through the pipeline, which answers
               // its 404 before any type check, as in Next.js.
               if (assetLookupPath !== null && hasStaticFile(staticCache, assetLookupPath)) {
+                // Next.js serves a static file to GET and HEAD only
+                // (router-server.ts answers any other method with 405), and
+                // fetchInternalImage keeps that status.
+                if (imageSourceMethod(webRequest) !== "GET") {
+                  res.writeHead(405);
+                  res.end(INTERNAL_RESPONSE_INVALID_MESSAGE);
+                  return true;
+                }
                 if (!isSafeSourcePath(assetLookupPath)) {
                   sendUnsafeContentType();
                   return true;

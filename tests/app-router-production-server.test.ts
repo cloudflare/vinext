@@ -2921,6 +2921,14 @@ describe("App Router Production server (startProdServer)", () => {
     expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
     await direct.arrayBuffer();
 
+    // Next.js serves a static file to GET and HEAD only (router-server.ts
+    // answers any other method with 405), and fetchInternalImage keeps that
+    // status, so a POST's build asset source is refused with it.
+    const post = await fetch(imagePath(asset!), { method: "POST" });
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBeNull();
+    expect(await post.text()).toBe('"url" parameter is valid but internal response is invalid');
+
     const redirected = await fetch(imagePath(`/image-source-redirect-to${asset}`));
     expect(redirected.status).toBe(200);
     expect(redirected.headers.get("content-type")).toContain("image/png");
