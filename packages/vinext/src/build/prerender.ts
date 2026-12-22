@@ -2583,7 +2583,11 @@ export async function prerenderApp({
       const pageKey = formatLoggedExportPageKey(urlToRender.routePattern, urlToRender.urlPath);
       const result = await retryAfterTimeouts(pageKey, async () => {
         const attempt = await renderUrl(urlToRender);
-        return { value: attempt, timeoutSeconds: afterTimeoutSeconds.get(attempt) ?? null };
+        return {
+          value: attempt,
+          failed: attempt.status === "error",
+          timeoutSeconds: afterTimeoutSeconds.get(attempt) ?? null,
+        };
       });
       onProgress?.({
         completed: ++completedApp,
@@ -2623,8 +2627,9 @@ export async function prerenderApp({
           rscHandler(notFoundRequest),
         );
         const timeoutSeconds = readPrerenderAfterTimeoutHeader(res.headers);
-        if (timeoutSeconds !== null) await res.body?.cancel();
-        return { value: res, timeoutSeconds };
+        const failed = readPrerenderAfterErrorHeader(res.headers) !== null;
+        if (failed) await res.body?.cancel();
+        return { value: res, failed, timeoutSeconds };
       });
       // Next.js exports the 404 page as a page (export/routes/app-page.ts),
       // so a failed after() task in its render fails the build. It awaits
@@ -2740,8 +2745,8 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
 }
 
 /**
- * Attempts in all for a route whose after() work outlasts
- * staticPageGenerationTimeout, as Next.js' export retries a timed-out page.
+ * Attempts in all for a route whose after() work outlasted
+ * staticPageGenerationTimeout once, as Next.js' export retries a timed-out page.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
  */
 const AFTER_TIMEOUT_MAX_ATTEMPTS = 3;
@@ -2829,32 +2834,46 @@ function afterErrorResult(
   return result;
 }
 
+type PrerenderAttempt<T> = {
+  value: T;
+  /** The route failed (Next.js' ExportPageError, or a timeout). */
+  failed: boolean;
+  /** The timeout its after() work outlasted, in seconds, or null. */
+  timeoutSeconds: number | null;
+};
+
 /**
- * Runs `attempt` again while its after() work times out, up to
+ * Runs `attempt` once, as Next.js' export does by default, and once its
+ * after() work has timed out, again for any failure up to
  * AFTER_TIMEOUT_MAX_ATTEMPTS in all, with Next.js' messages and backoff
- * (export/worker.ts exportPageWithRetry). The last attempt's value is kept.
- * Every attempt's requests go to the render server the first one used.
+ * (export/worker.ts exportPageWithRetry sets `maxAttempts = 3` on a
+ * TimeoutError and keeps it for later failures). The last attempt's value is
+ * kept. Every attempt's requests go to the render server the first one used.
  */
 function retryAfterTimeouts<T>(
   page: string,
-  attempt: () => Promise<{ value: T; timeoutSeconds: number | null }>,
+  attempt: () => Promise<PrerenderAttempt<T>>,
 ): Promise<T> {
   return pinnedRenderPort.run({}, () => retryAfterTimeoutsOnPinnedServer(page, attempt));
 }
 
 async function retryAfterTimeoutsOnPinnedServer<T>(
   page: string,
-  attempt: () => Promise<{ value: T; timeoutSeconds: number | null }>,
+  attempt: () => Promise<PrerenderAttempt<T>>,
 ): Promise<T> {
+  let maxAttempts = 1;
   for (let attemptIndex = 0; ; attemptIndex++) {
-    const { value, timeoutSeconds } = await attempt();
-    if (timeoutSeconds === null) return value;
-    if (attemptIndex >= AFTER_TIMEOUT_MAX_ATTEMPTS - 1) {
-      console.info(`Failed to build ${page} after ${AFTER_TIMEOUT_MAX_ATTEMPTS} attempts.`);
+    const { value, failed, timeoutSeconds } = await attempt();
+    if (!failed && timeoutSeconds === null) return value;
+    if (timeoutSeconds !== null) maxAttempts = AFTER_TIMEOUT_MAX_ATTEMPTS;
+    if (attemptIndex >= maxAttempts - 1) {
+      if (maxAttempts > 1) console.info(`Failed to build ${page} after ${maxAttempts} attempts.`);
       return value;
     }
     console.info(
-      `Failed to build ${page} (attempt ${attemptIndex + 1} of ${AFTER_TIMEOUT_MAX_ATTEMPTS}) because it took more than ${timeoutSeconds} seconds. Retrying again shortly.`,
+      timeoutSeconds === null
+        ? `Failed to build ${page} (attempt ${attemptIndex + 1} of ${maxAttempts}). Retrying again shortly.`
+        : `Failed to build ${page} (attempt ${attemptIndex + 1} of ${maxAttempts}) because it took more than ${timeoutSeconds} seconds. Retrying again shortly.`,
     );
     // Exponential backoff with random jitter, as in Next.js.
     const delay = Math.min(500 * 2 ** attemptIndex, 2_000);

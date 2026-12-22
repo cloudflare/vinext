@@ -448,6 +448,17 @@ describe("staticPageGenerationTimeout and after() work at build time", () => {
     ]);
   });
 
+  it("retries a later failure of a page that timed out, within the same 3 attempts", () => {
+    const entry = result.routes.find((r) => r.route === "/page-slow-then-throws-in-after");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
+    expect(
+      infoMessages.filter((message) => message.includes("/page-slow-then-throws-in-after")),
+    ).toEqual([
+      "Failed to build /page-slow-then-throws-in-after (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-slow-then-throws-in-after (attempt 2 of 3). Retrying again shortly.",
+    ]);
+  });
+
   it("fails a static page as fatal once staticPageGenerationTimeout runs out", () => {
     expect(result.routes.find((r) => r.route === "/page-hangs-in-after")).toEqual({
       route: "/page-hangs-in-after",
