@@ -2308,8 +2308,11 @@ function ensureCloudflareViteEnvironment(
     );
     const name = nameProperties[0];
     const childEnvironments = childEnvironmentProperties[0];
+    // A spread, or (for the Pages Router Worker) a computed key, may set the
+    // name in a way init can't read.
     const hasSpread = environmentObject.properties.some(
-      (property) => property.type === "SpreadElement",
+      (property) =>
+        property.type === "SpreadElement" || (!isAppRouter && property.computed === true),
     );
     if (!isAppRouter && !hasSpread && nameProperties.length === 0) {
       // Plugin v2 resolves an omitted name to `ssr`; plugin v1 doesn't, so

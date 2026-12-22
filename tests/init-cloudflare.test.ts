@@ -939,13 +939,19 @@ export default { plugins: [vinext(), cloudflare({ auxiliaryWorkers: [{ config: r
       expect(updateViteConfigForCloudflare("vite.config.ts", output, options)).toBe(output);
     });
 
-    it("rejects another static Worker environment name", () => {
+    it.each([
+      ['{ name: "app" }'],
+      // A computed key may set the name, so init can't tell what it is.
+      ['{ [key]: "app" }'],
+      ['{ name: "ssr", [key]: "app" }'],
+    ])("rejects the Worker environment %s, which may not be named ssr", (environment) => {
       const input = `import vinext from "vinext";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { responseStoreServiceBinding } from "./cloudflare.config";
+const key = "name";
 export default { plugins: [vinext(), cloudflare({
   auxiliaryWorkers: [{ config: responseStoreServiceBinding }],
-  viteEnvironment: { name: "app" },
+  viteEnvironment: ${environment},
 })] };
 `;
 
