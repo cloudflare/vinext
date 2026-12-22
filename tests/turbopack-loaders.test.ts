@@ -11,6 +11,8 @@
  * - test/e2e/app-dir/webpack-loader-fs/webpack-loader-fs.test.ts
  * - test/e2e/app-dir/webpack-loader-set-environment-variable/webpack-loader-set-environment-variable.test.ts
  * - test/e2e/turbopack-loader-config/index.test.ts
+ * - test/e2e/app-dir/webpack-loader-module-type/webpack-loader-module-type.test.ts
+ * - test/e2e/app-dir/import-meta-glob-text-type/import-meta-glob-text-type.test.ts
  * https://github.com/vercel/next.js/tree/canary/test/e2e/app-dir
  */
 import fs from "node:fs";
@@ -29,7 +31,11 @@ const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-turbopack-lo
 /** The text of the element with `id`, with React's text separators removed. */
 function textOf(html: string, id: string): string | undefined {
   const match = new RegExp(`<p[^>]*\\bid="${id}"[^>]*>([\\s\\S]*?)</p>`).exec(html);
-  return match?.[1]!.replaceAll("<!-- -->", "").replaceAll("&quot;", '"').replaceAll("&#x27;", "'");
+  return match?.[1]!
+    .replaceAll("<!-- -->", "")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&amp;", "&");
 }
 
 function expectServerOutput(html: string, mode: "development" | "production") {
@@ -58,6 +64,19 @@ function expectServerOutput(html: string, mode: "development" | "production") {
   expect(textOf(html, "json")).toBe('{"name":"vinext","kind":"loader"}');
   // Turbopack's JSON modules are webpack-compatible CommonJS: keys are named exports.
   expect(textOf(html, "json-named")).toBe("vinext");
+  expect(textOf(html, "json-type")).toBe('{"site":"vinext","typed":true}');
+  expect(textOf(html, "json-type-named")).toBe("vinext");
+  expect(textOf(html, "svg-url")).toMatch(
+    mode === "production"
+      ? /^\/_next\/static\/media\/test\.asset\.[0-9a-f]+\.svg\?dpl=loaders-test$/
+      : // Dev serves the file, never a data URL, like a static image import.
+        /^\/app\/test\.asset\.svg\?no-inline&v=[0-9a-f]{8}&dpl=loaders-test$/,
+  );
+  expect(textOf(html, "bytes-type")).toBe("Uint8Array");
+  expect(textOf(html, "bytes-text")).toBe("hello world");
+  expect(JSON.parse(textOf(html, "raw")!)).toBe("# alpha\n\nsome markdown\n");
+  expect(textOf(html, "raw-equals-text")).toBe("true");
+  expect(textOf(html, "renamed-type")).toBe("renamed, not raw");
 }
 
 describe("turbopack.rules loaders in production", () => {
@@ -83,6 +102,10 @@ describe("turbopack.rules loaders in production", () => {
     const { res, html } = await fetchHtml(baseUrl, "/");
     expect(res.status).toBe(200);
     expectServerOutput(html, "production");
+    // The client build emits a `type: "asset"` module's file.
+    const asset = await fetch(new URL(textOf(html, "svg-url")!, baseUrl));
+    expect(asset.status).toBe(200);
+    expect(await asset.text()).toContain("<circle");
   });
 
   it("runs the loaders with the browser target and conditions in the client build", () => {
@@ -121,6 +144,11 @@ describe("turbopack.rules loaders in development", () => {
     const { res, html } = await fetchHtml(dev.baseUrl, "/");
     expect(res.status).toBe(200);
     expectServerOutput(html, "development");
+    // The URL serves the file itself, not a JS module.
+    const asset = await fetch(new URL(textOf(html, "svg-url")!, dev.baseUrl));
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("content-type")).toContain("image/svg+xml");
+    expect(await asset.text()).toMatch(/^<svg/);
   });
 
   it("runs the loaders with the browser target and conditions for the client", async () => {
@@ -131,6 +159,14 @@ describe("turbopack.rules loaders in development", () => {
     expect(conditions?.code).toMatch(/\{\s*"browser":\s*true\s*\}/);
     const css = await client.transformRequest("/app/styles.tint.css");
     expect(css?.code).toContain("rgb(1, 2, 3)");
+    // Invalid UTF-8 fails a `type: "text"` module, as Turbopack's strict decode does.
+    await expect(client.transformRequest("/app/invalid-utf8.notes")).rejects.toThrow(
+      "is not valid UTF-8",
+    );
+    // A lossy decode would turn this JSON into valid JSON with U+FFFD.
+    await expect(client.transformRequest("/app/invalid-utf8.conf")).rejects.toThrow(
+      "is not valid UTF-8",
+    );
     // `getLogger().error()` fails the module, as in Turbopack.
     await expect(client.transformRequest("/app/unused.logged.js")).rejects.toThrow(
       "logged failure",
