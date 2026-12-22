@@ -467,12 +467,14 @@ async function fetchAndCacheFont(
 
   const css = await downloadGoogleFont(cssUrl, family, fontDir, fontDirName);
 
-  // Cache the rewritten CSS. Failing to (a read-only or full disk) loses
-  // only the cache: the CSS and every file it names are already on disk, so
-  // this build still self-hosts and the next one tries to cache it again.
+  // Cache the rewritten CSS.
   try {
     writeFileAtomically(cachedCSSPath, css);
-  } catch {}
+  } catch {
+    // Failing to (a read-only or full disk) loses only the cache: the CSS and
+    // every file it names are already on disk, so this build still self-hosts
+    // and the next one tries to cache it again.
+  }
   return css;
 }
 

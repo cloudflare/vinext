@@ -222,6 +222,16 @@ const _UNSTABLE_CACHE_ALS_KEY = Symbol.for("vinext.unstableCache.als");
 type UseCacheGuardContext = {
   variant?: unknown;
   invalidDynamicUsageError?: unknown;
+  requestCookies?: Map<string, string>;
+  requestHeaders?: Headers;
+};
+
+/** A "use cache: private" execution's context, as the request APIs read it. */
+export type PrivateUseCacheScope = {
+  /** The request's cookies, copied when the invocation began. */
+  requestCookies?: Map<string, string>;
+  /** The request's headers, as `headers()` reads them, taken with the cookies. */
+  requestHeaders?: Headers;
 };
 
 function _getGlobalCacheScopeStore(key: symbol): unknown {
@@ -247,6 +257,17 @@ function _isInsidePublicUseCache(): boolean {
   // request APIs into persisted cache entries and must reject these reads.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/work-unit-async-storage.external.ts
   return ctx !== null && ctx.variant !== "private";
+}
+
+/**
+ * The active "use cache: private" scope's context, one object per execution,
+ * or null. Like Next.js's private-cache work unit, which runs in the render
+ * phase, it reads request cookies read-only, even inside a Server Action or
+ * Route Handler.
+ */
+export function getPrivateUseCacheScope(): PrivateUseCacheScope | null {
+  const ctx = _getUseCacheGuardContext();
+  return ctx?.variant === "private" ? ctx : null;
 }
 
 function _isInsideUnstableCache(): boolean {

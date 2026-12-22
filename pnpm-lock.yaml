@@ -1517,11 +1517,21 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-route-handler-errors: {}
+
+  tests/fixtures/app-cache-components-segment-config: {}
+
   tests/fixtures/app-cache-components-static: {}
+
+  tests/fixtures/app-cache-consumer-foreground-revalidate: {}
+
+  tests/fixtures/app-cjs-esmodule-default: {}
 
   tests/fixtures/app-cjs-mjs-pages: {}
 
   tests/fixtures/app-cjs-nested-module-scope: {}
+
+  tests/fixtures/app-cjs-next-default-import: {}
 
   tests/fixtures/app-cjs-output-scope: {}
 
@@ -1552,9 +1562,13 @@ importers:
         specifier: 'catalog:'
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
 
+  tests/fixtures/app-dynamic-params-overlap: {}
+
   tests/fixtures/app-dynamic-root-404-path: {}
 
   tests/fixtures/app-layout-error: {}
+
+  tests/fixtures/app-metadata-image-prerender: {}
 
   tests/fixtures/app-multiple-root-layouts:
     dependencies:
@@ -1583,7 +1597,15 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-prerender-error-output: {}
+
+  tests/fixtures/app-prerender-metadata-error-output: {}
+
+  tests/fixtures/app-proxy-headers-live-view: {}
+
   tests/fixtures/app-public-basepath: {}
+
+  tests/fixtures/app-public-file-rewrite: {}
 
   tests/fixtures/app-root-params-export: {}
 
@@ -1629,6 +1651,8 @@ importers:
       vinext:
         specifier: workspace:*
         version: link:../../../packages/vinext
+
+  tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:
     dependencies:
@@ -1868,6 +1892,10 @@ importers:
   tests/fixtures/cf-static-export-trailing-slash: {}
 
   tests/fixtures/cjs-config-require-expression: {}
+
+  tests/fixtures/config-schema-check-default: {}
+
+  tests/fixtures/config-schema-check-invalid: {}
 
   tests/fixtures/css-url-assets-app: {}
 
@@ -2335,6 +2363,8 @@ importers:
 
   tests/fixtures/multi-stage-http: {}
 
+  tests/fixtures/multi-stage-http-edge: {}
+
   tests/fixtures/og-font-package: {}
 
   tests/fixtures/optimize-imports-node-cjs: {}
@@ -2381,6 +2411,8 @@ importers:
 
   tests/fixtures/pages-build-outdir: {}
 
+  tests/fixtures/pages-cjs-dependency: {}
+
   tests/fixtures/pages-cjs-package-scope: {}
 
   tests/fixtures/pages-declaration-special-files: {}
@@ -2389,9 +2421,13 @@ importers:
 
   tests/fixtures/pages-isr-query-context: {}
 
+  tests/fixtures/pages-prerender-error-output: {}
+
   tests/fixtures/pages-prerender-node-serve: {}
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
+
+  tests/fixtures/pages-proxy-headers-live-view: {}
 
   tests/fixtures/pages-route-url-query: {}
 
@@ -2437,6 +2473,8 @@ importers:
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
 
   tests/fixtures/pages-split-react: {}
+
+  tests/fixtures/postcss-cjs-local-plugin: {}
 
   tests/fixtures/ppr-impact-demo:
     dependencies:

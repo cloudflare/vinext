@@ -1213,7 +1213,10 @@ function configureResponseStoreWrangler(
 }
 
 export function generateResponseStoreWranglerConfig(appWranglerCode: string, root: string): string {
-  const appConfig = JSON.parse(stripJsonComments(appWranglerCode)) as Record<string, unknown>;
+  const parsedAppConfig: unknown = JSON.parse(stripJsonComments(appWranglerCode));
+  const appConfig: Record<string, unknown> = isUnknownRecord(parsedAppConfig)
+    ? parsedAppConfig
+    : {};
   const serviceName = readResponseStoreServiceName(root, appConfig);
   const compatibilityDate =
     typeof appConfig.compatibility_date === "string"
@@ -1262,12 +1265,16 @@ export function updateWranglerConfigForCloudflare(
   options: CloudflareInitOptions,
   context: { root?: string; isStaticExport?: boolean } = {},
 ): string {
-  let config: Record<string, unknown>;
+  let parsed: unknown;
   try {
-    config = JSON.parse(stripJsonComments(code)) as Record<string, unknown>;
+    parsed = JSON.parse(stripJsonComments(code));
   } catch (cause) {
     throw new Error("Could not parse the existing Wrangler JSON/JSONC config.", { cause });
   }
+  if (!isUnknownRecord(parsed)) {
+    throw new Error("The existing Wrangler JSON/JSONC config must be an object.");
+  }
+  const config = parsed;
   if (Object.hasOwn(config, "pages_build_output_dir")) {
     throw new Error(
       'The existing Wrangler config uses "pages_build_output_dir", which cannot be combined with the Worker "main" required by vinext. Remove "pages_build_output_dir" and rerun vinext init.',
@@ -1300,10 +1307,10 @@ export function updateWranglerConfigForCloudflare(
   }
   if (options.cdnCache === "static-assets") {
     const assetsProperty = findTopLevelJsonProperty(output, "assets")!;
-    const assets = JSON.parse(
+    const assets: unknown = JSON.parse(
       stripJsonComments(output.slice(assetsProperty.valueStart, assetsProperty.valueEnd)),
-    ) as Record<string, unknown> | null;
-    if (!assets || typeof assets !== "object" || Array.isArray(assets)) {
+    );
+    if (!isUnknownRecord(assets)) {
       throw new Error("The existing Wrangler config has an invalid assets value.");
     }
     const workerFirst = assets.run_worker_first;
@@ -1368,13 +1375,13 @@ export function updateWranglerConfigForCloudflare(
         `  "version_metadata": { "binding": "${DEFAULT_VERSION_METADATA_BINDING}" }`,
       );
     } else {
-      const versionMetadata = JSON.parse(
+      const versionMetadata: unknown = JSON.parse(
         stripJsonComments(
           output.slice(versionMetadataProperty.valueStart, versionMetadataProperty.valueEnd),
         ),
-      ) as { binding?: unknown } | null;
+      );
       if (
-        !versionMetadata ||
+        !isUnknownRecord(versionMetadata) ||
         typeof versionMetadata.binding !== "string" ||
         versionMetadata.binding.length === 0
       ) {
@@ -1414,10 +1421,14 @@ export function updateWranglerConfigForCloudflare(
     if (!imagesProperty) {
       output = appendTopLevelJsonProperty(output, '  "images": { "binding": "IMAGES" }');
     } else {
-      const images = JSON.parse(
+      const images: unknown = JSON.parse(
         stripJsonComments(output.slice(imagesProperty.valueStart, imagesProperty.valueEnd)),
-      ) as { binding?: unknown } | null;
-      if (!images || typeof images.binding !== "string" || images.binding.length === 0) {
+      );
+      if (
+        !isUnknownRecord(images) ||
+        typeof images.binding !== "string" ||
+        images.binding.length === 0
+      ) {
         output = `${output.slice(0, imagesProperty.valueStart)}{ "binding": "IMAGES" }${output.slice(imagesProperty.valueEnd)}`;
       }
     }
@@ -1431,7 +1442,10 @@ export function updateWranglerConfigForCloudflare(
       );
     } else {
       const rawValue = output.slice(kvProperty.valueStart, kvProperty.valueEnd);
-      const namespaces = JSON.parse(stripJsonComments(rawValue)) as Array<{ binding?: string }>;
+      const namespaces: unknown = JSON.parse(stripJsonComments(rawValue));
+      if (!Array.isArray(namespaces) || !namespaces.every(isUnknownRecord)) {
+        throw new Error("The existing Wrangler config has an invalid kv_namespaces value.");
+      }
       if (!namespaces.some((namespace) => namespace.binding === "VINEXT_KV_CACHE")) {
         const closing = kvProperty.valueEnd - 1;
         const content = output.slice(kvProperty.valueStart + 1, closing);
@@ -1454,10 +1468,10 @@ export function updateWranglerConfigForCloudflare(
 export function getWranglerImagesBinding(code: string): string {
   const property = findTopLevelJsonProperty(code, "images");
   if (!property) return "IMAGES";
-  const images = JSON.parse(
+  const images: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { binding?: unknown } | null;
-  return images && typeof images.binding === "string" && images.binding.length > 0
+  );
+  return isUnknownRecord(images) && typeof images.binding === "string" && images.binding.length > 0
     ? images.binding
     : "IMAGES";
 }
@@ -1465,10 +1479,10 @@ export function getWranglerImagesBinding(code: string): string {
 function getWranglerAssetsBinding(code: string): string {
   const property = findTopLevelJsonProperty(code, "assets");
   if (!property) return "ASSETS";
-  const assets = JSON.parse(
+  const assets: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { binding?: unknown } | null;
-  return assets && typeof assets.binding === "string" && assets.binding.length > 0
+  );
+  return isUnknownRecord(assets) && typeof assets.binding === "string" && assets.binding.length > 0
     ? assets.binding
     : "ASSETS";
 }
@@ -1476,10 +1490,12 @@ function getWranglerAssetsBinding(code: string): string {
 function getWranglerAssetsDirectory(code: string): string {
   const property = findTopLevelJsonProperty(code, "assets");
   if (!property) return "dist/client";
-  const assets = JSON.parse(
+  const assets: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { directory?: unknown } | null;
-  return assets && typeof assets.directory === "string" && assets.directory.length > 0
+  );
+  return isUnknownRecord(assets) &&
+    typeof assets.directory === "string" &&
+    assets.directory.length > 0
     ? assets.directory
     : "dist/client";
 }
@@ -1487,10 +1503,10 @@ function getWranglerAssetsDirectory(code: string): string {
 export function getWranglerVersionMetadataBinding(code: string): string {
   const property = findTopLevelJsonProperty(code, "version_metadata");
   if (!property) return DEFAULT_VERSION_METADATA_BINDING;
-  const versionMetadata = JSON.parse(
+  const versionMetadata: unknown = JSON.parse(
     stripJsonComments(code.slice(property.valueStart, property.valueEnd)),
-  ) as { binding?: unknown } | null;
-  return versionMetadata &&
+  );
+  return isUnknownRecord(versionMetadata) &&
     typeof versionMetadata.binding === "string" &&
     versionMetadata.binding.length > 0
     ? versionMetadata.binding
@@ -1661,6 +1677,14 @@ ${plugins.join("\n")}
 `;
 }
 
+/**
+ * Pins a Pages Router Worker to the `ssr` environment, which vinext builds to
+ * `dist/server`, where the legacy Wrangler start and deploy scripts read the
+ * generated `wrangler.json`. Unpinned, the Worker environment takes the
+ * Worker's name and builds to `dist/<name>`.
+ */
+const PAGES_WORKER_VITE_ENVIRONMENT = `viteEnvironment: { name: "ssr" }`;
+
 /** Generate vite.config.ts for Pages Router */
 export function generatePagesRouterViteConfig(
   options: CloudflareInitOptions = DEFAULT_CLOUDFLARE_INIT_OPTIONS,
@@ -1704,7 +1728,7 @@ ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    $
     assetsBinding,
     assetsDirectory,
   ).replace(/\n/g, "\n    ")},
-    cloudflare(${legacyStaticAssets ? '{ viteEnvironment: { name: "ssr" } }' : serviceBinding ? "{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] }" : ""}),
+    cloudflare(${options.legacyWrangler ? `{ ${PAGES_WORKER_VITE_ENVIRONMENT} }` : serviceBinding ? "{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] }" : ""}),
   ],${hasCssModules ? cssModulesConfigSource() : ""}
 });
 `;
@@ -2168,28 +2192,39 @@ function endsWithCommaIgnoringWhitespaceAndComments(code: string): boolean {
   return lastToken === ",";
 }
 
-function cloudflarePluginExpression(isAppRouter: boolean, binding: string): string {
+function cloudflarePluginExpression(
+  isAppRouter: boolean,
+  binding: string,
+  pinPagesWorker: boolean,
+): string {
   return isAppRouter
     ? `${binding}({\n  viteEnvironment: {\n    name: "rsc",\n    childEnvironments: ["ssr"],\n  },\n})`
-    : `${binding}()`;
+    : pinPagesWorker
+      ? `${binding}({ ${PAGES_WORKER_VITE_ENVIRONMENT} })`
+      : `${binding}()`;
 }
 
 /**
  * An existing bare `cloudflare()` call is left as-is by `ensurePlugins`, which
  * only adds plugins that are absent. For the App Router that silently drops
- * `viteEnvironment`, so the RSC environment never runs in workerd.
+ * `viteEnvironment`, so the RSC environment never runs in workerd. For a legacy
+ * Wrangler Pages Router app, the Worker environment would take the Worker's
+ * name and build to `dist/<name>`, not the `dist/server` the scripts read.
  */
 function ensureCloudflareViteEnvironment(
   output: MagicString,
   config: AstObject,
   binding: string,
   isAppRouter: boolean,
+  pinPagesWorker: boolean,
   code: string,
 ): void {
-  if (!isAppRouter) return;
+  if (!isAppRouter && !pinPagesWorker) return;
   const call = findPluginCall(config, binding);
   if (!call) return;
-  const viteEnvironment = `viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }`;
+  const viteEnvironment = isAppRouter
+    ? `viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }`
+    : PAGES_WORKER_VITE_ENVIRONMENT;
   const firstArgument = call.arguments[0];
   if (!firstArgument) {
     output.appendLeft(call.end - 1, `{ ${viteEnvironment} }`);
@@ -2197,7 +2232,9 @@ function ensureCloudflareViteEnvironment(
   }
   if (firstArgument.type === "SpreadElement" || firstArgument.type !== "ObjectExpression") {
     throw new Error(
-      "The cloudflare() plugin options must be a static object for vinext init to configure the App Router Vite environment.",
+      isAppRouter
+        ? "The cloudflare() plugin options must be a static object for vinext init to configure the App Router Vite environment."
+        : "The cloudflare() plugin options must be a static object for vinext init to configure the Pages Router Worker environment.",
     );
   }
   const argumentObject = firstArgument as AstObject;
@@ -2219,7 +2256,9 @@ function ensureCloudflareViteEnvironment(
     }
     if (existingViteEnvironment.value.type !== "ObjectExpression") {
       throw new Error(
-        'The cloudflare() viteEnvironment option must be a static object with name: "rsc" and childEnvironments containing "ssr".',
+        isAppRouter
+          ? 'The cloudflare() viteEnvironment option must be a static object with name: "rsc" and childEnvironments containing "ssr".'
+          : 'The cloudflare() viteEnvironment option must be a static object with name: "ssr".',
       );
     }
     const environmentObject = existingViteEnvironment.value as AstObject;
@@ -2227,6 +2266,20 @@ function ensureCloudflareViteEnvironment(
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === "name",
     );
+    if (!isAppRouter) {
+      const name = nameProperties[0];
+      if (
+        environmentObject.properties.some((property) => property.type === "SpreadElement") ||
+        nameProperties.length !== 1 ||
+        name?.value.type !== "Literal" ||
+        name.value.value !== "ssr"
+      ) {
+        throw new Error(
+          'The cloudflare() viteEnvironment option must statically set name: "ssr" so the legacy Wrangler scripts find the Pages Router Worker in dist/server.',
+        );
+      }
+      return;
+    }
     const childEnvironmentProperties = environmentObject.properties.filter(
       (property): property is AstProperty =>
         property.type === "Property" && propertyName(property) === "childEnvironments",
@@ -2838,6 +2891,8 @@ export function updateViteConfigForCloudflare(
 
   const output = new MagicString(code);
   const commonJs = usesCommonJsViteConfig(filePath, code);
+  // Legacy Wrangler scripts read `dist/server/wrangler.json`.
+  const pinPagesWorker = cacheOptions.legacyWrangler === true;
   const bindings = collectTopLevelBindings(program);
   const existingVinextBinding = commonJs
     ? findRequiredBinding(program, "vinext", "default")
@@ -3108,13 +3163,24 @@ export function updateViteConfigForCloudflare(
         binding: vinextBinding,
       },
       {
-        expression: cloudflarePluginExpression(options.isAppRouter, cloudflareBinding),
+        expression: cloudflarePluginExpression(
+          options.isAppRouter,
+          cloudflareBinding,
+          pinPagesWorker,
+        ),
         binding: cloudflareBinding,
       },
     ],
     code,
   );
-  ensureCloudflareViteEnvironment(output, config, cloudflareBinding, options.isAppRouter, code);
+  ensureCloudflareViteEnvironment(
+    output,
+    config,
+    cloudflareBinding,
+    options.isAppRouter,
+    pinPagesWorker,
+    code,
+  );
   if (existingVinextCall) {
     if (
       existingVinextCall.arguments.length === 0 &&

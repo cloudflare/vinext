@@ -1,5 +1,6 @@
 import type { RenderObservation } from "../server/cache-proof.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
+import { peekDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
 import {
   readCacheControlNumberField,
   readCacheControlRevalidateField,
@@ -43,6 +44,13 @@ export type CachedFetchValue = {
   };
   tags?: string[];
   revalidate: number | false;
+  /**
+   * A `"use cache"` entry's resolved `cacheLife` expire and stale, stored in
+   * the value beside `revalidate` (like Next.js's `CacheEntry`) so a warm hit
+   * replays them even from a handler that doesn't return `cacheControl`.
+   */
+  expire?: number;
+  stale?: number;
 };
 
 export type CachedAppPageValue = {
@@ -776,6 +784,10 @@ export function getUseCacheHandlers(): CacheHandler[] {
   const handlers = [getActiveHandler()];
   const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
   if (defaultKind && defaultKind !== handlers[0]) handlers.push(defaultKind);
+  // Development's "use cache: private" store, as Next.js's `getCacheHandlers()`
+  // includes its private handler.
+  const devPrivate = peekDevPrivateCacheHandler();
+  if (devPrivate) handlers.push(devPrivate);
   return handlers;
 }
 

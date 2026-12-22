@@ -362,26 +362,29 @@ describe("render dynamic latch", () => {
           expect(await getValue()).toBe("stale");
           await Promise.all(refreshes);
 
-          expect(refreshes).toHaveLength(1);
+          // The refresh, and the fill of the cached function it reads, which a
+          // concurrent request could join.
+          expect(refreshes).toHaveLength(2);
           expect(getRequestContext().requestScopedCacheLife).toBeNull();
           expect(getCollectedFetchTags()).toEqual([]);
         });
       });
 
-      it("keeps its cacheLife out of an enclosing cache", async () => {
+      // Like Next.js (vercel/next.js#96731, `willConsumerServerCache`), an
+      // enclosing cache would persist the stale value, so the read refreshes
+      // in the foreground instead of scheduling a background refresh.
+      it("is not scheduled inside an enclosing cache, which waits for a fresh value", async () => {
         const getValue = createStaleRead("refresh-probe");
         await runScenario(async (refreshes) => {
           const readOuter = registerCachedFunction(async () => {
             cacheLife({ stale: 45, revalidate: 60, expire: 300 });
-            const value = await getValue();
-            // Let the refresh finish while the enclosing cache is still open.
-            await Promise.all(refreshes);
-            return value;
+            return getValue();
           }, "test:refresh-probe:outer");
 
-          expect(await readOuter()).toBe("stale");
-          expect(refreshes).toHaveLength(1);
-          expect(getRequestContext().requestScopedCacheLife?.stale).toBe(45);
+          expect(await readOuter()).toBe("short");
+          // Only the enclosing fill and the fill of the cached function the
+          // refresh reads: no background refresh.
+          expect(refreshes).toHaveLength(2);
         });
       });
     });

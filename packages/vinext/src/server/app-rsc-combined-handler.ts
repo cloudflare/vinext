@@ -9,6 +9,7 @@ import {
 import type { AppWorkerResponseStageProps } from "./app-worker-stages.js";
 import type { VinextResponseStageDispatchOptions } from "./multi-stage.js";
 import { resolveSrvxMiddlewareOrigin } from "./srvx-middleware-origin.js";
+import { serveStaticFileSignalOnNodeHost } from "./static-file-signal.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
 import { getRequestExecutionContext, runWithExecutionContext } from "vinext/shims/request-context";
 
@@ -29,7 +30,9 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
   // this entry without an execution context, and their request.url can come
   // from the client Host header. Give Pages `res.revalidate()` an in-process
   // dispatcher there so the revalidation credential never leaves the process,
-  // and run middleware against the server's own origin.
+  // and run middleware against the server's own origin. Those handlers write
+  // the response as is, so a public file a rewrite reaches is served through
+  // the host Vite attached to the Node request.
   const appRscHandler: AppRscRequestHandler = (request, ctx, ...rest) => {
     if (ctx != null || getRequestExecutionContext()) {
       return appRscRequestHandler(request, ctx, ...rest);
@@ -44,7 +47,7 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
     );
     return runWithExecutionContext(executionContext, () =>
       appRscRequestHandler(request, ctx, ...rest),
-    );
+    ).then((response) => serveStaticFileSignalOnNodeHost(request, response));
   };
   return Object.assign(appRscHandler, {
     handleResponseStage(
