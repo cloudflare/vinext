@@ -24,6 +24,8 @@ type Case = {
   fixture: string;
   hybrid: boolean;
   pages: string[];
+  /** Pages whose getStaticPaths calls aren't counted. */
+  uncounted?: string[];
   /** Listed paths the build leaves to runtime, so they aren't rendered. */
   unrendered: string[];
   paths: string[];
@@ -48,13 +50,14 @@ describe.each<Case>([
     // `fallback: false` `chain/[slug]` first, which must not call its
     // getStaticPaths for it. The path past it is left to runtime, as before.
     // `invalid/[[...slug]]` lists an entry without its `slug` key, which the
-    // build doesn't admit, so its render's gate calls getStaticPaths again.
+    // build must not treat as listed, so `/invalid` isn't rendered. Next.js
+    // fails the build on that entry (build/static-paths/pages.ts), so its
+    // getStaticPaths calls aren't counted here (`uncounted`).
     // `long/[...parts]` lists a path of 1,600 segments, which must render.
+    uncounted: ["invalid"],
     pages: [
       "chain-slug",
       "chain-rest",
-      "invalid",
-      "invalid",
       "long",
       "posts",
       "root-string",
@@ -138,7 +141,7 @@ describe.each<Case>([
   })),
 ])(
   "$name: Pages prerender getStaticPaths",
-  ({ fixture, hybrid, pages, unrendered, paths, exported, cloudflare }) => {
+  ({ fixture, hybrid, pages, uncounted = [], unrendered, paths, exported, cloudflare }) => {
     it("calls getStaticPaths once per page while prerendering its paths", async () => {
       const root = await createIsolatedFixture(
         path.resolve(import.meta.dirname, "fixtures", fixture),
@@ -220,7 +223,11 @@ describe.each<Case>([
           expect(html).toContain(`<p>${page} `);
         }
 
-        const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).sort();
+        const calls = fs
+          .readFileSync(log, "utf8")
+          .split("\n")
+          .filter((call) => call && !uncounted.includes(call))
+          .sort();
         expect(calls).toEqual([...pages].sort());
       } finally {
         await removeIsolatedFixture(root);
