@@ -487,6 +487,8 @@ async function executeAppRouteHandlerImpl(
   // Whether the handler settled within the task, read when it threw redirect()
   // or notFound().
   let handlerSettledWithinTask = true;
+  // Whether the handler read request data before its body threw.
+  let dynamicUsedBeforeBodyError = false;
   try {
     type TracedHandlerOutcome =
       | { kind: "handler"; handlerResult: RunAppRouteHandlerResult }
@@ -544,6 +546,7 @@ async function executeAppRouteHandlerImpl(
     if (tracedResult.kind === "special") throw tracedResult.error;
     const handlerResult = tracedResult.handlerResult;
     let { dynamicUsedInHandler, response } = handlerResult;
+    dynamicUsedBeforeBodyError = dynamicUsedInHandler;
     assertSupportedAppRouteHandlerResponse(response);
     // Rebuilding an upgrade would throw on its 101 status and drop its
     // webSocket, and no cache or header policy applies to it.
@@ -626,7 +629,16 @@ async function executeAppRouteHandlerImpl(
     }
 
     const requestCacheabilityVeto = getRouteCacheabilityDynamicReason();
+    // Next.js keeps a Cache Components handler dynamic when its response has an
+    // error status other than 404 (revalidate 0 in export/routes/app-route.ts),
+    // so it gets no shared cache policy either.
+    const errorStatusStaysDynamic =
+      requiresTaskCompletion &&
+      options.isRevalidation !== true &&
+      response.status >= 400 &&
+      response.status !== 404;
     const responseMustStayPrivate = Boolean(
+      errorStatusStaysDynamic ||
       options.bypassSharedCache === true ||
       options.handler.dynamic === "force-dynamic" ||
       dynamicUsedInHandler ||
@@ -899,8 +911,17 @@ async function executeAppRouteHandlerImpl(
     // Next.js's exportAppRoute rethrows every error but a dynamic-usage one,
     // so a Cache Components handler, or its body, that throws within the task
     // fails the build (export/routes/app-route.ts).
+    // A handler that read request data before it threw stays dynamic instead:
+    // in Next.js that read interrupts the prerender (a hanging promise, or
+    // abortAndThrowOnSynchronousRequestDataAccess), so the route is skipped.
     if (options.requiresTaskCompletion === true && handlerSettledWithinTask) {
-      options.executionContext?.recordPrerenderRouteHandlerError?.();
+      const dynamicUsedBeforeError = options.consumeDynamicUsage() || dynamicUsedBeforeBodyError;
+      if (dynamicUsedBeforeError) {
+        markKnownDynamicAppRoute(options.routePattern);
+        recordRouteCacheability({ cacheable: false, dynamicUsage: true });
+      } else {
+        options.executionContext?.recordPrerenderRouteHandlerError?.();
+      }
     }
     logRequestError("[vinext] Route handler error:", error);
     await options.reportRequestError(

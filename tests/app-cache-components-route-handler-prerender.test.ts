@@ -151,6 +151,10 @@ describe("cacheComponents GET Route Handler prerendering", () => {
       "/routes/never-settles",
       // Never run at build, since it exports a mutating method.
       "/routes/never-settles-post",
+      // Its request read interrupts the prerender before it throws.
+      "/routes/dynamic-then-throws",
+      // exportAppRoute stores only a status below 400, or 404.
+      "/routes/error-status",
     ]) {
       expect(prerenderStatus(route), route).toBe("skipped:dynamic");
     }
@@ -203,6 +207,29 @@ describe("cacheComponents GET Route Handler prerendering", () => {
       status: "error",
       fatal: true,
     });
+  });
+
+  it("serves an error status a handler returns without a shared cache policy", async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(`${baseUrl}/routes/error-status`);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("x-nextjs-cache")).toBeNull();
+      expect(res.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    }
+  });
+
+  it("prerenders a returned Response.redirect(), whose headers are immutable", async () => {
+    expect(routes.find((r) => r.route === "/routes/response-redirect")).toMatchObject({
+      status: "rendered",
+      responseStatus: 307,
+      headers: { location: "https://example.com/target" },
+    });
+    const res = await fetch(`${baseUrl}/routes/response-redirect`, { redirect: "manual" });
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toBe("https://example.com/target");
+    expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
   });
 
   it("prerenders a handler that sets a cookie on its own Response, with the cookie", async () => {
@@ -323,6 +350,17 @@ describe("cacheComponents GET Route Handler prerendering with trailingSlash", ()
   it("serves the build-time response at the slash form the handler answers at", async () => {
     for (const pathname of ["/routes/static-string-sync/", "/routes/1/"]) {
       const res = await fetch(`${fixture!.baseUrl}${pathname}`);
+      expect(res.status, pathname).toBe(200);
+      expect(res.headers.get("x-nextjs-cache"), pathname).toBe("HIT");
+      expect(((await res.json()) as { value: string }).value, pathname).toBe("at buildtime");
+    }
+  });
+
+  it("serves the build-time response at both spellings of a path the redirect leaves alone", async () => {
+    // Next.js keys the entry by the route with its trailing slash removed
+    // (resolvedPathname in RouteModule.prepare).
+    for (const pathname of ["/routes/feed.a-b", "/routes/feed.a-b/"]) {
+      const res = await fetch(`${fixture!.baseUrl}${pathname}`, { redirect: "manual" });
       expect(res.status, pathname).toBe(200);
       expect(res.headers.get("x-nextjs-cache"), pathname).toBe("HIT");
       expect(((await res.json()) as { value: string }).value, pathname).toBe("at buildtime");

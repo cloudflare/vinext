@@ -83,6 +83,7 @@ import {
 } from "./revalidation-request.js";
 import { traceResponseStart } from "./response-start-tracing.js";
 import { normalizeTrailingSlashPathname } from "./request-pipeline.js";
+import { removeTrailingSlash } from "../utils/base-path.js";
 
 type AppRouteHandlerDispatchRoute = {
   pattern: string;
@@ -202,18 +203,25 @@ async function isAppRouteHandlerParamsMiss(options: {
 }
 
 /**
- * With `skipTrailingSlashRedirect`, both slash spellings of a path reach its
- * Route Handler. Next.js keys a Route Handler's entry by its route's pathname,
- * whatever the spelling (`cacheKey` from `resolvedPathname` in
- * build/templates/app-route.ts), so both share one entry. This keys it at the
- * spelling the trailing-slash redirect would normalize to, the one the build
- * seeds. A rewritten identity keeps its query, with its source path normalized.
+ * A Cache Components Route Handler's cache pathname. Both slash spellings of a
+ * path can reach the handler without a redirect: every path under
+ * `skipTrailingSlashRedirect`, and `/.well-known/*` and other paths the
+ * redirect leaves alone under `trailingSlash`. Next.js keys a Route Handler's
+ * entry by its route's pathname with the trailing slash removed, whatever the
+ * spelling (`resolvedPathname` in RouteModule.prepare, `cacheKey` in
+ * build/templates/app-route.ts), so both share one entry. This keys it where
+ * the build seeds it: the unslashed path, in the form the trailing-slash
+ * redirect normalizes it to (`prerenderedRouteHandlerCachePathname`). A
+ * rewritten identity keeps its query, with its source path normalized.
  */
 function sharedSpellingCachePathname(cachePathname: string, trailingSlash: boolean): string {
   const queryIndex = cachePathname.indexOf("?");
   const path = queryIndex === -1 ? cachePathname : cachePathname.slice(0, queryIndex);
-  const normalized = normalizeTrailingSlashPathname(path, trailingSlash);
-  return normalized === null ? cachePathname : `${normalized}${cachePathname.slice(path.length)}`;
+  const unslashed = removeTrailingSlash(path);
+  const normalized = trailingSlash
+    ? (normalizeTrailingSlashPathname(unslashed, true) ?? unslashed)
+    : unslashed;
+  return `${normalized}${cachePathname.slice(path.length)}`;
 }
 
 function buildRouteHandlerPageCacheTags(
@@ -325,13 +333,12 @@ async function dispatchAppRouteHandlerImpl(
   const cacheComponents = isProduction && String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
   const requiresTaskCompletion = cacheComponents && !hasNonStaticMethods && !appendResponseLink;
   const trailingSlash = options.trailingSlash ?? false;
-  const isrRouteKey: (pathname: string) => string =
-    requiresTaskCompletion && options.skipTrailingSlashRedirect === true
-      ? (pathname) =>
-          options.isrRouteKey(pathname, (cachePathname) =>
-            sharedSpellingCachePathname(cachePathname, trailingSlash),
-          )
-      : (pathname) => options.isrRouteKey(pathname);
+  const isrRouteKey: (pathname: string) => string = requiresTaskCompletion
+    ? (pathname) =>
+        options.isrRouteKey(pathname, (cachePathname) =>
+          sharedSpellingCachePathname(cachePathname, trailingSlash),
+        )
+    : (pathname) => options.isrRouteKey(pathname);
   const revalidateSeconds = hasNonStaticMethods
     ? null
     : (configuredRevalidateSeconds ??

@@ -79,14 +79,20 @@ function concatChunks(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
 export async function readAppRouteHandlerBodyWithinTask(
   response: Response,
 ): Promise<{ completed: boolean; response: Response }> {
-  if (response.body === null || isFullyBufferedBody(response)) {
-    return { completed: true, response };
-  }
+  if (isFullyBufferedBody(response)) return { completed: true, response };
   const init: ResponseInit = {
     headers: response.headers,
     status: response.status,
     statusText: response.statusText,
   };
+  if (response.body === null) {
+    // Response.redirect() and a fetch() response carry immutable headers, which
+    // the cache policy written next can't change. Next.js rebuilds a null-body
+    // response the same way (AppRouteRouteModule.prerenderToResponse).
+    const rebuilt = new Response(null, init);
+    copyLinkHeaderProvenance(response.headers, rebuilt.headers);
+    return { completed: true, response: rebuilt };
+  }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let pending: Promise<ReadableStreamReadResult<Uint8Array>> | null = reader.read();
