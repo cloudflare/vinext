@@ -152,21 +152,33 @@ function isUnexportedSubpathError(error: unknown, request: string): boolean {
 }
 
 /**
- * Whether `file`, the resolver's answer to the bare `request`, is a file of
- * the package the request names, in the nearest `node_modules/<name>` above
- * `importerDir`: an answer of package resolution, not of an alias or resolver
- * plugin that maps the request elsewhere.
+ * The directory of the package the bare `request` names (its first segment,
+ * or two for a scoped name), in the nearest `node_modules` above `importerDir`.
  */
-function isPackageFile(file: string, request: string, importerDir: string): boolean {
+function findPackageDir(request: string, importerDir: string): string | null {
   const name = request
     .split("/")
     .slice(0, request.startsWith("@") ? 2 : 1)
     .join("/");
-  const packageDir = findInNodeModules(importerDir, name);
-  if (packageDir === null) return false;
+  return findInNodeModules(importerDir, name);
+}
+
+/**
+ * Whether `file`, the resolver's answer to a bare request, is a file inside
+ * `packageDir`, the package the request names: an answer of package
+ * resolution, not of an alias or resolver plugin that maps the request
+ * elsewhere.
+ */
+function isPackageFile(file: string, packageDir: string): boolean {
   try {
     const inPackage = path.relative(fs.realpathSync(packageDir), fs.realpathSync(file));
-    return inPackage !== "" && !inPackage.startsWith("..") && !path.isAbsolute(inPackage);
+    // A file whose name starts with `..` (`..schema.json`) is still inside.
+    return (
+      inPackage !== "" &&
+      inPackage !== ".." &&
+      !inPackage.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(inPackage)
+    );
   } catch {
     return false;
   }
@@ -269,10 +281,22 @@ export function createEdgeAssetUrlsPlugin(options: {
           const isRelative = request.startsWith(".");
           const relative = path.resolve(path.dirname(modulePath), request);
           const prefersRelative = !isRelative && isFile(relative);
+          // The package a bare request with an importer-relative file names,
+          // if one is installed: the package resolution that file wins over.
+          const packageDir = prefersRelative
+            ? findPackageDir(request, path.dirname(modulePath))
+            : null;
           let resolved: Awaited<ReturnType<typeof this.resolve>>;
           try {
             resolved = await this.resolve(request, id, { skipSelf: true });
           } catch (error) {
+            // A bare request's importer-relative file wins over package
+            // resolution, which webpack's `preferRelative` then never
+            // reaches: an error resolving that package (a malformed
+            // `package.json` or `exports` map) doesn't fail the transform.
+            // The resolver doesn't fail on a package that isn't installed, so
+            // with none the error is a resolver plugin's, and propagates.
+            if (packageDir !== null) return relative;
             // A subpath a package's `exports` map leaves out names no file the
             // package exposes: the URL stays as written (unless a bare
             // request's importer-relative file answers it) rather than
@@ -296,7 +320,7 @@ export function createEdgeAssetUrlsPlugin(options: {
             if (resolvedPath === null || !path.isAbsolute(resolvedPath) || !isFile(resolvedPath)) {
               return null;
             }
-            return prefersRelative && isPackageFile(resolvedPath, request, path.dirname(modulePath))
+            return packageDir !== null && isPackageFile(resolvedPath, packageDir)
               ? relative
               : resolvedPath;
           }

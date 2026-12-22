@@ -92,6 +92,20 @@ const handlers = new Map<string, () => Promise<Response>>([
     async () => fetch(new URL("my-pkg/hello/shadowed.json", import.meta.url)),
   ],
   [
+    // The same, for a file at the top of a package the resolver resolves
+    // (manifest-pkg has a package.json), whose name starts with `..`: it is
+    // still the package's file, which the file next to the route wins over.
+    "bare-sibling-dot-dot-name",
+    async () => fetch(new URL("manifest-pkg/..schema.json", import.meta.url)),
+  ],
+  [
+    // A bare request a file next to this route answers, naming a package whose
+    // `exports` target is invalid, so resolving the package fails: the file
+    // next to the route wins, as `preferRelative` never resolves the package.
+    "bare-sibling-invalid-package",
+    async () => fetch(new URL("invalid-exports-pkg/data.json", import.meta.url)),
+  ],
+  [
     // A bare request a file next to this route answers, which the project's
     // alias maps elsewhere: the alias, which applies to the request as
     // written, wins.

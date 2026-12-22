@@ -52,7 +52,8 @@ const PLUGIN_MAPPED_REQUEST = "my-pkg/hello/shadowed.json";
 
 /**
  * Copy the fixture with its own `node_modules`: the shared one's entries,
- * linked, and the fixture's `my-pkg`, which createIsolatedFixture leaves out.
+ * linked, and the fixture's own packages (`my-pkg`, `manifest-pkg`,
+ * `invalid-exports-pkg`), which createIsolatedFixture leaves out.
  * The Workers config stays out of the Node.js copies.
  */
 async function prepareFixture(prefix: string, options: { workers: boolean }): Promise<string> {
@@ -71,9 +72,11 @@ async function prepareFixture(prefix: string, options: { workers: boolean }): Pr
     if (fs.statSync(source).isDirectory()) symlinkDir(source, path.join(nodeModules, entry));
     else fs.symlinkSync(source, path.join(nodeModules, entry), "file");
   }
-  fs.cpSync(path.join(FIXTURE_DIR, "node_modules/my-pkg"), path.join(nodeModules, "my-pkg"), {
-    recursive: true,
-  });
+  for (const entry of fs.readdirSync(path.join(FIXTURE_DIR, "node_modules"))) {
+    fs.cpSync(path.join(FIXTURE_DIR, "node_modules", entry), path.join(nodeModules, entry), {
+      recursive: true,
+    });
+  }
   return root;
 }
 
@@ -104,7 +107,7 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expect(body).toContain(TEXT);
   });
 
-  it("serves assets to an edge API route whose config holds an undefined value", async () => {
+  it("serves assets to an edge API route whose config holds an undefined value and an empty key", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge-undefined`);
     const body = await res.text();
     expect(res.status, body.slice(0, 500)).toBe(200);
@@ -204,6 +207,20 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     const body = await res.text();
     expect(res.status, body.slice(0, 500)).toBe(200);
     expect(JSON.parse(body)).toEqual({ "i am": "the edge API route's sibling" });
+  });
+
+  it("prefers the file next to the route over a package file whose name starts with ..", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=bare-sibling-dot-dot-name`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(JSON.parse(body)).toEqual({ "i am": "the edge API route's dot-dot sibling" });
+  });
+
+  it("prefers the file next to the route over a package that fails to resolve", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=bare-sibling-invalid-package`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(JSON.parse(body)).toEqual({ "i am": "the sibling of a package with invalid exports" });
   });
 
   it("resolves a bare request through the project's alias over the file it names", async () => {

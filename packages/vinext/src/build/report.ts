@@ -396,7 +396,8 @@ function extractStaticJsonValue(
       if (property.type !== "Property" || property.computed) return UNSUPPORTED_STATIC_VALUE;
       if (options.nextConstValue && property.shorthand) return UNSUPPORTED_STATIC_VALUE;
       const key = propertyKeyName(property.key);
-      if (!key) return UNSUPPORTED_STATIC_VALUE;
+      // Any string key, `""` included, as in Next.js's `extractExportedConstValue`.
+      if (key === null) return UNSUPPORTED_STATIC_VALUE;
       const propertyValue = extractStaticJsonValue(property.value, options);
       if (propertyValue === UNSUPPORTED_STATIC_VALUE) return UNSUPPORTED_STATIC_VALUE;
       object[key] = propertyValue;

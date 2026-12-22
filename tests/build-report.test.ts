@@ -148,6 +148,8 @@ describe("extractPagesRuntime", () => {
         'export const config = { runtime: "edge", regions: [/iad/i, , "sfo1"] };',
       ),
     ).toBe("edge");
+    // Every string-literal key, the empty one included.
+    expect(extractPagesRuntime('export const config = { runtime: "edge", "": 1 };')).toBe("edge");
   });
 
   it("ignores a `config` that isn't fully static, as Next.js does", () => {
