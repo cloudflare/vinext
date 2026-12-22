@@ -143,7 +143,7 @@ export type NestedSlotSegmentModules = {
  * its branch): each page or default with its layouts, recursively. Next.js
  * reads segment config from every segment of the loader tree.
  */
-export function collectNestedSlotSegmentModules(
+function collectNestedSlotSegmentModules(
   nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
 ): (AppRouteSegmentConfigModule | null | undefined)[] {
   return (nestedSlots ?? []).flatMap((nestedSlot) => [

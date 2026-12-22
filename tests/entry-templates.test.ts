@@ -3085,9 +3085,8 @@ describe("App Router entry templates", () => {
     // Ported from Next.js: test/e2e/app-dir/segment-cache/staleness/segment-cache-per-page-dynamic-stale-time.test.ts
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
-    expect(code).toContain(
-      "parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [",
-    );
+    expect(code).toContain("parallelBranches: __resolveRouteParallelSegmentBranches(route),");
+    expect(code).toContain("nestedSlots: slot.nestedSlots,");
     expect(code).toContain("parallelPages: Object.values(route.slots ?? {}).flatMap((slot) => [");
     expect(code).toContain("...__collectNestedSlotLeafModules(slot.nestedSlots),");
     expect(code).toContain("parallelBranches: Object.values(route.slots ?? {}).map((slot) => ({");
@@ -3099,7 +3098,6 @@ describe("App Router entry templates", () => {
     expect(code).toContain("routeSegments: slot.routeSegments");
     expect(code).toContain("routePatternParts: route.patternParts");
     expect(code).toContain("slot.page ?? slot.default");
-    expect(code).toContain("...(slot.configLayouts ?? [])");
     expect(code).toContain("interceptLayoutSegments:");
     expect(code).toContain("interceptBranchSegments:");
     expect(code).toContain("dynamicStaleTimeSeconds: __segmentConfig.dynamicStaleTimeSeconds");
