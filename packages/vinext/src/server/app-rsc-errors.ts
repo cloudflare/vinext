@@ -7,6 +7,7 @@ import {
   notePrerenderAttemptRenderError,
 } from "./prerender-attempt-errors.js";
 import { logPrerenderPageError } from "./prerender-error-log.js";
+import { isReactLargeShellError } from "./react-large-shell-error.js";
 import { logRequestError } from "./request-error-log.js";
 import { rewriteClientHookError } from "vinext/shims/client-hook-error";
 import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
@@ -248,7 +249,10 @@ export function createRscOnErrorHandler(
     if (wellKnownDigest !== undefined) {
       return wellKnownDigest;
     }
-    if (isRscRender) notePrerenderAttemptRenderError();
+    // React's large-document diagnostic is a warning, not a render failure.
+    if (isRscRender && !isReactLargeShellError(reportableError)) {
+      notePrerenderAttemptRenderError();
+    }
 
     if (error instanceof Error && isClientSerializationError(error, nodeEnv)) {
       console.error(

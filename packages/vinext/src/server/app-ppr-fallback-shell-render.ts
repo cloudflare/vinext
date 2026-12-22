@@ -7,6 +7,7 @@ import {
 } from "vinext/shims/ppr-fallback-shell";
 import { readAppPageBinaryStream } from "./app-page-execution.js";
 import { getDigestForWellKnownError } from "./app-rsc-errors.js";
+import { isReactLargeShellError } from "./react-large-shell-error.js";
 import {
   isBuildDebugLoggingEnabled,
   printDebugThrownValueForProspectiveRender,
@@ -46,6 +47,11 @@ export async function warmPprFallbackShellCaches(
     onError(error) {
       const digest = getDigestForWellKnownError(error);
       if (digest !== undefined) return digest;
+      // Like Next.js, React's large-document warning is printed in any build.
+      if (isReactLargeShellError(error)) {
+        console.error(error);
+        return undefined;
+      }
       if (!isExpectedError(error) && isBuildDebugLoggingEnabled()) {
         printDebugThrownValueForProspectiveRender(error, route);
       }

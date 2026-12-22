@@ -1093,6 +1093,14 @@ export function consumeDynamicFetchObservations(): string[] {
 }
 
 /**
+ * Forget the tags collected so far in the current render pass, as for a
+ * render that is discarded and rendered again.
+ */
+export function discardCollectedFetchTags(): void {
+  _getState().currentRequestTags = [];
+}
+
+/**
  * Get tags collected during the current render pass.
  * Useful for associating page-level cache entries with all the
  * fetch tags used during rendering.

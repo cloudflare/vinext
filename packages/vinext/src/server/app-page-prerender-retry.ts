@@ -1,4 +1,6 @@
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
+import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
+import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import {
   runWithPrerenderAttemptErrors,
   type PrerenderAttemptErrors,
@@ -60,11 +62,15 @@ function rebuildResponse(result: Extract<PrerenderAttemptResult, { kind: "respon
         },
       })
     : result.body;
-  return new Response(body, {
+  const rebuilt = new Response(body, {
     headers: response.headers,
     status: response.status,
     statusText: response.statusText,
   });
+  // The renderer's Link header stays marked as its own, as config headers
+  // merge with it rather than replace it.
+  copyLinkHeaderProvenance(response.headers, rebuilt.headers);
+  return preserveFullyBufferedBodyMetadata(response, rebuilt);
 }
 
 /**

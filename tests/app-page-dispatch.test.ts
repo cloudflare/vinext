@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-p
 import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
 import { dispatchAppPage } from "../packages/vinext/src/server/app-page-dispatch.js";
 import { createRscOnErrorHandler } from "../packages/vinext/src/server/app-rsc-errors.js";
+import { addCollectedRequestTags } from "../packages/vinext/src/shims/fetch-cache-state.js";
 import { renderAppPageHttpAccessFallback } from "../packages/vinext/src/server/app-page-boundary-render.js";
 import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
 import {
@@ -82,6 +83,7 @@ import {
   VINEXT_RSC_REDIRECT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import {
+  getFrameworkLinkHeader,
   hasFrameworkLinkHeaders,
   markFrameworkLinkHeaders,
 } from "../packages/vinext/src/server/app-response-header-provenance.js";
@@ -3548,6 +3550,8 @@ describe("app page dispatch", () => {
       failingRenders: (render: number) => boolean;
       pprFallbackShell?: CreateDispatchOptionsOverrides["pprFallbackShell"];
       pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
+      errorMessage?: (render: number) => string;
+      onRender?: (render: number) => void;
     }) {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3569,8 +3573,9 @@ describe("app page dispatch", () => {
         pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
         renderToReadableStream(_element, renderOptions) {
           renders += 1;
+          options.onRender?.(renders);
           if (options.failingRenders(renders)) {
-            const error = new Error(`render ${renders} failed`);
+            const error = new Error(options.errorMessage?.(renders) ?? `render ${renders} failed`);
             renderedErrors.push(error);
             renderOptions?.onError?.(error, undefined, undefined);
           }
@@ -3582,6 +3587,7 @@ describe("app page dispatch", () => {
         const body = await response.text();
         return {
           body,
+          headers: response.headers,
           loggedErrors: consoleError.mock.calls
             .map((call) => call[0])
             .filter((value) => value instanceof Error),
@@ -3623,6 +3629,60 @@ describe("app page dispatch", () => {
 
       expect(result.renders).toBe(1);
       expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("keeps only the fetch tags of the render it keeps", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          addCollectedRequestTags([render === 1 ? "discarded-attempt" : "kept-render"]);
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.headers.get("x-next-cache-tags")?.split(",")).toContain("kept-render");
+      expect(result.headers.get("x-next-cache-tags")?.split(",")).not.toContain(
+        "discarded-attempt",
+      );
+    });
+
+    it("keeps a page whose first render only warns of a large document, with the warning", async () => {
+      const result = await prerender({
+        errorMessage: () => "This rendered a large document (>512 kB).",
+        failingRenders: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(1);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("prints a PPR fallback shell warm-up's large-document warning", async () => {
+      const result = await prerender({
+        errorMessage: () => "This rendered a large document (>512 kB).",
+        failingRenders: (render) => render === 1,
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("keeps the renderer's Link header provenance on the response it keeps", async () => {
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const rendered = new Response("<html>page</html>", {
+        headers: { Link: "</style.css>; rel=preload; as=style" },
+      });
+      markFrameworkLinkHeaders(rendered.headers, rendered.headers.get("Link"));
+
+      const response = await renderAppPagePrerenderWithRetry({
+        render: async () => rendered,
+        resetRenderState() {},
+        routePattern: "/posts/[slug]",
+      });
+
+      expect(getFrameworkLinkHeader(response.headers)).toBe("</style.css>; rel=preload; as=style");
+      await expect(response.text()).resolves.toBe("<html>page</html>");
     });
 
     it("ignores the errors of a PPR fallback shell's warm-up render", async () => {

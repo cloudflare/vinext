@@ -36,6 +36,7 @@ import {
 import {
   ensureFetchPatch,
   type FetchCacheMode,
+  discardCollectedFetchTags,
   getCollectedFetchTags,
   peekDynamicFetchObservations,
   discardUncachedFetchObservation,
@@ -2069,6 +2070,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       render: renderResponse,
       resetRenderState() {
         discardAppPageRenderState();
+        // The page's tags are the kept render's alone.
+        discardCollectedFetchTags();
         // The discarded attempt may have cleared the request's context once
         // its document was read. Setting it again also resets the render's
         // dynamic usage.
