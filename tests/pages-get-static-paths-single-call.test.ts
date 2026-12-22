@@ -3,7 +3,8 @@
 // its export worker prerenders the paths it returned without calling it again.
 import fs from "node:fs";
 import path from "node:path";
-import { createBuilder } from "vite-plus";
+import { pathToFileURL } from "node:url";
+import { createBuilder, type PluginOption } from "vite-plus";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
@@ -23,6 +24,8 @@ type Case = {
   paths: string[];
   /** Exported HTML files (`output: "export"`), each with the page it must hold. */
   exported?: Record<string, string>;
+  /** Built as a Cloudflare Worker, whose request and response stages render. */
+  cloudflare?: boolean;
 };
 
 describe.each<Case>([
@@ -81,20 +84,58 @@ describe.each<Case>([
       "rewrite-to/a.html": "rewrite-to",
     },
   })),
+  // Last: loading a Worker bundle replaces this process's `process` global.
+  // Rendered through the Worker's request and response stages, which drop the
+  // prerender secret and rebuild the execution context.
+  ...[false, true].map((hybrid) => ({
+    name: `${hybrid ? "hybrid" : "Pages Router"} on Cloudflare Workers`,
+    fixture: `cf-${hybrid ? "hybrid" : "pages"}-get-static-paths-single-call`,
+    hybrid,
+    cloudflare: true,
+    pages: ["posts", "root-string"],
+    rewritten: [],
+    paths: ["/posts/a", "/posts/b", "/root-string", "/root-string/x"],
+  })),
 ])(
   "$name: Pages prerender getStaticPaths",
-  ({ fixture, hybrid, pages, rewritten, paths, exported }) => {
+  ({ fixture, hybrid, pages, rewritten, paths, exported, cloudflare }) => {
     it("calls getStaticPaths once per page while prerendering its paths", async () => {
       const root = await createIsolatedFixture(
         path.resolve(import.meta.dirname, "fixtures", fixture),
         "vinext-gsp-single-",
+        undefined,
+        cloudflare
+          ? path.resolve(import.meta.dirname, "fixtures/cf-app-basic/node_modules")
+          : undefined,
       );
       try {
+        const plugins: PluginOption[] = [
+          vinext(hybrid ? { appDir: root } : { disableAppRouter: true }),
+        ];
+        if (cloudflare) {
+          const vitePlugin = (await import(
+            pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"))
+              .href
+          )) as {
+            cloudflare: (options?: {
+              inspectorPort?: false;
+              viteEnvironment?: { name: string; childEnvironments?: string[] };
+            }) => PluginOption;
+          };
+          plugins.push(
+            vitePlugin.cloudflare({
+              inspectorPort: false,
+              viteEnvironment: hybrid
+                ? { name: "rsc", childEnvironments: ["ssr"] }
+                : { name: "ssr" },
+            }),
+          );
+        }
         const builder = await createBuilder({
           root,
           configFile: false,
           logLevel: "silent",
-          plugins: [vinext(hybrid ? { appDir: root } : { disableAppRouter: true })],
+          plugins,
         });
         await builder.buildApp();
 
@@ -107,7 +148,19 @@ describe.each<Case>([
         const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
         await runPrerender({
           root,
-          ...(hybrid ? {} : { pagesBundlePath: path.join(root, "dist/server/entry.js") }),
+          ...(cloudflare
+            ? {
+                routeRootConfig: {
+                  ssrOutDir: path.resolve(
+                    root,
+                    builder.environments.ssr?.config.build.outDir ?? "dist/server",
+                  ),
+                  clientOutDir: builder.environments.client?.config.build.outDir,
+                },
+              }
+            : hybrid
+              ? {}
+              : { pagesBundlePath: path.join(root, "dist/server/entry.js") }),
         });
 
         const manifest = JSON.parse(

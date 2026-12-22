@@ -1283,11 +1283,14 @@ export function createPagesPageHandler(
           isDataReq,
           knownNoFallbackRejection: options?.noFallbackRejected === route.pattern,
           // The build names the page and params of each getStaticPaths path it
-          // renders. The entry that verified its secret re-attached them.
+          // renders. The entry that verified its secret re-attached them, or a
+          // Worker's response stage carries them on its execution context.
           prerendersListedPath:
             route.isDynamic &&
             matchPrerenderRouteParamsPayload(
-              readTrustedPrerenderRouteParams(request),
+              readTrustedPrerenderRouteParams(request) ??
+                getRequestExecutionContext()?.prerenderRouteParams ??
+                null,
               route.pattern,
               params,
             )?.kind === "exact",

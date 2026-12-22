@@ -22,6 +22,7 @@
  */
 
 import { getOrCreateAls } from "./internal/als-registry.js";
+import type { PrerenderRouteParamsPayload } from "../server/prerender-route-params.js";
 import {
   isInsideUnifiedScope,
   getRequestContext,
@@ -78,6 +79,12 @@ export type ExecutionContextLike = {
   isPrerenderPathDiscovery?: boolean;
   /** Marks an adapter-invoked regeneration of an entry stored for this build. */
   isStoredEntryRegeneration?: boolean;
+  /**
+   * Set only by the Pages response stage: the page and params the build's
+   * prerender names for a getStaticPaths path, which the request stage verified
+   * against the build's prerender secret before stripping its header.
+   */
+  prerenderRouteParams?: PrerenderRouteParamsPayload;
   /**
    * Set only by the prerender server, on a request carrying the build's
    * prerender secret, and by the App response stage, on a full request whose

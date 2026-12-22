@@ -2606,6 +2606,14 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         // that redirects or blocks the concrete path can't fail them.
         if (prerenderSecret && req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret) {
           ctx.isBuildPrerender = true;
+          // A Worker entry drops the secret header before rendering, so the
+          // page and params the build names for a getStaticPaths path travel
+          // on this server-owned context, verified against the secret.
+          const prerenderRouteParams = readTrustedPrerenderRouteParamsFromHeaders(
+            nodeHeadersToWebHeaders(req.headers),
+            prerenderSecret,
+          );
+          if (prerenderRouteParams) ctx.prerenderRouteParams = prerenderRouteParams;
         }
       }
       const response = await rscHandler(request, ctx);
