@@ -33,7 +33,7 @@ import {
 import { resolveRequestProtocol, resolveRequestHost } from "./proxy-trust.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
 import { NextRequest } from "vinext/shims/server";
-import { runWithRequestFetchCacheState } from "vinext/shims/fetch-cache-state";
+import { runWithRequestFetchRefreshes } from "vinext/shims/fetch-cache-state";
 import { signalFromNodeResponse } from "./node-response-signal.js";
 import { isFetchForbiddenMethod } from "./fetch-forbidden-method.js";
 import {
@@ -482,7 +482,7 @@ export async function handleApiRoute(
             }
           : undefined,
       );
-      const handlerResponse = await runWithRequestFetchCacheState(() =>
+      const handlerResponse = await runWithRequestFetchRefreshes(() =>
         tracePagesApiHandler(route.pattern, () => apiModule.default(nextRequest)),
       );
       if (!(handlerResponse instanceof Response)) {
@@ -541,9 +541,9 @@ export async function handleApiRoute(
       true,
     );
 
-    // Call the handler, with request-scoped fetch cache state as in
-    // production (pages-api-route.ts).
-    await runWithRequestFetchCacheState(() =>
+    // Call the handler. Its stale fetch reads share foreground refreshes, as
+    // in production (pages-api-route.ts).
+    await runWithRequestFetchRefreshes(() =>
       tracePagesApiHandler(route.pattern, () => handler(apiReq, apiRes)),
     );
     return true;

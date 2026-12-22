@@ -1862,6 +1862,38 @@ describe("fetch cache shim", () => {
     expect(set).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps an uncached fetch's policy out of later fetches in a Pages API route", async () => {
+    cleanup?.();
+    cleanup = null;
+    const url = "https://api.example.com/pages-api-tags-only";
+    const response = await handlePagesApiRoute({
+      match: {
+        params: {},
+        route: {
+          pattern: "/api/policy",
+          module: {
+            default: async (_req, res) => {
+              await fetch("https://api.example.com/pages-api-no-store", { cache: "no-store" });
+              const counts: number[] = [];
+              for (let i = 0; i < 2; i++) {
+                const fetched = await fetch(url, { next: { tags: ["pages-api-policy"] } });
+                counts.push(((await fetched.json()) as { count: number }).count);
+              }
+              res.json(counts);
+            },
+          },
+        },
+      },
+      request: new Request("https://example.com/api/policy"),
+      url: "/api/policy",
+    });
+
+    // The tags-only fetch is cached, so the second read is a hit.
+    const [first, second] = (await response.json()) as number[];
+    expect(second).toBe(first);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("gives readers that joined a foreground refresh its response while its cache write is still running", async () => {
     const url = "https://api.example.com/foreground-concurrent-held-write";
     await fetch(url, { next: { revalidate: 1 } });

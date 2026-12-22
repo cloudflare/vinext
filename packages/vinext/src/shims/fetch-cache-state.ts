@@ -59,7 +59,7 @@ export type FetchCacheState = {
    * Next.js's `workStore.pendingRevalidates`: concurrent reads of the same
    * stale entry in one request share one origin request and one cache write.
    * Each request has its own (a Pages API route gets one from
-   * `runWithRequestFetchCacheState()`); work outside any request gets a
+   * `runWithRequestFetchRefreshes()`); work outside any request gets a
    * throwaway one.
    */
   pendingForegroundFetchRefreshes: Map<string, Promise<BufferedFetchResponse>>;
@@ -78,6 +78,9 @@ export type FetchCacheMode =
 
 const _FALLBACK_KEY = Symbol.for("vinext.fetchCache.fallback");
 export const fetchCacheAls = getOrCreateAls<FetchCacheState>("vinext.fetchCache.als");
+const pagesApiFetchRefreshesAls = getOrCreateAls<
+  FetchCacheState["pendingForegroundFetchRefreshes"]
+>("vinext.fetchCache.pagesApiRefreshes");
 
 function createFetchCacheState(): FetchCacheState {
   return {
@@ -111,20 +114,25 @@ export function getFetchCacheState(): FetchCacheState {
   const store = fetchCacheAls.getStore();
   if (store) return store;
   if (fallbackFetchCacheState.isFetchDedupeActive) return fallbackFetchCacheState;
-  // No request store (middleware, or work outside any request): hand out a throwaway state so fetch URLs, tags and revalidate
-  // made here never accumulate in, or govern, the whole process.
-  return createFetchCacheState();
+  // No request store (a Pages API route, middleware, or work outside any
+  // request): hand out a throwaway state so fetch URLs, tags and revalidate
+  // made here never accumulate in, or govern, later fetches. Only a Pages API
+  // route's foreground refreshes are kept for the request.
+  const state = createFetchCacheState();
+  const refreshes = pagesApiFetchRefreshesAls.getStore();
+  if (refreshes) state.pendingForegroundFetchRefreshes = refreshes;
+  return state;
 }
 
 /**
- * Run a request that has no request-scoped fetch cache state of its own (a
- * Pages API route) with one, so concurrent reads of the same stale fetch entry
- * in it share one foreground refresh. Work already inside a request scope
- * keeps it.
+ * Run a Pages API route, which has no request-scoped fetch cache state, with a
+ * map of foreground refreshes of its own, so concurrent reads of the same
+ * stale fetch entry in it share one refresh. Nothing else carries over between
+ * its fetches. Work already inside a request scope keeps its own map.
  */
-export function runWithRequestFetchCacheState<T>(fn: () => T): T {
+export function runWithRequestFetchRefreshes<T>(fn: () => T): T {
   if (isInsideUnifiedScope() || fetchCacheAls.getStore()) return fn();
-  return fetchCacheAls.run(createFetchCacheState(), fn);
+  return pagesApiFetchRefreshesAls.run(new Map(), fn);
 }
 
 /**
