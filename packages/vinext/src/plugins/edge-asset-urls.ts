@@ -30,7 +30,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import MagicString from "magic-string";
 import path from "pathslash";
-import type { ESTree, Plugin } from "vite";
+import type { Alias, ESTree, Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { findInNodeModules } from "../utils/project.js";
 import { VIRTUAL_MODULE_ID_RE, VIRTUAL_PREFIX } from "../utils/virtual-module.js";
@@ -151,6 +151,30 @@ function isUnexportedSubpathError(error: unknown, request: string): boolean {
   return false;
 }
 
+/**
+ * Whether one of the project's aliases applies to `request`, as Vite's alias
+ * plugin matches an entry: a regular expression that matches it, or a string
+ * that equals it or is a leading path of it.
+ */
+function matchesAlias(aliases: readonly Alias[], request: string): boolean {
+  return aliases.some(({ find }) =>
+    typeof find === "string"
+      ? request === find || request.startsWith(find.endsWith("/") ? find : `${find}/`)
+      : find.test(request),
+  );
+}
+
+// The id of the external module the Cloudflare plugin resolves a `.txt`,
+// `.html`, `.sql`, `.bin` or `.wasm` file to (`createModuleReference` in
+// @cloudflare/vite-plugin): `__CLOUDFLARE_MODULE__<type>__<path>__CLOUDFLARE_MODULE__`.
+const CLOUDFLARE_MODULE_RE =
+  /^__CLOUDFLARE_MODULE__(?:CompiledWasm|Data|Text)__(.+)__CLOUDFLARE_MODULE__$/s;
+
+/** The file a Cloudflare plugin module reference names, or null for any other id. */
+function cloudflareModuleFile(id: string): string | null {
+  return CLOUDFLARE_MODULE_RE.exec(id)?.[1] ?? null;
+}
+
 function shortHash(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
@@ -225,40 +249,49 @@ export function createEdgeAssetUrlsPlugin(options: {
           if (!request || request === "." || request === ".." || request.endsWith("/")) {
             return null;
           }
-          // Resolved as a module request first (an alias, also a relative
-          // one, or a package path, `my-pkg/data.json`), as webpack and Vite's
-          // client transform resolve it: the project's aliases and resolver
-          // plugins win over a file at the importer-relative path, which is
-          // taken, as the URL resolves, when the resolver finds nothing.
+          // Resolved as webpack resolves a `url` dependency, with
+          // `preferRelative` (as Vite's client transform resolves a bare
+          // one): the project's aliases first, which apply to the request
+          // as written, then the file at the importer-relative path, then a
+          // package path (`my-pkg/data.json`).
           const isRelative = request.startsWith(".");
           const relative = path.resolve(path.dirname(modulePath), request);
+          // A bare request no alias matches names the importer-relative file
+          // when there is one, over a package of the same name.
+          if (
+            !isRelative &&
+            isFile(relative) &&
+            !matchesAlias(this.environment.config.resolve.alias, request)
+          ) {
+            return relative;
+          }
+          // Otherwise the resolver's answer wins: an alias or resolver
+          // plugin over the importer-relative file, which is taken, as the
+          // URL resolves, when the resolver finds nothing.
           let resolved: Awaited<ReturnType<typeof this.resolve>>;
           try {
             resolved = await this.resolve(request, id, { skipSelf: true });
           } catch (error) {
             // A subpath a package's `exports` map leaves out names no file the
-            // package exposes: the URL stays as written (unless a file at the
-            // importer-relative path answers it) rather than failing the
-            // build, and the package-file lookup below doesn't bypass the
+            // package exposes: the URL stays as written rather than failing
+            // the build, and the package-file lookup below doesn't bypass the
             // map. Any other resolver error fails the transform.
-            if (!isRelative && isUnexportedSubpathError(error, request)) {
-              return isFile(relative) ? relative : null;
-            }
+            if (!isRelative && isUnexportedSubpathError(error, request)) return null;
             throw error;
           }
           if (resolved) {
             // The resolver's module is the asset: an external one, or one that
             // is no file on disk (a virtual module), names no file to bundle,
             // so the URL stays as written rather than reading another file at
-            // the request's path. One exception: an external module whose id
-            // names the importer-relative file itself is that file. The
-            // Cloudflare plugin resolves a `.txt`, `.html`, `.sql`, `.bin` or
-            // `.wasm` file to an external module whose id embeds its path.
-            const resolvedPath = stripViteModuleQuery(resolved.id);
-            if (!resolved.external) {
-              return path.isAbsolute(resolvedPath) && isFile(resolvedPath) ? resolvedPath : null;
-            }
-            return resolved.id.includes(relative) && isFile(relative) ? relative : null;
+            // the request's path. One exception: the Cloudflare plugin's
+            // external module for a `.txt`, `.html`, `.sql`, `.bin` or `.wasm`
+            // file names the file it resolved.
+            const resolvedPath = resolved.external
+              ? cloudflareModuleFile(resolved.id)
+              : stripViteModuleQuery(resolved.id);
+            return resolvedPath !== null && path.isAbsolute(resolvedPath) && isFile(resolvedPath)
+              ? resolvedPath
+              : null;
           }
           if (isFile(relative)) return relative;
           if (isRelative) return null;

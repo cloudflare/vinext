@@ -75,16 +75,22 @@ async function prepareFixture(prefix: string, options: { workers: boolean }): Pr
 }
 
 /**
- * Relative aliases of the edge API route's requests. `./missing-alias.png`
- * names no file, so only the project's resolver reaches it;
- * `./shadowed.png` names the route's sibling `pages/api/shadowed.png`, which
- * the alias overrides. They name an image: on Workers, the Cloudflare plugin
- * resolves a `.txt` module request to an external Text module, which names no
- * file to bundle.
+ * Aliases of the edge API route's requests. `./missing-alias.png` names no
+ * file, so only the project's resolver reaches it. `./shadowed.png`,
+ * `bare-alias.png` and `./prefix.txt` name files next to the route
+ * (`pages/api/...`), which the aliases override; `./prefix.txt`'s target,
+ * `pages/api/prefix.txt.backup.txt`, has that file's path as a prefix.
  */
 function resolveOptions(root: string): { alias: Record<string, string> } {
   const image = path.join(root, "src/vercel.png");
-  return { alias: { "./missing-alias.png": image, "./shadowed.png": image } };
+  return {
+    alias: {
+      "./missing-alias.png": image,
+      "./shadowed.png": image,
+      "bare-alias.png": image,
+      "./prefix.txt": path.join(root, "pages/api/prefix.txt.backup.txt"),
+    },
+  };
 }
 
 function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = {}): void {
@@ -178,6 +184,27 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     // pages/api/shadowed.png exists, but the exact alias for ./shadowed.png
     // names src/vercel.png.
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=aliased-sibling`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    expect(res.status, buffer.toString("utf8").slice(0, 500)).toBe(200);
+    expect(buffer.equals(IMAGE)).toBe(true);
+  });
+
+  it("resolves an alias whose target's path starts with the file the request names", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=aliased-prefix`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toBe("The alias target prefix.txt.backup.txt.\n");
+  });
+
+  it("prefers the file next to the route over a package for a bare request", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=bare-sibling`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(JSON.parse(body)).toEqual({ "i am": "the edge API route's sibling" });
+  });
+
+  it("resolves a bare request through the project's alias over the file it names", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=bare-aliased-sibling`);
     const buffer = Buffer.from(await res.arrayBuffer());
     expect(res.status, buffer.toString("utf8").slice(0, 500)).toBe(200);
     expect(buffer.equals(IMAGE)).toBe(true);

@@ -76,6 +76,29 @@ const handlers = new Map<string, () => Promise<Response>>([
     async () => fetch(new URL("./shadowed.png", import.meta.url)),
   ],
   [
+    // An alias whose target's path starts with the path of the file next to
+    // this route that the request names (`prefix.txt.backup.txt` and
+    // `prefix.txt`): the alias target wins, also on Workers, where the
+    // Cloudflare plugin resolves a `.txt` file to an external module.
+    "aliased-prefix",
+    async () => fetch(new URL("./prefix.txt", import.meta.url)),
+  ],
+  [
+    // A bare request that names both a file next to this route
+    // (my-pkg/hello/shadowed.json) and a package file: the file next to the
+    // route wins, as webpack's `url` dependency resolves with
+    // `preferRelative`.
+    "bare-sibling",
+    async () => fetch(new URL("my-pkg/hello/shadowed.json", import.meta.url)),
+  ],
+  [
+    // A bare request a file next to this route answers, which the project's
+    // alias maps elsewhere: the alias, which applies to the request as
+    // written, wins.
+    "bare-aliased-sibling",
+    async () => fetch(new URL("bare-alias.png", import.meta.url)),
+  ],
+  [
     // A relative request that names no file and that the resolver doesn't
     // map either: it stays as written.
     "missing",
