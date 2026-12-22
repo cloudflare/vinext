@@ -390,7 +390,11 @@ import {
   ModuleDependencyStore,
   type ModuleDependencyEntry,
 } from "./build/module-dependency-cache.js";
-import { resolvePerFilePostcssConfig, resolvePostcssStringPlugins } from "./plugins/postcss.js";
+import {
+  findPerFilePostcssConfig,
+  resolvePerFilePostcssConfig,
+  resolvePostcssStringPlugins,
+} from "./plugins/postcss.js";
 import {
   buildSassPreprocessorOptions,
   createSassCssUrlAssetImporter,
@@ -2489,8 +2493,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // the config from its buildStart, which calls `start`, to its closeBundle,
   // and the configs are dropped when no environment is building: Rolldown
   // runs closeBundle after a failed build too.
-  // The post-ordered `vinext:postcss-config` config hook leaves its
-  // per-stylesheet config pending until configResolved.
+  // The post-ordered `vinext:postcss-config` config hook returns the
+  // per-stylesheet config; configResolved finds it in the resolved css.postcss.
   const closePostcssConfigRunners = new WeakMap<
     ResolvedConfig,
     {
@@ -2498,7 +2502,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       end: (environment: object) => Promise<void>;
     }
   >();
-  let pendingPerFilePostcss: ReturnType<typeof resolvePerFilePostcssConfig>;
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -3475,7 +3478,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         order: "post",
         async handler(config) {
           postcssConfigFailure = undefined;
-          pendingPerFilePostcss = undefined;
           if (config.css?.transformer === "lightningcss") return;
           const userPostcss = config.css?.postcss;
           // Like Turbopack, pick a PostCSS config per stylesheet when one can
@@ -3488,10 +3490,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               nextConfig.turbopackLocalPostcssConfig,
               nextConfig.turbopackTranspilePackages,
             );
-            if (perFilePostcss) {
-              pendingPerFilePostcss = perFilePostcss;
-              return { css: { postcss: perFilePostcss.config } };
-            }
+            if (perFilePostcss) return { css: { postcss: perFilePostcss.config } };
           }
           // Like Vite, any string is a search path, even an empty one.
           const searchPath = typeof userPostcss === "string" ? userPostcss : undefined;
@@ -6021,8 +6020,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
 
       async configResolved(config) {
-        if (pendingPerFilePostcss) {
-          const perFilePostcss = pendingPerFilePostcss;
+        // With `builder.sharedPlugins`, Vite runs each environment's config
+        // hooks on a plugin instance of its own, then hands this config to the
+        // top-level instance's configResolved, so the per-stylesheet config is
+        // found through the resolved css.postcss, not this instance's state. A
+        // css.postcss that no longer holds its plugin never runs it.
+        const perFilePostcss = findPerFilePostcssConfig(config.css.postcss);
+        if (perFilePostcss) {
           const closeRunners = perFilePostcss.close;
           // A post-enforced plugin after vinext may set css.postcss in a
           // post-ordered config hook of its own, after the per-stylesheet
@@ -6060,7 +6064,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               },
             });
           }
-          pendingPerFilePostcss = undefined;
         }
         rscResolveConditions = config.environments.rsc?.resolve.conditions ?? [];
         // Config-loaded plugins claim only after Vite identifies the loaded

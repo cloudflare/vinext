@@ -715,6 +715,39 @@ function collectSourceFiles(container: PostcssContainer, files: Set<string>): vo
 /** A config picked for a stylesheet, with its loaded plugins. */
 type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
 
+/** What `resolvePerFilePostcssConfig` returns, when it applies. */
+export type PerFilePostcssConfig = {
+  config: { plugins: unknown[] };
+  close: () => Promise<void>;
+  deactivate: () => void;
+  isUnchanged: (value: unknown) => boolean;
+};
+
+/**
+ * Where the per-stylesheet plugin holds its `PerFilePostcssConfig`. A global
+ * symbol, so another copy of this module finds it too.
+ */
+const PER_FILE_POSTCSS_CONFIG = Symbol.for("vinext.perFilePostcssConfig");
+
+/**
+ * The `PerFilePostcssConfig` whose plugin is in a resolved `css.postcss`, if
+ * any. Vite may run a config hook on one plugin instance and `configResolved`
+ * on another (a shared-plugins build), so the resolved config is what tells
+ * which per-stylesheet config it holds.
+ */
+export function findPerFilePostcssConfig(postcss: unknown): PerFilePostcssConfig | undefined {
+  const plugins = isUnknownRecord(postcss) ? postcss.plugins : undefined;
+  if (!Array.isArray(plugins)) return undefined;
+  for (const plugin of plugins) {
+    if (!isUnknownRecord(plugin)) continue;
+    const perFile = (plugin as { [PER_FILE_POSTCSS_CONFIG]?: PerFilePostcssConfig })[
+      PER_FILE_POSTCSS_CONFIG
+    ];
+    if (perFile) return perFile;
+  }
+  return undefined;
+}
+
 /**
  * Pick each stylesheet's PostCSS config the way Turbopack does. Returns one
  * `css.postcss` config for Vite, or `undefined` to leave PostCSS config
@@ -744,14 +777,7 @@ export function resolvePerFilePostcssConfig(
   projectRoot: string,
   localFirst: boolean,
   transpiledPackages: readonly string[],
-):
-  | {
-      config: { plugins: unknown[] };
-      close: () => Promise<void>;
-      deactivate: () => void;
-      isUnchanged: (value: unknown) => boolean;
-    }
-  | undefined {
+): PerFilePostcssConfig | undefined {
   const stopDir = toSlash(searchForWorkspaceRoot(projectRoot));
   // Search as widely as Vite does, so a config Vite would load is never dropped.
   const projectConfig = findPostcssConfig(projectRoot, stopDir, { packageJsonInParents: true });
@@ -876,7 +902,7 @@ export function resolvePerFilePostcssConfig(
   };
   const plugins = [plugin];
   const config = { plugins };
-  return {
+  const perFile: PerFilePostcssConfig = {
     config,
     close,
     deactivate: () => {
@@ -889,4 +915,6 @@ export function resolvePerFilePostcssConfig(
       plugins.length === 1 &&
       plugins[0] === plugin,
   };
+  Object.defineProperty(plugin, PER_FILE_POSTCSS_CONFIG, { value: perFile });
+  return perFile;
 }

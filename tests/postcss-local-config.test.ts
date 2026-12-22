@@ -852,6 +852,46 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     expect(counter.__dir1PostcssConfigLoads).toBe(1);
   }, 120_000);
 
+  it("drops the configs after each build when the builder shares plugins", async () => {
+    // With `builder.sharedPlugins` (and no `sharedConfigBuild`), Vite runs
+    // each environment's config hooks on plugin instances of its own, then
+    // replaces them with the top-level ones before configResolved. The
+    // configs each environment loaded are still dropped once no environment
+    // is building, so the next build on the same builder reads an edited
+    // config from its file.
+    const configPath = path.join(dir, "styles/dir1/postcss.config.js");
+    const source = await fs.readFile(configPath, "utf8");
+    const pluginCall = /require\("\.\.\/postcss-plugin\.js"\)\(\{ color: "\w+" \}\)/;
+    expect(source).toMatch(pluginCall);
+    await fs.writeFile(
+      configPath,
+      source.replace(pluginCall, 'require("../postcss-plugin.js")({ color: "maroon" })'),
+    );
+    const { builder, outDir } = await createAppFixtureBuilder(dir, undefined, {
+      sharedPlugins: true,
+    });
+    outDirs.push(outDir);
+    const counter = globalThis as { __dir1PostcssConfigLoads?: number };
+    counter.__dir1PostcssConfigLoads = 0;
+    await builder.buildApp();
+    expect(await readBuiltCss(outDir)).toMatch(/color\s*:\s*(maroon|#800000)/);
+    const sharedBuildLoads = counter.__dir1PostcssConfigLoads;
+    expect(sharedBuildLoads).toBeGreaterThan(1);
+
+    await fs.writeFile(
+      configPath,
+      source.replace(pluginCall, 'require("../postcss-plugin.js")({ color: "indigo" })'),
+    );
+    counter.__dir1PostcssConfigLoads = 0;
+    // The output directory is outside the root, so Vite doesn't empty it.
+    await fs.rm(path.join(outDir, "client/_next/static/css"), { recursive: true });
+    await builder.buildApp();
+    const rebuilt = await readBuiltCss(outDir);
+    expect(rebuilt).toMatch(/color\s*:\s*(indigo|#4b0082)/);
+    expect(rebuilt).not.toMatch(/color\s*:\s*(maroon|#800000)/);
+    expect(counter.__dir1PostcssConfigLoads).toBe(sharedBuildLoads);
+  }, 180_000);
+
   it("loads an edited config again when an environment is built after a failed buildApp()", async () => {
     // Vite runs no hook when buildApp() rejects, and builder.build(environment)
     // runs no buildApp hook either.
