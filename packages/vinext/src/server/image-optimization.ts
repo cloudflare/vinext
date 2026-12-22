@@ -1199,7 +1199,8 @@ async function optimizeImageRequest(
   // URL before fetchInternalImage follows redirects, a build asset is served
   // immutably only when it was requested itself: a URL that redirects to one
   // can change where it points.
-  const isBuildAsset = !fetched.redirected && isImageBuildAsset(fetchedSource);
+  const reachedBuildAsset = isImageBuildAsset(fetchedSource);
+  const isBuildAsset = !fetched.redirected && reachedBuildAsset;
   const source = await withSniffedImageContentType(fetchedSource);
   if (!source.ok || !source.body) return rejectedImageSourceResponse(source);
 
@@ -1219,7 +1220,10 @@ async function optimizeImageRequest(
   const sourceMediaType = imageMediaType(sourceContentType);
   const sourceCacheControl = sourceImageCacheControl(
     isBuildAsset,
-    source.headers.get("Cache-Control"),
+    // A build asset a redirect reaches is revalidated after the max-age of the
+    // immutable Cache-Control Next.js' static server sends it with, whatever
+    // the host's asset layer sends (Workers Static Assets: max-age=0).
+    reachedBuildAsset ? IMAGE_CACHE_CONTROL : source.headers.get("Cache-Control"),
     imageConfig,
   );
   if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
@@ -1278,11 +1282,12 @@ async function optimizeImageRequest(
         quality,
       });
       const headers = new Headers(transformed.headers);
-      // Like Next.js, a route's transformed source is revalidated after the
-      // larger of images.minimumCacheTTL and the route's max-age.
+      // Like Next.js, a route's transformed source, or one a redirect reached,
+      // is revalidated after the larger of images.minimumCacheTTL and the
+      // source's max-age.
       setImageResponseHeaders(
         headers,
-        state.routeSource ? sourceCacheControl : IMAGE_CACHE_CONTROL,
+        state.routeSource || fetched.redirected ? sourceCacheControl : IMAGE_CACHE_CONTROL,
         imageConfig,
       );
 

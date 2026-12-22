@@ -250,6 +250,64 @@ describe("fetchWorkerImageSource", () => {
 });
 
 describe("Worker image source Cache-Control", () => {
+  // Next.js reads `isStatic`, which makes the image immutable, from the
+  // requested URL in validateParams, before fetchInternalImage follows a
+  // redirect (packages/next/src/server/image-optimizer.ts). A URL that
+  // redirects to a build asset is revalidated after the max-age of the
+  // immutable Cache-Control Next.js' static server sends the asset with.
+  it.each([
+    ["without an optimizer", undefined],
+    [
+      "with an optimizer",
+      async () => new Response("optimized", { headers: { "Content-Type": "image/webp" } }),
+    ],
+  ] as const)(
+    "keeps a build asset a redirect reaches out of the immutable policy %s",
+    async (_label, transformImage) => {
+      const asset = "/_next/static/media/a.png";
+      const { options } = sourceOptions({
+        // Workers Static Assets sends this with every file.
+        assets: {
+          fetch: vi.fn(
+            async () =>
+              new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+                headers: {
+                  "Cache-Control": "public, max-age=0, must-revalidate",
+                  "Content-Type": "image/png",
+                },
+              }),
+          ),
+        },
+        fetchPipelineSource: async () =>
+          new Response(null, { status: 307, headers: { Location: asset } }),
+      });
+      const optimize = (source: string) =>
+        handleImageOptimization(
+          new Request(
+            `https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`,
+            { headers: { Accept: "image/webp" } },
+          ),
+          {
+            fetchAsset: (path, request) => fetchWorkerImageSource(path, request, options),
+            transformImage,
+          },
+          [64],
+        );
+
+      const direct = await optimize(asset);
+      expect(direct.status).toBe(200);
+      expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+      await direct.arrayBuffer();
+
+      const redirected = await optimize("/avatar");
+      expect(redirected.status).toBe(200);
+      expect(redirected.headers.get("cache-control")).toBe(
+        "public, max-age=31536000, must-revalidate",
+      );
+      await redirected.arrayBuffer();
+    },
+  );
+
   // Next.js serves only its `_next/static` output immutably (`isStatic` in
   // packages/next/src/server/image-optimizer.ts); a public file keeps the
   // larger of minimumCacheTTL and the max-age a direct request receives.
