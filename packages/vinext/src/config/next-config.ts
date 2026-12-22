@@ -21,6 +21,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
+import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
@@ -1205,6 +1206,8 @@ function hasConfigProperty(config: NextConfig, propertyPath: string): boolean {
 }
 
 const emittedConfigWarnings = new Set<string>();
+/** Schema warnings already printed, by config file, phase and message. */
+const emittedSchemaWarnings = new Set<string>();
 
 function warnConfigOnce(message: string): void {
   if (emittedConfigWarnings.has(message)) return;
@@ -1352,14 +1355,32 @@ async function loadConfigViaRequire(
  * so common CJS plugin wrappers (nextra, @next/mdx, etc.) still work, including
  * `next.config.js` files written in CJS syntax inside a `"type": "module"`
  * package (the common shape after `vinext init`).
+ *
+ * Like Next.js, warns about keys its config schema doesn't know, unless
+ * `silent` is set (for loads that only probe the config).
  */
 export async function loadNextConfig(
   root: string,
   phase: string = DEFAULT_PHASE,
+  options: { silent?: boolean } = {},
 ): Promise<NextConfig | null> {
-  return withConfigRoot(root, () =>
+  const config = await withConfigRoot(root, () =>
     withNextPackageIdentity(() => loadNextConfigWithPackageIdentity(root, phase)),
   );
+  // Like Next.js's loadConfig, validate the loaded config file unless silent.
+  // The build loads it more than once (plugin config hook, prerender), so the
+  // warning prints once per config file and phase, as Next.js's config cache
+  // (keyed by directory and phase) makes it.
+  const configPath = config && !options.silent ? findNextConfigPath(root) : null;
+  if (configPath) {
+    const warning = formatUnrecognizedNextConfigKeysWarning(config, path.basename(configPath));
+    const key = `${configPath}\0${phase}\0${warning}`;
+    if (warning && !emittedSchemaWarnings.has(key)) {
+      emittedSchemaWarnings.add(key);
+      console.warn(warning);
+    }
+  }
+  return config;
 }
 
 async function loadNextConfigWithPackageIdentity(
