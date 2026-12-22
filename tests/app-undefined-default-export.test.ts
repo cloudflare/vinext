@@ -86,6 +86,16 @@ describe("App Router segment file without a default export (dev)", () => {
     60_000,
   );
 
+  // Dev isn't prerendering, so a force-dynamic segment is checked too.
+  it("errors for a force-dynamic segment's layout in dev", async () => {
+    const res = await fetch(`${baseUrl}/force-dynamic/1`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 300)).toBe(500);
+    expect(body.replace(/&quot;|&#34;|\\"/g, '"')).toContain(
+      'The default export is not a React Component in "/force-dynamic/[id]/layout"',
+    );
+  });
+
   // Next.js checks only the segments a render reaches, and an empty prefetch
   // renders none of them.
   it("leaves an empty prefetch of a page under an invalid layout alone", async () => {
@@ -225,6 +235,14 @@ describe("App Router segment file without a default export (prerender)", () => {
 
   it("still prerenders the valid root page", () => {
     expect(routes.find((route) => route.route === "/")).toMatchObject({ status: "rendered" });
+  });
+
+  // Next.js's createComponentTree bails out of a force-dynamic segment while
+  // prerendering, before it checks that segment's component and the ones below.
+  it("leaves a force-dynamic segment's files to runtime", () => {
+    const route = routes.find((result) => result.route === "/force-dynamic/:id");
+    expect(route).toMatchObject({ status: "skipped", reason: "dynamic" });
+    expect(loggedErrors.join("\n")).not.toContain("/force-dynamic/[id]/layout");
   });
 
   it("writes the valid 404 page under a config header named like the render error marker", () => {

@@ -160,11 +160,17 @@ const CONVENTION_ORDER: Readonly<Record<SegmentConvention, number>> = {
  * so the files are checked from the root down, a segment's in the order above.
  * Next.js renders sibling parallel routes concurrently, so between files of
  * different branches at the same depth either can be reported.
+ *
+ * While prerendering, Next.js bails out of a segment whose layout (or page)
+ * exports `dynamic = "force-dynamic"` before it checks that segment's files,
+ * so neither they nor the files below it are checked: the route renders at
+ * runtime instead (createComponentTreeInternal).
  */
 export function assertAppPageSegmentDefaultExports(
   pagePath: string,
   files: readonly AppPageSegmentFile[],
 ): void {
+  const isPrerendering = process.env.VINEXT_PRERENDER === "1";
   const ordered = [...files].sort(
     (left, right) =>
       left.depth - right.depth ||
@@ -172,6 +178,13 @@ export function assertAppPageSegmentDefaultExports(
   );
   const checked = new Set<object>();
   for (const { module, convention } of ordered) {
+    if (
+      isPrerendering &&
+      (convention === "layout" || convention === "page") &&
+      module?.dynamic === "force-dynamic"
+    ) {
+      return;
+    }
     if (!module || checked.has(module)) continue;
     checked.add(module);
     if (!hasValidDefaultExport(module)) {

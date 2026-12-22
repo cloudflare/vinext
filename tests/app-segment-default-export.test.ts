@@ -4,7 +4,7 @@
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
  */
 import React from "react";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   assertAppPageSegmentDefaultExports,
   collectAppPageSegmentFiles,
@@ -149,6 +149,28 @@ describe("assertAppPageSegmentDefaultExports", () => {
     expect(assertThrows(files.slice(0, 4))).toContain('"/blog/loading"');
     expect(assertThrows(files.slice(0, 3))).toContain('"/blog/not-found"');
     expect(assertThrows(files.slice(0, 2))).toContain('"/blog/forbidden"');
+  });
+
+  // While prerendering, createComponentTreeInternal bails out of a
+  // force-dynamic segment before it checks that segment's files, so the files
+  // below it aren't checked either. The segments above it are. Dev checks all.
+  it("stops at a force-dynamic segment while prerendering", () => {
+    const forceDynamicLayout = { dynamic: "force-dynamic" };
+    const files: Files = [
+      { module: forceDynamicLayout, convention: "layout", depth: 1 },
+      { module: {}, convention: "error", depth: 1 },
+      { module: {}, convention: "page", depth: 2 },
+    ];
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(assertThrows(files)).toBeNull();
+      expect(assertThrows([{ module: {}, convention: "error", depth: 0 }, ...files])).toContain(
+        '"/blog/error"',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(assertThrows(files)).toContain('"/blog/layout"');
   });
 });
 
