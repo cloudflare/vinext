@@ -337,9 +337,10 @@ async function waitForCondition(
 }
 
 // Building a fixture takes about 30 s on CI and close to a minute on a slower
-// machine, so a test that needs its own build makes it with useFixtureBuild,
-// in a hook with this timeout. The test's own timeout covers only its server
-// and its requests.
+// machine, so every hook that builds one gets this timeout: the shared
+// app-basic build, and each test that needs its own build, which makes it with
+// useFixtureBuild. The test's own timeout covers only its server and its
+// requests.
 const FIXTURE_BUILD_TIMEOUT_MS = 180_000;
 
 type CopiedFixture = { root: string; remove: () => void };
@@ -615,7 +616,7 @@ describe("App Router Production server (startProdServer)", () => {
       }
       throw error;
     }
-  }, 60000);
+  }, FIXTURE_BUILD_TIMEOUT_MS);
 
   afterAll(async () => {
     server?.close();
@@ -3913,13 +3914,23 @@ describe("App Router Production server (startProdServer)", () => {
   // Ported from Next.js:
   // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   // Production ids are `<12-hex reference key>#<export>`: a malformed id is a
-  // 400, a well-formed id that isn't in this build is a 409.
+  // 400, a well-formed id that isn't in this build is a 409. Any 42-character
+  // id (Next.js' own format, `'0'.repeat(42)` in those tests) is well-formed
+  // too, as a client still running the app's earlier Next.js build sends one.
   it.each([
     { idType: "malformed", actionId: "123", status: 400, body: "Invalid Server Action request." },
     {
       idType: "well-formed but unavailable",
       actionId: "0123456789ab#missingAction",
+      status: 409,
+      body: "Server Action unavailable.",
+    },
+    {
+      idType: "Next.js-format but unavailable",
+      actionId: "0".repeat(42),
       status: 409,
       body: "Server Action unavailable.",
     },

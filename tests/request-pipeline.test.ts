@@ -34,6 +34,7 @@ import {
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
   VINEXT_MW_CTX_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -467,6 +468,36 @@ describe("applyConfigHeadersToResponse", () => {
     });
 
     expect(headers.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+    expect(headers.get("x-added")).toBe("config");
+  });
+
+  it("drops vinext's prerender markers from a config rule", () => {
+    // The build reads these to seed a page under a resumed route's own key or
+    // leave it to runtime: only the handler sets them.
+    const headers = new Headers();
+
+    applyConfigHeadersToResponse(headers, {
+      configHeaders: [
+        {
+          source: "/about",
+          headers: [
+            { key: VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, value: "/:slug" },
+            { key: VINEXT_PRERENDER_REWRITTEN_HEADER, value: "1" },
+            { key: "x-added", value: "config" },
+          ],
+        },
+      ],
+      pathname: "/about",
+      requestContext: {
+        headers: new Headers(),
+        cookies: {},
+        query: new URLSearchParams(),
+        host: "example.com",
+      },
+    });
+
+    expect(headers.has(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER)).toBe(false);
+    expect(headers.has(VINEXT_PRERENDER_REWRITTEN_HEADER)).toBe(false);
     expect(headers.get("x-added")).toBe("config");
   });
 
@@ -1475,6 +1506,7 @@ describe("filterInternalHeaders", () => {
       [VINEXT_EXPECTED_WORKER_VERSION_HEADER]: "expected-version",
       [VINEXT_MW_CTX_HEADER]: "{}",
       [VINEXT_PRERENDER_CACHE_LIFE_HEADER]: "forged",
+      [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/forged/[slug]",
       [VINEXT_PRERENDER_REWRITTEN_HEADER]: "0",
       [VINEXT_PRERENDER_ROUTE_PARAMS_HEADER]: "forged",
       [VINEXT_PRERENDER_SPECULATIVE_HEADER]: "forged",
@@ -1499,6 +1531,7 @@ describe("filterInternalHeaders", () => {
       VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
       VINEXT_PRERENDER_SPECULATIVE_HEADER,
       VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+      VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
       VINEXT_PRERENDER_REWRITTEN_HEADER,
       VINEXT_REVALIDATE_HOST_HEADER,
       VINEXT_REVALIDATED_CACHE_TAG_HEADER,
@@ -1515,6 +1548,7 @@ describe("filterInternalHeaders", () => {
     expect(result.has(VINEXT_EXPECTED_WORKER_VERSION_HEADER)).toBe(false);
     expect(result.has(VINEXT_MW_CTX_HEADER)).toBe(false);
     expect(result.has(VINEXT_PRERENDER_SPECULATIVE_HEADER)).toBe(false);
+    expect(result.has(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER)).toBe(false);
     expect(result.has(VINEXT_PRERENDER_REWRITTEN_HEADER)).toBe(false);
     expect(result.has(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toBe(false);
     expect(result.has(VINEXT_REVALIDATE_HOST_HEADER)).toBe(false);

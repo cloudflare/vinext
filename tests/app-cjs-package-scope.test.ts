@@ -536,7 +536,8 @@ describe('A root package.json with "type": "commonjs"', () => {
     });
 
     it("prerenders from the host-owned index.mjs Worker entry", () => {
-      expect(fs.existsSync(path.join(build!.fixtureDir, "dist", "ssr", "index.mjs"))).toBe(true);
+      // vinext builds a Pages Worker pinned to `ssr` to dist/server, like the App Router's `rsc`.
+      expect(fs.existsSync(path.join(build!.fixtureDir, "dist", "server", "index.mjs"))).toBe(true);
       expect(build!.routes.find((route) => route.route === "/")).toMatchObject({
         status: "rendered",
       });
