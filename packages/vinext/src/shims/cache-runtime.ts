@@ -52,7 +52,11 @@ import {
 } from "./fetch-cache.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
-import { getCacheScopeRoute, recordInvalidDynamicUsageError } from "./internal/headers-state.js";
+import {
+  getCacheScopeRoute,
+  recordInvalidDynamicUsageError,
+  runInUncachedUseCacheExport,
+} from "./internal/headers-state.js";
 import {
   createNestedCacheShortExpireError,
   createNestedCacheZeroRevalidateError,
@@ -976,6 +980,22 @@ function leadCacheFill(key: string): CacheFillLeader {
       fills.set(aliasKey, shared);
     },
   };
+}
+
+/**
+ * Wrap the default export of a file-level "use cache" layout or template,
+ * which vinext renders uncached, so `cacheLife()`/`cacheTag()` called while it
+ * renders keep the behaviour they had before they threw outside a cache scope.
+ * Called by the Vite transform.
+ */
+export function markUncachedUseCacheExport<T>(value: T): T {
+  if (typeof value !== "function") return value;
+  const fn = value as (...args: unknown[]) => unknown;
+  const wrapped = function (this: unknown, ...args: unknown[]) {
+    return runInUncachedUseCacheExport(() => fn.apply(this, args));
+  };
+  Object.defineProperty(wrapped, "name", { value: fn.name, configurable: true });
+  return wrapped as T;
 }
 
 /**

@@ -59,7 +59,10 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
-import { _isOnDemandRevalidate } from "../packages/vinext/src/shims/cache-request-state.js";
+import {
+  _isOnDemandRevalidate,
+  _setRequestScopedCacheLife,
+} from "../packages/vinext/src/shims/cache-request-state.js";
 import {
   consumeDynamicUsage,
   consumeRenderRequestApiUsage,
@@ -98,7 +101,7 @@ import {
 } from "../packages/vinext/src/shims/navigation.js";
 import { notFound } from "../packages/vinext/src/shims/navigation-errors.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "../packages/vinext/src/server/app-rsc-route-matching.js";
-import { cacheLife } from "../packages/vinext/src/shims/cache.js";
+import { cacheLifeProfiles } from "../packages/vinext/src/shims/cache.js";
 import {
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
@@ -10201,7 +10204,9 @@ describe("query-free App page ISR entries", () => {
       ],
     ] as const;
 
-    // Page code runs while Flight renders, so this stand-in calls cacheLife()
+    // Page code runs while Flight renders, so this stand-in hands the request
+    // the life of a page's completed `"use cache"` scope with
+    // `cacheLife({ revalidate: 60 })` (propagateCacheLife in cache-runtime.ts)
     // after the RSC stream's first chunk, once dispatch has returned the
     // response's headers, in the render's request context.
     function createDeferredCacheLifeRender() {
@@ -10218,7 +10223,7 @@ describe("query-free App page ISR entries", () => {
             const json = JSON.stringify(await serializeFlightValue(payload, new WeakSet()));
             controller.enqueue(new TextEncoder().encode(json));
             await headersSent;
-            cacheLife({ revalidate: 60 });
+            _setRequestScopedCacheLife({ ...cacheLifeProfiles.default, revalidate: 60 });
             events.push("cacheLife");
             controller.close();
           },

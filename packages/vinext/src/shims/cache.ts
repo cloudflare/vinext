@@ -25,8 +25,16 @@ import {
   markDynamicUsage as _markDynamic,
 } from "./headers.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
-import { getCacheScopeRoute } from "./internal/headers-state.js";
 import {
+  getCacheScopeRoute,
+  isAppPageRenderPhase,
+  isInsideUncachedUseCacheExport,
+  isInsideUseCacheFunction,
+} from "./internal/headers-state.js";
+import {
+  createCacheLifeOutsideUseCacheError,
+  createCacheTagOutsideUseCacheError,
+  createRevalidateDuringRenderError,
   createRevalidateInBuildTimeGeneratorError,
   createRevalidateInCachedFunctionError,
 } from "./internal/cache-scope-messages.js";
@@ -111,19 +119,29 @@ function isInsideCachedFunction(): boolean {
   );
 }
 
-// Next.js rejects revalidation inside `generateStaticParams`, and from a
-// cached function the generator calls with the cached function's error.
+// Next.js rejects revalidation inside a cached function, inside
+// `generateStaticParams` and while a page renders, checking the innermost
+// work unit first: a cached function the generator calls gets the cached
+// function's error. Server Actions, Route Handlers, middleware and `after()`
+// callbacks may revalidate.
 // Ported from Next.js: revalidate() in
 // packages/next/src/server/web/spec-extension/revalidate.ts
-function throwIfGeneratingStaticParams(expression: string): void {
+function throwIfRevalidationNotAllowed(expression: string): void {
+  if (isInsideCachedFunction()) {
+    throw createRevalidateInCachedFunctionError(getCacheScopeRoute(), expression);
+  }
   if (!isInsideUnifiedScope()) return;
   const state = getRequestContext();
-  if (state.headersContext?.staticParamsRoute === undefined) return;
-  const route = getCacheScopeRoute(state);
-  if (isInsideCachedFunction()) {
-    throw createRevalidateInCachedFunctionError(route, expression);
+  if (state.headersContext?.staticParamsRoute !== undefined) {
+    throw createRevalidateInBuildTimeGeneratorError(
+      getCacheScopeRoute(state),
+      expression,
+      "generateStaticParams",
+    );
   }
-  throw createRevalidateInBuildTimeGeneratorError(route, expression, "generateStaticParams");
+  if (isAppPageRenderPhase()) {
+    throw createRevalidateDuringRenderError(getCacheScopeRoute(state), expression);
+  }
 }
 
 /**
@@ -140,7 +158,7 @@ function throwIfGeneratingStaticParams(expression: string): void {
  * @param profile - cacheLife profile name (e.g. 'max', 'hours') or inline { expire: number }
  */
 export function revalidateTag(tag: string, profile?: string | { expire?: number }): undefined {
-  throwIfGeneratingStaticParams(`revalidateTag(${JSON.stringify(tag)})`);
+  throwIfRevalidationNotAllowed(`revalidateTag(${JSON.stringify(tag)})`);
   if (isStagedCacheabilityProbeActive()) {
     _markDynamic();
     return undefined;
@@ -215,7 +233,7 @@ async function invalidateDataCacheTag(
  * layout/page hierarchy tags, so only no-type invalidation applies there.
  */
 export function revalidatePath(path: string, type?: "page" | "layout"): undefined {
-  throwIfGeneratingStaticParams(`revalidatePath(${JSON.stringify(path)})`);
+  throwIfRevalidationNotAllowed(`revalidatePath(${JSON.stringify(path)})`);
   if (isStagedCacheabilityProbeActive()) {
     _markDynamic();
     return undefined;
@@ -398,9 +416,17 @@ let _unstableIoWarned = false;
  * explicit: the others resolve from the default profile and any nested caches
  * (see `resolveCacheLife` in cache-runtime.ts).
  *
- * When called outside a "use cache" context, this is a validated no-op.
+ * Like Next.js, it throws outside a "use cache" or "use cache: private"
+ * function, also inside an unstable_cache() callback. A file-level
+ * "use cache" layout or template, which vinext renders uncached, keeps it as
+ * the request's life instead.
+ * Ported from Next.js: packages/next/src/server/use-cache/cache-life.ts
  */
 export function cacheLife(profile: string | CacheLifeConfig): void {
+  const ctx = isInsideUseCacheFunction() ? getRegisteredCacheContext() : null;
+  if (!ctx && !isInsideUncachedUseCacheExport()) {
+    throw createCacheLifeOutsideUseCacheError(getCacheScopeRoute());
+  }
   let resolvedConfig: CacheLifeConfig;
 
   if (typeof profile === "string") {
@@ -439,26 +465,21 @@ export function cacheLife(profile: string | CacheLifeConfig): void {
     return;
   }
 
-  // If we're inside a "use cache" context, push the config. The cache scope
-  // propagates its resolved life to its parent scope or the request once it
-  // finishes, like Next.js's `explicitRevalidate`/`explicitExpire`/`explicitStale`.
-  try {
-    const ctx = getRegisteredCacheContext();
-    if (ctx) {
-      ctx.lifeConfigs.push(resolvedConfig);
-      // Per field, like Next.js's `hasExplicitRevalidate`/`hasExplicitExpire`:
-      // `cacheLife({ expire: 3600 })` leaves a nested zero `revalidate` in
-      // charge of the entry's revalidate, so it does not suppress that error.
-      if (resolvedConfig.revalidate !== undefined) ctx.hasExplicitRevalidate = true;
-      if (resolvedConfig.expire !== undefined) ctx.hasExplicitExpire = true;
-      return;
-    }
-  } catch {
-    // Fall through to request-scoped
+  // Push the config on the cache scope. It propagates its resolved life to its
+  // parent scope or the request once it finishes, like Next.js's
+  // `explicitRevalidate`/`explicitExpire`/`explicitStale`.
+  if (ctx) {
+    ctx.lifeConfigs.push(resolvedConfig);
+    // Per field, like Next.js's `hasExplicitRevalidate`/`hasExplicitExpire`:
+    // `cacheLife({ expire: 3600 })` leaves a nested zero `revalidate` in
+    // charge of the entry's revalidate, so it does not suppress that error.
+    if (resolvedConfig.revalidate !== undefined) ctx.hasExplicitRevalidate = true;
+    if (resolvedConfig.expire !== undefined) ctx.hasExplicitExpire = true;
+    return;
   }
 
-  // Outside a "use cache" context (e.g., page component with file-level "use cache"):
-  // store as request-scoped so the server can read it after rendering.
+  // An uncached file-level "use cache" layout or template: store it as
+  // request-scoped so the server can read it after rendering.
   _setRequestScopedCacheLife(
     typeof profile === "string" ? resolvedConfig : { ...cacheLifeProfiles.default, ...profile },
   );
@@ -473,17 +494,20 @@ export function cacheLife(profile: string | CacheLifeConfig): void {
  * When called inside a "use cache" function, tags are attached to the cached
  * entry. They can later be invalidated via revalidateTag().
  *
- * When called outside a "use cache" context, this is a no-op.
+ * Like Next.js, it throws outside a "use cache" or "use cache: private"
+ * function, also inside an unstable_cache() callback. In a file-level
+ * "use cache" layout or template, which vinext renders uncached, it does
+ * nothing.
+ * Ported from Next.js: packages/next/src/server/use-cache/cache-tag.ts
  */
 export function cacheTag(...tags: string[]): void {
-  try {
-    const ctx = getRegisteredCacheContext();
-    if (ctx) {
-      ctx.tags.push(...encodeCacheTags(tags));
-    }
-  } catch {
-    // Not in a cache context — no-op
+  const ctx = isInsideUseCacheFunction() ? getRegisteredCacheContext() : null;
+  if (ctx) {
+    ctx.tags.push(...encodeCacheTags(tags));
+    return;
   }
+  if (isInsideUncachedUseCacheExport()) return;
+  throw createCacheTagOutsideUseCacheError(getCacheScopeRoute());
 }
 
 /**

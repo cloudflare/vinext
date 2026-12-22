@@ -9,6 +9,7 @@ import {
   setRequestRoutePattern,
   type HeadersAccessPhase,
 } from "vinext/shims/headers";
+import { runInAppPageRender } from "vinext/shims/internal/headers-state";
 import {
   type FetchCacheMode,
   setCurrentFetchCacheMode,
@@ -1704,7 +1705,31 @@ async function resolveActionRerender<
   return { interceptConfig, target };
 }
 
+/**
+ * Handle a Server Action's RSC request. Like Next.js's request store for it,
+ * the request is in its render phase outside the action itself, so the
+ * re-render rejects revalidateTag()/revalidatePath() while the action may call
+ * them (action-handler.ts).
+ */
 export async function handleServerActionRscRequest<
+  TElement,
+  TRoute extends AppServerActionRoute,
+  TInterceptOpts,
+  TTemporaryReferences,
+  TPage = unknown,
+>(
+  options: HandleServerActionRscRequestOptions<
+    TElement,
+    TRoute,
+    TInterceptOpts,
+    TTemporaryReferences,
+    TPage
+  >,
+): Promise<Response | null> {
+  return runInAppPageRender(() => handleServerActionRscRequestInPage(options));
+}
+
+async function handleServerActionRscRequestInPage<
   TElement,
   TRoute extends AppServerActionRoute,
   TInterceptOpts,

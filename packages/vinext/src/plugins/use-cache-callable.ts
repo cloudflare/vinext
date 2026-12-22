@@ -190,8 +190,16 @@ function shouldTransformModuleExport(name: string, id: string, meta: ModuleExpor
   ) {
     return false;
   }
-  if (/\/(layout|template)\.(?:m?[jt]s|[jt]sx)$/.test(id) && name === "default") return false;
+  if (isUncachedUseCacheExport(name, id)) return false;
   return true;
+}
+
+/**
+ * The default export of a file-level "use cache" layout or template, which
+ * vinext renders uncached.
+ */
+function isUncachedUseCacheExport(name: string, id: string): boolean {
+  return /\/(layout|template)\.(?:m?[jt]s|[jt]sx)$/.test(id) && name === "default";
 }
 
 function validateModuleExport(transforms: RscTransforms, meta: ModuleExportMeta): void {
@@ -453,20 +461,21 @@ export async function createUseCacheCallablePlugin(
     const result = moduleDirective
       ? transforms.transformWrapExport(code, ast, {
           filter: (name, meta) => {
-            if (
-              hasFunctionDirective(meta, "use server") ||
-              !shouldTransformModuleExport(name, id, meta)
-            ) {
-              return false;
-            }
+            if (hasFunctionDirective(meta, "use server")) return false;
+            // Rendered uncached, but marked so its cacheLife()/cacheTag()
+            // calls don't throw as outside a cache scope.
+            if (isUncachedUseCacheExport(name, id)) return true;
+            if (!shouldTransformModuleExport(name, id, meta)) return false;
             validateModuleExport(transforms, meta);
             return true;
           },
           runtime: (value, name, meta) =>
-            runtime(value, name, matchUseCacheDirective(moduleDirective), {
-              ...meta,
-              valueNode: meta.valueNode ?? specifierValueNodes?.get(name),
-            }),
+            isUncachedUseCacheExport(name, id)
+              ? `$$cacheRuntime.markUncachedUseCacheExport(${value})`
+              : runtime(value, name, matchUseCacheDirective(moduleDirective), {
+                  ...meta,
+                  valueNode: meta.valueNode ?? specifierValueNodes?.get(name),
+                }),
         })
       : transforms.transformHoistInlineDirective(code, ast, {
           directive: USE_CACHE_DIRECTIVE_CANDIDATE,
@@ -492,10 +501,15 @@ export async function createUseCacheCallablePlugin(
       return;
     }
 
-    manager.serverReferences.replaceClaim(PLUGIN_NAME, id, {
-      ...reference,
-      exportNames: [...secureExports],
-    });
+    if (secureExports.size > 0) {
+      manager.serverReferences.replaceClaim(PLUGIN_NAME, id, {
+        ...reference,
+        exportNames: [...secureExports],
+      });
+    } else {
+      // Only an uncached layout or template default export was marked.
+      manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+    }
     const importPosition = ast.body.find((node) => !("directive" in node))?.start ?? code.length;
     result.output.prependLeft(
       importPosition,

@@ -7687,39 +7687,106 @@ describe("next/cache shim", () => {
     expect(cacheLifeProfiles.seconds).toEqual({ stale: 30, revalidate: 1, expire: 60 });
     expect(cacheLifeProfiles.max).toEqual({ stale: 300, revalidate: 2592000, expire: 31536000 });
 
-    // Should run without throwing with valid inputs
-    expect(() => cacheLife("default")).not.toThrow();
-    expect(() => cacheLife("hours")).not.toThrow();
-    expect(() => cacheLife({ stale: 60, revalidate: 300, expire: 3600 })).not.toThrow();
+    // Accepts valid inputs inside a "use cache" function.
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const cached = registerCachedFunction(async () => {
+      cacheLife("default");
+      cacheLife("hours");
+      cacheLife({ stale: 60, revalidate: 300, expire: 3600 });
+      return "ok";
+    }, "test:cache-life-valid-inputs");
+    await expect(cached()).resolves.toBe("ok");
+  });
+
+  // Ported from Next.js: packages/next/src/server/use-cache/cache-life.ts and
+  // cache-tag.ts, which throw for every work unit but `cache` and
+  // `private-cache`, with use-cache-messages.ts's errors.
+  it("cacheLife and cacheTag throw outside a cache scope, as Next.js does", async () => {
+    const { cacheLife, cacheTag, unstable_cache } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const cacheLifeError =
+      '`cacheLife()` can only be called inside a `"use cache"` or `"use cache: private"` function.\nLearn more: https://nextjs.org/docs/messages/cache-life-outside-use-cache';
+    const cacheTagError =
+      '`cacheTag()` can only be called inside a `"use cache"` or `"use cache: private"` function.\nLearn more: https://nextjs.org/docs/messages/cache-tag-outside-use-cache';
+    expect(() => cacheLife("hours")).toThrow(cacheLifeError);
+    expect(() => cacheLife({ revalidate: 60 })).toThrow(cacheLifeError);
+    // The scope check comes before the profile lookup.
+    expect(() => cacheLife("nonexistent-profile")).toThrow(cacheLifeError);
+    expect(() => cacheTag("tag1", "tag2")).toThrow(cacheTagError);
+
+    // An unstable_cache() callback is its own work unit, also inside "use cache".
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const inUnstableCache = unstable_cache(async () => {
+      const outcomes: string[] = [];
+      for (const run of [() => cacheLife("hours"), () => cacheTag("inner")]) {
+        try {
+          run();
+          outcomes.push("ok");
+        } catch (error) {
+          outcomes.push((error as Error).message);
+        }
+      }
+      return outcomes;
+    }, ["test-cache-life-tag-in-unstable-cache"]);
+    const viaUseCache = registerCachedFunction(
+      async () => inUnstableCache(),
+      "test:cache-life-tag-unstable-cache-in-use-cache",
+    );
+    await expect(viaUseCache()).resolves.toEqual([cacheLifeError, cacheTagError]);
   });
 
   it("cacheLife throws on unknown profile", async () => {
     const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
-    expect(() => cacheLife("nonexistent-profile")).toThrow(
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const cached = registerCachedFunction(async () => {
+      cacheLife("nonexistent-profile");
+      return "stored";
+    }, "test:cache-life-unknown-profile");
+    await expect(cached()).rejects.toThrow(
       'Unknown `cacheLife()` profile "nonexistent-profile" is not configured in next.config.js',
     );
   });
 
   it("cacheLife warns when expire < revalidate", async () => {
     const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
     const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    cacheLife({ revalidate: 3600, expire: 60 });
+    const cached = registerCachedFunction(async () => {
+      cacheLife({ revalidate: 3600, expire: 60 });
+      return "stored";
+    }, "test:cache-life-expire-below-revalidate");
+    await cached();
     expect(consoleWarn).toHaveBeenCalledWith(
       expect.stringContaining("expire must be >= revalidate"),
     );
     consoleWarn.mockRestore();
   });
 
-  it("cacheLife inline configs inherit default profile values for omitted fields", async () => {
+  // Vinext renders a file-level "use cache" layout or template uncached, so
+  // its cacheLife() keeps setting the request's life there and cacheTag() does
+  // nothing, instead of throwing as outside a cache scope.
+  it("cacheLife inline configs in an uncached use cache layout inherit default profile values", async () => {
     const {
       cacheLife,
+      cacheTag,
       _consumeRequestScopedCacheLife,
       _peekRequestScopedCacheLife,
       _runWithCacheState,
     } = await import("../packages/vinext/src/shims/cache.js");
+    const { markUncachedUseCacheExport } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
 
     await _runWithCacheState(async () => {
-      cacheLife({ expire: 60 });
+      const Layout = markUncachedUseCacheExport(async function Layout() {
+        cacheLife({ expire: 60 });
+        cacheTag("uncached-layout");
+      });
+      expect(Layout.name).toBe("Layout");
+      await Layout();
 
       expect(_peekRequestScopedCacheLife()).toEqual({
         stale: 300,
@@ -7735,13 +7802,6 @@ describe("next/cache shim", () => {
     });
   });
 
-  it("exports cacheTag as a no-op function", async () => {
-    const { cacheTag } = await import("../packages/vinext/src/shims/cache.js");
-    expect(typeof cacheTag).toBe("function");
-    // Should accept multiple tags without throwing
-    expect(() => cacheTag("tag1", "tag2", "tag3")).not.toThrow();
-  });
-
   // Ported from Next.js: test/e2e/app-dir/cache-components-errors/cache-components-unstable-deprecations.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components-errors/cache-components-unstable-deprecations.test.ts
   it("unstable_cacheLife is exported as a deprecation alias for cacheLife", async () => {
@@ -7749,12 +7809,16 @@ describe("next/cache shim", () => {
     expect(typeof mod.unstable_cacheLife).toBe("function");
 
     // Matches the cacheLife signature: accepts a profile name or an inline config.
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      expect(() => mod.unstable_cacheLife("hours")).not.toThrow();
-      expect(() =>
-        mod.unstable_cacheLife({ stale: 60, revalidate: 300, expire: 3600 }),
-      ).not.toThrow();
+      const cached = registerCachedFunction(async () => {
+        mod.unstable_cacheLife("hours");
+        mod.unstable_cacheLife({ stale: 60, revalidate: 300, expire: 3600 });
+        return "ok";
+      }, "test:unstable-cache-life-alias");
+      await expect(cached()).resolves.toBe("ok");
 
       // Next.js asserts CLI output contains "Error: `unstable_cacheLife` was recently stabilized".
       // That string comes from console.error(new Error(...)) — match the same surface here.
@@ -7773,11 +7837,17 @@ describe("next/cache shim", () => {
     const mod = await import("../packages/vinext/src/shims/cache.js");
     expect(typeof mod.unstable_cacheTag).toBe("function");
 
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      // Matches the cacheTag signature: variadic string tags. Outside a "use cache"
-      // scope this is a no-op (same as cacheTag).
-      expect(() => mod.unstable_cacheTag("tag1", "tag2", "tag3")).not.toThrow();
+      // Matches the cacheTag signature: variadic string tags, inside a "use cache"
+      // function like cacheTag.
+      const cached = registerCachedFunction(async () => {
+        mod.unstable_cacheTag("tag1", "tag2", "tag3");
+        return "ok";
+      }, "test:unstable-cache-tag-alias");
+      await expect(cached()).resolves.toBe("ok");
 
       const warned = error.mock.calls.some((args) => {
         const msg = args[0];

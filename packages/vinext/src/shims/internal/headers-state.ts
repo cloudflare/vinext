@@ -301,6 +301,56 @@ export function isInsideAnyCacheScope(): boolean {
   return _getUseCacheGuardContext() !== null || _isInsideUnstableCache();
 }
 
+/**
+ * Whether the innermost cache scope is a "use cache" or "use cache: private"
+ * function, like Next.js's `cache`/`private-cache` work unit. An
+ * unstable_cache() callback is its own work unit, also inside one.
+ */
+export function isInsideUseCacheFunction(): boolean {
+  const cacheCtx = _getUseCacheGuardContext();
+  return cacheCtx !== null && !_isInnermostUnstableCache(cacheCtx);
+}
+
+/**
+ * True while a file-level "use cache" layout or template renders. Vinext
+ * renders their default export uncached (use-cache-callable.ts), so, unlike in
+ * Next.js, `cacheLife()`/`cacheTag()` there run outside a cache scope: they
+ * keep their request-scoped life and no-op instead of throwing.
+ */
+const uncachedUseCacheExportAls = getOrCreateAls<boolean>("vinext.uncachedUseCacheExport.als");
+
+export function runInUncachedUseCacheExport<T>(fn: () => T): T {
+  return uncachedUseCacheExportAls.run(true, fn);
+}
+
+export function isInsideUncachedUseCacheExport(): boolean {
+  return uncachedUseCacheExportAls.getStore() === true;
+}
+
+/**
+ * True while an App Router page request renders, false inside its `after()`
+ * callbacks. Next.js's request store for a page or Server Action request is in
+ * its `render` phase outside the action itself, and moves to `after` for the
+ * callbacks (request-store.ts, after-context.ts). Middleware, Route Handlers
+ * and metadata routes run in an `action`-phase store, and the Pages Router in
+ * none, so they don't set it. `after()` (shims/server.ts) clears it for its
+ * callbacks through the same registry key.
+ */
+const appPageRenderAls = getOrCreateAls<boolean>("vinext.appPageRender.als");
+
+/** Run an App Router page request's dispatch in Next.js's render phase. */
+export function runInAppPageRender<T>(fn: () => T): T {
+  return appPageRenderAls.run(true, fn);
+}
+
+/**
+ * Whether code runs in Next.js's render phase of an App Router page request:
+ * inside its dispatch, outside a Server Action body and `after()` callbacks.
+ */
+export function isAppPageRenderPhase(): boolean {
+  return appPageRenderAls.getStore() === true && getHeadersShimState().phase === "render";
+}
+
 /** Name the App Router route the request renders in cache-scope errors. */
 export function setRequestRoutePattern(pattern: string | null): void {
   getHeadersShimState().routePattern = pattern;

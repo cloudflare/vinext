@@ -1,4 +1,4 @@
-import { unstable_cache } from "next/cache";
+import { cacheLife, cacheTag, revalidatePath, revalidateTag, unstable_cache } from "next/cache";
 import { cookies, draftMode, headers } from "next/headers";
 import { connection, type NextRequest } from "next/server";
 
@@ -45,6 +45,22 @@ const privateCacheInUnstableCache = unstable_cache(
   ["nextjs-compat-cache-scope-diagnostics-private"],
 );
 
+async function revalidateTagInUseCache() {
+  "use cache";
+  revalidateTag("nextjs-compat-cache-scope-diagnostics", "max");
+  return "revalidated";
+}
+
+const revalidatePathInUnstableCache = unstable_cache(async () => {
+  revalidatePath("/nextjs-compat");
+  return "revalidated";
+}, ["nextjs-compat-cache-scope-diagnostics-revalidate-path"]);
+
+const cacheLifeInUnstableCache = unstable_cache(async () => {
+  cacheLife("hours");
+  return "configured";
+}, ["nextjs-compat-cache-scope-diagnostics-cache-life"]);
+
 // Set by GET before the call: reading `request` through a module variable
 // keeps it out of the cached function's arguments, which can't hold it.
 let readRequest: () => unknown = () => undefined;
@@ -73,5 +89,10 @@ export async function GET(request: NextRequest) {
     draftModeEnableInUseCache: await message(draftModeEnableInUseCache),
     privateCacheInUnstableCache: await message(privateCacheInUnstableCache),
     requestUrlInPrivateCache: await message(requestUrlInPrivateCache),
+    revalidateTagInUseCache: await message(revalidateTagInUseCache),
+    revalidatePathInUnstableCache: await message(revalidatePathInUnstableCache),
+    // A Route Handler runs outside a cache scope.
+    cacheTagInRouteHandler: await message(async () => cacheTag("nextjs-compat")),
+    cacheLifeInUnstableCache: await message(cacheLifeInUnstableCache),
   });
 }

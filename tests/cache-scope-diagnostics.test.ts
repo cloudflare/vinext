@@ -16,6 +16,10 @@ const USE_CACHE_PRIVATE_API_DOCS =
   "https://nextjs.org/docs/app/api-reference/directives/use-cache-private";
 const USE_CACHE_PRIVATE_COMPOSITION =
   "https://nextjs.org/docs/messages/use-cache-private-composition";
+const REVALIDATE_IN_USE_CACHE = "https://nextjs.org/docs/messages/revalidate-in-use-cache";
+const CACHE_TAG_OUTSIDE_USE_CACHE = "https://nextjs.org/docs/messages/cache-tag-outside-use-cache";
+const CACHE_LIFE_OUTSIDE_USE_CACHE =
+  "https://nextjs.org/docs/messages/cache-life-outside-use-cache";
 
 describe("cache-scope diagnostics match Next.js", () => {
   let server: ViteDevServer;
@@ -49,7 +53,47 @@ describe("cache-scope diagnostics match Next.js", () => {
       // Next.js: trackDynamic() in packages/next/src/server/route-modules/app-route/module.ts
       // rejects request reads in a private cache too, with the "use cache" message.
       requestUrlInPrivateCache: `Route "${route}": \`request.url\` can't be read inside \`"use cache"\`. Read it outside the cached function and pass what you need as an argument.\nLearn more: ${NEXT_REQUEST_IN_USE_CACHE}`,
+      // Next.js: revalidate() in packages/next/src/server/web/spec-extension/revalidate.ts
+      revalidateTagInUseCache: `Route "${route}": \`revalidateTag("nextjs-compat-cache-scope-diagnostics")\` can't be called inside a cached function. Call it from a Server Action or Route Handler instead.\nLearn more: ${REVALIDATE_IN_USE_CACHE}`,
+      revalidatePathInUnstableCache: `Route "${route}": \`revalidatePath("/nextjs-compat")\` can't be called inside a cached function. Call it from a Server Action or Route Handler instead.\nLearn more: ${REVALIDATE_IN_USE_CACHE}`,
+      // Next.js: packages/next/src/server/use-cache/cache-tag.ts and cache-life.ts
+      cacheTagInRouteHandler: `Route "${route}": \`cacheTag()\` can only be called inside a \`"use cache"\` or \`"use cache: private"\` function.\nLearn more: ${CACHE_TAG_OUTSIDE_USE_CACHE}`,
+      cacheLifeInUnstableCache: `Route "${route}": \`cacheLife()\` can only be called inside a \`"use cache"\` or \`"use cache: private"\` function.\nLearn more: ${CACHE_LIFE_OUTSIDE_USE_CACHE}`,
     });
+  }, 60_000);
+
+  it("revalidation during a page render names the route, while after() may revalidate", async () => {
+    const route = "/nextjs-compat/revalidate-during-render";
+    const read = async () => {
+      const response = await fetch(`${baseUrl}${route}`);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      const text = (id: string) =>
+        new RegExp(`<p id="${id}">([^<]*)</p>`)
+          .exec(html)?.[1]
+          ?.replaceAll("&quot;", '"')
+          .replaceAll("&#x27;", "'")
+          .replaceAll("&#39;", "'");
+      return { tag: text("revalidate-tag"), path: text("revalidate-path"), after: text("after") };
+    };
+    const first = await read();
+    // Next.js: revalidate() in packages/next/src/server/web/spec-extension/revalidate.ts
+    expect(first.tag).toBe(
+      `Route "${route}": \`revalidateTag("nextjs-compat-revalidate-during-render")\` can't be called during render. Call it from a Server Action or Route Handler instead.\nLearn more: ${REVALIDATE_IN_USE_CACHE}`,
+    );
+    expect(first.path).toBe(
+      `Route "${route}": \`revalidatePath("/nextjs-compat/revalidate-during-render")\` can't be called during render. Call it from a Server Action or Route Handler instead.\nLearn more: ${REVALIDATE_IN_USE_CACHE}`,
+    );
+    // Next.js runs after() callbacks in the `after` phase (after-context.ts).
+    await expect.poll(async () => (await read()).after, { timeout: 15_000 }).toBe("allowed");
+  }, 60_000);
+
+  it("a file-level use cache layout may call cacheLife() and cacheTag()", async () => {
+    const response = await fetch(`${baseUrl}/nextjs-compat/use-cache-layout-cache-life`);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('<section id="use-cache-layout">');
+    expect(html).toContain("rendered inside a cached layout");
   }, 60_000);
 
   it("route handler request reads inside unstable_cache() name the route, the fix and the docs", async () => {

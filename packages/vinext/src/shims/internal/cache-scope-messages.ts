@@ -24,6 +24,11 @@ const USE_CACHE_PRIVATE_COMPOSITION =
 
 const REVALIDATE_IN_USE_CACHE = "https://nextjs.org/docs/messages/revalidate-in-use-cache";
 
+const CACHE_TAG_OUTSIDE_USE_CACHE = "https://nextjs.org/docs/messages/cache-tag-outside-use-cache";
+
+const CACHE_LIFE_OUTSIDE_USE_CACHE =
+  "https://nextjs.org/docs/messages/cache-life-outside-use-cache";
+
 const NESTED_USE_CACHE_NO_EXPLICIT_CACHELIFE =
   "https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife";
 
@@ -127,6 +132,15 @@ function createDraftModeMutationInUnstableCacheError(
   );
 }
 
+export function createRevalidateDuringRenderError(
+  route: string | undefined,
+  expression: string,
+): Error {
+  return new Error(
+    `${routePrefix(route)}\`${expression}\` can't be called during render. Call it from a Server Action or Route Handler instead.\nLearn more: ${REVALIDATE_IN_USE_CACHE}`,
+  );
+}
+
 export function createRevalidateInCachedFunctionError(
   route: string | undefined,
   expression: string,
@@ -147,6 +161,18 @@ export function createRevalidateInBuildTimeGeneratorError(
 }
 
 // Cache configuration and nesting
+
+export function createCacheTagOutsideUseCacheError(route: string | undefined): Error {
+  return new Error(
+    `${routePrefix(route)}\`cacheTag()\` can only be called inside a \`"use cache"\` or \`"use cache: private"\` function.\nLearn more: ${CACHE_TAG_OUTSIDE_USE_CACHE}`,
+  );
+}
+
+export function createCacheLifeOutsideUseCacheError(route: string | undefined): Error {
+  return new Error(
+    `${routePrefix(route)}\`cacheLife()\` can only be called inside a \`"use cache"\` or \`"use cache: private"\` function.\nLearn more: ${CACHE_LIFE_OUTSIDE_USE_CACHE}`,
+  );
+}
 
 export function createNestedCacheZeroRevalidateError(
   route: string | undefined,

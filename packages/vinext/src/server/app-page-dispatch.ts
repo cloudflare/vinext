@@ -25,6 +25,7 @@ import {
   setRequestRoutePattern,
 } from "vinext/shims/headers";
 import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
+import { runInAppPageRender } from "vinext/shims/internal/headers-state";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   closeAfterResponse,
@@ -774,8 +775,12 @@ function hasNoManifestAdmissionState(routePattern: string): boolean {
 export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
+  // Like Next.js's page request store, the page renders in its render phase,
+  // where revalidateTag()/revalidatePath() throw.
   const dispatch = () =>
-    runWithFetchDedupe(async () => dispatchAppPageInner(await withResolvedIntercept(options)));
+    runInAppPageRender(() =>
+      runWithFetchDedupe(async () => dispatchAppPageInner(await withResolvedIntercept(options))),
+    );
   let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
     response = await dispatch();

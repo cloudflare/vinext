@@ -78,12 +78,9 @@ import {
 import {
   _consumeRequestScopedCacheLife,
   _peekRequestScopedCacheLife,
+  _setRequestScopedCacheLife,
 } from "../packages/vinext/src/shims/cache-request-state.js";
-import {
-  cacheLife,
-  MemoryCacheHandler,
-  setCacheHandler,
-} from "../packages/vinext/src/shims/cache.js";
+import { MemoryCacheHandler, setCacheHandler } from "../packages/vinext/src/shims/cache.js";
 import {
   setCurrentFetchRevalidate,
   withFetchCache,
@@ -1310,7 +1307,10 @@ describe("app page render lifecycle", () => {
       const redirectError = { digest: "NEXT_REDIRECT;replace;/login;307;" };
       const renderLayout = () => {
         if (overrides.readsCookies) markDynamicUsage();
-        cacheLife({ stale: 45, revalidate: 60, expire: 300 });
+        // The life a completed "use cache" read hands the request
+        // (propagateCacheLife in cache-runtime.ts): cacheLife() itself throws
+        // outside a cache scope, as in Next.js.
+        _setRequestScopedCacheLife({ stale: 45, revalidate: 60, expire: 300 });
         gate.settle("layout:/", { error: redirectError });
       };
       // dispatchAppPage activates fetch dedupe, so the render's cacheLife

@@ -17,6 +17,10 @@ import {
 } from "./cache-flight-arguments.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
 
+// The transform marks a file-level "use cache" layout or template's default
+// export with it.
+export { markUncachedUseCacheExport } from "./cache-runtime.js";
+
 const CACHE_CAPTURE_TYPE = "use-cache-captures";
 type CacheCaptureEnvelope = {
   type: typeof CACHE_CAPTURE_TYPE;
