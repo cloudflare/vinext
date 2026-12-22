@@ -387,6 +387,94 @@ describe("createAppRscHandler", () => {
     }
   });
 
+  // An adapter's regeneration of a stored entry (the Response Store's
+  // regenerate callback) stores the render, so like Next.js's patch-fetch it
+  // waits for fresh data; any other response-stage render serves stale.
+  it.each([
+    { regeneratesStoredEntry: true, expected: "fresh-1" },
+    { regeneratesStoredEntry: undefined, expected: "stale-data" },
+  ])(
+    "reads a stale fetch entry as $expected in an App page response stage with regeneratesStoredEntry $regeneratesStoredEntry",
+    async ({ regeneratesStoredEntry, expected }) => {
+      let hits = 0;
+      const server = createServer((_request, response) => {
+        hits += 1;
+        response.end(`fresh-${hits}`);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+      const previousHandler = getDataCacheHandler();
+      let markWritten!: () => void;
+      const written = new Promise<void>((resolve) => {
+        markWritten = resolve;
+      });
+      setDataCacheHandler({
+        async get(_key, ctx) {
+          if (ctx?.kind !== "FETCH") return null;
+          return {
+            lastModified: Date.now() - 120_000,
+            cacheState: "stale",
+            value: {
+              kind: "FETCH",
+              data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+              revalidate: 60,
+            },
+          };
+        },
+        async set() {
+          markWritten();
+        },
+        async revalidateTag() {},
+      });
+
+      try {
+        const handler = createHandler({
+          async dispatchMatchedPage() {
+            const upstream = await fetch(url, { next: { revalidate: 60 } });
+            return new Response(await upstream.text());
+          },
+        });
+        const response = await handler.handleResponseStage(
+          new Request("https://example.test/docs/about"),
+          null,
+          {
+            kind: "app-page",
+            buildId: "build-id",
+            cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/about" },
+            bypassInterceptionContextCache: false,
+            cachePathname: "/about",
+            canUseCanonicalLoadingShell: false,
+            canonicalPathname: "/about",
+            cleanPathname: "/about",
+            draftModeCookie: null,
+            interceptionContext: null,
+            interceptionId: null,
+            isRscRequest: false,
+            matchKind: "resolved",
+            middlewareCookieOverlay: null,
+            mountedSlotsHeader: null,
+            params: {},
+            protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+            requestOrigin: "https://example.test",
+            renderMode: "navigation",
+            resolvedUrl: "/about",
+            routePattern: "/about",
+            routePathname: "/about",
+            scriptNonce: null,
+          },
+          { cache: "shared", regeneratesStoredEntry },
+        );
+
+        expect(await response.text()).toBe(expected);
+        await written;
+        expect(hits).toBe(1);
+      } finally {
+        setDataCacheHandler(previousHandler);
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  );
+
   // Ported from Next.js: test/e2e/invalid-static-asset-404-app
   // https://github.com/vercel/next.js/tree/canary/test/e2e/invalid-static-asset-404-app
   it.each(["", "/assets", "https://cdn.example.test/assets"])(
