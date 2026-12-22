@@ -1,4 +1,6 @@
+import { createReadStream, type ReadStream } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { serveNodeHostImageOptimization } from "../packages/vinext/src/server/image-source-host.js";
 import { createNodeImageSourceHost } from "../packages/vinext/src/server/node-request-mocks.js";
@@ -80,6 +82,41 @@ describe("createNodeImageSourceHost", () => {
     expect(writable.slice(0, 3)).toEqual([true, false, false]);
     const body = new Uint8Array(await response!.arrayBuffer());
     expect(body.byteLength).toBe(101);
+  });
+
+  // Vite's static middleware serves a file with fs.createReadStream(file)
+  // .pipe(res). Destroying a writable only unpipes its sources, which would
+  // leave the file open.
+  const FILE = path.join(import.meta.dirname, "fixtures/pages-basic/public/heart.png");
+
+  it("destroys a source piped into it once it passes maximumResponseBody", async () => {
+    let source: ReadStream | undefined;
+    const response = await fetchSource((_req, res) => {
+      res.writeHead(200);
+      source = createReadStream(FILE, { highWaterMark: 8 });
+      source.pipe(res);
+    }, 10);
+    expect(new Uint8Array(await response!.arrayBuffer()).byteLength).toBe(11);
+    expect(source!.destroyed).toBe(true);
+    if (!source!.closed) await new Promise((resolve) => source!.once("close", resolve));
+    expect(source!.closed).toBe(true);
+  });
+
+  it("destroys a source piped into it when the image request is aborted", async () => {
+    let source: ReadStream | undefined;
+    const host = createNodeImageSourceHost((_req, res) => {
+      res.writeHead(200);
+      source = createReadStream(FILE);
+      source.pipe(res);
+      // Held before it writes anything, as a slow source would be.
+      source.pause();
+    });
+    const controller = new AbortController();
+    const response = await host(imageRequest, "/source.png", "GET", controller.signal, 50_000_000);
+    expect(response?.status).toBe(200);
+    controller.abort();
+    expect(source!.destroyed).toBe(true);
+    await expect(response!.arrayBuffer()).rejects.toThrow();
   });
 
   it("answers 413 for a source past images.maximumResponseBody", async () => {

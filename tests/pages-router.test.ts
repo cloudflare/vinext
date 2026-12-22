@@ -4657,6 +4657,22 @@ describe("Pages Router dev server origin check", () => {
     expect(notModified).toEqual({ status: 304, etag });
   });
 
+  // Next.js drops middleware's Content-Encoding and Transfer-Encoding
+  // (ipcForbiddenHeaders) and Content-Length (resolve-routes.ts); the App
+  // Router's image endpoint omits the same representation headers.
+  it("keeps middleware's representation headers off a dev /_next/image response", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`, {
+      headers: { "x-mw-representation-headers": "1" },
+      redirect: "manual",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-mw-image")).toBe("1");
+    expect(res.headers.get("content-encoding")).toBeNull();
+    expect(res.headers.get("content-range")).toBeNull();
+    const file = await fsp.readFile(path.join(FIXTURE_DIR, "public/heart.png"));
+    expect(Buffer.from(await res.arrayBuffer()).equals(file)).toBe(true);
+  });
+
   it("refuses an SVG dev /_next/image source without dangerouslyAllowSVG", async () => {
     const res = await fetch(`${baseUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`, {
       redirect: "manual",

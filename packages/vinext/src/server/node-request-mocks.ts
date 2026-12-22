@@ -82,6 +82,10 @@ class MockedResponse extends Writable {
   readonly #maximumResponseBody: number;
   #bodySize = 0;
   #bodyClosed = false;
+  // Readables piped into the response, such as the file stream Vite's static
+  // middleware pipes. Destroying a writable only unpipes them, which would
+  // leave a file open.
+  readonly #sources = new Set<Readable>();
 
   constructor(
     req: MockedRequest,
@@ -101,6 +105,8 @@ class MockedResponse extends Writable {
         this.destroy();
       },
     });
+    this.on("pipe", (source: Readable) => this.#sources.add(source));
+    this.on("unpipe", (source: Readable) => this.#sources.delete(source));
     // A destroy with an error is reported to the reader, never thrown.
     this.on("error", () => {});
     this.on("close", () => {
@@ -278,6 +284,13 @@ class MockedResponse extends Writable {
     this.#closeBody();
     super.end(callback);
     return this;
+  }
+
+  // Runs before the pipes' own close handlers unpipe their sources.
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    for (const source of this.#sources) source.destroy();
+    this.#sources.clear();
+    callback(error);
   }
 
   override _write(chunk: unknown, encoding: BufferEncoding, callback: () => void): void {

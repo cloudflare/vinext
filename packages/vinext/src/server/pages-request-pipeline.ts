@@ -46,7 +46,10 @@ import {
   mergeHeaders,
   mergeStaticFileHeaders,
 } from "./worker-utils.js";
-import { isImageOptimizationPath } from "./image-optimization.js";
+import {
+  IMAGE_REPRESENTATION_HEADER_NAMES,
+  isImageOptimizationPath,
+} from "./image-optimization.js";
 import { withExternalRewriteResponseHeaders } from "./middleware-response-headers.js";
 import {
   assetPrefixPathname,
@@ -151,6 +154,15 @@ function headersFromRecord(record: HeaderRecord): Headers {
     }
   }
   return headers;
+}
+
+/** The staged headers an image endpoint response keeps, as on the App Router. */
+function withoutImageRepresentationHeaders(record: HeaderRecord): HeaderRecord {
+  const kept: HeaderRecord = {};
+  for (const [name, value] of Object.entries(record)) {
+    if (!IMAGE_REPRESENTATION_HEADER_NAMES.has(name.toLowerCase())) kept[name] = value;
+  }
+  return kept;
 }
 
 type PageRouteMatch = {
@@ -674,14 +686,14 @@ export async function runPagesRequest(
       // As for App Router public files, keep a partial or conditional asset
       // status (206, 304) rather than masking it while keeping its headers.
       // The image endpoint's Cache-Control is the optimizer's own, which
-      // Next.js sets after middleware's; a file's is only a default.
-      const merge =
-        resolvedPathnameHasBasePath && isImageOptimizationPath(requestPathname)
-          ? mergeHeaders
-          : mergeStaticFileHeaders;
+      // Next.js sets after middleware's; a file's is only a default. Its
+      // representation headers are the image's alone.
+      const isImageEndpoint =
+        resolvedPathnameHasBasePath && isImageOptimizationPath(requestPathname);
+      const merge = isImageEndpoint ? mergeHeaders : mergeStaticFileHeaders;
       const response = merge(
         served,
-        middlewareHeaders,
+        isImageEndpoint ? withoutImageRepresentationHeaders(middlewareHeaders) : middlewareHeaders,
         isStaticMethodNotAllowed || !served.ok || served.status === 206
           ? undefined
           : middlewareStatus,

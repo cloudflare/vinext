@@ -8,6 +8,7 @@ import { isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   handleConfiguredImageOptimization,
+  IMAGE_REPRESENTATION_HEADER_NAMES,
   imageSourceMethod,
   invalidImageSourceResponse,
   isImageSourceBodyStatus,
@@ -41,11 +42,8 @@ export type WorkerImageSourceOptions = {
 // Representation headers belong to the image, not to middleware's response,
 // and only a page's special error carries the internal header.
 const OMITTED_MIDDLEWARE_HEADERS = new Set([
-  "content-encoding",
-  "content-length",
-  "content-range",
+  ...IMAGE_REPRESENTATION_HEADER_NAMES,
   "content-type",
-  "transfer-encoding",
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
 ]);
 
