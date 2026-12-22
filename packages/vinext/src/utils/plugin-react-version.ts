@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "pathslash";
 import { findPackageVersion, isVersionBelow } from "./react-version.js";
+import { isUnknownRecord } from "./record.js";
 
 // The floor of the `^5.1.4 || ^6.0.0` peer range. Node never checks peer
 // ranges, so a project-side lookup can load any copy it reaches. For example,
@@ -67,14 +68,13 @@ export function resolvePluginReactPath(
  */
 export function getPluginReactUpgradeDeps(root: string): string[] {
   const manifest = path.join(root, "package.json");
-  let declared: string | undefined;
+  let declared: unknown;
   try {
-    const pkg = JSON.parse(fs.readFileSync(manifest, "utf-8")) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-    };
-    declared =
-      pkg.dependencies?.["@vitejs/plugin-react"] ?? pkg.devDependencies?.["@vitejs/plugin-react"];
+    const pkg: unknown = JSON.parse(fs.readFileSync(manifest, "utf-8"));
+    if (!isUnknownRecord(pkg)) return [];
+    const dependencies = isUnknownRecord(pkg.dependencies) ? pkg.dependencies : undefined;
+    const devDependencies = isUnknownRecord(pkg.devDependencies) ? pkg.devDependencies : undefined;
+    declared = dependencies?.["@vitejs/plugin-react"] ?? devDependencies?.["@vitejs/plugin-react"];
   } catch {
     return [];
   }

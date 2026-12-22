@@ -5,7 +5,12 @@ import { pathToFileURL } from "node:url";
 import { build, createServer, type Plugin, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, sourceVinextWorkerDeps, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  sourceVinextWorkerDeps,
+  startFixtureServer,
+  removeIsolatedFixtureSync,
+} from "./helpers.js";
 
 // Issue #4810, Pages Router: each page's document carries the next/font rules
 // and preloads of `_app` and of its own page, whatever the process served
@@ -195,6 +200,10 @@ describe("Pages Router next/font of a lazily loaded component (Cloudflare dev)",
     };
     server = await createServer({
       root,
+      // node_modules is a symlink to cf-app-basic's, shared with other dev
+      // servers; the default cacheDir would let them overwrite each other's
+      // optimized deps mid-request.
+      cacheDir: path.join(root, ".vite-cache"),
       configFile: false,
       plugins: [
         vinext({ appDir: root }),
@@ -211,7 +220,7 @@ describe("Pages Router next/font of a lazily loaded component (Cloudflare dev)",
 
   afterAll(async () => {
     await server?.close();
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    if (root) removeIsolatedFixtureSync(root);
   });
 
   it("carries the component's font once it has loaded", async () => {

@@ -1,10 +1,14 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  sourceVinextWorkerDeps,
+  testCacheDir,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -97,7 +101,7 @@ describe("App Router SSR of a collection built from its children on the Workers 
 
   afterAll(async () => {
     await worker?.dispose();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("server-renders every item of the collection", async () => {
@@ -149,6 +153,7 @@ describe("App Router dev SSR of a collection built from its children on the Work
     const cloudflare = await loadCloudflarePlugin(root);
     server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       plugins: [
         vinext({ appDir: root }),
@@ -173,7 +178,7 @@ describe("App Router dev SSR of a collection built from its children on the Work
 
   afterAll(async () => {
     await server?.close();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   // Several requests: the first one compiles the page and is slow enough to

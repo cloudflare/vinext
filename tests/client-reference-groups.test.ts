@@ -412,9 +412,10 @@ describe("collectClientReferencePreloadPlan", () => {
       feedDefault: "/app/dash/@feed/default.tsx",
       feedLayout: "/app/dash/@feed/layout.tsx",
       feedLoading: "/app/dash/@feed/loading.tsx",
-      teamPage: "/app/dash/@team/page.tsx",
+      teamPage: "/app/dash/@team/inner/page.tsx",
       teamDefault: "/app/dash/@team/default.tsx",
       teamLayout: "/app/dash/@team/layout.tsx",
+      teamInnerLayout: "/app/dash/@team/inner/layout.tsx",
     };
     // Each file imports a client reference of its own, named after it.
     const plan = collectClientReferencePreloadPlan({
@@ -428,12 +429,17 @@ describe("collectClientReferencePreloadPlan", () => {
       routes: [
         {
           ...route("/dash", files.page, [files.layout]),
+          routeSegments: ["dash"],
+          layoutTreePositions: [0],
           templates: [files.template],
+          templateTreePositions: [1],
           loadingPath: files.loading,
           errorPath: files.error,
           notFoundPath: files.notFound,
           parallelSlots: [
             {
+              name: "feed",
+              layoutIndex: -1,
               pagePath: null,
               defaultPath: files.feedDefault,
               layoutPath: files.feedLayout,
@@ -442,9 +448,13 @@ describe("collectClientReferencePreloadPlan", () => {
               interceptingRoutes: [],
             },
             {
+              name: "team",
+              layoutIndex: 0,
               pagePath: files.teamPage,
               defaultPath: files.teamDefault,
               layoutPath: files.teamLayout,
+              configLayoutPaths: [files.teamInnerLayout],
+              configLayoutTreePositions: [1],
               loadingPath: null,
               errorPath: null,
               interceptingRoutes: [],
@@ -464,7 +474,20 @@ describe("collectClientReferencePreloadPlan", () => {
       "/page-ref.tsx",
       "/teamLayout-ref.tsx",
       "/feedDefault-ref.tsx",
+      "/teamInnerLayout-ref.tsx",
       "/teamPage-ref.tsx",
+    ]);
+    // The element rendering each, as the App Router keys them: the page's id
+    // names the request's path, and a slot's files render in the slot's
+    // element, those below its outermost layout beside markers of their own.
+    expect(plan.renderedElements.get("/dash")).toEqual([
+      "layout:/",
+      "template:/dash",
+      "page:",
+      "slot:team:/",
+      "slot:feed:/",
+      "slot-segment:1:slot:team:/",
+      "slot-segment:page:slot:team:/",
     ]);
   });
 
@@ -864,6 +887,7 @@ describe("planClientReferenceGroups", () => {
     const groups = planClientReferenceGroups({
       referenceIds: new Set([...signatures.keys(), "/unsigned.tsx"]),
       referenceKeys,
+      exportless: new Set(),
       signatures,
       costs,
       maxCostBytes: 100,
@@ -877,11 +901,74 @@ describe("planClientReferenceGroups", () => {
     for (const group of groups) expect(group.key).toMatch(/^[0-9a-f]{10}$/);
   });
 
+  // A "use client" module a server component imports only for its side effects
+  // has no rendered exports, so no Flight row names it. Next.js' Turbopack build
+  // never evaluates it, so it must not run whenever its route's group loads.
+  // See test/e2e/app-dir/client-reference-side-effects in Next.js.
+  it("leaves references without rendered exports out of every group", () => {
+    const groups = planClientReferenceGroups({
+      referenceIds: new Set(signatures.keys()),
+      referenceKeys,
+      exportless: new Set(["/a.tsx", "/y.tsx"]),
+      signatures,
+      costs,
+      maxCostBytes: 100,
+    });
+
+    // "/" keeps "/b.tsx" alone and "/blog" keeps "/x.tsx" alone, so neither
+    // signature has two members left to group.
+    expect(groups).toEqual([]);
+
+    expect(
+      planClientReferenceGroups({
+        referenceIds: new Set(signatures.keys()),
+        referenceKeys,
+        exportless: new Set(["/y.tsx"]),
+        signatures,
+        costs,
+        maxCostBytes: 100,
+      }).map((group) => group.referenceIds),
+    ).toEqual([["/b.tsx", "/a.tsx"]]);
+  });
+
+  // A group chunk has one stylesheet for all its members, so a reference
+  // without rendered exports between two of them couldn't keep its place in
+  // the cascade. It ends the group there; at either end it doesn't.
+  it("ends a group at a reference without rendered exports between its members", () => {
+    const ordered = new Map([
+      ["/lead.tsx", "/"],
+      ["/a.tsx", "/"],
+      ["/b.tsx", "/"],
+      ["/middle.tsx", "/"],
+      ["/c.tsx", "/"],
+      ["/d.tsx", "/"],
+      ["/other.tsx", "/blog"],
+      ["/e.tsx", "/"],
+      ["/tail.tsx", "/"],
+    ]);
+    const groups = planClientReferenceGroups({
+      referenceIds: new Set(ordered.keys()),
+      referenceKeys: new Map([...ordered.keys()].map((id) => [id, `key${id}`])),
+      exportless: new Set(["/lead.tsx", "/middle.tsx", "/other.tsx", "/tail.tsx"]),
+      signatures: ordered,
+      costs: new Map([...ordered.keys()].map((id) => [id, 10])),
+      maxCostBytes: 100,
+    });
+
+    // "/other.tsx" has another signature, so "/e.tsx" stays in the second run.
+    expect(groups.map((group) => group.referenceIds)).toEqual([
+      ["/a.tsx", "/b.tsx"],
+      ["/c.tsx", "/d.tsx", "/e.tsx"],
+    ]);
+    expect(groups[0]!.key).not.toBe(groups[1]!.key);
+  });
+
   it("derives stable keys from the members, not the routes that reach them", () => {
     const plan = (routeSignatures: ReadonlyMap<string, string>) =>
       planClientReferenceGroups({
         referenceIds: new Set([...signatures.keys()].reverse()),
         referenceKeys,
+        exportless: new Set(),
         signatures: routeSignatures,
         costs,
         maxCostBytes: 100,

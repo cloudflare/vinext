@@ -118,6 +118,7 @@ const projectServers = {
       "app-router/metadata-react-cache.spec.ts",
       "app-router-prod/action-error-sanitization.spec.ts",
       "app-router-prod/special-error-navigation.spec.ts",
+      "app-router-prod/redirect-superseded-navigation.spec.ts",
       "app-router-prod/rsc-compatibility-id.spec.ts",
       "app-router-prod/action-compatibility-skew.spec.ts",
       "app-router-prod/static-hydration.spec.ts",
@@ -153,6 +154,7 @@ const projectServers = {
       "app-router/external-rewrite-host-capture.spec.ts",
       "app-router/tsconfig-exact-path.spec.ts",
       "app-router/nextjs-compat/segment-cache-dynamic-params.spec.ts",
+      "app-router/nextjs-compat/client-reference-side-effects.spec.ts",
     ],
     use: { baseURL: "http://localhost:4198" },
     server: {

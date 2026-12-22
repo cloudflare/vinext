@@ -91,6 +91,9 @@ export default {
         "src/server/app-route-module-loader.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
+        // Loaded by the Pages Router dev server through the dev module runner
+        // (`runner.import("vinext/pages-dev-react")`), so knip can't trace it.
+        "src/server/pages-dev-react.ts",
         // Client-side instrumentation bundle: loaded as a side-effect module
         // by the generated hydration entries (import "vinext/instrumentation-client"),
         // so its public surface (clientInstrumentationHooks, getClientInstrumentationHooks)
@@ -110,6 +113,7 @@ export default {
         // Imported via template string in app-rsc-entry.ts (generated code),
         // so knip cannot trace the import statically.
         "src/server/prerender-work-unit-setup.ts",
+        "src/shims/internal/dev-hmr-generation.ts",
         "src/server/app-page-element-builder.ts",
         "src/server/app-page-request.ts",
         "src/server/app-hook-warning-suppression.ts",

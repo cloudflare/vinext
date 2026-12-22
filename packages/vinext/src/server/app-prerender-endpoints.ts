@@ -5,6 +5,7 @@ import {
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import { PrerenderPageDataError, prerenderEndpointErrorBody } from "./prerender-error-log.js";
 import {
   paramsFromJson,
   staticParamsToJson,
@@ -97,7 +98,12 @@ async function handleMetadataRoutesEndpoint(
       : [];
     return jsonResponse(paths);
   } catch (error) {
-    return jsonResponse({ error: String(error) }, 500);
+    // A route's generator failed: name its page, which the build reports as
+    // `next build` does (`Failed to collect page data for <page>`).
+    if (error instanceof PrerenderPageDataError) {
+      return jsonResponse(prerenderEndpointErrorBody(error.error, error.page), 500);
+    }
+    return jsonResponse(prerenderEndpointErrorBody(error), 500);
   }
 }
 
@@ -134,7 +140,7 @@ async function handleStaticParamsEndpoint(
     if (result === null) return jsonNullResponse();
     return jsonResponse(staticParamsToJson(result));
   } catch (error) {
-    return jsonResponse({ error: String(error) }, 500);
+    return jsonResponse(prerenderEndpointErrorBody(error), 500);
   }
 }
 
@@ -163,7 +169,7 @@ async function handlePagesStaticPathsEndpoint(
     const result = await runOutsideWorkStoreScope(() => getStaticPaths({ locales, defaultLocale }));
     return jsonResponse(staticPathsToJson(result));
   } catch (error) {
-    return jsonResponse({ error: String(error) }, 500);
+    return jsonResponse(prerenderEndpointErrorBody(error), 500);
   }
 }
 

@@ -222,7 +222,7 @@ describe("App Router: global-not-found CSS order (production, #1549)", () => {
   });
 
   it("isolates every consecutive semicolon-less MDX stylesheet import", async () => {
-    const tmpRoot = fs.realpathSync(
+    const tmpRoot = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-gnf-mdx-isolation-")),
     );
 
@@ -271,7 +271,7 @@ import "./gnf-b.css"
   });
 
   it("isolates CSS for global-not-found files discovered through custom pageExtensions", async () => {
-    const tmpRoot = fs.realpathSync(
+    const tmpRoot = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-gnf-css-extension-")),
     );
     const tmpAppDir = path.join(tmpRoot, "app");

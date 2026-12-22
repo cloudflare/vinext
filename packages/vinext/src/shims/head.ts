@@ -654,4 +654,9 @@ function Head(props: HeadProps): React.ReactElement {
   return React.createElement(PagesRouterHead, props);
 }
 
+// `next/head` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/shared/lib/head.js), so a CommonJS dependency's
+// `__importDefault(require("next/head")).default` is the component.
+export const __esModule = true;
+
 export default Head;

@@ -17,9 +17,15 @@ import fs from "node:fs/promises";
 import path, { toSlash } from "pathslash";
 import MagicString from "magic-string";
 import type { ResolvedNextConfig } from "../config/next-config.js";
-import { collectBindingNames, getAstName, parseProgram } from "./ast-utils.js";
+import {
+  collectBindingNames,
+  getAstName,
+  parseProgram,
+  scriptParserLanguage,
+} from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { escapeRegExp } from "../utils/regex.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
 
 /**
@@ -63,6 +69,13 @@ type BarrelExportEntry = {
 };
 
 type BarrelExportMap = Map<string, BarrelExportEntry>;
+
+/**
+ * The files each built export map was read from: the barrel file itself and
+ * every file it reached through `export *`. In dev, editing one of them must
+ * rebuild the map and re-transform the modules whose imports it rewrote.
+ */
+const exportMapFiles = new WeakMap<BarrelExportMap, ReadonlySet<string>>();
 
 /** Caches used by the optimize-imports plugin, scoped to a plugin instance. */
 type BarrelCaches = {
@@ -282,6 +295,28 @@ type PackageInfo = {
   pkgJson: PackageJson;
 };
 
+function readExportsValue(value: unknown): ExportsValue | undefined {
+  if (typeof value === "string") return value;
+  if (!isUnknownRecord(value)) return undefined;
+  const entries: [string, ExportsValue][] = [];
+  for (const [key, nested] of Object.entries(value)) {
+    const exportsValue = readExportsValue(nested);
+    if (exportsValue !== undefined) entries.push([key, exportsValue]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function readPackageJson(value: unknown): PackageJson {
+  if (!isUnknownRecord(value)) return {};
+  const exports = readExportsValue(value.exports);
+  return {
+    name: typeof value.name === "string" ? value.name : undefined,
+    exports: typeof exports === "object" ? exports : undefined,
+    module: typeof value.module === "string" ? value.module : undefined,
+    main: typeof value.main === "string" ? value.main : undefined,
+  };
+}
+
 /**
  * Resolve a package name to its directory and parsed package.json.
  * Handles packages with strict `exports` fields that don't expose `./package.json`
@@ -298,7 +333,7 @@ async function resolvePackageInfo(
     try {
       const pkgJsonPath = req.resolve(`${packageName}/package.json`);
       const pkgDir = path.dirname(pkgJsonPath);
-      const pkgJson = JSON.parse(await fs.readFile(pkgJsonPath, "utf-8")) as PackageJson;
+      const pkgJson = readPackageJson(JSON.parse(await fs.readFile(pkgJsonPath, "utf-8")));
       return { pkgDir, pkgJson };
     } catch {
       // Package has strict exports — resolve main entry and walk up to find package.json
@@ -309,7 +344,7 @@ async function resolvePackageInfo(
         for (let i = 0; i < 10; i++) {
           const candidate = path.join(dir, "package.json");
           try {
-            const parsed = JSON.parse(await fs.readFile(candidate, "utf-8")) as PackageJson;
+            const parsed = readPackageJson(JSON.parse(await fs.readFile(candidate, "utf-8")));
             if (parsed.name === packageName) {
               return { pkgDir: dir, pkgJson: parsed };
             }
@@ -408,12 +443,15 @@ async function buildExportMapFromFile(
 
   let ast: ESTree.Program;
   try {
-    ast = parseProgram(content);
+    // Raw source from disk: TypeScript barrels (e.g. workspace packages that
+    // export `.ts` directly) must be parsed as TypeScript.
+    ast = parseProgram(content, { lang: scriptParserLanguage(filePath) ?? "jsx" });
   } catch {
     return new Map();
   }
 
   const exportMap: BarrelExportMap = new Map();
+  const files = new Set<string>([filePath]);
   const boundaryDirective = findBoundaryDirective(ast);
 
   // Track import bindings: local name → { source, isNamespace, originalName }
@@ -437,12 +475,24 @@ async function buildExportMapFromFile(
   function declarationNames(node: ESTree.Node | null): Set<string> {
     const names = new Set<string>();
     if (!node) return names;
+    // `declare` statements are TypeScript-only and have no runtime binding.
+    if ("declare" in node && node.declare) return names;
     if (node.type === "FunctionDeclaration" || node.type === "ClassDeclaration") {
       collectBindingNames(node.id, names);
     } else if (node.type === "VariableDeclaration") {
       for (const declaration of node.declarations) {
         collectBindingNames(declaration.id, names);
       }
+    } else if (node.type === "TSEnumDeclaration") {
+      // TypeScript emits every non-ambient enum, `const enum` included, as a
+      // runtime binding. Namespaces are left out on purpose: one holding only
+      // types emits nothing, so mapping it could rewrite an import to a module
+      // without that export. Importing one keeps the whole-barrel import.
+      collectBindingNames(node.id, names);
+    } else if (node.type === "TSImportEqualsDeclaration" && node.importKind !== "type") {
+      // `import X = A.B` emits `var X = A.B`, and `export import X = A.B`
+      // emits `export var X = A.B`, whatever `A.B` refers to.
+      collectBindingNames(node.id, names);
     }
     return names;
   }
@@ -460,6 +510,8 @@ async function buildExportMapFromFile(
     // oxlint-disable-next-line typescript/switch-exhaustiveness-check
     switch (node.type) {
       case "ImportDeclaration": {
+        // TypeScript erases type-only imports, so they bind no runtime value.
+        if (node.importKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (!rawSource) break;
         const source = normalizeSource(rawSource);
@@ -470,6 +522,7 @@ async function buildExportMapFromFile(
               break;
             case "ImportSpecifier":
               {
+                if (spec.importKind === "type") break;
                 const name = getAstName(spec.imported);
                 if (name === null) break;
                 importBindings.set(spec.local.name, {
@@ -493,10 +546,12 @@ async function buildExportMapFromFile(
       case "FunctionDeclaration":
       case "ClassDeclaration":
       case "VariableDeclaration":
+      case "TSEnumDeclaration":
+      case "TSImportEqualsDeclaration":
         recordLocalDeclaration(node);
         break;
       case "ExportNamedDeclaration":
-        recordLocalDeclaration(node.declaration);
+        if (node.exportKind !== "type") recordLocalDeclaration(node.declaration);
         break;
       default:
         break;
@@ -508,6 +563,8 @@ async function buildExportMapFromFile(
     // oxlint-disable-next-line typescript/switch-exhaustiveness-check
     switch (node.type) {
       case "ExportAllDeclaration": {
+        // `export type * from` re-exports only types, which TypeScript erases.
+        if (node.exportKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (!rawSource) break;
 
@@ -525,8 +582,19 @@ async function buildExportMapFromFile(
             // Includes TypeScript-first (.ts/.tsx/.cts/.mts) and JSX (.jsx) extensions
             // for TypeScript-first internal libraries and monorepo packages that may
             // not compile to .js. Also includes .cjs for CommonJS-style re-export files.
+            // A JavaScript extension may name a TypeScript source, as in
+            // NodeNext-style `export * from "./value.js"` next to `value.ts`.
+            // Try the substitutions Vite's resolver does, in its order.
+            const jsExtension = /\.(?:js|mjs|cjs|jsx)$/.exec(subPath)?.[0];
+            const tsSources = jsExtension
+              ? [
+                  subPath.slice(0, -jsExtension.length) + jsExtension.replace("js", "ts"),
+                  ...(jsExtension === ".js" ? [`${subPath.slice(0, -3)}.tsx`] : []),
+                ]
+              : [];
             const candidates = [
               subPath,
+              ...tsSources,
               `${subPath}.js`,
               `${subPath}.mjs`,
               `${subPath}.cjs`,
@@ -556,6 +624,10 @@ async function buildExportMapFromFile(
                   visited,
                   candidateContent,
                 );
+                // Added directly too: a sub-module that fails to parse
+                // returns an uncached map with no files of its own.
+                files.add(candidate);
+                for (const file of exportMapFiles.get(subMap) ?? []) files.add(file);
                 for (const [name, entry] of subMap) {
                   if (!exportMap.has(name)) {
                     exportMap.set(name, entry);
@@ -573,11 +645,15 @@ async function buildExportMapFromFile(
       }
 
       case "ExportNamedDeclaration": {
+        // Type-only exports (`export type { T }`, `export interface I {}`,
+        // `export declare const x`) have no runtime value to import.
+        if (node.exportKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (rawSource) {
           const source = normalizeSource(rawSource);
           // export { A, B } from "sub-pkg"
           for (const spec of node.specifiers) {
+            if (spec.exportKind === "type") continue;
             const exported = getAstName(spec.exported);
             const local = getAstName(spec.local);
             if (exported !== null) {
@@ -591,6 +667,7 @@ async function buildExportMapFromFile(
         } else if (node.specifiers.length > 0) {
           // export { X } — look up X in importBindings
           for (const spec of node.specifiers) {
+            if (spec.exportKind === "type") continue;
             const exported = getAstName(spec.exported);
             const local = getAstName(spec.local);
             if (exported === null || local === null) continue;
@@ -644,6 +721,7 @@ async function buildExportMapFromFile(
     }
   }
 
+  exportMapFiles.set(exportMap, files);
   cache.set(filePath, exportMap);
   return exportMap;
 }
@@ -675,6 +753,40 @@ export async function buildBarrelExportMap(
   const cached = exportMapCache.get(entryPath);
   if (cached) return cached;
 
+  // The cache is only filled once a whole walk has finished, so modules that
+  // import the same barrel and are transformed at the same time would each walk
+  // it again. Share the walk in flight for this cache and entry instead.
+  let pending = pendingBarrelWalks.get(exportMapCache);
+  if (!pending) {
+    pending = new Map();
+    pendingBarrelWalks.set(exportMapCache, pending);
+  }
+  const inFlight = pending.get(entryPath);
+  if (inFlight) return inFlight;
+
+  const walk = walkBarrelEntry(entryPath, readFile, exportMapCache);
+  pending.set(entryPath, walk);
+  try {
+    return await walk;
+  } finally {
+    pending.delete(entryPath);
+  }
+}
+
+/**
+ * Barrel walks in progress, per export map cache and entry path. Keyed weakly
+ * by the cache so a cache that is dropped takes its pending walks with it.
+ */
+const pendingBarrelWalks = new WeakMap<
+  Map<string, BarrelExportMap>,
+  Map<string, Promise<BarrelExportMap | null>>
+>();
+
+async function walkBarrelEntry(
+  entryPath: string,
+  readFile: (filepath: string) => Promise<string | null>,
+  exportMapCache: Map<string, BarrelExportMap>,
+): Promise<BarrelExportMap | null> {
   // Verify the entry file is readable before delegating to the recursive helper.
   // This lets us return null (instead of an empty map) for unresolvable entries,
   // giving callers a clear signal that the package barrel could not be analyzed.
@@ -689,15 +801,7 @@ export async function buildBarrelExportMap(
   // readFile call for the entry file (it would otherwise read it a second time).
   // buildExportMapFromFile also stores the result in exportMapCache (keyed by
   // filePath === entryPath), so no additional cache.set is needed here.
-  const exportMap = await buildExportMapFromFile(
-    entryPath,
-    readFile,
-    exportMapCache,
-    visited,
-    content,
-  );
-
-  return exportMap;
+  return buildExportMapFromFile(entryPath, readFile, exportMapCache, visited, content);
 }
 
 /**
@@ -770,6 +874,34 @@ export function createOptimizeImportsPlugin(
       entryPathCache.clear();
       barrelCaches.exportMapCache.clear();
       barrelCaches.subpkgOrigin.clear();
+      registeredBarrels.clear();
+    },
+
+    watchChange(id) {
+      // A barrel file, or a file it reaches through `export *`, changed in dev:
+      // drop every export map built from it, so the transforms that Vite
+      // re-runs (the file is a watch dependency of each module whose imports
+      // the map rewrote) see its new exports.
+      const file = toSlash(id);
+      const invalidated = new Set<string>();
+      for (const [entry, exportMap] of barrelCaches.exportMapCache) {
+        if (exportMapFiles.get(exportMap)?.has(file)) {
+          barrelCaches.exportMapCache.delete(entry);
+          invalidated.add(entry);
+        }
+      }
+      if (invalidated.size === 0) return;
+      // Drop the sub-package specifiers those barrels registered: the edit may
+      // have removed them, and registration keeps the first barrel to claim a
+      // specifier, so another barrel that still exports it could never take
+      // it over.
+      for (const envOriginMap of barrelCaches.subpkgOrigin.values()) {
+        for (const [source, barrelEntry] of envOriginMap) {
+          if (invalidated.has(barrelEntry)) envOriginMap.delete(source);
+        }
+      }
+      // Re-register every barrel on its next transform: the rebuilt maps, and
+      // the others, which may claim the specifiers dropped above.
       registeredBarrels.clear();
     },
 
@@ -872,6 +1004,14 @@ export function createOptimizeImportsPlugin(
             barrelCaches.exportMapCache,
           );
           if (!exportMap || !barrelEntry) continue;
+          // The rewritten module no longer imports the barrel, so make the
+          // files its map came from watch dependencies: editing one then
+          // re-runs this transform. Files in node_modules are skipped, as Vite
+          // doesn't watch them and an app can import a barrel with hundreds of
+          // `export *` files (date-fns) from many modules.
+          for (const file of exportMapFiles.get(exportMap) ?? []) {
+            if (!file.includes("/node_modules/")) this.addWatchFile(file);
+          }
           // The module to import a name from in this environment, stopping at
           // the module that this environment replaces with references.
           const getEntry = (name: string): BarrelExportEntry | undefined => {

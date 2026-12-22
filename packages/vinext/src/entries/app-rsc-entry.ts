@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { toSlash } from "pathslash";
 import { classifyAppPageRouteStaticEligibility } from "../build/app-page-static-eligibility.js";
 import {
@@ -576,6 +577,8 @@ export function generateAppRequestRscEntry(
 
   return `
 import ${JSON.stringify(serverGlobalsPath)};
+// Sizes plain "use cache" memory before middleware or instrumentation evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler";
 import __cacheabilityRequestProjection from "virtual:vinext-cacheability-request-projection";
 import { createAppRscRouteMatcher as __createAppRscRouteMatcher } from ${JSON.stringify(appRscRouteMatchingPath)};
@@ -657,9 +660,9 @@ const __routeMatcher = __createAppRscRouteMatcher(__routes, ${JSON.stringify(bui
 const __metadataRouteMatchers = ${JSON.stringify(metadataRouteMatchers)};
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(pathname) { return __routeMatcher.matchRoute(pathname); }
-function matchRequestRoute(pathname) { return __routeMatcher.matchRequestRoute(pathname); }
-function matchRawRequestRoute(pathname) { return __routeMatcher.matchRawRequestRoute(pathname); }
+function matchRoute(pathname, excludedPatterns) { return __routeMatcher.matchRoute(pathname, excludedPatterns); }
+function matchRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRequestRoute(pathname, excludedPatterns); }
+function matchRawRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRawRequestRoute(pathname, excludedPatterns); }
 function hasInterceptionId(interceptionId) { return __routeMatcher.hasInterceptionId(interceptionId); }
 function __isMetadataPath(pathname) {
   const parts = pathname.split("/").filter(Boolean);
@@ -772,8 +775,8 @@ const __requestHandler = createAppRscRequestHandler({
   renderNotFound: async () => null,
   ${
     hasPagesDir
-      ? `matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
+      ? `matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
@@ -959,6 +962,8 @@ import ${JSON.stringify(appRouteRequestBuiltInsPath)};`
     : ""
 }
 import ${JSON.stringify(serverGlobalsPath)};
+// Sizes plain "use cache" memory before any user module evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
 export { __cacheabilityManifest };
 ${
@@ -1484,16 +1489,16 @@ ${
 
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(url) {
-  return __routeMatcher.matchRoute(url);
+function matchRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRoute(url, excludedPatterns);
 }
 
-function matchRequestRoute(url) {
-  return __routeMatcher.matchRequestRoute(url);
+function matchRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRequestRoute(url, excludedPatterns);
 }
 
-function matchRawRequestRoute(url) {
-  return __routeMatcher.matchRawRequestRoute(url);
+function matchRawRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRawRequestRoute(url, excludedPatterns);
 }
 
 /**
@@ -1977,6 +1982,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       decodeFormState: _decodeFormState,
       getAndClearPendingCookies,
       getDraftModeCookieHeader,
+      // Without an action-owner manifest (dev), the action the form runs is
+      // checked by loading it before the form is decoded.
+      loadServerAction: __VINEXT_ACTION_OWNERS() ? undefined : loadServerAction,
       forwardAction(__progressiveActionId) {
         return __forwardServerActionIfNeeded({
           actionId: __progressiveActionId,
@@ -2145,11 +2153,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           __actionMatch?.route.pattern ?? null,
         );
       },
-      // Redirect targets are rendered as if the client had navigated to them,
-      // so they must route on the raw pathname a real request would use.
-      matchRoute(pathnameToMatch) {
-        return matchRequestRoute(pathnameToMatch);
-      },
       maxActionBodySize: __MAX_ACTION_BODY_SIZE,
       maxActionBodySizeLabel: __MAX_ACTION_BODY_SIZE_LABEL,
       middlewareHeaders: middlewareContext.headers,
@@ -2169,7 +2172,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resolveRouteDynamicConfig(targetRoute) {
         return __resolveRouteDynamicConfig(targetRoute);
       },
-      resolveRouteRuntime: __resolveRouteRuntime,
       request,
       dispatchRedirectTargetRequest,
       sourceConfigHeaders,
@@ -2322,8 +2324,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   },
   ${
     hasPagesDir
-      ? `async matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
+      ? `async matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
@@ -2381,7 +2383,14 @@ export default {
 export default __appRscHandler;`
 }
 
+import { trackDevHmrGeneration as __trackDevHmrGeneration } from "vinext/shims/internal/dev-hmr-generation";
+
 if (import.meta.hot) {
+  // Dev "use cache: private" keys carry this count, like Next.js's HMR refresh
+  // hash, so no persisted entry outlives a server edit. It advances when this
+  // entry is evaluated, and before and after every update the RSC runner
+  // applies, wherever its HMR boundary is.
+  __trackDevHmrGeneration(import.meta.hot);
   import.meta.hot.accept();
 }
 `;

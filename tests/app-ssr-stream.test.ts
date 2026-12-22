@@ -1015,6 +1015,35 @@ describe("createTickBufferedTransform byte pass-through", () => {
     );
   });
 
+  it("forwards the head batch's bytes from </head> when it strips only the precedence anchor", async () => {
+    // As Fizz writes the anchor an App Router render preinitializes.
+    const anchor =
+      '<link rel="stylesheet" href="data:,vinext-stylesheet-precedence" ' +
+      'data-precedence="vite-rsc/importer-resources"/>';
+    const head = new TextEncoder().encode(
+      `<!DOCTYPE html><html><head><title>Café ✓</title>${anchor}` +
+        '<link rel="stylesheet" href="/a.css" data-precedence="vite-rsc/importer-resources"/>' +
+        "</head><body><p>ü 😀</p>",
+    );
+    const options = { injectAfterHeadOpenHTML: "<script>pre()</script>" };
+    const out = await runTickedTransform([[head], ["<p>more</p></body></html>"]], options);
+
+    // Everything after the head is a view of Fizz's chunk, not a re-encoding.
+    const headClose = Buffer.from(head).indexOf("</head>");
+    const forwarded = out.find((chunk) => chunk.buffer === head.buffer);
+    expect(forwarded?.byteOffset).toBe(head.byteOffset + headClose);
+    expect(forwarded?.byteLength).toBe(head.byteLength - headClose);
+    const expected =
+      "<!DOCTYPE html><html><head><script>pre()</script><title>Café ✓</title>" +
+      '<link rel="stylesheet" href="/a.css" data-precedence="vite-rsc/importer-resources"/>' +
+      "</head><body><p>ü 😀</p><script>rsc(1)</script><p>more</p><script>rsc(2)</script>" +
+      "<script>done()</script></body></html>";
+    expect(new TextDecoder().decode(concatUint8Arrays(out))).toBe(expected);
+    expect(
+      await runTickedTransformMatchingTextPath([[head], ["<p>more</p></body></html>"]], options),
+    ).toBe(expected);
+  });
+
   it("keeps multi-byte characters split across chunks and ticks whole", async () => {
     // "<p>caf" é " " ✓ " " 😀 "</p>": é is bytes 6-7, ✓ 9-11, 😀 13-16.
     const bytes = new TextEncoder().encode("<p>café ✓ 😀</p>");

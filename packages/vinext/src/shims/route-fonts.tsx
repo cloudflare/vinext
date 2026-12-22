@@ -3,6 +3,8 @@
 import { useLayoutEffect } from "react";
 import { preload } from "react-dom";
 
+import { documentStyleNonce } from "../client/document-style-nonce.js";
+
 /**
  * The `next/font` rules and preloads of an App Router route's server
  * components. The document carries them in its `<style data-vinext-fonts>`
@@ -27,18 +29,6 @@ function documentHasStylesheet(href: string): boolean {
     if (link.getAttribute("href") === href) return true;
   }
   return false;
-}
-
-/**
- * The nonce the document's own font or inline styles carry, for a CSP; else
- * its scripts' one, as a document without fonts may have no style to copy.
- */
-function documentStyleNonce(): string {
-  for (const selector of ["style[data-vinext-fonts]", "style[nonce]", "script[nonce]"]) {
-    const nonce = document.querySelector<HTMLElement>(selector)?.nonce;
-    if (nonce) return nonce;
-  }
-  return "";
 }
 
 /** Add the route's font rules, stylesheets and preloads the document lacks. */
@@ -72,6 +62,11 @@ export function insertRouteFonts(fonts: AppRouteFonts): void {
 export function RouteFontsInsertion(fonts: AppRouteFonts) {
   // A payload re-renders the route with equal fonts in a new object.
   const key = JSON.stringify(fonts);
-  useLayoutEffect(() => insertRouteFonts(JSON.parse(key) as AppRouteFonts), [key]);
+  useLayoutEffect(
+    // `key` is the JSON of `fonts` above, so parsing it gives back an AppRouteFonts.
+    // oxlint-disable-next-line vinext/no-json-parse-assertion
+    () => insertRouteFonts(JSON.parse(key) as AppRouteFonts),
+    [key],
+  );
   return null;
 }

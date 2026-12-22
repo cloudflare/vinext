@@ -266,7 +266,8 @@ export type ResolvePagesPageDataOptions = {
   /** Build-time default locale, which can differ from a domain's render default. */
   staticPathsDefaultLocale?: string;
   isrCacheKey: (router: string, pathname: string) => string;
-  isrGet: (key: string) => Promise<ISRCacheEntry | null>;
+  /** `ctx.autoExport` marks the lookup of an automatically static page's prerendered HTML. */
+  isrGet: (key: string, ctx?: { autoExport?: boolean }) => Promise<ISRCacheEntry | null>;
   hasPrerenderedPages?: boolean;
   isrSet: (
     key: string,
@@ -810,6 +811,7 @@ function buildPagesRedirectResponse(
   props: PagesRenderProps = { pageProps: {} },
   method: "getStaticProps" | "getServerSideProps" = "getStaticProps",
   responseHeaders?: Headers,
+  dataStatus?: number,
 ): Response {
   const resolved = resolvePagesRedirect(redirect, {
     method,
@@ -840,7 +842,10 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
-    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, { headers });
+    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, {
+      headers,
+      status: dataStatus,
+    });
   }
 
   const location = resolvePagesRedirectLocation(resolved, options.basePath);
@@ -1193,6 +1198,7 @@ export async function resolvePagesPageData(
   ) {
     const cached = await options.isrGet(
       options.isrCacheKey("pages", options.isrCachePathname ?? options.routeUrl.split("?")[0]),
+      { autoExport: true },
     );
     const value = cached?.value.value;
     if (cached && !cached.isStale && !cached.isExpired && value?.kind === "PAGES") {
@@ -1447,6 +1453,9 @@ export async function resolvePagesPageData(
           renderProps,
           "getServerSideProps",
           responseHeaders,
+          // Next.js ends a data redirect on the same res getServerSideProps
+          // wrote, so a status it set there is kept.
+          res.statusCode,
         ),
       };
     }

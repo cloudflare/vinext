@@ -22,13 +22,14 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable, pipeline } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
+import { REBUILD_IMPORT_PARAM } from "./rebuild-import-param.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -77,7 +78,7 @@ import {
   isNextDataPathname,
   parseNextDataPathname,
   shouldAddTrailingSlashToPagesDataPath,
-  buildNextDataNotFoundResponse,
+  buildStaleNextDataNotFoundResponse,
   encodeUrlParserIgnoredCharacters,
   urlParserCreatesPagesDataPath,
 } from "./pages-data-route.js";
@@ -134,9 +135,10 @@ import { evaluateStaticPreconditions } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
-import { readStaticFileSignal } from "./static-file-signal.js";
+import { readStaticFileSignal, type NodeStaticFileHost } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
+import { prerenderEndpointErrorBody } from "./prerender-error-log.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
@@ -180,16 +182,20 @@ function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: 
  * diverge between the two copies. See
  * https://github.com/cloudflare/vinext/issues/1923.
  *
- * A `?t=<mtime>` query string is appended only when the same path is
- * imported again after a rebuild (different mtime) — e.g. test suites that
- * rebuild a fixture to the same output path within one process — where the
- * bare URL's cache entry would return the stale previous build. Note this
- * rebuild branch trades the single-instance guarantee back: chunks that
- * import the entry by bare path still resolve to the FIRST build's cache
- * entry, so freshness and single-instance only hold together on the first
- * import of a path. Production processes import each entry path exactly
- * once and always get both. {@link importServerEntryModule} refreshes the
- * fixed-name per-build values module itself.
+ * A `?vinext-rebuild=<mtime>` query string is appended only when the same
+ * path is imported again after a rebuild (different mtime) — e.g. test suites
+ * that rebuild a fixture to the same output path within one process — where
+ * the bare URL's cache entry would return the stale previous build.
+ * {@link importServerEntryModule} then passes the query on to every module
+ * the entry loads from its output roots (see enableRebuildImportScope), so
+ * the rebuilt entry, its chunks and the fixed-name SSR entry form a module
+ * graph of their own, and chunks importing the entry back resolve to the
+ * rebuilt instance, and drops the output's CommonJS modules from the
+ * `require` cache. Production processes import each entry path exactly once
+ * and never take this branch. {@link importServerEntryModule} also refreshes
+ * the fixed-name per-build values module itself, for loaders that bypass
+ * Node's resolve hooks (the Vitest module runner), where only the entry is
+ * reloaded.
  *
  * The entry is imported via its canonical real path: the bundler
  * canonicalizes module ids with fs.realpathSync.native, so chunks evaluate
@@ -217,9 +223,9 @@ export function resolveServerEntryImportUrl(
   }
   bare.buildValuesVersion ??= buildValuesVersion;
   if (bare.buildValuesVersion === buildValuesVersion || buildValuesVersion === undefined) {
-    return bare.mtime === mtime ? href : `${href}?t=${mtime}`;
+    return bare.mtime === mtime ? href : `${href}?${REBUILD_IMPORT_PARAM}=${mtime}`;
   }
-  return `${href}?t=${mtime}-${buildValuesVersion}`;
+  return `${href}?${REBUILD_IMPORT_PARAM}=${mtime}-${buildValuesVersion}`;
 }
 
 export function rememberCurrentServerEntryImportMtime(entryPath: string): void {
@@ -330,7 +336,15 @@ export async function importServerEntryModule(
   const entryRequire = createServerEntryRequire(entryPath);
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
-  return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  if (!entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) return load();
+  // The entry is imported under its real path, whose directory a symlinked
+  // entry file does not share.
+  const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];
+  // Loaded only for a same-path rebuild, so a server that imports each entry
+  // once never loads the hook or `node:worker_threads`.
+  const { importRebuiltServerEntry } = await import("./rebuild-import-scope.js");
+  return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
@@ -511,10 +525,12 @@ const IMAGE_REPRESENTATION_HEADERS = buildCacheStateHeaders(IMAGE_RESPONSE_CACHE
 // scope so the Set allocation happens once at module load instead of per response.
 // All entries must be lowercase.
 const OMIT_BODY_HEADERS: ReadonlySet<string> = new Set(["content-length", "content-type"]);
+// A configured Content-Range is kept: Next.js copies routing headers onto the
+// response, and its `send` only replaces or removes Content-Range for 206, 416
+// and 304 responses (see `omitContentRange`).
 const OMIT_STATIC_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   "content-encoding",
   "content-length",
-  "content-range",
   "content-type",
   // Only a page's recorded special error carries it; see markPrerenderSpecialError.
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -533,6 +549,19 @@ function omitHeadersCaseInsensitive(
     filtered[key] = value;
   }
   return filtered;
+}
+
+const OMIT_CONTENT_RANGE_HEADERS: ReadonlySet<string> = new Set(["content-range"]);
+
+/**
+ * Drop an application Content-Range from a static file's 206, 416 or 304
+ * response, which Next.js's `send` replaces with the file's own range (206,
+ * 416) or removes (304).
+ */
+function omitContentRange(
+  headersRecord: Record<string, string | string[]> | undefined,
+): Record<string, string | string[]> | undefined {
+  return headersRecord && omitHeadersCaseInsensitive(headersRecord, OMIT_CONTENT_RANGE_HEADERS);
 }
 
 function readHeaderCaseInsensitive(
@@ -859,6 +888,24 @@ function withImageSourceCacheControl(
 }
 
 /**
+ * Node frames a 204 or 205 with whatever Content-Length it is given, but the
+ * file's length doesn't apply to them: a 204 carries none and a 205 an empty
+ * body (RFC 9110, sections 15.3.5 and 15.3.6). Other statuses are unchanged.
+ */
+function withNoBodyStatusFraming(
+  status: number,
+  headers: Record<string, string | string[]>,
+): Record<string, string | string[]> {
+  if (status !== 204 && status !== 205) return headers;
+  const framed: Record<string, string | string[]> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "content-length") framed[name] = value;
+  }
+  if (status === 205) framed["Content-Length"] = "0";
+  return framed;
+}
+
+/**
  * Try to serve a static file from the client build directory.
  *
  * When a `StaticFileCache` is provided, lookups are pure in-memory Map.get()
@@ -982,9 +1029,13 @@ async function tryServeStatic(
     }
 
     if (preconditionResult === "not-modified") {
+      const notModifiedExtraHeaders = omitContentRange(extraHeaders);
       const notModifiedHeaders = variesByEncoding
-        ? mergeVaryHeader({ ...notModifiedBaseHeaders, ...extraHeaders }, "Accept-Encoding")
-        : { ...notModifiedBaseHeaders, ...extraHeaders };
+        ? mergeVaryHeader(
+            { ...notModifiedBaseHeaders, ...notModifiedExtraHeaders },
+            "Accept-Encoding",
+          )
+        : { ...notModifiedBaseHeaders, ...notModifiedExtraHeaders };
       if (selected !== "identity") notModifiedHeaders["Content-Encoding"] = selected;
       res.writeHead(304, notModifiedHeaders);
       res.end();
@@ -1003,7 +1054,7 @@ async function tryServeStatic(
     if (range.kind === "unsatisfiable") {
       res.writeHead(416, {
         ...notModifiedBaseHeaders,
-        ...extraHeaders,
+        ...omitContentRange(extraHeaders),
         "Content-Type": entry.original.headers["Content-Type"],
         "Accept-Ranges": "bytes",
         "Content-Range": `bytes */${entry.original.size}`,
@@ -1018,7 +1069,7 @@ async function tryServeStatic(
       const length = range.end - range.start + 1;
       const rangeHeaders = {
         ...originalHeaders,
-        ...extraHeaders,
+        ...omitContentRange(extraHeaders),
         ...representationHeaders,
         "Accept-Ranges": "bytes",
         "Content-Length": String(length),
@@ -1048,7 +1099,10 @@ async function tryServeStatic(
     };
     res.writeHead(
       responseStatus,
-      variesByEncoding ? mergeVaryHeader(responseHeaders, "Accept-Encoding") : responseHeaders,
+      withNoBodyStatusFraming(
+        responseStatus,
+        variesByEncoding ? mergeVaryHeader(responseHeaders, "Accept-Encoding") : responseHeaders,
+      ),
     );
 
     if (omitBody || req.method === "HEAD") {
@@ -1150,7 +1204,7 @@ async function tryServeStatic(
       "Cache-Control": cacheControl,
       ETag: etag,
       "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
-      ...extraHeaders,
+      ...omitContentRange(extraHeaders),
     };
     const notModifiedHeaders = isCompressible
       ? mergeVaryHeader(notModifiedBaseHeaders, "Accept-Encoding")
@@ -1172,7 +1226,7 @@ async function tryServeStatic(
 
   if (range.kind === "unsatisfiable") {
     res.writeHead(416, {
-      ...baseHeaders,
+      ...omitContentRange(baseHeaders),
       "Content-Range": `bytes */${resolved.size}`,
     });
     res.end();
@@ -1182,7 +1236,7 @@ async function tryServeStatic(
   if (range.kind === "range") {
     const length = range.end - range.start + 1;
     const rangeHeaders = {
-      ...baseHeaders,
+      ...omitContentRange(baseHeaders),
       ...representationHeaders,
       "Content-Length": String(length),
       "Content-Range": `bytes ${range.start}-${range.end}/${resolved.size}`,
@@ -1204,9 +1258,12 @@ async function tryServeStatic(
     // ahead of time, so Node.js uses chunked transfer encoding.
     res.writeHead(
       responseStatus,
-      mergeVaryHeader(
-        { ...baseHeaders, ...representationHeaders, "Content-Encoding": encoding },
-        "Accept-Encoding",
+      withNoBodyStatusFraming(
+        responseStatus,
+        mergeVaryHeader(
+          { ...baseHeaders, ...representationHeaders, "Content-Encoding": encoding },
+          "Accept-Encoding",
+        ),
       ),
     );
     if (omitBody || req.method === "HEAD") {
@@ -1232,7 +1289,10 @@ async function tryServeStatic(
   };
   res.writeHead(
     responseStatus,
-    isCompressible ? mergeVaryHeader(identityHeaders, "Accept-Encoding") : identityHeaders,
+    withNoBodyStatusFraming(
+      responseStatus,
+      isCompressible ? mergeVaryHeader(identityHeaders, "Accept-Encoding") : identityHeaders,
+    ),
   );
   if (omitBody || req.method === "HEAD") {
     res.end();
@@ -1778,6 +1838,20 @@ function resolveAppRouterHandler(
   process.exit(1);
 }
 
+/**
+ * Serve prerendered Pages Router routes from `prerendered-routes` on a memory
+ * cache miss, as `next start` reads `.next/server/pages`. Skipped for the
+ * prerender's own server, which must render the pages it writes.
+ */
+async function installPrerenderedPagesReader(
+  serverDir: string,
+  purpose: ProdServerOptions["purpose"],
+): Promise<void> {
+  // Loaded on demand for the same reason as seed-cache below.
+  const { installPrerenderedPagesReader: install } = await import("./prerendered-pages.js");
+  install(purpose === "prerender" ? null : serverDir);
+}
+
 type AppRouterPrerenderSeeder = (serverDir: string) => Promise<number>;
 
 // Loaded on demand: seed-cache imports React, which picks its development or
@@ -2058,6 +2132,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
   // Seed the memory cache with pre-rendered routes so the first request to
   // any pre-rendered page is a cache HIT instead of a full re-render.
+  if (appRouterHasPagesDir) await installPrerenderedPagesReader(serverDir, purpose);
   const seedPrerenderedRoutes = resolveAppRouterPrerenderSeeder(rscModule);
   const seededRoutes = await runWithServerEntryRequire(rscEntryRequire, () =>
     seedPrerenderedRoutes(serverDir),
@@ -2314,6 +2389,12 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         ctx.recordPrerenderSpecialError = (marker) => {
           recorded.marker = marker;
         };
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running the proxy, so a proxy
+        // that redirects or blocks the concrete path can't fail them.
+        if (prerenderSecret && req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret) {
+          ctx.isBuildPrerender = true;
+        }
       }
       const response = await rscHandler(request, ctx);
       if (request.signal.aborted) {
@@ -2427,6 +2508,11 @@ type PagesRouterServerOptions = {
   clientDir: string;
   serverDir: string;
   serverEntryPath: string;
+  /**
+   * Where the prerender wrote `vinext-prerender.json` and `prerendered-routes`
+   * (`<build.outDir>/server`). Defaults to `serverDir`.
+   */
+  prerenderServerDir?: string;
   compress: boolean;
   purpose?: ProdServerOptions["purpose"];
 };
@@ -2452,6 +2538,21 @@ function isPagesServerEntryPageRoute(value: unknown): value is PagesServerEntryP
 
 function readPagesServerEntryPageRoutes(value: unknown): PagesServerEntryPageRoute[] | undefined {
   return Array.isArray(value) && value.every(isPagesServerEntryPageRoute) ? value : undefined;
+}
+
+// The staged headers a page's `res` starts from: its cache policy, and a data
+// request's matched path, which Next.js sets on `res` before the page renders.
+const INITIAL_PAGE_RESPONSE_HEADERS = ["Cache-Control", "x-nextjs-matched-path"] as const;
+
+function initialPageResponseHeaders(stagedHeaders: Headers | undefined): Headers | undefined {
+  let headers: Headers | undefined;
+  for (const name of INITIAL_PAGE_RESPONSE_HEADERS) {
+    const value = stagedHeaders?.get(name);
+    if (value === null || value === undefined) continue;
+    headers ??= new Headers();
+    headers.set(name, value);
+  }
+  return headers;
 }
 
 /**
@@ -2484,6 +2585,8 @@ async function startPagesRouterServer(options: PagesRouterServerOptions) {
 export async function createPagesPreviewHandler(options: {
   clientDir: string;
   serverDir: string;
+  /** Where the prerender wrote its manifest and pages, when not `serverDir`. */
+  prerenderServerDir?: string;
   host: string;
   port: number;
 }): Promise<((req: IncomingMessage, res: ServerResponse) => void) | null> {
@@ -2497,8 +2600,60 @@ export async function createPagesPreviewHandler(options: {
     clientDir,
     serverDir,
     serverEntryPath,
+    prerenderServerDir: options.prerenderServerDir && path.resolve(options.prerenderServerDir),
     compress: false,
   });
+}
+
+/**
+ * Serve the public files that static-file signals name from `dir`, as
+ * `vinext start` serves them. @vitejs/plugin-rsc's dev and preview handlers
+ * write the App entry's response as is, so the Vite dev server (with public/)
+ * and `vite preview` (with the client build output, which doesn't change, so
+ * `cache` reads it once) attach this to each request. Compression is left to
+ * Vite, as in the Pages preview handler.
+ */
+export async function createNodeStaticFileHost(
+  dir: string,
+  { cache = false }: { cache?: boolean } = {},
+): Promise<NodeStaticFileHost> {
+  const resolvedDir = path.resolve(dir);
+  const staticCache = cache ? await StaticFileCache.create(resolvedDir) : undefined;
+  return async (req, res, file) => {
+    const originalRequestHeaders = req.headers;
+    // Middleware's request-header overrides replace the request's headers,
+    // as in the Workers asset fetch.
+    if (file.requestHeaders) req.headers = toIncomingHttpHeaders(file.requestHeaders);
+    let served: boolean;
+    try {
+      served = await tryServeStatic(
+        req,
+        res,
+        resolvedDir,
+        // The signal is the file's URL pathname, which tryServeStatic decodes.
+        file.urlPathname,
+        false,
+        staticCache,
+        omitHeadersCaseInsensitive(
+          mergeResponseHeaders({}, new Response(null, { headers: file.headers })),
+          OMIT_STATIC_RESPONSE_HEADERS,
+        ),
+        file.status,
+      );
+    } finally {
+      req.headers = originalRequestHeaders;
+    }
+    // tryServeStatic resolves once a stream starts; the caller ends the
+    // response when this resolves.
+    if (served) await waitForNodeResponseCompletion(res);
+    return served;
+  };
+}
+
+function toIncomingHttpHeaders(headers: Headers): IncomingMessage["headers"] {
+  const incoming: IncomingMessage["headers"] = {};
+  for (const [name, value] of headers) incoming[name] = value;
+  return incoming;
 }
 
 async function createPagesRouterRequestHandler(
@@ -2604,6 +2759,8 @@ async function createPagesRouterRequestHandler(
     crossOrigin: vinextConfig?.crossOrigin ?? "",
   });
 
+  await installPrerenderedPagesReader(options.prerenderServerDir ?? serverDir, purpose);
+
   // Build the static file metadata cache at startup (same as App Router).
   const staticCache = await StaticFileCache.create(clientDir);
 
@@ -2696,8 +2853,11 @@ async function createPagesRouterRequestHandler(
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
-        res.writeHead(500);
-        res.end((e as Error).message);
+        // The build prints the error with its stack, as `next build` does.
+        // Build the body before the head, so nothing can fail in between.
+        const body = JSON.stringify(prerenderEndpointErrorBody(e));
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(body);
       }
       return;
     }
@@ -2790,7 +2950,10 @@ async function createPagesRouterRequestHandler(
         if (!dataMatch) {
           // Wrong buildId (or malformed) — surface a JSON 404 so the client
           // hard-navigates instead of silently rendering an empty page.
-          const notFound = buildNextDataNotFoundResponse();
+          const notFound = buildStaleNextDataNotFoundResponse(
+            req.method,
+            req.headers["sec-fetch-dest"],
+          );
           if (!skipProxyUrlNormalize) {
             await sendWebResponse(notFound, req, res, compress);
             return;
@@ -2832,7 +2995,9 @@ async function createPagesRouterRequestHandler(
       // middleware sees them.
       const reqHeaders = filterInternalHeaders(rawReqHeaders);
       if (revalidationHostname) reqHeaders.set("host", revalidationHostname);
-      const method = req.method ?? "GET";
+      // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in
+      // that Pages code maps back to the real method.
+      const method = toFetchRequestMethod(req.method) ?? "GET";
       const signal = signalFromNodeResponse(res);
       // Match Next.js: an already-aborted request carries no body.
       const hasBody = method !== "GET" && method !== "HEAD" && !signal.aborted;
@@ -2956,6 +3121,12 @@ async function createPagesRouterRequestHandler(
         isDataReq,
         isDataRequest,
         hasMiddleware,
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running middleware.
+        isBuildPrerender:
+          purpose === "prerender" &&
+          !!prerenderSecret &&
+          req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret,
         middlewareRequest,
         dataNotFoundResponse,
         ctx: undefined, // Node has no platform ExecutionContext; each handler below creates its own
@@ -2995,9 +3166,7 @@ async function createPagesRouterRequestHandler(
                     ...options,
                     originalUrl: originalRenderUrl,
                   },
-                  stagedHeaders?.has("Cache-Control")
-                    ? new Headers({ "Cache-Control": stagedHeaders.get("Cache-Control")! })
-                    : undefined,
+                  initialPageResponseHeaders(stagedHeaders),
                 )
             : null,
         handleApi:

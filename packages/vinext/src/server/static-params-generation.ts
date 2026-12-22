@@ -86,6 +86,7 @@ export function runStaticParamsGeneration<T>(
     // Next.js' implicit tags name the route handler, not the request's pathname.
     ctx.currentFetchSoftTags = buildAppStaticParamsTags(routeSegments, "route");
     ctx.dynamicFetchUrls = new Set<string>();
+    ctx.uncachedFetchUrls = new Set<string>();
     // Like a page's check, the generator memoizes its own fetches, whichever
     // branch runs it. Next.js' build store reads cached data even during an
     // on-demand revalidation.

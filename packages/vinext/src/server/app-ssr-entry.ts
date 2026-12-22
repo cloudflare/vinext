@@ -4,6 +4,7 @@ import "./server-globals.js";
 import type { ReactElement, ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import {
+  preinit,
   preinitModule,
   preloadModule,
   type PreinitModuleOptions,
@@ -63,7 +64,9 @@ import {
   createNavigationRuntimeRscMetadataScript,
   createRscEmbedTransform,
   createTickBufferedTransform,
+  removeStylesheetPrecedenceAnchorLink,
   rewriteInlineCssStylesheetLinks,
+  STYLESHEET_PRECEDENCE_ANCHOR,
   waitAtLeastOneReactRenderTask,
   type InitialNavigationCacheMetadata,
 } from "./app-ssr-stream.js";
@@ -79,7 +82,7 @@ import {
 import { AppElementsWire, type AppWireElements } from "./app-elements.js";
 import { createInitialBfcacheMaps } from "./app-bfcache-identity.js";
 import { createAppRouteTree } from "./app-route-tree.js";
-import { BfcacheIdentityMapContext } from "vinext/shims/slot";
+import { BfcacheIdentityMapContext, ElementStylesheetsContext } from "vinext/shims/slot";
 import { AppRouterContext } from "vinext/shims/internal/app-router-context";
 import {
   createClientReferencePreloader,
@@ -89,7 +92,9 @@ import {
   createStreamedClientReferences,
   resetStreamedClientReferences,
   renderStreamedStylesheets,
+  renderElementStylesheets,
   runWithStreamedClientReferences,
+  setPayloadElements,
   wrapClientReferenceRequire,
 } from "./app-streamed-client-references.js";
 import { RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
@@ -104,9 +109,27 @@ import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigati
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
-import { setPagesClientAssets, type PagesClientAssets } from "./pages-client-assets.js";
+import {
+  getSubresourceIntegrity,
+  setPagesClientAssets,
+  type PagesClientAssets,
+} from "./pages-client-assets.js";
 
 setPagesClientAssets(pagesClientAssets as PagesClientAssets);
+
+/**
+ * The `integrity` of a framework script this render names, from the build's
+ * `experimental.sri` hashes. Next.js adds it to the scripts it names itself
+ * (required-scripts.tsx), never to chunks the Flight client loads.
+ */
+function scriptIntegrity(url: string): string | undefined {
+  return getSubresourceIntegrity(pagesClientAssets as PagesClientAssets, url);
+}
+
+function createIntegrityAttribute(url: string): string {
+  const integrity = scriptIntegrity(url);
+  return integrity === undefined ? "" : ` integrity="${escapeHtmlAttr(integrity)}"`;
+}
 
 /**
  * `@types/react-dom` does not yet type `maxHeadersLength` (it pairs with the
@@ -189,8 +212,39 @@ function buildBootstrapModuleScript(
   return (
     `<script type="module"${createNonceAttribute(nonce)} src="` +
     escapeHtmlAttr(bootstrapModuleUrl) +
-    `"${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
+    `"${createIntegrityAttribute(bootstrapModuleUrl)}${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
   );
+}
+
+/**
+ * With SRI on, the error document's `<link rel="modulepreload">` for each
+ * bootstrap chunk the browser entry imports. Integrity on the entry's script
+ * doesn't cover its imports: a modulepreload with integrity does, as the
+ * entry's imports reuse it. Next.js's error document preinits its required
+ * scripts with their integrity
+ * (packages/next/src/server/app-render/app-render.tsx, `errorPreinitScripts`).
+ * Without SRI there's no hash, so the document stays as it was.
+ */
+function buildErrorShellIntegrityPreloads(nonce?: string, crossOrigin?: string): string {
+  if (!pagesClientAssets.subresourceIntegrity) return "";
+  const crossOriginAttribute =
+    crossOrigin === undefined
+      ? ""
+      : ` crossorigin="${crossOrigin === "use-credentials" ? "use-credentials" : ""}"`;
+  let links = "";
+  for (const moduleUrl of [
+    ...(pagesClientAssets.appBootstrapPreinitModules ?? []),
+    ...(pagesClientAssets.appBootstrapPreloadModules ?? []),
+    ...(pagesClientAssets.appRouteManifestModule ? [pagesClientAssets.appRouteManifestModule] : []),
+  ]) {
+    const integrityAttribute = createIntegrityAttribute(moduleUrl);
+    if (!integrityAttribute) continue;
+    links +=
+      `<link rel="modulepreload"${createNonceAttribute(nonce)} href="` +
+      escapeHtmlAttr(moduleUrl) +
+      `"${integrityAttribute}${crossOriginAttribute} fetchPriority="low"/>`;
+  }
+  return links;
 }
 
 function renderSsrErrorDocumentShell(
@@ -206,10 +260,13 @@ function renderSsrErrorDocumentShell(
     // Like Next.js's NonIndex, which the error document's 500 status turns on.
     .replace("<head>", '<head><meta name="robots" content="noindex"/>')
     .replace("<style>", '<style data-vinext-error-shell-style="">');
-  const bootstrapScript = buildBootstrapModuleScript(bootstrapModuleUrl, nonce, crossOrigin);
-  if (!bootstrapScript) {
+  const bootstrapModuleScript = buildBootstrapModuleScript(bootstrapModuleUrl, nonce, crossOrigin);
+  if (!bootstrapModuleScript) {
     return createUtf8Stream(`<!DOCTYPE html>${html}`);
   }
+  // Ahead of the entry's script, so its imports reuse these fetches.
+  const bootstrapScript =
+    buildErrorShellIntegrityPreloads(nonce, crossOrigin) + bootstrapModuleScript;
 
   const documentClose = "</body></html>";
   if (!html.endsWith(documentClose)) {
@@ -340,7 +397,7 @@ function extractBootstrapModuleUrl(bootstrapScriptContent?: string): string | un
 
 function buildModulePreloadHtml(bootstrapModuleUrl?: string, nonce?: string): string {
   if (!bootstrapModuleUrl) return "";
-  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}" crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
+  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}"${createIntegrityAttribute(bootstrapModuleUrl)} crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
 }
 
 function buildHeadInjectionHtml(
@@ -600,8 +657,17 @@ export async function handleSsr(
         }
 
         let flightRoot: PromiseLike<AppWireElements> | null = null;
+        // The inline CSS manifest is set before any request (see below).
+        const renderStylesheetsForElement = (elementId: string): ReactNode =>
+          renderElementStylesheets(streamedReferences, elementId, globalThis.__VINEXT_INLINE_CSS__);
 
         function VinextFlightRoot(): ReactNode {
+          // Before the payload's client references link any stylesheet, so the
+          // layouts' link ahead of them (see STYLESHEET_PRECEDENCE_ANCHOR).
+          preinit(STYLESHEET_PRECEDENCE_ANCHOR.href, {
+            as: "style",
+            precedence: STYLESHEET_PRECEDENCE_ANCHOR.precedence,
+          });
           // Browsers fetch module scripts at high priority, ahead of the
           // document's own content. Next.js loads these chunks with classic
           // async scripts, which they fetch at low priority, and React
@@ -612,6 +678,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(moduleUrl),
               nonce: options?.scriptNonce,
             } as PreinitModuleOptions);
           }
@@ -623,6 +690,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(moduleUrl),
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -636,6 +704,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(pagesClientAssets.appRouteManifestModule),
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -650,6 +719,7 @@ export async function handleSsr(
           }
           const wireElements = use(flightRoot);
           const elements = AppElementsWire.decode(wireElements);
+          setPayloadElements(streamedReferences, Object.keys(elements));
           const metadata = AppElementsWire.readMetadata(elements);
           const bfcacheMaps = createInitialBfcacheMaps({
             elements,
@@ -664,7 +734,11 @@ export async function handleSsr(
           const identityMapTree = createReactElement(
             BfcacheIdentityMapContext.Provider,
             { value: bfcacheMaps.identities },
-            routeTree,
+            createReactElement(
+              ElementStylesheetsContext.Provider,
+              { value: renderStylesheetsForElement },
+              routeTree,
+            ),
           );
           // During SSR we only provide the id *map*, seeded entirely with the
           // INITIAL_BFCACHE_ID sentinel. BfcacheSlotBoundary may still publish a
@@ -785,13 +859,19 @@ export async function handleSsr(
           //    `<script type="module" src=…>` tag, so nonce-based CSP
           //    (`script-src 'nonce-…' 'strict-dynamic'`) keeps working.
           bootstrapModules: bootstrapModuleUrl
-            ? [{ src: bootstrapModuleUrl, crossOrigin: assetCrossOrigin }]
+            ? [
+                {
+                  src: bootstrapModuleUrl,
+                  crossOrigin: assetCrossOrigin,
+                  integrity: scriptIntegrity(bootstrapModuleUrl),
+                },
+              ]
             : undefined,
           formState: options?.formState ?? null,
           nonce: options?.scriptNonce,
           onHeaders: captureHeaders
             ? (headers: Headers) => {
-                const link = headers.get("Link");
+                const link = removeStylesheetPrecedenceAnchorLink(headers.get("Link") ?? "");
                 if (link) {
                   reactLinkHeader = link;
                 }
@@ -1107,6 +1187,9 @@ export async function handleSsr(
           return traceMetaHTML;
         };
         let didInjectHeadHTML = false;
+        // The head's links for the streamed and linked references' stylesheets
+        // (set below, before React writes its head).
+        let streamedStylesheetsHTML = "";
         let headHidQuery = false;
         let didSendRenderedSearch = false;
         // A render that turns dynamic after the head hid its query won't be
@@ -1160,7 +1243,7 @@ export async function handleSsr(
               // The transform inlines Fizz's stylesheet links before it adds
               // this HTML, so inline the streamed ones here.
               rewriteInlineCssStylesheetLinks(
-                renderStreamedStylesheets(streamedReferences),
+                streamedStylesheetsHTML,
                 inlineCssManifest,
                 "",
                 options?.scriptNonce,
@@ -1189,6 +1272,13 @@ export async function handleSsr(
         if (shouldDelayInitialHtmlPull) {
           await waitAtLeastOneReactRenderTask();
         }
+
+        // The pipe below pulls React's stream as it starts, which writes the
+        // shell's head; a stylesheet linked after that only gets a late
+        // preload. So the head's streamed stylesheets are decided here, not
+        // when the transform splices them a tick or more later, by when a
+        // reference the Flight client read would count as linked.
+        streamedStylesheetsHTML = renderStreamedStylesheets(streamedReferences);
 
         const finalStream = deferUntilStreamConsumed(
           htmlStream.pipeThrough(

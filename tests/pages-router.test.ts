@@ -32,6 +32,7 @@ import {
   serverDefinesWithBuildValues,
   sourceVinextWorkerDeps,
   startFixtureServer,
+  testCacheDir,
 } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
@@ -591,6 +592,24 @@ async function buildPagesFixtureToOutDir(rootDir: string, outDir: string): Promi
       rolldownOptions: { input: "virtual:vinext-client-entry" },
     },
   });
+}
+
+/**
+ * Build a Pages fixture from its current source into a fresh temporary
+ * directory, so a suite never serves a bundle an earlier run left behind.
+ * The caller removes the returned directory when it is done.
+ */
+async function buildPagesFixtureToFreshOutDir(rootDir: string, prefix: string): Promise<string> {
+  const outDir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+  // The server bundle keeps its dependencies external: resolve them from the
+  // repository's node_modules, as they would from <fixture>/dist.
+  await fsp.symlink(
+    path.resolve(import.meta.dirname, "../node_modules"),
+    path.join(outDir, "node_modules"),
+    "junction",
+  );
+  await buildPagesFixtureToOutDir(rootDir, outDir);
+  return outDir;
 }
 
 function unwrapStartedProdServer(
@@ -1496,6 +1515,110 @@ describe("Pages Router integration", () => {
     expect(JSON.parse(nextDataMatch![1]).buildId).toBe("test-build-id");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path. In dev,
+        // Vite's asset plugin answers a script request for an asset extension
+        // (below), so the script request asks for a path without one.
+        const pathname = dest === "script" ? "missing" : "missing.png";
+        const res = await fetch(`${baseUrl}/subresource-404/${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the custom 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/nonexistent`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers, for an unmatched path and a
+    // `fallback: false` rejection; its other headers stay.
+    for (const pathname of ["/subresource-404/mw-status.png", "/blog/mw-status-rejected"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
+    }
+
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${baseUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // Next.js routes a `fallback: false` rejection on (NoFallbackError) and
+    // doesn't normalize a stale buildId's data URL (resolve-routes.ts), so
+    // both reach the same 404 case.
+    for (const pathname of ["/blog/nonexistent-post", "/_next/data/stale-build/about.json"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("cache-control"), pathname).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(await res.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/blog/nonexistent-post`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+    const staleData = await fetch(`${baseUrl}/_next/data/stale-build/about.json`, {
+      headers: { "sec-fetch-dest": "empty" },
+    });
+    expect(staleData.status).toBe(404);
+    expect(staleData.headers.get("content-type")).toContain("application/json");
+
+    // Vite dev only: its asset plugin answers a script request for an asset
+    // extension with the asset's URL module before vinext sees it. It renders
+    // no page; production sends the plain-text 404 (production server test).
+    const viteAsset = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+      headers: { "sec-fetch-dest": "script" },
+    });
+    expect(viteAsset.status).toBe(200);
+    expect(viteAsset.headers.get("content-type")).toBe("text/javascript");
+    expect(await viteAsset.text()).toMatch(
+      /^export default "\/@fs\/subresource-404\/missing\.png"/,
+    );
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Ported from Next.js: test/integration/404-page/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/integration/404-page/test/index.test.ts
   it("answers a direct /404 request with 404 in dev", async () => {
@@ -1518,6 +1641,9 @@ describe("Pages Router integration", () => {
     const res = await fetch(`${baseUrl}/_next/data/test-build-id/500.json`);
     expect(res.status).toBe(500);
     expect(res.headers.get("content-type")).toContain("text/html");
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct /500 request its status.
+    expect(res.headers.get("x-nextjs-matched-path")).toBe("/500");
     expect(await res.text()).toContain("custom pages/500");
   });
 
@@ -1990,6 +2116,7 @@ export default function About({ source }) { return <h1>{source}</h1>; }
       response.text(),
     );
     expect(hydrationProxy).toContain("dev-error-overlay");
+    expect(hydrationProxy).toContain("overlay.interceptPagesDevConsoleErrors()");
     expect(hydrationProxy).toContain("overlay.installDevErrorOverlay()");
     expect(hydrationProxy).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
     expect(hydrationProxy).toContain("overlay.reportInitialDevServerErrors()");
@@ -3735,6 +3862,83 @@ export const config = { matcher: "${matcher}" };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
     });
 
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${baseUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Node sends a body with 205, and fetch hides it, so read it raw. The
+      // dev data response drops it, as the production fetch response does,
+      // with the framing headers getServerSideProps set: a Content-Length
+      // left behind makes the client wait for bytes that never arrive. Node
+      // frames the empty body itself, with a zero-length chunk.
+      const getRaw = (query: string) =>
+        new Promise<{ status: number; body: string; length?: string; encoding?: string }>(
+          (resolve, reject) => {
+            const req = httpGet(
+              `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?${query}`,
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.on("end", () =>
+                  resolve({
+                    status: res.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString(),
+                    length: res.headers["content-length"],
+                    encoding: res.headers["content-encoding"],
+                  }),
+                );
+                res.on("error", reject);
+              },
+            ).on("error", reject);
+            req.setTimeout(5000, () => req.destroy(new Error(`timed out: ${query}`)));
+          },
+        );
+      const bodyless = { status: 205, body: "", length: undefined, encoding: undefined };
+      await expect(getRaw("status=205")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1&redirect=1")).resolves.toEqual(bodyless);
+    });
+
     it("returns { pageProps } JSON for a getStaticProps page", async () => {
       // /isr-test uses getStaticProps with revalidate; the data endpoint
       // must bypass the HTML ISR cache and surface the props as JSON
@@ -4620,6 +4824,7 @@ describe("Virtual server entry generation", () => {
     // Create a minimal server just to access the plugin's virtual module
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4645,6 +4850,7 @@ describe("Virtual server entry generation", () => {
     // A mismatch prevents client-side hydration for dynamic route pages.
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4686,7 +4892,9 @@ describe("Virtual server entry generation", () => {
     // Next.js includes /_app files in every Pages document before collecting
     // stylesheets:
     // .nextjs-ref/packages/next/src/pages/_document.tsx getDocumentFiles().
-    const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-")));
+    const tmpDir = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-")),
+    );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     fs.unlinkSync(path.join(tmpDir, "node_modules"));
     symlinkDir(
@@ -4716,6 +4924,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         vinext({ appDir: tmpDir }),
@@ -4809,6 +5018,7 @@ describe("Virtual server entry generation", () => {
     const realTmpDir = fs.realpathSync.native(tmpDir);
     const testServer = await createServer({
       root: realTmpDir,
+      cacheDir: testCacheDir(realTmpDir),
       configFile: false,
       plugins: [
         {
@@ -4869,6 +5079,7 @@ describe("Virtual server entry generation", () => {
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -4915,6 +5126,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -4956,6 +5168,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -4992,13 +5205,14 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages _app stylesheet metadata updates when _app imports change", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-hmr-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     const appPath = fixture.appPath;
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5043,13 +5257,14 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages _app stylesheet metadata updates when transitive imports change", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-transitive-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     const transitivePath = path.join(tmpDir, "lib", "transitive.ts");
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5100,7 +5315,7 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages client assets re-resolve only edited modules until tsconfig.json changes", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-reuse-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
@@ -5108,6 +5323,7 @@ describe("Virtual server entry generation", () => {
     const resolveImporters: string[] = [];
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         {
@@ -5173,6 +5389,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: linkDir,
+      cacheDir: testCacheDir(linkDir),
       configFile: false,
       plugins: [vinext({ appDir: linkDir })],
       server: { port: 0, cors: false },
@@ -5210,7 +5427,7 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages client assets follow an imported stylesheet symlink being retargeted", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-retarget-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
@@ -5227,6 +5444,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5282,6 +5500,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5323,6 +5542,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       environments: { ssr: { optimizeDeps: { noDiscovery: false } } },
@@ -5442,6 +5662,7 @@ describe("Virtual server entry generation", () => {
   it("client entry statically imports next/router so window.next.router is set before hydration", async () => {
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -5495,6 +5716,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5539,7 +5761,7 @@ describe("Virtual server entry generation", () => {
     // Ported from Next.js:
     // test/development/pages-dir/custom-app-hmr/index.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/development/pages-dir/custom-app-hmr/index.test.ts
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-fast-refresh-")),
     );
     const sharedPath = path.join(tmpDir, "lib", "shared.ts");
@@ -5558,6 +5780,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -6224,31 +6447,27 @@ export const marker = "mdx-evaluated";
 });
 
 describe("Production build", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let sharedOutDir: Promise<string> | undefined;
 
-  afterAll(() => {
-    // Clean up build output
-    fs.rmSync(outDir, { recursive: true, force: true });
+  // Build the server and client bundles of the fixture from the current source,
+  // into a fresh directory, the first time a test asks for them. Only the tests
+  // that read the shared bundles call this, so each can run on its own (`-t`)
+  // and none picks up a bundle from an earlier run, while the tests that build
+  // their own app don't pay for (or fail on) this build.
+  function getSharedOutDir(): Promise<string> {
+    sharedOutDir ??= buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-build-");
+    return sharedOutDir;
+  }
+
+  afterAll(async () => {
+    const outDir = await sharedOutDir?.catch(() => undefined);
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
   });
 
   it("produces SSR server entry via vite build --ssr", async () => {
-    // Build the SSR bundle using the virtual server entry
-    await build({
-      root: FIXTURE_DIR,
-      configFile: false,
-      plugins: [vinext()],
-      logLevel: "silent",
-      build: {
-        outDir: path.join(outDir, "server"),
-        ssr: "virtual:vinext-server-entry",
-        rolldownOptions: {
-          output: {
-            entryFileNames: "entry.js",
-          },
-        },
-      },
-    });
-
+    const outDir = await getSharedOutDir();
     // Verify the server entry was produced
     const entryPath = path.join(outDir, "server", "entry.js");
     expect(fs.existsSync(entryPath)).toBe(true);
@@ -6491,22 +6710,7 @@ export const config = { matcher: ["/protected"] };
   });
 
   it("produces client bundle with page chunks and SSR manifest", async () => {
-    // Build the client bundle
-    await build({
-      root: FIXTURE_DIR,
-      configFile: false,
-      plugins: [vinext()],
-      logLevel: "silent",
-      build: {
-        outDir: path.join(outDir, "client"),
-        manifest: true,
-        ssrManifest: true,
-        rolldownOptions: {
-          input: "virtual:vinext-client-entry",
-        },
-      },
-    });
-
+    const outDir = await getSharedOutDir();
     // Verify client JS output exists under Next.js's canonical
     // `_next/static/chunks/` directory.
     const assetsDir = path.join(outDir, "client", "_next", "static", "chunks");
@@ -7676,36 +7880,9 @@ export default function CounterPage() {
   });
 
   it("serves pages from production build end-to-end", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Both should exist from prior tests
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      // Build if needed (tests may run in isolation)
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
 
     // Import the server entry
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
@@ -7982,12 +8159,14 @@ export default function CounterPage() {
   });
 
   it("server entry exports runMiddleware function", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     expect(typeof serverEntry.runMiddleware).toBe("function");
   });
 
   it("runMiddleware skips non-matching paths", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     // The middleware matcher is /((?!api|_next|favicon\.ico).*) so /api should not match
@@ -7998,6 +8177,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware handles redirect (/old-page -> /about)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/old-page");
@@ -8008,6 +8188,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware preserves responseHeaders on redirect (/redirect-with-cookies)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/redirect-with-cookies");
@@ -8027,6 +8208,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware handles rewrite (/rewritten -> /ssr)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/rewritten");
@@ -8036,6 +8218,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware preserves internal middleware cookie headers on rewrites", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/rewrite-with-cookie");
@@ -8051,24 +8234,8 @@ export default function CounterPage() {
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-rewrites/test/index.test.ts
   it("runMiddleware preserves external middleware rewrite destinations", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
-    if (!fs.existsSync(serverEntryPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: {
-            output: {
-              entryFileNames: "entry.js",
-            },
-          },
-        },
-      });
-    }
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/external-middleware-rewrite");
     const result = await serverEntry.runMiddleware(request);
@@ -8078,6 +8245,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware handles block (/blocked -> 403)", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/blocked");
@@ -8088,6 +8256,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware strips internal cookie headers from custom responses", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/blocked-with-cookie");
@@ -8100,6 +8269,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware sets x-custom-middleware header on matched paths", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     // /about matches the middleware but doesn't redirect/rewrite/block
@@ -8111,6 +8281,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware preserves x-middleware-request-* headers from NextResponse.next({ request: { headers } })", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     // /header-override triggers NextResponse.next({ request: { headers } }) which sets
@@ -8129,6 +8300,7 @@ export default function CounterPage() {
   });
 
   it("runMiddleware returns 500 when middleware throws", async () => {
+    const outDir = await getSharedOutDir();
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/middleware-throw");
@@ -8244,40 +8416,12 @@ export default function Page({ runtimePath }) {
 });
 
 describe("Production server middleware (Pages Router)", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let outDir: string;
   let prodServer: import("node:http").Server | undefined;
   let prodUrl: string;
 
   beforeAll(async () => {
-    const serverEntryPath = path.join(outDir, "server", "entry.js");
-    const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Build if needed (tests may run in isolation)
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
+    outDir = await buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-middleware-");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     prodServer = unwrapStartedProdServer(
@@ -8294,6 +8438,9 @@ describe("Production server middleware (Pages Router)", () => {
   afterAll(async () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+    }
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 
@@ -8502,6 +8649,36 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.status).toBe(405);
     expect(res.headers.get("allow")).toBe("GET, HEAD");
     expect(await res.text()).toContain("Method Not Allowed");
+  });
+
+  // Next.js 16.2.7 `next start` (webpack and Turbopack) renders Pages for
+  // TRACE: only route handlers and middleware build a Fetch Request. Node
+  // can't build one for TRACE, so the prod server carries it under a stand-in.
+  // fetch() forbids TRACE, so the requests go through node:http.
+  it("serves raw TRACE requests to Pages pages and API routes (prod)", async () => {
+    const trace = (requestPath: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpRequest(`${prodUrl}${requestPath}`, { method: "TRACE" }, (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (body += chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    const ssr = await trace("/ssr");
+    expect(ssr.status).toBe(200);
+    expect(ssr.body).toContain("Hello from getServerSideProps");
+
+    const staticPage = await trace("/about");
+    expect(staticPage.status).toBe(405);
+    expect(staticPage.body).toContain("Method Not Allowed");
+
+    const api = await trace("/api/hello");
+    expect(api.status).toBe(200);
+    expect(JSON.parse(api.body)).toEqual({ message: "Hello from API!" });
   });
 
   it("returns 405 with Allow: GET, HEAD on POST to an existing public file (prod)", async () => {
@@ -9249,6 +9426,95 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.status).toBe(404);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${prodUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the custom 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${prodUrl}/nonexistent`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${prodUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${prodUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers, for an unmatched path and a
+    // `fallback: false` rejection; its other headers stay.
+    for (const pathname of ["/subresource-404/mw-status.png", "/blog/mw-status-rejected"]) {
+      const res = await fetch(`${prodUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
+    }
+
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${prodUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // Next.js routes a `fallback: false` rejection on (NoFallbackError) and
+    // doesn't normalize a stale buildId's data URL (resolve-routes.ts), so
+    // both reach the same 404 case.
+    for (const pathname of ["/blog/nonexistent-post", "/_next/data/stale-build/about.json"]) {
+      const res = await fetch(`${prodUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("cache-control"), pathname).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(await res.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${prodUrl}/blog/nonexistent-post`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+    const staleData = await fetch(`${prodUrl}/_next/data/stale-build/about.json`, {
+      headers: { "sec-fetch-dest": "empty" },
+    });
+    expect(staleData.status).toBe(404);
+    expect(staleData.headers.get("content-type")).toContain("application/json");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${prodUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Next.js has no `.html` route aliases: `/about.html` is its own path.
   // Routing it as `/about` would bypass middleware gated on `/about`.
   it("routes .html request paths as written in production", async () => {
@@ -9306,6 +9572,73 @@ describe("Production server middleware (Pages Router)", () => {
       expect(res.headers.get("content-type")).toContain("application/json");
       const json = (await res.json()) as { pageProps: { message: string } };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
+    });
+
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${prodUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Next.js serializes the props before it drops the payload, so props
+      // JSON can't serialize still fail the request with no body to send.
+      const unserializable = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204&bigint=1`,
+      );
+      expect(unserializable.status).toBe(500);
+    });
+
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct `/500` request its status, so its data URL
+    // (answered with the HTML document) keeps it, as in dev.
+    it("decides the matched path for the /500 and /404 data responses", async () => {
+      const page = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/500.json`);
+      expect(page.status).toBe(500);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("x-nextjs-matched-path")).toBe("/500");
+
+      // Next.js sets a direct `/404` request's status only when it is not a
+      // data request (base-server.ts), so the `/404` data URL keeps it, as in dev.
+      const notFoundPage = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/404.json`);
+      expect(notFoundPage.headers.get("x-nextjs-matched-path")).toBe("/404");
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {
@@ -10298,40 +10631,12 @@ describe("Production Pages Router SSR streaming", () => {
 });
 
 describe("Production server next.config.js features (Pages Router)", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let outDir: string;
   let prodServer: import("node:http").Server | undefined;
   let prodUrl: string;
 
   beforeAll(async () => {
-    const serverEntryPath = path.join(outDir, "server", "entry.js");
-    const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Build if needed (tests may run in isolation)
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
+    outDir = await buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-next-config-");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     prodServer = unwrapStartedProdServer(
@@ -10348,6 +10653,9 @@ describe("Production server next.config.js features (Pages Router)", () => {
   afterAll(async () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+    }
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 

@@ -47,6 +47,16 @@ const NO_ROUTE_CLIENT_REFERENCES_EXPORT = "export const routeClientReferences = 
 
 type RscClientReferenceMeta = PluginApi["manager"]["clientReferenceMetaMap"][string];
 
+/**
+ * For each set of client references the same routes reach that holds
+ * references without rendered exports, its references' keys in the order the
+ * routes import them, each marked when it has no rendered exports.
+ */
+export type SharedRouteClientReferences = readonly (readonly {
+  key: string;
+  exportless: boolean;
+}[])[];
+
 type RscPluginWithApi = Plugin & {
   api?: PluginApi;
 };
@@ -176,7 +186,8 @@ function generateBrowserClientReferencesModule(loaderPath: string, eager: boolea
  * other reference outside every group. It imports
  * only each member's rendered exports, so unused exports and their
  * dependencies still tree-shake as they do with direct loaders. A member
- * without rendered exports is imported for its side effects. The last member
+ * without rendered exports is imported for its side effects; route groups
+ * leave such references out (see planClientReferenceGroups). The last member
  * is imported last (see build/client-reference-chunks.ts).
  */
 function generateClientReferenceModule(
@@ -271,6 +282,7 @@ function generateRouteClientReferencesExport(
     files,
     routes: Object.fromEntries(plan.preloads.routes),
     rendered: Object.fromEntries(plan.preloads.rendered),
+    renderedElements: Object.fromEntries(plan.preloads.renderedElements),
     staticFiles: plan.preloads.staticFiles.map(toIndices),
     routeless: plan.preloads.routeless,
     async: asyncPlaceholder,
@@ -296,9 +308,15 @@ export function createRscClientReferenceLoadersPlugin(
     grouping?: RscClientReferenceGroupingOptions;
     /**
      * Receives the client build's client reference modules: each resolved
-     * module id with the keys of the references it registers.
+     * module id with the keys of the references it registers. Also receives
+     * the references without rendered exports with the references the same
+     * routes reach, whose chunks link their stylesheets too (see
+     * build/client-reference-chunks.ts).
      */
-    onClientReferenceModules?: (modules: ReadonlyMap<string, readonly string[]>) => void;
+    onClientReferenceModules?: (
+      modules: ReadonlyMap<string, readonly string[]>,
+      sharedRouteReferences: SharedRouteClientReferences,
+    ) => void;
   } = {},
 ): Plugin {
   const { routes: routeOptions } = options;
@@ -357,7 +375,7 @@ export function createRscClientReferenceLoadersPlugin(
       }
       if (this.environment.name === "client") {
         referenceModules.clear();
-        options.onClientReferenceModules?.(new Map());
+        options.onClientReferenceModules?.(new Map(), []);
       }
     },
     buildEnd(error) {
@@ -455,6 +473,11 @@ export function createRscClientReferenceLoadersPlugin(
         const referenceKeys = new Map(
           metaEntries.map(([referenceId, meta]) => [referenceId, meta.referenceKey]),
         );
+        const exportless = new Set(
+          metaEntries
+            .filter(([, meta]) => meta.renderedExports.length === 0)
+            .map(([referenceId]) => referenceId),
+        );
         if (
           grouping &&
           groupingEnabled &&
@@ -463,6 +486,7 @@ export function createRscClientReferenceLoadersPlugin(
           planClientReferenceGroups({
             referenceIds,
             referenceKeys,
+            exportless,
             signatures: routeSignatures,
             costs: new Map([...referenceIds].map((referenceId) => [referenceId, 0])),
             maxCostBytes: 0,
@@ -580,6 +604,7 @@ export function createRscClientReferenceLoadersPlugin(
           const groups = planClientReferenceGroups({
             referenceIds,
             referenceKeys,
+            exportless,
             signatures: routeSignatures,
             costs,
             maxCostBytes: CLIENT_REFERENCE_GROUP_MAX_COST_BYTES,
@@ -600,6 +625,31 @@ export function createRscClientReferenceLoadersPlugin(
               // Asset deps for every member come from the shared group chunk.
               meta.groupChunkId = resolvedGroupId;
               grouped.add(meta);
+            }
+          }
+        }
+
+        // Route groups leave out references without rendered exports, so their
+        // code never runs, but their stylesheets still load with the
+        // references they would have joined: those reached by the same routes.
+        // The signatures map is in import order, which sets their CSS order
+        // (see build/client-reference-chunks.ts).
+        const sharedRouteReferences: { key: string; exportless: boolean }[][] = [];
+        if (grouping && groupingEnabled && isClientBuild && exportless.size > 0) {
+          const membersBySignature = new Map<string, { key: string; exportless: boolean }[]>();
+          for (const [referenceId, signature] of routeSignatures) {
+            if (!referenceIds.has(referenceId)) continue;
+            let members = membersBySignature.get(signature);
+            if (!members) membersBySignature.set(signature, (members = []));
+            members.push({
+              key: referenceKeys.get(referenceId)!,
+              exportless: exportless.has(referenceId),
+            });
+          }
+          for (const members of membersBySignature.values()) {
+            const withoutExports = members.filter((member) => member.exportless).length;
+            if (withoutExports > 0 && withoutExports < members.length) {
+              sharedRouteReferences.push(members);
             }
           }
         }
@@ -640,7 +690,7 @@ export function createRscClientReferenceLoadersPlugin(
             id: CLIENT_REFERENCE_CHUNKS_ID,
             preserveSignature: "strict",
           });
-          options.onClientReferenceModules?.(moduleKeys);
+          options.onClientReferenceModules?.(moduleKeys, sharedRouteReferences);
           return {
             code: generateBrowserClientReferencesModule(loaderPath, eager.length > 0),
             map: null,

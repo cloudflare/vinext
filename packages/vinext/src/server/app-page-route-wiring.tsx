@@ -1,4 +1,12 @@
-import { Fragment, Suspense, type ComponentType, type ReactNode } from "react";
+import {
+  cloneElement,
+  Fragment,
+  isValidElement,
+  Suspense,
+  type ComponentType,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import {
   AppElementsWire,
   APP_LAYOUT_IDS_KEY,
@@ -25,7 +33,7 @@ import {
   RedirectBoundary,
   UnauthorizedBoundary,
 } from "vinext/shims/error-boundary";
-import { AppRouterScrollTarget } from "vinext/shims/app-router-scroll";
+import { AppRouterScrollLeaf, AppRouterScrollTarget } from "vinext/shims/app-router-scroll";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import DefaultForbidden from "vinext/shims/default-forbidden";
 import DefaultNotFound from "vinext/shims/default-not-found";
@@ -33,26 +41,22 @@ import DefaultUnauthorized from "vinext/shims/default-unauthorized";
 import type { AppRouteSemanticIds } from "../routing/app-route-graph.js";
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-cache-key";
-import {
-  MetadataHead,
-  ViewportHead,
-  renderMetadataToHtml,
-  type Metadata,
-  type Viewport,
-} from "vinext/shims/metadata";
+import { MetadataHead, ViewportHead, type Metadata, type Viewport } from "vinext/shims/metadata";
 import {
   BfcacheChildrenBoundary,
   BfcacheSegmentBoundary,
   Children,
   HttpAccessFallbackSlot,
   ParallelSlot,
+  SegmentStylesheets,
   Slot,
 } from "vinext/shims/slot";
-import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
+import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
+import { StreamedMetadata } from "vinext/shims/streamed-icons";
+import { renderMetadataElementsToHtml } from "vinext/shims/metadata-html";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
-import { createInlineScriptTag, escapeHtmlAttr } from "./html.js";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   createAppRenderDependency,
@@ -914,8 +918,12 @@ function createStreamedIconKey(pathname: string, metadataHtml: string): string {
 }
 
 const STREAMED_ICON_KEY_PLACEHOLDER = "vinext-pending-streamed-icon-key";
+const STREAMED_ICON_ATTRIBUTE = "data-vinext-streamed-icon";
 
-const REINSERT_STREAMED_ICONS_SCRIPT = `document.querySelectorAll('body link[rel="icon"], body link[rel="apple-touch-icon"]').forEach(el => document.head.appendChild(el));const a='data-vinext-streamed-icon',o=el=>{const m=el.getAttribute(a),i=m.lastIndexOf(':');return Number(m.slice(i+1))};[...document.querySelectorAll('link['+a+']')].sort((l,r)=>o(l)-o(r)).forEach(el=>document.head.appendChild(el))`;
+function getMetadataTags(head: ReactElement): ReactElement[] {
+  const children: unknown = Reflect.get(head.props as object, "children");
+  return Array.isArray(children) ? children.filter((child) => isValidElement(child)) : [];
+}
 
 export function createAppPageRouteBodyMetadata(
   metadata: Metadata | null,
@@ -925,29 +933,24 @@ export function createAppPageRouteBodyMetadata(
 ): ReactNode {
   if (!metadata || metadataPlacement !== "body") return null;
   const streamedIconKey = hasStreamedIcons(metadata) ? STREAMED_ICON_KEY_PLACEHOLDER : undefined;
-  const renderedMetadataHtml = renderMetadataToHtml(metadata, { streamedIconKey });
-  const metadataKey = streamedIconKey ? createStreamedIconKey(pathname, renderedMetadataHtml) : "";
-  const metadataHtml = streamedIconKey
-    ? renderedMetadataHtml.replaceAll(
-        `<link data-vinext-streamed-icon="${STREAMED_ICON_KEY_PLACEHOLDER}:`,
-        // A replacer function keeps `$` sequences in the key literal.
-        () => `<link data-vinext-streamed-icon="${escapeHtmlAttr(metadataKey)}:`,
-      )
-    : renderedMetadataHtml;
-  const parserInsertedMetadataHtml =
-    metadataHtml + createInlineScriptTag(REINSERT_STREAMED_ICONS_SCRIPT, scriptNonce);
-  return (
-    <>
-      <div
-        hidden
-        suppressHydrationWarning
-        dangerouslySetInnerHTML={{
-          __html: parserInsertedMetadataHtml,
-        }}
-      />
-      <StreamedIconsInsertion metadataKey={metadataKey} />
-    </>
-  );
+  const head = MetadataHead({ metadata, streamedIconKey });
+  let tags = getMetadataTags(head);
+  let metadataKey = "";
+  if (streamedIconKey) {
+    metadataKey = createStreamedIconKey(pathname, renderMetadataElementsToHtml(head));
+    const markerPrefix = `${STREAMED_ICON_KEY_PLACEHOLDER}:`;
+    tags = tags.map((tag) => {
+      const marker: unknown = Reflect.get(tag.props as object, STREAMED_ICON_ATTRIBUTE);
+      return typeof marker === "string" && marker.startsWith(markerPrefix)
+        ? cloneElement(tag, {
+            [STREAMED_ICON_ATTRIBUTE]: `${metadataKey}:${marker.slice(markerPrefix.length)}`,
+          } as Record<string, string>)
+        : tag;
+    });
+  }
+  // The tags are sent as elements and serialized where they render, so the
+  // inline Flight payload doesn't repeat their markup.
+  return <StreamedMetadata tags={tags} metadataKey={metadataKey} scriptNonce={scriptNonce} />;
 }
 
 async function AppPageStreamingMetadata(props: {
@@ -1571,12 +1574,15 @@ export function buildAppPageElements<
   const pageContent = renderElementWithMetadataOutlet
     ? renderElementWithMetadataOutlet(streamingMetadataOutlet)
     : options.element;
+  // The scroll leaf mounts with the page content, inside its loading
+  // boundaries, so the route's scroll target can tell a suspended page apart.
+  const pageLeafContent = <AppRouterScrollLeaf>{pageContent}</AppRouterScrollLeaf>;
   const pageElement = PageLoadingComponent ? (
     <Suspense key={routeResetKey} fallback={<PageLoadingComponent />}>
-      {pageContent}
+      {pageLeafContent}
     </Suspense>
   ) : (
-    pageContent
+    pageLeafContent
   );
   if (!retainedElementIds.has(pageElementId)) {
     elements[pageElementId] = isPrefetchLoadingShell
@@ -1621,10 +1627,15 @@ export function buildAppPageElements<
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
       const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      // The route's scroll target renders inside this boundary, so its fallback
+      // would unmount it. Next.js wraps each segment's loading boundary in a
+      // scroll handler; this one keeps a pending hash for the page.
       templateElement = (
-        <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
-          {templateElement}
-        </Suspense>
+        <AppRouterScrollTarget>
+          <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
+            {templateElement}
+          </Suspense>
+        </AppRouterScrollTarget>
       );
     }
     elements[templateEntry.id] = renderAfterAppDependencies(templateElement, [
@@ -1698,10 +1709,15 @@ export function buildAppPageElements<
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
       const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      // The route's scroll target renders inside this boundary, so its fallback
+      // would unmount it. Next.js wraps each segment's loading boundary in a
+      // scroll handler; this one keeps a pending hash for the page.
       layoutElement = (
-        <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
-          {layoutElement}
-        </Suspense>
+        <AppRouterScrollTarget>
+          <Suspense key={loadingResetKey || routeResetKey} fallback={<AncestorLoadingComponent />}>
+            {layoutElement}
+          </Suspense>
+        </AppRouterScrollTarget>
       );
     }
     elements[layoutEntry.id] = renderAfterAppDependencies(layoutElement, [
@@ -1891,8 +1907,16 @@ export function buildAppPageElements<
         // chain into one wire element. Key only the page leaf so dynamic
         // siblings reset page-local client state while the surrounding slot
         // layouts keep their state, matching Next.js segment ownership.
+        // Below a layout of its own, the page reports when SSR reaches it for
+        // its stylesheets, as Next.js renders each segment's CSS beside it.
+        const hasSlotLayouts = hasSlotTreeOverride
+          ? (slotOverride?.layoutModules ?? []).some(Boolean)
+          : !!slot.layout || (slot.configLayouts ?? []).some(Boolean);
         slotElement = (
           <Fragment key={slotResetKey}>
+            {hasSlotLayouts ? (
+              <SegmentStylesheets id={slotSegmentElementKey(slotId, "page")} />
+            ) : null}
             {slotElement}
             {slotOverride?.metadataOutlet}
           </Fragment>
@@ -1960,6 +1984,7 @@ export function buildAppPageElements<
         ...rootEntries,
       ]);
     }
+    const outermostSlotLayoutPosition = Math.min(...branchLayouts.keys());
 
     const branchLoadings = new Map<number, AppPageComponent[]>();
     for (const entry of slotLoadingEntries) {
@@ -2073,7 +2098,7 @@ export function buildAppPageElements<
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
-        slotElement = createSlotLayoutElement(
+        const layoutElement = createSlotLayoutElement(
           layoutEntry.component,
           withUseCacheLayoutMarker(layoutEntry.component, {
             params: options.makeThenableParams(layoutEntry.params),
@@ -2082,6 +2107,18 @@ export function buildAppPageElements<
           targetIndex >= 0 ? targetIndex : undefined,
           prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
         );
+        // Each layout inside the outermost one reports when SSR reaches it for
+        // its stylesheets, as the page does, since an outer one may still be
+        // pending. The outermost renders with the slot's element.
+        slotElement =
+          treePosition === outermostSlotLayoutPosition && layoutIndex === 0 ? (
+            layoutElement
+          ) : (
+            <>
+              <SegmentStylesheets id={slotSegmentElementKey(slotId, treePosition)} />
+              {layoutElement}
+            </>
+          );
       }
     }
 
@@ -2151,7 +2188,7 @@ export function buildAppPageElements<
 
   if (isPrefetchLoadingShell) {
     // A prefetch loading shell is a cached payload, not a committed navigation,
-    // so it intentionally does not mount AppRouterScrollTarget — the scroll/focus
+    // so it intentionally does not mount AppRouterScrollTarget — the scroll
     // effect belongs to the real render that replaces this shell (handled in the
     // else branch below).
     if (prefetchLoadingComponent === null) {
@@ -2197,15 +2234,23 @@ export function buildAppPageElements<
       );
     }
 
-    // Mount the scroll/focus target *outside* the loading Suspense so it does
-    // not suspend with the page content. Next.js places ScrollAndMaybeFocusHandler
+    // Mount the scroll target *outside* the loading Suspense so it does
+    // not suspend with the page content. Next.js places its ScrollHandler
     // above the LoadingBoundary for the same reason: the handler must stay
     // committed while the loading.js fallback renders, so the default-navigation
     // scroll fires against the loading boundary's DOM (`should apply scroll when
     // loading.js is used`) and again when the final content commits — rather than
     // relying on a raw post-navigation scrollTo fallback that only runs after the
     // streamed content resolves.
-    routeChildren = <AppRouterScrollTarget>{routeChildren}</AppRouterScrollTarget>;
+    //
+    // A loading.tsx beside page.tsx is wrapped by Next.js' leaf scroll handler,
+    // which drops a hash it can't find yet; one above the page's segment is
+    // wrapped by an ancestor handler, which keeps the hash pending.
+    routeChildren = (
+      <AppRouterScrollTarget wrapsLeafLoadingBoundary={routeLoadingComponent !== null}>
+        {routeChildren}
+      </AppRouterScrollTarget>
+    );
   }
 
   const lastLayoutErrorModule =

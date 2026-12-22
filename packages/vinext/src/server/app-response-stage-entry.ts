@@ -15,6 +15,7 @@ import { registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
 import { registerConfiguredImageOptimizer } from "virtual:vinext-image-adapters";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+  isAppRouteMissRejection,
   isAppWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
 } from "./app-worker-stages.js";
@@ -118,6 +119,19 @@ export async function handleResponseStage(
   } else if (props.kind === "hybrid-pages" && options.regeneratesStoredEntry === true) {
     ctx = { ...ctx, isStoredEntryRegeneration: true };
   }
+  // The request stage authenticated this state against the build's prerender
+  // secret. The platform context was rebuilt on the way here (the CDN
+  // adapter's gateway and this stage both derive their own), so restore the
+  // server-owned build-prerender mark from it, as for discovery above. A
+  // cacheability probe carries the same secret, but must still see middleware
+  // to classify the route.
+  if (
+    props.kind === "app-full-request" &&
+    props.trustedPrerenderState !== null &&
+    props.cacheability.probeMode === null
+  ) {
+    ctx = { ...ctx, isBuildPrerender: true };
+  }
   return withResponseStageCacheability(
     {
       buildId: process.env.__VINEXT_BUILD_ID,
@@ -131,13 +145,17 @@ export async function handleResponseStage(
       rawManifest: __cacheabilityManifest,
       recomposesRequestScopedHeaders: props.kind === "app-page" && props.isRscRequest,
       keepsParamsHeader: props.kind === "app-page" && props.interceptionContext !== null,
-      // A Pages `fallback: false` rejection goes back to the request stage,
-      // which routes on; only the route that answers is admitted or probed.
+      // A Pages `fallback: false` or App dynamicParams = false rejection goes
+      // back to the request stage, which routes on; only the route that
+      // answers is admitted or probed.
       isInternalTransport:
         props.kind === "hybrid-pages" && props.noFallbackRoutes
           ? (rendered) =>
               rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
-          : undefined,
+          : (props.kind === "app-page" || props.kind === "app-route-handler") &&
+              props.reportRouteMiss
+            ? (rendered) => isAppRouteMissRejection(props, rendered)
+            : undefined,
       registerCacheAdapters: () => registerConfiguredCacheAdapters(env),
       request,
       representation: props.cacheability.representation,

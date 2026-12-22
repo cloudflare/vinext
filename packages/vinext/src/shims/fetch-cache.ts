@@ -444,7 +444,8 @@ function snapshotFetchRequest(
 // can't hold, like functions.
 function snapshotCf(cf: object): object {
   try {
-    return JSON.parse(JSON.stringify(cf)) as object;
+    const copy: unknown = JSON.parse(JSON.stringify(cf));
+    return copy !== null && typeof copy === "object" ? copy : cf;
   } catch {
     // Options JSON can't hold, like a cycle, are left for the runtime to reject.
     return cf;
@@ -765,6 +766,30 @@ const _gFetch = globalThis as unknown as Record<PropertyKey, unknown>;
 const originalFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
   globalThis.fetch) as typeof globalThis.fetch;
 
+// workerd's fetch() and Request reject every `cache` mode except "no-store"
+// and "no-cache" with `TypeError: Unsupported cache mode`, but a Next.js app
+// passes "force-cache" (and others) to steer the data cache. Next.js deletes
+// `init.cache` on the edge runtime for the same reason ("Cloudflare Workers
+// will throw an error", server/lib/patch-fetch.ts). The modes workerd supports
+// are kept, so the platform still applies them.
+// https://developers.cloudflare.com/workers/runtime-apis/request/#the-cache-property
+// `WebSocketPair` identifies workerd under any compatibility flags, and is
+// absent when a Worker build runs on Node through `vinext start`.
+const isWorkerdRuntime = "WebSocketPair" in globalThis;
+
+function toRuntimeFetchInit(init: RequestInit | undefined): RequestInit | undefined {
+  if (
+    !isWorkerdRuntime ||
+    init?.cache === undefined ||
+    init.cache === "no-store" ||
+    init.cache === "no-cache"
+  ) {
+    return init;
+  }
+  const { cache: _cache, ...rest } = init;
+  return rest;
+}
+
 const _noop = (): void => {};
 
 let _responseBodyRegistry: FinalizationRegistry<WeakRef<ReadableStream<Uint8Array>>> | undefined;
@@ -789,6 +814,141 @@ function addDynamicFetchObservation(input: string | URL | Request): void {
 function recordDynamicFetchObservation(input: string | URL | Request): void {
   if (isInsideAnyCacheScope()) return;
   addDynamicFetchObservation(input);
+}
+
+/**
+ * The fetch call whose synchronous part is running, so a fetch with no cache
+ * config is only recorded once the caller consumes its promise.
+ */
+let pendingUncachedFetch: PendingUncachedFetch | undefined;
+
+function markNoCacheConfigFetch(
+  input: string | URL | Request,
+  hasNoExplicitCacheConfig: boolean,
+): void {
+  if (!hasNoExplicitCacheConfig || isInsideAnyCacheScope()) return;
+  const url = getFetchObservationUrl(input);
+  if (pendingUncachedFetch) {
+    pendingUncachedFetch.url = url;
+    return;
+  }
+  _getState().uncachedFetchUrls.add(url);
+}
+
+/**
+ * A fetch with no cache config whose promise hasn't been consumed yet. Each
+ * consumer records the URL into its own request's state, so a promise kept in
+ * module scope and awaited by a later request counts in that request.
+ */
+type PendingUncachedFetch = { url?: string };
+
+/**
+ * A fetch promise that records its fetch, in the current request, whenever
+ * it's awaited or chained with `then`. With cacheComponents, Next.js returns a
+ * hanging promise for a fetch with no cache config in a prerender
+ * (`makeDynamicHangingPromise` in server/lib/patch-fetch.ts): a page that never
+ * waits on it still finishes its prerender and stays static. A `catch` or `finally` handler alone doesn't
+ * make the render wait either, so those return a promise that carries the
+ * tracking on and records once that promise is consumed, or once the handler
+ * itself runs. `await` itself goes through `then`, so a detached `then`
+ * handler still records. Derived promises are built by the native `then`
+ * (the species is this class), so a handler that returns its own derived
+ * promise still rejects with the native chaining-cycle TypeError.
+ */
+class ConsumptionTrackedPromise<T> extends Promise<T> {
+  pending: PendingUncachedFetch | undefined;
+
+  static track<T>(source: PromiseLike<T>, pending: PendingUncachedFetch): Promise<T> {
+    const tracked = new ConsumptionTrackedPromise<T>((resolve, reject) => {
+      source.then(resolve, reject);
+    });
+    tracked.pending = pending;
+    return tracked;
+  }
+
+  // oxlint-disable-next-line unicorn/no-thenable -- a Promise subclass; await must reach this then
+  override then<TResult1 = T, TResult2 = never>(
+    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    recordPendingFetch(this.pending);
+    // A derived promise, such as a memoized `fetch(url).then(r => r.json())`,
+    // records again in whichever request awaits it later.
+    return carryPendingFetch(super.then(onfulfilled, onrejected), this.pending);
+  }
+
+  // A detached handler still runs once the fetch settles, where Next.js's
+  // hanging promise never runs it during a prerender. Whatever it changes can
+  // reach the output, so the fetch counts as soon as the handler runs.
+  override catch<TResult = never>(
+    onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null,
+  ): Promise<T | TResult> {
+    const pending = this.pending;
+    const result = super.then(
+      undefined,
+      typeof onrejected === "function"
+        ? (reason: unknown) => {
+            recordPendingFetch(pending);
+            return onrejected(reason);
+          }
+        : onrejected,
+    );
+    return carryPendingFetch(result, pending);
+  }
+
+  override finally(onfinally?: (() => void) | null): Promise<T> {
+    const pending = this.pending;
+    const run =
+      typeof onfinally === "function"
+        ? () => {
+            recordPendingFetch(pending);
+            return Promise.resolve(onfinally());
+          }
+        : undefined;
+    const result = run
+      ? super.then(
+          (value) => run().then(() => value),
+          (reason: unknown) =>
+            run().then(() => {
+              throw reason;
+            }),
+        )
+      : super.then();
+    return carryPendingFetch(result, pending);
+  }
+}
+
+function carryPendingFetch<T>(promise: Promise<T>, pending: PendingUncachedFetch | undefined) {
+  if (pending && promise instanceof ConsumptionTrackedPromise) promise.pending = pending;
+  return promise;
+}
+
+function recordPendingFetch(pending: PendingUncachedFetch | undefined): void {
+  if (pending?.url === undefined) return;
+  _getState().uncachedFetchUrls.add(pending.url);
+}
+
+function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<Response> {
+  const previous = pendingUncachedFetch;
+  const pending: PendingUncachedFetch = {};
+  pendingUncachedFetch = pending;
+  let result: Promise<Response>;
+  try {
+    result = run();
+  } finally {
+    pendingUncachedFetch = previous;
+  }
+  if (pending.url === undefined) return result;
+  return ConsumptionTrackedPromise.track(result, pending);
+}
+
+function recordAutoNoCacheFetchObservation(
+  input: string | URL | Request,
+  hasNoExplicitCacheConfig: boolean,
+): void {
+  if (isInsideAnyCacheScope()) return;
+  addDynamicFetchObservation(input);
+  markNoCacheConfigFetch(input, hasNoExplicitCacheConfig);
 }
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
@@ -817,8 +977,11 @@ function lowerCurrentFetchRevalidate(revalidateSeconds: number): void {
   }
 }
 
+// Like Next.js's patch-fetch (`willConsumerServerCache`), a stale entry read in
+// a "use cache" or unstable_cache scope is refetched first, even in a dynamic
+// request, so that scope doesn't store the stale response and extend its life.
 function shouldRefreshStaleFetchInForeground(): boolean {
-  return _getState().refreshStaleFetchesInForeground;
+  return _getState().refreshStaleFetchesInForeground || isInsideAnyCacheScope();
 }
 
 async function buildFetchCacheValue(
@@ -903,10 +1066,29 @@ export function peekDynamicFetchObservations(): string[] {
   return [..._getState().dynamicFetchUrls].sort();
 }
 
+/**
+ * Whether the render made a fetch with no explicit cache config outside a cache
+ * scope. With cacheComponents, Next.js leaves such a fetch hanging in a
+ * prerender (`hasNoExplicitCacheConfig` in server/lib/patch-fetch.ts), so the
+ * page is dynamic. Cleared with the dynamic fetch observations.
+ */
+export function peekUncachedFetchObservation(): boolean {
+  return _getState().uncachedFetchUrls.size > 0;
+}
+
+/**
+ * Forget the fetches with no explicit cache config made so far, such as
+ * middleware's, so only the page render's own fetches count.
+ */
+export function discardUncachedFetchObservation(): void {
+  _getState().uncachedFetchUrls = new Set<string>();
+}
+
 export function consumeDynamicFetchObservations(): string[] {
   const state = _getState();
   const observed = [...state.dynamicFetchUrls].sort();
   state.dynamicFetchUrls = new Set<string>();
+  state.uncachedFetchUrls = new Set<string>();
   return observed;
 }
 
@@ -971,6 +1153,16 @@ function isCacheableFetch(
     cacheDirective === "force-cache" ||
     nextOpts?.revalidate === false ||
     (typeof nextOpts?.revalidate === "number" && nextOpts.revalidate > 0)
+  );
+}
+
+// The `next.revalidate` values Next.js's `validateRevalidate`
+// (server/lib/patch-fetch.ts) accepts: `false`, or a number that isn't NaN and
+// is greater than -1.
+function isValidRevalidateValue(revalidate: unknown): boolean {
+  return (
+    revalidate === false ||
+    (typeof revalidate === "number" && !Number.isNaN(revalidate) && revalidate > -1)
   );
 }
 
@@ -1172,6 +1364,7 @@ function dedupeFetch(
   input: string | URL | Request,
   init: RequestInit | undefined,
 ): Promise<Response> {
+  init = toRuntimeFetchInit(init);
   const state = _getState();
   const afterContext = isInsideUnifiedScope() ? getRequestContext().afterContext : null;
   // Once the request's dedupe entries have been released, at response close or
@@ -1266,6 +1459,10 @@ function dedupeFetch(
  * 5. Respects `next.tags` for tag-based invalidation via revalidateTag()
  */
 function createPatchedFetch(): typeof globalThis.fetch {
+  // Only cacheComponents renders read the uncached-fetch observations, so
+  // standard builds skip recording them and keep the plain fetch promise.
+  // Decided once, when the patch is installed.
+  const tracksUncachedFetches = String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
   const patchedFetch = async function patchedFetch(
     input: string | URL | Request,
     init?: RequestInit,
@@ -1305,8 +1502,29 @@ function createPatchedFetch(): typeof globalThis.fetch {
       return response;
     };
     const fetchCacheMode = state.currentFetchCacheMode;
+    const requestedCacheDirective = getFetchCacheDirective(input, init);
+    // Next.js's `hasNoExplicitCacheConfig` (server/lib/patch-fetch.ts): no
+    // route `fetchCache` (even "auto"), no call-level cache mode other than
+    // "default", and no `next.revalidate`. Tags don't count. With
+    // cacheComponents, a prerender leaves such a fetch hanging.
+    const hasNoExplicitCacheConfig =
+      tracksUncachedFetches &&
+      fetchCacheMode === null &&
+      (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
+      (nextOpts?.revalidate === undefined || nextOpts.revalidate === null);
+    // Next.js's `validateRevalidate` throws "Invalid revalidate value" for this
+    // whatever the fetch's other cache settings (unless they force it to 0,
+    // which makes the page dynamic anyway), so Next.js never stores its page.
+    // Count it as uncached in every combination.
+    if (
+      tracksUncachedFetches &&
+      nextOpts?.revalidate !== undefined &&
+      !isValidRevalidateValue(nextOpts.revalidate)
+    ) {
+      markNoCacheConfigFetch(input, true);
+    }
     const cacheDirective = resolveSegmentCacheDirective(
-      getFetchCacheDirective(input, init),
+      requestedCacheDirective,
       nextOpts,
       fetchCacheMode,
       state.currentForceDynamicFetchDefault,
@@ -1332,7 +1550,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     // If no caching options at all, just pass through to original fetch
     if (!nextOpts && !cacheDirective) {
-      recordDynamicFetchObservation(input);
+      recordAutoNoCacheFetchObservation(input, hasNoExplicitCacheConfig);
       return recordFetchOutcome(await dedupeFetch(input, init), "skip", "auto no cache");
     }
 
@@ -1347,7 +1565,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       nextOpts?.revalidate === 0
     ) {
       // Strip the `next` property before passing to real fetch
-      const cleanInit = stripNextFromInit(init, cacheDirective);
+      const cleanInit = stripNextFromInit(init);
       markUncachedFetchForPageOutput(input);
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", skipReason);
     }
@@ -1376,8 +1594,8 @@ function createPatchedFetch(): typeof globalThis.fetch {
       nextOpts?.revalidate === false ||
       (typeof nextOpts?.revalidate === "number" && nextOpts.revalidate > 0);
     if (!hasExplicitCacheOpt && hasAuthHeaders(input, init)) {
-      const cleanInit = stripNextFromInit(init, cacheDirective);
-      recordDynamicFetchObservation(input);
+      const cleanInit = stripNextFromInit(init);
+      recordAutoNoCacheFetchObservation(input, hasNoExplicitCacheConfig);
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
     }
 
@@ -1403,18 +1621,22 @@ function createPatchedFetch(): typeof globalThis.fetch {
       if (tags.length > 0) {
         const routeRevalidate = _getState().currentFetchRevalidate;
         if (routeRevalidate === 0) {
-          const cleanInit = stripNextFromInit(init, cacheDirective);
+          const cleanInit = stripNextFromInit(init);
           markUncachedFetchForPageOutput(input);
           return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "revalidate: 0");
         }
+        // Tags aren't a cache config, so with cacheComponents Next.js leaves
+        // this fetch hanging in a prerender unless the route or call sets one.
+        // Its fetch cache entry stays.
+        markNoCacheConfigFetch(input, hasNoExplicitCacheConfig);
         revalidateSeconds =
           routeRevalidate === null || routeRevalidate === Infinity
             ? ONE_YEAR_SECONDS
             : routeRevalidate;
       } else {
         // next: {} with no revalidate or tags — pass through
-        const cleanInit = stripNextFromInit(init, cacheDirective);
-        recordDynamicFetchObservation(input);
+        const cleanInit = stripNextFromInit(init);
+        recordAutoNoCacheFetchObservation(input, hasNoExplicitCacheConfig);
         return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
       }
     }
@@ -1445,31 +1667,32 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     const softTags = _getState().currentFetchSoftTags;
     let fetchInit: RequestInit | undefined;
-    ({ input, init: fetchInit } = snapshotFetchRequest(
-      input,
-      stripNextFromInit(init, cacheDirective),
-    ));
+    ({ input, init: fetchInit } = snapshotFetchRequest(input, stripNextFromInit(init)));
     const initBody = fetchInit.body;
     if (initBody !== undefined && initBody !== null && !isKeyableInitBody(initBody)) {
       // Any other body (an async iterable, or an object the runtime converts
       // to a string) is built into a Request as fetch itself would, and that
       // Request's bytes are keyed and it is sent.
-      input = new Request(input, fetchInit);
+      const runtimeInit = toRuntimeFetchInit(fetchInit);
+      input = new Request(input, runtimeInit);
       builtBodyRequests.add(input);
-      fetchInit = {};
+      // On workerd the Request can't hold a cache mode workerd rejects. Keep
+      // the caller's mode for the cache key: Next.js builds the key from
+      // `init.cache` before deleting it on the edge. Every send drops it again.
+      fetchInit = runtimeInit === fetchInit ? {} : { cache: fetchInit.cache };
     }
     let cacheKey: string;
     try {
       cacheKey = await buildFetchCacheKey(input, fetchInit);
       // Cache-key generation may consume and stash request bodies on fetchInit;
       // normalize again so the real fetch receives the restored body.
-      fetchInit = stripNextFromInit(fetchInit, cacheDirective);
+      fetchInit = stripNextFromInit(fetchInit);
     } catch (err) {
       if (
         err instanceof BodyTooLargeForCacheKeyError ||
         err instanceof SkipCacheKeyGenerationError
       ) {
-        fetchInit = stripNextFromInit(fetchInit, cacheDirective);
+        fetchInit = stripNextFromInit(fetchInit);
         // The developer opted into caching but we couldn't build a cache key
         // (body too large / unserializable). That is an internal vinext
         // limitation, not an explicit uncached-fetch decision, so additionally
@@ -1548,7 +1771,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
         // Background refetch — deduped so only one in-flight refetch runs
         // per cache key, preventing thundering herd on popular endpoints.
         if (!pendingRefetches.has(cacheKey)) {
-          const refetchPromise = originalFetch(input, fetchInit)
+          const refetchPromise = originalFetch(input, toRuntimeFetchInit(fetchInit))
             .then(async (freshResp) => {
               await writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
                 cloneForReturn: false,
@@ -1600,7 +1823,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     // Cache miss — fetch from network
     const response = await (mustBypassPendingRevalidation
-      ? originalFetch(input, fetchInit)
+      ? originalFetch(input, toRuntimeFetchInit(fetchInit))
       : dedupeFetch(input, fetchInit));
 
     const cacheValue = await buildFetchCacheValue(response, tags, revalidateSeconds);
@@ -1628,7 +1851,8 @@ function createPatchedFetch(): typeof globalThis.fetch {
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
       return originalFetch(input, init);
     }
-    return traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
+    const run = () => traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
+    return tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run();
   }) as typeof globalThis.fetch;
 }
 
@@ -1636,19 +1860,17 @@ function createPatchedFetch(): typeof globalThis.fetch {
  * Strip the `next` property from RequestInit before passing to real fetch.
  * The `next` property is not a standard fetch option and would cause warnings
  * in some environments.
+ *
+ * The segment's fetchCache mode is never written into the init: like Next.js
+ * (server/lib/patch-fetch.ts), it only steers the data cache, and the request
+ * keeps the caller's own `cache` option.
  */
-function stripNextFromInit(
-  init?: RequestInit,
-  cacheOverride?: RequestCache,
-): RequestInit | undefined {
+function stripNextFromInit(init?: RequestInit): RequestInit | undefined {
   if (!init) {
-    return cacheOverride === undefined ? undefined : { cache: cacheOverride };
+    return undefined;
   }
   const castInit = init as ExtendedRequestInit;
   const { next: _next, _ogBody, ...rest } = castInit;
-  if (cacheOverride !== undefined) {
-    rest.cache = cacheOverride;
-  }
   // Restore the original body if it was stashed by serializeBody (e.g. after
   // consuming a ReadableStream for cache key generation).
   if (_ogBody !== undefined) {
@@ -1710,6 +1932,7 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       uCtx.currentRequestTags = [];
       uCtx.currentFetchSoftTags = [];
       uCtx.dynamicFetchUrls = new Set<string>();
+      uCtx.uncachedFetchUrls = new Set<string>();
       uCtx.refreshStaleFetchesInForeground = false;
       uCtx.isFetchDedupeActive = true;
       uCtx.currentFetchDedupeEntries = new Map();
@@ -1725,6 +1948,7 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       currentForceDynamicFetchDefault: false,
       isDraftMode: false,
       dynamicFetchUrls: new Set<string>(),
+      uncachedFetchUrls: new Set<string>(),
       refreshStaleFetchesInForeground: false,
       isFetchDedupeActive: true,
       currentFetchDedupeEntries: new Map(),

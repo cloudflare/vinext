@@ -15,6 +15,7 @@ import {
   getActiveDraftModeState,
   getAndClearPendingCookies,
   getDraftModeCookieHeader,
+  getHeadersContext,
   isDraftModeRequest,
   markDynamicUsage,
   restoreDraftModeCookieHeader,
@@ -29,7 +30,11 @@ import {
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import { coalesceOnDemandResponse, type ISRCacheEntry } from "./isr-cache.js";
-import { notFoundResponse } from "./http-error-responses.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundResponse,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import {
   getAppRouteHandlerRevalidateSeconds,
   hasAppRouteHandlerDefaultExport,
@@ -67,6 +72,10 @@ import { runStaticParamsGeneration } from "./static-params-generation.js";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { reportRequestError } from "./instrumentation.js";
 import { applyCdnResponseBuildIdentityHeaders } from "./cache-control.js";
+import {
+  markAppRouteHandlerOwnCachePolicy,
+  takeAppRouteHandlerOwnCachePolicyMarker,
+} from "./route-handler-cache-policy-marker.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
 import {
   isOnDemandRevalidateRequest,
@@ -122,7 +131,7 @@ type DispatchAppRouteHandlerOptions = {
    * Called on a dynamicParams = false miss. When it returns true, routing
    * resumes with the fallback rewrites, so the miss renders no 404.
    */
-  resumeRoutingAfterMiss?: () => boolean;
+  resumeRoutingAfterMiss?: () => boolean | Promise<boolean>;
   request: Request;
   route: AppRouteHandlerDispatchRoute;
   scheduleBackgroundRegeneration: RouteHandlerBackgroundRegenerator;
@@ -254,11 +263,24 @@ async function runInRouteHandlerRevalidationContext(
 export async function dispatchAppRouteHandler(
   options: DispatchAppRouteHandlerOptions,
 ): Promise<Response> {
-  return traceResponseStart(await dispatchAppRouteHandlerImpl(options));
+  // Set per dispatch, so it holds however the response is rebuilt after
+  // execution (adapter identity headers, immutable fetch() responses).
+  const handlerPolicy = { kept: false };
+  const response = await dispatchAppRouteHandlerImpl(options, handlerPolicy);
+  // A bypassed handler keeps the Cache-Control it set itself, as Next.js sends
+  // it. The request stage reasserts the never-cache policy on every other
+  // bypassed response, after next.config headers.
+  // Dispatch alone decides the marker: any other copy of it is dropped.
+  return traceResponseStart(
+    options.bypassSharedCache === true && handlerPolicy.kept
+      ? markAppRouteHandlerOwnCachePolicy(response)
+      : takeAppRouteHandlerOwnCachePolicyMarker(response).response,
+  );
 }
 
 async function dispatchAppRouteHandlerImpl(
   options: DispatchAppRouteHandlerOptions,
+  handlerPolicy: { kept: boolean },
 ): Promise<Response> {
   const { route } = options;
   const handler = route.routeHandler;
@@ -325,11 +347,28 @@ async function dispatchAppRouteHandlerImpl(
     setCurrentFetchCacheMode(null);
     setCurrentFetchRevalidate(null);
     setCurrentForceDynamicFetchDefault(false);
-    if (options.resumeRoutingAfterMiss?.()) {
+    if (await options.resumeRoutingAfterMiss?.()) {
       // The fallback rewrite's response carries the draft-mode transition.
       if (initialDraftModeCookie) restoreDraftModeCookieHeader(initialDraftModeCookie);
       // Routing discards this response, so it marks nothing for the request.
       return new Response(null, { status: 404 });
+    }
+    // Next.js routes the rejection on to router-server.ts's 404 case, where a
+    // subresource (an image, a font...) gets the plain-text 404 instead of
+    // the not-found page (`isNonHtmlSecFetchDest()`).
+    if (
+      isNonHtmlSubresourceRequest(
+        options.request.method,
+        (getHeadersContext()?.headers ?? options.request.headers).get("sec-fetch-dest"),
+      )
+    ) {
+      // Like Next.js, keep the staged cookies and middleware headers, but its
+      // 404 case sets the status and content type after middleware's.
+      const finalized = finalizeFrameworkResponse(notFoundStaticAssetResponse());
+      finalized.body?.cancel().catch(() => {});
+      return markRouteMissResponse(
+        notFoundStaticAssetResponse(finalized.headers, options.request.method),
+      );
     }
     if (!options.renderNotFound) {
       return markRouteMissResponse(finalizeFrameworkResponse(notFoundResponse()));
@@ -500,6 +539,9 @@ async function dispatchAppRouteHandlerImpl(
       isRevalidation,
       basePath: options.basePath,
       bypassSharedCache: options.bypassSharedCache,
+      onHandlerCachePolicy() {
+        handlerPolicy.kept = true;
+      },
       buildPageCacheTags(pathname, extraTags) {
         return buildRouteHandlerPageCacheTags(pathname, extraTags, route.routeSegments);
       },

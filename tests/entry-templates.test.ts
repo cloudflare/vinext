@@ -40,6 +40,10 @@ import {
 } from "../packages/vinext/src/entries/pages-server-entry.js";
 import { resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import {
+  VIRTUAL_USE_CACHE_MEMORY_SIZE,
+  generateUseCacheMemorySizeModule,
+} from "../packages/vinext/src/entries/use-cache-memory-size-module.js";
+import {
   buildAppRouteGraph,
   type RouteManifest,
   type RouteManifestInterception,
@@ -58,6 +62,8 @@ import {
   loadMdxEsmReader,
   pageExtensionsIncludeMdx,
 } from "../packages/vinext/src/utils/mdx-scan.js";
+
+const USE_CACHE_MEMORY_SIZE_IMPORT = `import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};`;
 
 // ── Minimal App Router route fixtures ─────────────────────────────────
 // Use stable absolute paths so tests don't depend on the machine.
@@ -2206,6 +2212,62 @@ describe("App Router generated manifest construction", () => {
 // ── App Router entry template error paths ────────────────────────────
 
 describe("App Router entry templates", () => {
+  it('sizes plain "use cache" memory in the App request stage before user modules evaluate', () => {
+    // Middleware and instrumentation can run "use cache" at top level, before (or
+    // without) the response stage that configures the memory cache handler.
+    // Imports evaluate in order, before the entry's body.
+    for (const instrumentationPath of [null, "/tmp/test/instrumentation.ts"]) {
+      const code = generateAppRequestRscEntry(
+        "/tmp/test/app",
+        minimalAppRoutes,
+        "/tmp/test/middleware.ts",
+        [],
+        null,
+        "",
+        false,
+        { cacheMaxMemorySize: 0 },
+        instrumentationPath,
+      );
+      const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+      expect(sizeImport).toBeGreaterThan(-1);
+      expect(sizeImport).toBeLessThan(code.indexOf('"/tmp/test/middleware.ts"'));
+      if (instrumentationPath) {
+        expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(instrumentationPath)));
+      }
+      expect(code).not.toContain("configureMemoryCacheHandler");
+    }
+  });
+
+  it('sizes plain "use cache" memory in the App response entry before user modules evaluate', () => {
+    const code = generateRscEntry(
+      "/tmp/test/app",
+      minimalAppRoutes,
+      "/tmp/test/middleware.ts",
+      [],
+      null,
+      "",
+      false,
+      { cacheMaxMemorySize: 0 },
+      "/tmp/test/instrumentation.ts",
+    );
+    const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+    expect(sizeImport).toBeGreaterThan(-1);
+    expect(sizeImport).toBeLessThan(code.indexOf('"/tmp/test/instrumentation.ts"'));
+    expect(sizeImport).toBeLessThan(code.indexOf('"/tmp/test/app/page.tsx"'));
+    // The data cache handler is still configured in the body.
+    expect(code).toContain("__configureMemoryCacheHandler({ cacheMaxMemorySize: 0 });");
+  });
+
+  it('generates the module that sizes plain "use cache" memory', () => {
+    expect(generateUseCacheMemorySizeModule(0)).toBe(
+      'import { configureUseCacheMemorySize } from "vinext/shims/cache-handler";\n' +
+        "configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });\n",
+    );
+    expect(generateUseCacheMemorySizeModule(undefined)).toContain(
+      "configureUseCacheMemorySize({ cacheMaxMemorySize: undefined });",
+    );
+  });
+
   it("generates a parseable module-free App request stage", () => {
     const code = generateAppRequestRscEntry(
       "/tmp/test/app",
@@ -2226,7 +2288,7 @@ describe("App Router entry templates", () => {
       'import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry"',
     );
     expect(code).toContain(
-      "matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);",
+      "matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);",
     );
     expect(code).not.toContain("virtual:vinext-rsc-entry");
     expect(code).toContain(
@@ -2781,7 +2843,7 @@ describe("App Router entry templates", () => {
 
     expect(() => parseAst(code)).not.toThrow();
     expect(code).toContain(
-      "async matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);",
+      "async matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);",
     );
   });
 
@@ -3491,6 +3553,12 @@ describe("Pages Router entry template", () => {
       // The build ID comes from the server define, never a literal (#5140).
       expect(code).toContain("export const buildId = process.env.__VINEXT_BUILD_ID ?? null");
       expect(code).not.toContain('"split-build"');
+      // Middleware and instrumentation can run plain "use cache" at top level in
+      // this stage, so its memory is sized before they evaluate.
+      const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+      expect(sizeImport).toBeGreaterThan(-1);
+      expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(toSlash(instrumentationPath))));
+      expect(code).not.toContain("configureMemoryCacheHandler");
       expect(code).toContain("export const hasRequestAwareDocument = true");
       expect(code).toContain('dataKind: "static"');
       expect(code).toContain('pattern: "/api/hello"');
@@ -3537,6 +3605,11 @@ describe("Pages Router entry template", () => {
 
       expect(code).toContain(JSON.stringify(toSlash(pagePath)));
       expect(code).toContain(JSON.stringify(toSlash(apiPath)));
+      // Plain "use cache" memory is sized before pages or instrumentation evaluate.
+      const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+      expect(sizeImport).toBeGreaterThan(-1);
+      expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(toSlash(pagePath))));
+      expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(toSlash(instrumentationPath))));
       expect(code).toContain("createPagesPageHandler");
       expect(code).toContain("handlePagesApiRoute");
       expect(code).toContain("return _reportRequestError(");
@@ -4006,6 +4079,7 @@ describe("Pages Router entry template", () => {
       expect(overlayImportIndex).toBeGreaterThanOrEqual(0);
       expect(pageLoadIndex).toBeGreaterThanOrEqual(0);
       expect(hydrateRootIndex).toBeGreaterThanOrEqual(0);
+      expect(code).toContain("overlay.interceptPagesDevConsoleErrors()");
       expect(code).toContain("overlay.installDevErrorOverlay()");
       expect(code).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
       expect(code).toContain("overlay.reportInitialDevServerErrors()");

@@ -19,6 +19,10 @@
  */
 
 import { NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import { hasBasePath, restoreBasePath, stripBasePath } from "../utils/base-path.js";
 import { MIDDLEWARE_SKIP_HEADER } from "../utils/protocol-headers.js";
 import { cloneRequestWithUrl, hasUrlParserDotSegment } from "./request-pipeline.js";
@@ -175,14 +179,40 @@ export function buildNextDataPropsJsonResponse(
   safeJsonStringify: (value: unknown) => string,
   init?: ResponseInit,
 ): Response {
-  const body = safeJsonStringify(props);
+  // Serialize even when the body is dropped below: Next.js builds the JSON
+  // payload first, so props it can't serialize still fail the request.
+  const json = safeJsonStringify(props);
+  const status = init?.status ?? 200;
   const headers = new Headers(init?.headers);
   headers.set("Content-Type", "application/json");
+  // Fetch rejects any body with these statuses. Next.js sends the payload on a
+  // Node response, which drops it for 204 and 304, so keep the status (as the
+  // Pages Node compat layer does for 205 too) and send no body. Framing headers
+  // getServerSideProps set would describe bytes that never arrive.
+  const body = status === 204 || status === 205 || status === 304 ? null : json;
+  if (body === null) {
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    headers.delete("transfer-encoding");
+  }
   return new Response(body, {
-    status: init?.status ?? 200,
+    status,
     statusText: init?.statusText,
     headers,
   });
+}
+
+/**
+ * Whether a render for a `_next/data` request answered with the JSON data
+ * representation, judged from the response itself. A page that answers a
+ * data URL with its HTML document (`/500`) carries an HTML content type.
+ */
+export function isNextDataJsonResponse(response: Response): boolean {
+  const contentType = response.headers.get("content-type");
+  if (!contentType) return false;
+  const semicolon = contentType.indexOf(";");
+  const mediaType = semicolon === -1 ? contentType : contentType.slice(0, semicolon);
+  return mediaType.trim().toLowerCase() === "application/json";
 }
 
 /**
@@ -207,6 +237,22 @@ export function buildNextDataNotFoundResponse(): Response {
     headers[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
   }
   return new Response("{}", { status: 404, headers });
+}
+
+/**
+ * The 404 for a `_next/data` URL with another buildId (or a malformed one).
+ * Next.js doesn't normalize such a URL (resolve-routes.ts), so it reaches
+ * router-server.ts's 404 case, where a subresource (an image, a font...) gets
+ * the plain-text 404 (`isNonHtmlSecFetchDest()`). Anything else keeps the
+ * JSON miss.
+ */
+export function buildStaleNextDataNotFoundResponse(
+  method: string | undefined,
+  secFetchDest: string | string[] | null | undefined,
+): Response {
+  return isNonHtmlSubresourceRequest(method, secFetchDest)
+    ? notFoundStaticAssetResponse(undefined, method)
+    : buildNextDataNotFoundResponse();
 }
 
 export function buildMiddlewarePrefetchSkipResponse(matchedPathname: string): Response {
@@ -291,7 +337,10 @@ export function normalizePagesDataRequest(
       request,
       normalizedPathname: null,
       search: reqUrl.search,
-      notFoundResponse: buildNextDataNotFoundResponse(),
+      notFoundResponse: buildStaleNextDataNotFoundResponse(
+        request.method,
+        request.headers.get("sec-fetch-dest"),
+      ),
     };
   }
   const pagePathname = normalizeNextDataPagePathname(dataMatch.pagePathname, trailingSlash);

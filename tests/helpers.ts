@@ -117,10 +117,15 @@ if (process.env.VINEXT_PARALLEL_INTEGRATION === "true") {
   });
 }
 
-export function testCacheDir(fixtureDir: string): string | undefined {
+/**
+ * A Vite cacheDir of this worker's own for a fixture root. Pass a `name` for a
+ * server that runs while another server on the same root is live, so their
+ * optimizers don't share one cache.
+ */
+export function testCacheDir(fixtureDir: string, name?: string): string | undefined {
   if (process.env.VINEXT_PARALLEL_INTEGRATION !== "true") return undefined;
 
-  const fixture = path.resolve(fixtureDir);
+  const fixture = name ? `${path.resolve(fixtureDir)}\0${name}` : path.resolve(fixtureDir);
   let cacheDir = testCacheDirs.get(fixture);
   if (!cacheDir) {
     if (!testCacheRoot) {
@@ -165,6 +170,8 @@ export async function startFixtureServer(
     nextConfig?: NextConfigInput;
     /** Plugins listed ahead of vinext() in the plugins array. */
     prependPlugins?: PluginOption[];
+    /** Plugins listed after vinext() in the plugins array. */
+    appendPlugins?: PluginOption[];
     publicDir?: string | false;
     resolve?: { alias?: AliasOptions; preserveSymlinks?: boolean };
     server?: {
@@ -195,7 +202,7 @@ export async function startFixtureServer(
       nextConfig: opts?.nextConfig,
     });
   }
-  const plugins = [...(opts?.prependPlugins ?? []), plugin];
+  const plugins = [...(opts?.prependPlugins ?? []), plugin, ...(opts?.appendPlugins ?? [])];
 
   const server = await createServer({
     root: fixtureDir,
@@ -336,6 +343,38 @@ export async function createIsolatedFixture(
   symlinkDir(resolvedNodeModules, path.join(tmpDir, "node_modules"));
 
   return tmpDir;
+}
+
+/**
+ * Removal options for an isolated fixture's temp directory. `force` ignores a
+ * directory that is already gone; `maxRetries` retries a removal that fails
+ * with ENOTEMPTY, EBUSY or EPERM, as when a file lands in the directory while
+ * it is being removed.
+ */
+const ISOLATED_FIXTURE_RM_OPTIONS = {
+  recursive: true,
+  force: true,
+  maxRetries: 3,
+  retryDelay: 100,
+} as const;
+
+/**
+ * Remove a temp directory made by {@link createIsolatedFixture}, retrying a
+ * removal that races a late write, so cleanup can't fail a test whose
+ * assertions passed.
+ *
+ * A server's `close()` is expected to wait for its own writers (as dev route
+ * type generation does), so cleanup isn't the place to catch one that
+ * doesn't: give that writer a targeted test with a strict `rm`, like the
+ * route type generation test in tests/typegen.test.ts.
+ */
+export async function removeIsolatedFixture(dir: string): Promise<void> {
+  await fs.rm(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+}
+
+/** Synchronous {@link removeIsolatedFixture}, for cleanups that run synchronously. */
+export function removeIsolatedFixtureSync(dir: string): void {
+  fsSync.rmSync(dir, ISOLATED_FIXTURE_RM_OPTIONS);
 }
 
 /**
@@ -682,9 +721,15 @@ export async function buildAppFixture(
  * for both routers goes through a locally-spawned prod server over HTTP, the
  * same path used for plain Node builds.
  *
+ * Pass `cache` to build with an adapter config, such as the Workers Cache CDN
+ * adapter's staged gateway.
+ *
  * Returns `{ root, rscBundlePath }`.
  */
-export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
+export async function buildCloudflareAppFixture(
+  fixtureDir: string,
+  { cache }: { cache?: VinextCacheConfig } = {},
+): Promise<{
   root: string;
   rscBundlePath: string;
 }> {
@@ -694,25 +739,32 @@ export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
     undefined,
     path.join(fixtureDir, "node_modules"),
   );
-  const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
-  const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
-    cloudflare: (opts?: {
-      viteEnvironment?: { name: string; childEnvironments?: string[] };
-    }) => import("vite").Plugin;
-  };
+  // The caller owns `tmpDir` only once it is returned, so remove it here when
+  // the build fails.
+  try {
+    const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
+    const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
+      cloudflare: (opts?: {
+        viteEnvironment?: { name: string; childEnvironments?: string[] };
+      }) => import("vite").Plugin;
+    };
 
-  const { createBuilder } = await import("vite");
-  const builder = await createBuilder({
-    root: tmpDir,
-    cacheDir: testCacheDir(tmpDir),
-    configFile: false,
-    plugins: [
-      vinext({ appDir: tmpDir }),
-      cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
-    ],
-    logLevel: "silent",
-  });
-  await builder.buildApp();
+    const { createBuilder } = await import("vite");
+    const builder = await createBuilder({
+      root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
+      configFile: false,
+      plugins: [
+        vinext({ appDir: tmpDir, ...(cache ? { cache } : {}) }),
+        cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+      ],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+  } catch (error) {
+    await removeIsolatedFixture(tmpDir);
+    throw error;
+  }
 
   return {
     root: tmpDir,

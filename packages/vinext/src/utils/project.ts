@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import path from "pathslash";
 import { createRequire } from "node:module";
+import { isUnknownRecord } from "./record.js";
 
 // ─── CJS Config Handling ─────────────────────────────────────────────────────
 
@@ -85,8 +86,8 @@ export function ensureViteConfigCompatibility(
   const pkgPath = path.join(root, "package.json");
   if (!fs.existsSync(pkgPath)) return null;
   try {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as Record<string, unknown>;
-    if (pkg.type !== undefined) return null;
+    const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+    if (!isUnknownRecord(pkg) || pkg.type !== undefined) return null;
     // A CommonJS vite.config.js is already valid; changing its package boundary breaks it.
     if (
       config.endsWith(".js") &&
@@ -165,8 +166,12 @@ function detectPackageManagerFromPackageJson(root: string): PackageManagerName |
   if (!fs.existsSync(pkgPath)) return null;
 
   try {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as { packageManager?: string };
-    return parsePackageManagerName(pkg.packageManager);
+    const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+    return parsePackageManagerName(
+      isUnknownRecord(pkg) && typeof pkg.packageManager === "string"
+        ? pkg.packageManager
+        : undefined,
+    );
   } catch {
     return null;
   }
@@ -354,7 +359,8 @@ export function detectProject(root: string): ProjectInfo {
   let pkg: Record<string, unknown> | null = null;
   if (fs.existsSync(pkgPath)) {
     try {
-      pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+      if (isUnknownRecord(parsed)) pkg = parsed;
     } catch {
       // ignore parse errors
     }
@@ -452,6 +458,7 @@ function scanTreeForDetection(
     try {
       entries = fs.readdirSync(current, { withFileTypes: true });
     } catch {
+      // An unreadable directory contributes nothing to detection.
       return;
     }
     for (const entry of entries) {

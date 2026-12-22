@@ -826,6 +826,83 @@ test("a purge marks the edge requests that were accepted before one was refused"
   assert.equal(await metadataRowCount("pending_r2_tombstones"), 1);
 });
 
+async function putTagged(tag: string, count: number): Promise<string[]> {
+  const paths = Array.from({ length: count }, (_, index) => `/${tag}/${index}`);
+  for (let start = 0; start < paths.length; start += 30) {
+    await Promise.all(
+      paths.slice(start, start + 30).map((path) => put(path, "first", { tags: [tag] })),
+    );
+  }
+  return paths;
+}
+
+for (const operation of ["invalidate", "purge"] as const) {
+  test(`${operation}() leaves the R2 rewrites past its inline budget to the metadata alarm`, async () => {
+    await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+    const tag = `broad-${operation}`;
+    const paths = await putTagged(tag, 120);
+    // Each rewrite takes at least 200 ms here, so about two seconds of them can't reach every
+    // entry, six at a time.
+    await worker.fetch("https://user.test/admin/edge-purge?mode=success&metadata-r2-delay-ms=100");
+    const storage = await mf.unsafeGetDurableObjectStorage("user-worker", "CacheMetadata", {
+      name: metadataName,
+    });
+    const pendingR2 = async () =>
+      (
+        await storage.exec(
+          "SELECT COUNT(*) AS count FROM pending_r2_tombstones WHERE r2_complete = 0",
+        )
+      )[0].count as number;
+
+    const started = Date.now();
+    const { response, json } = await (operation === "invalidate"
+      ? invalidate({ tags: [tag] })
+      : purge({ tags: [tag] }));
+    assert.equal(response.status, 200, JSON.stringify(json));
+    assert.ok(Date.now() - started < 10_000, `${operation}() took ${Date.now() - started} ms`);
+    // The edge update of the entries it left isn't sent yet.
+    assert.deepEqual(json, { backingStoreUpdated: true, edgePurgeAccepted: false });
+    const left = await pendingR2();
+    assert.ok(left > 0 && left < paths.length, `${left} of ${paths.length} rewrites left`);
+
+    // The alarm runs at once, not at its one-minute retry, and sends the rest's edge updates too.
+    await vi.waitFor(async () => assert.equal(await metadataRowCount("pending_r2_tombstones"), 0), {
+      interval: 200,
+      timeout: 20_000,
+    });
+    assert.equal(
+      (await edgeCallTags()).flatMap(({ tags }) => tags).length,
+      paths.length,
+      "every entry's edge copy is updated once",
+    );
+    // Reads see the change, whether the call or the alarm rewrote the entry.
+    for (const path of paths) {
+      const response = await read(path);
+      if (operation === "purge") {
+        assert.equal(response.status, 404);
+      } else {
+        assert.equal(await response.text(), "first");
+        assert.equal(response.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
+      }
+    }
+  });
+}
+
+test("purge() writes the R2 work past its inline budget itself when the alarm can't be scheduled", async () => {
+  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+  const paths = await putTagged("broad-unscheduled", 120);
+  // A retried purge of the tag matches nothing, so no later call would reach these rows either.
+  await worker.fetch(
+    "https://user.test/admin/edge-purge?mode=success&fail-alarm&metadata-r2-delay-ms=100",
+  );
+  const { response, json } = await purge({ tags: ["broad-unscheduled"] });
+  assert.equal(response.status, 200, JSON.stringify(json));
+  assert.deepEqual(json, { backingStoreUpdated: true, edgePurgeAccepted: true });
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 0);
+  assert.equal((await edgeCallTags()).flatMap(({ tags }) => tags).length, paths.length);
+  for (const path of paths) assert.equal((await read(path)).status, 404);
+});
+
 test("a backlog's later flush runs leave edge work queued during it for its own flush", async () => {
   await worker.fetch("https://user.test/admin/edge-purge?mode=success");
   await put("/backlog-later", "first", { tags: ["backlog-later"] });
@@ -871,6 +948,44 @@ test("a failed backlog flush run keeps the flush work queued during the backlog 
   await worker.fetch("https://user.test/admin/edge-purge?mode=rate-limit");
   await stub.runAlarmForTest();
   assert.equal(await stub.getAlarmForTest(), flushAt);
+});
+
+test("work handed off to the alarm during a backlog is sent once the backlog is, not a minute later", async () => {
+  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+  const stub = await queueEdgeRows(450, "handoff-backlog");
+  assert.equal(await stub.retryPendingTombstones(), true);
+  const storage = await mf.unsafeGetDurableObjectStorage("user-worker", "CacheMetadata", {
+    name: metadataName,
+  });
+  // Edge work of a later invalidation, past the backlog's sequence, whose call left it.
+  await storage.exec(`
+    UPDATE metadata_state SET tombstone_sequence = 1000;
+    INSERT INTO pending_r2_tombstones
+      (key_hash, cache_key, object_key, revision, r2_complete, edge_invalidate, tombstone_sequence)
+    VALUES ('handoff-later', '/handoff-later', '', 1, 1, 0, 1000)
+  `);
+  await stub.scheduleTombstoneFlush();
+  await vi.waitFor(async () => assert.equal(await metadataRowCount("pending_r2_tombstones"), 0), {
+    interval: 100,
+    timeout: 10_000,
+  });
+});
+
+test("a failed backlog flush run retries a handed-off flush within the minute, not at once", async () => {
+  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+  const stub = await queueEdgeRows(450, "handoff-failed");
+  assert.equal(await stub.retryPendingTombstones(), true);
+  await worker.fetch("https://user.test/admin/edge-purge?mode=rate-limit");
+  // The alarm runs at once and its edge requests are refused.
+  await stub.scheduleTombstoneFlush();
+  await vi.waitFor(async () => assert.ok((await edgeCallSizes()).length > 0), {
+    interval: 100,
+    timeout: 10_000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  const retryAt = await stub.getAlarmForTest();
+  assert.ok(retryAt > Date.now() + 50_000, `retry at ${retryAt - Date.now()} ms`);
+  assert.equal((await edgeCallSizes()).length, 1);
 });
 
 test("a purge queued while an invalidation's R2 rewrite runs stays a purge", async () => {

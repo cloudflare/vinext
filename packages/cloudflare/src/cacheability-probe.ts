@@ -25,6 +25,7 @@ import {
   cacheabilityManifestByteLimitError,
   MAX_CACHEABILITY_MANIFEST_BYTES,
 } from "./cacheability-manifest-limits.js";
+import { isUnknownRecord } from "./utils/cache-control-metadata.js";
 
 export const DEFAULT_CACHEABILITY_PROBE_PHASE_TIMEOUT_MS = 120_000;
 export const DEFAULT_CACHEABILITY_PROBE_RETRIES = 2;
@@ -185,11 +186,43 @@ async function readProbeEnvelope(response: Response): Promise<ProbePayload> {
     reader.releaseLock();
   }
 
+  let payload: unknown;
   try {
-    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as ProbePayload;
+    payload = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
   } catch {
     throw new Error("probe returned invalid JSON");
   }
+  // An envelope that doesn't match is rejected as invalid, like one without a version.
+  return isProbePayload(payload) ? payload : {};
+}
+
+function isProbePayload(value: unknown): value is ProbePayload {
+  if (!isUnknownRecord(value)) return false;
+  const {
+    dynamicUsage,
+    explicitConfigCachePolicy,
+    phaseTimedOut,
+    rendererStatic,
+    retryable,
+    scope,
+    status,
+    terminal,
+    version,
+  } = value;
+  return (
+    (dynamicUsage === undefined || dynamicUsage === true) &&
+    (explicitConfigCachePolicy === undefined || explicitConfigCachePolicy === true) &&
+    (phaseTimedOut === undefined || typeof phaseTimedOut === "boolean") &&
+    (rendererStatic === undefined || typeof rendererStatic === "boolean") &&
+    (retryable === undefined || retryable === true) &&
+    (scope === undefined || scope === "identity" || scope === "pattern") &&
+    (status === undefined || typeof status === "number") &&
+    (terminal === undefined || terminal === true) &&
+    (version === undefined || typeof version === "number") &&
+    ["kind", "pattern", "reason", "routePathname", "state"].every(
+      (key) => value[key] === undefined || typeof value[key] === "string",
+    )
+  );
 }
 
 async function probeTarget(options: {

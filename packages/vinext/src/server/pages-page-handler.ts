@@ -61,10 +61,15 @@ import {
   parseNextDataPathname,
 } from "./pages-data-route.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import {
   isrGet,
   isrSet,
+  pagesI18nCacheVariant,
   pagesIsrCacheKey,
   coalesceOnDemandResponse,
   triggerBackgroundRegeneration,
@@ -107,8 +112,14 @@ import {
   hasPagesGetInitialProps,
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
+import { logPrerenderPageError } from "./prerender-error-log.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
+import {
+  createPagesStyleRegistry,
+  isEdgeRuntimePage,
+  type StyledJsxCollectorContext,
+} from "./pages-styled-jsx.js";
 
 export async function renderTracedPagesPageResponse(
   options: Parameters<typeof renderPagesPageResponse>[0],
@@ -415,6 +426,8 @@ export type CreatePagesPageHandlerOptions = {
   AppComponent: ComponentType | null;
   /** The `_document` page component (or null). */
   DocumentComponent: ComponentType | null;
+  /** `StyledJsxCollectorContext` from `vinext/shims/styled-jsx-registry`. */
+  styledJsx?: StyledJsxCollectorContext | null;
 };
 
 // Internal render options (mirrors the options shape passed to `renderPage`).
@@ -425,6 +438,12 @@ type RenderPageOptions = {
   originalUrl?: string;
   renderErrorPageOnMiss?: boolean;
   __isInternalErrorRender?: boolean;
+  /**
+   * Whether the page whose error an internal error render shows runs on the
+   * edge runtime. Next.js renders that error page from the failing page's
+   * edge entry (`build/templates/edge-ssr.ts`), so it keeps the edge runtime.
+   */
+  __isEdgeRuntime?: boolean;
   __forcedRoute?: PageRoute;
   /** Source-page cache lifetime forwarded while rendering a notFound error page. */
   __notFoundRevalidateSeconds?: number | false;
@@ -515,6 +534,7 @@ export function createPagesPageHandler(
     enhancePageElement,
     AppComponent,
     DocumentComponent,
+    styledJsx,
   } = opts;
 
   function renderToStringAsync(element: ReactNode): Promise<string> {
@@ -638,9 +658,7 @@ export function createPagesPageHandler(
     // A domain can serve prefixed locales as well as its default locale. Keep
     // both dimensions, and leave old domain-only entries unreachable.
     const i18nCacheVariant = i18nConfig
-      ? localeInfo.domainLocale
-        ? JSON.stringify([String(localeInfo.domainLocale.domain).toLowerCase(), locale])
-        : "locale:" + String(locale)
+      ? pagesI18nCacheVariant(locale, localeInfo.domainLocale?.domain)
       : null;
     const pageIsrCacheKey = isrCacheKeyForRequest(i18nCacheVariant);
 
@@ -674,6 +692,13 @@ export function createPagesPageHandler(
     let renderAsPath = asPath;
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+        return notFoundStaticAssetResponse(undefined, request.method);
+      }
       if (isDataReq) {
         return withRouteMissCacheControl(buildNextDataNotFoundResponse());
       }
@@ -740,6 +765,7 @@ export function createPagesPageHandler(
 
     const { route, params } = match;
     const pageModule = traceFindPageComponents(route.pattern, () => route.module);
+    const isEdgeRuntime = options?.__isEdgeRuntime ?? isEdgeRuntimePage(pageModule);
     const isStaticPropsRoute = typeof pageModule.getStaticProps === "function";
     const pagesReadiness = buildPagesReadinessNextData({
       pageModule,
@@ -860,7 +886,19 @@ export function createPagesPageHandler(
       resolveSentResponse = resolve;
     });
     const reportSsrError = async (e: unknown) => {
-      logRequestError("[vinext] SSR error:", e);
+      // A build-time prerender reports the failed page as `next build` does
+      // (export/worker.ts), once: the forced /500 or _error render that follows
+      // a failure logs its own error without the page's line again. A served
+      // request logs as `next start` does.
+      if (
+        !isInternalErrorRender &&
+        typeof process !== "undefined" &&
+        process.env?.VINEXT_PRERENDER === "1"
+      ) {
+        logPrerenderPageError(url.split("?")[0] ?? url, e);
+      } else {
+        logRequestError("[vinext] SSR error:", e);
+      }
       await reportRequestError(
         e,
         {
@@ -1098,6 +1136,11 @@ export function createPagesPageHandler(
         // way Next.js re-runs its full render — instead of patching the cached
         // shell. Declared before the data step because regeneration starts
         // inside it.
+        // The render's styled-jsx registry, as Next.js's `jsxStyleRegistry`:
+        // the `AppTree` that `_app.getInitialProps` renders registers in it
+        // too. A request renders once: in the foreground, or, when it serves a
+        // stale entry, in the background regeneration.
+        const styleRegistry = createPagesStyleRegistry(styledJsx);
         const buildPageResponseOptions = (
           render: PageRenderInput,
         ): Parameters<typeof renderPagesPageResponse>[0] => {
@@ -1141,6 +1184,8 @@ export function createPagesPageHandler(
               return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
             },
             DocumentComponent,
+            styleRegistry,
+            isEdgeRuntime,
             err: err instanceof Error ? err : undefined,
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,
@@ -1220,7 +1265,9 @@ export function createPagesPageHandler(
           createRegenerationReqRes: createPageReqRes,
           createAppTree(appTreeProps) {
             const el = createPageElement(PageComponent, AppComponent, appTreeProps);
-            return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            const tree =
+              typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            return styleRegistry?.wrap(tree) ?? tree;
           },
           createPageElement(currentProps) {
             const el = createPageElement(PageComponent, AppComponent, currentProps);
@@ -1334,6 +1381,17 @@ export function createPagesPageHandler(
           });
           noFallbackRejections.add(rejection);
           return rejection;
+        }
+
+        // Nothing else answers the rejected path, so Next.js reaches
+        // router-server.ts's 404 case, where a subresource (an image, a
+        // font...) gets the plain-text 404 instead of the 404 page.
+        if (
+          pageDataResult.kind !== "render" &&
+          pageDataResult.noFallback &&
+          isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ) {
+          return notFoundStaticAssetResponse(undefined, request.method);
         }
 
         if (pageDataResult.kind === "notFound") {
@@ -1510,9 +1568,15 @@ export function createPagesPageHandler(
               headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, deploymentId);
             }
           }
+          // Next.js answers a data request on the same res getServerSideProps
+          // wrote, so a status it set there (seeded with the page's own
+          // status) reaches the client, as on the HTML response.
           return finalizePagesPreviewResponse(
             withBrowserPolicy(
-              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, { headers }),
+              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
+                headers,
+                status: gsspRes ? gsspRes.statusCode : undefined,
+              }),
             ),
             preview,
           );
@@ -1586,6 +1650,7 @@ export function createPagesPageHandler(
                   asPath: url,
                   renderErrorPageOnMiss: false,
                   __isInternalErrorRender: true,
+                  __isEdgeRuntime: isEdgeRuntime,
                   __forcedRoute: errorRoute,
                   err: e instanceof Error ? e : new Error(String(e)),
                 },

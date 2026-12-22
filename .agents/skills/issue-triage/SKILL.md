@@ -51,6 +51,11 @@ decide between a bug, a feature and "nothing should change":
 
 - **Check whether it is already accepted** (the rules' section 2): a
   limitation documented in `docs/`, or a fix already on the default branch.
+- **Check whether it still applies** (the rules' section 2): read what
+  happened since it was filed. A request already done or mostly done,
+  superseded, about something gone or changed, or a tracking issue whose
+  parts are their own issues, is outdated, whoever filed it. Report it as
+  outdated, and don't scope, reproduce or propose a remainder.
 - **Determine what Next.js does** (the rules' section 3): the `.nextjs-ref`
   tests and source, then a probe of real Next.js with both bundlers.
 
@@ -119,6 +124,9 @@ as the rules' "Automated Runs" maps it:
   branch.
 - **Not a bug:** it matches Next.js, is a documented limitation, is
   upstream's, the app's own, a misconfiguration, or was declined before.
+- **Outdated:** it no longer applies (the rules' section 2). Both an
+  outdated bug and an outdated request close: report them as the rules'
+  "Automated Runs" maps them.
 - **Inconclusive:** you could not try it, because what the bug needs isn't
   where you are (`.nextjs-ref`, a browser, a platform, an account, docs you
   can't reach). Never call that "not reproduced", and never ask the reporter
