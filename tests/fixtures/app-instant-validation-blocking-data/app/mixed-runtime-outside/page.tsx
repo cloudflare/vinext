@@ -4,16 +4,20 @@ import { Suspense } from "react";
 import { cookies } from "next/headers";
 import { connection } from "next/server";
 
+async function Runtime() {
+  const cookieStore = await cookies();
+  return <p>{cookieStore.size} cookies</p>;
+}
+
 async function Uncached() {
   await connection();
   return <p>Uncached data</p>;
 }
 
-export default async function Page() {
-  const cookieStore = await cookies();
+export default function Page() {
   return (
     <main>
-      <p>{cookieStore.size} cookies</p>
+      <Runtime />
       <Suspense fallback={<p>Loading...</p>}>
         <Uncached />
       </Suspense>
