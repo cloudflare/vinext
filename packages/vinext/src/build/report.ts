@@ -985,6 +985,37 @@ export function classifyAppRouteHandler(filePath: string): {
 }
 
 /**
+ * Whether a Route Handler exports `dynamic` or `revalidate` in a form the
+ * build can't read: under an alias, re-exported, not `const`, or not a
+ * literal. Next.js reads the loaded module, so either may be the value
+ * (`"force-dynamic"`, `0`) that fails the export or keeps the handler out of
+ * it, whatever other static signal it has. `undefined` is read as unset.
+ */
+export function hasUnreadableRouteHandlerSegmentConfig(filePath: string): boolean {
+  let code: string;
+  try {
+    code = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return true;
+  }
+  const program = parseRouteModule(code);
+  if (!program) return true;
+  for (const name of ["dynamic", "revalidate"] as const) {
+    if (!hasRuntimeExportedNameInProgram(program, name)) continue;
+    const initializer = findExportedConstInitializerInProgram(program, name);
+    if (initializer === null) return true;
+    const expression = unwrapStaticExpression(initializer);
+    if (expression.type === "Identifier" && expression.name === "undefined") continue;
+    const readable =
+      name === "dynamic"
+        ? extractStringFromConstInitializer(initializer) !== null
+        : extractStaticNumberValue(initializer) !== null;
+    if (!readable) return true;
+  }
+  return false;
+}
+
+/**
  * Why Next.js fails a static export for this Route Handler's config, or null.
  * Under `output: "export"`, Next.js rejects `dynamic = "force-dynamic"`, and a
  * handler with GET that doesn't opt into static generation. Only a config the

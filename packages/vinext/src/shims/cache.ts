@@ -109,6 +109,19 @@ function throwIfGeneratingStaticParams(expression: string): void {
   );
 }
 
+// In a static export's build, Next.js runs a Route Handler in a legacy
+// prerender store, where revalidation lowers the route's collected revalidate
+// to 0 and throws DynamicServerError instead of invalidating anything. So no
+// file is written, even when the handler catches the error.
+// Ported from Next.js: packages/next/src/server/web/spec-extension/revalidate.ts
+function throwIfExportingRouteHandler(expression: string): void {
+  if (!isInsideUnifiedScope()) return;
+  const markDynamicServerUsage = getRequestContext().headersContext?.markDynamicServerUsage;
+  if (!markDynamicServerUsage) return;
+  _setRequestScopedCacheLife({ revalidate: 0 });
+  throw markDynamicServerUsage(expression);
+}
+
 /**
  * Revalidate cached data associated with a specific cache tag.
  *
@@ -124,6 +137,7 @@ function throwIfGeneratingStaticParams(expression: string): void {
  */
 export function revalidateTag(tag: string, profile?: string | { expire?: number }): undefined {
   throwIfGeneratingStaticParams(`revalidateTag ${tag}`);
+  throwIfExportingRouteHandler(`revalidateTag(${JSON.stringify(tag)})`);
   if (isStagedCacheabilityProbeActive()) {
     _markDynamic();
     return undefined;
@@ -199,6 +213,7 @@ async function invalidateDataCacheTag(
  */
 export function revalidatePath(path: string, type?: "page" | "layout"): undefined {
   throwIfGeneratingStaticParams(`revalidatePath ${path}`);
+  throwIfExportingRouteHandler(`revalidatePath(${JSON.stringify(path)})`);
   if (isStagedCacheabilityProbeActive()) {
     _markDynamic();
     return undefined;

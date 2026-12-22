@@ -33,6 +33,7 @@ import {
   classifyPagesRoute,
   classifyAppRoute,
   classifyAppRouteHandler,
+  hasUnreadableRouteHandlerSegmentConfig,
   extractExportConstString,
   getAppRouteRenderEntryPath,
   getStaticExportRouteHandlerConfigError,
@@ -612,6 +613,10 @@ function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean
 function isExportableRouteHandler(routePath: string): boolean {
   const { hasGet, staticGenerationEnabled } = classifyAppRouteHandler(routePath);
   if (!hasGet || !staticGenerationEnabled) return false;
+  // A `dynamic` or `revalidate` the build can't read may be "force-dynamic"
+  // or 0, which Next.js checks before any other static signal, so the
+  // handler is left out, as before static export wrote Route Handlers.
+  if (hasUnreadableRouteHandlerSegmentConfig(routePath)) return false;
   return !isEdgeRouteHandler(routePath);
 }
 

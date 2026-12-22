@@ -121,7 +121,7 @@ describe("static export: Route Handlers", () => {
   // site under `dynamic = "error"`, so the handler catches it and is written.
   it("writes a handler that catches unstable_noStore(), a no-store fetch and connection()", async () => {
     const lines = (await read("api/caught-no-store")).split("\n");
-    expect(lines).toHaveLength(5);
+    expect(lines).toHaveLength(6);
     expect(lines[0]).toContain(
       'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `unstable_noStore()`.',
     );
@@ -136,6 +136,9 @@ describe("static export: Route Handlers", () => {
     );
     expect(lines[4]).toContain(
       'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `cookies()`.',
+    );
+    expect(lines[5]).toContain(
+      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `draftMode().enable()`.',
     );
   });
 
@@ -203,14 +206,19 @@ describe("static export: Route Handlers", () => {
   });
 
   // `export { mode as dynamic }` may be "force-static", so the export doesn't
-  // fail for it as for a handler with no static config.
-  it("leaves out a handler whose dynamic the build can't read", async () => {
-    await expect(fs.access(path.join(root, "dist/client/api/aliased-config"))).rejects.toThrow();
-    expect(result?.routes.find((entry) => entry.route === "/api/aliased-config")).toMatchObject({
-      status: "skipped",
-      reason: "api",
-    });
-  });
+  // fail for it as for a handler with no static config. It may also be
+  // "force-dynamic", or an aliased `revalidate` 0, which Next.js checks before
+  // any other static signal, so neither is written either.
+  it.each(["aliased-config", "aliased-force-dynamic", "aliased-revalidate"])(
+    "leaves out a handler whose segment config the build can't read: %s",
+    async (name) => {
+      await expect(fs.access(path.join(root, `dist/client/api/${name}`))).rejects.toThrow();
+      expect(result?.routes.find((entry) => entry.route === `/api/${name}`)).toMatchObject({
+        status: "skipped",
+        reason: "api",
+      });
+    },
+  );
 
   it("skips a handler's 500 without reading its body", async () => {
     await expect(fs.access(path.join(root, "dist/client/api/error-status"))).rejects.toThrow();
@@ -227,6 +235,10 @@ describe("static export: Route Handlers", () => {
     "/api/cache-life-zero",
     // force-static with a route-level revalidate = 0.
     "/api/force-static-revalidate-zero",
+    // revalidateTag() and a caught revalidatePath(), which Next.js reports as
+    // dynamic during the export.
+    "/api/revalidate-tag",
+    "/api/caught-revalidate-path",
   ])("writes no file for %s, which is dynamic", async (route) => {
     await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
     expect(result?.routes.find((entry) => entry.route === route)).toMatchObject({
