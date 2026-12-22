@@ -3692,6 +3692,37 @@ describe("experimental.parallelRouteMetadata image files", () => {
     await prepared.routeErrors;
   });
 
+  it("starts each folder's image files while an upper folder's are pending", async () => {
+    const calls: string[] = [];
+    // app/a has no layout, so its files and app/a/b's both start before the page's generator.
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        imageFile(["a"], () => new Promise(() => {})),
+        imageFile(["a", "b"], () => {
+          calls.push("a/b file");
+          return [{ id: "b" }];
+        }),
+      ],
+      pageModule: {
+        generateMetadata: () => {
+          calls.push("page");
+          return {};
+        },
+      },
+      parallelRouteMetadata: true,
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a/b",
+      routeSegments: ["a", "b"],
+    });
+
+    expect(calls).toEqual(["a/b file", "page"]);
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+  });
+
   it("fails an outlet with an ancestor's error while a deeper image file hangs", async () => {
     const prepared = prepareAppPageHead<Record<string, unknown>>({
       applyFileBasedMetadata,

@@ -2395,19 +2395,39 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
 
   // Start a branch's image files into the shared cache its merges and its
   // final head read. No generator waits for them: a generateMetadata() may
-  // wait for its own folder's generateImageMetadata().
+  // wait for its own folder's generateImageMetadata(). Each folder is a layer
+  // of Next.js's loader tree, which starts its resolveStaticMetadata() on its
+  // own, so each folder's files start now, whatever an upper folder's do; the
+  // first failure in folder order, from the top, wins.
   const startFiles = (
     outputOptions: AppPageMetadataOutputOptions,
     sources: readonly AppPageHeadSource[],
     metadataRoutes: readonly MetadataFileRoute[],
   ): Promise<null> | null => {
-    if (metadataRoutes.length === 0) return null;
-    const files = startBranchImageFiles(
-      { ...outputOptions, metadataRoutes: [...metadataRoutes] },
-      headDataCache,
-      sources,
-    );
-    return files ? files.then(() => null) : null;
+    const folders = new Map<string, MetadataFileRoute[]>();
+    for (const file of metadataRoutes) {
+      const key = file.routeSegments ? appPageDirectoryKey(file.routeSegments) : file.routePrefix;
+      const folder = folders.get(key);
+      if (folder) folder.push(file);
+      else folders.set(key, [file]);
+    }
+    const started = [...folders.values()]
+      .sort(
+        (left, right) =>
+          (left[0].routeSegments?.length ?? 0) - (right[0].routeSegments?.length ?? 0),
+      )
+      .flatMap((folder) => {
+        const files = startBranchImageFiles(
+          { ...outputOptions, metadataRoutes: folder },
+          headDataCache,
+          sources,
+        );
+        return files ? [files] : [];
+      });
+    if (started.length === 0) return null;
+    const files = allInOrder(started).then(() => null);
+    void files.catch(() => null);
+    return files;
   };
   // Each of a branch's files belongs to the first of its items at or below the
   // file's folder, whose resolver its files start before, as Next.js's walk
