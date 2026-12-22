@@ -16,7 +16,7 @@ import path from "node:path";
 import { createBuilder, createServer, type ViteDevServer } from "vite-plus";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { isOnPreprocessorLoadPath } from "../packages/vinext/src/utils/stylesheet-load-paths.js";
+import { isLeftToPreprocessor } from "../packages/vinext/src/utils/stylesheet-load-paths.js";
 import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/scss-npm-import-bad");
@@ -198,28 +198,42 @@ describe("CSS Import from node_modules (unresolvable), SASS_PATH", () => {
 });
 
 // `less` isn't a dependency here, so Vite can't compile a `.less` file in a
-// test. Vite's Less resolver passes a synthetic `<dir>/*` importer, as
-// postcss-import does; Less then tries its `paths`.
-describe("isOnPreprocessorLoadPath", () => {
-  const importer = path.join(FIXTURE, "styles", "*");
-  const lessPaths = { less: { paths: [path.join(FIXTURE, "sass-lib")] } };
+// test. Vite's Less file manager is the only caller that passes a synthetic
+// `<dir>/*` importer; Less then does its own lookup and reports what it can't
+// find.
+describe("isLeftToPreprocessor", () => {
+  const lessImporter = path.join(FIXTURE, "styles", "*");
+  const scss = path.join(FIXTURE, "styles", "load-path.scss");
+  const css = path.join(FIXTURE, "styles", "plain.css");
+  const sassLib = path.join(FIXTURE, "sass-lib");
 
-  it("leaves a request on the Less `paths` to Less", () => {
-    expect(isOnPreprocessorLoadPath(lessPaths, "theme.css", importer, {})).toBe(true);
-    expect(isOnPreprocessorLoadPath(lessPaths, "theme.css?inline", importer, {})).toBe(true);
+  it("leaves every request from Vite's Less file manager to Less", () => {
+    expect(isLeftToPreprocessor(undefined, "theme.css", lessImporter, {})).toBe(true);
+    expect(isLeftToPreprocessor(undefined, "missing.css", lessImporter, {})).toBe(true);
   });
 
-  it("reports a request that no Less path holds", () => {
-    expect(isOnPreprocessorLoadPath(lessPaths, "missing.css", importer, {})).toBe(false);
-    expect(isOnPreprocessorLoadPath(undefined, "theme.css", importer, {})).toBe(false);
+  it("leaves a file on the Sass `loadPaths` to Sass", () => {
+    const options = { scss: { loadPaths: [sassLib] } };
+    expect(isLeftToPreprocessor(options, "theme.css", scss, {})).toBe(true);
+    expect(isLeftToPreprocessor(options, "theme.css?inline", scss, {})).toBe(true);
+    expect(isLeftToPreprocessor(options, "missing.css", scss, {})).toBe(false);
   });
 
   it("reads SASS_PATH only for Sass importers", () => {
-    const env = { SASS_PATH: path.join(FIXTURE, "sass-lib") };
-    const scss = path.join(FIXTURE, "styles", "load-path.scss");
-    expect(isOnPreprocessorLoadPath(undefined, "theme.css", scss, env)).toBe(true);
-    expect(isOnPreprocessorLoadPath(undefined, "theme.css", scss, {})).toBe(false);
-    const css = path.join(FIXTURE, "styles", "plain.css");
-    expect(isOnPreprocessorLoadPath(undefined, "theme.css", css, env)).toBe(false);
+    const env = { SASS_PATH: sassLib };
+    expect(isLeftToPreprocessor(undefined, "theme.css", scss, env)).toBe(true);
+    expect(isLeftToPreprocessor(undefined, "theme.css", scss, {})).toBe(false);
+    expect(isLeftToPreprocessor(undefined, "theme.css", css, env)).toBe(false);
+  });
+
+  // Sass reads an empty `SASS_PATH` entry as the working directory.
+  it("reads an empty SASS_PATH entry as the working directory", () => {
+    const fromCwd = path.relative(process.cwd(), path.join(sassLib, "theme.css"));
+    for (const SASS_PATH of [path.delimiter, "", `/nonexistent${path.delimiter}`]) {
+      expect(isLeftToPreprocessor(undefined, fromCwd, scss, { SASS_PATH })).toBe(true);
+    }
+    expect(isLeftToPreprocessor(undefined, fromCwd, scss, { SASS_PATH: "/nonexistent" })).toBe(
+      false,
+    );
   });
 });

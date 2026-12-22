@@ -6,43 +6,43 @@ const QUERY_OR_HASH_RE = /[?#]/;
 const SASS_IMPORTER_RE = /\.(s[ac]ss)$/i;
 
 /**
- * Whether a preprocessor would load `request` from its own load paths, after
- * Vite's resolver (which runs first) found nothing.
+ * Whether a request Vite's resolver didn't resolve is the preprocessor's to
+ * load or report, rather than a module-not-found for vinext to raise. Vite's
+ * resolver runs before the preprocessor's own lookup:
  *
+ * - Vite's Less file manager is the only caller that passes a synthetic
+ *   `<dir>/*` importer (postcss-import and Lightning CSS pass the stylesheet's
+ *   path). Less then does its own lookup (`paths`, `prefixes`, the working
+ *   directory) and reports a file it can't find itself, so it gets them all.
  * - Sass (a `.scss`/`.sass` importer) tries its `loadPaths`, then each entry
- *   of the `SASS_PATH` environment variable, with the `_name` partial too.
- * - Vite's Less resolver passes a synthetic `<dir>/*` importer, as
- *   postcss-import does, and Less then tries its `paths` (Vite's default is
- *   `["node_modules"]`). A synthetic importer is checked against those, so a
- *   postcss-import request for a file on a Less path keeps Vite's handling.
+ *   of the `SASS_PATH` environment variable, where an empty entry is the
+ *   working directory, with the `_name` partial too. A `.scss` importer can
+ *   also be postcss-import's, after Sass, so only a file Sass would find
+ *   there is left to it.
  *
  * @param preprocessorOptions - The environment's `css.preprocessorOptions`
  * @param request - The request as written, maybe with a query or fragment
  * @param importer - The importer Vite's CSS resolver passed
  * @param env - The environment variables Sass reads
- * @returns `true` when one of those load paths holds the file
+ * @returns `true` when the preprocessor loads or reports the request
  */
-export function isOnPreprocessorLoadPath(
+export function isLeftToPreprocessor(
   preprocessorOptions: Record<string, unknown> | undefined,
   request: string,
   importer: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
-  const file = request.split(QUERY_OR_HASH_RE)[0]!;
-  if (importer.endsWith("/*") || importer.endsWith("\\*")) {
-    const less = preprocessorOptions?.less as { paths?: unknown } | undefined;
-    const dirs = Array.isArray(less?.paths) ? less.paths : ["node_modules"];
-    return dirs.some((dir) => typeof dir === "string" && fs.existsSync(path.resolve(dir, file)));
-  }
+  if (importer.endsWith("/*") || importer.endsWith("\\*")) return true;
   const lang = SASS_IMPORTER_RE.exec(stripViteModuleQuery(importer))?.[1]?.toLowerCase();
   if (!lang) return false;
   const options = preprocessorOptions?.[lang] as { loadPaths?: unknown } | undefined;
   const dirs = [
     ...(Array.isArray(options?.loadPaths) ? options.loadPaths : []),
-    ...(env.SASS_PATH?.split(path.delimiter) ?? []),
+    ...(env.SASS_PATH?.split(path.delimiter).map((dir) => dir || ".") ?? []),
   ];
+  const file = request.split(QUERY_OR_HASH_RE)[0]!;
   return dirs.some((dir) => {
-    if (typeof dir !== "string" || dir === "") return false;
+    if (typeof dir !== "string") return false;
     const candidate = path.resolve(dir, file);
     const partial = path.join(path.dirname(candidate), `_${path.basename(candidate)}`);
     return fs.existsSync(candidate) || fs.existsSync(partial);

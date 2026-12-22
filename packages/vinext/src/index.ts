@@ -487,7 +487,7 @@ import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
 import { markStylesheetOnlyAlias } from "./utils/stylesheet-only-alias.js";
-import { isOnPreprocessorLoadPath } from "./utils/stylesheet-load-paths.js";
+import { isLeftToPreprocessor } from "./utils/stylesheet-load-paths.js";
 import {
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
@@ -1739,10 +1739,8 @@ async function resolveStylesheetCssRequest(
   if (path.isAbsolute(request) || request.startsWith("//") || URL_SCHEME_RE.test(request)) {
     return null;
   }
-  // A file a preprocessor finds on its own load paths is its to load.
-  if (
-    isOnPreprocessorLoadPath(this.environment?.config.css?.preprocessorOptions, request, importer)
-  ) {
+  // Less, and Sass for a file on its own load paths, load or report it.
+  if (isLeftToPreprocessor(this.environment?.config.css?.preprocessorOptions, request, importer)) {
     return null;
   }
   throw new Error(
