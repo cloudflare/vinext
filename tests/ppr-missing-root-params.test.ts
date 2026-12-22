@@ -62,6 +62,13 @@ const cases = [
     message:
       "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang]/blog/[slug], please provide at least one value.",
   },
+  // Next.js checks every App page, including `/[lang]` rendered from the
+  // `@panel` slot's page under a layout with no page of its own.
+  {
+    name: "slot-only",
+    message:
+      "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang], please provide at least one value.",
+  },
 ];
 
 it.each(cases)(
@@ -104,11 +111,11 @@ it("builds a cacheComponents app whose root param values come from a parallel sl
   expect(result.output).not.toContain("root param");
 }, 120_000);
 
-// A generator that reads a Cloudflare binding can't run in the local Node
-// build. The app built before; it still builds, with a warning that the check
-// was skipped for that route (`vinext-cloudflare deploy --warm-cache` runs it
-// in the Worker).
-it("skips the check with a warning when generateStaticParams needs Cloudflare bindings", async () => {
+// A generator that reads a Cloudflare binding, or a Workers global such as
+// `caches`, can't run in the local Node build. The app built before; it still
+// builds, with a warning that the check was skipped for each such route
+// (`vinext-cloudflare deploy --warm-cache` runs it in the Worker).
+it("skips the check with a warning when generateStaticParams needs the Workers runtime", async () => {
   const result = await build("app-ppr-root-params-cloudflare-bindings", {
     filter: (src) => !src.includes(`${path.sep}app${path.sep}docs`),
   });
@@ -117,6 +124,9 @@ it("skips the check with a warning when generateStaticParams needs Cloudflare bi
     "Warning: skipped the Cache Components root param check for /[lang]:",
   );
   expect(result.output).toContain("Cloudflare bindings are unavailable during build-time");
+  expect(result.output).toContain(
+    "Warning: skipped the Cache Components root param check for /cached/[region]:",
+  );
 }, 120_000);
 
 // Only the route whose generator needs the Workers runtime is skipped: the

@@ -1137,20 +1137,21 @@ export function projectRequiresRouteCacheabilityProbeManifest(
  * Whether warm-up discovery against the staged Worker stands in for the local
  * Cache Components root param check: it runs every route's
  * generateStaticParams (not TPR's candidate paths alone), and its failures
- * stop the deploy. Automatic TPR warming logs a discovery failure and deploys
- * anyway, so it doesn't.
+ * stop the deploy before promotion. Automatic TPR warming logs a discovery
+ * failure and deploys anyway, so it doesn't. Nor does the dangerous promote
+ * override, which can promote before discovery runs; certification disables
+ * that override.
  */
 export function warmupDiscoveryChecksRootParams(options: {
   shouldWarmCdnCache: boolean;
   candidatePathsOnly: boolean;
   warmCdnCache?: boolean;
   warmCdnCertify?: boolean;
+  dangerouslyPromoteOnCdnWarmError?: boolean;
 }): boolean {
-  return (
-    options.shouldWarmCdnCache &&
-    !options.candidatePathsOnly &&
-    (options.warmCdnCache === true || options.warmCdnCertify === true)
-  );
+  if (!options.shouldWarmCdnCache || options.candidatePathsOnly) return false;
+  if (options.warmCdnCertify === true) return true;
+  return options.warmCdnCache === true && options.dangerouslyPromoteOnCdnWarmError !== true;
 }
 
 type CdnWarmDeployOptions = Pick<
@@ -2726,6 +2727,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
       candidatePathsOnly,
       warmCdnCache: options.warmCdnCache,
       warmCdnCertify: options.warmCdnCertify,
+      dangerouslyPromoteOnCdnWarmError: options.dangerouslyPromoteOnCdnWarmError,
     })
   ) {
     // Local path discovery above, or warm-up discovery against the staged

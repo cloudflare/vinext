@@ -159,6 +159,12 @@ type PathDiscoveryRetryOptions = {
   retryDelayMs?: number;
 };
 
+/**
+ * A failure the discovery endpoint reports from the app's own
+ * generateStaticParams or getStaticPaths (its JSON `{ error }` envelope).
+ */
+class PathDiscoveryUserError extends Error {}
+
 function readDiscoveryUserFailure(response: Response, text: string): string | null {
   if (
     response.status !== 500 ||
@@ -249,16 +255,16 @@ function isCloudflareRuntimeError(message: string): boolean {
 }
 
 /**
- * A failure from user code that needs the Workers runtime, run in Node: an
- * unresolvable `cloudflare:` import, or a binding from the build-time stub
- * (prerender-cloudflare-loader.ts).
+ * A failure of the app's own generateStaticParams, which may need the Workers
+ * runtime the local Node server lacks: an unresolvable `cloudflare:` import, a
+ * binding from the build-time stub (prerender-cloudflare-loader.ts), or a
+ * Workers global such as `caches`. vinext's own checks on its results don't
+ * count.
  */
-function needsWorkersRuntime(message: string): boolean {
-  return (
-    isCloudflareRuntimeError(message) ||
-    message.includes("are unavailable during build-time prerendering") ||
-    message.includes("is unavailable during build-time prerendering")
-  );
+function isGeneratorFailure(error: unknown): boolean {
+  if (error instanceof PathDiscoveryUserError) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return isCloudflareRuntimeError(message);
 }
 
 function throwDiscoveryFailure(route: string, error: unknown): never {
@@ -437,11 +443,14 @@ async function fetchDiscoveryEndpoint(
       const detail =
         userFailure ??
         (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(text) ? text.trim() : "");
+      const message = `path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
       lastError = redirected
         ? new Error(
             `path discovery returned a redirect (HTTP ${res.status}); refusing to follow it with the prerender secret`,
           )
-        : new Error(`path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+        : userFailure !== null
+          ? new PathDiscoveryUserError(message)
+          : new Error(message);
       // A newly applied route can briefly reach the previous Worker (404, or a
       // Pages redirect when its capability doesn't match this build), and
       // version-metadata validation rejects that mismatch with 503. Cloudflare
@@ -891,7 +900,15 @@ function appPageListingKey(routePattern: string, pathname: string): string {
  * before: its root values may come from the slot.
  */
 function hasRootParamsToValidate(route: AppRoute): boolean {
-  if (route.pagePath === null || !route.isDynamic || !route.rootParamNames?.length) return false;
+  // Every App page, including a layout-only one rendered from a slot's page or
+  // default, but not a route handler or a route with nothing to render.
+  if (
+    getAppRouteRenderEntryPath(route) === null ||
+    !route.isDynamic ||
+    !route.rootParamNames?.length
+  ) {
+    return false;
+  }
   const slotFiles = route.parallelSlots.flatMap((slot) => [
     slot.layoutPath,
     ...(slot.configLayoutPaths ?? []),
@@ -917,10 +934,10 @@ async function collectAppPaths(options: {
   /** Visit only the App pages validateAppRootParams checks. */
   rootParamRoutesOnly?: boolean;
   /**
-   * Called, instead of failing, for a route whose generateStaticParams needs
-   * the Workers runtime, so the other routes are still visited.
+   * Called, instead of failing, for a route whose own generateStaticParams
+   * throws (isGeneratorFailure), so the other routes are still visited.
    */
-  onWorkersRuntimeRoute?: (route: string, message: string) => void;
+  onGeneratorFailure?: (route: string, message: string) => void;
   secretHeaders: Record<string, string>;
 }): Promise<{
   fallbackRoutePatterns: PrerenderRoutePattern[];
@@ -1163,9 +1180,9 @@ async function collectAppPaths(options: {
         addDiscoveredPath(buildUrlFromParams(route.pattern, params));
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (options.onWorkersRuntimeRoute && needsWorkersRuntime(message)) {
-        options.onWorkersRuntimeRoute(patternToNextRoute(route.pattern), message);
+      if (options.onGeneratorFailure && isGeneratorFailure(error)) {
+        const message = error instanceof Error ? error.message : String(error);
+        options.onGeneratorFailure(patternToNextRoute(route.pattern), message);
         continue;
       }
       throwDiscoveryFailure(route.pattern, error);
@@ -1852,11 +1869,13 @@ export async function validateAppRootParams(options: {
         root,
         rootParamRoutesOnly: true,
         secretHeaders,
-        // A generator that needs Cloudflare bindings can't run in Node. Such a
-        // route built before; keep building it, say it wasn't checked, and go
-        // on checking the others. `vinext-cloudflare deploy --warm-cache`
-        // checks it in the Worker.
-        onWorkersRuntimeRoute(route, message) {
+        // A plain build ran no generateStaticParams before, and a generator
+        // may need the Workers runtime (bindings, `caches`), which the Node
+        // server lacks. When one throws, keep building the route, say it
+        // wasn't checked, and go on checking the others. A prerender build
+        // still fails, and `vinext-cloudflare deploy --warm-cache` checks it
+        // in the Worker.
+        onGeneratorFailure(route, message) {
           console.warn(
             `  Warning: skipped the Cache Components root param check for ${route}: ${message}`,
           );

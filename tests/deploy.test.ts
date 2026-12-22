@@ -1845,6 +1845,27 @@ describe("warmupDiscoveryChecksRootParams", () => {
   it.each([
     [{ shouldWarmCdnCache: true, candidatePathsOnly: false, warmCdnCache: true }, true],
     [{ shouldWarmCdnCache: true, candidatePathsOnly: false, warmCdnCertify: true }, true],
+    // The dangerous override can promote before discovery reports a failure,
+    // unless certification disables it.
+    [
+      {
+        shouldWarmCdnCache: true,
+        candidatePathsOnly: false,
+        warmCdnCache: true,
+        dangerouslyPromoteOnCdnWarmError: true,
+      },
+      false,
+    ],
+    [
+      {
+        shouldWarmCdnCache: true,
+        candidatePathsOnly: false,
+        warmCdnCache: true,
+        warmCdnCertify: true,
+        dangerouslyPromoteOnCdnWarmError: true,
+      },
+      true,
+    ],
     // Automatic TPR warming with full discovery: a discovery failure is logged
     // and the deploy goes on, so the local check must still run.
     [{ shouldWarmCdnCache: true, candidatePathsOnly: false }, false],
