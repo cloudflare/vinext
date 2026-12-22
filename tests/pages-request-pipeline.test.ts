@@ -7,6 +7,7 @@ import {
   type PagesRenderOptions,
 } from "../packages/vinext/src/server/pages-request-pipeline.js";
 import { MIDDLEWARE_SKIP_HEADER } from "../packages/vinext/src/server/headers.js";
+import { markLocaleRedirect } from "../packages/vinext/src/server/pages-i18n.js";
 import { PRERENDER_REVALIDATE_HEADER } from "../packages/vinext/src/utils/protocol-headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import { NextRequest } from "../packages/vinext/src/shims/server.js";
@@ -799,6 +800,28 @@ describe("middleware", () => {
     } finally {
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());
     }
+  });
+
+  // Next.js answers locale detection before routing, so the redirect never
+  // reaches the route miss's "404 case" (router-server.ts) and its policy.
+  it("keeps a locale-detection redirect for a path without a page out of the route miss policy", async () => {
+    const renderPage = vi.fn(async () =>
+      markLocaleRedirect(new Response(null, { status: 307, headers: { Location: "/fr" } })),
+    );
+    const result = await runPagesRequest(
+      makeRequest("/", { "accept-language": "fr" }),
+      baseDeps({
+        matchPageRoute: vi.fn().mockReturnValue(null),
+        renderPage,
+      }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(renderPage).toHaveBeenCalledTimes(1);
+    expect(result.response.status).toBe(307);
+    expect(result.response.headers.get("Location")).toBe("/fr");
+    expect(result.response.headers.get("Cache-Control")).toBeNull();
   });
 
   it("rebuilds a route miss's 404 with immutable headers from the response itself", async () => {

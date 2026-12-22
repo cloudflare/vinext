@@ -57,6 +57,7 @@ import {
 import {
   detectPathnameLocale,
   extractLocaleFromUrl,
+  isLocaleRedirect,
   normalizeDefaultLocalePathname,
   stripI18nLocaleForApiRoute,
 } from "./pages-i18n.js";
@@ -1456,8 +1457,10 @@ export async function runPagesRequest(
     // headers (router-server.ts, "404 case"), before rendering the error page,
     // so whatever that render answers (a 404, a custom 404's redirect, a 500)
     // keeps it. Through the adapter, so it also clears a provider-owned policy
-    // those headers staged.
-    if (deps.matchPageRoute && !renderPageMatch) {
+    // those headers staged. A locale-detection redirect is answered before
+    // routing, so it never reaches that case. Checked on the render's own
+    // response: mergeHeaders may rebuild it without the mark.
+    if (deps.matchPageRoute && !renderPageMatch && !isLocaleRedirect(response)) {
       merged = withRouteMissCacheControl(merged);
     }
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
