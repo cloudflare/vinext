@@ -4918,6 +4918,81 @@ describe("app page route wiring helpers", () => {
     );
   });
 
+  it("stops an intercepting layout's children segments at a deeper layout's page slot", () => {
+    // (.)target/layout owns @aux; (.)target/child/layout owns @info, where
+    // the page lives. `@info` is a slot of the inner layout, not a child
+    // segment of the outer one.
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.aux as ReactNode);
+    }
+    function ChildLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.info as ReactNode);
+    }
+    function AuxDefault() {
+      return createElement("p", null, "aux default");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/target/child",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)target", "child", "@info"],
+          branchSlots: {
+            pageSlots: [{ name: "info", ownerTreePosition: 2 }],
+            nestedSlots: [{ name: "aux", ownerTreePosition: 1, default: { default: AuxDefault } }],
+          },
+          layoutModules: [{ default: OuterLayout }, { default: ChildLayout }],
+          layoutSegments: [["(.)target"], ["(.)target", "child"]],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const segmentMaps: Record<string, unknown>[] = [];
+    findElement(slot, (element) => {
+      if (getElementTypeName(element.type) === "LayoutSegmentProvider") {
+        segmentMaps.push(element.props.segmentMap as Record<string, unknown>);
+      }
+      return false;
+    });
+    expect(segmentMaps.filter((segmentMap) => "aux" in segmentMap || "info" in segmentMap)).toEqual(
+      [
+        { children: ["child"], aux: [] },
+        { children: [], info: [] },
+      ],
+    );
+  });
+
   it("retains slot-root loading outside intercepted branch loading", () => {
     function SlotRootLoading() {
       return createElement("p", null, "Slot root loading");

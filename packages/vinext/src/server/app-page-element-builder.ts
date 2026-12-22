@@ -38,7 +38,7 @@ import {
   createAppPageSourcePage,
   createAppPageTreePath,
   createNestedSlotLayoutProps,
-  resolveAppPageLayoutSegmentProviderSegments,
+  resolveInterceptBranchSegmentProviderSegments,
   resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
   type AppPageInterceptBranchSlots,
@@ -1207,14 +1207,14 @@ export async function buildPageElements<
             segmentMap: {
               children: branchPageSlotName
                 ? []
-                : resolveAppPageLayoutSegmentProviderSegments(
+                : resolveInterceptBranchSegmentProviderSegments(
                     branchSegments,
                     treePosition,
                     effectiveParams,
                   ),
               ...(branchPageSlotName
                 ? {
-                    [branchPageSlotName]: resolveAppPageLayoutSegmentProviderSegments(
+                    [branchPageSlotName]: resolveInterceptBranchSegmentProviderSegments(
                       branchSegments,
                       treePosition + 1,
                       effectiveParams,

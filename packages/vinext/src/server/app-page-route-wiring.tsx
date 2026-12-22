@@ -821,6 +821,27 @@ export function resolveAppPageLayoutSegmentProviderSegments(
   return segments.at(-1) === APP_PAGE_SEGMENT_KEY ? segments.slice(0, -1) : segments;
 }
 
+/**
+ * A parallel route's segments in an interception branch, from `treePosition`
+ * down to the next `@slot` folder the intercepting page lives in. That folder
+ * is a slot of a layout further down, not a child segment, and that layout's
+ * `children` render nothing.
+ */
+export function resolveInterceptBranchSegmentProviderSegments(
+  branchSegments: readonly string[],
+  treePosition: number,
+  params: AppPageParams,
+): string[] {
+  const slotFolderIndex = branchSegments.findIndex(
+    (segment, index) => index >= treePosition && segment.startsWith("@") && segment !== "@children",
+  );
+  return resolveAppPageLayoutSegmentProviderSegments(
+    slotFolderIndex === -1 ? branchSegments : branchSegments.slice(0, slotFolderIndex),
+    treePosition,
+    params,
+  );
+}
+
 function createAppPageErrorEntries<TErrorModule extends AppPageErrorModule>(
   route: Pick<
     AppPageRouteWiringRoute<AppPageModule, TErrorModule>,
@@ -2437,14 +2458,14 @@ export function buildAppPageElements<
               segmentMap={{
                 children: fillsPageSlot
                   ? []
-                  : resolveAppPageLayoutSegmentProviderSegments(
+                  : resolveInterceptBranchSegmentProviderSegments(
                       layoutSegmentsOfBranch,
                       treePosition,
                       slotParams,
                     ),
                 ...(fillsPageSlot
                   ? {
-                      [pageSlotName]: resolveAppPageLayoutSegmentProviderSegments(
+                      [pageSlotName]: resolveInterceptBranchSegmentProviderSegments(
                         layoutSegmentsOfBranch,
                         treePosition + 1,
                         slotParams,

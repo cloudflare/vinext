@@ -3444,6 +3444,7 @@ function collectInterceptingPages(
   parentLoadingEntries: readonly { path: string; treePosition: number }[] = [],
   treePositionOffset = 0,
 ): void {
+  const resultsStart = results.length;
   const currentLayoutPath = findFile(currentDir, "layout", matcher);
   const layoutPaths = currentLayoutPath
     ? [...parentLayoutPaths, currentLayoutPath]
@@ -3580,6 +3581,34 @@ function collectInterceptingPages(
       treePositionOffset,
     );
   }
+  if (currentDir === interceptRoot) dropCoveredPageSlotIntercepts(results, resultsStart);
+}
+
+/**
+ * A branch with both `deeper/page.tsx` and `@sidebar/deeper/page.tsx` is one
+ * intercepting route in Next.js: the layout gets the first as `children` and
+ * the second as `sidebar`. The ordinary page's intercept already renders the
+ * slot page as one of its nested slots, so the slot page's own intercept for
+ * the same target, which would leave `children` empty, is dropped.
+ */
+function dropCoveredPageSlotIntercepts(results: InterceptingRoute[], start: number): void {
+  const covered = new Set<InterceptingRoute>();
+  for (let index = start; index < results.length; index++) {
+    const entry = results[index];
+    if (!entry.branchSlots?.pageSlots.length) continue;
+    const coveredByOrdinaryPage = results
+      .slice(start)
+      .some(
+        (other) =>
+          other.targetPattern === entry.targetPattern &&
+          !other.branchSlots?.pageSlots.length &&
+          other.branchSlots?.nestedSlots.some((nested) => nested.pagePath === entry.pagePath),
+      );
+    if (coveredByOrdinaryPage) covered.add(entry);
+  }
+  if (covered.size === 0) return;
+  const kept = results.slice(start).filter((entry) => !covered.has(entry));
+  results.splice(start, results.length - start, ...kept);
 }
 
 /**

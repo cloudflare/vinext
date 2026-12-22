@@ -112,6 +112,21 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     );
   });
 
+  // (..)photo has both more/page.tsx and @info/more/page.tsx: one intercepting
+  // route, with the first as the layout's children and the second as `info`.
+  it("renders an intercepting branch's ordinary page and its slot page for the same URL", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/photo/more", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-photo-layout");
+    expect(payload).not.toContain("Actual photo more page");
+    expect(payload).toContain("Intercepted photo more page");
+    expect(payload).toContain("Intercepted photo info more");
+    expect(payload).toContain("Intercepted photo extra default");
+  });
+
   it("still renders the intercepted routes themselves on a document request", async () => {
     const testNested = await fetchHtml(getBaseUrl(), "/test-nested");
     expect(testNested.res.status).toBe(200);
@@ -314,6 +329,26 @@ describe("nested parallel slots below a slot: route graph", () => {
         page: null,
         default: "app/@modal/(.)test-nested/@panel/default.tsx",
       },
+    ]);
+  });
+
+  it("keeps one intercept for a URL that an ordinary page and a slot page of its branch share", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const intercepts = routes
+      .find((route) => route.pattern === "/gallery")
+      ?.siblingIntercepts.filter((entry) => entry.targetPattern === "/photo/more");
+    expect(intercepts?.map((entry) => path.relative(FIXTURE_DIR, entry.pagePath))).toEqual([
+      "app/gallery/(..)photo/more/page.tsx",
+    ]);
+    expect(
+      intercepts?.[0]?.branchSlots?.nestedSlots.map((nested) => ({
+        name: nested.name,
+        page: nested.pagePath && path.relative(FIXTURE_DIR, nested.pagePath),
+      })),
+    ).toEqual([
+      { name: "extra", page: null },
+      { name: "info", page: "app/gallery/(..)photo/@info/more/page.tsx" },
     ]);
   });
 
