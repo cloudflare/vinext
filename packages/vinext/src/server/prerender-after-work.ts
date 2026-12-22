@@ -14,11 +14,8 @@ import {
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
 } from "./headers.js";
-import {
-  isBailoutToCSRError,
-  isDynamicServerError,
-  isNextRouterError,
-} from "vinext/shims/navigation-errors";
+import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
+import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 
 // Installed on a build prerender's request context before the route renders.
 export { installAfterTaskRunner } from "./after-task-runner.js";
@@ -128,11 +125,15 @@ const BUILD_AFTER_HEADERS = [
  * Next.js' `isDynamicUsageError` (export/helpers/is-dynamic-usage-error.ts),
  * which exportAppPage and exportAppRoute catch from `executeAfter()` to leave
  * the route dynamic. exportAppPage rethrows a client-side rendering bailout,
- * failing the page; exportAppRoute doesn't.
+ * failing the page; exportAppRoute doesn't. Its `isNextRouterError` validates
+ * the digest (a redirect's type and status, an access fallback's 401, 403 or
+ * 404), so an error with a malformed one fails the route: the strict
+ * isValidNavigationSignalError, not the prefix check of vinext's
+ * isNextRouterError.
  */
 function isAfterDynamicUsageError(error: unknown, isRouteHandler: boolean): boolean {
   return (
-    isNextRouterError(error) ||
+    isValidNavigationSignalError(error) ||
     isDynamicServerError(error) ||
     (isRouteHandler && isBailoutToCSRError(error))
   );

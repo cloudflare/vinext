@@ -47,6 +47,10 @@ const TIMEOUT_NOT_FOUND_THROWS_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-timeout-not-found-throws",
 );
+const TIMEOUT_NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-timeout-not-found-redirect",
+);
 const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found-redirect",
@@ -140,6 +144,8 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/render-error-header",
     "/page-throws-in-after/redirect",
     "/page-throws-in-after/large-redirect",
+    "/page-throws-in-after/malformed-redirect-digest",
+    "/page-throws-in-after/malformed-fallback-digest",
     "/page-throws-in-after/not-found",
     "/callback/:myParam",
     "/rewrite-overlap/:rest+",
@@ -607,5 +613,48 @@ describe("a 404 page that times out, then throws, at build time", () => {
       error: "RSC handler returned 500",
       fatal: true,
     });
+  });
+});
+
+describe("a 404 page that times out, then redirects, at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+  const infoMessages: string[] = [];
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "vinext-after-build-timeout-not-found-redirect-"),
+    );
+    const info = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      infoMessages.push(args.map(String).join(" "));
+    });
+    try {
+      result = await prerenderFixture(TIMEOUT_NOT_FOUND_REDIRECT_FIXTURE, outDir, {
+        staticPageGenerationTimeout: 1,
+        // The build's render-error header name on every response, the redirect
+        // included, doesn't make the redirect a failed render.
+        async headers() {
+          return [
+            {
+              source: "/:path*",
+              headers: [{ key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "1" }],
+            },
+          ];
+        },
+      });
+    } finally {
+      info.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("stops retrying at the redirect, and doesn't fail it", () => {
+    expect(infoMessages.filter((message) => message.includes("/404"))).toEqual([
+      "Failed to build /404 (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/404")).toBeUndefined();
   });
 });

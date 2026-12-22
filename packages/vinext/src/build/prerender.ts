@@ -2934,14 +2934,13 @@ function isPrerenderAfterDynamic(headers: Headers): boolean {
 
 /**
  * Whether the render threw: the prerender server marks the plain 500 it sends
- * for that. A rendered response can carry the marker's name from a config or
- * middleware header, so only a failed one other than a 404 counts.
+ * for that (prod-server.ts). A rendered response can carry the marker's name
+ * from a config or middleware header, so only a 500 counts: a redirect or
+ * another special error the render answered with is not a failure.
  */
 function isPrerenderRenderError(response: Response): boolean {
   return (
-    !response.ok &&
-    response.status !== 404 &&
-    response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
+    response.status === 500 && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
   );
 }
 
