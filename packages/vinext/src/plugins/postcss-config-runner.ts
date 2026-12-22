@@ -25,6 +25,9 @@ const CJS_EXPORTS_KEY = "__vinext_cjs_exports";
 /** Named export holding the wrapper's initial `exports`, to tell whether the config touched it. */
 const CJS_INITIAL_KEY = "__vinext_cjs_initial_exports";
 
+/** A hashbang comment, which runs to the first line terminator. */
+const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
+
 /** The CommonJS globals {@link cjsGlobalsInjectorPlugin} can provide. */
 const CJS_GLOBAL_NAMES = new Set(["__filename", "__dirname", "require", "module", "exports"]);
 
@@ -145,7 +148,12 @@ function cjsGlobalsInjectorPlugin(configPath: string) {
           : "") +
         (reads.has("__dirname") ? `const __dirname = ${JSON.stringify(dirname)};\n` : "") +
         moduleLines;
-      return { code: preamble + code, map: null };
+      // A hashbang is only valid at the start of the source.
+      const hashbang = HASHBANG_RE.exec(code)?.[0] ?? "";
+      return {
+        code: hashbang ? `${hashbang}\n${preamble}${code.slice(hashbang.length)}` : preamble + code,
+        map: null,
+      };
     },
   };
 }

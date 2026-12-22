@@ -602,7 +602,7 @@ async function loadPostcssConfigPlugins(
       if (!Array.isArray(entry)) return entry;
       const [arg, options] = entry;
       let factory: unknown =
-        typeof arg === "string" ? await loadPluginExport(req.resolve(arg)) : arg;
+        typeof arg === "string" ? await requirePluginModule(req.resolve(arg)) : arg;
       // As in Turbopack's loader, a truthy `default` wins, even on a function.
       const factoryDefault =
         typeof factory === "function" || isUnknownRecord(factory)
@@ -615,6 +615,30 @@ async function loadPostcssConfigPlugins(
       return factory(options);
     }),
   );
+}
+
+/**
+ * Load a plugin a per-directory config names, as the `require()` Turbopack's
+ * loader resolves it with returns it: a CommonJS module's exports, or an ES
+ * module's namespace, whose `default` the loader then picks once.
+ */
+async function requirePluginModule(resolvedPath: string): Promise<unknown> {
+  try {
+    return createRequire(resolvedPath)(resolvedPath);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    // An ES module `require()` can't load synchronously.
+    if (code !== "ERR_REQUIRE_ESM" && code !== "ERR_REQUIRE_ASYNC_MODULE") {
+      if (!shouldRetryAsCommonJs(error, resolvedPath)) throw error;
+      return loadCommonJsModule(resolvedPath);
+    }
+  }
+  try {
+    return await import(pathToFileURL(resolvedPath).href);
+  } catch (error) {
+    if (!shouldRetryAsCommonJs(error, resolvedPath)) throw error;
+    return loadCommonJsModule(resolvedPath);
+  }
 }
 
 /** The parts of PostCSS's plugin API the per-file config plugin uses. */

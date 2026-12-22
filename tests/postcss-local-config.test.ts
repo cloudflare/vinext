@@ -222,6 +222,26 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*indigo/);
   });
 
+  it("picks an ES module plugin's default export once, as Turbopack's loader does", async () => {
+    // styles/esm-default-prop names `./plugin.mjs`, whose default export is a
+    // factory (darkcyan from the config) with a `default` of its own (black).
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/esm-default-prop/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*darkcyan/);
+  });
+
+  it("provides CommonJS globals to a .cts config that starts with a hashbang", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/hashbang/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*khaki/);
+  });
+
   it("treats a null export of a natively imported .js config as empty, as Turbopack does", async () => {
     // styles/null-js's `.js` config sets `module.exports = null`. Turbopack's
     // loader for a `.js` config exports `mod.default ?? mod`, the namespace
