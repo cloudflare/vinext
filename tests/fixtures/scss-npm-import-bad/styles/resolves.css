@@ -1,0 +1,5 @@
+@import "./base.css";
+
+.imported {
+  background: url("./missing-image.png");
+}

@@ -1701,20 +1701,117 @@ function isStylesheetImporter(importer: string | undefined): boolean {
  */
 const QUERY_OR_HASH_RE = /[?#]/;
 
+/**
+ * Stylesheet requests that vinext resolves itself: `.css` files, which Vite's
+ * postcss-import and Lightning CSS bundling inline for `@import`. Sass leaves
+ * a `.css` `@import` to CSS, so a `.scss`/`.sass` file's ones arrive here too.
+ */
+const CSS_IMPORT_REQUEST_RE = /\.css(?=[?#]|$)/i;
+const URL_SCHEME_RE = /^[a-z][a-z\d+.-]*:/i;
+const PREPROCESSOR_IMPORTER_RE = /\.(scss|sass|less)$/i;
+
+type StylesheetResolveContext = {
+  resolve: ResolveFromImporter;
+  environment?: { config: { css?: { preprocessorOptions?: Record<string, unknown> } } };
+};
+
+/**
+ * Whether a Sass or Less importer's own load paths hold `request`. Sass runs
+ * Vite's importer, and so this resolver, before its `loadPaths`, as Less does
+ * before its `paths`: a file found there is the preprocessor's to load.
+ */
+function isOnPreprocessorLoadPath(
+  context: StylesheetResolveContext,
+  request: string,
+  importer: string,
+): boolean {
+  const lang = PREPROCESSOR_IMPORTER_RE.exec(stripViteModuleQuery(importer))?.[1]?.toLowerCase();
+  if (!lang) return false;
+  const options = context.environment?.config.css?.preprocessorOptions?.[lang] as
+    | { loadPaths?: unknown; paths?: unknown }
+    | undefined;
+  const dirs = lang === "less" ? options?.paths : options?.loadPaths;
+  if (!Array.isArray(dirs)) return false;
+  const file = request.split(QUERY_OR_HASH_RE)[0]!;
+  return dirs.some((dir) => {
+    if (typeof dir !== "string") return false;
+    const candidate = path.resolve(dir, file);
+    // Sass also tries the partial, `_name.css`.
+    const partial = path.join(path.dirname(candidate), `_${path.basename(candidate)}`);
+    return fs.existsSync(candidate) || (lang !== "less" && fs.existsSync(partial));
+  });
+}
+
+/**
+ * Resolve a stylesheet's `.css` request, as written, and report one that
+ * doesn't resolve as Next.js does (Turbopack's `ResolvingIssue`,
+ * turbopack-core/src/issue/resolve.rs). Without this, Vite's postcss-import
+ * opens the unresolved request as a file and fails with `ENOENT`.
+ *
+ * Vite's CSS resolvers run only the alias plugin and Vite's own resolver, so
+ * an alias entry is where vinext takes part in that resolution; `skipSelf`
+ * hands the request to Vite's resolver.
+ */
+async function resolveStylesheetCssRequest(
+  this: StylesheetResolveContext,
+  request: string,
+  importer: string,
+  options: { skipSelf?: boolean } | undefined,
+): Promise<{ id: string } | null> {
+  const resolved = await this.resolve(request, importer, { ...options, skipSelf: true });
+  if (resolved) return resolved;
+  // Absolute paths and URLs keep Vite's handling.
+  if (path.isAbsolute(request) || request.startsWith("//") || URL_SCHEME_RE.test(request)) {
+    return null;
+  }
+  if (isOnPreprocessorLoadPath(this, request, importer)) return null;
+  throw new Error(
+    `Module not found: Can't resolve '${request}'\n\nhttps://nextjs.org/docs/messages/module-not-found`,
+  );
+}
+
+/**
+ * The last `resolve.alias` entry: a stylesheet's `.css` request that no other
+ * alias matched. Every other importer gets `null`, as with no match.
+ */
+const stylesheetCssRequestAlias: Alias = {
+  find: CSS_IMPORT_REQUEST_RE,
+  replacement: "$&",
+  customResolver: async function (
+    this: StylesheetResolveContext,
+    id: string,
+    importer: string | undefined,
+    options?: { skipSelf?: boolean },
+  ) {
+    if (!importer || !isStylesheetImporter(importer)) return null;
+    return resolveStylesheetCssRequest.call(this, id, importer, options);
+  } as unknown as ResolverFunction,
+};
+
 function createTsconfigAliasCustomResolver(
   replacement: string,
   fallbacks: readonly TsconfigPathFallback[] = [],
+  // The `paths` key the alias replaced, to recover the request as written.
+  key?: string,
 ): ResolverFunction {
   // `ResolverFunction` is typed with rolldown's synchronous resolveId signature,
   // but the alias plugin awaits resolver results, so an async resolver is fine —
   // hence the cast.
   return async function (
-    this: { resolve: ResolveFromImporter },
+    this: StylesheetResolveContext,
     updatedId: string,
     importer: string | undefined,
     options?: { skipSelf?: boolean },
   ) {
-    if (isStylesheetImporter(importer)) return null;
+    if (importer && isStylesheetImporter(importer)) {
+      // `paths` don't apply to stylesheets: resolve the request as written.
+      const request =
+        key !== undefined && updatedId.startsWith(replacement)
+          ? key + updatedId.slice(replacement.length)
+          : undefined;
+      if (request === undefined || !CSS_IMPORT_REQUEST_RE.test(request)) return null;
+      return resolveStylesheetCssRequest.call(this, request, importer, options);
+    }
     // Mirror the alias plugin's default resolution for every other importer.
     const resolveOptions = { ...options, skipSelf: true };
     const resolved = await this.resolve(updatedId, importer, resolveOptions);
@@ -1795,6 +1892,7 @@ function buildResolveAliasEntries(
         customResolver: createTsconfigAliasCustomResolver(
           replacement,
           tsconfigExactPathFallbacks[find],
+          find,
         ),
       })),
     ...tsconfigExactPassThrough
@@ -1824,6 +1922,7 @@ function buildResolveAliasEntries(
               customResolver: createTsconfigAliasCustomResolver(
                 replacement,
                 tsconfigPathFallbacks[find],
+                find,
               ),
             }
           : { find, replacement },
@@ -1836,8 +1935,8 @@ function buildResolveAliasEntries(
 // `createTsconfigAliasCustomResolver`): the aliases must stay in `resolve.alias`
 // for Vite's glob/dynamic-import transforms and internal resolvers, but must
 // not apply inside stylesheet resolution — and only a `customResolver` can
-// observe the importer there. Filter the warning so every project with
-// tsconfig `paths` doesn't boot with it.
+// observe the importer there. `stylesheetCssRequestAlias` needs one for the
+// same reason. Filter the warning so every project doesn't boot with it.
 const ALIAS_CUSTOM_RESOLVER_DEPRECATION_RE =
   /`resolve\.alias` contains an alias with `customResolver` option/;
 const VINEXT_FILTERED_ALIAS_DEPRECATION_WARN = Symbol.for("vinext.filteredAliasDeprecationWarn");
@@ -4250,22 +4349,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           return changed;
         };
 
-        // tsconfig-derived alias entries carry a customResolver, which Vite 8
+        // vinext's alias entries carry a customResolver (the stylesheet entry
+        // always, tsconfig-derived ones when there are `paths`), which Vite 8
         // reports as deprecated during config resolution. Filter that warning
         // (see suppressAliasCustomResolverDeprecationWarning). Mutating
         // config.customLogger (rather than returning it) keeps mergeConfig
         // from deep-cloning the logger and flattening its hasWarned getter.
-        if (
-          Object.keys(tsconfigPathAliases).length > 0 ||
-          Object.keys(tsconfigExactPathAliases).length > 0 ||
-          tsconfigPassThrough.length > 0 ||
-          tsconfigExactPassThrough.length > 0
-        ) {
-          config.customLogger = suppressAliasCustomResolverDeprecationWarning(
-            config.customLogger ??
-              createLogger(config.logLevel, { allowClearScreen: config.clearScreen }),
-          );
-        }
+        config.customLogger = suppressAliasCustomResolverDeprecationWarning(
+          config.customLogger ??
+            createLogger(config.logLevel, { allowClearScreen: config.clearScreen }),
+        );
         // RSC-compat ID coordination across plugin instances — same rationale as
         // the build ID above. createRscCompatibilityId() falls back to a random
         // UUID per instance when no deploymentId is pinned, so a hybrid app+pages
@@ -5163,6 +5256,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 tsconfigPassThrough,
                 tsconfigExactPassThrough,
               ),
+              // Last, so it sees only requests no other alias matched.
+              stylesheetCssRequestAlias,
             ],
             // Dedupe React packages to prevent dual-instance errors.
             // When vinext is linked (npm link / bun link) or any dependency
