@@ -4384,6 +4384,54 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  // A gesture push dispatches through flushSync, so React can commit the
+  // render, and settle it, before the dispatch returns.
+  it("releases the action queue when a synchronous dispatch commits before it returns", async () => {
+    const onNavigationPayloadDispatched = vi.fn();
+    const controller = createAppBrowserNavigationController({ onNavigationPayloadDispatched });
+    const stateRef: { current: AppRouterState } = { current: createState() };
+    const setBrowserRouterState = vi.fn((value: AppRouterState | Promise<AppRouterState>) => {
+      if (value instanceof Promise) return;
+      stateRef.current = value;
+      controller.commitNavigationRender(value.renderId);
+    });
+    const detach = controller.attachBrowserRouterState(setBrowserRouterState, stateRef);
+    vi.stubGlobal("window", { location: { href: "https://example.com/dashboard" } });
+
+    try {
+      const navId = controller.beginNavigation();
+      const result = await renderCurrentStateNavigationPayload(controller, {
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/dashboard",
+          {},
+        ),
+        nextElements: Promise.resolve(createResolvedElements("route:/dashboard", "/")),
+        operationLane: "navigation",
+        params: {},
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "/dashboard",
+        navId,
+        visibleCommitMode: "synchronous",
+      });
+
+      expect(result).toBe("committed");
+      expect(stateRef.current.routeId).toBe("route:/dashboard");
+      expect(onNavigationPayloadDispatched).toHaveBeenCalledExactlyOnceWith(navId);
+      // The committed render is not left behind as an uncommitted state.
+      const initiation = controller.getActionInitiationState();
+      expect(initiation.uncommitted).toBe(false);
+      expect(initiation.state).toBe(stateRef.current);
+    } finally {
+      vi.unstubAllGlobals();
+      detach();
+    }
+  });
+
   it("reads RouteManifest lazily after generated browser globals are assigned", async () => {
     let routeManifest: RouteManifest | null = null;
     const performHardNavigation = vi.fn(() => true);

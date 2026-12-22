@@ -918,7 +918,7 @@ export function createAppBrowserNavigationController(
     republishPendingRouterState: boolean,
     takeTransitionTypes: (() => readonly string[] | undefined) | undefined,
     getBaseState: () => AppRouterState,
-  ): void {
+  ): AppRouterState | null {
     const setter = getBrowserRouterStateSetter();
     // Every dispatch takes the types, whichever branch it runs. React claims
     // the queued types when it starts the next Transition commit, so adding
@@ -948,7 +948,7 @@ export function createAppBrowserNavigationController(
       // render that suspends replaces the visible page with the nearest
       // Suspense fallback. This branch ignores visibleCommitMode: its only
       // "synchronous" caller (gesture push) never has a pending router state.
-      if (pendingRouterState.settled) return;
+      if (pendingRouterState.settled) return null;
       const committedState = captureCandidateState(
         applyApprovedVisibleCommit(getBaseState(), commit),
       );
@@ -963,7 +963,7 @@ export function createAppBrowserNavigationController(
           setter(committedState);
         });
       }
-      return;
+      return committedState;
     }
 
     // This is intentionally distinct from dispatchVisibleCommit
@@ -972,23 +972,21 @@ export function createAppBrowserNavigationController(
     // wrap it in startTransition), whereas the gesture commit fires after an
     // `await` inside a held async transition and must be forced out here with
     // flushSync. Don't consolidate the two.
+    let dispatchedState: AppRouterState | null = null;
     if (visibleCommitMode === "synchronous") {
       flushSync(() => {
-        const committedState = captureCandidateState(
-          applyApprovedVisibleCommit(getBaseState(), commit),
-        );
-        setter(committedState);
+        dispatchedState = captureCandidateState(applyApprovedVisibleCommit(getBaseState(), commit));
+        setter(dispatchedState);
       });
-      return;
+      return dispatchedState;
     }
 
     startTransition(() => {
       addNavigationTransitionTypes(transitionTypes);
-      const committedState = captureCandidateState(
-        applyApprovedVisibleCommit(getBaseState(), commit),
-      );
-      setter(committedState);
+      dispatchedState = captureCandidateState(applyApprovedVisibleCommit(getBaseState(), commit));
+      setter(dispatchedState);
     });
+    return dispatchedState;
   }
 
   /** Calls the setter directly; the caller chooses the update's priority. */
@@ -1270,7 +1268,10 @@ export function createAppBrowserNavigationController(
         activateNavigationSnapshot();
         snapshotRenderIds.add(renderId);
       }
-      dispatchApprovedVisibleCommit(
+      // Returned rather than read back from pendingNavigationCommits: a
+      // synchronous (gesture) dispatch can commit inside flushSync, and its
+      // layout effect removes the entry before this call returns.
+      const dispatchedState = dispatchApprovedVisibleCommit(
         renderId,
         approvedCommit,
         options.pendingRouterState,
@@ -1279,7 +1280,6 @@ export function createAppBrowserNavigationController(
         options.takeTransitionTypes,
         getBaseState,
       );
-      const dispatchedState = pendingNavigationCommits.get(renderId)?.committedState ?? null;
       // An optimistic shell is not the navigation's result; its authoritative
       // render that follows is.
       if (
@@ -1287,7 +1287,11 @@ export function createAppBrowserNavigationController(
         options.navigationCommitKind !== "detached" &&
         isCurrentNavigation(options.navId)
       ) {
-        recordUncommittedState("navigation", options.navId, options.targetHref, dispatchedState);
+        // Only a render still pending is uncommitted: one React already
+        // committed (or dropped) is settled, and nothing would clear it.
+        if (pendingNavigationCommits.has(renderId)) {
+          recordUncommittedState("navigation", options.navId, options.targetHref, dispatchedState);
+        }
         deps.onNavigationPayloadDispatched?.(options.navId);
       }
       options.onVisibleCommitDispatched?.();
