@@ -61,6 +61,7 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -166,6 +167,10 @@ class InvalidStaticParamsError extends Error {}
 function formatPrerenderRenderError(urlPath: string, error: string): string {
   return `Error occurred prerendering page "${urlPath}". Read more: https://nextjs.org/docs/messages/prerender-error\n${error}`;
 }
+
+// The prod server marked a Pages render whose data methods `next build`
+// rejects (x-vinext-prerender-render-error), so the route fails the build.
+class PrerenderPagesRenderError extends Error {}
 
 type PrerenderEndpointError = { message: string; stack?: string; page?: string };
 
@@ -1312,6 +1317,19 @@ export async function prerenderPages({
         let result: PrerenderRouteResult;
         try {
           const response = await renderPage(urlPath);
+          // Checked before any status handling: whatever answers a marked
+          // render (an error page's 3xx, a `/500` page's 500) fails the build.
+          // Only the page render for this exact URL counts, not a proxied one.
+          if (
+            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+              VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+            response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+          ) {
+            await response.body?.cancel();
+            throw new PrerenderPagesRenderError(
+              `renderPage returned ${response.status} for ${urlPath}`,
+            );
+          }
           // Only the page render for this exact URL confirms "0". Rewrites to other
           // pages, files, API routes, or proxies may be request-conditional, so
           // leave those paths to runtime rather than freezing the build result.
@@ -1431,6 +1449,7 @@ export async function prerenderPages({
             route: route.pattern,
             status: "error",
             error: config.enablePrerenderSourceMaps ? getErrorMessageWithStack(err) : err.message,
+            ...(e instanceof PrerenderPagesRenderError ? { fatal: true as const } : {}),
           };
         }
         onProgress?.({
@@ -1459,6 +1478,22 @@ export async function prerenderPages({
           localizePagesPath(hasCustom404 ? "/404" : PRERENDER_NOT_FOUND_PATH, locale, config.i18n),
           hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
         );
+        // As in the page loop, a marked render (a custom `/404` or `_error`
+        // whose data methods `next build` rejects) fails the build.
+        if (
+          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+            VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+        ) {
+          void notFoundRes.body?.cancel().catch(() => {});
+          results.push({
+            route: "/404",
+            status: "error",
+            error: `renderPage returned ${notFoundRes.status} for ${localizePagesPath("/404", locale, config.i18n)}`,
+            fatal: true,
+          });
+          continue;
+        }
         // Same rule as the page loop: a conditional rewrite of the 404 path to
         // another file, API, or page must not become the deployment-wide 404.
         if (

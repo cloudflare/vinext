@@ -172,6 +172,8 @@ type AppFallbackRenderer<TModule extends AppPageModule = AppPageModule> = {
       matchedParams?: AppPageParams;
       /** The route's render threw the signal, so the document keeps the route's head. */
       routeHead?: AppPageFallbackRouteHead | null;
+      /** Told when the document's own RSC render fails. */
+      onRenderFailure?: (error: unknown) => void;
     },
     scriptNonce: string | undefined,
     middlewareContext: AppPageMiddlewareContext,
@@ -420,6 +422,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             renderToReadableStream: rscRenderer,
             scriptNonce,
             serveStreamingMetadata,
+            onRenderFailure: opts?.onRenderFailure,
             skipLayoutWrapping: true,
             statusCode,
           });
@@ -486,6 +489,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         scriptNonce,
         serveStreamingMetadata,
         skipLayoutWrapping: useGlobalNotFound,
+        onRenderFailure: opts?.onRenderFailure,
         sourcePageSegments: callContext?.sourcePageSegments,
         statusCode,
       });
