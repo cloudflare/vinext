@@ -164,6 +164,8 @@ const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.
  * Passed from the Vite plugin where the full next.config.js is loaded.
  */
 type AppRouterConfig = {
+  /** The project root, which build issues name app files relative to. */
+  projectRoot?: string;
   /** Register the application's direct OpenTelemetry ESM loader in Node builds. */
   nodeOpenTelemetryLoader?: boolean;
   actionOwners?: Record<string, string[]> | null;
@@ -660,9 +662,9 @@ const __routeMatcher = __createAppRscRouteMatcher(__routes, ${JSON.stringify(bui
 const __metadataRouteMatchers = ${JSON.stringify(metadataRouteMatchers)};
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(pathname) { return __routeMatcher.matchRoute(pathname); }
-function matchRequestRoute(pathname) { return __routeMatcher.matchRequestRoute(pathname); }
-function matchRawRequestRoute(pathname) { return __routeMatcher.matchRawRequestRoute(pathname); }
+function matchRoute(pathname, excludedPatterns) { return __routeMatcher.matchRoute(pathname, excludedPatterns); }
+function matchRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRequestRoute(pathname, excludedPatterns); }
+function matchRawRequestRoute(pathname, excludedPatterns) { return __routeMatcher.matchRawRequestRoute(pathname, excludedPatterns); }
 function hasInterceptionId(interceptionId) { return __routeMatcher.hasInterceptionId(interceptionId); }
 function __isMetadataPath(pathname) {
   const parts = pathname.split("/").filter(Boolean);
@@ -775,8 +777,8 @@ const __requestHandler = createAppRscRequestHandler({
   renderNotFound: async () => null,
   ${
     hasPagesDir
-      ? `matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
+      ? `matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
@@ -900,6 +902,7 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    projectRoot: config?.projectRoot,
   });
   const {
     imports,
@@ -930,6 +933,10 @@ export function __ensureHybridPagesApplication(ctx) {
 async function __loadPrerenderPagesRoutes() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.pageRoutes;
+}
+async function __loadPrerenderPagesAppComponent() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesAppComponent?.() ?? null;
 }
 `
     : "export function __ensureHybridPagesApplication() {}";
@@ -1172,6 +1179,17 @@ function __getNavigationFontOwners(route, interceptionId) {
     const intercept = interceptionId != null ? owners.intercepts[interceptionId] : undefined;
     return intercept ? [...owners.route, ...intercept] : owners.route;
   });
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts); null,
+// every font's, those of every owner known so far.
+async function __getFontStylesheets(owners) {
+  if (owners == null) {
+    return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheets`)}).then((m) => m.default);
+  }
+  const hrefs = await Promise.all(owners.map((owner) =>
+    import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheet=`)} + encodeURIComponent(owner)).then((m) => m.default),
+  ));
+  return [...new Set(hrefs.flat())];
 }`
     : `function __getFontOwners(route, render) {
   if (!__vinextFontOwners) return null;
@@ -1184,13 +1202,25 @@ function __getNavigationFontOwners(route, interceptionId) {
   if (!owners) return [];
   const intercept = interceptionId != null ? owners.intercepts?.[interceptionId] : undefined;
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts), from
+// the build's manifest, whatever modules this server has run.
+async function __getFontStylesheets(owners) {
+  const stylesheets = __vinextFontOwners?.stylesheets;
+  if (!stylesheets) return [];
+  return [...new Set((owners ?? Object.keys(stylesheets)).flatMap((owner) => stylesheets[owner] ?? []))];
 }`
 }
-function __getRouteFonts(owners) {
+// next.config's crossOrigin for the font stylesheets.
+const __fontCrossOrigin = ${JSON.stringify(crossOrigin ? { crossOrigin } : {})};
+async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
   const links = _getSSRFontLinks(owners);
-  return styles.length > 0 || preloads.length > 0 || links.length > 0 ? { styles, preloads, links } : null;
+  const stylesheets = await __getFontStylesheets(owners);
+  return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
+    ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
+    : null;
 }
 ${
   hasPagesDir
@@ -1466,6 +1496,8 @@ function __createFallbackRenderer() {
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
+    getFontStylesheets: __getFontStylesheets,
+    fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
   sanitizer: __sanitizeErrorForClient,
@@ -1489,16 +1521,16 @@ ${
 
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(url) {
-  return __routeMatcher.matchRoute(url);
+function matchRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRoute(url, excludedPatterns);
 }
 
-function matchRequestRoute(url) {
-  return __routeMatcher.matchRequestRoute(url);
+function matchRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRequestRoute(url, excludedPatterns);
 }
 
-function matchRawRequestRoute(url) {
-  return __routeMatcher.matchRawRequestRoute(url);
+function matchRawRequestRoute(url, excludedPatterns) {
+  return __routeMatcher.matchRawRequestRoute(url, excludedPatterns);
 }
 
 /**
@@ -1516,7 +1548,7 @@ function hasInterceptionId(interceptionId) {
 async function buildPageElements(route, params, routePath, pageRequest, displayPathname = routePath, scriptNonce) {
   // Hydrate lazy page/route-handler modules before any synchronous read.
   await __ensureRouteLoaded(route, pageRequest.opts);
-  const routeFonts = __getRouteFonts(
+  const routeFonts = await __getRouteFonts(
     await __getNavigationFontOwners(
       route,
       pageRequest?.opts?.interceptPage != null ? (pageRequest.opts.interceptionId ?? null) : null,
@@ -2216,7 +2248,12 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       : ""
   }
   i18nConfig: __i18nConfig,
-  ${hasPagesDir ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,` : ""}
+  ${
+    hasPagesDir
+      ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,
+  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,`
+      : ""
+  }
   ${
     (metadataRoutes?.length ?? 0) > 0
       ? `async getPrerenderMetadataRoutePaths(request) {
@@ -2324,8 +2361,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   },
   ${
     hasPagesDir
-      ? `async matchPagesRoute(pathname, request) {
-    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
+      ? `async matchPagesRoute(pathname, request, noFallbackRoutes) {
+    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);
   },
   async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(

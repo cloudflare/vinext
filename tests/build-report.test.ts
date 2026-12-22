@@ -427,6 +427,7 @@ describe("classifyPagesRoute", () => {
     const filePath = path.join(FIXTURES_PAGES, "isr-test.tsx");
     expect(classifyPagesRoute(filePath)).toEqual({
       hasStaticProps: true,
+      hasStaticPaths: false,
       type: "isr",
       revalidate: 1,
     });

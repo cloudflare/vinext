@@ -95,12 +95,12 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     expect(logged).not.toContain("BOOM (string route)");
     expect(logged).not.toContain("{ boom: '(Object route)' }");
     for (const route of ["/ok", "/count", "/error", "/string", "/null", "/object"]) {
-      expect(logged).not.toContain(`Error prerendering route ${JSON.stringify(route)}`);
+      expect(logged).not.toContain(`Error occurred prerendering page "${route}"`);
     }
   });
 
   it("still logs and skips a page whose final render errors too", () => {
-    expect(logged).toContain('Error prerendering route "/always-error"');
+    expect(logged).toContain('Error occurred prerendering page "/always-error"');
     expect(logged).toContain("BOOM (every render)");
     expect(routes.find((r) => r.route === "/always-error")).toMatchObject({ status: "skipped" });
   });
