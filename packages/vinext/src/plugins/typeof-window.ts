@@ -95,11 +95,12 @@ type ImportMetaEnvEnvironment = {
     consumer: "client" | "server";
     env: Record<string, unknown>;
     define?: Record<string, unknown>;
+    isBundled?: boolean;
   };
 };
 
-/** Matches source that may read `import.meta.env`. */
-export const IMPORT_META_ENV_RE = /\bimport\s*\.\s*meta\s*\.\s*env\b/;
+/** Matches source that may read `import.meta.env` or `import.meta?.env`. */
+export const IMPORT_META_ENV_RE = /\bimport\s*\.\s*meta\s*(?:\?\s*)?\.\s*env\b/;
 
 // The keys Turbopack's analyzer folds (turbopack-ecmascript
 // analyzer/well_known/mod.rs, `WellKnownObjectKind::ImportMetaEnv`). Other
@@ -107,31 +108,41 @@ export const IMPORT_META_ENV_RE = /\bimport\s*\.\s*meta\s*\.\s*env\b/;
 const FOLDED_IMPORT_META_ENV_KEYS = ["DEV", "PROD", "MODE", "BASE_URL", "SSR"] as const;
 
 /**
- * The `import.meta.env` values Vite's define plugin inlines for `environment`:
- * `DEV`, `PROD`, `MODE` and `BASE_URL` from the resolved `env`, and `SSR` from
- * the consumer. A key the user's `define` overrides is left out, except `SSR`:
- * Vite's define plugin sets `import.meta.env.SSR` to the consumer after the
- * user's defines, but builds the `import.meta.env` object, which
- * `import.meta.env["SSR"]` reads, with the user's value last. So a user-defined
- * `SSR` is only folded in its property forms.
+ * The `import.meta.env` values Vite inlines for `environment`: `DEV`, `PROD`,
+ * `MODE` and `BASE_URL` from the resolved `env`, and `SSR` from the consumer.
+ * They follow Vite's define plugin (`plugins/define.ts`) and, in unbundled
+ * environments, the `import.meta.env` object `vite:import-analysis` injects:
+ *
+ * - A key the user's `define` overrides is left out.
+ * - A user-defined `SSR` is still the consumer's value as
+ *   `import.meta.env.SSR`, which the define plugin sets after the user's
+ *   defines, except on an unbundled client, which the define plugin skips.
+ *   `import.meta.env["SSR"]` reads the env object, where the user's value wins,
+ *   so a user-defined `SSR` is only folded in its property forms.
+ * - In an unbundled environment, a user define of the whole `import.meta.env`
+ *   object replaces every read, so nothing is folded. Bundled builds overwrite
+ *   that define with their own object.
  */
 export function getImportMetaEnvReplacement(
   environment: ImportMetaEnvEnvironment,
 ): Pick<ConsumerEnvironmentReplacements, "importMetaEnv" | "importMetaEnvPropertyOnly"> {
-  const { consumer, env, define } = environment.config;
+  const { consumer, env, define = {}, isBundled = false } = environment.config;
+  if (!isBundled && Object.hasOwn(define, "import.meta.env")) return {};
   const values: Record<string, string | boolean> = {};
   for (const key of FOLDED_IMPORT_META_ENV_KEYS) {
     if (key === "SSR") continue;
     const value = env[key];
     if (typeof value !== "string" && typeof value !== "boolean") continue;
-    if (define && Object.hasOwn(define, `import.meta.env.${key}`)) continue;
+    if (Object.hasOwn(define, `import.meta.env.${key}`)) continue;
     values[key] = value;
   }
-  values.SSR = consumer === "server";
-  if (define && Object.hasOwn(define, "import.meta.env.SSR")) {
-    return { importMetaEnv: values, importMetaEnvPropertyOnly: new Set(["SSR"]) };
+  if (!Object.hasOwn(define, "import.meta.env.SSR")) {
+    values.SSR = consumer === "server";
+    return { importMetaEnv: values };
   }
-  return { importMetaEnv: values };
+  if (!isBundled && consumer === "client") return { importMetaEnv: values };
+  values.SSR = consumer === "server";
+  return { importMetaEnv: values, importMetaEnvPropertyOnly: new Set(["SSR"]) };
 }
 
 function createChildScope(node: ESTree.Node, parent: AstScope): AstScope | null {

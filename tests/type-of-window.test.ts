@@ -792,6 +792,46 @@ if (!import.meta.env["SSR"]) require("computed-client-dep")`;
     expect(result?.code).not.toContain("client-only-dep");
     expect(result?.code).not.toContain("optional-client-dep");
     expect(result?.code).toContain('require("computed-client-dep")');
+
+    // An unbundled client skips the define plugin, so the injected env object,
+    // where the user's value wins, answers every form.
+    expect(
+      getImportMetaEnvReplacement({
+        config: { consumer: "client", env, define: { "import.meta.env.SSR": "true" } },
+      }),
+    ).toEqual({ importMetaEnv: { DEV: false, PROD: true, MODE: "production", BASE_URL: "/" } });
+    // A bundled client gets the consumer's value from the define plugin.
+    expect(
+      getImportMetaEnvReplacement({
+        config: {
+          consumer: "client",
+          env,
+          define: { "import.meta.env.SSR": "true" },
+          isBundled: true,
+        },
+      }),
+    ).toMatchObject({ importMetaEnv: { SSR: false }, importMetaEnvPropertyOnly: new Set(["SSR"]) });
+  });
+
+  // Vite's define plugin applies a whole-object `import.meta.env` define in
+  // unbundled environments, and overwrites it with its own in bundled ones.
+  it("folds nothing when an unbundled environment defines the whole import.meta.env", () => {
+    const env = { BASE_URL: "/", MODE: "development", DEV: true, PROD: false };
+    const define = { "import.meta.env": "({ DEV: false })" };
+    expect(getImportMetaEnvReplacement({ config: { consumer: "server", env, define } })).toEqual(
+      {},
+    );
+    const source = `if (!import.meta.env.DEV) sideEffect(); else require("missing")`;
+    const unbundled = replaceConsumerEnvironmentConditions(
+      source,
+      getImportMetaEnvReplacement({ config: { consumer: "server", env, define } }),
+    );
+    expect(unbundled?.code ?? source).toBe(source);
+
+    const bundled = getImportMetaEnvReplacement({
+      config: { consumer: "server", env, define, isBundled: true },
+    });
+    expect(bundled.importMetaEnv).toMatchObject({ DEV: true, SSR: true });
   });
 
   it("folds import.meta.env in vinext:next-runtime-fold per environment", () => {
@@ -804,6 +844,8 @@ if (!import.meta.env["SSR"]) require("computed-client-dep")`;
     const source = `if (!import.meta.env.SSR) require("client-only-dep")
 if (enabled && import.meta.env.DEV) require("dev-only-dep")`;
     expect(transform.filter.code.test(source)).toBe(true);
+    // `import.meta?.env` is the same read, and Vite's define rewrites it too.
+    expect(transform.filter.code.test(`if (!import.meta?.env.SSR) require("x")`)).toBe(true);
     const env = { BASE_URL: "/", MODE: "production", DEV: false, PROD: true };
     const run = (consumer: "client" | "server") =>
       transform.handler.call(
@@ -822,6 +864,15 @@ if (enabled && import.meta.env.DEV) require("dev-only-dep")`;
     // Production: DEV is false on both sides, whichever operand it is.
     expect(run("server")?.code).not.toContain("dev-only-dep");
     expect(run("client")?.code).not.toContain("dev-only-dep");
+
+    const optionalMeta = transform.handler.call(
+      { environment: { name: "rsc", config: { consumer: "server", env, define: {} } } },
+      `if (!import.meta?.env.SSR) require("optional-meta-dep")
+if (import.meta?.env?.DEV) require("optional-dev-dep")`,
+      "/app/page.tsx",
+    );
+    expect(optionalMeta?.code).not.toContain("optional-meta-dep");
+    expect(optionalMeta?.code).not.toContain("optional-dev-dep");
 
     // A user define can't change `import.meta.env.SSR`: Vite overrides it.
     const overridden = transform.handler.call(

@@ -3705,7 +3705,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       transform: {
         filter: {
           id: { include: /\.[cm]?[jt]sx?(?:\?|$)/, exclude: /\/node_modules\// },
-          code: /\bNEXT_RUNTIME\b|\bimport\s*\.\s*meta\s*\.\s*env\b/,
+          code: /\bNEXT_RUNTIME\b|\bimport\s*\.\s*meta\s*(?:\?\s*)?\.\s*env\b/,
         },
         handler(code, id) {
           const isClient =
