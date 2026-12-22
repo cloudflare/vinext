@@ -51,18 +51,6 @@ export function middleware(request: NextRequest) {
     headers.delete("if-none-match");
     return NextResponse.next({ request: { headers } });
   }
-  // Matched only with this header. The image's representation headers are its
-  // own, not middleware's. Coverage: tests/pages-router.test.ts
-  if (url.pathname === "/_next/image" && request.headers.has("x-mw-representation-headers")) {
-    return NextResponse.next({
-      headers: {
-        "content-encoding": "gzip",
-        "content-range": "bytes 0-1/2",
-        "transfer-encoding": "chunked",
-        "x-mw-image": "1",
-      },
-    });
-  }
   if (url.pathname === "/api/edge-request-signal") {
     if (!url.searchParams.has("override")) return NextResponse.next();
     const headers = new Headers(request.headers);
@@ -503,10 +491,6 @@ export const config = {
     {
       source: "/_next/image",
       has: [{ type: "header", key: "x-mw-drop-if-none-match" }],
-    },
-    {
-      source: "/_next/image",
-      has: [{ type: "header", key: "x-mw-representation-headers" }],
     },
     {
       source: "/api/edge-next-response-cookie",

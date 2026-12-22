@@ -4657,16 +4657,15 @@ describe("Pages Router dev server origin check", () => {
     expect(notModified).toEqual({ status: 304, etag });
   });
 
-  // Next.js drops middleware's Content-Encoding and Transfer-Encoding
-  // (ipcForbiddenHeaders) and Content-Length (resolve-routes.ts); the App
-  // Router's image endpoint omits the same representation headers.
-  it("keeps middleware's representation headers off a dev /_next/image response", async () => {
+  // The App Router's image endpoint (withImageSignalHeaders) keeps the staged
+  // representation headers off the image.
+  it("keeps staged representation headers off a dev /_next/image response", async () => {
     const res = await fetch(`${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`, {
-      headers: { "x-mw-representation-headers": "1" },
+      headers: { "x-representation-headers": "1" },
       redirect: "manual",
     });
     expect(res.status).toBe(200);
-    expect(res.headers.get("x-mw-image")).toBe("1");
+    expect(res.headers.get("x-config-image")).toBe("1");
     expect(res.headers.get("content-encoding")).toBeNull();
     expect(res.headers.get("content-range")).toBeNull();
     const file = await fsp.readFile(path.join(FIXTURE_DIR, "public/heart.png"));
@@ -4675,12 +4674,12 @@ describe("Pages Router dev server origin check", () => {
 
   // As withImageSignalHeaders does on the App Router, only an image replaces a
   // staged Content-Encoding, so an error keeps it.
-  it("keeps middleware's Content-Encoding on a dev /_next/image error", async () => {
+  it("keeps a staged Content-Encoding on a dev /_next/image error", async () => {
     const headers = await new Promise<IncomingHttpHeaders & { status?: number }>(
       (resolve, reject) => {
         httpGet(
-          `${baseUrl}/_next/image?url=%2Fheart.png&w=1&q=75`,
-          { headers: { "x-mw-representation-headers": "1" } },
+          `${baseUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`,
+          { headers: { "x-representation-headers": "1" } },
           (response) => {
             response.resume();
             response.on("end", () => resolve({ ...response.headers, status: response.statusCode }));
@@ -4689,7 +4688,7 @@ describe("Pages Router dev server origin check", () => {
       },
     );
     expect(headers.status).toBe(400);
-    expect(headers["x-mw-image"]).toBe("1");
+    expect(headers["x-config-image"]).toBe("1");
     expect(headers["content-encoding"]).toBe("gzip");
     expect(headers["content-range"]).toBeUndefined();
   });
