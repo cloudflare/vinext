@@ -16,6 +16,7 @@ import type { CdnAppPageDocument } from "vinext/shims/cdn-cache";
 import type { VinextCacheFunctionInvocation } from "vinext/server/multi-stage";
 
 import { readCacheTimestamp } from "../utils/cache-control-metadata.js";
+import { isValidCachedValue } from "../utils/incremental-cache-value.js";
 import { encodeCloudflareCacheTag } from "./cdn-adapter.runtime.js";
 import { isStaleTagInvalidation } from "./workers-cache-invalidation.js";
 
@@ -352,14 +353,7 @@ function deserialize(value: string): StoredCacheEntry | null {
     return null;
   }
   const cachedValue = Reflect.get(entry, "value");
-  if (
-    cachedValue !== null &&
-    (!cachedValue ||
-      typeof cachedValue !== "object" ||
-      typeof Reflect.get(cachedValue, "kind") !== "string")
-  ) {
-    return null;
-  }
+  if (cachedValue !== null && !isValidCachedValue(cachedValue)) return null;
   return entry as StoredCacheEntry;
 }
 

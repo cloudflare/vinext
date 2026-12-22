@@ -85,6 +85,17 @@ function hasAutomaticallyIgnoredBuilds(output: string): boolean {
     );
 }
 
+// The install's output goes through a pipe, so the package manager can't see
+// that it ends up in a terminal and would print no colors. When vinext's own
+// stdout is a color terminal, pass its color depth on as FORCE_COLOR, which
+// pnpm (through supports-color) honors. Node's getColorDepth() accounts for
+// NO_COLOR and TERM=dumb, and a FORCE_COLOR the user set is left alone.
+function packageManagerEnv(): NodeJS.ProcessEnv {
+  if (!process.stdout.isTTY || process.env.FORCE_COLOR !== undefined) return process.env;
+  const level = { 4: "1", 8: "2", 24: "3" }[process.stdout.getColorDepth()];
+  return level ? { ...process.env, FORCE_COLOR: level } : process.env;
+}
+
 function inspectPnpmIgnoredBuilds(root: string): string {
   const result = spawnSync("pnpm", ["ignored-builds"], {
     cwd: root,
@@ -831,7 +842,7 @@ async function resolveStaticExport(
     Reflect.set(process.env, "NODE_ENV", "production");
     const nextConfig = inline
       ? await resolveNextConfigInput(inline, PHASE_PRODUCTION_BUILD)
-      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD);
+      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD, { silent: true });
     if (nextConfig?.output !== "export") return null;
     return {
       clientOutDir: toSlash(path.relative(root, clientOutDir)) || ".",
@@ -974,7 +985,10 @@ export async function init(options: InitOptions): Promise<InitResult> {
           // a shell.
           // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
+          // Output is piped so a pnpm build-approval failure can be read from
+          // it, and forwarded to the terminal as it arrives.
           stdio: ["inherit", "pipe", "pipe"],
+          env: packageManagerEnv(),
         });
         let output = "";
         child.stdout.on("data", (chunk: Buffer) => {
