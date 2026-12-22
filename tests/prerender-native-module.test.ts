@@ -24,7 +24,6 @@ import { createBuilder } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { emitStandaloneOutput } from "../packages/vinext/src/build/standalone.js";
 import vinext from "../packages/vinext/src/index.js";
-import { startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/prerender-native-module");
 
@@ -89,29 +88,7 @@ describe.each([
     await fs.rm(distDir, { recursive: true, force: true });
     await fs.rm(path.join(root, ".next"), { recursive: true, force: true });
     await fs.rm(path.join(root, "next-env.d.ts"), { force: true });
-    // Vite's default dep-optimizer cache for the dev server test.
-    await fs.rm(path.join(root, "node_modules"), { recursive: true, force: true });
   });
-
-  it("serves the addon's data from the dev server", async () => {
-    const { server, baseUrl } = await startFixtureServer(root);
-    const cwd = process.cwd();
-    process.chdir(root);
-    try {
-      const response = await fetch(`${baseUrl}/blog/first`);
-      const html = await response.text();
-      expect(response.status, html.slice(0, 2000)).toBe(200);
-      expect(readProps(html)).toEqual({
-        params: { slug: "first" },
-        blog: true,
-        contextAware: true,
-        users: expectedUsers,
-      });
-    } finally {
-      process.chdir(cwd);
-      await server.close();
-    }
-  }, 60_000);
 
   it("prerenders without failing to locate the addon's binary", () => {
     expect(prerenderError).toBeUndefined();

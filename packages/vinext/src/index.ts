@@ -4704,9 +4704,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             }
           })();
         // Native addons can't load on bundled runtimes (Cloudflare/Nitro
-        // bundle everything), so only Node targets keep them external.
+        // bundle everything), so only Node targets keep them external. The
+        // scan runs for builds only, keeping dev start free of it.
         const nativeAddonPackages =
-          hasCloudflarePlugin || hasNitroPlugin ? [] : findNativeAddonPackages(root);
+          env.command === "build" && !hasCloudflarePlugin && !hasNitroPlugin
+            ? findNativeAddonPackages(root)
+            : [];
         const nextServerExternal = mergeServerExternalPackages(
           nextConfig?.serverExternalPackages,
           serverTranspilePackages,
