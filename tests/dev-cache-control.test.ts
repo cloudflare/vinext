@@ -475,6 +475,21 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
   );
 
   it(
+    "keeps a notFound data response's own policy when getServerSideProps sets the marker header",
+    async () => {
+      const res = await fetch(
+        `${baseUrl}/_next/data/${await buildId()}/not-found-spoofed-marker.json`,
+        { headers: { "x-nextjs-data": "1" }, redirect: "manual" },
+      );
+      expect(await res.text()).toBe('{"notFound":true}');
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
+      expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  it(
     "keeps the policy of a response getServerSideProps ended",
     async () => {
       const { body, cacheControl } = await get("/ends-response");
@@ -485,7 +500,8 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
   );
 
   // Only the handler's own mark keeps a policy: a page that sets the marker's
-  // header itself, or renders with a 3xx status but no redirect result, still
+  // header itself (from getServerSideProps and next.config, neither of which
+  // may reach the response), or renders with a 3xx status but no redirect result, still
   // reaches pages-handler.ts's development `no-store`.
   for (const [route, status] of [
     ["/spoofed-marker", 200],

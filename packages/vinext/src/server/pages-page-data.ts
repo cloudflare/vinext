@@ -454,7 +454,7 @@ type ResolvePagesPageDataResult =
   | ResolvePagesPageDataResponseResult
   | ResolvePagesPageDataNotFoundResult;
 
-function buildPagesDataNotFoundResponse(deploymentId?: string, isDev?: boolean): Response {
+function buildPagesDataNotFoundResponse(deploymentId?: string): Response {
   // Next.js preserves the canonical notFound representation for data requests
   // so the client router can distinguish it from an unknown data route.
   // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on all
@@ -463,12 +463,10 @@ function buildPagesDataNotFoundResponse(deploymentId?: string, isDev?: boolean):
   if (deploymentId) {
     headers[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
   }
-  const response = new Response('{"notFound":true}', {
+  return new Response('{"notFound":true}', {
     status: 404,
     headers,
   });
-  if (isDev) markPagesOwnCacheControl(response.headers);
-  return response;
 }
 
 function buildPagesNotFoundResult(
@@ -479,13 +477,14 @@ function buildPagesNotFoundResult(
   responseHeaders?: Record<string, string | number | boolean | string[]>,
 ): ResolvePagesPageDataResponseResult | ResolvePagesPageDataNotFoundResult {
   if (options.isDataReq) {
-    return {
-      kind: "response",
-      response: mergePagesNotFoundSourceHeaders(
-        buildPagesDataNotFoundResponse(options.deploymentId, options.isDev),
-        responseHeaders,
-      ),
-    };
+    const response = mergePagesNotFoundSourceHeaders(
+      buildPagesDataNotFoundResponse(options.deploymentId),
+      responseHeaders,
+    );
+    // Marked after the source headers, so a copy getServerSideProps set under
+    // the marker's name can't replace the handler's own mark.
+    if (options.isDev) markPagesOwnCacheControl(response.headers);
+    return { kind: "response", response };
   }
 
   return {

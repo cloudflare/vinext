@@ -86,6 +86,7 @@ import {
 } from "./request-tracing.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
@@ -905,6 +906,10 @@ export async function runPagesRequest(
   // here, so it never reaches the page render or any response produced after
   // this point (middleware's own terminal responses returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
+  // Likewise the development marker of a page response that keeps its own
+  // Cache-Control: a staged copy would be merged back into the page response
+  // after the page handler stripped its own.
+  delete middlewareHeaders[VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
   // middleware headers it staged (resolve-routes returns no resHeaders for
