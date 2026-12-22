@@ -2577,7 +2577,8 @@ export async function prerenderApp({
 
     let completedApp = 0;
     const appResults = await runWithConcurrency(urlsToRender, concurrency, async (urlToRender) => {
-      const result = await retryAfterTimeouts(urlToRender.urlPath, async () => {
+      const pageKey = formatLoggedExportPageKey(urlToRender.routePattern, urlToRender.urlPath);
+      const result = await retryAfterTimeouts(pageKey, async () => {
         const attempt = await renderUrl(urlToRender);
         return { value: attempt, timeoutSeconds: afterTimeoutSeconds.get(attempt) ?? null };
       });
@@ -2736,11 +2737,6 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
 }
 
 /**
- * The error the route's `after()` work failed with, as the prerender
- * response's VINEXT_PRERENDER_AFTER_ERROR_HEADER reports it
- * (server/prerender-after-work.ts), or null.
- */
-/**
  * Attempts in all for a route whose after() work outlasts
  * staticPageGenerationTimeout, as Next.js' export retries a timed-out page.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
@@ -2774,13 +2770,45 @@ function afterTimeoutMessage(page: string, timeoutSeconds: number): string {
   return `Failed to build ${page} because it took more than ${timeoutSeconds} seconds.`;
 }
 
+/** Longest route name, in UTF-16 code units, the build's export logs print. */
+const MAX_LOGGED_EXPORT_PATH_LENGTH = 1024;
+
+/**
+ * How Next.js' export names a route in its retry logs and errors: the page and
+ * the concrete path (`/blog/[slug]: /blog/a`) for a dynamic route's path, or
+ * the path alone, with control characters escaped and bounded in length.
+ * Ported from Next.js' getExportPathPageKey and formatLoggedExportPath:
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/utils.ts
+ */
+export function formatLoggedExportPageKey(routePattern: string, urlPath: string): string {
+  const page = patternToNextPage(routePattern);
+  const pageKey = page !== urlPath ? `${page}: ${urlPath}` : urlPath;
+  const prefix = pageKey.slice(0, MAX_LOGGED_EXPORT_PATH_LENGTH + 1);
+  // oxlint-disable-next-line no-control-regex
+  const escaped = prefix.replace(/[\u0000-\u001f\u007f-\u009f]/g, (char) => {
+    switch (char) {
+      case "\n":
+        return "\\n";
+      case "\r":
+        return "\\r";
+      case "\t":
+        return "\\t";
+      default:
+        return `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    }
+  });
+  return escaped.length > MAX_LOGGED_EXPORT_PATH_LENGTH
+    ? `${escaped.slice(0, MAX_LOGGED_EXPORT_PATH_LENGTH - 1)}…`
+    : escaped;
+}
+
 /**
  * A route failed by its after() work, marked for a retry when that work timed
- * out, and then named by `page`, as the retry logs name it.
+ * out, and then named as the retry logs name it (formatLoggedExportPageKey).
  */
 function afterErrorResult(
   route: string,
-  page: string,
+  urlPath: string,
   error: string,
   headers: Headers,
 ): PrerenderRouteResult {
@@ -2788,7 +2816,10 @@ function afterErrorResult(
   const result: PrerenderRouteResult = {
     route,
     status: "error",
-    error: timeoutSeconds === null ? error : afterTimeoutMessage(page, timeoutSeconds),
+    error:
+      timeoutSeconds === null
+        ? error
+        : afterTimeoutMessage(formatLoggedExportPageKey(route, urlPath), timeoutSeconds),
     fatal: true,
   };
   if (timeoutSeconds !== null) afterTimeoutSeconds.set(result, timeoutSeconds);
@@ -2829,6 +2860,11 @@ async function retryAfterTimeoutsOnPinnedServer<T>(
   }
 }
 
+/**
+ * The error the route's `after()` work failed with, as the prerender
+ * response's VINEXT_PRERENDER_AFTER_ERROR_HEADER reports it
+ * (server/prerender-after-work.ts), or null.
+ */
 function readPrerenderAfterErrorHeader(headers: Headers): string | null {
   const value = headers.get(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
   if (value === null) return null;

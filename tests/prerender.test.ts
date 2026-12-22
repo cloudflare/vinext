@@ -22,6 +22,7 @@ import {
 } from "./helpers.js";
 import {
   extractRscPayloadFromPrerenderedHtml,
+  formatLoggedExportPageKey,
   resolveParentParams,
   routeStaticParamSets,
   writePrerenderIndex,
@@ -155,6 +156,24 @@ describe("getOutputPath", () => {
     expect(getOutputPath("/", true, "/docs")).toBe("docs/index.html");
     expect(getOutputPath("/about", false, "/docs")).toBe("docs/about.html");
     expect(getOutputPath("/about", true, "/docs")).toBe("docs/about/index.html");
+  });
+});
+
+// Ported from Next.js getExportPathPageKey and formatLoggedExportPath, which
+// name a page in the export's retry logs.
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/export/utils.ts
+describe("formatLoggedExportPageKey", () => {
+  it("names a dynamic route's page and path, and a static route's path alone", () => {
+    expect(formatLoggedExportPageKey("/blog/:slug", "/blog/a")).toBe("/blog/[slug]: /blog/a");
+    expect(formatLoggedExportPageKey("/docs/:path*", "/docs")).toBe("/docs/[[...path]]: /docs");
+    expect(formatLoggedExportPageKey("/about", "/about")).toBe("/about");
+  });
+
+  it("escapes control characters and bounds the length", () => {
+    expect(formatLoggedExportPageKey("/a\nb\u0001", "/a\nb\u0001")).toBe("/a\\nb\\u0001");
+    const key = formatLoggedExportPageKey(`/${"x".repeat(2_000)}`, `/${"x".repeat(2_000)}`);
+    expect(key).toHaveLength(1024);
+    expect(key.endsWith("…")).toBe(true);
   });
 });
 

@@ -104,6 +104,12 @@ describe("after() errors at build time fail the build", () => {
             source: "/page-throws-in-after/not-found",
             headers: [{ key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "1" }],
           },
+          // Headers that leave less room under the HTTP client's 16 KB limit
+          // than the encoded task error takes.
+          {
+            source: "/page-throws-in-after/large-headers",
+            headers: [{ key: "x-large", value: "x".repeat(13_500) }],
+          },
         ];
       },
     });
@@ -118,6 +124,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/promise",
     "/page-throws-in-after/long-message",
     "/page-throws-in-after/lone-surrogate",
+    "/page-throws-in-after/large-headers",
     "/page-throws-in-after/no-store",
     "/page-throws-in-after/render-error-header",
     "/page-throws-in-after/redirect",
@@ -151,6 +158,10 @@ describe("after() errors at build time fail the build", () => {
     expect(surrogate.error).toBe(
       `My cool error thrown inside after on route "/page-throws-in-after/lone-surrogate" ${String.fromCodePoint(0xfffd)}`,
     );
+
+    const large = result.routes.find((r) => r.route === "/page-throws-in-after/large-headers");
+    if (large?.status !== "error") throw new Error(JSON.stringify(large));
+    expect(large.error).toContain(`"/page-throws-in-after/large-headers" ${"错".repeat(100)}`);
   });
 
   it("prerenders a page whose after() work succeeds, even with a spoofed after-error header", () => {
@@ -428,6 +439,24 @@ describe("staticPageGenerationTimeout and after() work at build time", () => {
       route: "/page-hangs-in-after",
       status: "error",
       error: "Failed to build /page-hangs-in-after because it took more than 1 seconds.",
+      fatal: true,
+    });
+  });
+
+  it("names a dynamic route's page and path in its retry messages and error, as Next.js does", () => {
+    // export/utils.ts getExportPathPageKey: `<page>: <path>` when they differ.
+    const pageKey = "/dynamic-page-hangs-in-after/[slug]: /dynamic-page-hangs-in-after/a";
+    expect(
+      infoMessages.filter((message) => message.includes("/dynamic-page-hangs-in-after")),
+    ).toEqual([
+      `Failed to build ${pageKey} (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.`,
+      `Failed to build ${pageKey} (attempt 2 of 3) because it took more than 1 seconds. Retrying again shortly.`,
+      `Failed to build ${pageKey} after 3 attempts.`,
+    ]);
+    expect(result.routes.find((r) => r.route === "/dynamic-page-hangs-in-after/:slug")).toEqual({
+      route: "/dynamic-page-hangs-in-after/:slug",
+      status: "error",
+      error: `Failed to build ${pageKey} because it took more than 1 seconds.`,
       fatal: true,
     });
   });

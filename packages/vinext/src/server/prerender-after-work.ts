@@ -12,6 +12,7 @@ import { markFullyBufferedBody } from "./fully-buffered-response.js";
 import {
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 
 // Installed on a build prerender's request context before the route renders.
@@ -26,8 +27,9 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * Like Next.js' export of a page or route handler
  * (export/routes/app-page.ts, export/routes/app-route.ts), reads the whole
  * response, then waits for the route's `after()` work before the build uses
- * it. A failed task marks the response with
- * {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER}.
+ * it. A failed task replaces the response with one that carries
+ * {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER} and no body (see
+ * afterErrorResponse).
  *
  * A render that used a dynamic API has its `after()` work dropped, never
  * awaited: in Next.js that API interrupts the route's prerender
@@ -88,25 +90,43 @@ export async function finishBuildPrerenderResponse(
   // Reading the body to its end closes the response, which starts the
   // route's after() callbacks.
   const body = response.body ? await response.arrayBuffer() : null;
-  let taskError: { error: unknown } | null = null;
   try {
     await executeAfterWithin(runner, timeoutSeconds, page);
   } catch (error) {
-    taskError = { error };
+    return afterErrorResponse(response, error);
   }
   const headers = new Headers(response.headers);
   // Only the runner reports a task error: drop a value next.config headers
   // or middleware put on the response.
   headers.delete(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
   headers.delete(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER);
-  if (taskError) {
-    headers.set(VINEXT_PRERENDER_AFTER_ERROR_HEADER, encodeAfterErrorMessage(taskError.error));
-    if (taskError.error instanceof AfterWorkTimeoutError) {
-      headers.set(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER, String(taskError.error.timeoutSeconds));
-    }
-  }
   return markFullyBufferedBody(
     new Response(body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
+}
+
+/**
+ * The response the build gets for a route whose after() work failed. The
+ * route fails, so its body and its own headers are dropped: the error header
+ * then always fits under the build's HTTP client header limit, however much
+ * of it the route's headers used. It keeps the status and the render-error
+ * marker, which the build reads before the after() error (a failed render
+ * keeps its own report).
+ */
+function afterErrorResponse(response: Response, error: unknown): Response {
+  const headers = new Headers();
+  const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+  if (renderError !== null) headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, renderError);
+  headers.set(VINEXT_PRERENDER_AFTER_ERROR_HEADER, encodeAfterErrorMessage(error));
+  if (error instanceof AfterWorkTimeoutError) {
+    headers.set(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER, String(error.timeoutSeconds));
+  }
+  return markFullyBufferedBody(
+    new Response(null, {
       headers,
       status: response.status,
       statusText: response.statusText,
