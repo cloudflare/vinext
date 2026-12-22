@@ -629,6 +629,31 @@ type PostcssHelpers = {
   };
 };
 
+/** The parts of a PostCSS root or at-rule the per-file config plugin reads. */
+type PostcssContainer = {
+  source?: { input?: { file?: string } };
+  nodes?: Array<PostcssContainer & { type: string }>;
+};
+
+/** A stylesheet's absolute file path, without its query, or `null` when it isn't a file. */
+function stylesheetFile(from: string | undefined): string | null {
+  const file = from?.replace(/[?#].*$/, "");
+  return file && path.isAbsolute(file) ? toSlash(file) : null;
+}
+
+/**
+ * Add the files a stylesheet's top-level nodes came from to `files`. Vite's
+ * postcss-import puts an imported file's nodes where its `@import` was, at the
+ * top level or inside the at-rules its import conditions make.
+ */
+function collectSourceFiles(container: PostcssContainer, files: Set<string>): void {
+  for (const node of container.nodes ?? []) {
+    const file = stylesheetFile(node.source?.input?.file);
+    if (file) files.add(file);
+    if (node.type === "atrule") collectSourceFiles(node, files);
+  }
+}
+
 /** A config picked for a stylesheet, with its loaded plugins. */
 type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
 
@@ -739,15 +764,45 @@ export function resolvePerFilePostcssConfig(
     return null;
   }
 
+  // The config Vite applied to every stylesheet before per-file selection:
+  // the project's, when Vite finds it. Per-file selection only runs with such
+  // a config when the flag is on and vinext can read it.
+  const viteConfig = projectConfig && isFoundByVite(projectConfig) ? projectConfig : null;
+  const warnedMixedImports = new Set<string>();
+
   const plugin = {
     postcssPlugin: "vinext:postcss-config",
-    // Vite's postcss-import has already inlined the stylesheet's
-    // `@import`s, so they go through the stylesheet's config with it.
-    async Once(root: unknown, { result, postcss }: PostcssHelpers) {
+    async Once(root: PostcssContainer, { result, postcss }: PostcssHelpers) {
       if (!active) return;
       const { from, to, map } = result.opts;
-      const file = from?.replace(/[?#].*$/, "");
-      const selection = await select(file && path.isAbsolute(file) ? file : null);
+      const file = stylesheetFile(from);
+      let selection = await select(file);
+      // Vite's postcss-import has already inlined the stylesheet's `@import`s,
+      // so one config runs over them all. When an imported file selects a
+      // different config, no single config matches Turbopack, which
+      // transforms each file with its own: keep the config Vite applied
+      // before, and warn.
+      const importedFiles = new Set<string>();
+      collectSourceFiles(root, importedFiles);
+      // The stylesheet's own nodes, by the path PostCSS gave its source.
+      const ownFile = stylesheetFile(root.source?.input?.file);
+      if (ownFile) importedFiles.delete(ownFile);
+      if (file) importedFiles.delete(file);
+      for (const importedFile of importedFiles) {
+        if ((await select(importedFile))?.configPath === selection?.configPath) continue;
+        selection = viteConfig ? await select(null) : null;
+        if (file && !warnedMixedImports.has(file)) {
+          warnedMixedImports.add(file);
+          console.warn(
+            `[vinext] ${file} @imports ${importedFile}, which uses a different PostCSS config. ` +
+              (viteConfig
+                ? `Both go through the project's PostCSS config (${viteConfig}).`
+                : "Neither goes through a PostCSS config.") +
+              " Next.js applies each file's own config to it.",
+          );
+        }
+        break;
+      }
       if (!selection || selection.plugins.length === 0) return;
       // The selected plugins see the source map option Vite's own pass
       // has, as Turbopack passes its `sourceMap` flag.

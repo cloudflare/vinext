@@ -119,17 +119,34 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(css).toMatch(TEXT_RED);
   });
 
-  it("transforms an @imported stylesheet with its importer's config", async () => {
-    // styles/root/imports.css (root config) imports styles/dir1/imported.css,
-    // whose directory has its own config. Vite's postcss-import inlines the
-    // import before any configured plugin runs, so the imported rules go
-    // through the importer's config with it. Turbopack would give them dir1's;
-    // that is a known limitation.
-    const css = await fetchCss(baseUrl, "styles/root/imports.css");
-    const imported = ruleBody(css, ".dir1-imported");
-    expect(imported).toMatch(TEXT_RED);
-    expect(imported).toMatch(/background-color\s*:\s*green/);
-    expect(ruleBody(css, ".root-imports")).toMatch(/background-color\s*:\s*green/);
+  it("transforms an @imported stylesheet that uses the same config with it", async () => {
+    // styles/dir1/imports-same.css imports styles/dir1/imported.css: both use
+    // dir1's config, as in Turbopack.
+    const css = await fetchCss(baseUrl, "styles/dir1/imports-same.css");
+    for (const selector of [".dir1-imports-same", ".dir1-imported"]) {
+      expect(ruleBody(css, selector)).toMatch(/color\s*:\s*(blue|#00f)/);
+      expect(ruleBody(css, selector)).toMatch(/background-color\s*:\s*red/);
+    }
+  });
+
+  it("keeps the root config for a stylesheet whose @imports use another config", async () => {
+    // Vite's postcss-import inlines a stylesheet's imports before any
+    // configured plugin runs, so one config runs over them all. Turbopack
+    // transforms each file with its own config; with no single config to
+    // match it, both files keep the root config, as before per-directory
+    // configs: styles/root/imports.css (root config) imports
+    // styles/dir1/imported.css (dir1's), and styles/dir1/imports-root.css
+    // imports styles/root/plain.css.
+    for (const [file, selectors] of [
+      ["styles/root/imports.css", [".root-imports", ".dir1-imported"]],
+      ["styles/dir1/imports-root.css", [".dir1-imports-root", ".root-plain"]],
+    ] as const) {
+      const css = await fetchCss(baseUrl, file);
+      for (const selector of selectors) {
+        expect(ruleBody(css, selector)).toMatch(TEXT_RED);
+        expect(ruleBody(css, selector)).toMatch(/background-color\s*:\s*green/);
+      }
+    }
   });
 
   it("loads a TypeScript config that Node can't run natively", async () => {
