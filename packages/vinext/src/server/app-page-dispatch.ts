@@ -76,6 +76,7 @@ import type { AppPageFallbackRouteHead, AppPagePreparedRouteHead } from "./app-p
 import {
   type AppPageInterceptState,
   buildAppPageElement,
+  assertAppPageDevRootParamsProvided,
   checkAppPageRouteDynamicParams,
   markInterceptionSourceRender,
   resolveAppPageInterceptionRerenderTarget,
@@ -1445,6 +1446,28 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (cachedPageResponse) {
       return cachedPageResponse;
     }
+  }
+
+  // Next.js dev builds a dynamic page's static paths on every request, draft
+  // mode included, so under Cache Components a page whose generators give no
+  // root param a value fails as `next build` does.
+  // https://github.com/vercel/next.js/blob/v16.6.0-canary.29/packages/next/src/server/base-server.ts
+  if (
+    !options.isProduction &&
+    options.pprRuntime !== undefined &&
+    route.isDynamic &&
+    options.skipStaticParamsValidation !== true &&
+    !options.interceptStaticParams
+  ) {
+    await runStaticParamsCheckDetached(() =>
+      assertAppPageDevRootParamsProvided({
+        fetchCache: options.fetchCache,
+        generateStaticParams: options.generateStaticParams,
+        rootParamNames: route.rootParamNames ?? [],
+        routePattern: route.pattern,
+        routeSegments: route.routeSegments,
+      }),
+    );
   }
 
   // Next.js renders an unlisted param on demand in draft mode.

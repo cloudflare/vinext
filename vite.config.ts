@@ -233,6 +233,7 @@ export default defineConfig({
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
             "tests/app-cache-components-segment-config.test.ts",
+            "tests/app-ppr-missing-root-params-dev.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
             "tests/app-dynamic-params-overlap.test.ts",
@@ -379,6 +380,7 @@ export default defineConfig({
           // `setupServer` rather than reverting this exclusion.
           include: [
             "tests/app-cache-components-segment-config.test.ts",
+            "tests/app-ppr-missing-root-params-dev.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
             "tests/app-dynamic-params-overlap.test.ts",

@@ -25,6 +25,7 @@ import {
 } from "vinext/shims/root-params";
 import { isUnknownRecord } from "../utils/record.js";
 import { isRouteSegmentFetchCache } from "./app-segment-config.js";
+import { missingRootParamsMessage } from "./app-root-params-error.js";
 import {
   loadAppInterceptLayouts,
   loadAppInterceptNotFound,
@@ -791,6 +792,51 @@ function normalizeGenerateStaticParams(
 
     return [];
   });
+}
+
+/**
+ * Next.js dev builds a dynamic App page's static paths on each request
+ * (server/dev/static-paths-worker.ts loadStaticPaths, awaited by
+ * base-server.ts), so under Cache Components a page whose generateStaticParams
+ * give no root param a value fails there with the build's root param error
+ * (build/static-paths/app.ts validateParams). The chain is every layout's and
+ * the page's generateStaticParams, composed as the build composes them.
+ *
+ * As in a build (build/prerender-paths.ts hasRootParamsToValidate), a route
+ * whose parallel slot has generateStaticParams isn't checked: Next.js composes
+ * slot generators into the same chain, which vinext doesn't yet.
+ */
+export async function assertAppPageDevRootParamsProvided(options: {
+  fetchCache?: FetchCacheMode | null;
+  generateStaticParams: ValidateAppPageDynamicParamsOptions["generateStaticParams"];
+  rootParamNames?: readonly string[];
+  routePattern: string;
+  routeSegments?: readonly string[];
+}): Promise<void> {
+  const rootParamNames = options.rootParamNames ?? [];
+  if (rootParamNames.length === 0) return;
+  const sources = normalizeGenerateStaticParams(options.generateStaticParams);
+  if (sources.some((source) => !source.chained)) return;
+  // The generators run in a work store of their own, as the dynamicParams
+  // check's do (checkAppPageRouteDynamicParams).
+  setCurrentFetchCacheMode(options.fetchCache ?? null);
+  setCurrentFetchSoftTags(buildAppStaticParamsTags(options.routeSegments ?? []));
+  setCurrentFetchRevalidate(null);
+  setCurrentForceDynamicFetchDefault(false);
+  const paramSets =
+    sources.length === 0
+      ? []
+      : await generateChainedStaticParams(
+          sources,
+          null,
+          { names: rootParamNames, route: patternToNextRoute(options.routePattern) },
+          options.fetchCache ?? null,
+        );
+  const message = missingRootParamsMessage(
+    { pattern: options.routePattern, rootParamNames },
+    paramSets,
+  );
+  if (message) throw new Error(message);
 }
 
 export function routePatternParamNames(patternParts: readonly string[]): string[] {
