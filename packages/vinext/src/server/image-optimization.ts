@@ -395,11 +395,36 @@ async function bufferRouteImageSource(
  * that starts with a BOM, whitespace or a comment. Next.js' other fallback
  * detectors are not ported.
  */
-const SVG_ROOT_ELEMENT = /<svg\s([^>"']|"[^"]*"|'[^']*')*>/;
+const SVG_DETECTION_LENGTH = 1000;
 function detectSvgContentType(bytes: Uint8Array): string | null {
-  return SVG_ROOT_ELEMENT.test(new TextDecoder().decode(bytes.subarray(0, 1000)))
+  return hasSvgRootElement(new TextDecoder().decode(bytes.subarray(0, SVG_DETECTION_LENGTH)))
     ? "image/svg+xml"
     : null;
+}
+
+/**
+ * Whether `text` matches image-size's SVG root pattern,
+ * `/<svg\s([^>"']|"[^"]*"|'[^']*')*>/`, in one pass: every `<svg` and
+ * whitespace starts a scan outside quotes, and the scans are kept as the set
+ * of quote states they are in, so overlapping starts cost nothing extra.
+ */
+function hasSvgRootElement(text: string): boolean {
+  let outside = false;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (outside && char === ">") return true;
+    const nextOutside: boolean =
+      (outside && char !== '"' && char !== "'") ||
+      (inDouble && char === '"') ||
+      (inSingle && char === "'") ||
+      (i >= 4 && text.startsWith("<svg", i - 4) && /\s/.test(char));
+    inDouble = (outside && char === '"') || (inDouble && char !== '"');
+    inSingle = (outside && char === "'") || (inSingle && char !== "'");
+    outside = nextOutside;
+  }
+  return false;
 }
 
 type StreamRead = { bytes: Uint8Array<ArrayBuffer>; chunkCount: number };
@@ -666,12 +691,115 @@ const ANIMATABLE_IMAGE_CONTENT_TYPES = new Set(["image/webp", "image/png", "imag
 export const IMAGE_TYPE_NOT_ALLOWED_MESSAGE =
   '"url" parameter is valid but image type is not allowed';
 
-function imageTypeNotAllowedResponse(): Response {
-  return new Response(IMAGE_TYPE_NOT_ALLOWED_MESSAGE, { status: 400 });
-}
-
 function imageMediaType(contentType: string | null): string {
   return contentType?.split(";")[0].trim().toLowerCase() ?? "";
+}
+
+/**
+ * Next.js's 400 body for a source of a type vinext refuses to serve. Like
+ * Next.js' imageOptimizerTransform (image-optimizer/transform.ts), a source
+ * that is no image, such as a text file, a PDF or a page's HTML, is not a
+ * valid image; an image type vinext refuses, such as SVG without
+ * dangerouslyAllowSVG, is a type not allowed.
+ */
+export function refusedImageSourceMessage(contentType: string | null): string {
+  return imageMediaType(contentType).startsWith("image/")
+    ? IMAGE_TYPE_NOT_ALLOWED_MESSAGE
+    : INVALID_IMAGE_SOURCE_MESSAGE;
+}
+
+/** How many of a refused source's first bytes its type is detected from. */
+export const REFUSED_IMAGE_SOURCE_PROBE_LENGTH = SVG_DETECTION_LENGTH;
+
+/**
+ * Next.js's 400 body for a refused source, from the type its first bytes have,
+ * as Next.js' detectContentType types every source by its bytes, whatever type
+ * it was declared or named with: its signatures, then the SVG validator, which
+ * types an SVG whose root element follows a BOM, whitespace or a comment.
+ * `sourceLength` is the whole source's length, or Infinity when unknown.
+ */
+export function refusedImageSourceMessageForBytes(head: Uint8Array, sourceLength: number): string {
+  return refusedImageSourceMessage(
+    sniffImageContentType(head, sourceLength) ?? detectSvgContentType(head),
+  );
+}
+
+/**
+ * The 400 for a source `isSafeImageContentType` refused, typed by its first
+ * bytes, which only this error path reads: at most
+ * REFUSED_IMAGE_SOURCE_PROBE_LENGTH of them are kept. A head that declares an
+ * `ftyp` box past them is counted on, up to the box's size within `limit`, so
+ * the box is checked against the source's length as Next.js checks it against
+ * the whole source; a source read past `limit` answers 413, as Next.js does
+ * before typing it. An abort of `signal` cancels the source, so a stalled one
+ * stops, and nobody receives the answer.
+ */
+async function refusedImageSourceResponse(
+  source: Response,
+  signal: AbortSignal,
+  limit: number,
+): Promise<Response> {
+  const head = new Uint8Array(REFUSED_IMAGE_SOURCE_PROBE_LENGTH);
+  let length = 0;
+  let total = 0;
+  // Like the reader of a source bound for the optimizer, stop once the source
+  // crosses `limit`, even within the probe's bytes.
+  let needed = Math.min(head.byteLength, limit + 1);
+  let done = !source.body;
+  let failed = false;
+  let failure: unknown;
+  if (source.body) {
+    const reader = source.body.getReader();
+    const cancel = (reason?: unknown) => {
+      reader.cancel(reason).catch(() => {
+        /* the source is discarded either way */
+      });
+    };
+    const onAbort = () => cancel(signal.reason);
+    try {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      while (total < needed) {
+        const read = await reader.read();
+        if (read.done) {
+          done = true;
+          break;
+        }
+        if (length < head.byteLength) {
+          const prefix = read.value.subarray(0, head.byteLength - length);
+          head.set(prefix, length);
+          length += prefix.byteLength;
+          if (length === head.byteLength) {
+            needed = Math.max(needed, Math.min(ftypBoxSize(head), limit + 1));
+          }
+        }
+        total += read.value.byteLength;
+      }
+    } catch (error) {
+      // Like a source bound for the optimizer, one that fails while it is
+      // read is an invalid upstream response.
+      failed = true;
+      failure = error;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (!done) cancel();
+  }
+  if (signal.aborted) return upstreamImageSourceFailedResponse();
+  if (failed) {
+    console.error("[vinext] Image source response failed:", failure);
+    return upstreamImageSourceFailedResponse();
+  }
+  // Next.js reads a source within `limit` before typing it, so one that
+  // crosses it is too large, whatever its type.
+  if (total > limit) return sourceTooLargeResponse();
+  return new Response(
+    refusedImageSourceMessageForBytes(
+      head.subarray(0, length),
+      done ? total : Number.POSITIVE_INFINITY,
+    ),
+    { status: 400 },
+  );
 }
 
 /**
@@ -710,13 +838,16 @@ const IMAGE_SIGNATURE_LENGTH = 12;
  * text document, such as an SVG starting `<!--ftypavif-->`, from matching.
  */
 function hasFtypBox(bytes: Uint8Array, sourceLength: number, brand: readonly number[]): boolean {
-  if (bytes.byteLength < IMAGE_SIGNATURE_LENGTH) return false;
-  const boxSize = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+  const boxSize = ftypBoxSize(bytes);
   if (boxSize < 16 || boxSize > sourceLength) return false;
-  return (
-    [0x66, 0x74, 0x79, 0x70].every((byte, i) => bytes[i + 4] === byte) &&
-    brand.every((byte, i) => bytes[i + 8] === byte)
-  );
+  return brand.every((byte, i) => bytes[i + 8] === byte);
+}
+
+/** The size an `ftyp` box at the start of `bytes` declares, or 0 when there is none. */
+function ftypBoxSize(bytes: Uint8Array): number {
+  if (bytes.byteLength < IMAGE_SIGNATURE_LENGTH) return 0;
+  if (![0x66, 0x74, 0x79, 0x70].every((byte, i) => bytes[i + 4] === byte)) return 0;
+  return ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
 }
 
 /**
@@ -1112,7 +1243,7 @@ async function optimizeImageRequest(
   // when dangerouslyAllowSVG is explicitly enabled in next.config.js.
   const sourceContentType = source.headers.get("Content-Type");
   if (!isSafeImageContentType(sourceContentType, imageConfig?.dangerouslyAllowSVG)) {
-    return imageTypeNotAllowedResponse();
+    return refusedImageSourceResponse(source, request.signal, limit);
   }
 
   // Like Next.js, serve a format it does not optimize as-is, SVG included
@@ -1185,8 +1316,7 @@ async function optimizeImageRequest(
               imageConfig?.dangerouslyAllowSVG,
             )
           ) {
-            refetched.body.cancel().catch(() => {});
-            return imageTypeNotAllowedResponse();
+            return await refusedImageSourceResponse(refetched, request.signal, limit);
           }
           readSource = refetched;
           reader = new ImageSourceReader(refetched.body, limit);
@@ -1263,7 +1393,7 @@ async function optimizeImageRequest(
 
     const refetchedContentType = refetchedSource.headers.get("Content-Type");
     if (!isSafeImageContentType(refetchedContentType, imageConfig?.dangerouslyAllowSVG)) {
-      return imageTypeNotAllowedResponse();
+      return refusedImageSourceResponse(refetchedSource, request.signal, limit);
     }
 
     // A source that was bound for the optimizer stays within the limit.
