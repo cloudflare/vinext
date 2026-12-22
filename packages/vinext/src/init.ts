@@ -745,8 +745,9 @@ export function updateGitignore(
  *
  * For an export, also returns the client output directory the export is
  * written to, relative to `root`, read from the same Vite config the way
- * `vinext-cloudflare deploy` reads it: vinext's `clientOutDir`, otherwise
- * `<build.outDir>/client` under the config's root, otherwise `dist/client`.
+ * `vinext-cloudflare deploy` reads it: vinext's `clientOutDir`, otherwise the
+ * client environment's `build.outDir`, otherwise `<build.outDir>/client`,
+ * each relative to the config's root, otherwise `dist/client`.
  * Returns null for an app that isn't an export.
  */
 async function resolveStaticExport(
@@ -806,18 +807,12 @@ async function resolveStaticExport(
         else if (typeof configuredEnvDir === "string")
           envDir = path.resolve(root, configuredEnvDir);
         inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
-        // As deploy resolves the directory it uploads (loadDeployViteConfigMetadata).
-        const routeRootConfig = await prerenderConfigModule.findVinextRouteRootConfigInPlugins(
-          loaded?.config.plugins,
-        );
-        const outDir = path.resolve(
+        // As `vinext-cloudflare deploy --skip-build` resolves the directory it
+        // uploads (loadDeployViteConfigMetadata).
+        clientOutDir = prerenderConfigModule.resolveViteConfigClientOutDir(
           root,
-          loaded?.config.root ?? ".",
-          loaded?.config.build?.outDir ?? "dist",
-        );
-        clientOutDir = path.resolve(
-          root,
-          routeRootConfig?.clientOutDir ?? path.join(outDir, "client"),
+          loaded?.config,
+          await prerenderConfigModule.findVinextRouteRootConfigInPlugins(loaded?.config.plugins),
         );
       } catch {
         // A Vite config whose plugins are not installed yet cannot load here;

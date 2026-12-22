@@ -214,17 +214,19 @@ describe("static export with middleware", () => {
 
 // Next.js warns when its pages manifest has an API route (export/index.ts
 // `hasApiRoutes`), so only a discovered Pages API route counts, not the
-// `pages/api` directory itself.
+// `pages/api` directory itself. `isAPIRoute` counts `/api` as well as
+// `/api/*` (lib/is-api-route.ts), so `pages/api.ts` is one too.
 describe("static export with Pages API routes", () => {
   const apiRouteWarning = 'A static export (output: "export") disables API routes and middleware.';
 
   it.each([
-    ["an API route", [], true],
-    ["only a file outside pageExtensions", ["hello.ts"], false],
-    ["nothing", ["hello.ts", "notes.md"], false],
+    ["an API route in pages/api", [], false, true],
+    ["only a file outside pageExtensions in pages/api", ["hello.ts"], false, false],
+    ["nothing in pages/api", ["hello.ts", "notes.md"], false, false],
+    ["the root API route pages/api.ts", ["notes.md"], true, true],
   ] as const)(
-    "with %s in pages/api, builds and warns only for an API route",
-    async (_, removed, warns) => {
+    "with %s, builds and warns only for an API route",
+    async (_, removed, movesToRootApiRoute, warns) => {
       const root = await createIsolatedFixture(
         PAGES_API_FIXTURE_DIR,
         "vinext-static-export-pages-api-",
@@ -233,6 +235,9 @@ describe("static export with Pages API routes", () => {
       );
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
+        if (movesToRootApiRoute) {
+          await fs.rename(path.join(root, "pages/api/hello.ts"), path.join(root, "pages/api.ts"));
+        }
         for (const file of removed) await fs.rm(path.join(root, "pages/api", file));
         const builder = await createBuilder({
           root,
@@ -241,9 +246,12 @@ describe("static export with Pages API routes", () => {
           logLevel: "silent",
         });
         await builder.buildApp();
-        await runPrerender({ root });
-
-        expect(await pathExists(path.join(root, "dist/client/index.html"))).toBe(true);
+        // The build warns. The export itself renders `pages/api.ts` as a
+        // page, a separate bug, so this case stops at the build.
+        if (!movesToRootApiRoute) {
+          await runPrerender({ root });
+          expect(await pathExists(path.join(root, "dist/client/index.html"))).toBe(true);
+        }
         const warned = warn.mock.calls.some(
           ([message]) => typeof message === "string" && message.includes(apiRouteWarning),
         );

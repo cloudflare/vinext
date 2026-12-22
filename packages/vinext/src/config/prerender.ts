@@ -1,4 +1,5 @@
-import type { PluginOption } from "vite";
+import path from "pathslash";
+import type { PluginOption, UserConfig } from "vite";
 import { flattenPluginOptions } from "../utils/plugin-options.js";
 import { isUnknownRecord } from "../utils/record.js";
 export {
@@ -136,6 +137,28 @@ export async function loadVinextPrerenderConfigFromViteConfig(
     root,
   );
   return await findVinextPrerenderConfigInPlugins(loaded?.config.plugins);
+}
+
+/**
+ * The absolute directory the client environment writes, from a Vite config as
+ * loaded from its file, before plugins run: vinext's `clientOutDir`, else the
+ * client environment's `build.outDir`, else `<build.outDir>/client`. Like
+ * Vite, a relative directory is resolved against the config's `root`, itself
+ * relative to `cwd`. The build's own resolved client environment is more
+ * exact, since a plugin can move it: prefer it when there was a build.
+ */
+export function resolveViteConfigClientOutDir(
+  cwd: string,
+  config: Pick<UserConfig, "root" | "build" | "environments"> | undefined,
+  routeRootConfig: Pick<VinextRouteRootConfig, "clientOutDir"> | null | undefined,
+): string {
+  const viteRoot = path.resolve(cwd, config?.root ?? ".");
+  return path.resolve(
+    viteRoot,
+    routeRootConfig?.clientOutDir ??
+      config?.environments?.client?.build?.outDir ??
+      path.join(config?.build?.outDir ?? "dist", "client"),
+  );
 }
 
 export async function loadVinextRouteRootConfigFromViteConfig(

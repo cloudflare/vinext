@@ -1614,6 +1614,24 @@ export default defineConfig({
         'export default { plugins: [{ name: "vinext", __vinextRouteRootConfig: { clientOutDir: "public-out" } }] };\n',
       directory: "public-out",
     },
+    // As in Vite, a relative client outDir is relative to the config's root.
+    {
+      name: "vinext's clientOutDir under a Vite root",
+      viteConfig:
+        'export default { root: "site", plugins: [{ name: "vinext", __vinextRouteRootConfig: { clientOutDir: "assets" } }] };\n',
+      directory: "site/assets",
+    },
+    {
+      name: "the client environment's build.outDir",
+      viteConfig: 'export default { environments: { client: { build: { outDir: "static" } } } };\n',
+      directory: "static",
+    },
+    {
+      name: "the client environment's build.outDir under a Vite root",
+      viteConfig:
+        'export default { root: "site", environments: { client: { build: { outDir: "static" } } } };\n',
+      directory: "site/static",
+    },
   ])(
     "points a static export's Wrangler assets at the output of $name",
     async ({ viteConfig, directory }) => {

@@ -4193,15 +4193,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // As in Next.js, a static export builds with middleware or API routes
         // but warns that they don't run: the export is static files only.
         // Like Next.js's `hasApiRoutes`, an API route is a discovered Pages
-        // API route, so an empty `pages/api`, or one with only files outside
+        // page that `isAPIRoute` classifies as one, `/api` or `/api/*`: a
+        // file under `pages/api`, or `pages/api.ts` itself, which the page
+        // scan finds. An empty `pages/api`, or one with only files outside
         // `pageExtensions`, doesn't warn.
-        // Ported from Next.js: packages/next/src/export/index.ts
+        // Ported from Next.js: packages/next/src/export/index.ts,
+        // packages/next/src/lib/is-api-route.ts
         if (
           env?.command === "build" &&
           nextConfig.output === "export" &&
           (middlewarePath ||
             (hasPagesDir &&
-              (await apiRouter(pagesDir, nextConfig.pageExtensions, fileMatcher)).length > 0))
+              ((await apiRouter(pagesDir, nextConfig.pageExtensions, fileMatcher)).length > 0 ||
+                (await pagesRouter(pagesDir, nextConfig.pageExtensions, fileMatcher)).some(
+                  (route) => route.pattern === "/api",
+                ))))
         ) {
           console.warn(
             '[vinext] A static export (output: "export") disables API routes and middleware' +
