@@ -219,6 +219,38 @@ describe("experimental.turbopackLocalPostcssConfig: true, dev server shutdown", 
   }, 60_000);
 });
 
+describe("experimental.turbopackLocalPostcssConfig: true, CommonJS root config under type: module", () => {
+  // tests/fixtures/postcss-cjs-local-plugin is a "type": "module" app whose
+  // root postcss.config.cjs requires a local CommonJS .js plugin. With the
+  // flag on, vinext's per-stylesheet plugin loads the root config, through the
+  // same CommonJS loader the root config gets when Vite loads it.
+  const root = path.resolve(import.meta.dirname, "fixtures/postcss-cjs-local-plugin");
+
+  it("applies the root config's local CommonJS plugin", async () => {
+    const perFile = resolvePerFilePostcssConfig(root, true, []);
+    expect(perFile).toBeDefined();
+    try {
+      const config = await resolveConfig(
+        {
+          root,
+          configFile: false,
+          logLevel: "silent",
+          css: { postcss: perFile?.config as PostcssOption },
+        },
+        "serve",
+      );
+      const { code } = await preprocessCSS(
+        ".x { color: red; }",
+        path.join(root, "app/x.module.css"),
+        config,
+      );
+      expect(code).toMatch(/color\s*:\s*green/);
+    } finally {
+      await perFile?.close();
+    }
+  });
+});
+
 describe("experimental.turbopackLocalPostcssConfig: true, symlinked config", () => {
   // styles/symlinked/postcss.config.js links to styles/symlink-target's, whose
   // named plugin is installed only beside it. Like Turbopack, vinext loads the
