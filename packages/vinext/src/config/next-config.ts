@@ -1046,11 +1046,26 @@ export function referencesCjsGlobals(source: string): boolean {
 export function reassignsModuleExports(source: string): boolean {
   // Match `module.exports` followed by `=` (not `==` / `===`), `.identifier =`,
   // or `[...] =`, and the `exports` shorthand followed by `.identifier =` or
-  // `[...] =` (`exports.plugins = …`), which mutates the same object.
+  // `[...] =` (`exports.plugins = …`), which mutates the same object. The
+  // shorthand counts only when the source has no `exports` binding of its own.
   // Whitespace allowed around the dot.
   return (
     /\bmodule\s*\.\s*exports\b\s*(?:=(?!=)|\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source) ||
-    /(?<![.$]\s*)\bexports\s*(?:\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source)
+    (!declaresOwnExportsBinding(source) &&
+      /(?<![.$]\s*)\bexports\s*(?:\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source))
+  );
+}
+
+/**
+ * Static heuristic: whether the source declares or imports its own binding
+ * named `exports` (`const exports = …`, `function exports`, `import exports`,
+ * `import { x as exports }`, `import * as exports`). Such a binding isn't
+ * CommonJS's `exports`, and the injector must not declare a second one.
+ * Destructured declarations (`const { exports } = …`) aren't recognised.
+ */
+function declaresOwnExportsBinding(source: string): boolean {
+  return /\b(?:const|let|var|function|class)\s+exports\b|\bimport\s+exports\b|\bas\s+exports\b/.test(
+    source,
   );
 }
 
@@ -1116,10 +1131,11 @@ function cjsGlobalsInjectorPlugin(configPath: string): {
       // like it assigns to module.exports. Pure-ESM configs avoid the extra
       // export and the unwrap-by-wrapper code path.
       const needsModuleWrapper = reassignsModuleExports(code);
+      // A config with its own `exports` binding keeps it.
       const moduleLines = needsModuleWrapper
         ? `const __vinextInitialExports = {};\n` +
           `const module = { exports: __vinextInitialExports };\n` +
-          `const exports = module.exports;\n` +
+          (declaresOwnExportsBinding(code) ? "" : `const exports = module.exports;\n`) +
           `export const ${VINEXT_CJS_EXPORTS_KEY} = module;\n` +
           `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
         : "";

@@ -804,6 +804,17 @@ describe("reassignsModuleExports", () => {
     expect(reassignsModuleExports(`if (exports.foo === 1) {}`)).toBe(false);
   });
 
+  it("does not treat the source's own exports binding as the CommonJS shorthand", () => {
+    expect(reassignsModuleExports(`const exports = {}; exports.foo = 1;`)).toBe(false);
+    expect(reassignsModuleExports(`let exports; exports["foo"] = 1;`)).toBe(false);
+    expect(reassignsModuleExports(`import exports from "./x"; exports.foo = 1;`)).toBe(false);
+    expect(reassignsModuleExports(`import { a as exports } from "./x"; exports.foo = 1;`)).toBe(
+      false,
+    );
+    // module.exports still counts.
+    expect(reassignsModuleExports(`const exports = {}; module.exports = exports;`)).toBe(true);
+  });
+
   it("returns false for pure-ESM source", () => {
     expect(reassignsModuleExports(`export default { foo: 1 };`)).toBe(false);
     expect(reassignsModuleExports(`const x = module;`)).toBe(false);

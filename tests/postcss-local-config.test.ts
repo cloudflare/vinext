@@ -219,7 +219,8 @@ describe("TypeScript per-directory config, loaded by published vinext", () => {
   it("applies TypeScript configs Node can't run, ES module and CommonJS", async () => {
     // styles/dir3's config imports `./color` without an extension, and an enum
     // through it. styles/dir5's `.cts` config uses `require` and
-    // `module.exports`, and styles/dir6's sets `exports.plugins`.
+    // `module.exports`, and styles/dir6's sets `exports.plugins`. styles/dir7's
+    // `.mts` config has its own local binding named `exports`.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
@@ -239,7 +240,12 @@ const compile = async (dir) =>
   (await preprocessCSS(".x { color: red; }", path.join(root, "styles", dir, "x.css"), config)).code;
 console.log(
   "css:" +
-    JSON.stringify({ dir3: await compile("dir3"), dir5: await compile("dir5"), dir6: await compile("dir6") }),
+    JSON.stringify({
+      dir3: await compile("dir3"),
+      dir5: await compile("dir5"),
+      dir6: await compile("dir6"),
+      dir7: await compile("dir7"),
+    }),
 );
 `;
     const { stdout } = await execFileAsync(
@@ -253,6 +259,7 @@ console.log(
     expect(css.dir3).toMatch(/color\s*:\s*orange/);
     expect(css.dir5).toMatch(/color\s*:\s*teal/);
     expect(css.dir6).toMatch(/color\s*:\s*navy/);
+    expect(css.dir7).toMatch(/color\s*:\s*olive/);
   }, 60_000);
 
   it("lets a TypeScript config's plugin import a module when PostCSS runs it", async () => {
