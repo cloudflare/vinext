@@ -652,7 +652,10 @@ function propertyName(key: PropertyKey): string | null {
  */
 export function classifyPagesRoute(filePath: string): {
   hasStaticProps?: boolean;
-  /** Set with `hasStaticProps`: whether the page also exports `getStaticPaths`. */
+  /**
+   * Set for a page that exports `getStaticProps`, whatever its `revalidate`:
+   * whether it also exports `getStaticPaths`.
+   */
   hasStaticPaths?: boolean;
   hasServerSideProps?: boolean;
   type: RouteType;
@@ -685,7 +688,7 @@ export function classifyPagesRoute(filePath: string): {
       return { hasStaticProps: true, hasStaticPaths, type: "static" };
     }
     if (revalidate === 0) {
-      return { type: "ssr" };
+      return { hasStaticPaths, type: "ssr" };
     }
     // Positive number → ISR
     return { hasStaticProps: true, hasStaticPaths, type: "isr", revalidate };

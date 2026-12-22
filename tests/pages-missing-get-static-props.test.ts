@@ -21,6 +21,10 @@ const BUILD_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-get-static-paths-build",
 );
+const CUSTOM_404_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-get-static-paths-404",
+);
 const ERROR_REGEX = /getStaticPaths was added without a getStaticProps in/;
 const NON_DYNAMIC_ERROR =
   "getStaticPaths is only allowed for dynamic SSG pages and was found on '/non-dynamic'.";
@@ -215,17 +219,27 @@ describe("getStaticPaths usage errors that fail next build", () => {
 // `next build` in isPageStatic (build/utils.ts), with that check's wording,
 // before any render runs.
 describe("isPageStatic getStaticPaths check for non-dynamic SSG pages", () => {
+  const isPageStaticError = (page: string) =>
+    `getStaticPaths can only be used with dynamic pages, not '${page}'.`;
+
   it("fails the build with next build's wording", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const routes = await prerenderFixture(BUILD_FIXTURE_DIR);
-    const isPageStaticError = (page: string) =>
-      `getStaticPaths can only be used with dynamic pages, not '${page}'.`;
 
     expect(routeErrors(routes, "/ssg-non-dynamic")).toEqual([
       expect.objectContaining({
         status: "error",
         fatal: true,
         error: expect.stringContaining(isPageStaticError("/ssg-non-dynamic")),
+      }),
+    ]);
+    // isPageStatic checks the exports before getStaticProps runs, so a
+    // `revalidate: 0` page fails too.
+    expect(routeErrors(routes, "/ssg-revalidate-zero")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(isPageStaticError("/ssg-revalidate-zero")),
       }),
     ]);
     // isPageStatic runs on the edge runtime too.
@@ -243,5 +257,20 @@ describe("isPageStatic getStaticPaths check for non-dynamic SSG pages", () => {
     expect(() => assertNoFatalPrerenderRoutes(routes)).toThrow(
       isPageStaticError("/ssg-non-dynamic"),
     );
+  }, 120_000);
+
+  // `next build` runs isPageStatic on a custom /404 like any other page.
+  it("fails the build for a custom /404 with next build's wording", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(CUSTOM_404_FIXTURE_DIR);
+
+    // One error, and no render of the page by the 404 step.
+    expect(routeErrors(routes, "/404")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(isPageStaticError("/404")),
+      }),
+    ]);
   }, 120_000);
 });
