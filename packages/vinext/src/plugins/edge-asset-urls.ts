@@ -80,12 +80,8 @@ function isFile(filePath: string): boolean {
   }
 }
 
-/**
- * The asset module id of the file `name`: a hash of the name, so the id has no
- * file extension (`.txt`, `.json`) for another plugin to load the module by.
- */
-function edgeAssetModuleKey(name: string): string {
-  return createHash("sha256").update(name).digest("hex").slice(0, 16);
+function shortHash(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
 
 /**
@@ -97,9 +93,13 @@ function edgeAssetModuleKey(name: string): string {
 export function createEdgeAssetUrlsPlugin(options: {
   isEdgeRouteModule: (filePath: string) => boolean | Promise<boolean>;
 }): Plugin {
-  // Asset module key → the file's asset name and base64 bytes, for the files
-  // the transform referenced. The asset modules serve only these.
-  const assets = new Map<string, { name: string; base64: string }>();
+  // Asset module key → the file's id, asset name and base64 bytes, for the
+  // files the transform referenced. The asset modules serve only these.
+  const assets = new Map<string, { fileId: string; name: string; base64: string }>();
+  // Each referenced file's current asset module key. An edited file gets a new
+  // key (its name has the content hash), and every module that referenced it
+  // watches it and is transformed again, so the old entry is dropped.
+  const keyByFile = new Map<string, string>();
 
   return {
     name: "vinext:edge-asset-urls",
@@ -123,7 +123,7 @@ export function createEdgeAssetUrlsPlugin(options: {
         if (asset === undefined) throw new Error(`[vinext] Unknown edge asset module: ${key}`);
         return [
           `import { registerEdgeAsset } from "vinext/shims/fetch-cache";`,
-          `export default registerEdgeAsset(${JSON.stringify(asset.name)}, ${JSON.stringify(asset.base64)});`,
+          `export default registerEdgeAsset(${JSON.stringify(asset.name)}, ${JSON.stringify(asset.base64)}, ${JSON.stringify(asset.fileId)});`,
         ].join("\n");
       },
     },
@@ -168,6 +168,7 @@ export function createEdgeAssetUrlsPlugin(options: {
         };
 
         const output = new MagicString(code);
+        // Asset module key → its import binding.
         const bindings = new Map<string, string>();
         let bindingPrefix = "__vinext_edge_asset_";
         while (code.includes(bindingPrefix)) bindingPrefix = `_${bindingPrefix}`;
@@ -179,22 +180,28 @@ export function createEdgeAssetUrlsPlugin(options: {
           const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
           const extension = path.extname(filePath);
           const name = `${path.basename(filePath, extension)}.${hash}${extension}`;
-          assets.set(edgeAssetModuleKey(name), { name, base64: bytes.toString("base64") });
+          // The file's id is a hash of its path from the root, so no build
+          // path reaches the output.
+          const fileId = shortHash(path.relative(this.environment.config.root, filePath));
+          // The module id is a hash too, so it has no file extension (`.txt`,
+          // `.json`) for another plugin to load the module by.
+          const key = shortHash(`${fileId}:${name}`);
+          const previousKey = keyByFile.get(filePath);
+          if (previousKey !== undefined && previousKey !== key) assets.delete(previousKey);
+          keyByFile.set(filePath, key);
+          assets.set(key, { fileId, name, base64: bytes.toString("base64") });
           this.addWatchFile(filePath);
-          let binding = bindings.get(name);
+          let binding = bindings.get(key);
           if (binding === undefined) {
             binding = `${bindingPrefix}${bindings.size}`;
-            bindings.set(name, binding);
+            bindings.set(key, binding);
           }
           output.overwrite(expression.start, expression.end, `new URL(${binding})`);
         }
         if (bindings.size === 0) return null;
 
         const imports = [...bindings]
-          .map(
-            ([name, binding]) =>
-              `import ${binding} from "${EDGE_ASSET_MODULE_PREFIX}${edgeAssetModuleKey(name)}";`,
-          )
+          .map(([key, binding]) => `import ${binding} from "${EDGE_ASSET_MODULE_PREFIX}${key}";`)
           .join("");
         output.appendLeft(findDirectivePrologueEnd(program), `\n${imports}\n`);
         return omitUnusedBuildSourcemap(this.environment, magicStringTransformResult(output));

@@ -130,10 +130,9 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
   });
 
   // On Workers, `import.meta.url` is no URL to resolve a Node.js route's
-  // relative path against, as before.
+  // relative path against, as before: the fixture reports "unresolved".
   const expectNodeProtocol = (protocol: string | undefined, label: string) => {
-    if (options.workers) expect(protocol, label).not.toBe("blob:");
-    else expect(protocol, label).toBe("file:");
+    expect(protocol, label).toBe(options.workers ? "unresolved" : "file:");
   };
 
   it("keeps the file: URL in Node.js routes", async () => {

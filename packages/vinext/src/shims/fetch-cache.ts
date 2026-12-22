@@ -766,32 +766,62 @@ const _gFetch = globalThis as unknown as Record<PropertyKey, unknown>;
 const originalFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
   globalThis.fetch) as typeof globalThis.fetch;
 
-// Files an edge route references with `new URL("<file>", import.meta.url)`,
-// by the name in their `blob:<name>` URL (see plugins/edge-asset-urls.ts).
-// Shared across Vite's module instances; absent until the first registers.
+// Files edge routes reference with `new URL("<file>", import.meta.url)`, by
+// the name in their `blob:<name>` URL (see plugins/edge-asset-urls.ts), and
+// the name each source file was last registered under. Shared across Vite's
+// module instances; absent until the first registers.
 const _EDGE_ASSETS_KEY = Symbol.for("vinext.fetchCache.edgeAssets");
+const _EDGE_ASSET_FETCH_KEY = Symbol.for("vinext.fetchCache.edgeAssetFetchInstalled");
+
+type EdgeAssetRegistry = {
+  bytesByName: Map<string, Uint8Array>;
+  nameByFile: Map<string, string>;
+};
+
+function getEdgeAssetRegistry(): EdgeAssetRegistry | undefined {
+  return _gFetch[_EDGE_ASSETS_KEY] as EdgeAssetRegistry | undefined;
+}
 
 /**
  * Register a file an edge route references with `new URL(..., import.meta.url)`
  * under its `blob:<name>` URL, and return that URL. Called when the file's
  * generated asset module loads, which only modules of edge routes import.
  *
- * Installs the fetch patch, whose origin fetch serves the file: an edge API
- * route or middleware can fetch before any render has installed it.
+ * `fileId` names the source file. In dev, an edited file registers under a new
+ * content-hashed name, and the modules that referenced the old one were
+ * transformed again, so the bytes of the name it replaces are dropped unless
+ * another file (with the same basename and bytes) still has that name.
+ *
+ * Makes the global fetch serve the file: an edge API route or middleware can
+ * fetch before any render has installed the fetch patch. As in Next.js's edge
+ * sandbox, that only adds the asset lookup in front of the runtime's fetch; the
+ * data cache stays with the renders that install the patch.
  */
-export function registerEdgeAsset(name: string, base64: string): string {
-  let assets = _gFetch[_EDGE_ASSETS_KEY] as Map<string, Uint8Array> | undefined;
-  if (!assets) {
-    assets = new Map();
-    _gFetch[_EDGE_ASSETS_KEY] = assets;
+export function registerEdgeAsset(name: string, base64: string, fileId: string): string {
+  let registry = getEdgeAssetRegistry();
+  if (!registry) {
+    registry = { bytesByName: new Map(), nameByFile: new Map() };
+    _gFetch[_EDGE_ASSETS_KEY] = registry;
   }
-  if (!assets.has(name)) {
+  const previousName = registry.nameByFile.get(fileId);
+  registry.nameByFile.set(fileId, name);
+  if (
+    previousName !== undefined &&
+    previousName !== name &&
+    ![...registry.nameByFile.values()].includes(previousName)
+  ) {
+    registry.bytesByName.delete(previousName);
+  }
+  if (!registry.bytesByName.has(name)) {
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-    assets.set(name, bytes);
+    registry.bytesByName.set(name, bytes);
   }
-  _ensurePatchInstalled();
+  if (!_g[_PATCH_KEY] && !_g[_EDGE_ASSET_FETCH_KEY]) {
+    _g[_EDGE_ASSET_FETCH_KEY] = true;
+    globalThis.fetch = (input, init) => fetchOrigin(input, init);
+  }
   return `blob:${name}`;
 }
 
@@ -802,10 +832,10 @@ export function registerEdgeAsset(name: string, base64: string): string {
  * and `init` ignored. Anything else goes to the runtime's fetch.
  */
 function fetchOrigin(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-  const assets = _gFetch[_EDGE_ASSETS_KEY] as Map<string, Uint8Array> | undefined;
-  if (assets !== undefined && !(input instanceof Request)) {
+  const registry = getEdgeAssetRegistry();
+  if (registry !== undefined && !(input instanceof Request)) {
     const href = String(input);
-    const bytes = href.startsWith("blob:") ? assets.get(href.slice(5)) : undefined;
+    const bytes = href.startsWith("blob:") ? registry.bytesByName.get(href.slice(5)) : undefined;
     if (bytes !== undefined) return Promise.resolve(new Response(bytes.slice()));
   }
   return originalFetch(input, init);

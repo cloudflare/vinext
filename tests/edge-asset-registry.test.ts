@@ -1,0 +1,71 @@
+/**
+ * registerEdgeAsset: how the global fetch serves the files edge routes
+ * reference with `new URL("<file>", import.meta.url)`.
+ *
+ * Next.js's edge sandbox serves them from its origin fetch
+ * (server/web/sandbox/fetch-inline-assets.ts), under whatever patch the route
+ * has; an edge API route or middleware has no data cache.
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+
+const runtimeFetch = vi.fn(async (input: string | URL | Request) => {
+  const url = input instanceof Request ? input.url : String(input);
+  return new Response(`origin:${url}:${runtimeFetch.mock.calls.length}`);
+});
+
+let registerEdgeAsset: typeof import("../packages/vinext/src/shims/fetch-cache.js").registerEdgeAsset;
+
+const toBase64 = (text: string) => Buffer.from(text).toString("base64");
+
+describe("registerEdgeAsset", () => {
+  beforeAll(async () => {
+    // Before fetch-cache captures the runtime's fetch.
+    vi.stubGlobal("fetch", runtimeFetch);
+    ({ registerEdgeAsset } = await import("../packages/vinext/src/shims/fetch-cache.js"));
+  });
+
+  afterAll(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("serves a registered asset from the global fetch", async () => {
+    const url = registerEdgeAsset("a.0000000000000001.txt", toBase64("first"), "file-a");
+    expect(url).toBe("blob:a.0000000000000001.txt");
+    const res = await fetch(new URL(url));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("first");
+    expect(runtimeFetch).not.toHaveBeenCalled();
+  });
+
+  it("leaves other fetches to the runtime, without the data cache", async () => {
+    const url = "https://example.com/data";
+    const first = await fetch(url, { cache: "force-cache" });
+    const second = await fetch(url, { cache: "force-cache" });
+    // Each force-cache fetch reaches the runtime: nothing was cached.
+    expect(await first.text()).toBe(`origin:${url}:1`);
+    expect(await second.text()).toBe(`origin:${url}:2`);
+    expect(runtimeFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the bytes of a name its file no longer has", async () => {
+    // An edited file registers under a new content-hashed name.
+    const url = registerEdgeAsset("a.0000000000000002.txt", toBase64("second"), "file-a");
+    expect(await (await fetch(url)).text()).toBe("second");
+
+    runtimeFetch.mockClear();
+    await fetch("blob:a.0000000000000001.txt");
+    expect(runtimeFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the bytes of a name another file still has", async () => {
+    // Two files with the same basename and bytes share a name.
+    registerEdgeAsset("b.0000000000000001.txt", toBase64("shared"), "file-b");
+    registerEdgeAsset("b.0000000000000001.txt", toBase64("shared"), "file-c");
+    registerEdgeAsset("b.0000000000000002.txt", toBase64("edited"), "file-b");
+
+    runtimeFetch.mockClear();
+    expect(await (await fetch("blob:b.0000000000000001.txt")).text()).toBe("shared");
+    expect(await (await fetch("blob:b.0000000000000002.txt")).text()).toBe("edited");
+    expect(runtimeFetch).not.toHaveBeenCalled();
+  });
+});
