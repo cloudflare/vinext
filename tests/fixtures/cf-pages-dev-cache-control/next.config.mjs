@@ -13,6 +13,8 @@ export default {
         headers: [...cacheable, { key: "x-vinext-pages-own-cache-control", value: "1" }],
       },
       { source: "/redirect-status", headers: cacheable },
+      // A notFound result keeps it while the 404 page's hooks run.
+      { source: "/not-found-config", headers: cacheable },
     ];
   },
 };

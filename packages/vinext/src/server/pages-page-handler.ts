@@ -503,6 +503,8 @@ type RenderPageOptions = {
   __notFoundCachePathname?: string;
   /** Source gSSP headers that seed the recursively rendered notFound page. */
   __notFoundSourceHeaders?: Record<string, string | number | boolean | string[]>;
+  /** The notFound page renders for a `fallback: false` page's unlisted path. */
+  __notFoundFromNoFallback?: boolean;
   /** Internal recursion guard while a top-level on-demand request owns the batch. */
   __skipOnDemandCoalesce?: boolean;
   /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
@@ -1202,14 +1204,35 @@ export function createPagesPageHandler(
         // one the visitor gets. Regeneration renders on a separate one.
         const createForegroundReqRes = () => {
           const reqRes = createPageReqRes();
-          if (isDev && (isRouteMissErrorRender || isInternalErrorRender)) {
+          if (
+            isDev &&
+            (isRouteMissErrorRender ||
+              isInternalErrorRender ||
+              options?.__notFoundFromNoFallback === true)
+          ) {
             // base-server.ts renderError() sets its never-cache policy before
             // the error page's hooks run, over any policy already set, so a
             // response they end keeps it; a completed render gets the
-            // development `no-store`. A notFound render goes through
-            // pages-handler.ts `render404(..., false)`, which keeps the
-            // policy as it is.
+            // development `no-store`. A `fallback: false` miss reaches it
+            // through router-server.ts's 404 case.
             reqRes.res.setHeader("Cache-Control", NEVER_CACHE_CONTROL);
+          } else if (
+            isDev &&
+            options?.__forcedRoute !== undefined &&
+            !reqRes.res.getHeader("Cache-Control")
+          ) {
+            // A notFound result: pages-handler.ts fills the source route's
+            // missing terminal policy (the getServerSideProps `revalidate: 0`
+            // default, or the getStaticProps lifetime) before
+            // `render404(..., false)`, which keeps it, so a response the
+            // error page's hooks end carries it.
+            const revalidateSeconds = options.__notFoundRevalidateSeconds;
+            reqRes.res.setHeader(
+              "Cache-Control",
+              revalidateSeconds === undefined
+                ? ISR_NEVER_CACHE_CONTROL
+                : buildMissIsrCacheControl(revalidateSeconds, options.__notFoundExpireSeconds),
+            );
           }
           pageReqRes = reqRes;
           if (sendsEarly) void reqRes.responsePromise.then(resolveSentResponse);
@@ -1503,6 +1526,7 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
+                __notFoundFromNoFallback: pageDataResult.noFallback === true,
               },
               initialResponseHeaders,
             );

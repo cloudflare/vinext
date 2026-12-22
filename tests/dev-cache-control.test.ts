@@ -403,18 +403,22 @@ describe("dev Cache-Control (Pages Router, skipProxyUrlNormalize)", () => {
 
 // Under the Cloudflare plugin, Pages routes are served by the Worker's
 // generated server entry, not the Node dev server.
-describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
-  let root = "";
+async function startCloudflarePagesDevServer(): Promise<{
+  baseUrl: string;
+  close: () => Promise<void>;
+}> {
+  const root = await createIsolatedFixture(
+    path.resolve(import.meta.dirname, "./fixtures/cf-pages-dev-cache-control"),
+    "vinext-cf-pages-dev-cache-control-",
+    undefined,
+    path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+  );
   let server: CloudflareDevServer | undefined;
-  let baseUrl: string;
-
-  beforeAll(async () => {
-    root = await createIsolatedFixture(
-      path.resolve(import.meta.dirname, "./fixtures/cf-pages-dev-cache-control"),
-      "vinext-cf-pages-dev-cache-control-",
-      undefined,
-      path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
-    );
+  const close = async () => {
+    await server?.close();
+    removeIsolatedFixtureSync(root);
+  };
+  try {
     const { cloudflare } = (await import(
       pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
     )) as {
@@ -434,13 +438,27 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
       logLevel: "silent",
     });
     await server.listen();
-    const address = server.httpServer?.address();
-    baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  const address = server.httpServer?.address();
+  return {
+    baseUrl: `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`,
+    close,
+  };
+}
+
+describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
+  let close: (() => Promise<void>) | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ baseUrl, close } = await startCloudflarePagesDevServer());
   }, 180_000);
 
   afterAll(async () => {
-    await server?.close();
-    if (root) removeIsolatedFixtureSync(root);
+    await close?.();
   });
 
   async function get(pathname: string, headers: Record<string, string> = {}) {
@@ -668,6 +686,47 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     TIMEOUT,
   );
 });
+
+// The policy a forced /404 render starts from when `_app.getInitialProps` ends
+// the response under the Cloudflare plugin. Next.js's pages-handler.ts only
+// fills a missing source policy (the getServerSideProps `revalidate: 0`
+// default, or the getStaticProps lifetime) before `render404(..., false)`. A
+// `fallback: false` miss reaches router-server.ts's 404 case instead, which
+// sets the never-cache policy. Each case has a server of its own: the first
+// /404 render stores its getStaticProps entry, which answers later 404s
+// without running `_app`.
+for (const [route, expected] of [
+  ["/not-found", PRIVATE_NEVER_CACHE],
+  ["/gsp-not-found", "s-maxage=30, stale-while-revalidate=31535970"],
+  // next.config sets `public, max-age=3600` on it.
+  ["/not-found-config", "public, max-age=3600"],
+  ["/fallback-false/unlisted", PRIVATE_NEVER_CACHE],
+] as const) {
+  describe(`dev Cache-Control (Pages Router, Cloudflare dev, ${route} 404 ended early)`, () => {
+    let close: (() => Promise<void>) | undefined;
+    let baseUrl: string;
+
+    beforeAll(async () => {
+      ({ baseUrl, close } = await startCloudflarePagesDevServer());
+    }, 180_000);
+
+    afterAll(async () => {
+      await close?.();
+    });
+
+    it(
+      `sends ${expected} when _app.getInitialProps ends the 404`,
+      async () => {
+        const res = await fetch(`${baseUrl}${route}?end-in-hook`, { redirect: "manual" });
+        expect(await res.text()).toBe("ended in getInitialProps");
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe(expected);
+        expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
+      },
+      TIMEOUT,
+    );
+  });
+}
 
 describe("dev Cache-Control (App Router)", () => {
   let server: ViteDevServer;
