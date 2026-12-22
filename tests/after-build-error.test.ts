@@ -128,6 +128,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/no-store",
     "/page-throws-in-after/render-error-header",
     "/page-throws-in-after/redirect",
+    "/page-throws-in-after/large-redirect",
     "/page-throws-in-after/not-found",
     "/callback/:myParam",
     "/rewrite-overlap/:rest+",
@@ -163,6 +164,14 @@ describe("after() errors at build time fail the build", () => {
     const large = result.routes.find((r) => r.route === "/page-throws-in-after/large-headers");
     if (large?.status !== "error") throw new Error(JSON.stringify(large));
     expect(large.error).toContain(`"/page-throws-in-after/large-headers" ${"错".repeat(100)}`);
+
+    const largeRedirect = result.routes.find(
+      (r) => r.route === "/page-throws-in-after/large-redirect",
+    );
+    if (largeRedirect?.status !== "error") throw new Error(JSON.stringify(largeRedirect));
+    expect(largeRedirect.error).toContain(
+      `"/page-throws-in-after/large-redirect" ${"错".repeat(100)}`,
+    );
 
     const largeMarker = result.routes.find((r) => r.route === "/large-render-error-metadata/icon");
     if (largeMarker?.status !== "error") throw new Error(JSON.stringify(largeMarker));
