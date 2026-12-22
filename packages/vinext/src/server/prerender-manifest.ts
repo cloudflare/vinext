@@ -80,6 +80,18 @@ export function getRenderedMetadataRoutes(
   return routes.filter((route) => route.status === "rendered" && route.router === "metadata");
 }
 
+/**
+ * The cache pathname a prerendered Route Handler is served under. With
+ * `trailingSlash`, the server answers it at its slash form, which keeps a
+ * cache key of its own (`appIsrRouteKey`).
+ */
+export function prerenderedRouteHandlerCachePathname(
+  pathname: string,
+  trailingSlash: boolean,
+): string {
+  return trailingSlash && pathname !== "/" && !pathname.endsWith("/") ? `${pathname}/` : pathname;
+}
+
 /** Prerendered Route Handler responses (Cache Components), stored as APP_ROUTE entries. */
 export function getRenderedRouteHandlerRoutes(
   routes: PrerenderManifestRoute[],

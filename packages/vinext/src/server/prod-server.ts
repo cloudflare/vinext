@@ -100,13 +100,16 @@ import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
+  PrerenderRouteHandlerMarker,
   PrerenderSpecialErrorMarker,
 } from "vinext/shims/request-context";
+import { markPrerenderRouteHandler } from "./prerender-route-handler-marker.js";
 import { collectInlineCssManifest } from "../build/inline-css.js";
 import { readPrerenderSecret, readServerCompress } from "../build/server-manifest.js";
 import {
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -538,6 +541,8 @@ const OMIT_STATIC_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   "content-type",
   // Only a page's recorded special error carries it; see markPrerenderSpecialError.
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  // Only a recorded Route Handler entry carries it; see markPrerenderRouteHandler.
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
 ]);
 
 // Signal headers an App Router image endpoint 400 keeps but its image replaces.
@@ -2596,10 +2601,16 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
         requestSignal: signal,
       });
-      const recorded: { marker?: PrerenderSpecialErrorMarker } = {};
+      const recorded: {
+        marker?: PrerenderSpecialErrorMarker;
+        routeHandler?: PrerenderRouteHandlerMarker;
+      } = {};
       if (purpose === "prerender") {
         ctx.recordPrerenderSpecialError = (marker) => {
           recorded.marker = marker;
+        };
+        ctx.recordPrerenderRouteHandler = (marker) => {
+          recorded.routeHandler = marker;
         };
         // The build's own render requests carry the secret. Next.js's export
         // worker renders their pages without running the proxy, so a proxy
@@ -2656,7 +2667,12 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       await sendWebResponse(
         // A page's special error is never a public-file signal, which a
         // reconstructed response would lose.
-        purpose === "prerender" ? markPrerenderSpecialError(response, recorded.marker) : response,
+        purpose === "prerender"
+          ? markPrerenderRouteHandler(
+              markPrerenderSpecialError(response, recorded.marker),
+              recorded.routeHandler,
+            )
+          : response,
         req,
         res,
         compress,

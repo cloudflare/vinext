@@ -1,0 +1,66 @@
+import type { PrerenderRouteHandlerMarker } from "vinext/shims/request-context";
+import { VINEXT_PRERENDER_ROUTE_HANDLER_HEADER } from "./headers.js";
+
+/**
+ * Sets the prerender Route Handler marker only from the entry the server
+ * recorded when it stored the response (app-route-handler-execution.ts), which
+ * handlers, middleware and proxied upstream responses can't reach, and drops
+ * one they set. Mirrors the prerender special-error marker in prod-server.ts.
+ */
+export function markPrerenderRouteHandler(
+  response: Response,
+  marker: PrerenderRouteHandlerMarker | undefined,
+): Response {
+  const trusted = marker !== undefined && marker.status === response.status;
+  if (!trusted && !response.headers.has(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER)) return response;
+  const headers = new Headers(response.headers);
+  headers.delete(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
+  if (trusted) headers.set(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER, JSON.stringify(marker));
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/** Reads the marker `markPrerenderRouteHandler` set, or null. */
+export function readPrerenderRouteHandlerMarker(
+  headers: Headers,
+): PrerenderRouteHandlerMarker | null {
+  const value = headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
+  if (!value) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const {
+      headers: storedHeaders,
+      status,
+      revalidate,
+      expire,
+      tags,
+    } = parsed as Record<string, unknown>;
+    if (!isFiniteNumber(status) || typeof storedHeaders !== "object" || storedHeaders === null) {
+      return null;
+    }
+    const entryHeaders: Record<string, string | string[]> = {};
+    for (const [key, header] of Object.entries(storedHeaders)) {
+      if (typeof header === "string") entryHeaders[key] = header;
+      else if (Array.isArray(header) && header.every((item) => typeof item === "string")) {
+        entryHeaders[key] = header;
+      }
+    }
+    return {
+      headers: entryHeaders,
+      status,
+      ...(isFiniteNumber(revalidate) ? { revalidate } : {}),
+      ...(isFiniteNumber(expire) ? { expire } : {}),
+      tags: Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === "string") : [],
+    };
+  } catch {
+    return null;
+  }
+}

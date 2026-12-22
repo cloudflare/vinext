@@ -6,14 +6,16 @@ import {
   setHeadersContext,
   type HeadersAccessPhase,
 } from "vinext/shims/headers";
-import type { ExecutionContextLike } from "vinext/shims/request-context";
+import type {
+  ExecutionContextLike,
+  PrerenderRouteHandlerMarker,
+} from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import {
   _consumeRequestScopedCacheLife,
   _drainPendingRevalidations,
 } from "vinext/shims/cache-request-state";
-import { markPrerenderedAppRouteHandlerResponse } from "./prerender-cache-life-header.js";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
 import {
   applyCdnResponseHeaders,
@@ -136,6 +138,8 @@ type RunAppRouteHandlerOptions = {
    * (app-route-handler-task-completion.ts).
    */
   requiresTaskCompletion?: boolean;
+  /** With `requiresTaskCompletion`: whether the handler settled, or threw, within the task. */
+  onHandlerSettled?: (completedWithinTask: boolean) => void;
 };
 
 type RunAppRouteHandlerResult = {
@@ -344,7 +348,10 @@ export async function runAppRouteHandler(
     );
   } finally {
     // A handler that throws settles the deadline too.
-    if (taskDeadline) handlerCompletedWithinTask = taskDeadline.settle();
+    if (taskDeadline) {
+      handlerCompletedWithinTask = taskDeadline.settle();
+      options.onHandlerSettled?.(handlerCompletedWithinTask);
+    }
   }
 
   const dynamicUsedInContext = options.consumeDynamicUsage();
@@ -377,6 +384,75 @@ export function traceAppRouteHandlerExecution<T>(
   );
 }
 
+/**
+ * Writes a Route Handler response to the route cache. Under Cache Components
+ * it also records the entry for the prerender server, which hands the build
+ * exactly what this write stores (build/prerender.ts).
+ */
+async function writeAppRouteHandlerEntry(
+  options: ExecuteAppRouteHandlerOptions,
+  write: {
+    buildValue: () => Promise<CachedRouteValue> | CachedRouteValue;
+    entry: Pick<PrerenderRouteHandlerMarker, "headers" | "status">;
+    expireSeconds: number | undefined;
+    recordsPrerender: boolean;
+    revalidateSeconds: number;
+    tags: string[];
+  },
+): Promise<void> {
+  const routeKey = options.isrRouteKey(options.cleanPathname);
+  const revalidateSeconds = write.revalidateSeconds;
+  const expireSeconds = resolveRouteExpireSeconds(revalidateSeconds, write.expireSeconds);
+  if (write.recordsPrerender) {
+    options.executionContext?.recordPrerenderRouteHandler?.({
+      ...write.entry,
+      ...(Number.isFinite(revalidateSeconds) ? { revalidate: revalidateSeconds } : {}),
+      ...(expireSeconds === undefined ? {} : { expire: expireSeconds }),
+      tags: options.getCollectedFetchTags(),
+    });
+  }
+  const routeWritePromise = (async () => {
+    try {
+      await options.isrSet(routeKey, await write.buildValue(), {
+        cacheControl: isrCacheControl(revalidateSeconds === Infinity ? false : revalidateSeconds, {
+          expireSeconds,
+        }),
+        tags: write.tags,
+      });
+      options.isrDebug?.("route cache written", routeKey);
+    } catch (cacheErr) {
+      console.error("[vinext] ISR route cache write error:", cacheErr);
+    }
+  })();
+  // Next.js's ResponseCache awaits an on-demand revalidation's write
+  // before it answers, so `await res.revalidate()` resolves once the entry
+  // is stored.
+  if (options.revalidateReason === "on-demand") {
+    await routeWritePromise;
+  } else {
+    options.executionContext?.waitUntil(routeWritePromise);
+  }
+}
+
+/**
+ * The cache value Next.js stores for a Route Handler's redirect() or
+ * notFound(): `handleHandlerError` turns them into a 3xx with its Location or
+ * a 404, and `exportAppRoute` stores a status below 400, or 404
+ * (server/route-modules/app-route/module.ts, export/routes/app-route.ts).
+ * Null for the statuses it leaves dynamic.
+ */
+export function storableAppRouteSpecialErrorValue(
+  specialError: NonNullable<ReturnType<typeof resolveAppRouteHandlerSpecialError>>,
+): CachedRouteValue | null {
+  if (specialError.statusCode >= 400 && specialError.statusCode !== 404) return null;
+  return {
+    kind: "APP_ROUTE",
+    body: new ArrayBuffer(0),
+    status: specialError.statusCode,
+    headers: specialError.kind === "redirect" ? { location: specialError.location } : {},
+  };
+}
+
 async function executeAppRouteHandlerImpl(
   options: ExecuteAppRouteHandlerOptions,
 ): Promise<Response> {
@@ -387,6 +463,9 @@ async function executeAppRouteHandlerImpl(
       options.handler.runtime === "edge" || options.handler.runtime === "experimental-edge",
   };
 
+  // Whether the handler settled within the task, read when it threw redirect()
+  // or notFound().
+  let handlerSettledWithinTask = true;
   try {
     type TracedHandlerOutcome =
       | { kind: "handler"; handlerResult: RunAppRouteHandlerResult }
@@ -404,6 +483,9 @@ async function executeAppRouteHandlerImpl(
               handlerResult: await runAppRouteHandler({
                 ...options,
                 dynamicConfig: options.handler.dynamic,
+                onHandlerSettled(completedWithinTask) {
+                  handlerSettledWithinTask = completedWithinTask;
+                },
               }),
             };
           } catch (error) {
@@ -615,46 +697,20 @@ async function executeAppRouteHandlerImpl(
     ) {
       markRouteHandlerCacheMiss(response);
       const routeClone = response.clone();
-      const routeKey = options.isrRouteKey(options.cleanPathname);
-      const storedRevalidateSeconds = revalidateSeconds;
-      if (storedRevalidateSeconds == null) {
+      if (revalidateSeconds == null) {
         throw new Error("Expected route handler cache revalidate seconds");
       }
-      const storedExpireSeconds = resolveRouteExpireSeconds(storedRevalidateSeconds, expireSeconds);
-      if (requiresTaskCompletion && process.env.VINEXT_PRERENDER === "1") {
-        // The build stores what this write would, from these build-internal
-        // headers (build/prerender.ts).
-        markPrerenderedAppRouteHandlerResponse(response, {
+      await writeAppRouteHandlerEntry(options, {
+        buildValue: () => buildAppRouteCacheValue(routeClone, browserCacheControl),
+        entry: {
           headers: buildAppRouteCacheHeaders(routeClone.headers, browserCacheControl),
           status: routeClone.status,
-          collectedTags: options.getCollectedFetchTags(),
-          expireSeconds: storedExpireSeconds,
-          revalidateSeconds: storedRevalidateSeconds,
-        });
-      }
-      const routeWritePromise = (async () => {
-        try {
-          const routeCacheValue = await buildAppRouteCacheValue(routeClone, browserCacheControl);
-          await options.isrSet(routeKey, routeCacheValue, {
-            cacheControl: isrCacheControl(
-              storedRevalidateSeconds === Infinity ? false : storedRevalidateSeconds,
-              { expireSeconds: storedExpireSeconds },
-            ),
-            tags: routeTags,
-          });
-          options.isrDebug?.("route cache written", routeKey);
-        } catch (cacheErr) {
-          console.error("[vinext] ISR route cache write error:", cacheErr);
-        }
-      })();
-      // Next.js's ResponseCache awaits an on-demand revalidation's write
-      // before it answers, so `await res.revalidate()` resolves once the entry
-      // is stored.
-      if (options.revalidateReason === "on-demand") {
-        await routeWritePromise;
-      } else {
-        options.executionContext?.waitUntil(routeWritePromise);
-      }
+        },
+        expireSeconds,
+        recordsPrerender: requiresTaskCompletion,
+        revalidateSeconds,
+        tags: routeTags,
+      });
     }
 
     let finalized = applyDraftModeCachePolicy(
@@ -716,26 +772,90 @@ async function executeAppRouteHandlerImpl(
     });
     // A request read before redirect() or notFound() makes the response
     // depend on the request, so no provider policy may share it.
-    if (specialError && options.consumeDynamicUsage()) {
+    const dynamicUsedBeforeSpecialError = specialError !== null && options.consumeDynamicUsage();
+    if (dynamicUsedBeforeSpecialError) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
+
+    // Under Cache Components, Next.js stores a redirect() or notFound() thrown
+    // within the task as the handler's response, as it does a returned one.
+    let specialErrorWrite: Promise<void> | null = null;
+    let specialErrorCachePolicy: { revalidateSeconds: number; expireSeconds?: number } | null =
+      null;
+    let specialErrorTags: string[] = [];
+    const specialErrorValue =
+      specialError && options.requiresTaskCompletion === true
+        ? storableAppRouteSpecialErrorValue(specialError)
+        : null;
+    if (
+      specialErrorValue &&
+      handlerSettledWithinTask &&
+      !dynamicUsedBeforeSpecialError &&
+      options.isProduction &&
+      options.bypassSharedCache !== true &&
+      options.handler.dynamic !== "force-dynamic" &&
+      !getRouteCacheabilityDynamicReason() &&
+      !shouldApplyDraftPolicy &&
+      pendingCookies.length === 0 &&
+      (options.method === "GET" || options.isAutoHead) &&
+      options.revalidateSeconds !== null
+    ) {
+      const cacheLife = _consumeRequestScopedCacheLife();
+      const revalidateSeconds =
+        typeof cacheLife?.revalidate === "number"
+          ? Math.min(options.revalidateSeconds, cacheLife.revalidate)
+          : options.revalidateSeconds;
+      const expireSeconds =
+        typeof cacheLife?.expire === "number" ? cacheLife.expire : options.expireSeconds;
+      if (revalidateSeconds > 0) {
+        specialErrorTags = options.buildPageCacheTags(
+          options.cleanPathname,
+          options.getCollectedFetchTags(),
+        );
+        specialErrorCachePolicy = { revalidateSeconds, expireSeconds };
+        recordRouteCacheability({
+          cacheable: true,
+          cacheControl: buildAppRouteMissIsrCacheControl(revalidateSeconds, expireSeconds),
+          tags: specialErrorTags,
+        });
+        specialErrorWrite = writeAppRouteHandlerEntry(options, {
+          buildValue: () => specialErrorValue,
+          entry: { headers: specialErrorValue.headers, status: specialErrorValue.status },
+          expireSeconds,
+          recordsPrerender: true,
+          revalidateSeconds,
+          tags: specialErrorTags,
+        });
+      }
+    }
+    if (specialErrorWrite) await specialErrorWrite;
     options.clearRequestContext();
 
     if (specialError) {
+      const specialResponse =
+        specialError.kind === "redirect"
+          ? new Response(null, {
+              status: specialError.statusCode,
+              headers: { Location: specialError.location },
+            })
+          : new Response(null, { status: specialError.statusCode });
+      if (specialErrorCachePolicy) {
+        markRouteHandlerCacheMiss(specialResponse);
+        applyRouteHandlerRevalidateHeader(
+          specialResponse,
+          specialErrorCachePolicy.revalidateSeconds,
+          specialErrorCachePolicy.expireSeconds,
+          specialErrorTags,
+        );
+      }
       if (specialError.kind === "redirect") {
         return applyDraftModeCachePolicy(
           applyRouteHandlerMiddlewareContext(
-            finalizeRouteHandlerResponse(
-              new Response(null, {
-                status: specialError.statusCode,
-                headers: { Location: specialError.location },
-              }),
-              {
-                pendingCookies,
-                draftCookie,
-                isHead: options.isAutoHead,
-              },
-            ),
+            finalizeRouteHandlerResponse(specialResponse, {
+              pendingCookies,
+              draftCookie,
+              isHead: options.isAutoHead,
+            }),
             options.middlewareContext,
             middlewareMergeOptions,
           ),
@@ -745,7 +865,7 @@ async function executeAppRouteHandlerImpl(
 
       return applyDraftModeCachePolicy(
         applyRouteHandlerMiddlewareContext(
-          new Response(null, { status: specialError.statusCode }),
+          specialResponse,
           options.middlewareContext,
           middlewareMergeOptions,
         ),

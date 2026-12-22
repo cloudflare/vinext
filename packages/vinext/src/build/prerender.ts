@@ -98,7 +98,7 @@ import {
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
-import { readPrerenderedAppRouteHandlerEntry } from "../server/prerender-cache-life-header.js";
+import { readPrerenderRouteHandlerMarker } from "../server/prerender-route-handler-marker.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -2325,33 +2325,33 @@ export async function prerenderApp({
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
-          const entry = readPrerenderedAppRouteHandlerEntry(response.headers);
+          // Only the prerender server sets this marker, from what it stored;
+          // it drops one a handler or middleware response carries.
+          const entry = readPrerenderRouteHandlerMarker(response.headers);
           if (entry === null) {
             await response.body?.cancel();
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
-          const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
-          const collectedTags = readPrerenderCacheTagsHeader(response.headers);
           const body = new Uint8Array(await response.arrayBuffer());
           const outputPath = getAppRouteOutputPath(urlPath);
           const fullPath = path.join(outDir, outputPath);
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
           fs.writeFileSync(fullPath, body);
-          const renderedRevalidate = requestCacheLife?.revalidate ?? false;
+          const renderedRevalidate = entry.revalidate ?? false;
           return {
             route: routePattern,
             ...(urlPath === routePattern ? {} : { path: urlPath }),
             status: "rendered",
             outputFiles: [outputPath],
             revalidate: renderedRevalidate,
-            ...(typeof renderedRevalidate === "number" && requestCacheLife?.expire !== undefined
-              ? { expire: requestCacheLife.expire }
+            ...(typeof renderedRevalidate === "number" && entry.expire !== undefined
+              ? { expire: entry.expire }
               : {}),
             router: "route",
             headers: entry.headers,
             responseStatus: entry.status,
             routeSegments: metadataRouteSegments ?? [],
-            tags: collectedTags,
+            tags: entry.tags,
           };
         }
 

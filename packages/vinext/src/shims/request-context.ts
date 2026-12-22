@@ -91,11 +91,28 @@ export type ExecutionContextLike = {
    * that escaped the shell, with the headers to store, for the build.
    */
   recordPrerenderSpecialError?: (marker: PrerenderSpecialErrorMarker) => void;
+  /**
+   * Installed only by the prerender server: records the Cache Components Route
+   * Handler response the server would store, with its lifetime and tags, for
+   * the build.
+   */
+  recordPrerenderRouteHandler?: (marker: PrerenderRouteHandlerMarker) => void;
 };
 
 export type PrerenderSpecialErrorMarker = {
   headers: Record<string, string>;
   status: number;
+};
+
+export type PrerenderRouteHandlerMarker = {
+  /** The headers its APP_ROUTE cache value stores. */
+  headers: Record<string, string | string[]>;
+  status: number;
+  /** Finite revalidate seconds; absent for `revalidate: false`. */
+  revalidate?: number;
+  expire?: number;
+  /** The tags the handler collected, without the route's implicit ones. */
+  tags: string[];
 };
 
 // ---------------------------------------------------------------------------

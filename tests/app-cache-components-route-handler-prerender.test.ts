@@ -26,44 +26,65 @@ const FIXTURE_DIR = path.resolve(
   "fixtures/app-cache-components-route-handlers",
 );
 
+type PrerenderedFixture = {
+  baseUrl: string;
+  buildDir: string;
+  routes: PrerenderRouteResult[];
+  server: Server;
+};
+
+/** Builds the fixture, prerenders it, and starts the production server on it. */
+async function startPrerenderedFixture(nextConfig: {
+  cacheComponents: true;
+  generateBuildId: () => string;
+  trailingSlash?: boolean;
+}): Promise<PrerenderedFixture> {
+  // generateBuildId gives the bundle and its prerendered artifacts one build ID.
+  const rscBundlePath = await buildAppFixture(FIXTURE_DIR, nextConfig);
+  const serverDir = path.dirname(rscBundlePath);
+  const buildDir = path.dirname(serverDir);
+
+  const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+  const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+  const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+  const { routes } = await prerenderApp({
+    mode: "default",
+    rscBundlePath,
+    routes: await appRouter(path.join(FIXTURE_DIR, "app")),
+    outDir: path.join(serverDir, "prerendered-routes"),
+    manifestDir: serverDir,
+    config: await resolveNextConfig(nextConfig),
+  });
+
+  const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+  const { server } = await startProdServer({ port: 0, outDir: buildDir, noCompression: true });
+  const address = server.address();
+  if (typeof address !== "object" || address === null) {
+    throw new Error("production server did not expose a TCP port");
+  }
+  return { baseUrl: `http://127.0.0.1:${address.port}`, buildDir, routes, server };
+}
+
+async function stopPrerenderedFixture(fixture: PrerenderedFixture | undefined): Promise<void> {
+  if (!fixture) return;
+  await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
+  fs.rmSync(fixture.buildDir, { recursive: true, force: true });
+}
+
 describe("cacheComponents GET Route Handler prerendering", () => {
-  let buildDir: string;
+  let fixture: PrerenderedFixture | undefined;
   let routes: PrerenderRouteResult[];
-  let server: Server | undefined;
   let baseUrl: string;
 
   beforeAll(async () => {
-    // One build ID for the bundle and its prerendered artifacts.
-    const nextConfig = { cacheComponents: true, generateBuildId: () => "route-handler-build" };
-    const rscBundlePath = await buildAppFixture(FIXTURE_DIR, nextConfig);
-    const serverDir = path.dirname(rscBundlePath);
-    buildDir = path.dirname(serverDir);
-
-    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
-    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
-    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-    ({ routes } = await prerenderApp({
-      mode: "default",
-      rscBundlePath,
-      routes: await appRouter(path.join(FIXTURE_DIR, "app")),
-      outDir: path.join(serverDir, "prerendered-routes"),
-      manifestDir: serverDir,
-      config: await resolveNextConfig(nextConfig),
-    }));
-
-    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-    ({ server } = await startProdServer({ port: 0, outDir: buildDir, noCompression: true }));
-    const address = server.address();
-    if (typeof address !== "object" || address === null) {
-      throw new Error("production server did not expose a TCP port");
-    }
-    baseUrl = `http://127.0.0.1:${address.port}`;
+    fixture = await startPrerenderedFixture({
+      cacheComponents: true,
+      generateBuildId: () => "route-handler-build",
+    });
+    ({ routes, baseUrl } = fixture);
   }, 180_000);
 
-  afterAll(async () => {
-    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-    if (buildDir) fs.rmSync(buildDir, { recursive: true, force: true });
-  });
+  afterAll(() => stopPrerenderedFixture(fixture));
 
   async function json(pathname: string, init?: RequestInit) {
     const res = await fetch(`${baseUrl}${pathname}`, init);
@@ -97,9 +118,32 @@ describe("cacheComponents GET Route Handler prerendering", () => {
       "/routes/task",
       "/runtime/static-after-build",
       "/runtime/task",
+      // Its own copy of the build-internal marker doesn't count.
+      "/routes/forged-marker",
     ]) {
       expect(prerenderStatus(route), route).toBe("skipped:dynamic");
     }
+  });
+
+  it("prerenders a redirect() or notFound() thrown within the task, as Next.js stores them", async () => {
+    // exportAppRoute stores a status below 400, or 404 (export/routes/app-route.ts).
+    const redirectEntry = routes.find((r) => r.route === "/routes/redirect");
+    expect(redirectEntry).toMatchObject({
+      status: "rendered",
+      responseStatus: 307,
+      headers: { location: "/routes/static-string-sync" },
+    });
+    const notFoundEntry = routes.find((r) => r.route === "/routes/not-found");
+    expect(notFoundEntry).toMatchObject({ status: "rendered", responseStatus: 404 });
+
+    const redirected = await fetch(`${baseUrl}/routes/redirect`, { redirect: "manual" });
+    expect(redirected.status).toBe(307);
+    expect(redirected.headers.get("location")).toBe("/routes/static-string-sync");
+    expect(redirected.headers.get("x-nextjs-cache")).toBe("HIT");
+
+    const missing = await fetch(`${baseUrl}/routes/not-found`);
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("x-nextjs-cache")).toBe("HIT");
   });
 
   it("should not prerender GET route handlers that use dynamic APIs", async () => {
@@ -170,5 +214,28 @@ describe("cacheComponents GET Route Handler prerendering", () => {
     const first = await json("/runtime/task");
     const second = await json("/runtime/task");
     expect(second.random).not.toBe(first.random);
+  });
+});
+
+describe("cacheComponents GET Route Handler prerendering with trailingSlash", () => {
+  let fixture: PrerenderedFixture | undefined;
+
+  beforeAll(async () => {
+    fixture = await startPrerenderedFixture({
+      cacheComponents: true,
+      generateBuildId: () => "route-handler-trailing-slash-build",
+      trailingSlash: true,
+    });
+  }, 180_000);
+
+  afterAll(() => stopPrerenderedFixture(fixture));
+
+  it("serves the build-time response at the slash form the handler answers at", async () => {
+    for (const pathname of ["/routes/static-string-sync/", "/routes/1/"]) {
+      const res = await fetch(`${fixture!.baseUrl}${pathname}`);
+      expect(res.status, pathname).toBe(200);
+      expect(res.headers.get("x-nextjs-cache"), pathname).toBe("HIT");
+      expect(((await res.json()) as { value: string }).value, pathname).toBe("at buildtime");
+    }
   });
 });
