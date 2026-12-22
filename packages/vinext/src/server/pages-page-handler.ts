@@ -503,6 +503,15 @@ type RenderPageOptions = {
   __notFoundCachePathname?: string;
   /** Source gSSP headers that seed the recursively rendered notFound page. */
   __notFoundSourceHeaders?: Record<string, string | number | boolean | string[]>;
+  /** The notFound page renders for a `fallback: false` page's unlisted path. */
+  __notFoundFromNoFallback?: boolean;
+  /**
+   * Development: the Cache-Control the source page's res held when it
+   * returned notFound (`value` is undefined when it held none), after the
+   * next.config and middleware headers and `_app.getInitialProps`, which runs
+   * before getStaticProps. Absent when no source res was created.
+   */
+  __notFoundSourceCacheControl?: { value: string | number | boolean | string[] | undefined };
   /** Internal recursion guard while a top-level on-demand request owns the batch. */
   __skipOnDemandCoalesce?: boolean;
   /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
@@ -1202,6 +1211,38 @@ export function createPagesPageHandler(
         // one the visitor gets. Regeneration renders on a separate one.
         const createForegroundReqRes = () => {
           const reqRes = createPageReqRes();
+          if (
+            isDev &&
+            (isRouteMissErrorRender ||
+              isInternalErrorRender ||
+              options?.__notFoundFromNoFallback === true)
+          ) {
+            // base-server.ts renderError() sets its never-cache policy before
+            // the error page's hooks run, over any policy already set, so a
+            // response they end keeps it; a completed render gets the
+            // development `no-store`. A `fallback: false` miss reaches it
+            // through router-server.ts's 404 case.
+            reqRes.res.setHeader("Cache-Control", NEVER_CACHE_CONTROL);
+          } else if (isDev && options?.__forcedRoute !== undefined) {
+            // A notFound result: pages-handler.ts renders the 404 on the
+            // source page's res, so its final policy stays (one next.config,
+            // middleware or `_app.getInitialProps` left there), and only a
+            // missing one is filled with the source route's terminal policy
+            // (the getServerSideProps `revalidate: 0` default, or the
+            // getStaticProps lifetime) before `render404(..., false)`. A
+            // response the error page's hooks end carries it. This res starts
+            // from the inherited headers instead, so the source state wins.
+            const source = options.__notFoundSourceCacheControl;
+            const sourcePolicy = source ? source.value : reqRes.res.getHeader("Cache-Control");
+            const revalidateSeconds = options.__notFoundRevalidateSeconds;
+            reqRes.res.setHeader(
+              "Cache-Control",
+              sourcePolicy ||
+                (revalidateSeconds === undefined
+                  ? ISR_NEVER_CACHE_CONTROL
+                  : buildMissIsrCacheControl(revalidateSeconds, options.__notFoundExpireSeconds)),
+            );
+          }
           pageReqRes = reqRes;
           if (sendsEarly) void reqRes.responsePromise.then(resolveSentResponse);
           return reqRes;
@@ -1494,6 +1535,11 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
+                __notFoundFromNoFallback: pageDataResult.noFallback === true,
+                __notFoundSourceCacheControl:
+                  isDev && pageReqRes
+                    ? { value: pageReqRes.res.getHeader("Cache-Control") }
+                    : undefined,
               },
               initialResponseHeaders,
             );
@@ -1521,7 +1567,13 @@ export function createPagesPageHandler(
               pageDataResult.revalidateSeconds,
             );
           }
-          return finalizePagesPreviewResponse(withBrowserPolicy(notFoundResponse), preview);
+          // In development the 404 render already started from the source
+          // policy, and a completed one gets `no-store`, so the browser policy
+          // isn't stamped back over a response its hooks ended.
+          return finalizePagesPreviewResponse(
+            isDev ? notFoundResponse : withBrowserPolicy(notFoundResponse),
+            preview,
+          );
         }
         if (pageDataResult.kind === "response") {
           // The visitor already has the response user code sent; leave it as is.
