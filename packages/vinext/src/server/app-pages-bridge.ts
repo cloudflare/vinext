@@ -13,6 +13,7 @@ import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
+import { isNextDataJsonResponse } from "./pages-data-route.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -139,6 +140,7 @@ type RenderPagesFallbackOptions = {
 function applyPagesMiddlewareContext(
   response: Response,
   middlewareContext: AppMiddlewareContext,
+  isJsonDataRender: boolean,
 ): Response {
   if (!middlewareContext.headers && middlewareContext.status === null) {
     return response;
@@ -160,7 +162,11 @@ function applyPagesMiddlewareContext(
     }
   }
 
-  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined);
+  // A page data response with a bodyless status (getServerSideProps set it)
+  // keeps its JSON Content-Type, as in the Pages request pipeline and Next.js.
+  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined, {
+    keepOwnBodylessContentType: isJsonDataRender,
+  });
 }
 
 /**
@@ -411,7 +417,13 @@ export async function renderPagesFallback(
       if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
     }
     const response = applyDraftModeCookie(
-      applyPagesMiddlewareContext(pagesRes, middlewareContext),
+      // Judged from the response, since an entry may have no matcher: `/500`
+      // answers a data URL with its HTML document.
+      applyPagesMiddlewareContext(
+        pagesRes,
+        middlewareContext,
+        isDataRequest && isNextDataJsonResponse(pagesRes),
+      ),
       getDraftModeCookieHeader(),
     );
     return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;

@@ -1558,9 +1558,15 @@ export function createPagesPageHandler(
               headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, deploymentId);
             }
           }
+          // Next.js answers a data request on the same res getServerSideProps
+          // wrote, so a status it set there (seeded with the page's own
+          // status) reaches the client, as on the HTML response.
           return finalizePagesPreviewResponse(
             withBrowserPolicy(
-              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, { headers }),
+              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
+                headers,
+                status: gsspRes ? gsspRes.statusCode : undefined,
+              }),
             ),
             preview,
           );
