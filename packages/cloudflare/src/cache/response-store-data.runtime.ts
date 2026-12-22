@@ -15,7 +15,7 @@ import { cacheForRequest } from "vinext/cache";
 import type { CdnAppPageDocument } from "vinext/shims/cdn-cache";
 import type { VinextCacheFunctionInvocation } from "vinext/server/multi-stage";
 
-import { readCacheTimestamp } from "../utils/cache-control-metadata.js";
+import { isUnknownRecord, readCacheTimestamp } from "../utils/cache-control-metadata.js";
 import { encodeCloudflareCacheTag } from "./cdn-adapter.runtime.js";
 import { isStaleTagInvalidation } from "./workers-cache-invalidation.js";
 
@@ -58,6 +58,14 @@ export type ResponseStoreInvocationCapture = {
 const ARRAY_BUFFER_MARKER = "$vinextArrayBuffer";
 const CACHE_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60;
 const DATA_ENTRY_PATH = "__vinext_data";
+const VALID_KINDS: ReadonlySet<string> = new Set<IncrementalCacheValue["kind"]>([
+  "FETCH",
+  "APP_PAGE",
+  "PAGES",
+  "APP_ROUTE",
+  "REDIRECT",
+  "IMAGE",
+]);
 const REPLAYABLE_HEADER = "X-Vinext-Response-Store-Replayable";
 /** The Store's internal header for when a response's generation started. */
 const GENERATED_AT_HEADER = "X-Workers-Response-Store-Generated-At";
@@ -352,13 +360,18 @@ function deserialize(value: string): StoredCacheEntry | null {
     return null;
   }
   const cachedValue = Reflect.get(entry, "value");
-  if (
-    cachedValue !== null &&
-    (!cachedValue ||
-      typeof cachedValue !== "object" ||
-      typeof Reflect.get(cachedValue, "kind") !== "string")
-  ) {
-    return null;
+  if (cachedValue !== null) {
+    if (!isUnknownRecord(cachedValue)) return null;
+    const kind = cachedValue.kind;
+    if (typeof kind !== "string" || !VALID_KINDS.has(kind)) return null;
+    // Every FETCH reader (fetch cache, unstable_cache, "use cache") reads
+    // `data.headers` and `data.body` unguarded. `data.url` may be missing:
+    // the fetch cache falls back to the request URL.
+    if (kind === "FETCH") {
+      const data = cachedValue.data;
+      if (!isUnknownRecord(data)) return null;
+      if (!isUnknownRecord(data.headers) || typeof data.body !== "string") return null;
+    }
   }
   return entry as StoredCacheEntry;
 }
