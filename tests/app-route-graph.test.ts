@@ -12,7 +12,11 @@ import {
   type AppRouteGraphRoute,
   type RouteManifest,
 } from "../packages/vinext/src/routing/app-route-graph.js";
-import { matchAppRoute } from "../packages/vinext/src/routing/app-router.js";
+import {
+  appRouteGraph,
+  invalidateAppRouteCache,
+  matchAppRoute,
+} from "../packages/vinext/src/routing/app-router.js";
 import { createRouteMatchingErrors } from "../packages/vinext/src/routing/route-matching-errors.js";
 
 // pathslash picks its platform flavor once at module load: on POSIX the
@@ -903,6 +907,26 @@ describe("App Router route graph builder", () => {
         await buildAppRouteGraph(appDir, createValidFileMatcher(), { strictRouteMatching: false }),
       );
       expect([...loose]).toEqual(expect.arrayContaining([catchAll, specific, kept]));
+    });
+
+    // The plugin serves the strict graph while typegen reads the loose one:
+    // neither may evict the other from the route cache, and both come from
+    // one scan, so the routes both keep are the same objects.
+    it("caches the strict and loose graphs side by side, from one scan", async () => {
+      invalidateAppRouteCache();
+      const strict = await appRouteGraph(appDir);
+      const loose = await appRouteGraph(appDir, undefined, undefined, {
+        strictRouteMatching: false,
+      });
+
+      await expect(appRouteGraph(appDir)).resolves.toBe(strict);
+      await expect(
+        appRouteGraph(appDir, undefined, undefined, { strictRouteMatching: false }),
+      ).resolves.toBe(loose);
+      const page = (graph: typeof strict) =>
+        graph.routes.find((route) => route.pattern === "/valid/special");
+      expect(page(loose)).toBe(page(strict));
+      invalidateAppRouteCache();
     });
 
     it("keeps every matcher with loose route matching", async () => {
