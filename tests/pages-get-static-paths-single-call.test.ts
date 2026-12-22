@@ -14,7 +14,18 @@ afterEach(() => {
   else process.env.VINEXT_GSP_CALL_LOG = previousLog;
 });
 
-describe.each([
+type Case = {
+  name: string;
+  fixture: string;
+  hybrid: boolean;
+  pages: string[];
+  rewritten: string[];
+  paths: string[];
+  /** Exported HTML files (`output: "export"`), each with the page it must hold. */
+  exported?: Record<string, string>;
+};
+
+describe.each<Case>([
   {
     name: "Pages Router",
     fixture: "pages-get-static-paths-single-call",
@@ -68,7 +79,7 @@ describe.each([
       "rewrite-before/a.html": "rewrite-before",
       "rewrite-after/a.html": "rewrite-after",
       "rewrite-to/a.html": "rewrite-to",
-    } as Record<string, string>,
+    },
   })),
 ])(
   "$name: Pages prerender getStaticPaths",
