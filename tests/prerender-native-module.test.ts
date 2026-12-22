@@ -52,10 +52,20 @@ function readProps(html: string): unknown {
   return JSON.parse(match[1].replaceAll("&quot;", '"'));
 }
 
+function readBuildId(html: string): string {
+  const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]*)<\/script>/);
+  if (!match) throw new Error(`no __NEXT_DATA__ in ${html.slice(0, 500)}`);
+  return JSON.parse(match[1]).buildId;
+}
+
+function blogProps(slug: string) {
+  return { params: { slug }, blog: true, contextAware: true, users: expectedUsers };
+}
+
 describe.each([
-  { router: "Pages Router", app: "pages-router" },
-  { router: "App Router", app: "app-router" },
-])("prerender native module ($router, Node)", ({ app }) => {
+  { router: "Pages Router", app: "pages-router", fallbackShell: true },
+  { router: "App Router", app: "app-router", fallbackShell: false },
+])("prerender native module ($router, Node)", ({ app, fallbackShell }) => {
   const root = path.join(FIXTURE_DIR, app);
   const distDir = path.join(root, "dist");
   const prerenderedDir = path.join(distDir, "server", "prerendered-routes");
@@ -100,58 +110,86 @@ describe.each([
     expect(readProps(html)).toEqual({ index: true });
   });
 
-  it("serves the addon's data from standalone output run outside the project", async () => {
-    // Start the standalone server from a directory outside the fixture, so
-    // nothing resolves from the fixture's node_modules.
-    emitStandaloneOutput({ root, outDir: distDir });
-    const standaloneDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-native-addon-"));
-    await fs.cp(path.join(distDir, "standalone"), standaloneDir, { recursive: true });
-    await fs.copyFile(path.join(root, "users.json"), path.join(standaloneDir, "users.json"));
-    const port = await getFreePort();
-    const child = spawn(process.execPath, ["server.js"], {
-      cwd: standaloneDir,
-      env: { ...process.env, PORT: String(port), HOST: "127.0.0.1" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "";
-    child.stdout.on("data", (chunk) => (output += chunk));
-    child.stderr.on("data", (chunk) => (output += chunk));
-    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  it("should prerender /blog/first correctly", async () => {
+    const html = await fs.readFile(path.join(prerenderedDir, "blog", "first.html"), "utf-8");
+    expect(html).toContain('<p id="blog">blog page</p>');
+    expect(readProps(html)).toEqual(blogProps("first"));
+  });
 
-    try {
-      let response: Response | undefined;
-      for (let attempt = 0; attempt < 300 && child.exitCode === null; attempt++) {
+  // Standalone output run from a directory outside the fixture, so nothing
+  // resolves from the fixture's node_modules.
+  describe("standalone server", () => {
+    let standaloneDir = "";
+    let baseUrl = "";
+    let child: ReturnType<typeof spawn> | undefined;
+    let exited: Promise<void> = Promise.resolve();
+    let output = "";
+
+    beforeAll(async () => {
+      emitStandaloneOutput({ root, outDir: distDir });
+      standaloneDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-native-addon-"));
+      await fs.cp(path.join(distDir, "standalone"), standaloneDir, { recursive: true });
+      await fs.copyFile(path.join(root, "users.json"), path.join(standaloneDir, "users.json"));
+      const port = await getFreePort();
+      baseUrl = `http://127.0.0.1:${port}`;
+      const server = spawn(process.execPath, ["server.js"], {
+        cwd: standaloneDir,
+        env: { ...process.env, PORT: String(port), HOST: "127.0.0.1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      child = server;
+      server.stdout.on("data", (chunk) => (output += chunk));
+      server.stderr.on("data", (chunk) => (output += chunk));
+      exited = new Promise<void>((resolve) => server.once("exit", () => resolve()));
+      for (let attempt = 0; attempt < 300 && server.exitCode === null; attempt++) {
         try {
-          response = await fetch(`http://127.0.0.1:${port}/blog/first`);
-          break;
+          await fetch(`${baseUrl}/`);
+          return;
         } catch {
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
       }
-      if (!response) throw new Error(`standalone server did not start:\n${output}`);
+      throw new Error(`standalone server did not start:\n${output}`);
+    }, 60_000);
+
+    afterAll(async () => {
+      child?.kill();
+      await exited;
+      if (standaloneDir) await fs.rm(standaloneDir, { recursive: true, force: true });
+    });
+
+    it("should render /blog/first correctly", async () => {
+      const response = await fetch(`${baseUrl}/blog/first`);
       const html = await response.text();
       expect(response.status, output).toBe(200);
-      expect(readProps(html)).toEqual({
-        params: { slug: "first" },
-        blog: true,
-        contextAware: true,
-        users: expectedUsers,
-      });
-    } finally {
-      child.kill();
-      await exited;
-      await fs.rm(standaloneDir, { recursive: true, force: true });
-    }
-  }, 60_000);
+      expect(html).toContain('<p id="blog">blog page</p>');
+      expect(readProps(html)).toEqual(blogProps("first"));
+    });
 
-  it.each(["first", "second"])("should render /blog/%s correctly", async (slug) => {
-    const html = await fs.readFile(path.join(prerenderedDir, "blog", `${slug}.html`), "utf-8");
-    expect(html).toContain('<p id="blog">blog page</p>');
-    expect(readProps(html)).toEqual({
-      params: { slug },
-      blog: true,
-      contextAware: true,
-      users: expectedUsers,
+    // /blog/second isn't prerendered, so the addon runs in the server on
+    // request.
+    it("should render /blog/second correctly", async () => {
+      const response = await fetch(`${baseUrl}/blog/second`);
+      const html = await response.text();
+      expect(response.status, output).toBe(200);
+      if (!fallbackShell) {
+        expect(html).toContain('<p id="blog">blog page</p>');
+        expect(readProps(html)).toEqual(blogProps("second"));
+        return;
+      }
+      // `fallback: true`: the document is the loading shell, and the browser
+      // then fetches the page's props, which runs getStaticProps.
+      expect(html).toContain("Loading...");
+      const buildId = readBuildId(html);
+      const data = await fetch(`${baseUrl}/_next/data/${buildId}/blog/second.json`);
+      expect(data.status, output).toBe(200);
+      expect(await data.json()).toEqual({ pageProps: blogProps("second") });
+      // Once generated, the page itself is served with the props.
+      const generated = await fetch(`${baseUrl}/blog/second`);
+      const generatedHtml = await generated.text();
+      expect(generated.status, output).toBe(200);
+      expect(generatedHtml).toContain('<p id="blog">blog page</p>');
+      expect(readProps(generatedHtml)).toEqual(blogProps("second"));
     });
   });
 });

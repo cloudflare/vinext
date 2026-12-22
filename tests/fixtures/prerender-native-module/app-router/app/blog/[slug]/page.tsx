@@ -4,10 +4,10 @@ import path from "node:path";
 import { open } from "native-addon-wrapper";
 import nativeAddon from "native-addon";
 
-export const dynamicParams = false;
-
+// As upstream's `getStaticPaths`: only /blog/first is prerendered, and
+// /blog/second renders on request (`dynamicParams` defaults to true).
 export function generateStaticParams() {
-  return [{ slug: "first" }, { slug: "second" }];
+  return [{ slug: "first" }];
 }
 
 export default async function Page({ params }: { params: Promise<{ slug: string }> }) {
