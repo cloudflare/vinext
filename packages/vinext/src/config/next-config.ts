@@ -10,7 +10,7 @@ import { createRequire, Module } from "node:module";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import type { ESTree, InlineConfig, PluginOption } from "vite";
+import type { PluginOption } from "vite";
 import commonjs from "vite-plugin-commonjs";
 import { PHASE_DEVELOPMENT_SERVER } from "vinext/shims/constants";
 import { DEFAULT_PAGE_EXTENSIONS, normalizePageExtensions } from "../routing/file-matcher.js";
@@ -24,12 +24,6 @@ import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 import type { RelayLanguage, ResolvedRelayConfig } from "../plugins/relay.js";
-import { findAstBindingScope, walkAstScopes } from "../plugins/ast-scope.js";
-import {
-  parseProgram,
-  scriptParserLanguage,
-  type ScriptParserLanguage,
-} from "../plugins/ast-utils.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
 type ResolveFilename = (
@@ -1021,8 +1015,8 @@ async function resolveConfigValue(
 }
 
 /**
- * Named export attached by `cjsGlobalsInjectorPlugin` when the source reads
- * `module` or `exports` as free variables. Holds the wrapper
+ * Named export attached by `cjsGlobalsInjectorPlugin` when the source
+ * statically looks like it assigns to `module.exports`. Holds the wrapper
  * `module` object so {@link unwrapConfig} can read back the user's CJS-style
  * export. Pure-ESM configs skip the wrapper entirely and rely on the ESM
  * `default` export instead.
@@ -1033,8 +1027,9 @@ const VINEXT_CJS_EXPORTS_KEY = "__vinext_cjs_exports";
  * Companion named export pointing at the initial empty `{}` that the wrapper
  * is constructed with. Lets {@link unwrapConfig} distinguish "user reassigned
  * or mutated module.exports" from "module.exports is still the untouched
- * empty wrapper" — the latter happens when the config only reads `module`
- * or `exports` (and should still fall through to the ESM `default` export).
+ * empty wrapper" — the latter happens when {@link reassignsModuleExports}
+ * matches inside a string or comment (a harmless false positive that should
+ * still fall through to the ESM `default` export).
  */
 const VINEXT_CJS_INITIAL_KEY = "__vinext_cjs_initial_exports";
 
@@ -1047,9 +1042,8 @@ const VINEXT_CJS_INITIAL_KEY = "__vinext_cjs_initial_exports";
  * assignments override any ESM-style exports.
  *
  * The presence of the `__vinext_cjs_exports` named export is the static
- * signal (set by `cjsGlobalsInjectorPlugin` when {@link readCjsGlobals}
- * found a read of `module` or `exports`) that this file might use CJS-style
- * exports. We then disambiguate
+ * signal (set by `cjsGlobalsInjectorPlugin` when `reassignsModuleExports`
+ * matched) that this file might use CJS-style exports. We then disambiguate
  * "user actually touched module.exports" from "static heuristic was a false
  * positive" by comparing identity against the initial empty wrapper: if
  * `module.exports` is still the original `{}`, fall back to ESM `default`.
@@ -1107,70 +1101,27 @@ export function referencesCjsGlobals(source: string): boolean {
   return /\b(?:__filename|__dirname|require|module|exports)\b/.test(source);
 }
 
-/** The CommonJS globals {@link cjsGlobalsInjectorPlugin} can provide. */
-const CJS_GLOBAL_NAMES = new Set(["__filename", "__dirname", "require", "module", "exports"]);
-
 /**
- * Which CommonJS globals (`__filename`, `__dirname`, `require`, `module`,
- * `exports`) the source reads as free variables: an identifier that no scope
- * of the source binds, so it would be the CommonJS module scope's under
- * Node's `Module._compile`. Property names, object keys, import and export
- * names and labels aren't reads; neither is a name in a comment or a string,
- * nor one the source binds itself, at its top level or in a nested scope.
- * A direct `eval(…)` call reads every global the source doesn't bind there.
- * `null` when the source doesn't parse: the runner reports its syntax error.
+ * Static heuristic: returns true when the source appears to assign to
+ * `module.exports` — either via `module.exports = …`, `module.exports.foo = …`,
+ * or `module.exports[…] = …`. Used to decide whether the injector plugin
+ * needs to wire up the wrapper `module` object so {@link unwrapConfig} can
+ * read back the user's CJS-style export.
+ *
+ * Pure-ESM configs skip the wrapper entirely, which means a faster transform
+ * (no extra `export const` line) and a simpler unwrap path (no need to
+ * disambiguate "initial empty object" from "user reassigned to {}").
+ *
+ * Like {@link referencesCjsGlobals}, false positives are harmless: at worst
+ * we emit an unused `__vinext_cjs_exports` named export, and `unwrapConfig`
+ * still prefers it (it points at an empty object, which then gets treated
+ * as the config — equivalent to today's sentinel logic for pure-ESM files
+ * that happen to mention `module.exports` only in a string).
  */
-export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<string> | null {
-  let program: ESTree.Program;
-  try {
-    program = parseProgram(source, { lang, sourceType: "module" });
-  } catch {
-    return null;
-  }
-  const notReads = new Set<ESTree.Node>();
-  const reads = new Set<string>();
-  walkAstScopes(program, (node, scope) => {
-    if (node.type === "MemberExpression" && !node.computed) {
-      notReads.add(node.property);
-    } else if (
-      (node.type === "Property" && !node.computed && !node.shorthand) ||
-      ((node.type === "MethodDefinition" || node.type === "PropertyDefinition") && !node.computed)
-    ) {
-      notReads.add(node.key);
-    } else if (node.type === "ImportSpecifier") {
-      notReads.add(node.imported);
-    } else if (node.type === "ExportSpecifier") {
-      notReads.add(node.exported);
-    } else if (
-      node.type === "LabeledStatement" ||
-      node.type === "BreakStatement" ||
-      node.type === "ContinueStatement"
-    ) {
-      if (node.label) notReads.add(node.label);
-    } else if (node.type === "TSExportAssignment") {
-      // TypeScript compiles `export = value` to `module.exports = value`.
-      if (!findAstBindingScope(scope, "module")) reads.add("module");
-    } else if (
-      node.type === "CallExpression" &&
-      node.callee.type === "Identifier" &&
-      node.callee.name === "eval"
-    ) {
-      // A direct eval sees the scope it's called in, so its code may read
-      // any global no scope of the source binds there. A module can't bind
-      // `eval` itself.
-      for (const name of CJS_GLOBAL_NAMES) {
-        if (!findAstBindingScope(scope, name)) reads.add(name);
-      }
-    } else if (
-      node.type === "Identifier" &&
-      CJS_GLOBAL_NAMES.has(node.name) &&
-      !notReads.has(node) &&
-      !findAstBindingScope(scope, node.name)
-    ) {
-      reads.add(node.name);
-    }
-  });
-  return reads;
+export function reassignsModuleExports(source: string): boolean {
+  // Match `module.exports` followed by `=` (not `==` / `===`), `.identifier =`,
+  // or `[...] =`. Whitespace allowed around the dot.
+  return /\bmodule\s*\.\s*exports\b\s*(?:=(?!=)|\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source);
 }
 
 /**
@@ -1221,43 +1172,37 @@ function cjsGlobalsInjectorPlugin(configPath: string): {
       // pay no cost from this plugin.
       if (!referencesCjsGlobals(code)) return null;
 
-      // Provide only the globals the source reads as free variables: a
-      // config's own binding of a global's name, at any level, keeps it.
-      const reads = readCjsGlobals(code, scriptParserLanguage(normalizedTarget) ?? "ts");
-      if (!reads || reads.size === 0) return null;
-
       const dirname = path.dirname(normalizedTarget);
       // JSON.stringify produces safe JS string literals for paths.
       const filenameLiteral = JSON.stringify(normalizedTarget);
       const dirnameLiteral = JSON.stringify(dirname);
       const requireBaseLiteral = JSON.stringify(path.join(dirname, "package.json"));
+      const hasOwnDirname = /\b(?:const|let|var)\s+__dirname\b/.test(code);
+      const hasOwnFilename = /\b(?:const|let|var)\s+__filename\b/.test(code);
+      const hasOwnRequire = /\b(?:const|let|var)\s+require\b/.test(code);
 
-      // Wire up the wrapper `module` object — and the named exports read back
-      // by the runner — whenever the source reads `module` or `exports`, so
-      // every CommonJS export form (`module.exports = …`, `exports.x = …`,
-      // `Object.assign(exports, …)`, `Object.defineProperty(module.exports,
-      // …)`) lands on it. A config that only reads them falls through to its
-      // ESM exports, since the wrapper stays untouched. The exported binding
-      // is the wrapper itself, so it needs no local helper name of its own.
-      const moduleLines =
-        reads.has("module") || reads.has("exports")
-          ? `const __vinextInitialExports = {};\n` +
-            `export const ${VINEXT_CJS_EXPORTS_KEY} = { exports: __vinextInitialExports };\n` +
-            (reads.has("module") ? `const module = ${VINEXT_CJS_EXPORTS_KEY};\n` : "") +
-            // Writable, as in CommonJS: `exports = module.exports = …`.
-            (reads.has("exports") ? `let exports = __vinextInitialExports;\n` : "") +
-            `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
-          : "";
+      // Only wire up the wrapper `module` object — and the corresponding
+      // named export read by unwrapConfig — when the source statically looks
+      // like it assigns to module.exports. Pure-ESM configs avoid the extra
+      // export and the unwrap-by-wrapper code path.
+      const needsModuleWrapper = reassignsModuleExports(code);
+      const moduleLines = needsModuleWrapper
+        ? `const __vinextInitialExports = {};\n` +
+          `const module = { exports: __vinextInitialExports };\n` +
+          `const exports = module.exports;\n` +
+          `export const ${VINEXT_CJS_EXPORTS_KEY} = module;\n` +
+          `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
+        : "";
 
       // Preamble runs after ESM imports are hoisted; the const bindings shadow
       // any global lookups the source would otherwise perform.
       const preamble =
-        (reads.has("require")
-          ? `import { createRequire as __vinextCreateRequire } from "node:module";\n` +
-            `const require = __vinextCreateRequire(${requireBaseLiteral});\n`
-          : "") +
-        (reads.has("__filename") ? `const __filename = ${filenameLiteral};\n` : "") +
-        (reads.has("__dirname") ? `const __dirname = ${dirnameLiteral};\n` : "") +
+        (hasOwnRequire
+          ? ""
+          : `import { createRequire as __vinextCreateRequire } from "node:module";\n`) +
+        (hasOwnFilename ? "" : `const __filename = ${filenameLiteral};\n`) +
+        (hasOwnDirname ? "" : `const __dirname = ${dirnameLiteral};\n`) +
+        (hasOwnRequire ? "" : `const require = __vinextCreateRequire(${requireBaseLiteral});\n`) +
         moduleLines;
 
       return {
@@ -1426,181 +1371,6 @@ async function loadConfigViaRequire(
 }
 
 /**
- * Import a config file through Vite's module runner and return its value: its
- * `module.exports` when the file assigns one, else its default export, else
- * its namespace. A function value is called with `callArgs` (JavaScript source
- * of the arguments) inside the runner, which stays alive while an async config
- * performs deferred imports.
- *
- * The runner transpiles TypeScript, resolves extensionless local imports, and
- * converts CommonJS dependencies. With `injectCjsGlobals`, the config file
- * itself gets `require`, `module`, `exports`, `__filename` and `__dirname`, as
- * Next.js's `Module._compile` pipeline gives TypeScript configs.
- */
-export async function importConfigValueThroughRunner(
-  configPath: string,
-  options: {
-    root: string;
-    virtualId: string;
-    callArgs: string;
-    alias?: Record<string, string>;
-    tsconfigPaths?: boolean;
-    injectCjsGlobals: boolean;
-    /**
-     * Return a replaced `module.exports`, or a present `default` export, even
-     * when it is `null` or `undefined`. Otherwise a nullish one falls back to
-     * the module namespace, as Next.js's `interopDefault` does.
-     */
-    keepNullishValue?: boolean;
-    /**
-     * Keep the runner open after the import, for modules imported later, and
-     * hand over the function that closes it.
-     */
-    onRunnerKeptOpen?: (close: () => Promise<void>) => void;
-  },
-): Promise<unknown> {
-  // Symlink-resolved config path, used by the `commonjs()` filter below to
-  // exclude the config file itself. macOS uses /private/var symlinks, so
-  // string-compare without realpath would falsely include the config.
-  const normalizedConfigPath = safeRealpath(path.resolve(configPath));
-  const virtualConfigId = options.virtualId;
-  const resolvedVirtualConfigId = `\0${virtualConfigId}`;
-  const configPathLiteral = JSON.stringify(configPath);
-  const inlineConfig: InlineConfig = {
-    root: options.root,
-    logLevel: "error",
-    clearScreen: false,
-    // The runner compiles no CSS. An inline PostCSS config stops Vite from
-    // searching `root` for one and loading it, which would run a PostCSS
-    // config this helper is loading a second time.
-    css: { postcss: {} },
-    // Vite transpiles `.ts` and `.mts` by default; `.cts` configs and their
-    // `.cts` imports are TypeScript too.
-    oxc: { include: /\.(?:[cm]?ts|[jt]sx)$/ },
-    resolve: {
-      alias: options.alias,
-      // On Vite 8, use native tsconfig resolution (oxc-resolver
-      // `tsconfig: 'auto'`), which mirrors Next.js's SWC `paths` + `baseUrl`
-      // handling: it follows `extends` and resolves baseUrl-local bare imports
-      // via per-importer tsconfig discovery. Installed packages stay
-      // externalized, so a baseUrl-local file does not shadow a package of the
-      // same name.
-      ...(options.tsconfigPaths ? { tsconfigPaths: true } : {}),
-      // Include `.cjs` and `.cts` so `vite-plugin-commonjs` recognises
-      // those extensions (the plugin keys off `config.resolve.extensions`,
-      // which on Vite defaults to `[.mjs, .js, .mts, .ts, .jsx, .tsx,
-      // .json]` — no CJS extensions). This also lets the runner's resolver
-      // find `./foo` style imports that resolve to a `.cjs`/`.cts` sibling.
-      extensions: [".mjs", ".js", ".cjs", ".mts", ".ts", ".cts", ".jsx", ".tsx", ".json"],
-    },
-    // Only inject CJS globals for TypeScript config flavours. Next.js
-    // applies its `Module._compile` / SWC pipeline (which exposes the
-    // CJS globals) exclusively to `.ts`/`.mts`/`.cts`; legacy `.js`/`.cjs`
-    // configs are loaded through Node and already have `require`/`module`,
-    // and `.mjs` configs are explicitly ESM-only.
-    //
-    // Pair that with `vite-plugin-commonjs` (the same plugin used for
-    // application code in index.ts) so sibling imports like `.cjs`/`.cts`,
-    // or `.js`/`.ts` files that assign to `module.exports`, are converted
-    // to ESM before Vite's runner evaluates them. The default `filter`
-    // skips `node_modules`; we opt back in so bare-import packages
-    // imported by the config (e.g. CJS plugin wrappers) keep working —
-    // this mirrors how Next.js's SWC pipeline handles those imports too.
-    //
-    // The config file itself is excluded from `commonjs()`: when it needs
-    // CJS globals it goes through `cjsGlobalsInjectorPlugin`, which sets
-    // up a specific `__vinext_cjs_exports` wiring that `unwrapConfig` reads
-    // back. Letting both plugins inject `module = { exports: {} }` for the
-    // same source produces an `Identifier 'module' has already been
-    // declared` syntax error.
-    plugins: [
-      {
-        name: "vinext:resolve-config-value",
-        resolveId(id: string) {
-          if (id === virtualConfigId) return resolvedVirtualConfigId;
-        },
-        load(id: string) {
-          if (id !== resolvedVirtualConfigId) return;
-          return (
-            `import * as configModule from ${configPathLiteral};\n` +
-            `const cjsModule = configModule[${JSON.stringify(VINEXT_CJS_EXPORTS_KEY)}];\n` +
-            `const cjsInitial = configModule[${JSON.stringify(VINEXT_CJS_INITIAL_KEY)}];\n` +
-            (options.keepNullishValue
-              ? // The config's CommonJS export when it replaced module.exports
-                // or added a property to it, else its default export: either
-                // one even when it is nullish. Like Turbopack's default import
-                // of a CommonJS module, an export marked `__esModule` gives its
-                // `default`.
-                `const cjsTouched = cjsModule != null && (cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0);\n` +
-                `const cjsExports = cjsTouched ? cjsModule.exports : undefined;\n` +
-                `const cjsDefault = (typeof cjsExports === "object" || typeof cjsExports === "function") && cjsExports !== null && cjsExports.__esModule && "default" in cjsExports;\n` +
-                `const value = cjsTouched ? (cjsDefault ? cjsExports.default : cjsExports) : "default" in configModule ? configModule.default : configModule;\n`
-              : // Next.js loads the config through interopDefault
-                // (`mod.default || mod`).
-                `const cjsExports = cjsModule && cjsModule.exports;\n` +
-                `const cjsValue = cjsExports != null && (cjsExports !== cjsInitial || Reflect.ownKeys(cjsExports).length > 0) ? cjsExports : undefined;\n` +
-                `const value = cjsValue != null ? cjsValue.default || cjsValue : configModule.default ?? configModule;\n`) +
-            `export default typeof value === "function" ? await value(${options.callArgs}) : value;\n`
-          );
-        },
-      },
-      ...(options.injectCjsGlobals ? [cjsGlobalsInjectorPlugin(configPath)] : []),
-      commonjs({
-        filter: (id: string) => {
-          const idPath = id.startsWith("file://") ? fileURLToPath(id) : id.split("?")[0];
-          const resolvedId = safeRealpath(path.resolve(idPath));
-          if (resolvedId === normalizedConfigPath) return false;
-          // Returning `true` forces the transform to run even for ids
-          // inside `node_modules` (default behaviour skips them);
-          // `undefined` falls through to the plugin's default for
-          // user code.
-          return id.includes("node_modules") ? true : undefined;
-        },
-      }),
-    ],
-  };
-  if (!options.onRunnerKeptOpen) {
-    const { runnerImport } = await import("vite");
-    const { module: mod } = await runnerImport<{ default: unknown }>(virtualConfigId, inlineConfig);
-    return mod.default;
-  }
-  // `runnerImport` closes its runner once the import settles. This is its
-  // environment, left open: functions the config returns may import modules
-  // through the runner later. Its conditions are `runnerImport`'s, which adds
-  // `module-sync` where Node matches it (where `require()` loads ES modules).
-  const { createRunnableDevEnvironment, mergeConfig, resolveConfig } = await import("vite");
-  const conditions = ["node", ...(process.features.require_module ? ["module-sync"] : [])];
-  const environment = createRunnableDevEnvironment(
-    "inline",
-    await resolveConfig(
-      mergeConfig(inlineConfig, {
-        configFile: false,
-        envDir: false,
-        environments: {
-          inline: {
-            consumer: "server",
-            dev: { moduleRunnerTransform: true },
-            resolve: { external: true, mainFields: [], conditions },
-          },
-        },
-      }),
-      "serve",
-    ),
-    { runnerOptions: { hmr: { logger: false } }, hot: false },
-  );
-  await environment.init();
-  let mod: { default: unknown };
-  try {
-    mod = await environment.runner.import(virtualConfigId);
-  } catch (error) {
-    await environment.close();
-    throw error;
-  }
-  options.onRunnerKeptOpen(() => environment.close());
-  return mod.default;
-}
-
-/**
  * Find and load the next.config file from the project root.
  * Returns null if no config file is found.
  *
@@ -1666,19 +1436,96 @@ async function loadNextConfigWithPackageIdentity(
   // name; it does not shadow an installed package with a baseUrl-local file.
   const useNativeTsconfigPaths = !!tsconfigBaseUrl;
 
+  // Symlink-resolved config path, used by the `commonjs()` filter below to
+  // exclude the config file itself. macOS uses /private/var symlinks, so
+  // string-compare without realpath would falsely include the config.
+  const normalizedConfigPath = safeRealpath(path.resolve(configPath));
+
   try {
     // Resolve and invoke the config inside the temporary Vite runner. This
     // keeps the runner alive while an async config performs deferred imports,
     // while preserving Vite's TS aliases, CJS shims, and fresh evaluation on
     // every load.
-    return (await importConfigValueThroughRunner(configPath, {
+    const { runnerImport } = await import("vite");
+    const virtualConfigId = "virtual:vinext-resolved-next-config";
+    const resolvedVirtualConfigId = `\0${virtualConfigId}`;
+    const configPathLiteral = JSON.stringify(configPath);
+    const phaseLiteral = JSON.stringify(phase);
+    const { module: mod } = await runnerImport<{ default: NextConfig }>(virtualConfigId, {
       root,
-      virtualId: "virtual:vinext-resolved-next-config",
-      callArgs: `${JSON.stringify(phase)}, { defaultConfig: ${JSON.stringify(createFunctionConfigDefaults())} }`,
-      alias: tsconfigResolution.aliases,
-      tsconfigPaths: useNativeTsconfigPaths,
-      injectCjsGlobals: isTypeScriptConfig,
-    })) as NextConfig;
+      logLevel: "error",
+      clearScreen: false,
+      resolve: {
+        alias: tsconfigResolution.aliases,
+        // On Vite 8, use native tsconfig resolution (oxc-resolver
+        // `tsconfig: 'auto'`), which mirrors Next.js's SWC `paths` + `baseUrl`
+        // handling: it follows `extends` and resolves baseUrl-local bare imports
+        // via per-importer tsconfig discovery. Installed packages stay
+        // externalized, so a baseUrl-local file does not shadow a package of the
+        // same name.
+        ...(useNativeTsconfigPaths ? { tsconfigPaths: true } : {}),
+        // Include `.cjs` and `.cts` so `vite-plugin-commonjs` recognises
+        // those extensions (the plugin keys off `config.resolve.extensions`,
+        // which on Vite defaults to `[.mjs, .js, .mts, .ts, .jsx, .tsx,
+        // .json]` — no CJS extensions). This also lets the runner's resolver
+        // find `./foo` style imports that resolve to a `.cjs`/`.cts` sibling.
+        extensions: [".mjs", ".js", ".cjs", ".mts", ".ts", ".cts", ".jsx", ".tsx", ".json"],
+      },
+      // Only inject CJS globals for TypeScript config flavours. Next.js
+      // applies its `Module._compile` / SWC pipeline (which exposes the
+      // CJS globals) exclusively to `.ts`/`.mts`/`.cts`; legacy `.js`/`.cjs`
+      // configs are loaded through Node and already have `require`/`module`,
+      // and `.mjs` configs are explicitly ESM-only.
+      //
+      // Pair that with `vite-plugin-commonjs` (the same plugin used for
+      // application code in index.ts) so sibling imports like `.cjs`/`.cts`,
+      // or `.js`/`.ts` files that assign to `module.exports`, are converted
+      // to ESM before Vite's runner evaluates them. The default `filter`
+      // skips `node_modules`; we opt back in so bare-import packages
+      // imported by next.config.* (e.g. CJS plugin wrappers) keep working —
+      // this mirrors how Next.js's SWC pipeline handles those imports too.
+      //
+      // The config file itself is excluded from `commonjs()`: when it needs
+      // CJS globals it goes through `cjsGlobalsInjectorPlugin`, which sets
+      // up a specific `__vinext_cjs_exports` wiring that `unwrapConfig` reads
+      // back. Letting both plugins inject `module = { exports: {} }` for the
+      // same source produces an `Identifier 'module' has already been
+      // declared` syntax error.
+      plugins: [
+        {
+          name: "vinext:resolve-next-config-value",
+          resolveId(id: string) {
+            if (id === virtualConfigId) return resolvedVirtualConfigId;
+          },
+          load(id: string) {
+            if (id !== resolvedVirtualConfigId) return;
+            return (
+              `import * as configModule from ${configPathLiteral};\n` +
+              `const cjsModule = configModule[${JSON.stringify(VINEXT_CJS_EXPORTS_KEY)}];\n` +
+              `const cjsInitial = configModule[${JSON.stringify(VINEXT_CJS_INITIAL_KEY)}];\n` +
+              `const cjsExports = cjsModule && cjsModule.exports;\n` +
+              `const cjsValue = cjsExports != null && (cjsExports !== cjsInitial || (typeof cjsExports === "object" && Object.keys(cjsExports).length > 0)) ? cjsExports : undefined;\n` +
+              `const value = cjsValue ?? configModule.default ?? configModule;\n` +
+              `export default typeof value === "function" ? await value(${phaseLiteral}, { defaultConfig: ${JSON.stringify(createFunctionConfigDefaults())} }) : value;\n`
+            );
+          },
+        },
+        ...(isTypeScriptConfig ? [cjsGlobalsInjectorPlugin(configPath)] : []),
+        commonjs({
+          filter: (id: string) => {
+            const idPath = id.startsWith("file://") ? fileURLToPath(id) : id.split("?")[0];
+            const resolvedId = safeRealpath(path.resolve(idPath));
+            if (resolvedId === normalizedConfigPath) return false;
+            // Returning `true` forces the transform to run even for ids
+            // inside `node_modules` (default behaviour skips them);
+            // `undefined` falls through to the plugin's default for
+            // user code.
+            return id.includes("node_modules") ? true : undefined;
+          },
+        }),
+      ],
+    });
+    return mod.default as NextConfig;
   } catch (e) {
     // If the error indicates a CJS file loaded in ESM context, retry with
     // createRequire which provides a proper CommonJS environment.

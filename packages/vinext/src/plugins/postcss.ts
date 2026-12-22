@@ -10,7 +10,7 @@ import {
   shouldRetryAsCommonJs,
 } from "../utils/commonjs-loader.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
-import { importConfigValueThroughRunner } from "../config/next-config.js";
+import { importPostcssConfigThroughRunner } from "./postcss-config-runner.js";
 import { isUnknownRecord } from "../utils/record.js";
 
 /**
@@ -524,15 +524,11 @@ async function importPostcssConfigValue(
     return typeof config === "function" ? config({ ...POSTCSS_CONFIG_CONTEXT }) : config;
   }
   if (!configPath.endsWith(".js")) {
-    return importConfigValueThroughRunner(configPath, {
-      root: path.dirname(configPath),
-      virtualId: "virtual:vinext-resolved-postcss-config",
+    return importPostcssConfigThroughRunner(configPath, {
       callArgs: JSON.stringify(POSTCSS_CONFIG_CONTEXT),
       // `.mjs` and `.mts` are ES modules, as in Turbopack: no CommonJS
       // globals.
       injectCjsGlobals: !/\.m[jt]s$/.test(configPath),
-      // A nullish export is the config's value, which then fails validation.
-      keepNullishValue: true,
       onRunnerKeptOpen,
     });
   }

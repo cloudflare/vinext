@@ -12,7 +12,6 @@ import type {
   ResolverFunction,
   SassPreprocessorOptions,
   UserConfig,
-  ViteBuilder,
   ViteDevServer,
 } from "vite";
 import {
@@ -2488,9 +2487,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // so it closes on the last environment's call: another environment may
   // still be running a config's plugins until then. A build environment uses
   // the config from its buildStart, which calls `start`, to its closeBundle,
-  // and the configs are dropped when no environment is building.
-  // createBuilder().buildApp() calls `reset` first, as Vite runs no hook when
-  // an earlier buildApp() call rejected.
+  // and the configs are dropped when no environment is building: Rolldown
+  // runs closeBundle after a failed build too.
   // The post-ordered `vinext:postcss-config` config hook leaves its
   // per-stylesheet config pending until configResolved.
   const closePostcssConfigRunners = new WeakMap<
@@ -2498,16 +2496,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     {
       start: (environment: object) => Promise<void>;
       end: (environment: object) => Promise<void>;
-      reset: () => Promise<void>;
     }
   >();
   let pendingPerFilePostcss: ReturnType<typeof resolvePerFilePostcssConfig>;
-  /** The resolved configs a builder's environments build with. */
-  const builderConfigs = (builder: ViteBuilder): Set<ResolvedConfig> =>
-    new Set([
-      builder.config,
-      ...Object.values(builder.environments).map((environment) => environment.getTopLevelConfig()),
-    ]);
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -6050,7 +6041,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 openEnvironments -= 1;
                 if (openEnvironments === 0) await closeRunners();
               },
-              reset: async () => {},
             });
           } else {
             // Environments may build concurrently, so the configs are dropped
@@ -6067,13 +6057,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               },
               end: async (environment) => {
                 if (building.delete(environment) && building.size === 0) await closeRunners();
-              },
-              reset: async () => {
-                // None of the builder's environments is building when
-                // buildApp() starts: drop what an earlier build that failed
-                // before its closeBundle loaded, so this one reads the files.
-                building.clear();
-                await closeRunners();
               },
             });
           }
@@ -9530,16 +9513,6 @@ export const loadServerActionClient = ${
         await closePostcssConfigRunners
           .get(this.environment.getTopLevelConfig())
           ?.start(this.environment);
-      },
-
-      // Runs before the other buildApp hooks, which may build environments.
-      buildApp: {
-        order: "pre",
-        async handler(builder) {
-          for (const config of builderConfigs(builder)) {
-            await closePostcssConfigRunners.get(config)?.reset();
-          }
-        },
       },
 
       // Vite runs closeBundle for each dev environment on server.close(), and

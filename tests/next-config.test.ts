@@ -9,7 +9,7 @@ import {
   lightningCssFeatureNamesToMask,
   loadNextConfig,
   parseBodySizeLimit,
-  readCjsGlobals,
+  reassignsModuleExports,
   referencesCjsGlobals,
   resolveNextConfig,
   type ResolvedNextConfig,
@@ -779,83 +779,33 @@ describe("referencesCjsGlobals", () => {
   });
 });
 
-describe("readCjsGlobals", () => {
-  const reads = (source: string) => [...(readCjsGlobals(source, "ts") ?? [])].sort();
-
-  it("finds free reads of each CommonJS global", () => {
-    expect(reads(`module.exports = { foo: 1 };`)).toEqual(["module"]);
-    expect(reads(`exports.plugins ??= [];`)).toEqual(["exports"]);
-    expect(reads(`const x = require(path.join(__dirname, __filename));`)).toEqual([
-      "__dirname",
-      "__filename",
-      "require",
-    ]);
+describe("reassignsModuleExports", () => {
+  it("returns true for direct module.exports reassignment", () => {
+    expect(reassignsModuleExports(`module.exports = { foo: 1 };`)).toBe(true);
+    expect(reassignsModuleExports(`module . exports = X;`)).toBe(true);
   });
 
-  it("finds exports mutated without an assignment", () => {
-    expect(reads(`Object.assign(exports, { plugins: [] });`)).toEqual(["exports"]);
-    expect(reads(`Object.defineProperty(module.exports, "plugins", { value: [] });`)).toEqual([
-      "module",
-    ]);
+  it("returns true for property mutation", () => {
+    expect(reassignsModuleExports(`module.exports.foo = 1;`)).toBe(true);
+    expect(reassignsModuleExports(`module.exports["foo"] = 1;`)).toBe(true);
+    expect(reassignsModuleExports(`module.exports[name] = 1;`)).toBe(true);
   });
 
-  it("ignores names in comments and strings", () => {
-    expect(reads(`// const exports = {};\nexports.foo = 1;`)).toEqual(["exports"]);
-    expect(reads(`const doc = "module.exports = legacy"; export default {};`)).toEqual([]);
+  it("returns false for pure-ESM source", () => {
+    expect(reassignsModuleExports(`export default { foo: 1 };`)).toBe(false);
+    expect(reassignsModuleExports(`const x = module;`)).toBe(false);
+    expect(reassignsModuleExports(`import x from "node:module";`)).toBe(false);
   });
 
-  it("ignores property names, keys, import and export names and labels", () => {
-    expect(
-      reads(
-        `other.exports.foo = 1; const o = { module: 1, require() {} };\n` +
-          `import { exports as b } from "./x"; export { b as module };\n` +
-          `exports: for (;;) { break exports; }`,
-      ),
-    ).toEqual([]);
-  });
-
-  it("ignores the source's own bindings, at its top level or nested", () => {
-    expect(reads(`const exports = {}; exports.foo = 1; module.exports = exports;`)).toEqual([
-      "module",
-    ]);
-    expect(reads(`import { exports } from "./x"; exports.foo = 1;`)).toEqual([]);
-    expect(reads(`import * as module from "./x"; module.exports.foo = 1;`)).toEqual([]);
-    expect(reads(`const { exports } = globalThis; exports.foo = 1;`)).toEqual([]);
-    expect(reads(`function f(module) { return module.exports; } exports.f = f;`)).toEqual([
-      "exports",
-    ]);
-  });
-
-  it("counts a TypeScript export assignment as a read of module", () => {
-    expect(reads(`export = { foo: 1 };`)).toEqual(["module"]);
-    expect(reads(`import * as module from "./x"; export = module;`)).toEqual([]);
-  });
-
-  it("counts every global the source doesn't bind as read by a direct eval", () => {
-    expect(reads(`eval("module.exports = {}");`)).toEqual([
-      "__dirname",
-      "__filename",
-      "exports",
-      "module",
-      "require",
-    ]);
-    expect(reads(`const module = { exports: {} }; eval("module.exports = {}");`)).toEqual([
-      "__dirname",
-      "__filename",
-      "exports",
-      "require",
-    ]);
-    // An indirect eval runs in the global scope.
-    expect(reads(`(0, eval)("module.exports = {}"); globalThis.eval("x");`)).toEqual([]);
-  });
-
-  it("returns null for source that doesn't parse", () => {
-    expect(readCjsGlobals(`module.exports = {`, "ts")).toBeNull();
+  it("does not match comparisons or reads", () => {
+    expect(reassignsModuleExports(`if (module.exports === foo) {}`)).toBe(false);
+    expect(reassignsModuleExports(`const x = module.exports;`)).toBe(false);
+    expect(reassignsModuleExports(`const x = module.exports.foo;`)).toBe(false);
   });
 });
 
 describe("loadNextConfig CJS vs ESM unwrap", () => {
-  // Exercises the readCjsGlobals detection end-to-end:
+  // Exercises the static reassignsModuleExports detection end-to-end:
   // pure-ESM configs go through the ESM `default` path, configs that
   // reassign module.exports get unwrapped from the injected wrapper.
   let tmpDir: string;
@@ -895,50 +845,6 @@ describe("loadNextConfig CJS vs ESM unwrap", () => {
     const config = await loadNextConfig(tmpDir);
     expect(config?.env?.SHAPE).toBe("mutated");
     expect(config?.basePath).toBe("/m");
-  });
-
-  it("reads exports filled through Object.assign", async () => {
-    const config = await loadNextConfig(
-      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/object-assign"),
-    );
-    expect(config?.env?.SHAPE).toBe("assigned");
-  });
-
-  it("reads the chained exports = module.exports form", async () => {
-    const config = await loadNextConfig(
-      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/chained-exports"),
-    );
-    expect(config?.env?.SHAPE).toBe("chained");
-  });
-
-  it("unwraps a CommonJS default export, as Next.js's interopDefault does", async () => {
-    const config = await loadNextConfig(
-      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/exports-default"),
-    );
-    expect(config?.env?.SHAPE).toBe("exports-default");
-  });
-
-  it("reads module.exports beside a binding named __vinextModule", async () => {
-    const config = await loadNextConfig(
-      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/helper-name"),
-    );
-    expect(config?.env?.SHAPE).toBe("helper-name");
-  });
-
-  it("reads module.exports assigned in a direct eval", async () => {
-    const config = await loadNextConfig(
-      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/direct-eval"),
-    );
-    expect(config?.env?.SHAPE).toBe("evaluated");
-  });
-
-  it("keeps the module namespace for a null default export", async () => {
-    // Next.js's interopDefault (`mod.default || mod`) keeps the namespace.
-    const config = await loadNextConfig(
-      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/null-default"),
-    );
-    expect(config).not.toBeNull();
-    expect(config).toHaveProperty("default", null);
   });
 
   it("falls back to ESM default when module.exports reference is only a false positive", async () => {
