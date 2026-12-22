@@ -12,7 +12,8 @@ import { mayContainRequireCall } from "./commonjs-syntax.js";
 // Placeholders are `__vn` and three base-36 digits: the length of `require`,
 // so hiding a callee keeps every offset (and the source map
 // vite-plugin-commonjs generates) valid. Each module gets one that occurs
-// nowhere in its code, so restoring touches only the hidden callees. None
+// nowhere in its code, nor in a value the parser cooks from it (see
+// `analyzeRequireCalls`), so restoring touches only the hidden callees. None
 // matches the plugin's `\b(require|module|exports)\b` CommonJS check, and the
 // plugin generates no identifier like them.
 const PLACEHOLDER_PREFIX = "__vn";
@@ -117,18 +118,25 @@ export function functionScopedRequireCallees(code: string, id: string): Callee[]
   return analyzeRequireCalls(code, id).callees;
 }
 
-// The function-scoped callees of `code`, and whether it has a `require()`
-// call whose argument isn't a literal string, anywhere: vite-plugin-commonjs
-// writes the file names it finds for such a call into its output.
+// The function-scoped callees of `code`; whether it has a `require()` call
+// whose argument isn't a literal string, anywhere: vite-plugin-commonjs
+// writes the file names it finds for such a call into its output; and the
+// cooked values the plugin may also write there that could hold a
+// placeholder the code doesn't: a hoisted call's specifier (a string value)
+// and an export's name (an identifier's), each of which escapes can spell.
+// An export name follows `_` in the names the plugin generates for it
+// (`__CJS__export_${name}__`), so each value is kept after a `_`.
 function analyzeRequireCalls(
   code: string,
   id: string,
-): { callees: Callee[]; hasDynamicRequire: boolean } {
-  if (!mayContainRequireCall(code)) return { callees: [], hasDynamicRequire: false };
+): { callees: Callee[]; hasDynamicRequire: boolean; cooked: string[] } {
+  const none = { callees: [], hasDynamicRequire: false, cooked: [] };
+  if (!mayContainRequireCall(code)) return none;
   const program = parse(code, id);
-  if (!program) return { callees: [], hasDynamicRequire: false };
+  if (!program) return none;
 
   const callees: Callee[] = [];
+  const cooked: string[] = [];
   let hasDynamicRequire = false;
   // The lazy scopes entered around the node being visited, innermost last:
   // the walk is pre-order, so a scope ending before a node no longer encloses
@@ -160,8 +168,18 @@ function analyzeRequireCalls(
     }
     const lazy = lazyScopeOf(node);
     if (lazy) enclosingLazyScopes.push(lazy);
+    // Every placeholder holds `vn`, so a value without it can't spell one.
+    const value =
+      node.type === "Identifier"
+        ? node.name
+        : node.type === "Literal"
+          ? node.value
+          : node.type === "TemplateElement"
+            ? node.value.cooked
+            : null;
+    if (typeof value === "string" && value.includes("vn")) cooked.push(`_${value}`);
   });
-  return { callees: callees.sort((a, b) => a.start - b.start), hasDynamicRequire };
+  return { callees: callees.sort((a, b) => a.start - b.start), hasDynamicRequire, cooked };
 }
 
 /**
@@ -187,10 +205,10 @@ export function hideFunctionScopedRequires(
   // generates (see `restore`).
   avoid = "",
 ): { code: string; restore: (transformed: string) => string | null } | null {
-  const placeholder = requirePlaceholder(avoid ? `${code}\n${avoid}` : code);
-  if (!placeholder) return null;
-  const { callees, hasDynamicRequire } = analyzeRequireCalls(code, id);
+  const { callees, hasDynamicRequire, cooked } = analyzeRequireCalls(code, id);
   if (callees.length === 0) return null;
+  const placeholder = requirePlaceholder([code, avoid, ...cooked].join("\n"));
+  if (!placeholder) return null;
 
   let hidden = "";
   let last = 0;

@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
   functionScopedRequireCallees,
@@ -8,6 +10,24 @@ import {
 // A require() inside a function runs only when the function is called, as in
 // Next.js: test/e2e/app-dir/non-root-project-monorepo/apps/web/app/source-maps-rsc/page.tsx
 // (see tests/app-lazy-require.test.ts for the build it keeps working).
+
+const requireFromVinext = createRequire(
+  path.join(import.meta.dirname, "../packages/vinext/package.json"),
+);
+
+/** The real vite-plugin-commonjs transform, with its filter accepting every id. */
+function createCommonJsTransform(): (code: string, id: string) => Promise<{ code: string }> {
+  const commonjs = requireFromVinext("vite-plugin-commonjs").default;
+  const plugin = commonjs({ filter: () => true });
+  plugin.configResolved({
+    root: path.join(import.meta.dirname, "fixtures"),
+    resolve: { alias: [], extensions: [".js"] },
+    optimizeDeps: {},
+    logger: console,
+    createResolver: () => async () => undefined,
+  });
+  return (code, id) => plugin.transform(code, id);
+}
 
 // `require` spelled with a unicode escape.
 const ESCAPED_REQUIRE = `req${"\\"}u0075ire`;
@@ -256,5 +276,37 @@ describe("hideFunctionScopedRequires", () => {
     expect(hidden).not.toBeNull();
     expect(hidden!.code).not.toContain(`require("lazy")`);
     expect(hidden!.restore(hidden!.code)).toBe(code);
+  });
+
+  // vite-plugin-commonjs writes values the parser cooks into its output: a
+  // hoisted call's specifier and an export's name. Escapes can spell the
+  // placeholder there without the source containing it.
+  it("leaves a placeholder spelled with escapes in a hoisted specifier alone", async () => {
+    const id = path.join(import.meta.dirname, "fixtures/module.js");
+    const code = [
+      `const escaped = require("./dynamic/\\x5f\\x5fvn000.js");`,
+      `export function load() { return require("lazy"); }`,
+    ].join("\n");
+    const hidden = hideFunctionScopedRequires(code, id);
+    expect(hidden).not.toBeNull();
+    const transformed = await createCommonJsTransform()(hidden!.code, id);
+    const restored = hidden!.restore(transformed.code)!;
+    expect(restored).toContain(`from "./dynamic/__vn000.js"`);
+    expect(restored).toContain(`return require("lazy");`);
+  });
+
+  it("leaves a placeholder spelled with escapes in an export name alone", async () => {
+    const id = path.join(import.meta.dirname, "fixtures/module.js");
+    const code = [
+      `exports.\\u005f\\u005fvn000 = 1;`,
+      `exports._vn001 = function load() { return require("lazy"); };`,
+    ].join("\n");
+    const hidden = hideFunctionScopedRequires(code, id);
+    expect(hidden).not.toBeNull();
+    const transformed = await createCommonJsTransform()(hidden!.code, id);
+    const restored = hidden!.restore(transformed.code)!;
+    expect(restored).toContain(`__CJS__export___vn000__ as __vn000`);
+    expect(restored).toContain(`__CJS__export__vn001__ as _vn001`);
+    expect(restored).toContain(`return require("lazy");`);
   });
 });
