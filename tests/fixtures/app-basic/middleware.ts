@@ -98,7 +98,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     }
     // The image handler reads the request headers after middleware's
     // overrides. Coverage: tests/app-router-production-server.test.ts
-    if (source === "/pixel/mw-drops-if-none-match") {
+    if (
+      source === "/pixel/mw-drops-if-none-match" ||
+      request.headers.has("x-mw-drop-if-none-match")
+    ) {
       const headers = new Headers(request.headers);
       headers.delete("if-none-match");
       return NextResponse.next({ request: { headers } });
@@ -177,6 +180,12 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   // Coverage: tests/e2e/app-router-prod/middleware-rewrite-prefetch.spec.ts
   if (pathname === "/middleware-rewrite-prefetch-target") {
     return NextResponse.rewrite(new URL("/about", request.url));
+  }
+  // The same for a dynamically rendered route with no loading boundary: its
+  // loading-shell prefetch carries the head of the route it rewrites to.
+  // Coverage: tests/e2e/app-router-prod/metadata-streaming-head-prefetch.spec.ts
+  if (pathname === "/metadata-streaming-rewritten-slow") {
+    return NextResponse.rewrite(new URL("/metadata-streaming-prefetch/slow", request.url));
   }
 
   if (pathname.startsWith("/encoded-parity/middleware/")) {
@@ -819,6 +828,7 @@ export const config = {
     "/middleware-rewrite-status-gssp-redirect",
     "/middleware-rewrite-unprefixed/:path*",
     "/middleware-rewrite-prefetch-target",
+    "/metadata-streaming-rewritten-slow",
     "/middleware-blocked",
     "/internal-header-secret.txt",
     "/static-file-header-collision.txt",

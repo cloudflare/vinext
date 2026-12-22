@@ -25,6 +25,7 @@ const nextConfig = {
     localPatterns: [
       { pathname: "/**", search: "" },
       { pathname: "/heart.png", search: "?v=listed" },
+      { pathname: "/heart.png", search: "?etag=staged" },
       { pathname: "/logo.svg", search: "?.png" },
     ],
   },
@@ -268,6 +269,13 @@ const nextConfig = {
   },
   async headers() {
     return [
+      // Used by Vitest: pages-router.test.ts. The image endpoint encodes a
+      // public file's staged ETag.
+      {
+        source: "/heart.png",
+        has: [{ type: "query", key: "etag", value: "staged" }],
+        headers: [{ key: "ETag", value: '"staged-source-etag"' }],
+      },
       // Used by Vitest: pages-router.test.ts
       {
         source: "/external-headers/:path*",

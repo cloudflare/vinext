@@ -1036,11 +1036,8 @@ async function handleRequestImpl(
       }
       if (isImageSourceBodyStatus(sourceStatus) && sourceAsset !== null) {
         // The pipeline staged middleware and `headers()` values on its response.
-        const { withStagedCacheControl } = await import("./worker-image-optimization.js");
-        return withStagedCacheControl(
-          sourceAsset,
-          sourceResult.response.headers.get("Cache-Control"),
-        );
+        const { withStagedSourceHeaders } = await import("./worker-image-optimization.js");
+        return withStagedSourceHeaders(sourceAsset, sourceResult.response.headers);
       }
       await sourceAsset?.body?.cancel().catch(() => {});
       return null;

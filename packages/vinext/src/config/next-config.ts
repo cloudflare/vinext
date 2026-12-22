@@ -684,6 +684,14 @@ export type ResolvedNextConfig = {
   transpilePackages: string[];
   /** Packages treated as application code by Turbopack's foreign-code condition. */
   turbopackTranspilePackages: string[];
+  /**
+   * Whether webpack lets a module outside the project root import global CSS
+   * that also lives outside it: `!!transpilePackages || !!experimental.craCompat`,
+   * like `shouldIncludeExternalCSSImports` in Next's webpack CSS rules
+   * (build/webpack/config/blocks/css/index.ts). Any `transpilePackages` value
+   * counts, even an empty array.
+   */
+  includeExternalCssImports: boolean;
   /** Inline app CSS into production HTML (from experimental.inlineCss). */
   inlineCss: boolean;
   /** Whether `experimental.nextScriptWorkers` (Partytown for next/script) is on. */
@@ -2311,6 +2319,7 @@ export async function resolveNextConfig(
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: [...DEFAULT_TRANSPILED_PACKAGES],
+      includeExternalCssImports: false,
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
@@ -2785,6 +2794,7 @@ export async function resolveNextConfig(
     optimizePackageImports,
     transpilePackages,
     turbopackTranspilePackages,
+    includeExternalCssImports: !!experimental?.craCompat || !!config.transpilePackages,
     inlineCss,
     nextScriptWorkers,
     globalNotFound,
