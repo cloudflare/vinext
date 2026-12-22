@@ -197,14 +197,26 @@ export function createEdgeAssetUrlsPlugin(options: {
           // The query and hash name the same file, as with webpack's `url`
           // dependency.
           const request = specifier.replace(/[?#].*$/s, "");
-          if (!request) return null;
+          // A directory request (`.`, `..`, or one ending in `/`) names no
+          // file, so it is never resolved as a module.
+          if (!request || request === "." || request === ".." || request.endsWith("/")) {
+            return null;
+          }
           // Relative to the module first, as the URL resolves; then as a
           // module request (an alias or a package path, `my-pkg/data.json`),
           // as webpack and Vite's client transform resolve it.
           const relative = path.resolve(path.dirname(modulePath), request);
           if (isFile(relative)) return relative;
           if (request.startsWith(".")) return null;
-          const resolved = await this.resolve(request, id, { skipSelf: true });
+          // A request the resolver rejects (a subpath a package's `exports`
+          // map leaves out) names no file either: the URL stays as written.
+          let resolved: Awaited<ReturnType<typeof this.resolve>> = null;
+          try {
+            resolved = await this.resolve(request, id, { skipSelf: true });
+          } catch {
+            // Rejected: fall through to the package-file lookup below, and
+            // leave the URL as written when that finds no file either.
+          }
           if (resolved && !resolved.external) {
             const resolvedPath = stripViteModuleQuery(resolved.id);
             if (path.isAbsolute(resolvedPath) && isFile(resolvedPath)) return resolvedPath;

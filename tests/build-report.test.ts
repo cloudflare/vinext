@@ -139,6 +139,17 @@ describe("extractPagesRuntime", () => {
     expect(extractPagesRuntime("export default function Page() {}")).toBeNull();
   });
 
+  it("reads a `config` with the values Next.js's extractor accepts beyond JSON", () => {
+    expect(
+      extractPagesRuntime('export const config = { runtime: "edge", maxDuration: undefined };'),
+    ).toBe("edge");
+    expect(
+      extractPagesRuntime(
+        'export const config = { runtime: "edge", regions: [/iad/i, , "sfo1"] };',
+      ),
+    ).toBe("edge");
+  });
+
   it("ignores a `config` that isn't fully static, as Next.js does", () => {
     // A spread, shorthand or computed property could set `runtime` too.
     expect(
@@ -149,6 +160,7 @@ describe("extractPagesRuntime", () => {
     expect(
       extractPagesRuntime('const runtime = "nodejs";\nexport const config = { runtime };'),
     ).toBeNull();
+    expect(extractPagesRuntime('export const config = { runtime: "edge", undefined };')).toBeNull();
     expect(
       extractPagesRuntime(
         'const key = "runtime";\nexport const config = { runtime: "edge", [key]: "nodejs" };',

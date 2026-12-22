@@ -32,6 +32,25 @@ const handlers = new Map<string, () => Promise<Response>>([
     },
   ],
   [
+    // Directory requests name no file, so they stay as written, also a
+    // package directory whose `exports` map has no `./` entry.
+    "directory",
+    async () => {
+      const protocols: string[] = [];
+      for (const create of [
+        () => new URL("react/", import.meta.url),
+        () => new URL("../../src/", import.meta.url),
+      ]) {
+        let protocol = "unresolved";
+        try {
+          protocol = create().protocol;
+        } catch {}
+        protocols.push(protocol);
+      }
+      return new Response(protocols.join(" "));
+    },
+  ],
+  [
     // Opted out of bundling by the first argument's leading comments, as
     // Turbopack reads them (each `<name>Ignore: <bool>`, block or line, the
     // last one winning): the URLs stay as written.

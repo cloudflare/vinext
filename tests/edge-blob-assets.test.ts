@@ -74,6 +74,13 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expect(body).toContain(TEXT);
   });
 
+  it("serves assets to an edge API route whose config holds an undefined value", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge-undefined`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain(TEXT);
+  });
+
   it("allows to fetch image assets", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=image-file`);
     const buffer = Buffer.from(await res.arrayBuffer());
@@ -121,6 +128,15 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
       expect(res.status, pathname).toBe(200);
       expectNodeProtocol(await res.text(), pathname);
     }
+  });
+
+  it("leaves directory requests as written", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=directory`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    const protocols = body.split(" ");
+    expect(protocols).toHaveLength(2);
+    for (const [i, protocol] of protocols.entries()) expectNodeProtocol(protocol, `URL ${i}`);
   });
 
   it("keeps the URLs the first argument's leading comments opt out of bundling", async () => {

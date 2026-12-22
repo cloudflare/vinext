@@ -266,7 +266,7 @@ export function extractPagesRuntime(code: string): string | null {
   // (`extractExportedConstValue`): a spread, a computed key or any value it
   // can't evaluate makes it ignore the export, since such a property could set
   // `runtime` too. The last `runtime` property wins, as in the evaluated object.
-  const value = extractStaticJsonValue(config);
+  const value = extractStaticJsonValue(config, { nextConstValue: true });
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const configRuntime = (value as Record<string, unknown>).runtime;
   return typeof configRuntime === "string" ? configRuntime : null;
@@ -339,7 +339,17 @@ function propertyKeyName(key: PropertyKey): string | null {
   return null;
 }
 
-function extractStaticJsonValue(expression: Expression): unknown {
+/**
+ * The static value of `expression`, or UNSUPPORTED_STATIC_VALUE. With
+ * `nextConstValue`, it accepts what Next.js's `extractExportedConstValue`
+ * (build/analysis/extract-const-value.ts) accepts beyond JSON (the identifier
+ * `undefined`, a regular expression literal, an array hole) and rejects a
+ * shorthand property, as Next.js does.
+ */
+function extractStaticJsonValue(
+  expression: Expression,
+  options: { nextConstValue?: boolean } = {},
+): unknown {
   const value = unwrapStaticExpression(expression);
 
   if (value.type === "Literal") {
@@ -349,9 +359,16 @@ function extractStaticJsonValue(expression: Expression): unknown {
       typeof value.value === "boolean" ||
       value.value === null
     ) {
-      return value.value;
+      if (!("regex" in value && value.regex)) return value.value;
+    }
+    if (options.nextConstValue && "regex" in value && value.regex) {
+      return `/${value.regex.pattern}/${value.regex.flags}`;
     }
     return UNSUPPORTED_STATIC_VALUE;
+  }
+
+  if (options.nextConstValue && value.type === "Identifier" && value.name === "undefined") {
+    return undefined;
   }
 
   if (value.type === "TemplateLiteral" && value.expressions.length === 0) {
@@ -361,8 +378,12 @@ function extractStaticJsonValue(expression: Expression): unknown {
   if (value.type === "ArrayExpression") {
     const items: unknown[] = [];
     for (const element of value.elements) {
+      if (!element && options.nextConstValue) {
+        items.push(undefined);
+        continue;
+      }
       if (!element || element.type === "SpreadElement") return UNSUPPORTED_STATIC_VALUE;
-      const item = extractStaticJsonValue(element);
+      const item = extractStaticJsonValue(element, options);
       if (item === UNSUPPORTED_STATIC_VALUE) return UNSUPPORTED_STATIC_VALUE;
       items.push(item);
     }
@@ -373,9 +394,10 @@ function extractStaticJsonValue(expression: Expression): unknown {
     const object: Record<string, unknown> = {};
     for (const property of value.properties) {
       if (property.type !== "Property" || property.computed) return UNSUPPORTED_STATIC_VALUE;
+      if (options.nextConstValue && property.shorthand) return UNSUPPORTED_STATIC_VALUE;
       const key = propertyKeyName(property.key);
       if (!key) return UNSUPPORTED_STATIC_VALUE;
-      const propertyValue = extractStaticJsonValue(property.value);
+      const propertyValue = extractStaticJsonValue(property.value, options);
       if (propertyValue === UNSUPPORTED_STATIC_VALUE) return UNSUPPORTED_STATIC_VALUE;
       object[key] = propertyValue;
     }
