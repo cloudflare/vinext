@@ -733,14 +733,18 @@ describe("createPagesPageHandler — prerender render errors", () => {
     vi.unstubAllEnvs();
   });
 
-  it("marks the plain 500 for a page without a default export", async () => {
-    vi.stubEnv("VINEXT_PRERENDER", "1");
-    const routes = [makeRoute("/500", {})]; // no `default`
-    const handler = createPagesPageHandler(makeOpts({ pageRoutes: routes }));
-    const res = await handler(makeRequest("/500"), "/500", null, null, null);
-    expect(res.status).toBe(500);
-    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
-  });
+  it.each(["/500", "/missing-default"])(
+    "marks the plain 500 for %s without a default export as a page render error",
+    async (pattern) => {
+      // Next.js throws for it (render.tsx), so `next build` fails.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const routes = [makeRoute(pattern, {})]; // no `default`
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: routes }));
+      const res = await handler(makeRequest(pattern), pattern, null, null, null);
+      expect(res.status).toBe(500);
+      expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+    },
+  );
 
   it("marks the plain 500 for a rejected getStaticProps redirect", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");

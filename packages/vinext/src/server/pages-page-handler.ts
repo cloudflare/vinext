@@ -1050,7 +1050,12 @@ export function createPagesPageHandler(
 
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
-          return renderErrorResponse("Page has no default export");
+          // Next.js throws here (render.tsx: "The default export is not a
+          // React Component in page"), which fails `next build`.
+          return markPagesPrerenderPageError(
+            renderErrorResponse("Page has no default export"),
+            VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+          );
         }
 
         // Next.js answers 405 only for a getStaticProps page (base-server.ts
