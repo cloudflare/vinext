@@ -3354,6 +3354,38 @@ describe("fetch cache shim", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    it("validates a middleware fetch on a draft-mode request", async () => {
+      // Next.js's middleware work store has no isDraftMode
+      // (packages/next/src/server/web/adapter.ts), so the draft-mode fallback
+      // to the original fetch that skips a page's validation doesn't apply.
+      const { executeMiddleware } =
+        await import("../packages/vinext/src/server/middleware-runtime.js");
+      let error: unknown;
+      await runWithRequestContext(createRequestContext(), async () => {
+        setHeadersContext({ cookies: new Map(), draftModeEnabled: true, headers: new Headers() });
+        await executeMiddleware({
+          hasAppRouter: true,
+          isProxy: false,
+          module: {
+            async default() {
+              try {
+                await fetch("https://api.example.com/draft-middleware", {
+                  next: { revalidate: "1" as unknown as number },
+                });
+              } catch (caught) {
+                error = caught;
+              }
+            },
+          },
+          request: new Request("http://localhost:3000/"),
+        });
+      });
+      expect((error as Error | undefined)?.message).toBe(
+        'Invalid revalidate value "1" on "/", must be a non-negative number or false',
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
     it("doesn't validate a middleware fetch in a Pages-only app", async () => {
       // Only App Router modules patch fetch in Next.js (`ComponentMod.patchFetch()`
       // in packages/next/src/server/next-server.ts), so a Pages-only app's

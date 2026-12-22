@@ -1535,28 +1535,33 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // (deduped) original fetch in server/lib/patch-fetch.ts, which passes
     // `init` through unchanged.
     const state = _getState();
-    if (state.isDraftMode || isDraftModeEnabled()) {
-      recordDynamicFetchObservation(input);
-      return dedupeFetch(input, init);
-    }
-
+    const isDraftMode = state.isDraftMode || isDraftModeEnabled();
     const nextOpts = (init as ExtendedRequestInit | undefined)?.next as
       | NextFetchOptions
       | undefined;
-    throwIfInvalidFetchRevalidate(
-      input,
-      init,
-      // Next.js's `getNextField('revalidate')`: the call's value, else one an
-      // augmented Request input carries. With an `init`, Next.js first merges
-      // it into `new Request(input, overrides)`, which drops the input's own
-      // `next`, so the Request's value only counts for a call without one.
-      nextOpts?.revalidate !== undefined
-        ? nextOpts.revalidate
-        : !init && input instanceof Request
-          ? (input as Request & { next?: NextFetchOptions }).next?.revalidate
-          : undefined,
-      state,
-    );
+    // Next.js's middleware work store has no `isDraftMode`
+    // (server/web/adapter.ts), so a middleware fetch is validated on a
+    // draft-mode request too, where a page's isn't.
+    if (!isDraftMode || isInsideMiddlewareWorkStoreScope()) {
+      throwIfInvalidFetchRevalidate(
+        input,
+        init,
+        // Next.js's `getNextField('revalidate')`: the call's value, else one an
+        // augmented Request input carries. With an `init`, Next.js first merges
+        // it into `new Request(input, overrides)`, which drops the input's own
+        // `next`, so the Request's value only counts for a call without one.
+        nextOpts?.revalidate !== undefined
+          ? nextOpts.revalidate
+          : !init && input instanceof Request
+            ? (input as Request & { next?: NextFetchOptions }).next?.revalidate
+            : undefined,
+        state,
+      );
+    }
+    if (isDraftMode) {
+      recordDynamicFetchObservation(input);
+      return dedupeFetch(input, init);
+    }
     const hasWorkContext =
       isInsideUnifiedScope() || _als.getStore() !== undefined || _fallbackState.isFetchDedupeActive;
     const fetchIdx = hasWorkContext ? (state.nextFetchId ?? 1) + 1 : undefined;
