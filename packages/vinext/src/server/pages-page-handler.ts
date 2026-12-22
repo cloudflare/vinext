@@ -71,10 +71,7 @@ import {
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
-import {
-  matchPrerenderRouteParamsPayload,
-  readTrustedPrerenderRouteParams,
-} from "./prerender-route-params.js";
+import { readTrustedPrerenderRouteParams } from "./prerender-route-params.js";
 import {
   isrGet,
   isrSet,
@@ -1279,9 +1276,12 @@ export function createPagesPageHandler(
           return { pageProps, renderProps };
         };
 
-        // The build names the page and params of each getStaticPaths path it
-        // renders. The entry that verified its secret re-attached them, or a
-        // Worker's response stage carries them on its execution context.
+        // The build names the page of each getStaticPaths path it renders. The
+        // entry that verified its secret re-attached it, or a Worker's response
+        // stage carries it on its execution context. The params are this
+        // request's own: the build renders the listed URL, and a render a
+        // config rewrite moves is discarded (non-export) or never rewritten
+        // (`output: "export"`), and middleware doesn't run for it.
         const listedPath = route.isDynamic
           ? (readTrustedPrerenderRouteParams(request) ??
             getRequestExecutionContext()?.prerenderRouteParams ??
@@ -1298,8 +1298,7 @@ export function createPagesPageHandler(
             (options?.reportNoFallback === true &&
               listedPath !== null &&
               listedPath.routePattern !== route.pattern),
-          prerendersListedPath:
-            matchPrerenderRouteParamsPayload(listedPath, route.pattern, params)?.kind === "exact",
+          prerendersListedPath: listedPath?.routePattern === route.pattern,
           err: err instanceof Error ? err : undefined,
           applyRequestContexts: applySSRContext,
           basePath: vinextConfig.basePath,

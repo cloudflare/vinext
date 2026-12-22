@@ -78,10 +78,10 @@ export function isTrustedPrerenderState(value: unknown): value is TrustedPrerend
   );
 }
 
-// A payload with no params is kept: the Pages prerender names a dynamic page's
-// listed optional catch-all root (`/docs` for `/docs/[[...slug]]`) with empty
-// params. The App prerender's `encodePrerenderRouteParams` returns `null`
-// instead, so App renders never receive one.
+// A payload with no params is kept: the Pages prerender names only the dynamic
+// page of a listed path, whose params come from the URL. The App prerender's
+// `encodePrerenderRouteParams` returns `null` instead, so App renders never
+// receive one.
 export function serializePrerenderRouteParamsHeader(
   payload: PrerenderRouteParamsPayload | null,
 ): string | null {

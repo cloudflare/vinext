@@ -15,6 +15,10 @@ afterEach(() => {
   else process.env.VINEXT_GSP_CALL_LOG = previousLog;
 });
 
+// `long/[...parts]`'s path: about 3 KB of URL, so its render request fits
+// Node's 16 KB header limit unless naming the page repeats every param.
+const LONG_PATH = "/long" + "/a".repeat(1600);
+
 type Case = {
   name: string;
   fixture: string;
@@ -45,11 +49,13 @@ describe.each<Case>([
     // getStaticPaths for it. The path past it is left to runtime, as before.
     // `invalid/[[...slug]]` lists an entry without its `slug` key, which the
     // build doesn't admit, so its render's gate calls getStaticPaths again.
+    // `long/[...parts]` lists a path of 1,600 segments, which must render.
     pages: [
       "chain-slug",
       "chain-rest",
       "invalid",
       "invalid",
+      "long",
       "posts",
       "root-string",
       "root-empty",
@@ -61,6 +67,7 @@ describe.each<Case>([
     unrendered: ["/rewrite-before/a", "/rewrite-after/a", "/chain/rest-listed", "/invalid"],
     paths: [
       "/chain/slug-listed",
+      LONG_PATH,
       "/rewrite-to/a",
       "/posts/a",
       "/posts/b",
@@ -101,9 +108,16 @@ describe.each<Case>([
     name: `${hybrid ? "hybrid App and Pages Router" : "Pages Router"} with output: "export"`,
     fixture: `${hybrid ? "hybrid" : "pages"}-get-static-paths-single-call-export`,
     hybrid,
-    pages: ["rewrite-before", "rewrite-after", "rewrite-to"],
+    // The Pages-only export also has the long catch-all path, which fails the
+    // build when its render is refused.
+    pages: [...(hybrid ? [] : ["long"]), "rewrite-before", "rewrite-after", "rewrite-to"],
     unrendered: [],
-    paths: ["/rewrite-before/a", "/rewrite-after/a", "/rewrite-to/a"],
+    paths: [
+      ...(hybrid ? [] : [LONG_PATH]),
+      "/rewrite-before/a",
+      "/rewrite-after/a",
+      "/rewrite-to/a",
+    ],
     exported: {
       "rewrite-before/a.html": "rewrite-before",
       "rewrite-after/a.html": "rewrite-after",

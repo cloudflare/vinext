@@ -1405,26 +1405,19 @@ export async function prerenderPages({
     const pageResults = await runWithConcurrency(
       pagesToRender,
       concurrency,
-      async ({ route, urlPath, params, revalidate, hasStaticProps, locale, listed }) => {
+      async ({ route, urlPath, revalidate, hasStaticProps, locale, listed }) => {
         let result: PrerenderRouteResult;
         try {
           // A dynamic page's path came from its getStaticPaths, called once
-          // above. Name the page and params so its render admits the path
-          // without calling getStaticPaths again, as Next.js's export worker
-          // renders the listed paths (build/utils.ts `buildPagesStaticPaths`
-          // is its only call).
-          // The route match omits an optional catch-all with no segments, so a
-          // listed root (`/docs` for `/docs/[[...slug]]`) names no slug param.
+          // above. Name the page so its render admits the path without calling
+          // getStaticPaths again, as Next.js's export worker renders the listed
+          // paths (build/utils.ts `buildPagesStaticPaths` is its only call).
+          // Only the page: its params come from this URL, which no rewrite or
+          // middleware moves for a render the build keeps, and repeating them
+          // could push a long catch-all path past the server's header limit.
           const routeParamsHeader =
             route.isDynamic && listed === true
-              ? serializePrerenderRouteParamsHeader({
-                  routePattern: route.pattern,
-                  params: Object.fromEntries(
-                    Object.entries(
-                      encodePrerenderRouteParams(route.pattern, params)?.params ?? {},
-                    ).filter(([, value]) => !Array.isArray(value) || value.length > 0),
-                  ),
-                })
+              ? serializePrerenderRouteParamsHeader({ routePattern: route.pattern, params: {} })
               : null;
           const response = await renderPage(
             urlPath,
