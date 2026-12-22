@@ -27,6 +27,9 @@
  */
 import { isUnknownRecord } from "./record.js";
 
+// `runPostCSS` prefixes the message and overwrites `code` with the CSS, so the
+// message's prefix is where the error code is; the path may contain "ENOENT".
+const POSTCSS_ENOENT_MESSAGE_RE = /^\[postcss\] ENOENT: /;
 // `at async loadImportContent (file:///…/vite/dist/node/chunks/postcss-import.js:388:19)`
 const POSTCSS_IMPORT_READ_FRAME_RE =
   /\n\s*at (?:async )?loadImportContent \([^\n]*[\\/]postcss-import\.js:\d+:\d+\)/;
@@ -53,7 +56,7 @@ export function rewriteUnresolvedCssImportError(error: unknown): boolean {
     syscall !== "open" ||
     typeof path !== "string" ||
     typeof message !== "string" ||
-    !message.includes("ENOENT") ||
+    !POSTCSS_ENOENT_MESSAGE_RE.test(message) ||
     typeof stack !== "string" ||
     !POSTCSS_IMPORT_READ_FRAME_RE.test(stack)
   ) {

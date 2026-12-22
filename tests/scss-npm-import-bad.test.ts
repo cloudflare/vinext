@@ -116,6 +116,27 @@ describe("CSS Import from node_modules", () => {
       expect(overlay?.err.id).toBe(path.join(server.config.root, "styles/aliased.css"));
     }, 60_000);
 
+    // The alias target runs through the file styles/ENOENT.css, so the read
+    // fails with ENOTDIR on a path that contains "ENOENT": not a missing file.
+    it("keeps a read failure other than ENOENT as it is", async () => {
+      const root = await isolatedFixture();
+      const { server, baseUrl } = await startFixtureServer(root, {
+        resolve: { alias: { "@styles": path.join(root, "styles") } },
+      });
+      servers.push(server);
+      const send = vi.spyOn(server.environments.client.hot, "send");
+
+      const res = await fetch(`${baseUrl}/styles/not-a-directory.css`);
+      expect(res.status).toBe(500);
+
+      const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+      const overlay = payloads.find(isErrorPayload);
+      expect(overlay?.err.message).toContain(
+        `ENOTDIR: not a directory, open '${path.join(root, "styles/ENOENT.css/missing.css")}'`,
+      );
+      expect(overlay?.err.message).not.toContain("Module not found");
+    }, 60_000);
+
     // The stylesheet `@import`s `plugin-input.css` (which resolves), and has
     // the same text in a comment and a string, but the failed read is the
     // plugin's own, in a helper named like postcss-import's reader.
