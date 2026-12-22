@@ -38,6 +38,10 @@ const CLOUDFLARE_NODE_MODULES = path.resolve(
 );
 const TEXT = "Hello, from text-file.txt!";
 const IMAGE = fs.readFileSync(path.join(FIXTURE_DIR, "src/vercel.png"));
+// The request pages/api/edge-resolver-error.ts makes, which the dev test's
+// resolver plugin rejects.
+const RESOLVER_ERROR_REQUEST = "resolver-error-pkg/data.txt";
+const RESOLVER_ERROR_MESSAGE = "test resolver rejects resolver-error-pkg";
 
 /**
  * Copy the fixture with its own `node_modules`: the shared one's entries,
@@ -64,6 +68,16 @@ async function prepareFixture(prefix: string, options: { workers: boolean }): Pr
     recursive: true,
   });
   return root;
+}
+
+/**
+ * A relative alias the edge API route's `./missing-alias.png` request reaches
+ * only through the project's resolver: no file of that name exists. It names
+ * an image: on Workers, the Cloudflare plugin resolves a `.txt` request to an
+ * external Text module, which names no file to bundle.
+ */
+function resolveOptions(root: string): { alias: Record<string, string> } {
+  return { alias: { "./missing-alias.png": path.join(root, "src/vercel.png") } };
 }
 
 function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = {}): void {
@@ -146,6 +160,20 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expectNodeProtocol(body, "react/LICENSE");
   });
 
+  it("resolves a relative request no file answers through the project's resolver", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=aliased`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    expect(res.status, buffer.toString("utf8").slice(0, 500)).toBe(200);
+    expect(buffer.equals(IMAGE)).toBe(true);
+  });
+
+  it("leaves a relative request that names no file as written", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=missing`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expectNodeProtocol(body, "./missing.txt");
+  });
+
   it("keeps the URLs the first argument's leading comments opt out of bundling", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=ignored`);
     expect(res.status).toBe(200);
@@ -179,7 +207,10 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
 
     beforeAll(async () => {
       root = await prepareFixture("vinext-edge-blob-assets-dev-", { workers: false });
-      ({ server, baseUrl } = await startFixtureServer(root, { appDir: root }));
+      ({ server, baseUrl } = await startFixtureServer(root, {
+        appDir: root,
+        resolve: resolveOptions(root),
+      }));
     }, 120_000);
 
     afterAll(async () => {
@@ -219,6 +250,42 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
     }, 120_000);
   });
 
+  describe("dev, with a resolver plugin that throws", () => {
+    let root = "";
+    let server: ViteDevServer | undefined;
+    let baseUrl = "";
+
+    beforeAll(async () => {
+      root = await prepareFixture("vinext-edge-blob-assets-dev-throwing-", { workers: false });
+      ({ server, baseUrl } = await startFixtureServer(root, {
+        appDir: root,
+        prependPlugins: [
+          {
+            name: "test:throwing-resolver",
+            resolveId(source) {
+              if (source === RESOLVER_ERROR_REQUEST) throw new Error(RESOLVER_ERROR_MESSAGE);
+            },
+          },
+        ],
+      }));
+    }, 120_000);
+
+    afterAll(async () => {
+      await server?.close();
+      if (root) removeIsolatedFixtureSync(root);
+    });
+
+    it("fails the transform on a resolver error other than an unexported subpath", async () => {
+      const res = await fetch(`${baseUrl}/api/edge-resolver-error`);
+      expect(res.status, (await res.text()).slice(0, 500)).toBe(500);
+      await expect(
+        server!.environments.ssr.transformRequest(
+          path.join(root, "pages/api/edge-resolver-error.ts"),
+        ),
+      ).rejects.toThrow(RESOLVER_ERROR_MESSAGE);
+    });
+  });
+
   describe("production on Node", () => {
     let root = "";
     let server: Server | undefined;
@@ -230,6 +297,7 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
         root,
         cacheDir: testCacheDir(root),
         configFile: false,
+        resolve: resolveOptions(root),
         plugins: [vinext({ appDir: root })],
         logLevel: "silent",
       });
@@ -278,6 +346,7 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
         root,
         cacheDir: testCacheDir(root),
         configFile: false,
+        resolve: resolveOptions(root),
         plugins: [
           vinext({ appDir: root }),
           cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),

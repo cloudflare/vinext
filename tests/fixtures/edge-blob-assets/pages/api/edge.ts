@@ -63,6 +63,24 @@ const handlers = new Map<string, () => Promise<Response>>([
     },
   ],
   [
+    // A relative request no file answers, which the project's resolver maps
+    // (an alias): it is resolved as a module request, as webpack resolves it.
+    "aliased",
+    async () => fetch(new URL("./missing-alias.png", import.meta.url)),
+  ],
+  [
+    // A relative request that names no file and that the resolver doesn't
+    // map either: it stays as written.
+    "missing",
+    async () => {
+      let protocol = "unresolved";
+      try {
+        protocol = new URL("./missing.txt", import.meta.url).protocol;
+      } catch {}
+      return new Response(protocol);
+    },
+  ],
+  [
     // Opted out of bundling by the first argument's leading comments, as
     // Turbopack reads them (each `<name>Ignore: <bool>`, block or line, the
     // last one winning): the URLs stay as written.

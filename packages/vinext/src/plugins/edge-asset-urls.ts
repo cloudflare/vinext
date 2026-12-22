@@ -128,6 +128,29 @@ function isFile(filePath: string): boolean {
   }
 }
 
+/**
+ * Whether `error`, or an error it wraps (`cause`), is the resolver rejecting
+ * the package subpath that `request` names because the package's `exports`
+ * map leaves it out. Vite 8 resolves with oxc-resolver, which reports that as
+ * `"<subpath>" is not exported under the conditions [...] from package <dir>`
+ * (its `PackagePathNotExported` error) with no error code of its own: in dev
+ * the error is the resolver plugin's, in a build Rolldown wraps it in a
+ * `cause`. So the message is matched, for this request's subpath only.
+ */
+function isUnexportedSubpathError(error: unknown, request: string): boolean {
+  const segments = request.split("/");
+  const nameLength = request.startsWith("@") ? 2 : 1;
+  const subpath = segments.length > nameLength ? `./${segments.slice(nameLength).join("/")}` : ".";
+  const needle = `"${subpath}" is not exported under the conditions `;
+  const seen = new Set<unknown>();
+  for (let current = error; current instanceof Error && !seen.has(current);) {
+    if (current.message.includes(needle)) return true;
+    seen.add(current);
+    current = current.cause;
+  }
+  return false;
+}
+
 function shortHash(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
@@ -203,25 +226,28 @@ export function createEdgeAssetUrlsPlugin(options: {
             return null;
           }
           // Relative to the module first, as the URL resolves; then as a
-          // module request (an alias or a package path, `my-pkg/data.json`),
-          // as webpack and Vite's client transform resolve it.
+          // module request (an alias, also a relative one, or a package path,
+          // `my-pkg/data.json`), as webpack and Vite's client transform
+          // resolve it.
           const relative = path.resolve(path.dirname(modulePath), request);
           if (isFile(relative)) return relative;
-          if (request.startsWith(".")) return null;
+          const isRelative = request.startsWith(".");
           let resolved: Awaited<ReturnType<typeof this.resolve>>;
           try {
             resolved = await this.resolve(request, id, { skipSelf: true });
-          } catch {
-            // The resolver rejects the request (a subpath a package's
-            // `exports` map leaves out): it names no file the package
-            // exposes, so the URL stays as written rather than failing the
-            // build, and the package-file lookup below doesn't bypass the map.
-            return null;
+          } catch (error) {
+            // A subpath a package's `exports` map leaves out names no file the
+            // package exposes: the URL stays as written rather than failing
+            // the build, and the package-file lookup below doesn't bypass the
+            // map. Any other resolver error fails the transform.
+            if (!isRelative && isUnexportedSubpathError(error, request)) return null;
+            throw error;
           }
           if (resolved && !resolved.external) {
             const resolvedPath = stripViteModuleQuery(resolved.id);
             if (path.isAbsolute(resolvedPath) && isFile(resolvedPath)) return resolvedPath;
           }
+          if (isRelative) return null;
           // A file of a package without a manifest, which the resolver
           // doesn't find, as Node.js resolves it.
           const packageFile = findInNodeModules(path.dirname(modulePath), request);
