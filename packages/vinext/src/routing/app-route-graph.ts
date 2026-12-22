@@ -1678,6 +1678,22 @@ function discoverSlotSubRoutes(
     const childrenCatchAll = childrenDefault ? null : findCatchAllPage(parentPageDir, matcher);
     const childrenFallback = childrenDefault ?? childrenCatchAll;
 
+    // An ancestor slot with only nested pages is left out of the parent route
+    // when none covers the parent's URL, but its catch-all can still cover a
+    // sub-route below it, as Next.js normalizes catch-alls against every
+    // matcher: @sidebar/content/[...slug] fills /content/foo, made by a child
+    // layout's content/@left/foo, though it doesn't cover /content.
+    const parentSlotKeys = new Set(parentRoute.parallelSlots.map((slot) => slot.key));
+    const unmatchedAncestorSlots = discoverInheritedParallelSlots(
+      parentRoute.routeSegments,
+      appDir,
+      parentPageDir,
+      matcher,
+      false,
+      true,
+    ).filter((slot) => !parentSlotKeys.has(slot.key));
+    const candidateSlots = [...parentRoute.parallelSlots, ...unmatchedAncestorSlots];
+
     for (const { rawSegments, converted: convertedSubRoute, slotPages } of subPathMap.values()) {
       const {
         urlSegments: urlParts,
@@ -1744,7 +1760,7 @@ function discoverSlotSubRoutes(
       );
       const mirrors = new Map<string, { ownerSegments: string[]; mirror: MirroredSlotPage }>();
       const catchAllMirrors: Array<{ key: string; appPath: string }> = [];
-      for (const slot of parentRoute.parallelSlots) {
+      for (const slot of candidateSlots) {
         if (slotPages.has(slot.key)) continue;
         const ownerToParent = path
           .relative(path.dirname(slot.ownerDir), parentPageDir)
@@ -1785,7 +1801,10 @@ function discoverSlotSubRoutes(
       // Build parallel slots for this sub-route: matching slots get the sub-page,
       // the others the page chosen above or null pagePath (rendering falls back
       // to defaultPath)
-      const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
+      const subSlots: AppRouteGraphParallelSlot[] = [
+        ...parentRoute.parallelSlots,
+        ...unmatchedAncestorSlots.filter((slot) => mirrors.has(slot.key)),
+      ].map((slot) => {
         const slotPage = slotPages.get(slot.key);
         if (!slotPage) {
           const inherited = mirrors.get(slot.key);
@@ -2677,6 +2696,10 @@ function discoverBoundaryFilePerLayout(
  * Walk from appDir through each segment to the route's directory. At each level
  * that has @slot dirs, collect them. Slots at the route's own directory level
  * use page.tsx; slots at ancestor levels use default.tsx only.
+ *
+ * An ancestor slot with only nested pages is left out when none of them
+ * mirrors the route, unless `keepUnmatchedNestedOnlySlots` is set, which keeps
+ * it without a page for a slot sub-route below the route to fill.
  */
 function discoverInheritedParallelSlots(
   segments: string[],
@@ -2684,6 +2707,7 @@ function discoverInheritedParallelSlots(
   routeDir: string,
   matcher: ValidFileMatcher,
   includeNestedOnlySlots = false,
+  keepUnmatchedNestedOnlySlots = false,
 ): AppRouteGraphParallelSlot[] {
   const slotMap = new Map<string, AppRouteGraphParallelSlot>();
 
@@ -2749,7 +2773,7 @@ function discoverInheritedParallelSlots(
         );
         const isNestedOnlySlot =
           !slot.hasPage && !slot.defaultPath && slot.interceptingRoutes.length === 0;
-        if (isNestedOnlySlot && !inheritedSlot.pagePath) continue;
+        if (isNestedOnlySlot && !inheritedSlot.pagePath && !keepUnmatchedNestedOnlySlots) continue;
         slotMap.set(slot.key, inheritedSlot);
       }
     }

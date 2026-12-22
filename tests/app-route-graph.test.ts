@@ -952,6 +952,35 @@ describe("App Router route graph builder", () => {
       });
     });
 
+    it("mirrors an ancestor slot's catch-all that covers no URL above the synthetic route", async () => {
+      // @sidebar/content/[...slug] doesn't cover /nested-suffix/content, so
+      // that route leaves the nested-only slot out. Next.js normalizes
+      // catch-alls against every matcher, and its base /nested-suffix/content
+      // is a prefix of /nested-suffix/content/foo, made by content/@left/foo
+      // and content/@right/foo.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const parent = findRoute(graph.routes, "/nested-suffix/content");
+      expect(parent.parallelSlots.some((slot) => slot.name === "sidebar")).toBe(false);
+
+      const route = findRoute(graph.routes, "/nested-suffix/content/foo");
+      const slot = (name: string) =>
+        route.parallelSlots.find((candidate) => candidate.name === name);
+      expect(slot("left")?.pagePath).toBe(
+        canonical(appDir, "nested-suffix/content/@left/foo/page.tsx"),
+      );
+      expect(slot("right")?.pagePath).toBe(
+        canonical(appDir, "nested-suffix/content/@right/foo/page.tsx"),
+      );
+      expect(slot("sidebar")).toMatchObject({
+        pagePath: canonical(appDir, "nested-suffix/@sidebar/content/[...slug]/page.tsx"),
+        layoutIndex: 1,
+        routeSegments: ["content", "[...slug]"],
+        slotPatternParts: ["nested-suffix", "content", ":slug+"],
+        slotParamNames: ["slug"],
+      });
+    });
+
     // Ported from Next.js:
     // test/e2e/app-dir/parallel-routes-pruned-matchers ("keeps a named-only matcher when every declared slot matches")
     // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers/app/named-catchall
