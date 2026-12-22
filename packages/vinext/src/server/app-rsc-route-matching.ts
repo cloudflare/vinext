@@ -323,9 +323,22 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
   decodedPathnamePatterns: readonly string[] = [],
 ): {
   hasInterceptionId(interceptionId: string): boolean;
-  matchRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
-  matchRequestRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
-  matchRawRequestRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
+  /**
+   * `excludedPatterns` names routes routing already tried and that rejected
+   * the request, so the next matching route answers instead.
+   */
+  matchRoute(
+    url: string,
+    excludedPatterns?: ReadonlySet<string>,
+  ): { route: Route; params: AppRscRouteParams } | null;
+  matchRequestRoute(
+    url: string,
+    excludedPatterns?: ReadonlySet<string>,
+  ): { route: Route; params: AppRscRouteParams } | null;
+  matchRawRequestRoute(
+    url: string,
+    excludedPatterns?: ReadonlySet<string>,
+  ): { route: Route; params: AppRscRouteParams } | null;
   findIntercept(
     pathname: string,
     sourcePathname?: string | null,
@@ -352,16 +365,27 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
 
   function matchRawRequestParts(
     rawParts: string[],
+    excludedPatterns?: ReadonlySet<string>,
   ): { route: Route; params: AppRscRouteParams } | null {
-    const result = trieMatchRaw(routeTrie, rawParts);
+    // Next.js resumes routing this way when a dynamicParams = false route
+    // rejects a path: the route throws `NoFallbackError`, router-server.ts
+    // handles the request again, and resolve-routes.ts skips every route it
+    // already invoked (`invokedOutputs`), so the next matching route answers.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+    const isExcluded =
+      excludedPatterns !== undefined && excludedPatterns.size > 0
+        ? (route: Route) => excludedPatterns.has(route.pattern)
+        : undefined;
+    const result = trieMatchRaw(routeTrie, rawParts, isExcluded);
     if (result) normalizeMatchedParamsForRoute(result);
     return result;
   }
 
   function matchRequestParts(
     rawParts: string[],
+    excludedPatterns?: ReadonlySet<string>,
   ): { route: Route; params: AppRscRouteParams } | null {
-    const result = matchRawRequestParts(rawParts);
+    const result = matchRawRequestParts(rawParts, excludedPatterns);
     if (!result) return null;
     // Next.js matches the raw pathname, so `/%61` reaches `/[slug]`, but that
     // page then answers from the response cached under the decoded pathname:
@@ -391,6 +415,7 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
       if (
         route &&
         route !== result.route &&
+        excludedPatterns?.has(route.pattern) !== true &&
         (isCanonicalPathEncoding(rawParts, decodedParts) ||
           getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(`/${decodedPathname}`) === true)
       ) {
@@ -404,17 +429,17 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     hasInterceptionId(interceptionId) {
       return interceptionIds.has(interceptionId);
     },
-    matchRoute(url) {
+    matchRoute(url, excludedPatterns) {
       // Next.js routes a rewrite destination exactly like a direct request to
       // it: on its still-encoded segments, so `/en/%64ashboard` is not the
       // static `/en/dashboard` that middleware compared the pathname against.
-      return matchRequestParts(appRscPathnameParts(url));
+      return matchRequestParts(appRscPathnameParts(url), excludedPatterns);
     },
-    matchRequestRoute(url) {
-      return matchRequestParts(appRscPathnameParts(url));
+    matchRequestRoute(url, excludedPatterns) {
+      return matchRequestParts(appRscPathnameParts(url), excludedPatterns);
     },
-    matchRawRequestRoute(url) {
-      return matchRawRequestParts(appRscPathnameParts(url));
+    matchRawRequestRoute(url, excludedPatterns) {
+      return matchRawRequestParts(appRscPathnameParts(url), excludedPatterns);
     },
     findIntercept(
       pathname,

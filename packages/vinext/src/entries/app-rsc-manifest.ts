@@ -69,6 +69,8 @@ type BuildAppRscManifestCodeOptions = {
   globalNotFoundPath?: string | null;
   /** Optional `app/not-found.tsx` path, which renders without `app/layout`. */
   appNotFoundPath?: string | null;
+  /** The project root, which build issues name metadata files relative to. */
+  projectRoot?: string;
 };
 
 function findRootBoundaryRoute(routes: readonly AppRoute[]): AppRoute | undefined {
@@ -782,7 +784,11 @@ export function buildAppRscManifestCode(
     imports: imports.imports,
     importInitializers: imports.importInitializers,
     routeEntries,
-    metaRouteEntries: createMetadataRouteEntriesSource(metadataRoutes, imports.importMap),
+    metaRouteEntries: createMetadataRouteEntriesSource(
+      metadataRoutes,
+      imports.importMap,
+      options.projectRoot,
+    ),
     generateStaticParamsEntries: buildGenerateStaticParamsEntries(
       options.routes,
       imports,

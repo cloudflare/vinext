@@ -1,9 +1,19 @@
+import fs from "node:fs";
+import os from "node:os";
+import { pathToFileURL } from "node:url";
+import path from "pathslash";
 import { describe, expect, it } from "vite-plus/test";
+import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import {
   buildFontOwnerManifest,
   fontInterceptFiles,
   fontRouteFiles,
 } from "../packages/vinext/src/build/font-owner-manifest.js";
+import { createFontOwnerManifestPlugin } from "../packages/vinext/src/plugins/font-owner-manifest.js";
+
+// A build's module graph from each module's static imports.
+const graph = (entries: [string, string[]][] = []) =>
+  new Map(entries.map(([id, imported]) => [id, { imported, dynamic: [] as string[] }]));
 
 // Issue #4810: the route font manifest lists, for each App Router route, the
 // modules whose fonts its render carries, like Next.js' next-font-manifest.
@@ -22,7 +32,7 @@ describe("buildFontOwnerManifest", () => {
   });
   const build = (overrides: Partial<Parameters<typeof buildFontOwnerManifest>[0]> = {}) =>
     buildFontOwnerManifest({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", []],
         ["/app/a/layout.tsx", ["/app/a/fonts.ts", "/app/shared.ts"]],
         ["/app/a/page.tsx", []],
@@ -35,7 +45,7 @@ describe("buildFontOwnerManifest", () => {
         ["/app/fonts.ts", []],
         ["/app/shared.ts", []],
       ]),
-      ssr: new Map([
+      ssr: graph([
         ["/app/b/client.tsx", ["/app/b/button.tsx"]],
         ["/app/b/button.tsx", ["/app/b/client.tsx"]],
       ]),
@@ -74,12 +84,12 @@ describe("buildFontOwnerManifest", () => {
 
   it("gives every route the owners of a file they share", () => {
     const manifest = build({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", ["/app/fonts.ts"]],
         ["/app/a/page.tsx", []],
         ["/app/fonts.ts", []],
       ]),
-      ssr: new Map(),
+      ssr: graph(),
       clientReferences: new Map(),
       routes: new Map([
         ["/a", files("/app/a/page.tsx", "/app/layout.tsx")],
@@ -91,10 +101,45 @@ describe("buildFontOwnerManifest", () => {
     expect(manifest.globalNotFound).toEqual([]);
   });
 
+  it("places an owner's fonts at its first next/font import", () => {
+    // As Next.js' font transform puts a module's font CSS imports where its
+    // first font loader import is (next-custom-transforms `fonts/mod.rs`).
+    const loader = "\0virtual:vinext-google-fonts?fonts=Inter";
+    const manifest = build({
+      rsc: graph([
+        ["/app/page.tsx", ["/app/before.ts", loader, "/app/after.ts"]],
+        ["/app/before.ts", []],
+        ["/app/after.ts", []],
+        // No loader import in the graph: after its imports.
+        ["/app/layout.tsx", ["/app/fonts.ts"]],
+        ["/app/fonts.ts", []],
+      ]),
+      ssr: graph(),
+      clientReferences: new Map(),
+      isOwner: (id) =>
+        [
+          "/app/page.tsx",
+          "/app/before.ts",
+          "/app/after.ts",
+          "/app/layout.tsx",
+          "/app/fonts.ts",
+        ].includes(id),
+      isFontLoader: (id) => id === loader,
+      routes: new Map([["/", files("/app/layout.tsx", "/app/page.tsx")]]),
+    });
+    expect(manifest.navigation["/"]?.route).toEqual([
+      "app/fonts.ts",
+      "app/layout.tsx",
+      "app/before.ts",
+      "app/page.tsx",
+      "app/after.ts",
+    ]);
+  });
+
   it("reads a client reference that is itself a route file from the SSR graph", () => {
     const manifest = build({
-      rsc: new Map([["/app/b/client.tsx", []]]),
-      ssr: new Map([["/app/b/client.tsx", []]]),
+      rsc: graph([["/app/b/client.tsx", []]]),
+      ssr: graph([["/app/b/client.tsx", []]]),
       routes: new Map([["/b", files("/app/b/client.tsx")]]),
       routelessFiles: [],
     });
@@ -104,13 +149,13 @@ describe("buildFontOwnerManifest", () => {
 
   it("keeps each intercepting route's fonts out of the documents and apart in the payload", () => {
     const manifest = build({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", []],
         ["/app/page.tsx", []],
         ["/app/@modal/(.)photo/page.tsx", []],
         ["/app/@modal/(.)video/page.tsx", []],
       ]),
-      ssr: new Map(),
+      ssr: graph(),
       clientReferences: new Map(),
       routes: new Map([
         [
@@ -138,13 +183,13 @@ describe("buildFontOwnerManifest", () => {
 
   it("gives the standalone global-not-found render only its own fonts", () => {
     const manifest = build({
-      rsc: new Map([
+      rsc: graph([
         ["/app/layout.tsx", ["/app/fonts.ts"]],
         ["/app/global-not-found.tsx", ["/app/a/fonts.ts"]],
         ["/app/fonts.ts", []],
         ["/app/a/fonts.ts", []],
       ]),
-      ssr: new Map(),
+      ssr: graph(),
       clientReferences: new Map(),
       routes: new Map(),
       globalNotFoundFiles: ["/app/global-not-found.tsx"],
@@ -204,6 +249,34 @@ describe("fontRouteFiles", () => {
     expect(files).not.toContain("/app/@side/layout.tsx");
     expect(files.some((file) => file.includes("(.)item"))).toBe(false);
   });
+
+  // The files' order is the order their fonts' CSS is linked in, so a later
+  // font's rule wins the cascade as in the rendered tree:
+  // Layout > Template > ... > page, and a slot's layout around its page.
+  it("lists the files in the order the route renders them", () => {
+    const files = fontRouteFiles({
+      errorPath: null,
+      layouts: ["/app/layout.tsx", "/app/blog/layout.tsx"],
+      layoutTreePositions: [0, 1],
+      loadingPath: null,
+      notFoundPath: null,
+      pagePath: "/app/blog/page.tsx",
+      parallelSlots: [slot("modal", "/app/@modal/page.tsx")],
+      pattern: "/blog",
+      siblingIntercepts: [],
+      templates: ["/app/template.tsx", "/app/blog/template.tsx"],
+      templateTreePositions: [0, 1],
+    } as unknown as Parameters<typeof fontRouteFiles>[0]);
+    expect(files.slice(0, 7)).toEqual([
+      "/app/layout.tsx",
+      "/app/template.tsx",
+      "/app/blog/layout.tsx",
+      "/app/blog/template.tsx",
+      "/app/blog/page.tsx",
+      "/app/@modal/layout.tsx",
+      "/app/@modal/page.tsx",
+    ]);
+  });
 });
 
 describe("fontInterceptFiles", () => {
@@ -245,5 +318,70 @@ describe("fontInterceptFiles", () => {
       "interception:slot:modal:/:/->/video": ["/app/@modal/(.)video/page.tsx"],
       "interception:sibling": ["/app/@modal/(.)sibling/page.tsx"],
     });
+  });
+});
+
+describe("createFontOwnerManifestPlugin stylesheets", () => {
+  type Hook = (this: unknown, ...args: unknown[]) => unknown;
+
+  // A build's font owner manifest, written by the plugin's own hooks for an RSC
+  // bundle holding `app/layout.tsx`'s font CSS chunk.
+  async function writeManifest(renderBuiltUrl: unknown): Promise<string> {
+    const root = "/srv/app";
+    const plugin = createFontOwnerManifestPlugin({
+      canonicalizeModuleId: (id) => id,
+      getManager: async () =>
+        ({ isScanBuild: false, clientReferenceMetaMap: {} }) as unknown as RscPluginManager,
+      getRoutes: () => [],
+      getAlwaysRenderedFiles: () => [],
+      getRoutelessFiles: () => [],
+      getGlobalNotFoundFiles: () => [],
+      ownerKeys: new Set(["app/layout.tsx"]),
+    });
+    (plugin.configResolved as Hook)({ root, base: "/", experimental: { renderBuiltUrl } });
+    await (plugin.generateBundle as Hook).call(
+      {
+        environment: { name: "rsc" },
+        getModuleIds: () => [],
+        getModuleInfo: () => null,
+      },
+      {},
+      {
+        "font.js": {
+          type: "chunk",
+          facadeModuleId: `${root}/app/layout.tsx.__vinext_font.js`,
+          viteMetadata: { importedCss: new Set(["assets/layout-font.css"]) },
+        },
+      },
+    );
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-font-manifest-"));
+    const buildApp = plugin.buildApp as { handler: Hook };
+    await buildApp.handler({ config: { environments: { rsc: { build: { outDir } } } } });
+    return path.join(outDir, "__vinext_font_owner_manifest.js");
+  }
+
+  it("links a renderBuiltUrl string as the href", async () => {
+    const file = await writeManifest((url: string) => `https://cdn.example/${url}`);
+    const { default: manifest } = await import(pathToFileURL(file).href);
+    expect(manifest.stylesheets).toEqual({
+      "app/layout.tsx": ["https://cdn.example/assets/layout-font.css"],
+    });
+  });
+
+  it("evaluates a renderBuiltUrl runtime expression in the manifest module", async () => {
+    // As @vitejs/plugin-rsc serializes its server resource manifest's hrefs.
+    const file = await writeManifest((url: string) => ({
+      runtime: `globalThis.__vinextFontCdn + ${JSON.stringify(url)}`,
+    }));
+    const global = globalThis as { __vinextFontCdn?: string };
+    global.__vinextFontCdn = "https://runtime.example/";
+    try {
+      const { default: manifest } = await import(pathToFileURL(file).href);
+      expect(manifest.stylesheets).toEqual({
+        "app/layout.tsx": ["https://runtime.example/assets/layout-font.css"],
+      });
+    } finally {
+      delete global.__vinextFontCdn;
+    }
   });
 });

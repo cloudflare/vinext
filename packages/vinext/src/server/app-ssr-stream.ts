@@ -14,6 +14,7 @@ import {
 } from "./app-rsc-embedded-chunks.js";
 import { NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION } from "../client/browser-globals.js";
 import { getVinextRscCompatibilityId } from "./app-rsc-cache-busting.js";
+import { FONT_STYLESHEET_PRECEDENCE } from "vinext/shims/font-utils";
 
 // An embedded chunk before it's written: valid UTF-8 stays as bytes.
 type PendingChunk = Uint8Array | Exclude<RscEmbeddedChunk, string>;
@@ -707,16 +708,39 @@ export function rewriteInlineCssStylesheetLinks(
   }
   let consumedPrependCss = false;
 
-  const rewritten = replaceLinkTagsOutsideRawText(html, (tag) => {
-    if (!htmlAttributeHasToken(tag, "rel", "stylesheet")) return tag;
-
+  // The inlinable stylesheet a link tag names, if it is one.
+  const inlinable = (tag: string) => {
+    if (!htmlAttributeHasToken(tag, "rel", "stylesheet")) return null;
     const href = getHtmlAttribute(tag, "href");
     const precedence =
       getHtmlAttribute(tag, "data-precedence") ?? getHtmlAttribute(tag, "precedence");
-    if (!href || !precedence) return tag;
-
+    if (!href || !precedence) return null;
     const css = getInlineCss(inlineCssManifest, href);
-    if (css === null) return tag;
+    return css === null ? null : { href, precedence, css };
+  };
+
+  // The server font stylesheets (see `plugins/font-css.ts`) go into the
+  // `<style>` of the first other stylesheet inlined, ahead of its CSS, as the
+  // font rules did when vinext rendered them as text: Next.js' CSS chunking
+  // puts a layout's font CSS in its CSS file, so it inlines one `<style>`.
+  const fontStylesheets: { href: string; css: string }[] = [];
+  let mergesFontStylesheets = false;
+  replaceLinkTagsOutsideRawText(html, (tag) => {
+    const stylesheet = inlinable(tag);
+    if (stylesheet?.precedence === FONT_STYLESHEET_PRECEDENCE) fontStylesheets.push(stylesheet);
+    else if (stylesheet && canPrependCss(stylesheet.css)) mergesFontStylesheets = true;
+    return tag;
+  });
+  const mergedFontHrefs = new Set(
+    mergesFontStylesheets ? fontStylesheets.map(({ href }) => href) : [],
+  );
+  let fontCss = mergesFontStylesheets ? fontStylesheets.map(({ css }) => css).join("\n") : "";
+
+  const rewritten = replaceLinkTagsOutsideRawText(html, (tag) => {
+    const stylesheet = inlinable(tag);
+    if (!stylesheet) return tag;
+    const { href, precedence, css } = stylesheet;
+    if (mergedFontHrefs.has(href)) return "";
 
     // Prefer the link's own nonce if Fizz emitted one; otherwise fall back to
     // the SSR-time script/style nonce so sites with CSP `style-src 'nonce-…'`
@@ -725,15 +749,33 @@ export function rewriteInlineCssStylesheetLinks(
     const linkNonce = getHtmlAttribute(tag, "nonce");
     const effectiveNonce = linkNonce ?? ssrScriptNonce;
     const nonceAttr = effectiveNonce ? ` nonce="${escapeHtmlAttr(effectiveNonce)}"` : "";
-    const shouldPrependCss = !consumedPrependCss && prependCss.length > 0 && canPrependCss(css);
+    const canPrepend = canPrependCss(css);
+    // The runtime font rules follow the font stylesheets, as their `<style>`
+    // follows the stylesheet links in a document without inlined CSS, so a
+    // rule of theirs still wins over a linked one. A font stylesheet's own
+    // `<style>` never takes them: they then go in the fallback `<style>`,
+    // after the stylesheets.
+    const shouldPrependCss =
+      !consumedPrependCss &&
+      prependCss.length > 0 &&
+      canPrepend &&
+      precedence !== FONT_STYLESHEET_PRECEDENCE;
     const cssPrefix = shouldPrependCss ? `${prependCss}\n` : "";
     consumedPrependCss ||= cssPrefix.length > 0;
+    // The `data-href` lists each stylesheet the `<style>` holds.
+    let hrefs = href;
+    let fontPrefix = "";
+    if (fontCss && canPrepend && precedence !== FONT_STYLESHEET_PRECEDENCE) {
+      fontPrefix = `${fontCss}\n`;
+      hrefs = [href, ...mergedFontHrefs].join(" ");
+      fontCss = "";
+    }
 
     return (
       `<style data-vinext-inline-css${nonceAttr}` +
       ` data-precedence="${escapeHtmlAttr(precedence)}"` +
-      ` data-href="${escapeHtmlAttr(href)}">` +
-      `${escapeStyleText(cssPrefix + css)}</style>`
+      ` data-href="${escapeHtmlAttr(hrefs)}">` +
+      `${escapeStyleText(fontPrefix + cssPrefix + css)}</style>`
     );
   });
 

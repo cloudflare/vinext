@@ -2460,6 +2460,75 @@ describe("resolveNextConfig crossOrigin", () => {
   });
 });
 
+describe("resolveNextConfig experimental.sri", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("leaves SRI off by default", async () => {
+    expect((await resolveNextConfig(null)).subresourceIntegrityAlgorithm).toBeUndefined();
+    expect((await resolveNextConfig({})).subresourceIntegrityAlgorithm).toBeUndefined();
+  });
+
+  it("reads the algorithms Next.js accepts", async () => {
+    for (const algorithm of ["sha256", "sha384", "sha512"] as const) {
+      const resolved = await resolveNextConfig({ experimental: { sri: { algorithm } } });
+      expect(resolved.subresourceIntegrityAlgorithm).toBe(algorithm);
+    }
+  });
+
+  it("leaves SRI off without an algorithm, as Next.js does", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({ experimental: { sri: {} } });
+    expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns about an algorithm Next.js's config schema rejects and keeps it, as webpack does", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      experimental: { sri: { algorithm: "md5" as "sha256" } },
+    });
+
+    expect(resolved.subresourceIntegrityAlgorithm).toBe("md5");
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("Invalid next.config options detected"),
+    );
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri"'));
+  });
+
+  it("keeps a truthy non-string algorithm so the build fails on it, as webpack's createHash does", async () => {
+    for (const algorithm of [1, () => "sha256", Symbol("sha256"), 1n, { name: "sha256" }]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: { algorithm: algorithm as unknown as "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBe(`[${typeof algorithm}]`);
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
+  });
+
+  it("warns and leaves SRI off when no algorithm can be read or it is falsy, as webpack does", async () => {
+    for (const sri of [
+      "sha256",
+      { algorithm: null },
+      { algorithm: false },
+      { algorithm: 0 },
+      { algorithm: "" },
+    ]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: sri as { algorithm?: "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
+  });
+});
+
 describe("resolveNextConfig scrollRestoration", () => {
   it("defaults scrollRestoration to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -3109,6 +3178,7 @@ describe("detectNextIntlConfig", () => {
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: ["geist"],
+      includeExternalCssImports: false,
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
@@ -3131,10 +3201,12 @@ describe("detectNextIntlConfig", () => {
       removeConsole: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
+      subresourceIntegrityAlgorithm: undefined,
       reactStrictMode: null,
       scrollRestoration: false,
       compilerDefine: {},
       compilerDefineServer: {},
+      relay: null,
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},

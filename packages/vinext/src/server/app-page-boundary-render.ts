@@ -10,6 +10,7 @@ import {
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-cache-key";
 import { MetadataHead, ViewportHead, type Metadata, type Viewport } from "vinext/shims/metadata";
+import { RouteFontsInsertion } from "vinext/shims/route-fonts";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { stripBasePath } from "../utils/base-path.js";
@@ -203,6 +204,12 @@ export type AppPageBoundaryRoute<TModule extends AppPageModule = AppPageModule> 
 
 type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageModule> = {
   applyFileBasedMetadata?: ApplyAppPageFileBasedMetadata;
+  /**
+   * Told when this document's own RSC render fails, such as a component behind
+   * the boundary's Suspense shell that throws. The page's render owns the
+   * decision to store the document, which its own tracker can't see.
+   */
+  onRenderFailure?: (error: unknown) => void;
   buildFontLinkHeader: (preloads: readonly AppPageFontPreload[] | null | undefined) => string;
   clearRequestContext: () => void;
   createRscOnErrorHandler: (
@@ -214,6 +221,13 @@ type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageM
   getFontLinks: () => string[];
   getFontPreloads: () => AppPageFontPreload[];
   getFontStyles: () => string[];
+  /**
+   * The stylesheets of the render's server font CSS modules, which the
+   * boundary's document and payload link (see `plugins/font-css.ts`).
+   */
+  getFontStylesheets?: () => Promise<string[]>;
+  /** next.config's `crossOrigin` for those stylesheets. */
+  fontCrossOrigin?: "anonymous" | "use-credentials";
   getNavigationContext: () => NavigationContext | null;
   globalErrorModule?: TModule | null;
   /**
@@ -547,8 +561,28 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
 ): Promise<Response> {
   const requestUrl = new URL(options.requestUrl);
   const pathname = requestUrl.pathname;
+  const fontStylesheets = (await options.getFontStylesheets?.()) ?? [];
+  // The rules the render still carries as text (a local font's `:root`
+  // variable rule, a call the build couldn't read statically), as a matched
+  // page's payload does: a client navigation to the boundary adds the ones
+  // the document lacks.
+  const fontStyles = options.getFontStyles();
   const payload = createAppPageBoundaryRscPayload({
-    element: options.element,
+    element:
+      fontStylesheets.length > 0 || fontStyles.length > 0
+        ? createElement(
+            Fragment,
+            null,
+            createElement(RouteFontsInsertion, {
+              styles: fontStyles,
+              preloads: [],
+              links: [],
+              stylesheets: fontStylesheets,
+              crossOrigin: options.fontCrossOrigin,
+            }),
+            options.element,
+          )
+        : options.element,
     layoutModules: options.layoutModules,
     pathname,
     rootLayoutTreePath: options.rootLayoutTreePath,
@@ -560,7 +594,10 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
     pathname,
     options.routePattern ?? pathname,
   );
-  const rscErrorTracker = createAppPageRscErrorTracker(baseRscOnErrorHandler);
+  const rscErrorTracker = createAppPageRscErrorTracker(
+    baseRscOnErrorHandler,
+    options.onRenderFailure,
+  );
   const resolveCapturedSpecialError = (error?: unknown) =>
     resolveAppPageSpecialError(error) ??
     resolveAppPageSpecialError(rscErrorTracker.getCapturedSpecialError());
