@@ -75,6 +75,12 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     expect(ioHtml).not.toContain('id="after-io"');
     expect(ioHtml).toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
 
+    // A Client Component whose module evaluates asynchronously still renders
+    // into the HTML.
+    const asyncModuleHtml = readPrerenderedHtml(root, files, "async-module");
+    expect(asyncModuleHtml).toContain('<div id="async-module">async module</div>');
+    expect(asyncModuleHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
     // A next/dynamic() module that only the payload's last chunk renders
     // still loads into the HTML.
     const dynamicHtml = readPrerenderedHtml(root, files, "dynamic-import");

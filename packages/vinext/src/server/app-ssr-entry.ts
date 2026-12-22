@@ -608,10 +608,27 @@ export async function handleSsr(
       ),
     };
 
+    const pprFallbackShellSignal = options?.pprFallbackShellSignal;
+    // A Cache Components render that produces a static document no client
+    // waits on (its build prerender, a regeneration, a deployment warm-up or a
+    // PPR fallback shell) is a client prerender, which a Client Component's
+    // synchronous platform I/O read aborts, as in Next.js (see
+    // `app-ssr-client-prerender.ts`).
+    const clientPrerender =
+      String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+      (options?.isStaticGeneration === true ||
+        pprFallbackShellSignal !== undefined ||
+        (options?.isCacheCandidate === true && options.waitForAllReady === true))
+        ? await loadClientPrerender()
+        : null;
+
     // A render waits for its route's client references, so a cold render
     // shows the same document as a warm one, except for those whose modules
     // evaluate asynchronously, which it streams like Next.js. A PPR fallback
-    // shell aborts on the next tick, so it loads every reference first.
+    // shell aborts on the next tick, so it loads every reference first. A
+    // client prerender aborts what is still pending soon after its payload
+    // ends, so it waits for those that evaluate asynchronously too, as Next.js
+    // loads a prerender's modules before its final render.
     const resolvedReferences = options?.pprFallbackShellSignal
       ? undefined
       : resolveRouteClientReferences(routeClientReferences, options?.preloadRoutePattern);
@@ -626,7 +643,7 @@ export async function handleSsr(
     );
     await clientReferencePreloader.preload(
       routeReferences?.references,
-      streamedReferences?.streamed,
+      clientPrerender ? undefined : streamedReferences?.streamed,
     );
 
     setNavigationContext(ssrNavigationContext);
@@ -846,19 +863,6 @@ export async function handleSsr(
           basePath: options?.basePath,
         });
 
-        const pprFallbackShellSignal = options?.pprFallbackShellSignal;
-        // A Cache Components render that produces a static document no client
-        // waits on (its build prerender, a regeneration, a deployment warm-up
-        // or a PPR fallback shell) is a client prerender, which a Client
-        // Component's synchronous platform I/O read aborts, as in Next.js (see
-        // `app-ssr-client-prerender.ts`).
-        const clientPrerender =
-          String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
-          (options?.isStaticGeneration === true ||
-            pprFallbackShellSignal !== undefined ||
-            (options?.isCacheCandidate === true && options.waitForAllReady === true))
-            ? await loadClientPrerender()
-            : null;
         const clientPrerenderRoute =
           options?.preloadRoutePattern ?? requiredNavigationContext.pathname;
         // When the Flight client has the whole payload, for a client
