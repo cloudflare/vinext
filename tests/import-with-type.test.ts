@@ -365,14 +365,14 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
     // Runs the hook as Vite does: only when its native code filter matches.
     // The marker's key is random per plugin instance; it reads as
     // `vinext-import-type=` here.
-    function transform(code: string, bytesEnabled: boolean) {
+    function transform(code: string, bytesEnabled: boolean, id = "/app/page.js") {
       const plugin = createImportTypeAttributesPlugin(() => bytesEnabled);
       const hook = plugin.transform;
       if (!hook || typeof hook !== "object") throw new Error("Expected an object transform hook");
       const codeFilter = hook.filter?.code;
       if (!(codeFilter instanceof RegExp)) throw new Error("Expected a code filter");
       if (!codeFilter.test(code)) return null;
-      const result = hook.handler.call({} as never, code, "/app/page.js", {} as never);
+      const result = hook.handler.call({} as never, code, id, {} as never);
       const output = transformedCode(result);
       return output && output.replace(/vinext-import-type-[0-9a-f]{16}=/g, "vinext-import-type=");
     }
@@ -453,24 +453,46 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
           );
         }
       }
-      // Parentheses around either argument don't leave stray text.
-      for (const call of [
-        `import("./x", ({ with: { type: "text" } }))`,
-        `import(("./x"), { with: { type: "text" } })`,
-        `import("./x", /* , */ { with: { type: "text" } },)`,
+      // Only the options argument goes: the source stays as written, with its
+      // parentheses, a sequence's grouping and its comments (`@vite-ignore`),
+      // and comments around the options are kept.
+      for (const [call, expected] of [
+        [`import("./x", ({ with: { type: "text" } }))`, `import("./x")`],
+        [`import(("./x"), { with: { type: "text" } })`, `import(("./x"))`],
+        [`import("./x", /* , */ { with: { type: "text" } },)`, `import("./x" /* , */)`],
+        [`import((mark(), "./x"), { with: { type: "text" } })`, `import((mark(), "./x"))`],
+        [
+          `import(/* @vite-ignore */ url, { with: { type: "text" } })`,
+          `import(/* @vite-ignore */ url)`,
+        ],
+        [
+          `import(url, /* @vite-ignore */ { with: { type: "text" } })`,
+          `import(url /* @vite-ignore */)`,
+        ],
+        [`import(url, { with: { type: "text" } } // note\n)`, `import(url // note\n)`],
+        // An import nested in the source is handled on its own.
+        [
+          `import((await import("./name.js", { with: { type: "text" } })).default, { with: { type: "text" } })`,
+          `import((await import("./name.js")).default)`,
+        ],
       ]) {
-        expect(transform(`export const later = () => ${call};\n`, false), call).toBe(
-          `export const later = () => import("./x");\n`,
+        expect(transform(`export const later = async () => ${call};\n`, false), call).toBe(
+          `export const later = async () => ${expected};\n`,
         );
       }
-      // A sequence expression source keeps its grouping, so its parts don't
-      // become separate arguments.
-      expect(
-        transform(
-          `export const later = () => import((mark(), "./x"), { with: { type: "text" } });\n`,
-          false,
-        ),
-      ).toBe(`export const later = () => import((mark(), "./x"));\n`);
+      // TypeScript wrappers around the options, the attributes or the type
+      // are erased before Turbopack sees the call.
+      for (const call of [
+        `import("./x", { with: { type: "text" } } as ImportCallOptions)`,
+        `import("./x", ({ with: { type: "text" } } satisfies ImportCallOptions))`,
+        `import("./x", <ImportCallOptions>{ with: { type: "text" } })`,
+        `import("./x", { with: { type: "text" as const } as const }!)`,
+      ]) {
+        expect(
+          transform(`export const later = () => ${call};\n`, false, "/app/page.ts"),
+          call,
+        ).toBe(`export const later = () => import("./x");\n`);
+      }
       // Other types are left to the runtime.
       expect(
         transform(`export const j = import("./a.json", { with: { type: "json" } });\n`, true),

@@ -172,24 +172,18 @@ export function createImportTypeAttributesPlugin(
         // (`EsmAsyncAssetReferenceCodeGen`, `references/esm/dynamic.rs`). A
         // `type` of `text` or `bytes` left in place would make a browser
         // reject the import, so that options argument is dropped.
-        walkAst(program, (node) => {
+        const visit = (node: ESTree.Node): boolean | void => {
           if (node.type !== "ImportExpression" || !node.options) return;
           const type = dynamicAttributeType(node.options);
           if (type !== "text" && type !== "bytes") return;
-          // The call is rebuilt from its source, as Turbopack does, so
-          // parentheses around either argument can't leave stray text. Its
-          // subtree is not visited again, so edits never overlap.
-          // A sequence expression keeps its parentheses, or its parts would
-          // become separate arguments.
-          const source = code.slice(node.source.start, node.source.end);
           output ??= new MagicString(code);
-          output.overwrite(
-            node.start,
-            node.end,
-            node.source.type === "SequenceExpression" ? `import((${source}))` : `import(${source})`,
-          );
+          dropImportOptions(code, node, node.options, output);
+          // The options are gone, so only the source is visited: an import
+          // nested in it is handled on its own, and edits never overlap.
+          walkAst(node.source, visit);
           return false;
-        });
+        };
+        walkAst(program, visit);
 
         return output ? magicStringTransformResult(output) : null;
       },
@@ -309,18 +303,80 @@ function staticAttributeType(attributes: readonly ESTree.ImportAttribute[]): str
 }
 
 // The static `type` in a dynamic import's `{ with: { type } }` options.
+// TypeScript wrappers (`{ ... } as ImportCallOptions`, `"text" as const`) are
+// erased before Turbopack sees the code, so they are looked through.
 function dynamicAttributeType(options: ESTree.Expression): string | null {
-  if (options.type !== "ObjectExpression") return null;
-  for (const property of options.properties) {
+  const object = unwrapTypeScript(options);
+  if (object.type !== "ObjectExpression") return null;
+  for (const property of object.properties) {
     if (property.type !== "Property" || getAstName(property.key) !== "with") continue;
-    if (property.value.type !== "ObjectExpression") return null;
-    for (const attribute of property.value.properties) {
+    const attributes = unwrapTypeScript(property.value);
+    if (attributes.type !== "ObjectExpression") return null;
+    for (const attribute of attributes.properties) {
       if (attribute.type !== "Property" || getAstName(attribute.key) !== "type") continue;
-      const value = attribute.value;
+      const value = unwrapTypeScript(attribute.value);
       return value.type === "Literal" && typeof value.value === "string" ? value.value : null;
     }
   }
   return null;
+}
+
+function unwrapTypeScript(node: ESTree.Node): ESTree.Node {
+  let current = node;
+  while (
+    current.type === "TSAsExpression" ||
+    current.type === "TSSatisfiesExpression" ||
+    current.type === "TSNonNullExpression" ||
+    current.type === "TSTypeAssertion" ||
+    current.type === "ParenthesizedExpression"
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+// Whitespace, and comments, one at a time.
+const TRIVIA_TOKEN_RE = /\s+|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*/y;
+
+// Removes a dynamic import's options argument, as Turbopack emits the call
+// with its first argument only. The first argument stays as written: its
+// comments (`/* @vite-ignore */`), its parentheses and a sequence's grouping.
+// Comments between the arguments and after the options are kept too.
+function dropImportOptions(
+  code: string,
+  node: ESTree.ImportExpression,
+  options: ESTree.Expression,
+  output: MagicString,
+): void {
+  // Between the source and the options sit only trivia, the source's closing
+  // parentheses, the comma and the options' opening parentheses; after the
+  // options, trivia, their closing parentheses and a trailing comma.
+  const comments: string[] = [];
+  const scan = (start: number, end: number, skip: RegExp): number => {
+    let index = start;
+    while (index < end) {
+      TRIVIA_TOKEN_RE.lastIndex = index;
+      const token = TRIVIA_TOKEN_RE.exec(code);
+      if (token) {
+        if (token[0].startsWith("/")) comments.push(token[0]);
+        index += token[0].length;
+      } else if (skip.test(code[index])) {
+        index++;
+      } else {
+        break;
+      }
+    }
+    return index;
+  };
+  const comma = scan(node.source.end, options.start, /\)/);
+  if (code[comma] !== ",") throw new Error("Expected a comma after the dynamic import's source");
+  comments.length = 0;
+  scan(comma + 1, options.start, /\(/);
+  scan(options.end, node.end - 1, /[),]/);
+  // `node.end - 1` is the call's own closing parenthesis.
+  const kept = comments.map((comment) => (comment.startsWith("//") ? `${comment}\n` : comment));
+  if (kept.length > 0) output.overwrite(comma, node.end - 1, ` ${kept.join(" ")}`);
+  else output.remove(comma, node.end - 1);
 }
 
 function splitQueryAndFragment(request: string): [path: string, suffix: string] {
