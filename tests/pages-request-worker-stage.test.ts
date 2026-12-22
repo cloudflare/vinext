@@ -122,6 +122,7 @@ vi.mock("virtual:vinext-pages-request-entry", () => ({
   ]),
   hasMiddleware: false,
   hasRequestAwareDocument: false,
+  isDev: false,
   matchApiRoute: mocks.matchApiRoute,
   matchPageRoute: mocks.matchPageRoute,
   normalizeDataRequest: mocks.normalizeDataRequest,
