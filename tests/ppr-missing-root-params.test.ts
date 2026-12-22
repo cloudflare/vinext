@@ -172,6 +172,8 @@ it.each([
     expect(result.ok, result.output.slice(-4000)).toBe(false);
     expect(result.output).toContain(message);
     expect(result.output).not.toContain("Warning: skipped the Cache Components root param check");
+    // vinext's own error keeps its diagnostic, not the Cloudflare runtime one.
+    expect(result.output).not.toContain("Cloudflare runtime bindings cannot execute");
   },
   120_000,
 );

@@ -275,7 +275,10 @@ function isGeneratorFailure(error: unknown): boolean {
 
 function throwDiscoveryFailure(route: string, error: unknown): never {
   const message = error instanceof Error ? error.message : String(error);
-  if (isCloudflareRuntimeError(message)) {
+  // Only a failure of the app's own code, as the endpoint reports it, may need
+  // the Workers runtime. vinext's own checks keep their diagnostic, whatever
+  // their message names (a root param called `ERR_UNSUPPORTED_ESM_URL_SCHEME`).
+  if (error instanceof PathDiscoveryUserError && isCloudflareRuntimeError(message)) {
     throw new Error(
       `Failed to discover warmup path(s) for ${route}: Cloudflare runtime bindings cannot execute in the local Node prerender server. ` +
         "Use `vinext-cloudflare deploy --warm-cache` so path discovery runs against the staged Worker version.",
