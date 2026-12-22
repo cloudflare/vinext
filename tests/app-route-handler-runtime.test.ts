@@ -670,6 +670,84 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
+  it("applies request.cf policy to reflective access on the fallback Proxy", () => {
+    const metadata = { country: "AU" };
+    // Each of these makes the runtime fall back to a Proxy: an assignable own
+    // cf (a writable data property, or an accessor with a setter) stays in
+    // place, and an own intercepted property would shadow the prototype's.
+    const fallbacks = [
+      (request: Request) =>
+        Object.defineProperty(request, "cf", {
+          value: metadata,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        }),
+      (request: Request) => {
+        let cf: unknown = metadata;
+        return Object.defineProperty(request, "cf", {
+          get: () => cf,
+          set: (value) => {
+            cf = value;
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      },
+      (request: Request) => {
+        Object.defineProperty(request, "cf", {
+          value: metadata,
+          enumerable: true,
+          configurable: true,
+        });
+        return Object.defineProperty(request, "ip", { value: undefined, configurable: true });
+      },
+    ];
+    const reads = [
+      (request: NextRequest) => "cf" in request,
+      (request: NextRequest) => Object.hasOwn(request, "cf"),
+      (request: NextRequest) => request.propertyIsEnumerable("cf"),
+      (request: NextRequest) => Object.getOwnPropertyDescriptor(request, "cf") !== undefined,
+      (request: NextRequest) => Object.keys(request).includes("cf"),
+    ];
+
+    for (const createFallback of fallbacks) {
+      for (const requestMode of ["auto", "error"] as const) {
+        const create = () =>
+          createTrackedAppRouteRequest(
+            createFallback(new NextRequest("https://example.com/demo")) as NextRequest,
+            {
+              requestMode,
+              staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+            },
+          );
+
+        for (const read of reads) {
+          const tracked = create();
+          expect(read(tracked.request)).toBe(true);
+          expect(tracked.didAccessDynamicRequest()).toBe(false);
+        }
+
+        // Freezing reads no cf either, and leaves the request fully frozen.
+        const frozen = create();
+        expect(() => Object.freeze(frozen.request)).not.toThrow();
+        expect(Object.isFrozen(frozen.request)).toBe(true);
+        expect(frozen.didAccessDynamicRequest()).toBe(false);
+
+        // Reading the value still follows the request's policy.
+        const tracked = create();
+        if (requestMode === "error") {
+          expect(() => Reflect.get(tracked.request, "cf")).toThrow("dynamic access: request.cf");
+          expect(() => Reflect.get(frozen.request, "cf")).toThrow("dynamic access: request.cf");
+        } else {
+          expect(Reflect.get(tracked.request, "cf")).toBe(metadata);
+          expect(tracked.didAccessDynamicRequest()).toBe(true);
+          expect(Reflect.get(frozen.request, "cf")).toBe(metadata);
+        }
+      }
+    }
+  });
+
   it("keeps Object helpers inside the tracked request proxy", () => {
     const request = new Request("https://example.com/demo");
     const cf = { country: "AU" };

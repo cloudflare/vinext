@@ -1029,78 +1029,48 @@ export function createTrackedAppRouteRequest(
       },
       defineProperty(target, prop, descriptor) {
         if (prop === "cf" && requestMode === "force-static") return false;
-        const currentDescriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-        if (prop === "cf" && currentDescriptor?.get === controlledCfGetter) {
-          accessCf(() => undefined, undefined);
-          Object.defineProperty(target, "cf", {
-            configurable: true,
-            enumerable: currentDescriptor.enumerable,
-            value: rawCfMetadata,
-            writable: false,
-          });
-        }
         return Reflect.defineProperty(target, prop, descriptor);
       },
+      // Checking the request's shape (Object.keys, Object.hasOwn, `in`, a
+      // descriptor lookup, Object.freeze) reads no cf, as on a request that
+      // isn't proxied: its own cf is reported as it is, the policy accessor
+      // included, and reading its value goes through the get trap above.
+      // force-static hides cf instead.
       getOwnPropertyDescriptor(target, prop) {
-        if (prop !== "cf") return Reflect.getOwnPropertyDescriptor(target, prop);
         const descriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-        if (requestMode === "force-static" && descriptor?.configurable === false) {
+        if (prop !== "cf" || requestMode !== "force-static" || descriptor?.configurable === false) {
           return descriptor;
         }
-        return accessCf(
-          () =>
-            descriptor?.get === controlledCfGetter && descriptor.configurable
-              ? {
-                  configurable: true,
-                  enumerable: descriptor.enumerable,
-                  value: rawCfMetadata,
-                  writable: false,
-                }
-              : descriptor,
-          undefined,
-        );
+        return undefined;
       },
       has(target, prop) {
-        if (prop !== "cf") return Reflect.has(target, prop);
-        const hasCf = Reflect.has(target, prop);
+        if (prop !== "cf" || requestMode !== "force-static") return Reflect.has(target, prop);
         const ownDescriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-        if (
-          requestMode === "force-static" &&
+        return (
           ownDescriptor !== undefined &&
           (ownDescriptor.configurable === false || !Reflect.isExtensible(target))
-        ) {
-          return true;
-        }
-        return accessCf(() => hasCf, false);
+        );
       },
       ownKeys(target) {
         const keys = Reflect.ownKeys(target);
         if (
-          requestMode === "force-static" &&
-          (!Reflect.isExtensible(target) ||
-            Reflect.getOwnPropertyDescriptor(target, "cf")?.configurable === false)
+          requestMode !== "force-static" ||
+          !Reflect.isExtensible(target) ||
+          Reflect.getOwnPropertyDescriptor(target, "cf")?.configurable === false
         ) {
           return keys;
         }
-        return accessCf(
-          () => keys,
-          keys.filter((key) => key !== "cf"),
-        );
+        return keys.filter((key) => key !== "cf");
       },
       preventExtensions(target) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(target, "cf");
-        if (descriptor?.get === controlledCfGetter) {
-          if (requestMode === "force-static") {
-            if (!Reflect.deleteProperty(target, "cf")) return false;
-          } else {
-            accessCf(() => undefined, undefined);
-            Object.defineProperty(target, "cf", {
-              configurable: true,
-              enumerable: descriptor.enumerable,
-              value: rawCfMetadata,
-              writable: false,
-            });
-          }
+        // A locked request can't hide an own configurable cf, so force-static
+        // removes its getter first.
+        if (
+          requestMode === "force-static" &&
+          Reflect.getOwnPropertyDescriptor(target, "cf")?.get === controlledCfGetter &&
+          !Reflect.deleteProperty(target, "cf")
+        ) {
+          return false;
         }
         return Reflect.preventExtensions(target);
       },
