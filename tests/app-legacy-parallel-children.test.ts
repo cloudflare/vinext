@@ -73,4 +73,19 @@ describe("legacy implicit parallel-route children", () => {
     expect(children).toBeDefined();
     expect(children!.prefetchHints & HEAD_INLINED_INTO_SELF).toBe(0);
   });
+
+  // Next.js's client heads the render with the first leaf of a children-first
+  // walk that skips `default` segments. The layout-only route's children is
+  // the built-in default, so the walk reaches the @panel intercept, and the
+  // intercepting render's head wins over the source route's.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/router-reducer/reducers/find-head-in-cache.ts
+  it("heads a slot interception from a layout-only route with the intercepting page", async () => {
+    const res = await fetchRsc(baseUrl, "/layout-only/photo", {
+      headers: { "X-Vinext-Interception-Context": "/layout-only" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepted-photo");
+    expect(payload).toContain("Intercepted photo");
+  });
 });

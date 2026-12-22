@@ -839,12 +839,21 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
  */
 export function slotInterceptKeepsSourceHead(options: {
   interceptSlotKey: string;
-  /** The source route; its `children` is a page unless it renders a default. */
-  route: { childrenSlot?: { state: string } | null; page?: unknown };
+  /**
+   * The source route; its `children` is a page unless it renders a default,
+   * such as the built-in one `pageIsDefault` marks.
+   */
+  route: { childrenSlot?: { state: string } | null; page?: unknown; pageIsDefault?: boolean };
   sourceParallelRoutes: readonly ActiveParallelRouteHeadInput[];
 }): boolean {
   const { route } = options;
-  if (route.page != null && (route.childrenSlot?.state ?? "active") === "active") return true;
+  if (
+    route.page != null &&
+    route.pageIsDefault !== true &&
+    (route.childrenSlot?.state ?? "active") === "active"
+  ) {
+    return true;
+  }
   const interceptIndex = options.sourceParallelRoutes.findIndex(
     (input) => input.slotKey === options.interceptSlotKey,
   );
