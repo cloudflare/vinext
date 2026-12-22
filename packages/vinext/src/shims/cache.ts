@@ -19,6 +19,7 @@
  */
 
 import {
+  getAfterPhaseRequestApiError,
   getHeadersAccessPhase,
   isDraftModeEnabled,
   markDynamicUsage as _markDynamic,
@@ -315,6 +316,9 @@ const _resolvedIOPromise: Promise<void> = Promise.resolve(undefined);
  * resolves immediately — matching the browser/client implementation.
  */
 export function io(): Promise<void> {
+  // Like Next.js, io() throws in the after() work of a page render.
+  const afterPhaseError = getAfterPhaseRequestApiError("io");
+  if (afterPhaseError) throw afterPhaseError;
   const workUnitStore = workUnitAsyncStorage.getStore();
 
   if (workUnitStore) {

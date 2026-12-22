@@ -2,6 +2,7 @@ import { type ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { runInPageRenderScope } from "vinext/shims/internal/request-api-phase";
 import {
   _captureRequestScopedCacheLifeAccessors,
   _isOnDemandRevalidate,
@@ -53,7 +54,10 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
-import { routePattern as filesystemRoutePattern } from "../routing/route-pattern.js";
+import {
+  patternToNextRoute,
+  routePattern as filesystemRoutePattern,
+} from "../routing/route-pattern.js";
 import { isInvisibleSegment } from "../routing/utils.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
@@ -664,17 +668,19 @@ async function runAppPageRevalidationContext<
   });
 
   const revalidation = runWithRequestContext(requestContext, () =>
-    runInWorkStoreScope(async () => {
-      ensureFetchPatch();
-      setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
-      setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
-      options.setNavigationContext({
-        pathname: options.displayPathname ?? options.cleanPathname,
-        searchParams: new URLSearchParams(),
-        params: options.params,
-      });
-      return await runWithFetchDedupe(renderFn);
-    }),
+    runInPageRenderScope(patternToNextRoute(options.routePattern), () =>
+      runInWorkStoreScope(async () => {
+        ensureFetchPatch();
+        setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
+        setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
+        options.setNavigationContext({
+          pathname: options.displayPathname ?? options.cleanPathname,
+          searchParams: new URLSearchParams(),
+          params: options.params,
+        });
+        return await runWithFetchDedupe(renderFn);
+      }),
+    ),
   );
   try {
     return await revalidation;
@@ -770,7 +776,14 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
   const dispatch = () =>
-    runWithFetchDedupe(async () => dispatchAppPageInner(await withResolvedIntercept(options)));
+    runWithFetchDedupe(async () => {
+      const resolved = await withResolvedIntercept(options);
+      // Next.js names an interception as its own page in errors.
+      const route = patternToNextRoute(
+        resolved.interceptStaticParams?.staticParamsRoutePattern ?? resolved.route.pattern,
+      );
+      return runInPageRenderScope(route, () => dispatchAppPageInner(resolved));
+    });
   let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
     response = await dispatch();

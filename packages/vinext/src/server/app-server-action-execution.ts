@@ -17,6 +17,11 @@ import {
 } from "vinext/shims/fetch-cache";
 import type { ReactFormState } from "react-dom/client";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
+import {
+  createPageRenderScope,
+  runInPageRenderScope,
+  type PageRenderScope,
+} from "vinext/shims/internal/request-api-phase";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   createRootParamsUsageController,
@@ -24,6 +29,7 @@ import {
   setRootParams,
 } from "vinext/shims/root-params";
 import { isExternalUrl } from "../utils/external-url.js";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
 import { applyCdnResponseHeaders, SERVER_ACTION_CACHE_CONTROL } from "./cache-control.js";
 import {
@@ -2017,6 +2023,11 @@ export async function handleServerActionRscRequest<
     let renderedPathAndSearch: string | null = null;
     let actionRerenderIsEdgeRuntime = options.isEdgeRuntime;
     const actionRerenderIsRscRequest = true;
+    // The re-render is a page render: its after() work can't call request
+    // APIs, unlike the action's.
+    let rerenderScope: PageRenderScope | null = null;
+    const runInRerenderScope = <T>(fn: () => T): T =>
+      rerenderScope ? runInPageRenderScope(rerenderScope, fn) : fn();
     if (match) {
       const { route: actionRoute, params: actionParams } = match;
       const actionRerenderTarget = await resolveAppPageActionRerenderTarget({
@@ -2029,6 +2040,8 @@ export async function handleServerActionRscRequest<
         isRscRequest: actionRerenderIsRscRequest,
         toInterceptOpts: options.toInterceptOpts,
       });
+
+      rerenderScope = createPageRenderScope(patternToNextRoute(actionRerenderTarget.route.pattern));
 
       // Use the full navigationParams (not narrowed params) as the merge base so
       // interception-specific extras from a source-route intercept survive the
@@ -2114,9 +2127,9 @@ export async function handleServerActionRscRequest<
       element =
         actionWasForwarded && isHttpFallback
           ? await runWithRootParamsUsage({ kind: "route" }, async () =>
-              buildActionRerenderElement(),
+              runInRerenderScope(buildActionRerenderElement),
             )
-          : buildActionRerenderElement();
+          : runInRerenderScope(buildActionRerenderElement);
       errorPattern = actionRerenderTarget.route.pattern;
     } else {
       const actionRouteId = options.createPayloadRouteId(options.cleanPathname, null);
@@ -2130,9 +2143,11 @@ export async function handleServerActionRscRequest<
       { renderSource: "react-server-components-payload", routeType: "action" },
     );
     const renderActionRerender = () =>
-      options.renderToReadableStream(
-        { root: element, returnValue },
-        { temporaryReferences, onError: onRenderError },
+      runInRerenderScope(() =>
+        options.renderToReadableStream(
+          { root: element, returnValue },
+          { temporaryReferences, onError: onRenderError },
+        ),
       );
     const rscStream = await (actionWasForwarded && isHttpFallback
       ? runWithRootParamsUsage({ kind: "route" }, renderActionRerender)

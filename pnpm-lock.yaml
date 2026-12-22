@@ -1444,6 +1444,8 @@ importers:
 
   tests/fixtures/app-action-ownership: {}
 
+  tests/fixtures/app-after-request-apis: {}
+
   tests/fixtures/app-basic:
     dependencies:
       '@vitejs/plugin-rsc':
