@@ -450,6 +450,35 @@ describe("App prerender endpoint helpers", () => {
     });
   });
 
+  // `next build` rejects a non-dynamic getStaticProps page with getStaticPaths
+  // in isPageStatic (build/utils.ts), with that check's wording.
+  it("fails a non-dynamic getStaticProps page with getStaticPaths as next build does", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const pageRoutes: Array<TestPageRoute & { isDynamic: boolean }> = [
+      { isDynamic: false, module: { getStaticPaths, getStaticProps }, pattern: "/about" },
+    ];
+
+    const response = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/pages-static-paths?pattern=/about"),
+      {
+        isPrerenderEnabled: () => true,
+        loadPagesRoutes: async () => pageRoutes,
+        pathname: "/__vinext/prerender/pages-static-paths",
+        staticParamsMap: {},
+      },
+    );
+
+    expect(getStaticPaths).not.toHaveBeenCalled();
+    expect(response?.status).toBe(500);
+    await expect(response?.json()).resolves.toEqual(
+      expect.objectContaining({
+        error: expect.stringContaining(
+          "getStaticPaths can only be used with dynamic pages, not '/about'.",
+        ),
+      }),
+    );
+  });
+
   // Next.js reads a present undefined optional catch-all as the root path but
   // a missing one as not provided (build/static-paths/pages.ts and app.ts
   // validateParams), so JSON must not drop the key.
@@ -863,7 +892,7 @@ describe("App prerender endpoint helpers", () => {
     const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
     const pageRoutes = [
       // A malformed entry doesn't hide the routes after it.
-      { pattern: "/broken/:id", module: { getStaticPaths: "not a function" } },
+      { pattern: "/broken/:id", module: "not a module" },
       { pattern: "/posts/:id", module: { getStaticPaths, getStaticProps } },
       {
         pattern: "/throws/:id",
