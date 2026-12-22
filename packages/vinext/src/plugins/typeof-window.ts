@@ -8,6 +8,7 @@ import {
   forEachAstChild,
   isIdentifierNamed,
   stringLiteralValue,
+  unwrapExpression,
 } from "./ast-utils.js";
 import {
   collectDirectScopeBindings,
@@ -403,13 +404,13 @@ function combineConditions(
   };
 }
 
-/** Whether `node` evaluates to a reference (a binding or a property). */
+/**
+ * Whether `node` evaluates to a reference (a binding or a property), through
+ * syntax-only wrappers such as `as` and `!` that type erasure removes.
+ */
 function isReference(node: ESTree.Node): boolean {
-  return (
-    node.type === "Identifier" ||
-    node.type === "MemberExpression" ||
-    node.type === "ChainExpression"
-  );
+  const expression = unwrapExpression(node);
+  return expression?.type === "Identifier" || expression?.type === "MemberExpression";
 }
 
 /** The replacements, with the source of the module being folded. */
@@ -572,7 +573,7 @@ export function replaceConsumerEnvironmentConditions(
   }
 
   const extension = path.extname(stripViteModuleQuery(id));
-  const lang =
+  let lang: "ts" | "tsx" | "jsx" | "js" =
     extension === ".ts" || extension === ".mts" || extension === ".cts"
       ? "ts"
       : extension === ".tsx"
@@ -580,7 +581,12 @@ export function replaceConsumerEnvironmentConditions(
         : extension === ".jsx"
           ? "jsx"
           : "js";
-  const parsed = parseSync(id, code, { lang, preserveParens: false });
+  let parsed = parseSync(id, code, { lang, preserveParens: false });
+  if (parsed.errors.length > 0 && lang === "js") {
+    // This runs before `vinext:jsx-in-js`, and `.js` files may contain JSX.
+    lang = "jsx";
+    parsed = parseSync(id, code, { lang, preserveParens: false });
+  }
   if (parsed.errors.length > 0) return null;
   if (
     replacements.onlyIfScannedImportsChange &&

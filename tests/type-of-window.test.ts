@@ -766,6 +766,16 @@ const name = import.meta.env.PROD ? local : other`;
     expect(result?.code).toContain("delete ((0, obj.x))");
     expect(result?.code).toContain("const value = ((0, obj.method))()");
     expect(result?.code).toContain("const name = (0, local)");
+
+    // Type erasure removes `as` and `!`, so a wrapped member is a reference too.
+    const typed = replaceConsumerEnvironmentConditions(
+      `const a = (import.meta.env.PROD ? (obj.method as () => unknown) : fallback)()
+const b = (import.meta.env.PROD ? obj.method! : fallback)()`,
+      { importMetaEnv: productionServerEnv },
+      "/app/page.ts",
+    );
+    expect(typed?.code).toContain("const a = ((0, obj.method as () => unknown))()");
+    expect(typed?.code).toContain("const b = ((0, obj.method!))()");
   });
 
   it("folds nothing when the user defines import.meta itself", () => {
@@ -898,6 +908,16 @@ if (enabled && import.meta.env.DEV) require("dev-only-dep")`;
     // Production: DEV is false on both sides, whichever operand it is.
     expect(run("server")?.code).not.toContain("dev-only-dep");
     expect(run("client")?.code).not.toContain("dev-only-dep");
+
+    // `.js` files may contain JSX, and this fold runs before `vinext:jsx-in-js`.
+    const jsxInJs = transform.handler.call(
+      { environment: { name: "rsc", config: { consumer: "server", env, define: {} } } },
+      `if (!import.meta.env.SSR) require("jsx-client-dep")
+export default function Page() { return <main>page</main> }`,
+      "/app/page.js",
+    );
+    expect(jsxInJs?.code).not.toContain("jsx-client-dep");
+    expect(jsxInJs?.code).toContain("<main>page</main>");
 
     const optionalMeta = transform.handler.call(
       { environment: { name: "rsc", config: { consumer: "server", env, define: {} } } },
