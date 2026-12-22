@@ -8,6 +8,7 @@
  * dev, Next.js shows the same message in its error overlay.
  */
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { createBuilder, type Plugin, type ViteDevServer } from "vite";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -15,6 +16,12 @@ import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-scss-npm-import-bad");
+// A helper of the user's own, bundled at a `dist/node/chunks/` path like Vite's,
+// with functions named like Vite's `@import` readers. Loaded with Node's own
+// require, so its frames name the file where it is.
+const userHelper = createRequire(import.meta.url)(
+  path.join(FIXTURE, "plugin-helper/dist/node/chunks/index.js"),
+) as { read(file: string): string };
 const APP_FIXTURE = path.resolve(import.meta.dirname, "fixtures/app-css-import-bad");
 const tempDirs: string[] = [];
 const servers: ViteDevServer[] = [];
@@ -140,7 +147,8 @@ describe("CSS Import from node_modules", () => {
 
     // The stylesheet `@import`s `plugin-input.css` (which resolves), and has
     // the same text in a comment and a string, but the failed read is the
-    // plugin's own, in a helper named like postcss-import's reader.
+    // plugin's own, in a helper named and placed like Vite's postcss-import
+    // loader (`load` in `dist/node/chunks/`).
     it("keeps a PostCSS plugin's own ENOENT as it is", async () => {
       const { server, baseUrl } = await startDevServer();
       const send = vi.spyOn(server.environments.client.hot, "send");
@@ -283,7 +291,9 @@ describe("CSS Import from node_modules (experimental.useLightningcss)", () => {
 
   // Vite passes `css.lightningcss` to Lightning CSS's bundler and prefixes
   // whatever it throws with `[lightningcss]`, a visitor's own error included.
-  // styles/plugin-input.css has no `@import`.
+  // styles/plugin-input.css has no `@import`. The visitor reads through a
+  // helper named and placed like Vite's Lightning CSS reader (`read` in
+  // `dist/node/chunks/`).
   it("keeps a Lightning CSS visitor's ENOENT as it is", async () => {
     const root = await isolatedFixture();
     const visitorReadingMissingFile: Plugin = {
@@ -293,7 +303,7 @@ describe("CSS Import from node_modules (experimental.useLightningcss)", () => {
           lightningcss: {
             visitor: {
               StyleSheet() {
-                readFileSync("visitor-input.css", "utf-8");
+                userHelper.read("visitor-input.css");
               },
             },
           },

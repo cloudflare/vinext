@@ -25,12 +25,13 @@
  * `css.lightningcss` visitor. What tells them apart is who opened the file.
  * For an `@import`, it is Vite's own reader: the `load` option it gives
  * postcss-import, or the `read` hook it gives Lightning CSS, in Vite's
- * bundled `node/chunks/*.js`. So that is the first frame on the error's stack
- * below Node's own `node:` frames, in dev and in a Rolldown build. Nothing
- * else on the error says it: the CSS Vite puts on it is only the top-level
- * stylesheet's, and Vite reports the failed resolve only as a log line. If a
- * Vite upgrade renames those functions or moves that file, the error keeps
- * Vite's ENOENT message, as before.
+ * bundled `node/chunks/*.js`, in its package under `node_modules`. So that is
+ * the first frame on the error's stack below Node's own `node:` frames, in dev
+ * and in a Rolldown build. Nothing else on the error says it: the CSS Vite
+ * puts on it is only the top-level stylesheet's, and Vite reports the failed
+ * resolve only as a log line. If a Vite upgrade renames those functions or
+ * moves that file, or Vite runs from outside `node_modules` (a linked
+ * checkout), the error keeps Vite's ENOENT message, as before.
  *
  * Kept free of Node imports: the request error log, which also runs on
  * Workers, calls it.
@@ -45,8 +46,12 @@ import { isUnknownRecord } from "./record.js";
 // `at read (file:///…/vite/dist/node/chunks/node.js:37948:24)`
 const ENOENT_MESSAGE_RE = /^\[(postcss|lightningcss)\] ENOENT: /;
 const VITE_IMPORT_READER = { postcss: "load", lightningcss: "read" } as const;
+// The frame must be in the installed `vite` package (`dist/node/chunks/`) or
+// Vite+'s `@voidzero-dev/vite-plus-core` (`dist/vite/node/chunks/`), which
+// may also be installed as `vite`: a user's own bundle can have a
+// `dist/node/chunks/` directory too.
 const VITE_IMPORT_READER_FRAME_RE =
-  /^at (?:async )?(?:Object\.)?(\w+) \([^\n]*[\\/]dist[\\/](?:vite[\\/])?node[\\/]chunks[\\/][\w.-]+\.js:\d+:\d+\)$/;
+  /^at (?:async )?(?:Object\.)?(\w+) \([^\n]*[\\/]node_modules[\\/](?:vite|@voidzero-dev[\\/]vite-plus-core)[\\/]dist[\\/](?:vite[\\/])?node[\\/]chunks[\\/][\w.-]+\.js:\d+:\d+\)$/;
 // Node's own frames, such as `at async open (node:internal/fs/promises:1345:25)`.
 const NODE_FRAME_RE = /^at (?:[^\n]* \()?node:[^\n]*$/;
 
