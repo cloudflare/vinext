@@ -1,0 +1,126 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { describe, expect, it } from "vite-plus/test";
+import { serveNodeHostImageOptimization } from "../packages/vinext/src/server/image-source-host.js";
+import { createNodeImageSourceHost } from "../packages/vinext/src/server/node-request-mocks.js";
+
+// The mocked request and response the Vite dev and preview hosts dispatch an
+// image source with, ported from Next.js' createRequestResponseMocks
+// (packages/next/src/server/lib/mock-request.ts).
+
+type Handler = (req: IncomingMessage, res: ServerResponse, next: (error?: unknown) => void) => void;
+
+const imageRequest = { headers: { host: "localhost" }, socket: {} } as unknown as IncomingMessage;
+
+function fetchSource(handler: Handler, maximumResponseBody = 50_000_000) {
+  const host = createNodeImageSourceHost(handler);
+  return host(
+    imageRequest,
+    "/source.png",
+    "GET",
+    new AbortController().signal,
+    maximumResponseBody,
+  );
+}
+
+// A 1x1 PNG.
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+describe("createNodeImageSourceHost", () => {
+  it("lets writeHead's flat header list replace headers set with setHeader", async () => {
+    const response = await fetchSource((_req, res) => {
+      res.setHeader("ETag", '"old"');
+      res.setHeader("Cache-Control", "no-store");
+      res.writeHead(200, ["ETag", '"new"', "X-Value", "a", "X-Value", "b"]);
+      res.end(PNG);
+    });
+    expect(response?.headers.get("etag")).toBe('"new"');
+    expect(response?.headers.get("cache-control")).toBe("no-store");
+    // Like Node, a name the list repeats keeps every value.
+    expect(response?.headers.get("x-value")).toBe("a, b");
+  });
+
+  it("lets writeHead's header pairs and object replace headers set with setHeader", async () => {
+    const pairs = await fetchSource((_req, res) => {
+      res.setHeader("ETag", '"old"');
+      (res.writeHead as (status: number, headers: unknown) => ServerResponse)(200, [
+        ["ETag", '"new"'],
+      ]);
+      res.end(PNG);
+    });
+    expect(pairs?.headers.get("etag")).toBe('"new"');
+
+    const object = await fetchSource((_req, res) => {
+      res.setHeader("ETag", '"old"');
+      res.writeHead(200, { ETag: '"new"' });
+      res.end(PNG);
+    });
+    expect(object?.headers.get("etag")).toBe('"new"');
+  });
+
+  it("holds no more than one byte past maximumResponseBody and stops the writer", async () => {
+    const writable: boolean[] = [];
+    let destroyed = false;
+    const response = await fetchSource((_req, res) => {
+      res.writeHead(200);
+      // Written synchronously, before anything reads the body.
+      const chunk = Buffer.alloc(64, 1);
+      for (let i = 0; i < 1000; i++) {
+        res.write(chunk);
+        writable.push(!res.destroyed);
+      }
+      destroyed = res.destroyed;
+      res.end();
+    }, 100);
+    expect(response?.status).toBe(200);
+    expect(destroyed).toBe(true);
+    // The second write crosses the limit; nothing after it is taken.
+    expect(writable.slice(0, 3)).toEqual([true, false, false]);
+    const body = new Uint8Array(await response!.arrayBuffer());
+    expect(body.byteLength).toBe(101);
+  });
+
+  it("answers 413 for a source past images.maximumResponseBody", async () => {
+    const host = createNodeImageSourceHost((_req, res) => {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.write(PNG);
+      res.end(Buffer.alloc(1_000_000));
+    });
+    const response = await serveNodeHostImageOptimization(
+      new Request("http://localhost/_next/image?url=%2Fsource.png&w=64&q=75"),
+      {
+        allowedWidths: [64],
+        imageConfig: { maximumResponseBody: 1000 },
+        isDev: true,
+        basePath: "",
+        assetPrefix: "",
+        fetchSource: (sourceUrl, method, signal, maximumResponseBody) =>
+          host(imageRequest, sourceUrl, method, signal, maximumResponseBody),
+      },
+    );
+    expect(response.status).toBe(413);
+  });
+
+  it("serves a source within images.maximumResponseBody", async () => {
+    const host = createNodeImageSourceHost((_req, res) => {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(PNG);
+    });
+    const response = await serveNodeHostImageOptimization(
+      new Request("http://localhost/_next/image?url=%2Fsource.png&w=64&q=75"),
+      {
+        allowedWidths: [64],
+        imageConfig: { maximumResponseBody: PNG.byteLength },
+        isDev: true,
+        basePath: "",
+        assetPrefix: "",
+        fetchSource: (sourceUrl, method, signal, maximumResponseBody) =>
+          host(imageRequest, sourceUrl, method, signal, maximumResponseBody),
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(PNG));
+  });
+});

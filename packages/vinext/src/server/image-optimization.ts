@@ -637,7 +637,7 @@ const DEFAULT_MINIMUM_CACHE_TTL = 14400;
  * Next.js's default `images.maximumResponseBody`: the most it reads of a
  * source before answering 413.
  */
-const DEFAULT_MAXIMUM_RESPONSE_BODY = 50_000_000;
+export const DEFAULT_MAXIMUM_RESPONSE_BODY = 50_000_000;
 
 /**
  * Content-Security-Policy for image optimization responses.

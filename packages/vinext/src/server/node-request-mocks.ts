@@ -62,7 +62,10 @@ function isNullBodyStatus(status: number): boolean {
  * A ServerResponse whose head and body become a Fetch Response, settled once
  * the head is committed: at writeHead, the first write, or the end. Like
  * Next.js' MockedResponse, it references no socket, so nothing watching the
- * requester's connection ends it early.
+ * requester's connection ends it early, and it holds no more of the body than
+ * `maximumResponseBody` allows: once a write crosses it, the body ends with
+ * one byte past the limit, for the reader to answer 413, and the response is
+ * destroyed, which stops the writer.
  */
 class MockedResponse extends Writable {
   statusCode = 200;
@@ -76,10 +79,18 @@ class MockedResponse extends Writable {
   #controller: ReadableStreamDefaultController<Uint8Array> | null = null;
   readonly #body: ReadableStream<Uint8Array>;
   readonly #onHead: (response: Response | null) => void;
+  readonly #maximumResponseBody: number;
+  #bodySize = 0;
+  #bodyClosed = false;
 
-  constructor(req: MockedRequest, onHead: (response: Response | null) => void) {
+  constructor(
+    req: MockedRequest,
+    maximumResponseBody: number,
+    onHead: (response: Response | null) => void,
+  ) {
     super();
     this.req = req;
+    this.#maximumResponseBody = maximumResponseBody;
     this.#onHead = onHead;
     this.#body = new ReadableStream<Uint8Array>({
       start: (controller) => {
@@ -93,7 +104,7 @@ class MockedResponse extends Writable {
     // A destroy with an error is reported to the reader, never thrown.
     this.on("error", () => {});
     this.on("close", () => {
-      if (this.finished) return;
+      if (this.finished || this.#bodyClosed) return;
       this.#onHead(null);
       try {
         this.#controller?.error(new Error("The internal response was closed before it ended"));
@@ -154,13 +165,20 @@ class MockedResponse extends Writable {
     } else {
       headers = statusMessage;
     }
+    // As in Node, headers passed to writeHead replace those set with
+    // setHeader.
     if (Array.isArray(headers)) {
-      // A flat [name, value, ...] list, or a list of [name, value] pairs.
       if (headers.length > 0 && Array.isArray(headers[0])) {
+        // A list of [name, value] pairs.
         for (const [name, value] of headers as [string, HeaderValue][]) {
-          this.appendHeader(name, Array.isArray(value) ? value : String(value));
+          if (name) this.setHeader(name, value);
         }
       } else {
+        // A flat [name, value, ...] list, which may repeat a name: Node
+        // removes the names it lists, then appends each value.
+        for (let i = 0; i + 1 < headers.length; i += 2) {
+          this.removeHeader(String(headers[i]));
+        }
         for (let i = 0; i + 1 < headers.length; i += 2) {
           this.appendHeader(String(headers[i]), String(headers[i + 1]));
         }
@@ -201,7 +219,7 @@ class MockedResponse extends Writable {
       encoding = undefined;
     }
     this.#commit();
-    if (!this.destroyed && chunk != null) {
+    if (!this.destroyed && !this.#bodyClosed && chunk != null) {
       const bytes =
         typeof chunk === "string"
           ? Buffer.from(chunk, encoding)
@@ -209,16 +227,35 @@ class MockedResponse extends Writable {
             ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
             : new Uint8Array(chunk as ArrayBuffer);
       if (bytes.byteLength > 0 && !isNullBodyStatus(this.statusCode)) {
+        const room = this.#maximumResponseBody + 1 - this.#bodySize;
+        const overLimit = bytes.byteLength >= room;
+        // A copy, since a writer may reuse its buffer.
+        const held = bytes.slice(0, overLimit ? room : bytes.byteLength);
+        this.#bodySize += held.byteLength;
         try {
-          // A copy, since a writer may reuse its buffer.
-          this.#controller?.enqueue(bytes.slice());
+          this.#controller?.enqueue(held);
         } catch {
           /* the reader stopped */
+        }
+        if (overLimit) {
+          // Past the limit: end the body with what the reader needs to answer
+          // 413, and stop the writer, as Next.js destroys its response.
+          this.#closeBody();
+          this.destroy();
         }
       }
     }
     callback?.();
     return true;
+  }
+
+  #closeBody(): void {
+    this.#bodyClosed = true;
+    try {
+      this.#controller?.close();
+    } catch {
+      /* the reader stopped */
+    }
   }
 
   override end(
@@ -235,13 +272,10 @@ class MockedResponse extends Writable {
     }
     if (this.destroyed || this.finished) return this;
     if (chunk != null) this.write(chunk, encoding);
+    if (this.destroyed) return this;
     this.#commit();
     this.finished = true;
-    try {
-      this.#controller?.close();
-    } catch {
-      /* the reader stopped */
-    }
+    this.#closeBody();
     super.end(callback);
     return this;
   }
@@ -295,7 +329,7 @@ type ConnectHandler = (
  * host check and the URL the handlers build read.
  */
 export function createNodeImageSourceHost(handler: ConnectHandler): NodeImageSourceHost {
-  return (req, sourceUrl, method, signal) =>
+  return (req, sourceUrl, method, signal, maximumResponseBody) =>
     new Promise<Response | null>((resolve) => {
       if (signal.aborted) {
         resolve(null);
@@ -304,7 +338,7 @@ export function createNodeImageSourceHost(handler: ConnectHandler): NodeImageSou
       const headers: IncomingHttpHeaders = {};
       if (req.headers.host) headers.host = req.headers.host;
       const mockedReq = new MockedRequest(sourceUrl, method, headers, req.socket);
-      const mockedRes = new MockedResponse(mockedReq, resolve);
+      const mockedRes = new MockedResponse(mockedReq, maximumResponseBody, resolve);
       // Like Next.js, an aborted image request stops whatever is writing the
       // source.
       const onAbort = () => mockedRes.destroy();

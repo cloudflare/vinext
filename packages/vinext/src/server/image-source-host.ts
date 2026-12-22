@@ -11,6 +11,7 @@
 import type { IncomingMessage } from "node:http";
 import { assetPrefixPathname, isNextStaticPath } from "../utils/asset-prefix.js";
 import {
+  DEFAULT_MAXIMUM_RESPONSE_BODY,
   handleImageOptimization,
   imageSourceMethod,
   invalidImageSourceResponse,
@@ -28,12 +29,15 @@ const NODE_IMAGE_SOURCE_HOST = Symbol.for("vinext.node-image-source-host");
  * Dispatch a request for a local image source through the server's own
  * request handling, as a mocked request on the image request's socket, with no
  * header but Host. Resolves to what it answered, or null when nothing did.
+ * Like Next.js' MockedResponse, it holds at most `maximumResponseBody` bytes
+ * and one more, so the reader answers 413, and stops the writer there.
  */
 export type NodeImageSourceHost = (
   req: IncomingMessage,
   sourceUrl: string,
   method: string,
   signal: AbortSignal,
+  maximumResponseBody: number,
 ) => Promise<Response | null>;
 
 /**
@@ -60,8 +64,16 @@ export type NodeHostImageOptions = {
   isDev: boolean;
   basePath: string;
   assetPrefix: string;
-  /** Fetch a source: `sourceUrl` is its path and query, `method` the method to run it with. */
-  fetchSource(sourceUrl: string, method: string, signal: AbortSignal): Promise<Response | null>;
+  /**
+   * Fetch a source: `sourceUrl` is its path and query, `method` the method to
+   * run it with, and `maximumResponseBody` the most of its body to hold.
+   */
+  fetchSource(
+    sourceUrl: string,
+    method: string,
+    signal: AbortSignal,
+    maximumResponseBody: number,
+  ): Promise<Response | null>;
 };
 
 /**
@@ -76,6 +88,8 @@ export function serveNodeHostImageOptimization(
   options: NodeHostImageOptions,
 ): Promise<Response> {
   const assetPathPrefix = assetPrefixPathname(options.assetPrefix);
+  const maximumResponseBody =
+    options.imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   return handleImageOptimization(
     imageRequest,
     {
@@ -84,6 +98,7 @@ export function serveNodeHostImageOptimization(
           imageUrl,
           imageSourceMethod(imageRequest),
           imageRequest.signal,
+          maximumResponseBody,
         );
         if (response === null) return invalidImageSourceResponse();
         if (!isRouteImageSourceStatus(response.status)) {
@@ -146,8 +161,8 @@ export async function serveImageSignalOnNodeHost(
   });
   const image = await serveNodeHostImageOptimization(imageRequest, {
     ...options,
-    fetchSource: (sourceUrl, method, abortSignal) =>
-      (host as NodeImageSourceHost)(req, sourceUrl, method, abortSignal),
+    fetchSource: (sourceUrl, method, abortSignal, maximumResponseBody) =>
+      (host as NodeImageSourceHost)(req, sourceUrl, method, abortSignal, maximumResponseBody),
   });
   return withImageSignalHeaders(image, signal);
 }
