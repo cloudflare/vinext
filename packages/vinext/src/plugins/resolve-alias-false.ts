@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import MagicString from "magic-string";
 import { toSlash } from "pathslash";
-import type { EnvironmentOptions, Plugin } from "vite";
+import type { Plugin } from "vite";
 import { escapeRegExp } from "../utils/regex.js";
 import {
   parseModuleRecord,
@@ -23,12 +23,6 @@ import { magicStringTransformResult, type MagicStringTransformResult } from "./t
 export const EMPTY_ALIAS_TARGET = toSlash(
   fileURLToPath(new URL("./empty-alias-module.css", import.meta.url)),
 );
-
-/**
- * Webpack `resolve.alias` keys set to `false` in only one compiler: `client`
- * for the browser environment, `server` for the RSC and SSR environments.
- */
-export type EnvironmentFalseAliases = { client: string[]; server: string[] };
 
 /**
  * The pattern of a `false` alias key, in a RegExp: the key, then an optional
@@ -94,28 +88,22 @@ const EMPTY_EXPORTS_ID_PREFIX = `\0${EMPTY_EXPORTS_SPECIFIER_PREFIX}`;
  *
  * Apps without a `false` alias don't get the plugin in any environment.
  */
-export function createResolveAliasFalsePlugin(
-  getAliases: () => Record<string, string>,
-  getEnvironmentFalseAliases: () => EnvironmentFalseAliases,
-): Plugin {
-  const pluginFor = (consumer: "client" | "server"): Plugin | null =>
-    createEmptyAliasModulePlugin(
-      falseAliasSpecifiers(getAliases()),
-      getEnvironmentFalseAliases()[consumer],
-    );
+export function createResolveAliasFalsePlugin(getAliases: () => Record<string, string>): Plugin {
+  const pluginFor = (): Plugin | null =>
+    createEmptyAliasModulePlugin(falseAliasSpecifiers(getAliases()));
 
   return {
     name: "vinext:resolve-alias-false",
-    configEnvironment(name, config: EnvironmentOptions) {
-      const plugin = pluginFor(config.consumer ?? (name === "client" ? "client" : "server"));
+    configEnvironment() {
+      const plugin = pluginFor();
       if (!plugin) return;
       // The dependency optimizer bundles with its own Rolldown pipeline, which
       // applies `resolve.alias` but no Vite plugins. Pre-bundled dependencies
       // that import an aliased specifier need the same module and rewrite.
       return { optimizeDeps: { rolldownOptions: { plugins: [plugin] } } };
     },
-    applyToEnvironment(environment) {
-      return pluginFor(environment.config.consumer) ?? false;
+    applyToEnvironment() {
+      return pluginFor() ?? false;
     },
   };
 }
@@ -125,14 +113,8 @@ export function createResolveAliasFalsePlugin(
  * workers with a plugin container of their own, built from `worker.plugins`,
  * which inherits `resolve.alias` but not this plugin.
  */
-export function createResolveAliasFalseWorkerPlugins(
-  aliases: Record<string, string>,
-  environmentFalseAliases: EnvironmentFalseAliases,
-): Plugin[] {
-  const plugin = createEmptyAliasModulePlugin(
-    falseAliasSpecifiers(aliases),
-    environmentFalseAliases.client,
-  );
+export function createResolveAliasFalseWorkerPlugins(aliases: Record<string, string>): Plugin[] {
+  const plugin = createEmptyAliasModulePlugin(falseAliasSpecifiers(aliases));
   return plugin ? [plugin] : [];
 }
 
@@ -142,20 +124,8 @@ function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
     .map(([specifier]) => specifier);
 }
 
-/**
- * The plugin for one environment, or `null` when nothing in it is aliased to
- * `false`. `aliasedSpecifiers` reach the empty module through `resolve.alias`;
- * `environmentSpecifiers`, which `resolve.alias` (shared by every environment)
- * leaves out, are claimed here.
- */
-function createEmptyAliasModulePlugin(
-  aliasedSpecifiers: string[],
-  environmentSpecifiers: readonly string[],
-): Plugin | null {
-  const environmentOnly = environmentSpecifiers.filter(
-    (specifier) => !aliasedSpecifiers.includes(specifier),
-  );
-  const specifiers = [...aliasedSpecifiers, ...environmentOnly];
+/** The plugin, or `null` when nothing is aliased to `false`. */
+function createEmptyAliasModulePlugin(specifiers: string[]): Plugin | null {
   if (specifiers.length === 0) return null;
   const specifierPattern = `(?:${specifiers.map(escapeRegExp).join("|")})`;
   const specifierRe = new RegExp(`^(?:${specifiers.map(falseAliasKeyPattern).join("|")})$`, "s");
@@ -185,7 +155,6 @@ function createEmptyAliasModulePlugin(
       async handler(id, importer) {
         if (isEmptyAliasId(id)) return EMPTY_ALIAS_MODULE_ID;
         if (id.startsWith(EMPTY_EXPORTS_SPECIFIER_PREFIX)) return `\0${id}`;
-        if (environmentOnly.includes(falseAliasRequestKey(id))) return EMPTY_ALIAS_MODULE_ID;
         // The aliased specifier itself reaches this hook ahead of the alias
         // resolver. Resolve it as Vite would, so an explicit user alias for it
         // still wins, and claim it only when it reaches the alias target.

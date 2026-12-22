@@ -1970,13 +1970,9 @@ module.exports = function withManifest(config = {}) {
     const config = await resolveNextConfig(rawConfig, tmpDir);
 
     expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
-    // A key set to `false` for one compiler only applies to its environments.
+    // A key set to `false` for one compiler only is ignored.
     expect(config.aliases).not.toHaveProperty("client-lib");
     expect(config.aliases).not.toHaveProperty("server-lib");
-    expect(config.environmentFalseAliases).toEqual({
-      client: ["client-lib"],
-      server: ["server-lib"],
-    });
   });
 
   it("does not attribute turbopack aliases to webpack support warnings", async () => {
@@ -3223,7 +3219,6 @@ describe("detectNextIntlConfig", () => {
       mdx: null,
       nextIntlCatalogLoader: null,
       aliases: {},
-      environmentFalseAliases: { client: [], server: [] },
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
       allowedRevalidateHeaderKeys: [],

@@ -22,7 +22,7 @@
 // - `lib/assignment.js`: assignments to the imported bindings;
 // - `overridden-lib`: a `false` alias a user Vite alias overrides;
 // - `/api/per-compiler` and `/client`: webpack aliases set to `false` for one
-//   compiler only (`isServer`);
+//   compiler only (`isServer`), which vinext ignores;
 // - `#optional?query`: a package-internal specifier is aliased only exactly.
 
 import fs from "node:fs/promises";
@@ -62,15 +62,12 @@ const SUBPATH_VALUES = {
 };
 
 // The webpack hook aliases `per-compiler-lib/client` to `false` for the client
-// compiler, and `per-compiler-lib/server` for the server compiler. Route
-// handlers and SSR take the server compiler's aliases.
-const PER_COMPILER_ROUTE_VALUES = {
-  clientFalse: { value: "per-compiler-client-module" },
-  serverFalseIsUndefined: true,
-};
-const PER_COMPILER_SSR_VALUES = {
+// compiler only, and `per-compiler-lib/server` for the server compiler only.
+// vinext's `resolve.alias` is shared by every environment, so it ignores a
+// `false` alias set for one compiler only rather than applying it to both.
+const PER_COMPILER_VALUES = {
   clientFalseValue: "per-compiler-client-module",
-  serverFalseIsUndefined: true,
+  serverFalseValue: "per-compiler-server-module",
 };
 
 const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
@@ -174,30 +171,20 @@ describe("resolve-alias-false (dev)", () => {
   });
 
   describe("per-compiler webpack aliases", () => {
-    it("applies the server compiler's false aliases to route handlers", async () => {
-      expect(await getJson(baseUrl, "/api/per-compiler")).toEqual(PER_COMPILER_ROUTE_VALUES);
+    it("ignores a false alias set for one compiler only in route handlers and SSR", async () => {
+      expect(await getJson(baseUrl, "/api/per-compiler")).toEqual(PER_COMPILER_VALUES);
+      expect(await getClientValues(baseUrl, "per-compiler-values")).toEqual(PER_COMPILER_VALUES);
     });
 
-    it("applies the server compiler's false aliases to SSR", async () => {
-      expect(await getClientValues(baseUrl, "per-compiler-values")).toEqual(
-        PER_COMPILER_SSR_VALUES,
-      );
-    });
-
-    it("applies the client compiler's false aliases to the browser", async () => {
+    it("ignores a false alias set for one compiler only in the browser", async () => {
       const importer = path.join(FIXTURE_DIR, "app/client/per-compiler.tsx");
-      const resolve = async (env: "client" | "ssr" | "rsc", id: string) =>
-        (await server.environments[env].pluginContainer.resolveId(id, importer))?.id ?? null;
-      expect(await resolve("client", "per-compiler-lib/client")).toBe(EMPTY_ALIAS_MODULE_ID);
-      // The browser's copy may be pre-bundled (`deps/per-compiler-lib_server.js`).
-      expect(await resolve("client", "per-compiler-lib/server")).toMatch(
-        /\/per-compiler-lib[/_]server\.js(?:\?|$)/,
-      );
-      for (const env of ["ssr", "rsc"] as const) {
-        expect(await resolve(env, "per-compiler-lib/client")).toMatch(
-          /\/per-compiler-lib\/client\.js(?:\?|$)/,
+      for (const name of ["client", "server"]) {
+        const resolved = await server.environments.client.pluginContainer.resolveId(
+          `per-compiler-lib/${name}`,
+          importer,
         );
-        expect(await resolve(env, "per-compiler-lib/server")).toBe(EMPTY_ALIAS_MODULE_ID);
+        // The browser's copy may be pre-bundled (`deps/per-compiler-lib_client.js`).
+        expect(resolved?.id).toMatch(new RegExp(`/per-compiler-lib[/_]${name}\\.js(?:\\?|$)`));
       }
     });
   });
@@ -316,14 +303,11 @@ describe("resolve-alias-false (dev, user Vite alias)", () => {
 
   beforeAll(async () => {
     // `overridden-lib` is aliased to `false` in next.config.mjs, and to a real
-    // module here, and so is `per-compiler-lib/server`, which only the server
-    // compiler aliases to `false`. Explicit Vite aliases take precedence over
-    // next.config ones.
-    const userAliasTarget = path.join(FIXTURE_DIR, "lib/user-alias-target.js");
+    // module here. Explicit Vite aliases take precedence over next.config ones.
     ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
       appRouter: true,
       resolve: {
-        alias: { "overridden-lib": userAliasTarget, "per-compiler-lib/server": userAliasTarget },
+        alias: { "overridden-lib": path.join(FIXTURE_DIR, "lib/user-alias-target.js") },
       },
     }));
   }, 60_000);
@@ -335,17 +319,6 @@ describe("resolve-alias-false (dev, user Vite alias)", () => {
   it("resolves a dependency's import to the user alias target during SSR", async () => {
     const { html } = await fetchHtml(baseUrl, "/client");
     expect(html).toContain("from-user-alias");
-  });
-
-  it("resolves a specifier aliased to false for one compiler to the user alias target", async () => {
-    const importer = path.join(FIXTURE_DIR, "app/api/per-compiler/route.js");
-    for (const env of ["rsc", "ssr"] as const) {
-      const resolved = await server.environments[env].pluginContainer.resolveId(
-        "per-compiler-lib/server",
-        importer,
-      );
-      expect(resolved?.id).toMatch(/\/lib\/user-alias-target\.js(?:\?|$)/);
-    }
   });
 
   it("pre-bundles a dependency for the browser against the user alias target", async () => {
@@ -434,9 +407,9 @@ describe("resolve-alias-false (production)", () => {
     expect(await getClientValues(baseUrl, "dependency-values")).toEqual(CLIENT_VALUES);
   });
 
-  it("applies each compiler's false aliases to its environments", async () => {
-    expect(await getJson(baseUrl, "/api/per-compiler")).toEqual(PER_COMPILER_ROUTE_VALUES);
-    expect(await getClientValues(baseUrl, "per-compiler-values")).toEqual(PER_COMPILER_SSR_VALUES);
+  it("ignores a false alias set for one compiler only", async () => {
+    expect(await getJson(baseUrl, "/api/per-compiler")).toEqual(PER_COMPILER_VALUES);
+    expect(await getClientValues(baseUrl, "per-compiler-values")).toEqual(PER_COMPILER_VALUES);
     const clientDir = path.join(outDir ?? "", "client");
     const scripts = (await fs.readdir(clientDir, { recursive: true })).filter((file) =>
       file.endsWith(".js"),
@@ -445,7 +418,7 @@ describe("resolve-alias-false (production)", () => {
       await Promise.all(scripts.map((file) => fs.readFile(path.join(clientDir, file), "utf8")))
     ).join("\n");
     expect(js).toContain("per-compiler-server-module");
-    expect(js).not.toContain("per-compiler-client-module");
+    expect(js).toContain("per-compiler-client-module");
   });
 
   it("bundles a stylesheet that imports the aliased module", async () => {

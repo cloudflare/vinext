@@ -21,10 +21,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
-import {
-  EMPTY_ALIAS_TARGET,
-  type EnvironmentFalseAliases,
-} from "../plugins/resolve-alias-false.js";
+import { EMPTY_ALIAS_TARGET } from "../plugins/resolve-alias-false.js";
 import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 import type { RelayLanguage, ResolvedRelayConfig } from "../plugins/relay.js";
@@ -674,13 +671,6 @@ export type ResolvedNextConfig = {
    * alias set to `false` maps to `EMPTY_ALIAS_TARGET`.
    */
   aliases: Record<string, string>;
-  /**
-   * Webpack `resolve.alias` keys set to `false` in only one of the client and
-   * server compilers (`isServer`), so missing from `aliases`. Their imports
-   * resolve to the empty module only in that compiler's environments: `client`
-   * in the browser environment, `server` in the RSC and SSR environments.
-   */
-  environmentFalseAliases: EnvironmentFalseAliases;
   /** Extra allowed origins for dev server access (from allowedDevOrigins). */
   allowedDevOrigins: string[];
   /** Extra allowed origins for server action CSRF validation (from experimental.serverActions.allowedOrigins). */
@@ -2290,7 +2280,6 @@ export async function resolveNextConfig(
       mdx: null,
       nextIntlCatalogLoader: null,
       aliases: {},
-      environmentFalseAliases: { client: [], server: [] },
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
       allowedRevalidateHeaderKeys: [],
@@ -2760,7 +2749,6 @@ export async function resolveNextConfig(
     nextIntlCatalogLoader:
       webpackProbe.nextIntlCatalogLoader ?? extractTurbopackNextIntlCatalogLoader(config, root),
     aliases,
-    environmentFalseAliases: webpackProbe.environmentFalseAliases,
     allowedDevOrigins,
     serverActionsAllowedOrigins,
     allowedRevalidateHeaderKeys: Array.isArray(experimental?.allowedRevalidateHeaderKeys)
@@ -2913,26 +2901,19 @@ function normalizeAliasEntries(
 /**
  * Webpack's `resolve.alias` is per compiler, so a config may set a key to
  * `false` only when `isServer` is (or isn't) true. The client probe's aliases
- * apply in every environment, and keep a `false` key only when the server
- * probe sets it to `false` too. A key set to `false` in only one probe is
- * returned for that compiler's environments.
+ * apply in every environment, so they keep a `false` key only when the server
+ * probe sets it to `false` too. A key set to `false` for one compiler only is
+ * ignored, as before `false` aliases were supported.
  */
-function splitWebpackFalseAliases(
+function dropOneSidedFalseAliases(
   clientAliases: Record<string, string>,
   serverAliases: Record<string, string>,
-): { aliases: Record<string, string>; environmentFalseAliases: EnvironmentFalseAliases } {
-  const isFalse = (aliases: Record<string, string>, key: string): boolean =>
-    aliases[key] === EMPTY_ALIAS_TARGET;
-  const aliases: Record<string, string> = {};
-  const client: string[] = [];
-  for (const [key, value] of Object.entries(clientAliases)) {
-    if (isFalse(clientAliases, key) && !isFalse(serverAliases, key)) client.push(key);
-    else aliases[key] = value;
-  }
-  const server = Object.keys(serverAliases).filter(
-    (key) => isFalse(serverAliases, key) && !isFalse(clientAliases, key),
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(clientAliases).filter(
+      ([key, value]) => value !== EMPTY_ALIAS_TARGET || serverAliases[key] === EMPTY_ALIAS_TARGET,
+    ),
   );
-  return { aliases, environmentFalseAliases: { client, server } };
 }
 
 function extractTurboAliases(config: NextConfig, root: string): Record<string, string> {
@@ -2995,7 +2976,6 @@ async function probeWebpackConfig(
   dev: boolean,
 ): Promise<{
   aliases: Record<string, string>;
-  environmentFalseAliases: EnvironmentFalseAliases;
   mdx: MdxOptions | null;
   nextIntlCatalogLoader: NextIntlCatalogLoader | null;
   resolveExtensions: string[] | null;
@@ -3007,7 +2987,6 @@ async function probeWebpackConfig(
   if (typeof config.webpack !== "function") {
     return {
       aliases: {},
-      environmentFalseAliases: { client: [], server: [] },
       mdx: null,
       nextIntlCatalogLoader: null,
       resolveExtensions: null,
@@ -3033,13 +3012,11 @@ async function probeWebpackConfig(
     // the shared Node process so they become visible to defines and
     // server-side code during the same build.
     invokeLoaderSideEffects(clientProbe.rules, root);
-    const { aliases, environmentFalseAliases } = splitWebpackFalseAliases(
-      normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
-      normalizeAliasEntries(serverProbe.config.resolve?.alias, root),
-    );
     return {
-      aliases,
-      environmentFalseAliases,
+      aliases: dropOneSidedFalseAliases(
+        normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
+        normalizeAliasEntries(serverProbe.config.resolve?.alias, root),
+      ),
       mdx: extractMdxOptionsFromRules(clientProbe.rules),
       nextIntlCatalogLoader: extractNextIntlCatalogLoader(clientProbe.rules),
       resolveExtensions: clientProbe.resolveExtensions,
@@ -3057,7 +3034,6 @@ async function probeWebpackConfig(
   } catch {
     return {
       aliases: {},
-      environmentFalseAliases: { client: [], server: [] },
       mdx: null,
       nextIntlCatalogLoader: null,
       resolveExtensions: null,

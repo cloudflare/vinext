@@ -18,7 +18,8 @@ export default {
   },
   webpack(config, { isServer }) {
     Object.assign(config.resolve.alias, aliases);
-    // Webpack aliases are per compiler: each of these is `false` in one only.
+    // Webpack aliases are per compiler: each of these is `false` in one only,
+    // which vinext ignores.
     config.resolve.alias[isServer ? "per-compiler-lib/server" : "per-compiler-lib/client"] = false;
     return config;
   },

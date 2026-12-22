@@ -292,7 +292,6 @@ import {
   createResolveAliasFalsePlugin,
   createResolveAliasFalseWorkerPlugins,
   EMPTY_ALIAS_TARGET,
-  type EnvironmentFalseAliases,
   falseAliasFind,
 } from "./plugins/resolve-alias-false.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
@@ -2358,17 +2357,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let hasAppDir = false;
   let hasPagesDir = false;
   let nextConfig: ResolvedNextConfig;
-  // The app's own Vite `resolve.alias` entries, ahead of vinext's.
-  let userViteAliasEntries: Alias[] = [];
-  // Webpack `false` aliases for one compiler, which the plugin claims itself
-  // rather than through `resolve.alias`. A user Vite alias for the same
-  // specifier wins, as it does over every next.config alias.
-  const environmentFalseAliases = (): EnvironmentFalseAliases => {
-    const notOverridden = (key: string) =>
-      !userViteAliasEntries.some((entry) => aliasFindMatches(entry.find, key));
-    const { client, server } = nextConfig.environmentFalseAliases;
-    return { client: client.filter(notOverridden), server: server.filter(notOverridden) };
-  };
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
   // The dev server's server.fs.deny list, which vinext:dev-deny-build-output
@@ -4878,7 +4866,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               find,
               replacement,
             }));
-        userViteAliasEntries = userAliasEntries;
         // Aliases that take precedence over a tsconfig mapping with the same key.
         const tsconfigOverridingAliases: Record<string, string> = {
           ...nextConfig.aliases,
@@ -5059,10 +5046,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             plugins: () => [
               createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
               createWorkerServerOnlyImportsPlugin(),
-              ...createResolveAliasFalseWorkerPlugins(
-                nextConfig.aliases,
-                environmentFalseAliases(),
-              ),
+              ...createResolveAliasFalseWorkerPlugins(nextConfig.aliases),
               ...(rscPluginModulePromise && resolvedRscPath
                 ? [
                     createWorkerUseServerPlugins({
@@ -7530,7 +7514,7 @@ export const loadServerActionClient = ${
       () => nextConfig.nextIntlCatalogLoader,
     ),
     // `false` entries of turbopack/webpack aliases resolve to an empty module.
-    createResolveAliasFalsePlugin(() => nextConfig.aliases, environmentFalseAliases),
+    createResolveAliasFalsePlugin(() => nextConfig.aliases),
     {
       name: "vinext:instrumentation-client-inject",
       enforce: "pre",
