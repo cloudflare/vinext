@@ -46,6 +46,7 @@ import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { tracePagesData, tracePagesDocument } from "./pages-execution-tracing.js";
 import {
   assertPagesStaticPathsUsage,
+  callPagesStaticPaths,
   rendersPagesStaticPathsUsageCheck,
 } from "./pages-static-paths-usage.js";
 
@@ -196,10 +197,9 @@ export function mergePagesDataProps(
 
 export type PagesPageModule = {
   default?: unknown;
-  getStaticPaths?: (context: {
-    locales: string[];
-    defaultLocale: string;
-  }) => Promise<PagesStaticPathsResult> | PagesStaticPathsResult;
+  // Any value: a truthy export that isn't a function fails the request
+  // (`callPagesStaticPaths`), as Next.js does.
+  getStaticPaths?: unknown;
   /**
    * Pages Router data-fetching context.
    *
@@ -1281,11 +1281,13 @@ export async function resolvePagesPageData(
   }
 
   // Draft mode bypasses the fallback gate entirely, as Next.js does
-  // (`hasStaticPaths && !isDraftMode` in pages-handler.ts).
+  // (`hasStaticPaths && !isDraftMode` in pages-handler.ts, where
+  // `hasStaticPaths = Boolean(getStaticPaths)`). Any truthy export is called,
+  // so one that isn't a function fails the request, as `next build` fails.
   if (
     !hasStoredEntry &&
     previewData === false &&
-    typeof options.pageModule.getStaticPaths === "function" &&
+    options.pageModule.getStaticPaths &&
     options.route.isDynamic
   ) {
     const staticPathsI18n = {
@@ -1294,7 +1296,7 @@ export async function resolvePagesPageData(
     };
     const pathsResult = options.knownNoFallbackRejection
       ? { paths: [], fallback: false as const }
-      : await options.pageModule.getStaticPaths({
+      : await callPagesStaticPaths<PagesStaticPathsResult>(options.pageModule.getStaticPaths, {
           locales: options.i18n.locales ?? [],
           defaultLocale: staticPathsI18n.defaultLocale ?? "",
         });

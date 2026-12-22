@@ -6,7 +6,7 @@ import {
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
 import {
-  callPagesStaticPathsForBuild,
+  callPagesStaticPaths,
   shouldCallPagesStaticPathsForBuild,
 } from "./pages-static-paths-usage.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
@@ -194,7 +194,7 @@ async function handlePagesStaticPathsEndpoint(
     const locales = parseLocales(url.searchParams.get("locales"));
     const defaultLocale = url.searchParams.get("defaultLocale") ?? "";
     const result = await runOutsideWorkStoreScope(() =>
-      callPagesStaticPathsForBuild(getStaticPaths, { locales, defaultLocale }),
+      callPagesStaticPaths(getStaticPaths, { locales, defaultLocale }),
     );
     return jsonResponse(staticPathsToJson(result));
   } catch (error) {

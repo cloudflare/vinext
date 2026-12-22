@@ -90,6 +90,7 @@ import { sanitizeDestination } from "../config/config-matchers.js";
 import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
 import {
   assertPagesStaticPathsUsage,
+  callPagesStaticPaths,
   rendersPagesStaticPathsUsageCheck,
 } from "./pages-static-paths-usage.js";
 import { createPagesDevModuleUrl } from "./pages-dev-module-url.js";
@@ -1267,8 +1268,12 @@ export function createSSRHandler(
         // Handle getStaticPaths for dynamic routes: validate the path,
         // respect `fallback: false` (return 404 for unlisted paths), and
         // render the loading shell for unlisted paths under `fallback: true`.
-        if (typeof pageModule.getStaticPaths === "function" && route.isDynamic) {
-          const pathsResult = await pageModule.getStaticPaths({
+        // Next.js dev calls any truthy export (base-server.ts), so one that
+        // isn't a function fails the request.
+        if (pageModule.getStaticPaths && route.isDynamic) {
+          const pathsResult = await callPagesStaticPaths<
+            { fallback?: boolean | "blocking"; paths?: PagesStaticPathsEntry[] } | undefined
+          >(pageModule.getStaticPaths, {
             locales: i18nConfig?.locales ?? [],
             defaultLocale: i18nConfig?.defaultLocale ?? "",
           });

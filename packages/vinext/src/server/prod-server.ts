@@ -98,7 +98,7 @@ import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-asse
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import {
-  callPagesStaticPathsForBuild,
+  callPagesStaticPaths,
   shouldCallPagesStaticPathsForBuild,
 } from "./pages-static-paths-usage.js";
 import { isUnknownRecord } from "../utils/record.js";
@@ -2959,7 +2959,7 @@ async function createPagesRouterRequestHandler(
           res.end();
           return;
         }
-        const result = await callPagesStaticPathsForBuild(getStaticPaths, {
+        const result = await callPagesStaticPaths(getStaticPaths, {
           locales,
           defaultLocale,
         });
