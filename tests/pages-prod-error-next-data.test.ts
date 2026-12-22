@@ -12,6 +12,14 @@ import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 //     { name: "Internal Server Error.", message: "500 - Internal Server Error.", statusCode: 500 }
 // The client reads it as initialData.err on hydration (client/index.tsx).
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-prod-error-next-data");
+const NOT_FOUND_500_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-prod-error-not-found-500",
+);
+const STATIC_I18N_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-prod-error-static-i18n",
+);
 
 const PROD_ERR = {
   name: "Internal Server Error.",
@@ -51,26 +59,36 @@ function nextData(html: string): any {
   return JSON.parse(match[1]);
 }
 
+type ProdFixture = { root: string; server: http.Server; baseUrl: string };
+
+async function startProdFixture(fixtureDir: string, prefix: string): Promise<ProdFixture> {
+  const root = await createIsolatedFixture(fixtureDir, prefix);
+  const outDir = path.join(root, "dist");
+  await buildPagesFixture(root, outDir);
+  const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+  const { server } = await startProdServer({ host: "127.0.0.1", port: 0, outDir });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Production server did not bind");
+  return { root, server, baseUrl: `http://127.0.0.1:${address.port}` };
+}
+
+async function stopProdFixture(fixture: ProdFixture | undefined): Promise<void> {
+  if (!fixture) return;
+  await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
+  await removeIsolatedFixture(fixture.root);
+}
+
 describe("Pages production error page __NEXT_DATA__.err", () => {
-  let root: string;
-  let server: http.Server;
+  let fixture: ProdFixture | undefined;
   let baseUrl: string;
 
   beforeAll(async () => {
-    root = await createIsolatedFixture(FIXTURE_DIR, "vinext-pages-prod-error-next-data-");
-    const outDir = path.join(root, "dist");
-    await buildPagesFixture(root, outDir);
-    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-    const started = await startProdServer({ host: "127.0.0.1", port: 0, outDir });
-    server = started.server;
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("Production server did not bind");
-    baseUrl = `http://127.0.0.1:${address.port}`;
+    fixture = await startProdFixture(FIXTURE_DIR, "vinext-pages-prod-error-next-data-");
+    baseUrl = fixture.baseUrl;
   }, 120_000);
 
   afterAll(async () => {
-    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (root) await removeIsolatedFixture(root);
+    await stopProdFixture(fixture);
   });
 
   it("serializes the generic production error when getServerSideProps throws", async () => {
@@ -94,4 +112,78 @@ describe("Pages production error page __NEXT_DATA__.err", () => {
     expect(data.err).toEqual(PROD_ERR);
     expect(html).not.toContain("secret detail");
   });
+});
+
+// A getStaticProps /500 that answers notFound sends the render error's
+// request to the 404 page. Next.js keeps the error on that request
+// (base-server.ts `invokeError`), and pages-handler.ts passes it to the
+// dynamic `_error` it renders as the 404 page. Probed on Next.js 16.2.7
+// (Turbopack): a getServerSideProps throw answers 404 with `page: "/_error"`
+// and the generic `err`; a plain miss has no `err`.
+describe("Pages production error page __NEXT_DATA__.err through a notFound /500", () => {
+  let fixture: ProdFixture | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixture = await startProdFixture(NOT_FOUND_500_FIXTURE_DIR, "vinext-pages-prod-error-nf500-");
+    baseUrl = fixture.baseUrl;
+  }, 120_000);
+
+  afterAll(async () => {
+    await stopProdFixture(fixture);
+  });
+
+  it("keeps the render error on the 404 page rendered for it", async () => {
+    const res = await fetch(`${baseUrl}/gssp-throw`);
+    const html = await res.text();
+    expect(res.status).toBe(404);
+    expect(html).toContain("error page");
+    const data = nextData(html);
+    expect(data.page).toBe("/_error");
+    expect(data.err).toEqual(PROD_ERR);
+    expect(html).not.toContain("secret detail");
+  });
+
+  it("leaves err out of a plain 404", async () => {
+    const res = await fetch(`${baseUrl}/missing`);
+    expect(res.status).toBe(404);
+    const data = nextData(await res.text());
+    expect(data.page).toBe("/_error");
+    expect(data).not.toHaveProperty("err");
+  });
+});
+
+// With i18n, `next build` lists the 500.html it builds from a static `_error`
+// per locale in the pages manifest (build/index.ts
+// `updatePagesManifestForExportedPage`), so base-server.ts answers a render
+// error with that prerendered document, which has no `err`. Probed on
+// Next.js 16.2.7 (Turbopack): `/err` and `/fr/err` answer 500 with
+// `page: "/_error"`, `nextExport: true` and no `err`. Without i18n the
+// manifest has no /500, so `_error` renders with the error, as above.
+describe("Pages production error page __NEXT_DATA__.err with a static _error under i18n", () => {
+  let fixture: ProdFixture | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    fixture = await startProdFixture(STATIC_I18N_FIXTURE_DIR, "vinext-pages-prod-error-i18n-");
+    baseUrl = fixture.baseUrl;
+  }, 120_000);
+
+  afterAll(async () => {
+    await stopProdFixture(fixture);
+  });
+
+  it.each(["/gssp-throw", "/fr/gssp-throw"])(
+    "serves the prerendered 500 document without err for %s",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`);
+      const html = await res.text();
+      expect(res.status).toBe(500);
+      expect(html).toContain("error page");
+      const data = nextData(html);
+      expect(data.page).toBe("/_error");
+      expect(data).not.toHaveProperty("err");
+      expect(html).not.toContain("secret detail");
+    },
+  );
 });

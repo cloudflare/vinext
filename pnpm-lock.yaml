@@ -2431,6 +2431,10 @@ importers:
 
   tests/fixtures/pages-prod-error-next-data: {}
 
+  tests/fixtures/pages-prod-error-not-found-500: {}
+
+  tests/fixtures/pages-prod-error-static-i18n: {}
+
   tests/fixtures/pages-proxy-headers-live-view: {}
 
   tests/fixtures/pages-route-url-query: {}
