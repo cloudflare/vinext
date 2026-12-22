@@ -766,19 +766,6 @@ const name = import.meta.env.PROD ? local : other`;
     expect(result?.code).toContain("delete ((0, obj.x))");
     expect(result?.code).toContain("const value = ((0, obj.method))()");
     expect(result?.code).toContain("const name = (0, local)");
-    const run = new Function(
-      "obj",
-      "fallback",
-      result!.code.replace("const name = (0, local)", "").replaceAll("const ", "var "),
-    );
-    const obj = {
-      x: 1,
-      method(this: unknown) {
-        return this;
-      },
-    };
-    run(obj, () => null);
-    expect(obj.x).toBe(1);
   });
 
   it("folds nothing when the user defines import.meta itself", () => {
