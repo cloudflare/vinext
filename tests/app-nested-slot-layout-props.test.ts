@@ -212,17 +212,15 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(second).toContain(JSON.stringify(JSON.stringify(["slug|y|d"])));
   });
 
-  it("catches a nested slot page's notFound() in its owner's not-found boundary (/nested-boundary/missing)", async () => {
+  it("lets a nested slot page's notFound() pass its owner's not-found boundary (/nested-boundary/missing)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-boundary/missing");
     expect(res.status).toBe(404);
-    // @outer/not-found.tsx replaces only @outer/layout's `inner` prop, as it
-    // would its `children`, and the route's layouts stay.
-    expect(html).toContain("nested boundary missing page");
-    expect(html).toContain('id="nested-boundary-outer-layout"');
-    expect(html).toContain("nested boundary outer missing page");
-    expect(html).toMatch(
-      /<div id="nested-boundary-outer-layout">.*nested boundary outer missing page.*nested boundary outer not found.*<\/div>/,
-    );
+    // Next.js gives @outer/not-found.tsx only to @outer/layout's `children`,
+    // not to its named `inner` prop, so the signal reaches a boundary above
+    // the layout rendering @outer: here the root's.
+    expect(html).not.toContain('<div id="nested-boundary-outer-layout">');
+    expect(html).not.toContain('<p id="nested-boundary-outer-not-found">');
+    expect(html).toMatch(/<h1 class="next-error-h1"[^>]*>404<\/h1>/);
   });
 
   it("gives a layout inside a nested slot the segments below its own folder (/nested-parallel/section/details)", async () => {

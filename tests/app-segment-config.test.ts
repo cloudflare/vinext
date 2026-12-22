@@ -585,6 +585,45 @@ describe("resolveAppPageSegmentConfig", () => {
       ),
     ).toBe("force-dynamic");
   });
+
+  it("lets a slot inside a nested slot's layout override that layout's dynamic and runtime", () => {
+    // `@outer/@inner/layout` is force-static on the edge and `@inner/default`
+    // sets nothing, while `@inner/@leaf/page` sets auto on Node.js. The leaf
+    // sits below the layout in the loader tree, so its values win.
+    const options = {
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              default: {},
+              layouts: [{ dynamic: "force-static", runtime: "edge" }],
+              layoutTreePositions: [0],
+              name: "inner",
+              nestedSlots: [
+                {
+                  name: "leaf",
+                  ownerTreePosition: 0,
+                  page: { dynamic: "auto", runtime: "nodejs" },
+                  routeSegments: [],
+                },
+              ],
+              ownerTreePosition: 0,
+              page: null,
+            },
+          ],
+          page: {},
+          routeSegments: [],
+        },
+      ],
+    };
+    expect(resolveAppPageSegmentConfig(options)).toMatchObject({
+      dynamicConfig: "auto",
+      runtime: "nodejs",
+    });
+  });
 });
 
 describe("resolveAppRouteHandlerFetchCacheMode", () => {
