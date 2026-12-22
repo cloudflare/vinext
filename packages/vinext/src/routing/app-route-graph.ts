@@ -1403,21 +1403,22 @@ function discoverSlotSubRoutes(
     const childrenCatchAll = childrenDefault ? null : findCatchAllPage(parentPageDir, matcher);
     const childrenFallback = childrenDefault ?? childrenCatchAll;
 
-    // An ancestor slot with only nested pages is left out of the parent route
-    // when none covers the parent's URL, but its catch-all can still cover a
-    // sub-route below it, as Next.js normalizes catch-alls against every
-    // matcher: @sidebar/content/[...slug] fills /content/foo, made by a child
-    // layout's content/@left/foo, though it doesn't cover /content.
+    // A slot with only nested pages, the parent's own or an ancestor's, is left
+    // out of the parent route when none covers the parent's URL, but its
+    // catch-all can still cover a sub-route below it, as Next.js normalizes
+    // catch-alls against every matcher: @sidebar/content/[...slug] fills
+    // /content/foo, made by a sibling @left/content/foo or a child layout's
+    // content/@left/foo, though it doesn't cover the parent's URL.
     const parentSlotKeys = new Set(parentRoute.parallelSlots.map((slot) => slot.key));
-    const unmatchedAncestorSlots = discoverInheritedParallelSlots(
+    const unmatchedNestedOnlySlots = discoverInheritedParallelSlots(
       parentRoute.routeSegments,
       appDir,
       parentPageDir,
       matcher,
-      false,
+      true,
       true,
     ).filter((slot) => !parentSlotKeys.has(slot.key));
-    const candidateSlots = [...parentRoute.parallelSlots, ...unmatchedAncestorSlots];
+    const candidateSlots = [...parentRoute.parallelSlots, ...unmatchedNestedOnlySlots];
 
     for (const { rawSegments, converted: convertedSubRoute, slotPages } of subPathMap.values()) {
       const {
@@ -1528,7 +1529,7 @@ function discoverSlotSubRoutes(
       // to defaultPath)
       const subSlots: AppRouteGraphParallelSlot[] = [
         ...parentRoute.parallelSlots,
-        ...unmatchedAncestorSlots.filter((slot) => mirrors.has(slot.key)),
+        ...unmatchedNestedOnlySlots.filter((slot) => mirrors.has(slot.key)),
       ].map((slot) => {
         const slotPage = slotPages.get(slot.key);
         if (!slotPage) {
