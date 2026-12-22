@@ -38,6 +38,10 @@ const NOT_FOUND_FIXTURE = path.resolve(
   "./fixtures/app-after-build-error-not-found",
 );
 const TIMEOUT_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-build-timeout");
+const TIMEOUT_NOT_FOUND_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-timeout-not-found",
+);
 const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found-redirect",
@@ -47,6 +51,7 @@ async function prerenderFixture(
   fixture: string,
   outDir: string,
   nextConfig?: NextConfigInput,
+  basePath?: string,
 ): Promise<PrerenderResult> {
   const rscBundlePath = await buildAppFixture(fixture, nextConfig);
   const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
@@ -59,7 +64,7 @@ async function prerenderFixture(
     routes: await appRouter(path.join(fixture, "app")),
     metadataRoutes: scanMetadataFiles(path.join(fixture, "app")),
     outDir,
-    config: await resolveNextConfig({}),
+    config: await resolveNextConfig(basePath === undefined ? {} : { basePath }),
   });
 }
 
@@ -182,6 +187,17 @@ describe("after() errors at build time fail the build", () => {
       });
     });
   }
+
+  it("leaves a page dynamic by its segment config dynamic when the promise it passes to after() rejects", () => {
+    expect(
+      result.routes.find((r) => r.route === "/revalidate-zero-layout/page-rejects-in-after"),
+    ).toMatchObject({ status: "skipped", reason: "dynamic" });
+  });
+
+  it("ignores the after() promise of a special error page's second render, for its RSC payload", () => {
+    const entry = result.routes.find((r) => r.route === "/special-error-after-promise-runs-once");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
+  });
 
   it("leaves an edge-runtime page dynamic without running its after() work", () => {
     // Next.js' build marks an edge-runtime page neither static nor SSG
@@ -310,7 +326,14 @@ describe("staticPageGenerationTimeout and after() work at build time", () => {
       infoMessages.push(args.map(String).join(" "));
     });
     try {
-      result = await prerenderFixture(TIMEOUT_FIXTURE, outDir, { staticPageGenerationTimeout: 1 });
+      // Under a basePath, the messages still name the page, not the request's
+      // pathname.
+      result = await prerenderFixture(
+        TIMEOUT_FIXTURE,
+        outDir,
+        { basePath: "/docs", staticPageGenerationTimeout: 1 },
+        "/docs",
+      );
     } finally {
       info.mockRestore();
     }
@@ -350,5 +373,35 @@ describe("staticPageGenerationTimeout and after() work at build time", () => {
     // staticPageGenerationTimeout bounds a page's export, not path collection.
     const entry = result.routes.find((r) => r.route === "/params-slow-in-after/:slug");
     expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({ status: "rendered" });
+  });
+});
+
+describe("staticPageGenerationTimeout and the 404 page's after() work at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-timeout-not-found-"));
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      result = await prerenderFixture(TIMEOUT_NOT_FOUND_FIXTURE, outDir, {
+        staticPageGenerationTimeout: 1,
+      });
+    } finally {
+      info.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails /404 with Next.js' message naming /404, not the render's internal path", () => {
+    expect(result.routes.find((r) => r.route === "/404")).toEqual({
+      route: "/404",
+      status: "error",
+      error: "Failed to build /404 because it took more than 1 seconds.",
+      fatal: true,
+    });
   });
 });

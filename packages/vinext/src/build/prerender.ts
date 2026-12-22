@@ -2174,7 +2174,7 @@ export async function prerenderApp({
           const afterError = readPrerenderAfterErrorHeader(response.headers);
           if (afterError !== null) {
             await response.body?.cancel();
-            return afterErrorResult(routePattern, afterError, response.headers);
+            return afterErrorResult(routePattern, urlPath, afterError, response.headers);
           }
           const cacheControl = response.headers.get("cache-control") ?? "";
           const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
@@ -2345,6 +2345,7 @@ export async function prerenderApp({
         if (htmlRender.afterError !== null && !htmlRender.fatal) {
           return afterErrorResult(
             routePattern,
+            urlPath,
             htmlRender.afterError,
             htmlRender.afterErrorHeaders ?? new Headers(),
           );
@@ -2427,7 +2428,7 @@ export async function prerenderApp({
           const rscAfterError = readPrerenderAfterErrorHeader(rscRes.headers);
           if (rscAfterError !== null) {
             await rscRes.body?.cancel();
-            return afterErrorResult(routePattern, rscAfterError, rscRes.headers);
+            return afterErrorResult(routePattern, urlPath, rscAfterError, rscRes.headers);
           }
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
@@ -2589,7 +2590,16 @@ export async function prerenderApp({
       const notFoundAfterError = readPrerenderAfterErrorHeader(notFoundRes.headers);
       if (notFoundAfterError !== null) {
         await notFoundRes.body?.cancel();
-        results.push({ route: "/404", status: "error", error: notFoundAfterError, fatal: true });
+        const notFoundTimeoutSeconds = readPrerenderAfterTimeoutHeader(notFoundRes.headers);
+        results.push({
+          route: "/404",
+          status: "error",
+          error:
+            notFoundTimeoutSeconds === null
+              ? notFoundAfterError
+              : afterTimeoutMessage("/404", notFoundTimeoutSeconds),
+          fatal: true,
+        });
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
@@ -2716,10 +2726,32 @@ function readPrerenderAfterTimeoutHeader(headers: Headers): number | null {
   return Number.isFinite(seconds) ? seconds : null;
 }
 
-/** A route failed by its after() work, marked for a retry when that work timed out. */
-function afterErrorResult(route: string, error: string, headers: Headers): PrerenderRouteResult {
-  const result: PrerenderRouteResult = { route, status: "error", error, fatal: true };
+/**
+ * Next.js' message for a page whose export ran out of time. `page` is the
+ * page the build retries and logs, not the request's pathname, which can
+ * carry the basePath or the 404 render's internal path.
+ */
+function afterTimeoutMessage(page: string, timeoutSeconds: number): string {
+  return `Failed to build ${page} because it took more than ${timeoutSeconds} seconds.`;
+}
+
+/**
+ * A route failed by its after() work, marked for a retry when that work timed
+ * out, and then named by `page`, as the retry logs name it.
+ */
+function afterErrorResult(
+  route: string,
+  page: string,
+  error: string,
+  headers: Headers,
+): PrerenderRouteResult {
   const timeoutSeconds = readPrerenderAfterTimeoutHeader(headers);
+  const result: PrerenderRouteResult = {
+    route,
+    status: "error",
+    error: timeoutSeconds === null ? error : afterTimeoutMessage(page, timeoutSeconds),
+    fatal: true,
+  };
   if (timeoutSeconds !== null) afterTimeoutSeconds.set(result, timeoutSeconds);
   return result;
 }
