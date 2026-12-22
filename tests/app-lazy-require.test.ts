@@ -127,4 +127,10 @@ describe("require() inside a function, in a production build", () => {
       /<p id="dynamic-neighbour">dynamic,require<\/p>/,
     );
   });
+
+  it("keeps generated file names when the transform deletes as many hidden calls as it generates", () => {
+    // The hoisted top-level require() takes three hidden calls with it, and
+    // the dynamic require() generates the placeholder three times.
+    expect(prerenderedHtml("require-forms")).toMatch(/<p id="dynamic-equal-count">dynamic<\/p>/);
+  });
 });

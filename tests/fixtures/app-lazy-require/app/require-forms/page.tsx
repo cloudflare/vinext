@@ -5,6 +5,7 @@ import {
   conditionWithDynamicNeighbour,
   loadDynamic,
 } from "../../require-forms/dynamic-neighbour.js";
+import { loadDynamicEqualCount } from "../../require-forms/dynamic-equal-count.js";
 import {
   conditionWithOptionalCall,
   loadWithOptionalCall,
@@ -34,6 +35,7 @@ export default function Page() {
       <p id="dynamic-neighbour">
         {`${loadDynamic("__vn000.js").value},${conditionWithDynamicNeighbour()}`}
       </p>
+      <p id="dynamic-equal-count">{loadDynamicEqualCount("__vn000.js").value}</p>
     </>
   );
 }

@@ -114,11 +114,22 @@ export function lazyScopeOf(node: ESTree.Node): ESTree.Node | null {
  * {@link isLazyRequireCall} accepts, which run only when the scope does.
  */
 export function functionScopedRequireCallees(code: string, id: string): Callee[] {
-  if (!mayContainRequireCall(code)) return [];
+  return analyzeRequireCalls(code, id).callees;
+}
+
+// The function-scoped callees of `code`, and whether it has a `require()`
+// call whose argument isn't a literal string, anywhere: vite-plugin-commonjs
+// writes the file names it finds for such a call into its output.
+function analyzeRequireCalls(
+  code: string,
+  id: string,
+): { callees: Callee[]; hasDynamicRequire: boolean } {
+  if (!mayContainRequireCall(code)) return { callees: [], hasDynamicRequire: false };
   const program = parse(code, id);
-  if (!program) return [];
+  if (!program) return { callees: [], hasDynamicRequire: false };
 
   const callees: Callee[] = [];
+  let hasDynamicRequire = false;
   // The lazy scopes entered around the node being visited, innermost last:
   // the walk is pre-order, so a scope ending before a node no longer encloses
   // it. An instance field's key is visited after the field, but before its
@@ -128,10 +139,11 @@ export function functionScopedRequireCallees(code: string, id: string): Callee[]
     while (enclosingLazyScopes.length > 0 && enclosingLazyScopes.at(-1)!.end <= node.start) {
       enclosingLazyScopes.pop();
     }
-    if (
+    if (node.type === "CallExpression" && !isLazyRequireCall(node)) {
+      hasDynamicRequire ||= isIdentifierNamed(unwrapExpression(node.callee), "require");
+    } else if (
       node.type === "CallExpression" &&
-      enclosingLazyScopes.some((lazy) => lazy.start <= node.start && node.end <= lazy.end) &&
-      isLazyRequireCall(node)
+      enclosingLazyScopes.some((lazy) => lazy.start <= node.start && node.end <= lazy.end)
     ) {
       const callee = unwrapExpression(node.callee)!;
       callees.push({
@@ -149,7 +161,7 @@ export function functionScopedRequireCallees(code: string, id: string): Callee[]
     const lazy = lazyScopeOf(node);
     if (lazy) enclosingLazyScopes.push(lazy);
   });
-  return callees.sort((a, b) => a.start - b.start);
+  return { callees: callees.sort((a, b) => a.start - b.start), hasDynamicRequire };
 }
 
 /**
@@ -171,12 +183,13 @@ export function hideFunctionScopedRequires(
   code: string,
   id: string,
   // Text the placeholder must not occur in either: an earlier output of
-  // vite-plugin-commonjs, which can generate it (see `restore`).
+  // vite-plugin-commonjs for this module, which holds every file name it
+  // generates (see `restore`).
   avoid = "",
 ): { code: string; restore: (transformed: string) => string | null } | null {
   const placeholder = requirePlaceholder(avoid ? `${code}\n${avoid}` : code);
   if (!placeholder) return null;
-  const callees = functionScopedRequireCallees(code, id);
+  const { callees, hasDynamicRequire } = analyzeRequireCalls(code, id);
   if (callees.length === 0) return null;
 
   let hidden = "";
@@ -200,11 +213,16 @@ export function hideFunctionScopedRequires(
   const hiddenCallee = new RegExp(`${placeholder}(_*)`, "g");
   return {
     code: hidden,
-    // `null` when the output holds the placeholder more often than it was
-    // hidden: vite-plugin-commonjs generated it, in a file name it found for a
-    // dynamic require(). Hide again, avoiding that output, and transform again.
+    // `null` when the output may hold a placeholder vite-plugin-commonjs
+    // generated: for a dynamic require() it writes the names of the files it
+    // finds, and one may contain the placeholder. Counting occurrences can't
+    // tell those from the hidden callees, since the plugin also deletes
+    // hidden callees with a hoisted call's extra arguments. The names don't
+    // depend on the placeholder, so the caller hides again with one absent
+    // from this output (`avoid`), and every occurrence of it is a callee.
+    // The hidden code itself, left as is, generated nothing.
     restore: (transformed) =>
-      (transformed.match(hiddenCallee)?.length ?? 0) > callees.length
+      hasDynamicRequire && !avoid && transformed !== hidden && transformed.includes(placeholder)
         ? null
         : transformed.replace(hiddenCallee, (_match, padding: string) =>
             "require".padEnd(7 + padding.length, " "),

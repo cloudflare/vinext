@@ -206,6 +206,48 @@ describe("hideFunctionScopedRequires", () => {
     expect(retried!.restore(output)).toBe(`import * as d from './dir/__vn000.js';\n${code}`);
   });
 
+  it("refuses to restore when the transform deletes as many hidden callees as it generates", () => {
+    const code = [
+      `require("./side-effect", () => require("a"), () => require("b"), () => require("c"));`,
+      `function load(name) { return require("./dynamic/" + name); }`,
+    ].join("\n");
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+    expect(hidden).not.toBeNull();
+    expect(hidden!.code.match(/__vn000/g)).toHaveLength(3);
+    // vite-plugin-commonjs hoists the outer call, deleting its arguments and
+    // the three hidden callees in them, and writes `dynamic/__vn000.js`
+    // three times: as many occurrences as were hidden.
+    const generated = [
+      `import * as __CJS__import__0__ from "./side-effect";`,
+      `import * as d from './dynamic/__vn000.js';`,
+      `function __matchRequireRuntime0__(path) {`,
+      `  switch(path) {`,
+      `    case './dynamic/__vn000':`,
+      `    case './dynamic/__vn000.js':`,
+      `      return d;`,
+      `  }`,
+      `}`,
+      `__CJS__import__0__;`,
+      `function load(name) { return __matchRequireRuntime0__("./dynamic/" + name); }`,
+    ].join("\n");
+    expect(generated.match(/__vn000/g)).toHaveLength(3);
+    expect(hidden!.restore(generated)).toBeNull();
+
+    const retried = hideFunctionScopedRequires(code, "/app/page.js", generated);
+    expect(retried).not.toBeNull();
+    expect(retried!.code).not.toContain("__vn000");
+    expect(retried!.restore(generated)).toBe(generated);
+  });
+
+  it("restores a module with a dynamic require() that the transform leaves as it is", () => {
+    const code = `function load(name) { return require("./dir/" + name) ?? require?.("lazy"); }`;
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+    expect(hidden).not.toBeNull();
+    expect(hidden!.restore(hidden!.code)).toBe(
+      `function load(name) { return require("./dir/" + name) ?? require  ("lazy"); }`,
+    );
+  });
+
   it("picks a placeholder the module doesn't contain, and leaves its own text alone", () => {
     const code = `const __vn000 = "__vn001";\nfunction load() { return require("lazy"); }`;
     expect(requirePlaceholder(code)).toBe("__vn002");

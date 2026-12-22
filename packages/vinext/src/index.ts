@@ -3321,9 +3321,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
         let restored = hidden ? hidden.restore(transformed.code) : transformed.code;
         if (restored === null) {
-          // The plugin generated the placeholder (a file name it found for a
-          // dynamic require()). The names it generates don't depend on the
-          // placeholder, so one picked outside its output is safe.
+          // The plugin may have generated the placeholder (a file name it
+          // found for a dynamic require()). The names it generates don't
+          // depend on the placeholder, so one picked outside its output is
+          // safe.
           hidden = hideFunctionScopedRequires(code, id, transformed.code)!;
           const retried = await transformWith(hidden.code);
           if (typeof retried !== "object" || typeof retried?.code !== "string") return retried;
