@@ -138,6 +138,7 @@ import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal, type NodeStaticFileHost } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
+import { prerenderEndpointErrorBody } from "./prerender-error-log.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
@@ -2837,8 +2838,11 @@ async function createPagesRouterRequestHandler(
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
-        res.writeHead(500);
-        res.end((e as Error).message);
+        // The build prints the error with its stack, as `next build` does.
+        // Build the body before the head, so nothing can fail in between.
+        const body = JSON.stringify(prerenderEndpointErrorBody(e));
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(body);
       }
       return;
     }

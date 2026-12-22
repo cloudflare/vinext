@@ -1589,6 +1589,10 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-prerender-error-output: {}
+
+  tests/fixtures/app-prerender-metadata-error-output: {}
+
   tests/fixtures/app-proxy-headers-live-view: {}
 
   tests/fixtures/app-public-basepath: {}
@@ -2408,6 +2412,8 @@ importers:
   tests/fixtures/pages-document-style-sheet: {}
 
   tests/fixtures/pages-isr-query-context: {}
+
+  tests/fixtures/pages-prerender-error-output: {}
 
   tests/fixtures/pages-prerender-node-serve: {}
 
