@@ -172,6 +172,104 @@ describe("CSS Import from node_modules", () => {
   });
 });
 
+// `experimental.useLightningcss` switches Vite's CSS transformer to Lightning
+// CSS, which bundles `@import`s itself instead of through postcss-import.
+describe("CSS Import from node_modules (experimental.useLightningcss)", () => {
+  const nextConfig = { experimental: { useLightningcss: true } };
+
+  it("should fail the build", async () => {
+    const root = await isolatedFixture();
+
+    let error: unknown;
+    try {
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [vinext({ appDir: root, nextConfig })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(Error);
+    const message = String((error as Error).message);
+    expect(message).toMatch(/Build failed|Build error occurred/);
+    expect(message).toContain("Module not found: Can't resolve 'nprogress/nprogress.css'");
+    // Lightning CSS gives the error a position, which Vite keeps.
+    expect(message).toContain(`[plugin vite:css] ${path.join(root, "styles/global.scss")}:`);
+    expect(message).not.toContain("ENOENT");
+  }, 120_000);
+
+  it.each([
+    ["styles/global.scss", "styles/global.scss"],
+    ["styles/plain.css", "styles/plain.css"],
+    ["styles/indented.sass", "styles/indented.sass"],
+    // Vite names the stylesheet Lightning CSS's error position is in: the one
+    // with the unresolvable `@import`.
+    ["styles/nested.css", "styles/plain.css"],
+  ])(
+    "sends Next's message to the error overlay for %s",
+    async (file, importer) => {
+      const root = await isolatedFixture();
+      const { server, baseUrl } = await startFixtureServer(root, { nextConfig });
+      servers.push(server);
+      const send = vi.spyOn(server.environments.client.hot, "send");
+
+      const res = await fetch(`${baseUrl}/${file}`);
+      expect(res.status).toBe(500);
+
+      const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+      const overlay = payloads.find(isErrorPayload);
+      expect(overlay?.err.message).toBe(
+        "Module not found: Can't resolve 'nprogress/nprogress.css'\n\n" +
+          "https://nextjs.org/docs/messages/module-not-found",
+      );
+      expect(overlay?.err.id).toBe(path.join(server.config.root, importer));
+      expect(overlay?.err.plugin).toBe("vite:css");
+    },
+    60_000,
+  );
+
+  it("keeps a read failure other than ENOENT as it is", async () => {
+    const root = await isolatedFixture();
+    const { server, baseUrl } = await startFixtureServer(root, {
+      nextConfig,
+      resolve: { alias: { "@styles": path.join(root, "styles") } },
+    });
+    servers.push(server);
+    const send = vi.spyOn(server.environments.client.hot, "send");
+
+    const res = await fetch(`${baseUrl}/styles/not-a-directory.css`);
+    expect(res.status).toBe(500);
+
+    const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+    const overlay = payloads.find(isErrorPayload);
+    expect(overlay?.err.message).toContain(
+      `ENOTDIR: not a directory, open '${path.join(root, "styles/ENOENT.css/missing.css")}'`,
+    );
+    expect(overlay?.err.message).not.toContain("Module not found");
+  }, 60_000);
+
+  it("logs Next's message when the page's stylesheet fails to load", async () => {
+    const root = await isolatedFixture();
+    const { server, baseUrl } = await startFixtureServer(root, { nextConfig });
+    servers.push(server);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(500);
+
+    const logged = consoleError.mock.calls.flat().filter((arg) => arg instanceof Error);
+    expect(logged.map((error) => error.message)).toContain(
+      "Module not found: Can't resolve 'nprogress/nprogress.css'\n\n" +
+        "https://nextjs.org/docs/messages/module-not-found",
+    );
+    expect(logged.map((error) => error.message).join("\n")).not.toContain("ENOENT");
+  }, 60_000);
+});
+
 // The root layout's app/global.css `@import`s app/base.css, which has the
 // unresolvable `@import`.
 describe("CSS Import from node_modules (App Router, nested @import)", () => {

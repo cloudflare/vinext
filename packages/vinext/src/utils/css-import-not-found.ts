@@ -22,14 +22,25 @@
  * Vite upgrade renames that function or file, the error keeps Vite's ENOENT
  * message, as before.
  *
+ * With `css.transformer: "lightningcss"` (vinext sets it for
+ * `experimental.useLightningcss`), Vite bundles `@import`s with Lightning
+ * CSS instead. Its resolver hook returns an unresolved specifier unchanged
+ * (an alias whose target doesn't exist, the absolute path), and its read hook
+ * then opens it with `readFileSync`, so the error is
+ * `[lightningcss] ENOENT: no such file or directory, open '<path>'`. No
+ * PostCSS plugin runs on that path: the only file Vite reads inside Lightning
+ * CSS's bundler is a stylesheet it pulls in, so the prefix is enough.
+ *
  * Kept free of Node imports: the request error log, which also runs on
  * Workers, calls it.
  */
 import { isUnknownRecord } from "./record.js";
 
-// `runPostCSS` prefixes the message and overwrites `code` with the CSS, so the
-// message's prefix is where the error code is; the path may contain "ENOENT".
+// `runPostCSS` and `compileLightningCSS` prefix the message, and Vite
+// overwrites `code` with the CSS, so the message's prefix is where the error
+// code is; the path may contain "ENOENT".
 const POSTCSS_ENOENT_MESSAGE_RE = /^\[postcss\] ENOENT: /;
+const LIGHTNINGCSS_ENOENT_MESSAGE_RE = /^\[lightningcss\] ENOENT: /;
 // `at async loadImportContent (file:///…/vite/dist/node/chunks/postcss-import.js:388:19)`
 const POSTCSS_IMPORT_READ_FRAME_RE =
   /\n\s*at (?:async )?loadImportContent \([^\n]*[\\/]postcss-import\.js:\d+:\d+\)/;
@@ -55,13 +66,15 @@ export function rewriteUnresolvedCssImportError(error: unknown): boolean {
     plugin !== "vite:css" ||
     syscall !== "open" ||
     typeof path !== "string" ||
-    typeof message !== "string" ||
-    !POSTCSS_ENOENT_MESSAGE_RE.test(message) ||
-    typeof stack !== "string" ||
-    !POSTCSS_IMPORT_READ_FRAME_RE.test(stack)
+    typeof message !== "string"
   ) {
     return false;
   }
+  const isPostcssImportRead =
+    POSTCSS_ENOENT_MESSAGE_RE.test(message) &&
+    typeof stack === "string" &&
+    POSTCSS_IMPORT_READ_FRAME_RE.test(stack);
+  if (!isPostcssImportRead && !LIGHTNINGCSS_ENOENT_MESSAGE_RE.test(message)) return false;
   const notFound = cssModuleNotFoundMessage(path);
   error.message = notFound;
   // The stack is the failed file read inside postcss-import, not the import.
