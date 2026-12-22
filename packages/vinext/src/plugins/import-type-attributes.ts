@@ -7,6 +7,7 @@ import type { ESTree, Plugin } from "vite";
 import {
   getAstName,
   parseProgram,
+  walkAst,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
 } from "./ast-utils.js";
@@ -29,7 +30,8 @@ const COMMENT = String.raw`/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*
 const TRIVIA = String.raw`(?:\s|${COMMENT})*`;
 // A whole string literal, so a `}` inside one doesn't end the clause.
 const STRING = String.raw`"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*'`;
-// Cheap gate, so only modules that match are parsed: a `with { ... }` clause
+// Cheap gate, so only modules that match are parsed: a `with { ... }` clause,
+// or a dynamic import's `with: { ... }` option,
 // holding a string literal that spells `text` or `bytes`, or holds an escape
 // (`"te\u0078t"`, `"ty\u0070e"`), after any other attributes and comments. A
 // bare `type: "text"` isn't enough: React DOM's server renderers have such
@@ -37,7 +39,7 @@ const STRING = String.raw`"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*'`
 // side of matching (it ignores which key a string belongs to): the parser,
 // which cooks escapes, decides.
 const IMPORT_TYPE_PRESCAN = new RegExp(
-  String.raw`\bwith${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?["'](?:text|bytes|[^"'\r\n]*\\)`,
+  String.raw`\bwith["']?${TRIVIA}:?${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?["'](?:text|bytes|[^"'\r\n]*\\)`,
 );
 // Vite and Turbopack treat a module whose file name has no extension as
 // JavaScript. A dotfile (`.route`) has none either, as for `path.extname`.
@@ -124,9 +126,7 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
           type === "text" || (type === "bytes" && bytesEnabled);
         let output: MagicString | null = null;
 
-        // Import attributes only apply to static imports and re-exports, which
-        // sit at the top level. Turbopack ignores them on dynamic `import()`
-        // (`EsmAsyncAssetReference` resolves it as a plain `DynamicImport`).
+        // Static imports and re-exports sit at the top level.
         for (const node of program.body) {
           if (
             node.type !== "ImportDeclaration" &&
@@ -153,6 +153,20 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
             `${JSON.stringify(`${specifier}${specifier.includes("?") ? "&" : "?"}${markerParam}=${type}`)};`,
           );
         }
+
+        // Turbopack loads a dynamic `import()` as JavaScript whatever its
+        // attributes (`EsmAsyncAssetReference` resolves it as a plain
+        // `DynamicImport`) and emits it with its first argument only
+        // (`EsmAsyncAssetReferenceCodeGen`, `references/esm/dynamic.rs`). A
+        // `type` of `text` or `bytes` left in place would make a browser
+        // reject the import, so that options argument is dropped.
+        walkAst(program, (node) => {
+          if (node.type !== "ImportExpression" || !node.options) return;
+          const type = dynamicAttributeType(node.options);
+          if (type !== "text" && type !== "bytes") return;
+          output ??= new MagicString(code);
+          output.remove(node.source.end, node.options.end);
+        });
 
         return output ? magicStringTransformResult(output) : null;
       },
@@ -267,6 +281,21 @@ export function createImportTypeAttributesPlugin(isBytesEnabled: () => boolean):
 function staticAttributeType(attributes: readonly ESTree.ImportAttribute[]): string | null {
   for (const attribute of attributes) {
     if (getAstName(attribute.key) === "type") return attribute.value.value;
+  }
+  return null;
+}
+
+// The static `type` in a dynamic import's `{ with: { type } }` options.
+function dynamicAttributeType(options: ESTree.Expression): string | null {
+  if (options.type !== "ObjectExpression") return null;
+  for (const property of options.properties) {
+    if (property.type !== "Property" || getAstName(property.key) !== "with") continue;
+    if (property.value.type !== "ObjectExpression") return null;
+    for (const attribute of property.value.properties) {
+      if (attribute.type !== "Property" || getAstName(attribute.key) !== "type") continue;
+      const value = attribute.value;
+      return value.type === "Literal" && typeof value.value === "string" ? value.value : null;
+    }
   }
   return null;
 }

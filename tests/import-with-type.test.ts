@@ -243,6 +243,10 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
         (match) => match[1],
       );
       expect(urls).toHaveLength(2);
+      // The browser gets the dynamic import() without its options, so it
+      // runs the module instead of rejecting the unsupported type.
+      expect(moduleCode).toMatch(/import\("[^"]*\/app\/client\/dynamic-client\.js[^"]*"\)/);
+      expect(moduleCode).not.toMatch(/with:\s*\{\s*type/);
       const [textCode, bytesCode] = await Promise.all(
         urls.map(async (url) => (await fetch(new URL(url, baseUrl))).text()),
       );
@@ -393,13 +397,26 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       );
     });
 
-    it("leaves dynamic import() alone, as Turbopack does", () => {
-      const dynamic = `export const later = import("./data.txt", { with: { type: "text" } });\n`;
-      expect(transform(dynamic, true)).toBeNull();
-      // Next to a static import, only the static one is rewritten.
-      const mixed = `import t from "./data.txt" with { type: "text" };\n${dynamic}`;
+    // Turbopack loads a dynamic import() as JavaScript and emits it with its
+    // first argument only (EsmAsyncAssetReferenceCodeGen).
+    it("drops type: text and type: bytes options from dynamic import(), as Turbopack does", () => {
+      for (const type of ["text", "bytes"]) {
+        for (const bytesEnabled of [false, true]) {
+          const code = `export const later = () => import("./data.txt", { with: { type: "${type}" } });\n`;
+          expect(transform(code, bytesEnabled), `${type} ${bytesEnabled}`).toBe(
+            `export const later = () => import("./data.txt");\n`,
+          );
+        }
+      }
+      // Other types are left to the runtime.
+      expect(
+        transform(`export const j = import("./a.json", { with: { type: "json" } });\n`, true),
+      ).toBeNull();
+      // Next to a static import, the static one is rewritten and the dynamic
+      // one loses its options.
+      const mixed = `import t from "./data.txt" with { type: "text" };\nexport const later = import("./dynamic.js", { "with": { type: "text" } });\n`;
       expect(transform(mixed, true)).toBe(
-        `import t from "./data.txt?vinext-import-type=text";\n${dynamic}`,
+        `import t from "./data.txt?vinext-import-type=text";\nexport const later = import("./dynamic.js");\n`,
       );
     });
   });
