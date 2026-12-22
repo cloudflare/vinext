@@ -765,18 +765,33 @@ if ((enabled && import.meta.env.DEV) ?? fallback) require("nullish-dep")`;
   it("reads import.meta.env values from the environment as Vite's define does", () => {
     const env = { BASE_URL: "/docs/", MODE: "production", DEV: false, PROD: true, VITE_X: "x" };
     expect(getImportMetaEnvReplacement({ config: { consumer: "server", env } })).toEqual({
-      DEV: false,
-      PROD: true,
-      MODE: "production",
-      BASE_URL: "/docs/",
-      SSR: true,
+      importMetaEnv: { DEV: false, PROD: true, MODE: "production", BASE_URL: "/docs/", SSR: true },
     });
     // A user define of the key wins in Vite, so it is not folded.
     expect(
       getImportMetaEnvReplacement({
         config: { consumer: "client", env, define: { "import.meta.env.MODE": '"staging"' } },
       }),
-    ).toEqual({ DEV: false, PROD: true, BASE_URL: "/docs/", SSR: false });
+    ).toEqual({ importMetaEnv: { DEV: false, PROD: true, BASE_URL: "/docs/", SSR: false } });
+  });
+
+  // Vite's define plugin sets `import.meta.env.SSR` to the consumer after the
+  // user's defines, but `import.meta.env["SSR"]` reads the env object, where
+  // the user's value wins.
+  it("folds a user-defined import.meta.env.SSR from the consumer in its property forms", () => {
+    const env = { BASE_URL: "/", MODE: "production", DEV: false, PROD: true };
+    const replacement = getImportMetaEnvReplacement({
+      config: { consumer: "server", env, define: { "import.meta.env.SSR": "false" } },
+    });
+    expect(replacement.importMetaEnv?.SSR).toBe(true);
+
+    const source = `if (!import.meta.env.SSR) require("client-only-dep")
+if (!import.meta.env?.SSR) require("optional-client-dep")
+if (!import.meta.env["SSR"]) require("computed-client-dep")`;
+    const result = replaceConsumerEnvironmentConditions(source, replacement);
+    expect(result?.code).not.toContain("client-only-dep");
+    expect(result?.code).not.toContain("optional-client-dep");
+    expect(result?.code).toContain('require("computed-client-dep")');
   });
 
   it("folds import.meta.env in vinext:next-runtime-fold per environment", () => {
@@ -807,6 +822,19 @@ if (enabled && import.meta.env.DEV) require("dev-only-dep")`;
     // Production: DEV is false on both sides, whichever operand it is.
     expect(run("server")?.code).not.toContain("dev-only-dep");
     expect(run("client")?.code).not.toContain("dev-only-dep");
+
+    // A user define can't change `import.meta.env.SSR`: Vite overrides it.
+    const overridden = transform.handler.call(
+      {
+        environment: {
+          name: "rsc",
+          config: { consumer: "server", env, define: { "import.meta.env.SSR": "false" } },
+        },
+      },
+      source,
+      "/app/page.tsx",
+    );
+    expect(overridden?.code).not.toContain("client-only-dep");
   });
 
   it("removes nested dead branches in the selected branch", () => {

@@ -64,6 +64,11 @@ export type ConsumerEnvironmentReplacements = {
    * server. Keys left out are not folded.
    */
   importMetaEnv?: Readonly<Record<string, string | boolean>>;
+  /**
+   * `importMetaEnv` keys folded only when read as `import.meta.env.KEY` or
+   * `import.meta.env?.KEY`, not as `import.meta.env["KEY"]`.
+   */
+  importMetaEnvPropertyOnly?: ReadonlySet<string>;
   pruneUnreachableImports?: boolean;
   /**
    * Like `pruneUnreachableImports`, but only in `if` and ternary tests, where
@@ -104,21 +109,29 @@ const FOLDED_IMPORT_META_ENV_KEYS = ["DEV", "PROD", "MODE", "BASE_URL", "SSR"] a
 /**
  * The `import.meta.env` values Vite's define plugin inlines for `environment`:
  * `DEV`, `PROD`, `MODE` and `BASE_URL` from the resolved `env`, and `SSR` from
- * the consumer. A key the user's `define` overrides is left out.
+ * the consumer. A key the user's `define` overrides is left out, except `SSR`:
+ * Vite's define plugin sets `import.meta.env.SSR` to the consumer after the
+ * user's defines, but builds the `import.meta.env` object, which
+ * `import.meta.env["SSR"]` reads, with the user's value last. So a user-defined
+ * `SSR` is only folded in its property forms.
  */
 export function getImportMetaEnvReplacement(
   environment: ImportMetaEnvEnvironment,
-): Record<string, string | boolean> {
+): Pick<ConsumerEnvironmentReplacements, "importMetaEnv" | "importMetaEnvPropertyOnly"> {
   const { consumer, env, define } = environment.config;
-  const source: Record<string, unknown> = { ...env, SSR: consumer === "server" };
   const values: Record<string, string | boolean> = {};
   for (const key of FOLDED_IMPORT_META_ENV_KEYS) {
-    const value = source[key];
+    if (key === "SSR") continue;
+    const value = env[key];
     if (typeof value !== "string" && typeof value !== "boolean") continue;
     if (define && Object.hasOwn(define, `import.meta.env.${key}`)) continue;
     values[key] = value;
   }
-  return values;
+  values.SSR = consumer === "server";
+  if (define && Object.hasOwn(define, "import.meta.env.SSR")) {
+    return { importMetaEnv: values, importMetaEnvPropertyOnly: new Set(["SSR"]) };
+  }
+  return { importMetaEnv: values };
 }
 
 function createChildScope(node: ESTree.Node, parent: AstScope): AstScope | null {
@@ -277,8 +290,11 @@ function evaluateNextRuntimeComparison(
   return node.operator === "==" || node.operator === "===" ? equal : !equal;
 }
 
-/** The key of an `import.meta.env.KEY` or `import.meta.env["KEY"]` read, or null. */
-function importMetaEnvKey(node: ESTree.Node): string | null {
+/**
+ * The key of an `import.meta.env.KEY` or `import.meta.env["KEY"]` read, or
+ * null. Keys in `propertyOnly` are only matched in the `.KEY` form.
+ */
+function importMetaEnvKey(node: ESTree.Node, propertyOnly?: ReadonlySet<string>): string | null {
   const candidate = node.type === "ChainExpression" ? node.expression : node;
   if (candidate.type !== "MemberExpression") return null;
   const env =
@@ -294,16 +310,20 @@ function importMetaEnvKey(node: ESTree.Node): string | null {
   ) {
     return null;
   }
-  if (candidate.computed) return stringLiteralValue(candidate.property);
+  if (candidate.computed) {
+    const key = stringLiteralValue(candidate.property);
+    return key !== null && propertyOnly?.has(key) ? null : key;
+  }
   return candidate.property.type === "Identifier" ? candidate.property.name : null;
 }
 
 function evaluateImportMetaEnvCondition(
   node: ESTree.Node,
   replacement: Readonly<Record<string, string | boolean>>,
+  propertyOnly: ReadonlySet<string> | undefined,
   isTest: boolean,
 ): boolean | null {
-  const key = importMetaEnvKey(node);
+  const key = importMetaEnvKey(node, propertyOnly);
   if (key !== null) {
     if (!Object.hasOwn(replacement, key)) return null;
     const value = replacement[key];
@@ -313,14 +333,14 @@ function evaluateImportMetaEnvCondition(
     return isTest ? value !== "" : null;
   }
   if (node.type === "UnaryExpression" && node.operator === "!") {
-    const value = evaluateImportMetaEnvCondition(node.argument, replacement, true);
+    const value = evaluateImportMetaEnvCondition(node.argument, replacement, propertyOnly, true);
     return value === null ? null : !value;
   }
   if (node.type !== "BinaryExpression") return null;
   if (!["==", "===", "!=", "!=="].includes(String(node.operator))) return null;
 
-  const leftKey = importMetaEnvKey(node.left);
-  const rightKey = leftKey === null ? importMetaEnvKey(node.right) : null;
+  const leftKey = importMetaEnvKey(node.left, propertyOnly);
+  const rightKey = leftKey === null ? importMetaEnvKey(node.right, propertyOnly) : null;
   const memberKey = leftKey ?? rightKey;
   if (memberKey === null || !Object.hasOwn(replacement, memberKey)) return null;
   const value = replacement[memberKey];
@@ -416,7 +436,12 @@ function evaluateConsumerCondition(
     if (result !== null) return { value: result, effects: [], environment: true };
   }
   if (replacements.importMetaEnv !== undefined) {
-    const result = evaluateImportMetaEnvCondition(node, replacements.importMetaEnv, isTest);
+    const result = evaluateImportMetaEnvCondition(
+      node,
+      replacements.importMetaEnv,
+      replacements.importMetaEnvPropertyOnly,
+      isTest,
+    );
     if (result !== null) return { value: result, effects: [], environment: true };
   }
   if (replacements.processBrowser === undefined) return null;

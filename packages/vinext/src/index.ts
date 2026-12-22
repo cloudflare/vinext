@@ -3715,7 +3715,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             {
               nextRuntime: isClient ? "" : "nodejs",
               ...(IMPORT_META_ENV_RE.test(code)
-                ? { importMetaEnv: getImportMetaEnvReplacement(this.environment) }
+                ? getImportMetaEnvReplacement(this.environment)
                 : {}),
               // `if (enabled && import.meta.env.DEV)` is as dead as
               // `if (import.meta.env.DEV && enabled)`.
