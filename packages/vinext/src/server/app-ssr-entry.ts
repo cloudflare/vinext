@@ -110,9 +110,27 @@ import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isPrerenderInterruptedError } from "./sync-platform-io.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
-import { setPagesClientAssets, type PagesClientAssets } from "./pages-client-assets.js";
+import {
+  getSubresourceIntegrity,
+  setPagesClientAssets,
+  type PagesClientAssets,
+} from "./pages-client-assets.js";
 
 setPagesClientAssets(pagesClientAssets as PagesClientAssets);
+
+/**
+ * The `integrity` of a framework script this render names, from the build's
+ * `experimental.sri` hashes. Next.js adds it to the scripts it names itself
+ * (required-scripts.tsx), never to chunks the Flight client loads.
+ */
+function scriptIntegrity(url: string): string | undefined {
+  return getSubresourceIntegrity(pagesClientAssets as PagesClientAssets, url);
+}
+
+function createIntegrityAttribute(url: string): string {
+  const integrity = scriptIntegrity(url);
+  return integrity === undefined ? "" : ` integrity="${escapeHtmlAttr(integrity)}"`;
+}
 
 /**
  * `@types/react-dom` does not yet type `maxHeadersLength` (it pairs with the
@@ -203,8 +221,39 @@ function buildBootstrapModuleScript(
   return (
     `<script type="module"${createNonceAttribute(nonce)} src="` +
     escapeHtmlAttr(bootstrapModuleUrl) +
-    `"${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
+    `"${createIntegrityAttribute(bootstrapModuleUrl)}${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
   );
+}
+
+/**
+ * With SRI on, the error document's `<link rel="modulepreload">` for each
+ * bootstrap chunk the browser entry imports. Integrity on the entry's script
+ * doesn't cover its imports: a modulepreload with integrity does, as the
+ * entry's imports reuse it. Next.js's error document preinits its required
+ * scripts with their integrity
+ * (packages/next/src/server/app-render/app-render.tsx, `errorPreinitScripts`).
+ * Without SRI there's no hash, so the document stays as it was.
+ */
+function buildErrorShellIntegrityPreloads(nonce?: string, crossOrigin?: string): string {
+  if (!pagesClientAssets.subresourceIntegrity) return "";
+  const crossOriginAttribute =
+    crossOrigin === undefined
+      ? ""
+      : ` crossorigin="${crossOrigin === "use-credentials" ? "use-credentials" : ""}"`;
+  let links = "";
+  for (const moduleUrl of [
+    ...(pagesClientAssets.appBootstrapPreinitModules ?? []),
+    ...(pagesClientAssets.appBootstrapPreloadModules ?? []),
+    ...(pagesClientAssets.appRouteManifestModule ? [pagesClientAssets.appRouteManifestModule] : []),
+  ]) {
+    const integrityAttribute = createIntegrityAttribute(moduleUrl);
+    if (!integrityAttribute) continue;
+    links +=
+      `<link rel="modulepreload"${createNonceAttribute(nonce)} href="` +
+      escapeHtmlAttr(moduleUrl) +
+      `"${integrityAttribute}${crossOriginAttribute} fetchPriority="low"/>`;
+  }
+  return links;
 }
 
 function renderSsrErrorDocumentShell(
@@ -220,10 +269,13 @@ function renderSsrErrorDocumentShell(
     // Like Next.js's NonIndex, which the error document's 500 status turns on.
     .replace("<head>", '<head><meta name="robots" content="noindex"/>')
     .replace("<style>", '<style data-vinext-error-shell-style="">');
-  const bootstrapScript = buildBootstrapModuleScript(bootstrapModuleUrl, nonce, crossOrigin);
-  if (!bootstrapScript) {
+  const bootstrapModuleScript = buildBootstrapModuleScript(bootstrapModuleUrl, nonce, crossOrigin);
+  if (!bootstrapModuleScript) {
     return createUtf8Stream(`<!DOCTYPE html>${html}`);
   }
+  // Ahead of the entry's script, so its imports reuse these fetches.
+  const bootstrapScript =
+    buildErrorShellIntegrityPreloads(nonce, crossOrigin) + bootstrapModuleScript;
 
   const documentClose = "</body></html>";
   if (!html.endsWith(documentClose)) {
@@ -354,7 +406,7 @@ function extractBootstrapModuleUrl(bootstrapScriptContent?: string): string | un
 
 function buildModulePreloadHtml(bootstrapModuleUrl?: string, nonce?: string): string {
   if (!bootstrapModuleUrl) return "";
-  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}" crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
+  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}"${createIntegrityAttribute(bootstrapModuleUrl)} crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
 }
 
 function buildHeadInjectionHtml(
@@ -635,6 +687,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(moduleUrl),
               nonce: options?.scriptNonce,
             } as PreinitModuleOptions);
           }
@@ -646,6 +699,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(moduleUrl),
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -659,6 +713,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: scriptIntegrity(pagesClientAssets.appRouteManifestModule),
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -827,7 +882,13 @@ export async function handleSsr(
           //    `<script type="module" src=…>` tag, so nonce-based CSP
           //    (`script-src 'nonce-…' 'strict-dynamic'`) keeps working.
           bootstrapModules: bootstrapModuleUrl
-            ? [{ src: bootstrapModuleUrl, crossOrigin: assetCrossOrigin }]
+            ? [
+                {
+                  src: bootstrapModuleUrl,
+                  crossOrigin: assetCrossOrigin,
+                  integrity: scriptIntegrity(bootstrapModuleUrl),
+                },
+              ]
             : undefined,
           formState: options?.formState ?? null,
           nonce: options?.scriptNonce,
