@@ -499,6 +499,23 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // A slot layout's own @slot is a parallel route of the loader tree too, so
+  // its page is analysed as a slot page is.
+  it("checks the page of a slot layout's nested slot", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/nested-parallel`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "allow-runtime" on "/nested-parallel", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+    expect(body).toContain("nested-parallel/@outer/@inner/page.tsx");
+  });
+
   // The walk also starts from intercepting pages, so a slot root layout whose
   // only page intercepts is analysed with the intercepting page.
   it("checks a slot layout whose only page is an intercepting page", async () => {
