@@ -1,7 +1,8 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "pathslash";
 import type { DevEnvironment, Environment, Plugin } from "vite";
-import { stripViteModuleQuery } from "../utils/path.js";
+import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { runsOnModuleRunner } from "./commonjs-module-runner.js";
 
@@ -78,7 +79,29 @@ function isNativeAddonPackage(packageRoot: string): boolean {
  * Vite's dev import analysis ignores `external: true` from `resolveId`, so a
  * plugin can't externalize a bare import found at request time there.
  */
+/**
+ * The real package roots the project root resolves `packageNames` to, the way
+ * Node looks a bare name up. A configured name can be an alias (a pnpm
+ * `npm:` alias) whose real directory carries a different name.
+ */
+function resolvePackageRoots(root: string, packageNames: ReadonlySet<string>): Set<string> {
+  const roots = new Set<string>();
+  if (packageNames.size === 0) return roots;
+  const lookupPaths = createRequire(path.join(root, "package.json")).resolve.paths("package") ?? [];
+  for (const name of packageNames) {
+    for (const lookupPath of lookupPaths) {
+      const candidate = path.join(lookupPath, name);
+      if (fs.existsSync(candidate)) {
+        roots.add(canonicalizeFilePath(candidate));
+        break;
+      }
+    }
+  }
+  return roots;
+}
+
 export function createDevNativeAddonExternalsPlugin(options: {
+  getRoot: () => string;
   isEnabled: () => boolean;
   /**
    * Packages the server must bundle (`transpilePackages`,
@@ -92,6 +115,19 @@ export function createDevNativeAddonExternalsPlugin(options: {
   // Package roots already checked, so each package's files cost one check.
   // Bounded by the installed packages the dev server loads.
   const nativeAddonPackages = new Map<string, boolean>();
+  // The real roots of the bundled packages, by the set they were resolved
+  // from, resolved only once a native-addon package is found.
+  const bundledPackageRoots = new WeakMap<ReadonlySet<string>, Set<string>>();
+  const isBundledPackage = (installed: { name: string; root: string }): boolean => {
+    const bundled = options.getBundledPackages();
+    if (bundled.has(installed.name)) return true;
+    let roots = bundledPackageRoots.get(bundled);
+    if (!roots) {
+      roots = resolvePackageRoots(options.getRoot(), bundled);
+      bundledPackageRoots.set(bundled, roots);
+    }
+    return roots.has(canonicalizeFilePath(installed.root));
+  };
 
   return {
     name: "vinext:dev-native-addon-externals",
@@ -109,7 +145,7 @@ export function createDevNativeAddonExternalsPlugin(options: {
         const environment: Environment = this.environment;
         if ((environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) return null;
         const installed = installedPackage(file);
-        if (!installed || options.getBundledPackages().has(installed.name)) return null;
+        if (!installed) return null;
         let isNative = nativeAddonPackages.get(installed.root);
         if (isNative === undefined) {
           isNative = isNativeAddonPackage(installed.root);
@@ -117,7 +153,9 @@ export function createDevNativeAddonExternalsPlugin(options: {
         }
         // An ES module stays in the module runner: loading it with `require`
         // needs Node's require(esm), which not every supported Node has.
-        if (!isNative || !options.isCommonJsDependency(id)) return null;
+        if (!isNative || !options.isCommonJsDependency(id) || isBundledPackage(installed)) {
+          return null;
+        }
         const literal = JSON.stringify(file);
         return `module.exports = require("node:module").createRequire(${literal})(${literal});\n`;
       },

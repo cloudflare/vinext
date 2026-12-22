@@ -3749,6 +3749,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // instead of evaluating it in the module runner. Bundled runtimes
     // (Cloudflare/Nitro) don't run dev on Node, and keep bundling it.
     createDevNativeAddonExternalsPlugin({
+      getRoot: () => root,
       isEnabled: () => !hasCloudflarePlugin && !hasNitroPlugin,
       getBundledPackages: () => pagesBundledPackages,
       isCommonJsDependency: (id) => importMetaUrlCapability.isBundledCommonJsDependencyId(id),
