@@ -1,4 +1,5 @@
 import MagicString from "magic-string";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "pathslash";
@@ -51,9 +52,9 @@ const DATA_URI_SPECIFIER_PREFIX = "vinext-import-type-data:";
 // the media type, an optional encoding, and everything after the first comma
 // as the data, `#` included.
 const DATA_URI_PARTS_RE = /^\s*data:([^;,]*)(?:;([^,]+))?,([\s\S]*)$/i;
-// One 4-character base64 block, padded or not.
-const BASE64_BLOCK_RE = /^[A-Za-z0-9+/]{2}(?:==|[A-Za-z0-9+/]=|[A-Za-z0-9+/]{2})$/;
-const HEX_RE = /^[0-9a-fA-F]{2}$/;
+// base64Value() of "=" and of a character outside the base64 alphabet.
+const BASE64_PADDING = -1;
+const BASE64_INVALID = -2;
 
 /**
  * vinext:import-type-attributes — `with { type: "text" }` and
@@ -298,35 +299,69 @@ function decodeDataUri(uri: string): Buffer {
 
 // `data_encoding::BASE64.decode`: padded 4-character blocks, which may be
 // concatenated (`Zg==bw==`), each canonical (no non-zero trailing bits, so
-// `Zh==` is invalid).
+// `Zh==` is invalid). One pass into one buffer: runs of blocks up to a padded
+// block are decoded by Node in place.
 function decodeBase64(data: string): Buffer {
   if (data.length % 4 !== 0) throw new Error("its base64 data is not padded");
-  const blocks: Buffer[] = [];
+  const out = Buffer.allocUnsafe((data.length / 4) * 3);
+  let length = 0;
+  let runStart = 0;
   for (let i = 0; i < data.length; i += 4) {
-    const block = data.slice(i, i + 4);
-    const decoded = BASE64_BLOCK_RE.test(block) ? Buffer.from(block, "base64") : null;
-    if (!decoded || decoded.toString("base64") !== block) {
-      throw new Error(`its base64 data is invalid at "${block}"`);
+    const a = base64Value(data.charCodeAt(i));
+    const b = base64Value(data.charCodeAt(i + 1));
+    const c = base64Value(data.charCodeAt(i + 2));
+    const d = base64Value(data.charCodeAt(i + 3));
+    // "xxxx", "xxx=" or "xx==", the last two with zero trailing bits.
+    const padded = d === BASE64_PADDING;
+    const valid =
+      a >= 0 &&
+      b >= 0 &&
+      (d >= 0
+        ? c >= 0
+        : padded && (c >= 0 ? (c & 0x03) === 0 : c === BASE64_PADDING && (b & 0x0f) === 0));
+    if (!valid) throw new Error(`its base64 data is invalid at "${data.slice(i, i + 4)}"`);
+    if (padded || i + 4 === data.length) {
+      length += out.write(data.slice(runStart, i + 4), length, "base64");
+      runStart = i + 4;
     }
-    blocks.push(decoded);
   }
-  return Buffer.concat(blocks);
+  return out.subarray(0, length);
+}
+
+function base64Value(code: number): number {
+  if (code >= 0x41 && code <= 0x5a) return code - 0x41; // A-Z: 0-25
+  if (code >= 0x61 && code <= 0x7a) return code - 0x47; // a-z: 26-51
+  if (code >= 0x30 && code <= 0x39) return code + 4; // 0-9: 52-61
+  if (code === 0x2b) return 62; // +
+  if (code === 0x2f) return 63; // /
+  return code === 0x3d ? BASE64_PADDING : BASE64_INVALID;
 }
 
 // `urlencoding::decode`: `%` and two hex digits is a byte, any other `%` is
-// kept as is, and the result must be UTF-8.
+// kept as is, and the result must be UTF-8. One pass into one buffer.
 function percentDecode(data: string): Buffer {
-  const parts: Buffer[] = [];
+  const out = Buffer.allocUnsafe(Buffer.byteLength(data));
+  let length = 0;
   let start = 0;
   for (let i = data.indexOf("%"); i !== -1; i = data.indexOf("%", i + 1)) {
-    const hex = data.slice(i + 1, i + 3);
-    if (!HEX_RE.test(hex)) continue;
-    parts.push(Buffer.from(data.slice(start, i)), Buffer.from([Number.parseInt(hex, 16)]));
+    const high = hexValue(data.charCodeAt(i + 1));
+    const low = high === -1 ? -1 : hexValue(data.charCodeAt(i + 2));
+    if (low === -1) continue;
+    // `%` is never half of a surrogate pair, so this never splits a character.
+    if (i > start) length += out.write(data.slice(start, i), length, "utf8");
+    out[length++] = high * 16 + low;
     start = i + 3;
     i += 2;
   }
-  parts.push(Buffer.from(data.slice(start)));
-  const bytes = Buffer.concat(parts);
-  new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  if (start < data.length) length += out.write(data.slice(start), length, "utf8");
+  const bytes = out.subarray(0, length);
+  if (!isUtf8(bytes)) throw new Error("its percent-decoded data is not UTF-8");
   return bytes;
+}
+
+function hexValue(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x41 && code <= 0x46) return code - 0x37;
+  if (code >= 0x61 && code <= 0x66) return code - 0x57;
+  return -1;
 }

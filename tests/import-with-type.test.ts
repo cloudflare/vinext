@@ -188,6 +188,23 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       await expect(container.load(resolved.id)).rejects.toThrow(/base64 data is invalid at "Zh=="/);
     }, 60_000);
 
+    // Megabytes of data decode in one pass into one buffer.
+    it("decodes large data URIs", async () => {
+      const container = server!.environments.rsc.pluginContainer;
+      const importer = path.join(root, "app/api/forms/route.js");
+      const text = "x".repeat(3_000_000);
+      for (const uri of [
+        `data:text/plain;base64,${Buffer.from(text).toString("base64")}`,
+        `data:text/plain,${"%78".repeat(1_000_000)}${"x".repeat(2_000_000)}`,
+      ]) {
+        const resolved = await container.resolveId(markedSpecifier(uri), importer);
+        if (!resolved) throw new Error("Expected the data URI to resolve");
+        const loaded = await container.load(resolved.id);
+        const code = typeof loaded === "string" ? loaded : (loaded?.code ?? "");
+        expect(code).toBe(`export default ${JSON.stringify(text)};\n`);
+      }
+    }, 60_000);
+
     // Only specifiers the plugin's own transform wrote, and virtual ids its
     // resolveId made, are read: a client can't name a file to read.
     it("reads no file for a marker or virtual id a client writes", async () => {
