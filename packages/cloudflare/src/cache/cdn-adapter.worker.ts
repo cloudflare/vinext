@@ -871,7 +871,17 @@ export class VinextCachedResponse extends WorkerEntrypoint<unknown, unknown> {
       this.env,
       context,
       isAppPageDocument && rendersWholeDocument(request)
-        ? { ...dispatch, options: { ...dispatch.options, renderWholeDocument: true } }
+        ? {
+            ...dispatch,
+            options: {
+              ...dispatch.options,
+              renderWholeDocument: true,
+              // A conditional revalidation regenerates the stored entry, so
+              // like the Response Store's regeneration it refreshes stale
+              // data before reading it.
+              ...(revalidatesStoredEntry(request) ? { regeneratesStoredEntry: true } : {}),
+            },
+          }
         : // Only a successful Pages render is stored with a validator, so a
           // conditional revalidation proves the entry stored for this build
           // was admitted, and Next.js regenerates such a path without
