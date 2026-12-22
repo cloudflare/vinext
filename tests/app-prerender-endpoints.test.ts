@@ -885,6 +885,56 @@ describe("App prerender endpoint helpers", () => {
     await expect(response?.text()).resolves.toBe("");
   });
 
+  // Every runtime's Pages build, the Node production server's included,
+  // answers getStaticPaths requests here.
+  it("checks each Pages route on its own and sends a thrown getStaticPaths as the JSON error", async () => {
+    const pathname = "/__vinext/prerender/pages-static-paths";
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const pageRoutes = [
+      // A malformed entry doesn't hide the routes after it.
+      { pattern: "/broken/:id", module: "not a module" },
+      { pattern: "/posts/:id", module: { getStaticPaths, getStaticProps } },
+      {
+        pattern: "/throws/:id",
+        module: {
+          getStaticPaths: () => {
+            throw new Error("boom from getStaticPaths");
+          },
+          getStaticProps,
+        },
+      },
+    ];
+    const request = (query: string) =>
+      handleAppPrerenderEndpoint(new Request(`http://localhost${pathname}${query}`), {
+        isPrerenderEnabled: () => true,
+        loadPagesRoutes: async () => pageRoutes,
+        pathname,
+        staticParamsMap: {},
+      });
+
+    const found = await request(`?pattern=/posts/:id&locales=${encodeURIComponent('["en",1]')}`);
+    expect(found?.status).toBe(200);
+    expect(found?.headers.get("cache-control")).toBe("no-store");
+    // Only the string locales reach getStaticPaths.
+    expect(getStaticPaths).toHaveBeenCalledWith({ defaultLocale: "", locales: ["en"] });
+
+    const broken = await request("?pattern=/broken/:id");
+    expect(broken?.status).toBe(204);
+
+    const missingPattern = await request("");
+    expect(missingPattern?.status).toBe(400);
+    expect(missingPattern?.headers.get("cache-control")).toBe("no-store");
+    await expect(missingPattern?.text()).resolves.toBe("missing pattern");
+
+    const thrown = await request("?pattern=/throws/:id");
+    expect(thrown?.status).toBe(500);
+    expect(thrown?.headers.get("content-type")).toBe("application/json");
+    await expect(thrown?.json()).resolves.toEqual({
+      error: "Error: boom from getStaticPaths",
+      stack: expect.stringMatching(/^Error: boom from getStaticPaths\n\s+at /),
+    });
+  });
+
   it("returns explicit endpoint errors for missing query fields and thrown user functions", async () => {
     const missingPatternResponse = await handleAppPrerenderEndpoint(
       new Request("http://localhost/__vinext/prerender/static-params"),

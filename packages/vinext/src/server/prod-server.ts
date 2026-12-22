@@ -96,11 +96,6 @@ import {
 import { computeClientRuntimeMetadata } from "../utils/client-runtime-metadata.js";
 import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-assets.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
-import { patternToNextFormat } from "../routing/route-validation.js";
-import {
-  callPagesStaticPaths,
-  shouldCallPagesStaticPathsForBuild,
-} from "./pages-static-paths-usage.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
@@ -148,8 +143,6 @@ import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal, type NodeStaticFileHost } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
-import { prerenderEndpointErrorBody } from "./prerender-error-log.js";
-import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
  * The build each bare (query-less) server-entry URL was first imported from
@@ -2607,34 +2600,6 @@ type PagesRouterServerOptions = {
   purpose?: ProdServerOptions["purpose"];
 };
 
-type PagesServerEntryPageRoute = {
-  pattern: string;
-  isDynamic?: boolean;
-  module?: {
-    default?: { getInitialProps?: unknown };
-    getServerSideProps?: unknown;
-    getStaticPaths?: unknown;
-    getStaticProps?: unknown;
-  };
-};
-
-function isPagesServerEntryPageRoute(value: unknown): value is PagesServerEntryPageRoute {
-  if (!value || typeof value !== "object" || !("pattern" in value)) return false;
-  if (typeof value.pattern !== "string") return false;
-
-  if (!("module" in value) || value.module === undefined) return true;
-  const pageModule = value.module;
-  if (pageModule === null) return true;
-  // Keep the module whatever its exports are: the prerender endpoint validates
-  // them as `next build` does, and fails the route for an invalid
-  // `getStaticPaths`.
-  return typeof pageModule === "object";
-}
-
-function readPagesServerEntryPageRoutes(value: unknown): PagesServerEntryPageRoute[] | undefined {
-  return Array.isArray(value) && value.every(isPagesServerEntryPageRoute) ? value : undefined;
-}
-
 // The staged headers a page's `res` starts from: its cache policy, and a data
 // request's matched path, which Next.js sets on `res` before the page renders.
 const INITIAL_PAGE_RESPONSE_HEADERS = ["Cache-Control", "x-nextjs-matched-path"] as const;
@@ -2787,7 +2752,6 @@ async function createPagesRouterRequestHandler(
       ? () => serverEntry.__ensureInstrumentation()
       : () => undefined;
   const hasMiddleware = serverEntry.hasMiddleware === true;
-  const pageRoutes = readPagesServerEntryPageRoutes(serverEntry.pageRoutes);
   // The public/ files recorded at build time. The client directory also holds
   // build metadata, so only these and build assets are served from it.
   const publicFiles: ReadonlySet<string> =
@@ -2931,47 +2895,19 @@ async function createPagesRouterRequestHandler(
         res.end("Forbidden");
         return;
       }
-      const parsedUrl = new URL(rawUrl, "http://localhost");
-      const pattern = parsedUrl.searchParams.get("pattern") ?? "";
-      const localesRaw = parsedUrl.searchParams.get("locales");
-      const locales: string[] = localesRaw ? JSON.parse(localesRaw) : [];
-      const defaultLocale = parsedUrl.searchParams.get("defaultLocale") ?? "";
-      const route = pageRoutes?.find((r) => r.pattern === pattern);
-      try {
-        // Next.js never calls getStaticPaths for a page it refuses to render.
-        // When `next build` fails for the page, fail the route's prerender;
-        // otherwise the page has no static paths.
-        const callsStaticPaths =
-          !route?.module ||
-          shouldCallPagesStaticPathsForBuild(
-            route.module,
-            typeof serverEntry.getPagesAppComponent === "function"
-              ? serverEntry.getPagesAppComponent()
-              : null,
-            patternToNextFormat(route.pattern),
-            route.isDynamic !== false,
-          );
-        // Without the export the page has no static paths. Any other value is
-        // called, as `next build` does, so one that isn't a function fails.
-        const getStaticPaths = route?.module?.getStaticPaths;
-        if (!callsStaticPaths || !getStaticPaths) {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        const result = await callPagesStaticPaths(getStaticPaths, {
-          locales,
-          defaultLocale,
-        });
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(staticPathsToJson(result)));
-      } catch (e) {
-        // The build prints the error with its stack, as `next build` does.
-        // Build the body before the head, so nothing can fail in between.
-        const body = JSON.stringify(prerenderEndpointErrorBody(e));
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(body);
-      }
+      // The same handler answers it in App, hybrid and Workers builds.
+      const { handleAppPrerenderEndpoint } = await import("./app-prerender-endpoints.js");
+      const response = await handleAppPrerenderEndpoint(nodeToWebRequest(req, rawUrl), {
+        isPrerenderEnabled: () => true,
+        loadPagesRoutes: async () => serverEntry.pageRoutes,
+        loadPagesAppComponent: async () =>
+          typeof serverEntry.getPagesAppComponent === "function"
+            ? serverEntry.getPagesAppComponent()
+            : null,
+        pathname,
+        staticParamsMap: {},
+      });
+      await sendWebResponse(response ?? notFoundResponse(), req, res, false);
       return;
     }
 
