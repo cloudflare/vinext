@@ -20,6 +20,7 @@ import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import { createPrerenderRouteHandlerEnvelopeResponse } from "../packages/vinext/src/server/prerender-route-handler-marker.js";
 import { buildAppFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(
@@ -39,6 +40,7 @@ async function startPrerenderedFixture(nextConfig: {
   cacheComponents: true;
   generateBuildId: () => string;
   trailingSlash?: boolean;
+  skipTrailingSlashRedirect?: boolean;
 }): Promise<PrerenderedFixture> {
   // generateBuildId gives the bundle and its prerendered artifacts one build ID.
   const rscBundlePath = await buildAppFixture(FIXTURE_DIR, nextConfig);
@@ -71,6 +73,30 @@ async function stopPrerenderedFixture(fixture: PrerenderedFixture | undefined): 
   await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
   fs.rmSync(fixture.buildDir, { recursive: true, force: true });
 }
+
+describe("the prerender server's Route Handler envelope", () => {
+  it.each([
+    { name: "dynamic", recorded: {} },
+    { name: "threw", recorded: { threw: true } },
+  ])(
+    "answers $name without waiting on a discarded body whose cancel() never settles",
+    async ({ name, recorded }) => {
+      const body = new ReadableStream<Uint8Array>({
+        pull: () => new Promise<void>(() => {}),
+        cancel: () => new Promise<void>(() => {}),
+      });
+      const envelope = createPrerenderRouteHandlerEnvelopeResponse(
+        new Response(body, { status: name === "threw" ? 500 : 200 }),
+        recorded,
+      );
+      const settled = await Promise.race([
+        envelope.then((response) => response.json() as Promise<{ kind: string }>),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
+      ]);
+      expect(settled).toEqual({ kind: name });
+    },
+  );
+});
 
 describe("cacheComponents GET Route Handler prerendering", () => {
   let fixture: PrerenderedFixture | undefined;
@@ -123,6 +149,8 @@ describe("cacheComponents GET Route Handler prerendering", () => {
       "/routes/forged-marker",
       // The build stops waiting at the deadline instead of hanging.
       "/routes/never-settles",
+      // Never run at build, since it exports a mutating method.
+      "/routes/never-settles-post",
     ]) {
       expect(prerenderStatus(route), route).toBe("skipped:dynamic");
     }
@@ -306,5 +334,36 @@ describe("cacheComponents GET Route Handler prerendering with trailingSlash", ()
     expect(res.status).toBe(200);
     expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
     expect(((await res.json()) as { value: string }).value).toBe("at buildtime");
+  });
+});
+
+describe("cacheComponents GET Route Handler prerendering with trailingSlash and skipTrailingSlashRedirect", () => {
+  let fixture: PrerenderedFixture | undefined;
+
+  beforeAll(async () => {
+    fixture = await startPrerenderedFixture({
+      cacheComponents: true,
+      generateBuildId: () => "route-handler-skip-trailing-slash-redirect-build",
+      trailingSlash: true,
+      skipTrailingSlashRedirect: true,
+    });
+  }, 180_000);
+
+  afterAll(() => stopPrerenderedFixture(fixture));
+
+  it("serves the build-time response at both spellings the handler answers at", async () => {
+    // Next.js keys the entry by the route, whatever the request's spelling
+    // (build/templates/app-route.ts cacheKey).
+    for (const pathname of [
+      "/routes/static-string-sync/",
+      "/routes/static-string-sync",
+      "/routes/1/",
+      "/routes/1",
+    ]) {
+      const res = await fetch(`${fixture!.baseUrl}${pathname}`, { redirect: "manual" });
+      expect(res.status, pathname).toBe(200);
+      expect(res.headers.get("x-nextjs-cache"), pathname).toBe("HIT");
+      expect(((await res.json()) as { value: string }).value, pathname).toBe("at buildtime");
+    }
   });
 });

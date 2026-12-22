@@ -58,7 +58,7 @@ import {
   getRenderedAppRoutes,
   getRenderedMetadataRoutes,
   getRenderedRouteHandlerRoutes,
-  prerenderedRouteHandlerCachePathname,
+  prerenderedRouteHandlerCachePathnames,
   isFallbackShellArtifactPath,
 } from "./prerender-manifest.js";
 
@@ -120,6 +120,7 @@ export async function seedMemoryCacheFromPrerender(
   if (!buildId || !Array.isArray(routes)) return 0;
 
   const trailingSlash = manifest.trailingSlash ?? false;
+  const skipTrailingSlashRedirect = manifest.skipTrailingSlashRedirect === true;
   const prerenderDir = path.join(serverDir, "prerendered-routes");
   const writeAppPageEntry = options?.writeAppPageEntry ?? createDefaultAppPageEntryWriter();
   const writeAppRouteEntry = options?.writeAppRouteEntry ?? isrSet;
@@ -210,38 +211,45 @@ export async function seedMemoryCacheFromPrerender(
   ]) {
     const artifactPathname = route.path ?? route.route;
     const normalizedPathname = normalizePregeneratedPathname(artifactPathname);
-    // A Route Handler is served, and keyed, at its slash form under trailingSlash.
-    const cachePathname =
+    // A Route Handler is served, and keyed, at each pathname that reaches it
+    // without a trailing-slash redirect.
+    const cachePathnames =
       route.router === "route"
-        ? prerenderedRouteHandlerCachePathname(normalizedPathname, trailingSlash)
-        : normalizedPathname;
+        ? prerenderedRouteHandlerCachePathnames(
+            normalizedPathname,
+            trailingSlash,
+            skipTrailingSlashRedirect,
+          )
+        : [normalizedPathname];
     const artifactPath = path.join(prerenderDir, getAppRouteOutputPath(artifactPathname));
     if (!fs.existsSync(artifactPath)) continue;
     if (typeof route.revalidate === "number" && route.revalidate <= 0) continue;
 
     const body = fs.readFileSync(artifactPath);
-    const data: CachedRouteValue = {
-      kind: "APP_ROUTE",
-      body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
-      headers: route.headers ?? {},
-      status: route.responseStatus ?? 200,
-    };
-    const key =
-      options?.buildAppRouteKey?.(cachePathname) ??
-      (route.router === "route"
-        ? appIsrRouteKey(cachePathname, buildId)
-        : appIsrCacheKey(cachePathname, "route", buildId));
-    await writeAppRouteEntry(key, data, {
-      cacheControl: {
-        revalidate: typeof route.revalidate === "number" ? route.revalidate : false,
-        ...(typeof route.expire === "number" ? { expire: route.expire } : {}),
-        ...(typeof route.stale === "number" && Number.isFinite(route.stale) && route.stale >= 0
-          ? { stale: route.stale }
-          : {}),
-      },
-      tags: buildAppRouteCacheTags(cachePathname, route.tags ?? [], route.routeSegments ?? []),
-    });
-    seeded++;
+    for (const cachePathname of cachePathnames) {
+      const data: CachedRouteValue = {
+        kind: "APP_ROUTE",
+        body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+        headers: route.headers ?? {},
+        status: route.responseStatus ?? 200,
+      };
+      const key =
+        options?.buildAppRouteKey?.(cachePathname) ??
+        (route.router === "route"
+          ? appIsrRouteKey(cachePathname, buildId)
+          : appIsrCacheKey(cachePathname, "route", buildId));
+      await writeAppRouteEntry(key, data, {
+        cacheControl: {
+          revalidate: typeof route.revalidate === "number" ? route.revalidate : false,
+          ...(typeof route.expire === "number" ? { expire: route.expire } : {}),
+          ...(typeof route.stale === "number" && Number.isFinite(route.stale) && route.stale >= 0
+            ? { stale: route.stale }
+            : {}),
+        },
+        tags: buildAppRouteCacheTags(cachePathname, route.tags ?? [], route.routeSegments ?? []),
+      });
+      seeded++;
+    }
   }
 
   return seeded;

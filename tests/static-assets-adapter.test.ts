@@ -11,6 +11,7 @@ import {
 import {
   appIsrCacheKey,
   appIsrFallbackShellKey,
+  appIsrRouteKey,
   pagesI18nCacheVariant,
   pagesIsrCacheKey,
   isrGet,
@@ -208,6 +209,57 @@ describe("staticAssetsAdapter", () => {
       for (const kind of ["html", "rsc"] as const) {
         const cached = await adapter.get(appIsrCacheKey("/special-error", kind, "build-a"));
         expect(cached?.value).toMatchObject({ kind: "APP_PAGE", status, headers });
+      }
+    },
+  );
+
+  it.each([
+    { skipTrailingSlashRedirect: false, served: ["/routes/feed/"], unserved: ["/routes/feed"] },
+    {
+      skipTrailingSlashRedirect: true,
+      served: ["/routes/feed/", "/routes/feed"],
+      unserved: [] as string[],
+    },
+  ])(
+    "packages a Route Handler under each spelling that reaches it (skipTrailingSlashRedirect: $skipTrailingSlashRedirect)",
+    async ({ skipTrailingSlashRedirect, served, unserved }) => {
+      const root = createRoot();
+      write(
+        root,
+        "dist/server/vinext-prerender.json",
+        JSON.stringify({
+          buildId: "build-a",
+          trailingSlash: true,
+          ...(skipTrailingSlashRedirect ? { skipTrailingSlashRedirect: true } : {}),
+          routes: [
+            { route: "/routes/feed", status: "rendered", revalidate: false, router: "route" },
+          ],
+        }),
+      );
+      write(root, "dist/server/prerendered-routes/routes/feed.route", "build body");
+
+      await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root);
+      const adapter = createStaticAssetsCacheAdapter({
+        env: {
+          ASSETS: {
+            async fetch(input: string) {
+              const file = path.join(root, "dist/client", new URL(input).pathname);
+              return fs.existsSync(file)
+                ? new Response(fs.readFileSync(file))
+                : new Response(null, { status: 404 });
+            },
+          },
+        },
+      });
+
+      // Next.js keys the entry by the route, whatever the request's spelling
+      // (build/templates/app-route.ts cacheKey).
+      for (const pathname of served) {
+        const entry = await adapter.get(appIsrRouteKey(pathname, "build-a"));
+        expect(entry?.value, pathname).toMatchObject({ kind: "APP_ROUTE" });
+      }
+      for (const pathname of unserved) {
+        await expect(adapter.get(appIsrRouteKey(pathname, "build-a"))).resolves.toBeNull();
       }
     },
   );

@@ -19,6 +19,16 @@ type SerializedEnvelope =
   | { kind: "dynamic" };
 
 /**
+ * Cancels a body nobody reads, without waiting: a user stream's `cancel()` may
+ * return a promise that never settles.
+ */
+function discardResponseBody(response: Response): void {
+  const body = response.body;
+  if (!body || body.locked) return;
+  void body.cancel().catch(() => {});
+}
+
+/**
  * Builds the prerender server's answer to the build's Route Handler request
  * from what execution recorded (app-route-handler-execution.ts). The stored
  * headers are the recorded ones, and the body is the response's own bytes.
@@ -29,13 +39,13 @@ export async function createPrerenderRouteHandlerEnvelopeResponse(
 ): Promise<Response> {
   let payload: SerializedEnvelope;
   if (recorded.threw === true && response.status === 500) {
-    await response.body?.cancel().catch(() => {});
+    discardResponseBody(response);
     payload = { kind: "threw" };
   } else if (recorded.entry !== undefined && recorded.entry.status === response.status) {
     const body = Buffer.from(await response.arrayBuffer()).toString("base64");
     payload = { kind: "stored", entry: recorded.entry, body };
   } else {
-    await response.body?.cancel().catch(() => {});
+    discardResponseBody(response);
     payload = { kind: "dynamic" };
   }
   return new Response(JSON.stringify(payload), {

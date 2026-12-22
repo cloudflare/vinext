@@ -302,11 +302,8 @@ async function dispatchAppRouteHandlerImpl(
   // AppRouteRouteModule.prerenderToResponse). The server stores the same
   // response when it runs the handler, so a deploy without a build prerender
   // ends up with what the build would have stored. Edge routes never prerender.
-  const requiresTaskCompletion =
-    isProduction &&
-    String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
-    !hasNonStaticMethods &&
-    !appendResponseLink;
+  const cacheComponents = isProduction && String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
+  const requiresTaskCompletion = cacheComponents && !hasNonStaticMethods && !appendResponseLink;
   const revalidateSeconds = hasNonStaticMethods
     ? null
     : (configuredRevalidateSeconds ??
@@ -456,6 +453,18 @@ async function dispatchAppRouteHandlerImpl(
   }
 
   const resolvedHandlerFn = isAppRouteHandlerFunction(handlerFn) ? handlerFn : undefined;
+  // The build's own prerender request never runs a handler it couldn't store,
+  // as Next.js throws before it invokes one that exports a mutating method
+  // (AppRouteRouteModule.executePrerender). Without the task deadline, such a
+  // handler that never settles would hold the build. Its route stays dynamic.
+  if (
+    resolvedHandlerFn &&
+    cacheComponents &&
+    !(requiresTaskCompletion && revalidateSeconds !== null) &&
+    getRequestExecutionContext()?.isBuildPrerender === true
+  ) {
+    return finalizeFrameworkResponse(new Response(null, { status: 204 }));
+  }
   const isOnDemandRevalidate = isOnDemandRevalidateRequest(
     options.request.headers.get(PRERENDER_REVALIDATE_HEADER),
   );

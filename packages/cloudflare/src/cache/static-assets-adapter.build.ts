@@ -14,7 +14,7 @@ import {
 import {
   getRenderedAppPageCachePathname,
   isFallbackShellArtifactPath,
-  prerenderedRouteHandlerCachePathname,
+  prerenderedRouteHandlerCachePathnames,
   readPrerenderManifest,
   type PrerenderManifestRoute,
 } from "vinext/internal/server/prerender-manifest";
@@ -166,25 +166,28 @@ export function finalizeStaticAssetsPrerenderOutput(
         );
       }
     } else if (route.router === "metadata" || route.router === "route") {
-      count += Number(
-        writeCacheAsset(
-          outputDir,
-          index,
-          route.router === "route"
-            ? // A Route Handler is served, and keyed, at its slash form under trailingSlash.
-              appIsrRouteKey(
-                prerenderedRouteHandlerCachePathname(
-                  cachePathname,
-                  manifest.trailingSlash ?? false,
-                ),
-                manifest.buildId,
-              )
-            : appIsrCacheKey(cachePathname, "route", manifest.buildId),
-          "route",
-          path.join(prerenderDir, getAppRouteOutputPath(pathname)),
-          route,
-        ),
-      );
+      // A Route Handler is served, and keyed, at each pathname that reaches it
+      // without a trailing-slash redirect.
+      const keys =
+        route.router === "route"
+          ? prerenderedRouteHandlerCachePathnames(
+              cachePathname,
+              manifest.trailingSlash ?? false,
+              manifest.skipTrailingSlashRedirect === true,
+            ).map((servedPathname) => appIsrRouteKey(servedPathname, manifest.buildId))
+          : [appIsrCacheKey(cachePathname, "route", manifest.buildId)];
+      for (const key of keys) {
+        count += Number(
+          writeCacheAsset(
+            outputDir,
+            index,
+            key,
+            "route",
+            path.join(prerenderDir, getAppRouteOutputPath(pathname)),
+            route,
+          ),
+        );
+      }
     }
   }
   if (count > 0) fs.writeFileSync(path.join(outputDir, "index.json"), JSON.stringify(index));
