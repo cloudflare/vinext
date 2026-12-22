@@ -1050,7 +1050,42 @@ export async function prerenderPages({
     };
 
     // Build the bundlePageRoutes list from static file analysis + route info.
-    // getStaticPaths is fetched from the prod server via a prerender endpoint.
+    // getStaticPaths is fetched from the prod server via a prerender endpoint,
+    // which first runs `next build`'s checks of the page's data methods
+    // (pages-static-paths-usage.ts) and fails with their error.
+    const fetchPagesStaticPaths = async (
+      pattern: string,
+      { locales, defaultLocale }: { locales: string[]; defaultLocale: string },
+    ): Promise<{ paths: Array<StaticPathsEntry>; fallback: unknown }> => {
+      const search = new URLSearchParams({ pattern: pattern });
+      if (locales.length > 0) search.set("locales", JSON.stringify(locales));
+      if (defaultLocale) search.set("defaultLocale", defaultLocale);
+      const res = await fetch(`${baseUrl}/__vinext/prerender/pages-static-paths?${search}`, {
+        headers: secretHeaders,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        // A 500 carries the real error thrown by the user's getStaticPaths
+        // in the JSON body (app-prerender-endpoints.ts). Surface it so the
+        // route fails with the genuine message, matching Next.js — rather
+        // than swallowing it into a misleading no-static-params skip. Other
+        // statuses (e.g. 404 = disabled/stale secret) keep the warn-and-skip
+        // behavior. Refs cloudflare/vinext#1982
+        if (res.status === 500) {
+          throw new PrerenderUserFunctionError(parsePrerenderEndpointError(text));
+        }
+        console.warn(
+          `[vinext] Warning: /__vinext/prerender/pages-static-paths returned ${res.status} for ${pattern}. ` +
+            `Dynamic paths will be skipped. This may indicate a stale or missing prerender secret.`,
+        );
+        return { paths: [], fallback: false };
+      }
+      if (res.status === 204 || text === "null") return { paths: [], fallback: false };
+      return staticPathsFromJson(JSON.parse(text)) as {
+        paths: Array<StaticPathsEntry>;
+        fallback: unknown;
+      };
+    };
     const bundlePageRoutes: BundleRoute[] = routes.map((r) => ({
       pattern: r.pattern,
       isDynamic: r.isDynamic ?? false,
@@ -1058,37 +1093,8 @@ export async function prerenderPages({
       filePath: r.filePath,
       module: {
         getStaticPaths: r.isDynamic
-          ? async ({ locales, defaultLocale }: { locales: string[]; defaultLocale: string }) => {
-              const search = new URLSearchParams({ pattern: r.pattern });
-              if (locales.length > 0) search.set("locales", JSON.stringify(locales));
-              if (defaultLocale) search.set("defaultLocale", defaultLocale);
-              const res = await fetch(
-                `${baseUrl}/__vinext/prerender/pages-static-paths?${search}`,
-                { headers: secretHeaders },
-              );
-              const text = await res.text();
-              if (!res.ok) {
-                // A 500 carries the real error thrown by the user's getStaticPaths
-                // in the JSON body (app-prerender-endpoints.ts). Surface it so the
-                // route fails with the genuine message, matching Next.js — rather
-                // than swallowing it into a misleading no-static-params skip. Other
-                // statuses (e.g. 404 = disabled/stale secret) keep the warn-and-skip
-                // behavior. Refs cloudflare/vinext#1982
-                if (res.status === 500) {
-                  throw new PrerenderUserFunctionError(parsePrerenderEndpointError(text));
-                }
-                console.warn(
-                  `[vinext] Warning: /__vinext/prerender/pages-static-paths returned ${res.status} for ${r.pattern}. ` +
-                    `Dynamic paths will be skipped. This may indicate a stale or missing prerender secret.`,
-                );
-                return { paths: [], fallback: false };
-              }
-              if (res.status === 204 || text === "null") return { paths: [], fallback: false };
-              return staticPathsFromJson(JSON.parse(text)) as {
-                paths: Array<StaticPathsEntry>;
-                fallback: unknown;
-              };
-            }
+          ? (args: { locales: string[]; defaultLocale: string }) =>
+              fetchPagesStaticPaths(r.pattern, args)
           : undefined,
       },
     }));
@@ -1116,6 +1122,7 @@ export async function prerenderPages({
         type,
         revalidate: classifiedRevalidate,
         hasStaticProps = false,
+        hasStaticPaths = false,
       } = classifyPagesRoute(route.filePath);
 
       // Route type detection uses static file analysis (classifyPagesRoute).
@@ -1265,6 +1272,30 @@ export async function prerenderPages({
           continue;
         }
       } else {
+        // `next build` rejects a getStaticProps page without dynamic segments
+        // that exports getStaticPaths while it collects page data, before any
+        // render (build/utils.ts `isPageStatic`). The endpoint runs that check
+        // on the page module, and never calls getStaticPaths for this page.
+        // Static analysis keeps the request to the pages that export both.
+        if (hasStaticProps && hasStaticPaths) {
+          try {
+            await fetchPagesStaticPaths(route.pattern, {
+              locales: [...(config.i18n?.locales ?? [])],
+              defaultLocale: config.i18n?.defaultLocale ?? "",
+            });
+          } catch (e) {
+            recordRenderError(e);
+            const fatal = e instanceof PrerenderUserFunctionError;
+            if (fatal) logStaticPathsError(route.pattern, e);
+            results.push({
+              route: route.pattern,
+              status: "error",
+              error: (e as Error).message,
+              ...(fatal ? { fatal: true as const } : {}),
+            });
+            continue;
+          }
+        }
         for (const locale of config.i18n?.locales ?? [undefined]) {
           pagesToRender.push({
             route,

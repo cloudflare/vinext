@@ -210,3 +210,38 @@ describe("getStaticPaths usage errors that fail next build", () => {
     expect(routeErrors(routes, "/initial-props/:slug")).toEqual([]);
   }, 120_000);
 });
+
+// A non-dynamic page with both getStaticProps and getStaticPaths fails
+// `next build` in isPageStatic (build/utils.ts), with that check's wording,
+// before any render runs.
+describe("isPageStatic getStaticPaths check for non-dynamic SSG pages", () => {
+  it("fails the build with next build's wording", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(BUILD_FIXTURE_DIR);
+    const isPageStaticError = (page: string) =>
+      `getStaticPaths can only be used with dynamic pages, not '${page}'.`;
+
+    expect(routeErrors(routes, "/ssg-non-dynamic")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(isPageStaticError("/ssg-non-dynamic")),
+      }),
+    ]);
+    // isPageStatic runs on the edge runtime too.
+    expect(routeErrors(routes, "/edge-ssg")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(isPageStaticError("/edge-ssg")),
+      }),
+    ]);
+
+    // The fatal route fails `vinext build`, with the error in its output.
+    const { assertNoFatalPrerenderRoutes } =
+      await import("../packages/vinext/src/build/run-prerender.js");
+    expect(() => assertNoFatalPrerenderRoutes(routes)).toThrow(
+      isPageStaticError("/ssg-non-dynamic"),
+    );
+  }, 120_000);
+});
