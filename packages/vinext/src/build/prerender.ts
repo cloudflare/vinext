@@ -2324,15 +2324,15 @@ export async function prerenderApp({
           },
         );
         const htmlCacheControl = htmlRender.cacheControl;
-        if (htmlRender.leftToRuntime) {
-          return { route: routePattern, status: "skipped", reason: "dynamic" };
-        }
         // Like Next.js' export (export/routes/app-page.ts), a failed after()
         // task fails the page, speculative or not: it awaits executeAfter()
         // right after buffering the render, before it reads the status or the
         // revalidate. The server never reports a task error for a render that
         // used a dynamic API, which ends Next.js' prerender before that point.
         // A render error also ends it before, so it keeps its own report.
+        // Checked before a render left to runtime (rewritten or resumed past a
+        // closed route) too: its after() work ran in this build, and Next.js,
+        // which exports the page directly, fails on the error.
         if (htmlRender.afterError !== null && !htmlRender.fatal) {
           return {
             route: routePattern,
@@ -2340,6 +2340,9 @@ export async function prerenderApp({
             error: htmlRender.afterError,
             fatal: true,
           };
+        }
+        if (htmlRender.leftToRuntime) {
+          return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
         if (!htmlRender.ok) {
           if (isSpeculative && !htmlRender.fatal) {

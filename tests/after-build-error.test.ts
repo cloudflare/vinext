@@ -72,6 +72,12 @@ describe("after() errors at build time fail the build", () => {
     // A next.config header with the build's after-error header name must not
     // fail a page whose after() work succeeded.
     result = await prerenderFixture(FIXTURE, outDir, {
+      // The catch-all lists `aliased`, which this rewrite sends to a path the
+      // closed `[slug]` route rejects: a render the build leaves to runtime,
+      // whose failed after() task must still fail the build.
+      async rewrites() {
+        return [{ source: "/rewrite-overlap/aliased", destination: "/rewrite-overlap/target" }];
+      },
       async headers() {
         return [
           {
@@ -112,6 +118,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/redirect",
     "/page-throws-in-after/not-found",
     "/callback/:myParam",
+    "/rewrite-overlap/:rest+",
     "/robots.txt",
     "/no-store-metadata/icon",
     "/not-found-status-metadata/icon",
