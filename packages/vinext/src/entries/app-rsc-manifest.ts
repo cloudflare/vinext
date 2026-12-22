@@ -14,6 +14,7 @@ import { createMetadataRouteEntriesSource } from "../server/metadata-route-build
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
 export type AppRootSegmentPaths = {
+  layout?: string | null;
   error: string | null;
   loading: string | null;
   forbidden: string | null;
@@ -21,6 +22,7 @@ export type AppRootSegmentPaths = {
 };
 
 type AppRootSegmentLoaderVars = {
+  layout: string | null;
   error: string | null;
   loading: string | null;
   forbidden: string | null;
@@ -43,8 +45,8 @@ type AppRscManifestCode = {
   /** `app/not-found` when the app has no `app/layout`. */
   appNotFoundVar: string | null;
   /**
-   * Lazy loaders of the app directory's own error, loading, forbidden and
-   * unauthorized files, which Next.js's /_not-found root segment holds.
+   * Lazy loaders of the app directory's own layout, error, loading, forbidden
+   * and unauthorized files, which Next.js's /_not-found root segment holds.
    */
   appRootSegmentLoaderVars: AppRootSegmentLoaderVars;
   globalErrorVar: string | null;
@@ -758,6 +760,7 @@ export function buildAppRscManifestCode(
   const appRootSegmentLoaderVar = (filePath: string | null | undefined): string | null =>
     filePath ? imports.getLazyLoaderVar(filePath) : null;
   const appRootSegmentLoaderVars: AppRootSegmentLoaderVars = {
+    layout: appRootSegmentLoaderVar(options.appRootSegmentPaths?.layout),
     error: appRootSegmentLoaderVar(options.appRootSegmentPaths?.error),
     loading: appRootSegmentLoaderVar(options.appRootSegmentPaths?.loading),
     forbidden: appRootSegmentLoaderVar(options.appRootSegmentPaths?.forbidden),

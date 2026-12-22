@@ -401,7 +401,7 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     options?: {
       isForceStatic?: boolean;
       isUncacheableRender?: boolean;
-      /** Whether this render may be stored; defaults to `!isUncacheableRender`. */
+      /** Whether this render may be stored (a cache candidate); defaults to false. */
       isStorableRender?: boolean;
       routeTreeOnlyPrefetchShell?: boolean;
       /** Layouts the navigating client holds, which the render may leave out. */
@@ -1297,6 +1297,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
                 isForceStatic: revalidationDynamicConfig === "force-static",
                 observeMetadataSearchParamsAccess: revalidationDynamicConfig !== "force-static",
                 observePageSearchParamsAccess: revalidationDynamicConfig !== "force-static",
+                // A regeneration is stored, so it checks segment files as a
+                // cache miss does.
+                isStorableRender: true,
                 // A stale loading shell regenerates in the shape it was stored.
                 routeTreeOnlyPrefetchShell,
                 // As in Next.js, a regeneration streams metadata as the
@@ -1723,8 +1726,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             isUncacheableRender,
             // The response renders the interception, so whether it may be
             // stored follows the interception's own config (see the
-            // response's Cache-Control below), not the matched target's.
-            isStorableRender: isInterceptStorable(),
+            // response's Cache-Control below), not the matched target's. A
+            // progressive action's rerender or a request that bypasses the
+            // interception-context cache is never stored, as for the page.
+            isStorableRender:
+              isInterceptStorable() &&
+              options.isProgressiveActionRender !== true &&
+              options.bypassInterceptionContextCache !== true,
             routeTreeOnlyPrefetchShell,
             serveStreamingMetadata: placeGeneratedMetadataInBody,
             placeStreamedMetadataInHead: options.renderWholeDocument === true,
@@ -1875,6 +1883,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             observeMetadataSearchParamsAccess: !isForceStatic,
             observePageSearchParamsAccess: !isForceStatic,
             isUncacheableRender,
+            // Whether the render may be stored, from the cache decision itself:
+            // isUncacheableRender is no inverse of it (see
+            // resolveRenderCacheability).
+            isStorableRender: isCacheCandidate,
             routeTreeOnlyPrefetchShell,
             // An intercepted render keeps every layout its interception wraps.
             mountedLayouts: interceptResult.interceptOpts ? null : mountedLayouts,

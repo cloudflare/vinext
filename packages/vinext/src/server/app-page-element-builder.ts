@@ -305,8 +305,9 @@ export type AppPagePageRequest<TModule extends AppPageModule = AppPageModule> = 
   isUncacheableRender?: boolean;
   /**
    * Whether this render may be stored, so a production render of it checks
-   * segment default exports as Next.js's prerenderAppPage does. Defaults to
-   * `!isUncacheableRender`; an interception passes its own.
+   * segment default exports as Next.js's prerenderAppPage does. The caller
+   * passes its cache decision; a render that doesn't (a server action's
+   * rerender) is never stored.
    */
   isStorableRender?: boolean;
   /** A loading shell without a loading boundary is the route tree (see buildAppPageElements). */
@@ -431,7 +432,7 @@ export async function buildPageElements<
     observePageSearchParamsAccess = false,
     isForceStatic = false,
     isUncacheableRender = false,
-    isStorableRender = !isUncacheableRender,
+    isStorableRender = false,
     routeTreeOnlyPrefetchShell = false,
     mountedLayouts = null,
     serveStreamingMetadata,

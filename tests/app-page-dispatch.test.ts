@@ -1351,6 +1351,46 @@ describe("app page dispatch", () => {
     });
   });
 
+  // A production render checks segment default exports only when it may be
+  // stored (buildAppPageElements), so the page's tree gets the cache decision
+  // itself: isUncacheableRender is false for every production PPR render.
+  it.each([
+    { name: "a production static route", overrides: { isProduction: true }, expected: true },
+    {
+      name: "a production PPR progressive action's rerender",
+      overrides: {
+        isProduction: true,
+        isProgressiveActionRender: true,
+        pprRuntime: appPagePprRuntime,
+      },
+      expected: false,
+    },
+    {
+      name: "a production progressive action's rerender",
+      overrides: { isProduction: true, isProgressiveActionRender: true },
+      expected: false,
+    },
+    {
+      name: "a dynamic route without generateStaticParams",
+      overrides: { isProduction: true, route: createRoute({ isDynamic: true }) },
+      expected: false,
+    },
+  ])("tells $name's tree whether it may be stored: $expected", async ({ overrides, expected }) => {
+    const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+      React.createElement("main", null, "page"),
+    );
+    const { options } = createDispatchOptions({
+      ...overrides,
+      buildPageElement,
+      revalidateSeconds: 60,
+    });
+
+    const response = await dispatchAppPage(options);
+    await response.text();
+
+    expect(buildPageElement.mock.calls[0]?.[4]?.isStorableRender).toBe(expected);
+  });
+
   // Only a render that can never be stored may skip the layouts a navigation's
   // client holds. Only a render without PPR sends just the route tree for a
   // loading-shell prefetch without a loading boundary (buildAppPageElements).
@@ -9430,6 +9470,45 @@ describe("app page dispatch", () => {
           expect.anything(),
           expect.anything(),
           expect.objectContaining({ isStorableRender }),
+        );
+      },
+    );
+
+    // Nor is a progressive action's rerender of one, or a request that
+    // bypasses the interception-context cache, stored.
+    it.each([
+      ["a progressive action's rerender", { isProgressiveActionRender: true }],
+      ["a cache-bypassing request", { bypassInterceptionContextCache: true }],
+    ] as const)(
+      "tells a production force-static interception's tree it isn't stored, for %s",
+      async (_name, overrides) => {
+        const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
+        const buildPageElement = vi.fn(async () => React.createElement("main", null, "modal"));
+        const { options } = createDispatchOptions({
+          ...overrides,
+          buildPageElement,
+          cleanPathname: "/photos/1",
+          findIntercept: () => ({
+            matchedParams: { id: "1" },
+            page: { default: "photo-modal", dynamic: "force-static" },
+            slotKey: "modal@app/feed/@modal",
+            sourceRouteIndex: 1,
+          }),
+          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+          interceptionContext: "/feed",
+          isProduction: true,
+          isRscRequest: true,
+          params: { id: "1" },
+          route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
+        });
+
+        await dispatchAppPage(options);
+        expect(buildPageElement).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.objectContaining({ isStorableRender: false }),
         );
       },
     );

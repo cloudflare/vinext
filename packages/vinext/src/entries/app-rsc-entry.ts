@@ -1471,6 +1471,7 @@ function __createFallbackRenderer() {
   hasAppRootLayout: ${hasAppRootLayout},
   appNotFoundModule: ${appNotFoundVar ?? "null"},
   appRootSegmentLoaders: {
+    layout: ${appRootSegmentLoaderVars.layout ?? "null"},
     error: ${appRootSegmentLoaderVars.error ?? "null"},
     loading: ${appRootSegmentLoaderVars.loading ?? "null"},
     forbidden: ${appRootSegmentLoaderVars.forbidden ?? "null"},

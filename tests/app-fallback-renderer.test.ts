@@ -975,7 +975,12 @@ describe("app fallback renderer with globalNotFoundModule", () => {
 // packages/next/src/server/app-render/create-component-tree.tsx (its checks).
 describe("app fallback renderer route miss without a component default export", () => {
   const missingDefault = { a: 1 } as unknown as TestModule;
-  const loaders = (overrides: { error?: TestModule; forbidden?: TestModule }) => ({
+  const loaders = (overrides: {
+    layout?: TestModule;
+    error?: TestModule;
+    forbidden?: TestModule;
+  }) => ({
+    layout: overrides.layout ? async () => overrides.layout! : null,
     error: overrides.error ? async () => overrides.error! : null,
     loading: null,
     forbidden: overrides.forbidden ? async () => overrides.forbidden! : null,
@@ -1060,6 +1065,35 @@ describe("app fallback renderer route miss without a component default export", 
       vi.unstubAllEnvs();
     }
   });
+  // app/layout is scanned on its own: an app whose routes list no layout (one
+  // without a page, say) leaves rootLayouts empty, but Next.js's /_not-found
+  // root segment holds app/layout all the same. global-not-found replaces it.
+  it("checks the scanned app/layout when no route lists it", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const options = {
+        appRootSegmentLoaders: loaders({ layout: missingDefault }),
+        hasAppRootLayout: false,
+      };
+      expect(await renderRouteMiss(options)).toEqual({
+        status: 500,
+        marker: "not-found",
+        body: 'Error: The default export is not a React Component in "/_not-found/layout"',
+      });
+      expect(
+        (
+          await renderRouteMiss({
+            ...options,
+            globalNotFoundEnabled: true,
+            globalNotFoundModule: { default: () => React.createElement("html") },
+          })
+        ).status,
+      ).toBe(404);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   // Like global-not-found's, the import runs outside the request that
   // triggered the 404, so the module's scope can't read that request.
   it("loads the app directory's files outside the request context", async () => {

@@ -4943,7 +4943,7 @@ describe("buildPageElements", () => {
     // cache miss or a regeneration, through prerenderAppPage with
     // isPrerendering), but not a dynamic one.
     it("checks a production render of a page that may be stored", async () => {
-      const buildProduction = (isUncacheableRender: boolean, isStorableRender?: boolean) => {
+      const buildProduction = (isStorableRender?: boolean) => {
         const options = createBaseOptions({
           route: createSyntheticRoute({
             layouts: [createSyntheticPageModuleWithoutDefault()],
@@ -4959,20 +4959,20 @@ describe("buildPageElements", () => {
           pageRequest: {
             ...options.pageRequest,
             isProduction: true,
-            isUncacheableRender,
+            // A production PPR render is never uncacheable (it renders whole),
+            // but that doesn't make it stored: the caller's cache decision does.
+            isUncacheableRender: false,
             isStorableRender,
           },
         });
       };
-      await expect(buildProduction(false)).rejects.toThrow(
+      await expect(buildProduction(true)).rejects.toThrow(
         'The default export is not a React Component in "/blog/layout"',
       );
-      await expect(buildProduction(true)).resolves.toBeDefined();
-      // An interception says whether its own render may be stored.
-      await expect(buildProduction(true, true)).rejects.toThrow(
-        'The default export is not a React Component in "/blog/layout"',
-      );
-      await expect(buildProduction(false, false)).resolves.toBeDefined();
+      await expect(buildProduction(false)).resolves.toBeDefined();
+      // A caller without a cache decision (a server action's rerender) is
+      // never stored.
+      await expect(buildProduction()).resolves.toBeDefined();
     });
 
     // The wiring reports the files a loading shell renders: a parallel slot's

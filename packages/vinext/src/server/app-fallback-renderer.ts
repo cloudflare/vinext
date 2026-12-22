@@ -62,6 +62,7 @@ type AppFallbackRendererFontProviders = {
 type AppRootSegmentLoader<TModule> = (() => Promise<TModule>) | null;
 
 type AppRootSegmentLoaders<TModule> = {
+  layout?: AppRootSegmentLoader<TModule>;
   error: AppRootSegmentLoader<TModule>;
   loading: AppRootSegmentLoader<TModule>;
   forbidden: AppRootSegmentLoader<TModule>;
@@ -92,9 +93,10 @@ type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> =
   /** Whether the app has a root `app/layout`, rather than only route-group root layouts. */
   hasAppRootLayout?: boolean;
   /**
-   * Lazy loaders of the app directory's own error, loading, forbidden and
-   * unauthorized files. Next.js's /_not-found root segment holds them, so dev
-   * and the build's prerender check them on a route miss.
+   * Lazy loaders of the app directory's own layout, error, loading, forbidden
+   * and unauthorized files. Next.js's /_not-found root segment holds them, so
+   * dev and the build's prerender check them on a route miss. The layout is
+   * scanned on its own, so an app without a page that lists it checks it too.
    */
   appRootSegmentLoaders?: AppRootSegmentLoaders<TModule>;
   /** `app/not-found` in an app without `app/layout`, which renders in a default layout. */
@@ -359,18 +361,23 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           // (app-route-module-loader.ts).
           const load = (loader: AppRootSegmentLoader<TModule> | undefined) =>
             loader ? runOutsideRequestScopes(() => Promise.resolve().then(loader)) : null;
-          const [rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
-            load(appRootSegmentLoaders?.error),
-            load(appRootSegmentLoaders?.loading),
-            authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
-            authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
-          ]);
+          const [appLayout, rootError, rootLoading, appForbidden, appUnauthorized] =
+            await Promise.all([
+              // Without a page route that lists app/layout, rootLayouts is
+              // empty, but Next.js's /_not-found root segment still holds it,
+              // unless global-not-found replaces it.
+              !hasAppRootLayout && !useGlobalNotFound ? load(appRootSegmentLoaders?.layout) : null,
+              load(appRootSegmentLoaders?.error),
+              load(appRootSegmentLoaders?.loading),
+              authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
+              authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
+            ]);
           const rootSegment = (
             modules: readonly (TModule | null | undefined)[],
             convention: "layout" | "error" | "loading" | "not-found" | "forbidden" | "unauthorized",
           ) => modules.map((module) => ({ module, convention, depth: 0 }));
           segmentFiles.assertAppPageSegmentDefaultExports(segmentFiles.APP_NOT_FOUND_PAGE_PATH, [
-            ...rootSegment(layouts, "layout"),
+            ...rootSegment([...layouts, appLayout], "layout"),
             ...rootSegment([rootError], "error"),
             ...rootSegment([rootLoading], "loading"),
             ...rootSegment(

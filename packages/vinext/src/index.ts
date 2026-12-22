@@ -6674,9 +6674,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               ? findFileWithExts(appDir, "global-not-found", fileMatcher)
               : null;
             const appNotFoundPath = findFileWithExts(appDir, "not-found", fileMatcher);
-            // The app directory's own boundary files, which the /_not-found
-            // page's root segment holds even when no page route lists them.
+            // The app directory's own layout and boundary files, which the
+            // /_not-found page's root segment holds even when no page route
+            // lists them.
             const appRootSegmentPaths = {
+              layout: findFileWithExts(appDir, "layout", fileMatcher),
               error: findFileWithExts(appDir, "error", fileMatcher),
               loading: findFileWithExts(appDir, "loading", fileMatcher),
               forbidden: findFileWithExts(appDir, "forbidden", fileMatcher),
