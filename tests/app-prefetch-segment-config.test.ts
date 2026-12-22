@@ -532,6 +532,21 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // An intercepting route's layout can own slots of its own, which render
+  // with the intercepting page, so their pages are analysed too.
+  it("checks the page of an intercepting route's nested slot", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/intercept-nested/item`, {
+      headers: { RSC: "1", "X-Vinext-Interception-Context": "/intercept-nested" },
+    });
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain("Invalid prefetch value");
+    expect(body).toContain("intercept-nested/@modal/(.)item/@info/page.tsx");
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // A slot sub-route's children render the parent's default.tsx, which Next.js
   // never analyses as a page entry.
   it("ignores prefetch in the default a slot sub-route renders as its children", async () => {
