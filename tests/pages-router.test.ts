@@ -9147,6 +9147,14 @@ describe("Production server middleware (Pages Router)", () => {
       "public, max-age=31536000, must-revalidate",
     );
     await redirected.arrayBuffer();
+
+    // The inverse: a build asset URL that redirects to a public file stays
+    // immutable, as `isStatic` is read from the URL requested.
+    const alias = await fetch(imagePath("/_next/static/media/image-source-alias.png"));
+    expect(alias.status).toBe(200);
+    expect(alias.headers.get("content-type")).toContain("image/png");
+    expect(alias.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    await alias.arrayBuffer();
   });
 
   // Ported from Next.js: fetchInternalImage rejects a source's status outside

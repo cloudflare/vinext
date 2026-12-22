@@ -177,6 +177,27 @@ describe("image handler internal redirects", () => {
     await redirected.arrayBuffer();
   });
 
+  // The inverse: a build asset URL that redirects stays immutable, as Next.js
+  // reads `isStatic` from the URL requested, whatever it redirects to.
+  it("keeps the immutable policy of a build asset URL that redirects", async () => {
+    const alias = "/_next/static/media/alias.png";
+    const fetchAsset = async (path: string) => {
+      if (path === alias) return markImageBuildAsset(redirect("/b.png"));
+      const response = png();
+      response.headers.set("Cache-Control", "public, max-age=0, must-revalidate");
+      return response;
+    };
+    for (const transformImage of [
+      undefined,
+      async () => new Response("optimized", { headers: { "Content-Type": "image/webp" } }),
+    ]) {
+      const res = await handleImageOptimization(request(alias), { fetchAsset, transformImage });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+      await res.arrayBuffer();
+    }
+  });
+
   it("fetches the source again from the redirect's target", async () => {
     // A transform that fails leaves the read source behind, so the fallback
     // fetches it again.

@@ -45,6 +45,7 @@ import {
   IMAGE_OPTIMIZATION_PATH,
   imageSourceMethod,
   IMAGE_RESPONSE_CACHE_STATE,
+  markImageBuildAsset,
   INTERNAL_RESPONSE_INVALID_MESSAGE,
   INVALID_IMAGE_SOURCE_MESSAGE,
   internalResponseErrorStatus,
@@ -910,7 +911,13 @@ function withImageSourceCacheControl(
   headers: Record<string, string>,
   publicFileCacheControl: string | null | undefined,
   config: ImageConfig | undefined,
+  immutable = false,
 ): Record<string, string> {
+  // Like Next.js' `isStatic`, read from the requested URL: a build asset URL
+  // stays immutable whatever file a rewrite or redirect serves for it.
+  if (immutable) {
+    return { ...headers, "Cache-Control": sourceImageCacheControl(true, null, config) };
+  }
   if (publicFileCacheControl === undefined) return headers;
   return {
     ...headers,
@@ -943,8 +950,12 @@ async function serveRouteImageSource(
   imageConfig: ImageConfig | undefined,
   signal: AbortSignal,
   sendError: (status: number, body: string) => void,
+  immutable = false,
 ): Promise<void> {
   const source = routeResponseImageSource(sourceResponse);
+  // A route a build asset URL reaches is served immutably, as Next.js reads
+  // `isStatic` from the requested URL.
+  if (immutable) markImageBuildAsset(source);
   // Only the headers Next.js' ETag check reads, so the response is the one a
   // Worker without an optimizer sends.
   const conditionalHeaders = new Headers();
@@ -2298,6 +2309,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     const serveSource = (
       sourcePath: string,
       publicFileCacheControl?: string | null,
+      immutable = false,
     ): Promise<boolean> =>
       tryServeStatic(
         req,
@@ -2306,7 +2318,12 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         sourcePath,
         false,
         staticCache,
-        withImageSourceCacheControl(imageSecurityHeaders, publicFileCacheControl, imageConfig),
+        withImageSourceCacheControl(
+          imageSecurityHeaders,
+          publicFileCacheControl,
+          imageConfig,
+          immutable,
+        ),
         undefined,
         IMAGE_REPRESENTATION_HEADERS,
       );
@@ -2317,6 +2334,9 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     let sourceHref = params.imageUrl;
     let remainingRedirects = imageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
     let redirected = false;
+    // Whether the source requested is a build asset, which keeps the image
+    // immutable wherever it is rewritten or redirected to.
+    let requestedBuildAsset: boolean | undefined;
     for (;;) {
       const sourceUrl = new URL(sourceHref, request.url);
       let sourcePathname: string | null = null;
@@ -2337,6 +2357,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         appAssetPathPrefix,
         appRouterAssetPrefix,
       );
+      requestedBuildAsset ??= assetLookupPath !== null;
       // A missing build asset goes through the pipeline, which answers its
       // 404 before any type check, as in Next.js.
       if (assetLookupPath !== null && hasStaticFile(staticCache, assetLookupPath)) {
@@ -2347,7 +2368,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         if (
           await serveSource(
             assetLookupPath,
-            redirectedBuildAssetCacheControl(redirected, assetLookupPath),
+            redirectedBuildAssetCacheControl(redirected && !requestedBuildAsset, assetLookupPath),
           )
         ) {
           return;
@@ -2382,6 +2403,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           imageConfig,
           request.signal,
           sendImageError,
+          requestedBuildAsset,
         );
         return;
       }
@@ -2416,7 +2438,15 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           return;
         }
         // The signal is the file's URL pathname, which tryServeStatic decodes.
-        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
+        if (
+          await serveSource(
+            sourceSignal,
+            sourceResponse.headers.get("Cache-Control"),
+            requestedBuildAsset,
+          )
+        ) {
+          return;
+        }
       }
       sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
       return;
@@ -3444,6 +3474,7 @@ async function createPagesRouterRequestHandler(
             const serveSource = (
               sourcePath: string,
               publicFileCacheControl?: string | null,
+              immutable = false,
             ): Promise<boolean> =>
               tryServeStatic(
                 req,
@@ -3456,6 +3487,7 @@ async function createPagesRouterRequestHandler(
                   imageSecurityHeaders,
                   publicFileCacheControl,
                   pagesImageConfig,
+                  immutable,
                 ),
                 undefined,
                 IMAGE_REPRESENTATION_HEADERS,
@@ -3469,6 +3501,10 @@ async function createPagesRouterRequestHandler(
             let remainingRedirects =
               pagesImageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
             let redirected = false;
+            // Whether the source requested is a build asset under
+            // `_next/static`, which keeps the image immutable wherever it is
+            // rewritten or redirected to.
+            let requestedBuildAsset: boolean | undefined;
             for (;;) {
               const sourceUrl = new URL(sourceHref, webRequest.url);
               let sourcePathname: string | null = null;
@@ -3490,8 +3526,14 @@ async function createPagesRouterRequestHandler(
               // Only the file served is checked for its type: a route-shaped
               // source, such as one that redirects, is routed first, as in
               // Next.js.
+              const staticAssetPath = resolveAppRouterAssetPath(
+                sourcePathname,
+                pagesAssetPathPrefix,
+                assetPrefix,
+              );
+              requestedBuildAsset ??= staticAssetPath !== null;
               const assetLookupPath =
-                resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
+                staticAssetPath ??
                 resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles);
               // A missing build asset goes through the pipeline, which answers
               // its 404 before any type check, as in Next.js.
@@ -3500,7 +3542,10 @@ async function createPagesRouterRequestHandler(
                   sendUnsafeContentType();
                   return true;
                 }
-                const cacheControl = redirectedBuildAssetCacheControl(redirected, assetLookupPath);
+                const cacheControl = redirectedBuildAssetCacheControl(
+                  redirected && !requestedBuildAsset,
+                  assetLookupPath,
+                );
                 if (await serveSource(assetLookupPath, cacheControl)) return true;
               }
 
@@ -3531,6 +3576,7 @@ async function createPagesRouterRequestHandler(
                     res.writeHead(status);
                     res.end(body);
                   },
+                  requestedBuildAsset,
                 );
                 return true;
               }
@@ -3561,7 +3607,9 @@ async function createPagesRouterRequestHandler(
                   sendUnsafeContentType();
                   return true;
                 }
-                if (await serveSource(source.path, source.cacheControl)) return true;
+                if (await serveSource(source.path, source.cacheControl, requestedBuildAsset)) {
+                  return true;
+                }
               }
               res.writeHead(400);
               res.end(INVALID_IMAGE_SOURCE_MESSAGE);

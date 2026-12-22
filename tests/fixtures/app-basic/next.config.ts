@@ -79,6 +79,13 @@ const nextConfig: NextConfig = {
 
   async redirects() {
     return [
+      // Used by Vitest: app-router-production-server.test.ts — an image
+      // source at a build asset URL stays immutable after it redirects.
+      {
+        source: "/_next/static/media/image-source-alias.png",
+        destination: "/heart.png",
+        permanent: false,
+      },
       // Used by Vitest: app-router.test.ts
       {
         source: "/old-about",

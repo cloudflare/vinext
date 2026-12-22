@@ -1084,26 +1084,31 @@ export type ImageHandlers = {
  * Fetch a local source, following the redirects it answers with up to
  * `images.maximumRedirects` (fetchInternalImage in
  * packages/next/src/server/image-optimizer.ts). Returns the source with the
- * path it was fetched from and whether a redirect was followed to it, or the
- * error response a redirect ends in.
+ * path it was fetched from, whether a redirect was followed to it, and
+ * whether the source requested was a build asset, or the error response a
+ * redirect ends in.
  */
 async function fetchImageSource(
   handlers: ImageHandlers,
   imageUrl: string,
   request: Request,
   imageConfig: ImageConfig | undefined,
-): Promise<{ url: string; response: Response; redirected: boolean } | Response> {
+): Promise<
+  { url: string; response: Response; redirected: boolean; requestedBuildAsset: boolean } | Response
+> {
   let url = imageUrl;
   let remainingRedirects = imageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
   let redirected = false;
+  let requestedBuildAsset: boolean | undefined;
   for (;;) {
     const response = await handlers.fetchAsset(url, request);
+    requestedBuildAsset ??= isImageBuildAsset(response);
     const redirect = resolveImageSourceRedirect(
       response.status,
       response.headers.get("Location"),
       remainingRedirects,
     );
-    if (redirect === null) return { url, response, redirected };
+    if (redirect === null) return { url, response, redirected, requestedBuildAsset };
     response.body?.cancel().catch(() => {});
     if (!("url" in redirect)) return new Response(redirect.message, { status: redirect.status });
     url = redirect.url;
@@ -1186,6 +1191,8 @@ async function optimizeImageRequest(
   if (fetched instanceof Response) return fetched;
   const sourceUrl = fetched.url;
   let fetchedSource = fetched.response;
+  // A route source is buffered into a response of its own below.
+  const reachedBuildAsset = isImageBuildAsset(fetchedSource);
   if (isRouteImageSource(fetchedSource)) {
     state.routeSource = true;
     fetchedSource = await bufferRouteImageSource(fetchedSource, limit, request.signal);
@@ -1196,11 +1203,10 @@ async function optimizeImageRequest(
   const refetchSource = () =>
     replayImageSource(bufferedSource) ?? handlers.fetchAsset(sourceUrl, request);
   // Like Next.js' `isStatic`, which validateParams reads from the requested
-  // URL before fetchInternalImage follows redirects, a build asset is served
-  // immutably only when it was requested itself: a URL that redirects to one
-  // can change where it points.
-  const reachedBuildAsset = isImageBuildAsset(fetchedSource);
-  const isBuildAsset = !fetched.redirected && reachedBuildAsset;
+  // URL before fetchInternalImage follows redirects, the image is immutable
+  // when the source requested is a build asset, wherever it redirects: a URL
+  // that redirects to one can change where it points.
+  const isBuildAsset = fetched.requestedBuildAsset;
   const source = await withSniffedImageContentType(fetchedSource);
   if (!source.ok || !source.body) return rejectedImageSourceResponse(source);
 
