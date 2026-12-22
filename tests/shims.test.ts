@@ -7464,6 +7464,194 @@ describe("next/cache shim", () => {
     }
   });
 
+  // Ported from Next.js: packages/next/src/server/request/cache-stages.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cache-stages.ts
+  // and the client branch of packages/next/cache.js.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/cache.js
+  describe("navigation() and prefetch() render-stage boundaries", () => {
+    async function load() {
+      const cache = await import("../packages/vinext/src/shims/cache.js");
+      const { workUnitAsyncStorage } =
+        await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+      const { runInWorkStoreScope } =
+        await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+      const { createRequestContext, runWithRequestContext, getRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      return {
+        ...cache,
+        workUnitAsyncStorage,
+        runInWorkStoreScope,
+        createRequestContext,
+        runWithRequestContext,
+        getRequestContext,
+      };
+    }
+
+    const apis = ["navigation", "prefetch"] as const;
+
+    beforeEach(() => {
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    });
+
+    it("are exported, also on the default export", async () => {
+      const mod = await load();
+      expect(typeof mod.navigation).toBe("function");
+      expect(typeof mod.prefetch).toBe("function");
+      expect(mod.default.navigation).toBe(mod.navigation);
+      expect(mod.default.prefetch).toBe(mod.prefetch);
+    });
+
+    for (const api of apis) {
+      it(`${api}() resolves in a request render and a static prerender`, async () => {
+        const mod = await load();
+        const fn = mod[api];
+        await mod.runInWorkStoreScope(async () => {
+          await expect(mod.workUnitAsyncStorage.run({ type: "request" }, fn)).resolves.toBe(
+            undefined,
+          );
+          await expect(
+            mod.workUnitAsyncStorage.run(
+              { type: "prerender", renderSignal: new AbortController().signal, route: "/p" },
+              fn,
+            ),
+          ).resolves.toBe(undefined);
+        });
+      });
+
+      it(`${api}() never resolves in a runtime prerender`, async () => {
+        const mod = await load();
+        const controller = new AbortController();
+        const hanging = mod.runInWorkStoreScope(() =>
+          mod.workUnitAsyncStorage.run(
+            { type: "prerender-runtime", renderSignal: controller.signal, route: "/p" },
+            mod[api],
+          ),
+        );
+        const result = await Promise.race([
+          hanging.then(() => "resolved"),
+          new Promise((resolve) => setTimeout(() => resolve("still-hanging"), 50)),
+        ]);
+        expect(result).toBe("still-hanging");
+        controller.abort();
+        await expect(hanging).rejects.toThrow(`\`${api}()\``);
+      });
+
+      it(`${api}() requires Cache Components`, async () => {
+        const mod = await load();
+        vi.stubEnv("__NEXT_CACHE_COMPONENTS", "false");
+        // vinext renders without a work unit when Cache Components is off.
+        expect(() => mod.runInWorkStoreScope(mod[api])).toThrow(
+          `used \`${api}()\`, which requires Cache Components to be enabled.`,
+        );
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "prerender-legacy" }, mod[api]),
+          ),
+        ).toThrow("which requires Cache Components to be enabled.");
+      });
+
+      it(`${api}() throws outside a request scope`, async () => {
+        const mod = await load();
+        expect(() => mod[api]()).toThrow(`\`${api}\` was called outside a request scope.`);
+      });
+
+      it(`${api}() throws inside "use cache" and records the error for the render`, async () => {
+        const mod = await load();
+        const { registerCachedFunction } =
+          await import("../packages/vinext/src/shims/cache-runtime.js");
+        mod.setCacheHandler(new mod.MemoryCacheHandler());
+        const cached = registerCachedFunction(async () => {
+          try {
+            await mod[api]();
+          } catch {
+            // The error must survive a user try/catch.
+          }
+          return "value";
+        }, `test:render-stage-in-use-cache-${api}`);
+
+        await mod.runWithRequestContext(mod.createRequestContext(), () =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "request" }, async () => {
+              await cached().catch(() => undefined);
+              const recorded = mod.getRequestContext().invalidDynamicUsageError;
+              expect(recorded).toBeInstanceOf(Error);
+              expect((recorded as Error).message).toContain(
+                `used \`${api}()\` inside "use cache". This is not currently supported.`,
+              );
+            }),
+          ),
+        );
+      });
+
+      it(`${api}() throws inside "use cache: private"`, async () => {
+        const mod = await load();
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "private-cache" }, mod[api]),
+          ),
+        ).toThrow(
+          `used \`${api}()\` inside "use cache: private". This is not currently supported.`,
+        );
+      });
+
+      it(`${api}() throws inside unstable_cache()`, async () => {
+        const mod = await load();
+        mod.setCacheHandler(new mod.MemoryCacheHandler());
+        const cached = mod.unstable_cache(async () => {
+          await mod[api]();
+          return "value";
+        }, [`render-stage-in-unstable-cache-${api}`]);
+
+        await mod.runWithRequestContext(mod.createRequestContext(), () =>
+          mod.runInWorkStoreScope(async () => {
+            await expect(
+              mod.workUnitAsyncStorage.run({ type: "request" }, () => cached()),
+            ).rejects.toThrow(
+              `used \`${api}()\` inside a function cached with \`unstable_cache()\`.`,
+            );
+            await expect(
+              mod.workUnitAsyncStorage.run({ type: "unstable-cache" }, async () => mod[api]()),
+            ).rejects.toThrow("inside a function cached with `unstable_cache()`.");
+          }),
+        );
+      });
+
+      it(`${api}() throws inside generateStaticParams`, async () => {
+        const mod = await load();
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run({ type: "generate-static-params" }, mod[api]),
+          ),
+        ).toThrow(
+          `used \`${api}()\` inside \`generateStaticParams\`. This is not supported because \`generateStaticParams\` runs at build time`,
+        );
+      });
+
+      it(`${api}() throws an invariant in a Client Component prerender`, async () => {
+        const mod = await load();
+        expect(() =>
+          mod.runInWorkStoreScope(() =>
+            mod.workUnitAsyncStorage.run(
+              { type: "prerender-client", renderSignal: new AbortController().signal },
+              mod[api],
+            ),
+          ),
+        ).toThrow(`Invariant: \`${api}\` must not be used within a Client Component.`);
+      });
+
+      it(`${api}() throws in the browser`, async () => {
+        const mod = await load();
+        vi.stubGlobal("window", {});
+        expect(() => mod[api]()).toThrow(`\`${api}\` is only available in a Server Component.`);
+      });
+    }
+  });
+
   it("setCacheHandler swaps the active handler", async () => {
     const { setCacheHandler, getCacheHandler, unstable_cache } =
       await import("../packages/vinext/src/shims/cache.js");
@@ -20426,6 +20614,8 @@ describe("default exports of next/* shims with CommonJS entries in Next.js", () 
         "cacheTag",
         "unstable_cacheLife",
         "unstable_cacheTag",
+        "navigation",
+        "prefetch",
       ],
     ],
     [

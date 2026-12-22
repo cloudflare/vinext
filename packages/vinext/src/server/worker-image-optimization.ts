@@ -8,15 +8,19 @@ import { isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   handleConfiguredImageOptimization,
+  imageSourceMethod,
   invalidImageSourceResponse,
   isImageSourceBodyStatus,
+  isRouteImageSource,
+  isRouteImageSourceStatus,
   markImageBuildAsset,
+  routeResponseImageSource,
   type ImageConfig,
   type ImageOptimizationSignal,
 } from "./image-optimization.js";
 import { VINEXT_PRERENDER_SPECIAL_ERROR_HEADER } from "./headers.js";
 import type { VinextAssetFetcher } from "./multi-stage.js";
-import { attachRequestCfMetadata, cloneRequestWithUrl } from "./request-pipeline.js";
+import { attachRequestCfMetadata } from "./request-pipeline.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
 import { createStaticAssetRequest, mergeHeaders } from "./worker-utils.js";
 
@@ -27,10 +31,10 @@ export type WorkerImageSourceOptions = {
   clientBuildFiles: ReadonlySet<string>;
   /**
    * Run `sourceRequest`, a GET without the caller's headers, through the
-   * application pipeline and return the public file it selects with a 2xx
-   * outcome, or null.
+   * application pipeline and return what it serves with a 2xx outcome (the
+   * public file it selects, or what a route sends), or null.
    */
-  fetchPublicFile(sourceRequest: Request): Promise<Response | null>;
+  fetchPipelineSource(sourceRequest: Request): Promise<Response | null>;
 };
 
 // Representation headers belong to the image, not to middleware's response,
@@ -76,7 +80,7 @@ function resolveNextStaticFile(
 /**
  * Fetch a local image source. Build output is fetched from the asset binding,
  * which serves it before the Worker and its middleware. Any other source is
- * served only when the application pipeline selects a public file for it.
+ * what the application pipeline serves for it with a 2xx outcome.
  */
 export async function fetchWorkerImageSource(
   imageUrl: string,
@@ -91,8 +95,15 @@ export async function fetchWorkerImageSource(
     return invalidImageSourceResponse();
   }
 
+  // Next.js keeps the image request's method for every local source, but runs
+  // HEAD as GET.
+  const method = imageSourceMethod(request);
   const nextStaticFile = resolveNextStaticFile(decodedPathname, options);
+  // Next.js serves a static file to GET and HEAD only (router-server.ts answers
+  // any other method with 405), so build output requested with another method
+  // is a non-2xx source, never fetched from the asset binding.
   if (nextStaticFile !== null) {
+    if (method !== "GET") return invalidImageSourceResponse();
     return markImageBuildAsset(
       await options.assets.fetch(new Request(new URL(nextStaticFile, request.url))),
     );
@@ -103,15 +114,23 @@ export async function fetchWorkerImageSource(
     options.clientBuildFiles,
   );
   if (clientBuildFile !== null) {
+    if (method !== "GET") return invalidImageSourceResponse();
     return options.assets.fetch(new Request(new URL(clientBuildFile, request.url)));
   }
 
   // Without the caller's headers, but with the connection's Cloudflare
   // metadata, as Next.js keeps the caller's socket.
-  const sourceResponse = await options.fetchPublicFile(
-    attachRequestCfMetadata(new Request(sourceUrl, { signal: request.signal }), request),
+  const sourceResponse = await options.fetchPipelineSource(
+    attachRequestCfMetadata(new Request(sourceUrl, { method, signal: request.signal }), request),
   );
-  if (sourceResponse && isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
+  // A route's response is kept on any 2xx, for the optimizer to refuse an
+  // empty body as Next.js does.
+  if (
+    sourceResponse &&
+    (isImageSourceBodyStatus(sourceResponse.status) || isRouteImageSource(sourceResponse))
+  ) {
+    return sourceResponse;
+  }
   if (sourceResponse) cancelResponseBody(sourceResponse);
   return invalidImageSourceResponse();
 }
@@ -133,21 +152,32 @@ export function withStagedCacheControl(asset: Response, cacheControl: string | n
 }
 
 /**
- * Return the public file a framework static-file signal selects, provided the
- * pipeline answered with a body-bearing 2xx outcome. The file is fetched with middleware's
- * request header overrides, as resolveStaticAssetSignal fetches it, and keeps
- * the Cache-Control the pipeline staged.
+ * Return the image source the pipeline served for a source request, provided
+ * it answered with a 2xx outcome. A framework static-file signal with a
+ * body-bearing status selects a public file, fetched with middleware's request
+ * header overrides, as resolveStaticAssetSignal fetches it, and kept with the
+ * Cache-Control the pipeline staged. Any other 2xx response is what a Route
+ * Handler, API route or page sent, which Next.js' fetchInternalImage optimizes
+ * like a file, and refuses as an invalid internal response when it is empty.
  */
-export function fetchSignalledPublicFile(
+export function resolvePipelineImageSource(
   response: Response,
   sourceRequest: Request,
   assets: VinextAssetFetcher,
-): Promise<Response> | null {
-  const signal = isImageSourceBodyStatus(response.status) ? readStaticFileSignal(response) : null;
+): Promise<Response> | Response | null {
+  if (!isRouteImageSourceStatus(response.status)) {
+    cancelResponseBody(response);
+    return null;
+  }
+  const signal = readStaticFileSignal(response);
+  if (signal === null) return routeResponseImageSource(response);
+  if (!isImageSourceBodyStatus(response.status)) {
+    cancelResponseBody(response);
+    return null;
+  }
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);
-  if (signal === null) return null;
   return Promise.resolve(
     assets.fetch(createStaticAssetRequest(signal, sourceRequest, requestHeaders)),
   ).then((asset) => withStagedCacheControl(asset, stagedCacheControl));
@@ -168,7 +198,16 @@ export async function serveWorkerImageOptimization(
   // The query middleware and rewrites selected, which the handler validated.
   const imageUrl = new URL(request.url);
   imageUrl.search = signal.search;
-  const imageRequest = cloneRequestWithUrl(request, imageUrl.href);
+  // The image endpoint never reads the request's body, which the handler may
+  // have read already for a POST, so the image request is made without it.
+  const imageRequest = attachRequestCfMetadata(
+    new Request(imageUrl, {
+      method: request.method,
+      headers: request.headers,
+      signal: request.signal,
+    }),
+    request,
+  );
   const response = await handleConfiguredImageOptimization(
     // Format negotiation reads the request headers after middleware's overrides.
     signal.requestHeaders

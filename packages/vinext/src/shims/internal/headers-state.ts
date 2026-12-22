@@ -325,22 +325,28 @@ export function getCacheScopeRoute(
 }
 
 /**
- * Record an error thrown inside "use cache" on the cache scope and the request,
- * so it survives user try/catch and can be forwarded to the dev overlay on
- * client-side navigations.
+ * Record an error thrown by a request API inside a "use cache" scope on that
+ * scope and on the request, so it survives user try/catch (the scope does not
+ * store its result) and can be forwarded to the dev overlay on client-side
+ * navigations.
  * Ported from Next.js: workStore.invalidDynamicUsageError assignment in
  * packages/next/src/server/app-render/app-render.tsx
  * https://github.com/vercel/next.js/commit/f5e54c06726b571a042fce67417e40a29f6b8689
  */
-function throwUseCacheError(cacheCtx: UseCacheGuardContext, error: Error): never {
+export function recordUseCacheInvalidDynamicUsageError(error: Error): void {
   try {
-    cacheCtx.invalidDynamicUsageError = error;
+    const cacheCtx = _getUseCacheGuardContext();
+    if (cacheCtx) cacheCtx.invalidDynamicUsageError = error;
     const ctx = getRequestContext();
     if (ctx) ctx.invalidDynamicUsageError = error;
     propagateInvalidDynamicUsageError(getHeadersShimState(), error);
   } catch {
     // Ignore — best-effort recording for dev diagnostics
   }
+}
+
+function throwUseCacheError(error: Error): never {
+  recordUseCacheInvalidDynamicUsageError(error);
   throw error;
 }
 
@@ -369,13 +375,13 @@ export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
   }
   if (cacheCtx === null) return;
   if (cacheCtx.variant !== "private") {
-    throwUseCacheError(cacheCtx, createRequestApiInUseCacheError(api, getCacheScopeRoute()));
+    throwUseCacheError(createRequestApiInUseCacheError(api, getCacheScopeRoute()));
   }
   // Next.js checks `dynamic = "error"` before the private-cache work unit
   // (request/connection.ts, request/draft-mode.ts), so its bailout wins.
   if (getHeadersShimState().headersContext?.accessError) return;
   const error = createRequestApiInPrivateUseCacheError(api, getCacheScopeRoute());
-  if (error) throwUseCacheError(cacheCtx, error);
+  if (error) throwUseCacheError(error);
 }
 
 /**
@@ -394,10 +400,7 @@ export function throwIfRouteHandlerRequestInsideCacheScope(expression: string): 
     );
   }
   if (cacheCtx !== null) {
-    throwUseCacheError(
-      cacheCtx,
-      createRouteHandlerRequestInUseCacheError(getCacheScopeRoute(), expression),
-    );
+    throwUseCacheError(createRouteHandlerRequestInUseCacheError(getCacheScopeRoute(), expression));
   }
 }
 
