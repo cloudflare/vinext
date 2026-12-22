@@ -252,10 +252,12 @@ describe("static export with Pages API routes", () => {
           await runPrerender({ root });
           expect(await pathExists(path.join(root, "dist/client/index.html"))).toBe(true);
         }
-        const warned = warn.mock.calls.some(
+        // The fixture has app/ and pages/, a hybrid build whose nested
+        // Pages-only build finds the same routes: it warns once.
+        const warnings = warn.mock.calls.filter(
           ([message]) => typeof message === "string" && message.includes(apiRouteWarning),
         );
-        expect(warned).toBe(warns);
+        expect(warnings).toHaveLength(warns ? 1 : 0);
       } finally {
         warn.mockRestore();
         await removeIsolatedFixture(root);

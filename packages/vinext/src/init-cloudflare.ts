@@ -61,6 +61,11 @@ export type CloudflarePlatformSetupContext = {
   isStaticExport?: boolean;
   /** Where a static export is written, relative to `root`. Defaults to `dist/client`. */
   staticExportAssetsDirectory?: string;
+  /**
+   * Whether a static export's loaded Vite config includes cloudflare(), which
+   * the source match misses when the config composes it.
+   */
+  staticExportViteConfigHasCloudflarePlugin?: boolean;
   packageManager?: string;
   today?: string;
 };
@@ -234,7 +239,11 @@ function validateStaticExportViteConfig(context: CloudflarePlatformSetupContext)
 export function setupCloudflareStaticExportFiles(
   context: Pick<
     CloudflarePlatformSetupContext,
-    "root" | "existingViteConfigPath" | "staticExportAssetsDirectory" | "today"
+    | "root"
+    | "existingViteConfigPath"
+    | "staticExportAssetsDirectory"
+    | "staticExportViteConfigHasCloudflarePlugin"
+    | "today"
   >,
   cloudflare: CloudflareInitOptions,
 ): Pick<CloudflarePlatformSetupResult, "generatedPlatformFiles" | "nextSteps"> {
@@ -270,8 +279,15 @@ export function setupCloudflareStaticExportFiles(
       if (findTopLevelJsonProperty(updated, "main")) {
         nextSteps.push(
           `Warning: ${path.basename(wranglerPath)} sets "main", so it deploys a Worker. A static export`,
-          '   deploys as static assets only: remove "main" and the assets binding, and set',
-          '   "assets.not_found_handling" to "404-page" so unmatched URLs get the exported 404.html.',
+          '   deploys as static assets only: remove "main", the assets binding and',
+          '   "assets.run_worker_first", and set "assets.not_found_handling" to "404-page" so',
+          "   unmatched URLs get the exported 404.html.",
+        );
+      } else if (wranglerAssetsNeedWorker(updated)) {
+        // Wrangler rejects both for an assets-only Worker, as deploy does.
+        nextSteps.push(
+          `Warning: ${path.basename(wranglerPath)} sets "assets.binding" or "assets.run_worker_first",`,
+          "   which need a Worker. A static export deploys as static assets only: remove them.",
         );
       }
     }
@@ -304,10 +320,11 @@ export function setupCloudflareStaticExportFiles(
   }
   if (
     context.existingViteConfigPath &&
-    viteConfigAddsCloudflarePlugin(
-      context.existingViteConfigPath,
-      fs.readFileSync(context.existingViteConfigPath, "utf-8"),
-    )
+    (context.staticExportViteConfigHasCloudflarePlugin ||
+      viteConfigAddsCloudflarePlugin(
+        context.existingViteConfigPath,
+        fs.readFileSync(context.existingViteConfigPath, "utf-8"),
+      ))
   ) {
     nextSteps.push(
       `Warning: ${path.basename(context.existingViteConfigPath)} adds cloudflare(), so the build emits a Worker.`,
@@ -1641,6 +1658,26 @@ export function updateWranglerConfigForCloudflare(
     );
   }
   return output;
+}
+
+/**
+ * Whether a Wrangler config's `assets` sets a binding, or `run_worker_first`
+ * to `true` or routes, which Wrangler rejects without a Worker
+ * (validateAssetsArgsAndConfig, resolveAssetOptions). An `assets` block that
+ * can't be parsed is left to deploy.
+ */
+function wranglerAssetsNeedWorker(code: string): boolean {
+  const property = findTopLevelJsonProperty(code, "assets");
+  if (!property) return false;
+  let assets: unknown;
+  try {
+    assets = JSON.parse(stripJsonComments(code.slice(property.valueStart, property.valueEnd)));
+  } catch {
+    return false;
+  }
+  if (!isUnknownRecord(assets)) return false;
+  const runWorkerFirst = assets.run_worker_first;
+  return assets.binding !== undefined || runWorkerFirst === true || Array.isArray(runWorkerFirst);
 }
 
 /**

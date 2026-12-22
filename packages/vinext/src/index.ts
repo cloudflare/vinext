@@ -4199,8 +4199,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // `pageExtensions`, doesn't warn.
         // Ported from Next.js: packages/next/src/export/index.ts,
         // packages/next/src/lib/is-api-route.ts
+        // The hybrid build's nested Pages-only instance (__skipBuildLifecycle)
+        // finds the same routes, so only the top-level build warns.
         if (
           env?.command === "build" &&
+          !internalOptions.__skipBuildLifecycle &&
           nextConfig.output === "export" &&
           (middlewarePath ||
             (hasPagesDir &&

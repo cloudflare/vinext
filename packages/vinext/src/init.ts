@@ -753,7 +753,7 @@ export function updateGitignore(
 async function resolveStaticExport(
   root: string,
   viteConfigPath: string | undefined,
-): Promise<{ clientOutDir: string } | null> {
+): Promise<{ clientOutDir: string; viteConfigHasCloudflarePlugin: boolean } | null> {
   let configModule: typeof import("./config/next-config.js");
   let dotenvModule: typeof import("./config/dotenv.js");
   let prerenderConfigModule: typeof import("./config/prerender.js");
@@ -789,6 +789,7 @@ async function resolveStaticExport(
     let configRoot = root;
     let envDir: string | false | undefined;
     let clientOutDir = path.join(root, "dist", "client");
+    let viteConfigHasCloudflarePlugin = false;
     if (viteConfigPath) {
       try {
         const { loadConfigFromFile } = await import("vite");
@@ -809,6 +810,11 @@ async function resolveStaticExport(
         inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
         // As `vinext-cloudflare deploy --skip-build` resolves the directory it
         // uploads (loadDeployViteConfigMetadata).
+        // As deploy decides whether an export still builds a Worker, however
+        // the config composes cloudflare().
+        viteConfigHasCloudflarePlugin = await prerenderConfigModule.hasCloudflarePluginInPlugins(
+          loaded?.config.plugins,
+        );
         clientOutDir = prerenderConfigModule.resolveViteConfigClientOutDir(
           root,
           loaded?.config,
@@ -827,7 +833,10 @@ async function resolveStaticExport(
       ? await resolveNextConfigInput(inline, PHASE_PRODUCTION_BUILD)
       : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD);
     if (nextConfig?.output !== "export") return null;
-    return { clientOutDir: toSlash(path.relative(root, clientOutDir)) || "." };
+    return {
+      clientOutDir: toSlash(path.relative(root, clientOutDir)) || ".",
+      viteConfigHasCloudflarePlugin,
+    };
   } catch {
     return null;
   } finally {
@@ -850,6 +859,8 @@ type PlatformSetupContext = {
   isStaticExport?: boolean;
   /** A static export's client output directory, relative to `root`. */
   staticExportAssetsDirectory?: string;
+  /** Whether a static export's loaded Vite config includes cloudflare(). */
+  staticExportViteConfigHasCloudflarePlugin?: boolean;
   today?: string;
 };
 
@@ -1107,6 +1118,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
     hasCssModules,
     isStaticExport,
     staticExportAssetsDirectory: staticExport?.clientOutDir,
+    staticExportViteConfigHasCloudflarePlugin: staticExport?.viteConfigHasCloudflarePlugin,
     today: options._today,
   };
   const platformSetup =

@@ -1785,6 +1785,63 @@ export default defineConfig({
     expect(pkg.scripts["deploy:vinext"]).toBe("vinext-cloudflare deploy");
   });
 
+  // Wrangler rejects these for an assets-only Worker, as deploy does.
+  it.each(['"binding": "ASSETS"', '"run_worker_first": true', '"run_worker_first": ["/api/*"]'])(
+    "warns about Wrangler assets that set %s for a static export",
+    async (assetsOption) => {
+      setupProject(tmpDir, { router: "app", typeModule: true });
+      writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+      const wrangler = `{ "name": "existing", "assets": { "directory": "dist/client", ${assetsOption} } }\n`;
+      writeFile(tmpDir, "wrangler.jsonc", wrangler);
+      const { output } = await runInit(tmpDir, {
+        install: false,
+        cloudflare: {
+          dataCache: "none",
+          cdnCache: "none",
+          imageOptimization: "none",
+          legacyWrangler: true,
+        },
+      });
+      expect(readFile(tmpDir, "wrangler.jsonc")).toBe(wrangler);
+      expect(output).toContain(
+        'Warning: wrangler.jsonc sets "assets.binding" or "assets.run_worker_first"',
+      );
+    },
+  );
+
+  // The source match misses a cloudflare() the Vite config composes from
+  // another module; the loaded config doesn't.
+  it("warns about a cloudflare() a static export's Vite config composes", async () => {
+    setupProject(tmpDir, { router: "app", typeModule: true });
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    // A stand-in with the plugin name cloudflare() gives its plugins.
+    writeFile(
+      tmpDir,
+      "node_modules/@cloudflare/vite-plugin/package.json",
+      JSON.stringify({ name: "@cloudflare/vite-plugin", type: "module", main: "index.js" }),
+    );
+    writeFile(
+      tmpDir,
+      "node_modules/@cloudflare/vite-plugin/index.js",
+      'export const cloudflare = () => [{ name: "vite-plugin-cloudflare" }];\n',
+    );
+    writeFile(
+      tmpDir,
+      "worker-plugins.ts",
+      'import { cloudflare } from "@cloudflare/vite-plugin";\n\nexport const workerPlugins = () => [cloudflare()];\n',
+    );
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      'import { workerPlugins } from "./worker-plugins";\n\nexport default { plugins: [...workerPlugins()] };\n',
+    );
+    const { output } = await runInit(tmpDir, {
+      install: false,
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    });
+    expect(output).toContain("Warning: vite.config.ts adds cloudflare()");
+  });
+
   it("warns about the Worker setup an existing static export config keeps", async () => {
     setupProject(tmpDir, { router: "app", typeModule: true });
     writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
