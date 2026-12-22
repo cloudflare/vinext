@@ -236,8 +236,8 @@ function getCfAssignment(descriptor: PropertyDescriptor | undefined): CfAssignme
 
 type InterceptingPrototype = {
   prototype: object;
-  // Intercepted keys `base` lacked when the prototype was made.
-  missingKeys: readonly PropertyKey[];
+  // Whether `base` had each intercepted key when the prototype was made.
+  presentKeys: ReadonlyMap<PropertyKey, boolean>;
 };
 type InterceptingPrototypeCache = {
   byKind: Map<string, InterceptingPrototype>;
@@ -248,6 +248,17 @@ const interceptingPrototypeCaches = new WeakMap<object, InterceptingPrototypeCac
 const interceptingPrototypeBases = new WeakMap<object, object>();
 
 /**
+ * Whether a receiver is a tracked request or a Proxy around one, rather than
+ * an object inheriting from one. It asks only for an own property, as an
+ * ordinary assignment asks the receiver for its own cf, not for its prototype.
+ */
+function isTrackedRequestReceiver(receiver: object): boolean {
+  if (requestReadInterceptors.has(receiver)) return true;
+  const internalGetter = Reflect.getOwnPropertyDescriptor(receiver, "_url")?.get;
+  return internalGetter !== undefined && internalAccessorRequests.has(internalGetter);
+}
+
+/**
  * Assigns an intercepted property as it would be assigned on a plain request,
  * whatever the receiver: the request, a Proxy around it, or an object that
  * inherits from it.
@@ -255,7 +266,6 @@ const interceptingPrototypeBases = new WeakMap<object, object>();
 function setInterceptedProperty(
   base: object,
   cf: CfAssignment,
-  requestPrototype: object,
   key: PropertyKey,
   value: unknown,
   receiver: unknown,
@@ -269,11 +279,10 @@ function setInterceptedProperty(
   if (typeof receiver !== "object" || receiver === null) return false;
   // The request, or a Proxy around it, updates the own cf it had. An object
   // inheriting from the request gets a new own property.
-  const isRequest = Reflect.getPrototypeOf(receiver) === requestPrototype;
   return Reflect.defineProperty(receiver, "cf", {
     value,
     writable: true,
-    enumerable: isRequest ? cf.enumerable : true,
+    enumerable: isTrackedRequestReceiver(receiver) ? cf.enumerable : true,
     configurable: true,
   });
 }
@@ -299,10 +308,13 @@ function getInterceptingRequestPrototype(
   const kindKey = cf.kind === "writable" ? `writable:${cf.enumerable}` : cf.kind;
   const cached = cf.kind === "setter" ? cache.bySetter.get(cf.set) : cache.byKind.get(kindKey);
   // A reader the runtime lacked (Node 22.0's Request has no bytes()) and a
-  // polyfill has added since gets a getter from a new prototype.
+  // polyfill has added since gets a getter from a new prototype, and a reader
+  // removed since gets none.
   if (
     cached !== undefined &&
-    cached.missingKeys.every((key) => getResolvedPropertyDescriptor(base, key) === undefined)
+    [...cached.presentKeys].every(
+      ([key, present]) => (getResolvedPropertyDescriptor(base, key) !== undefined) === present,
+    )
   ) {
     return cached.prototype;
   }
@@ -314,16 +326,13 @@ function getInterceptingRequestPrototype(
 
 function createInterceptingRequestPrototype(base: object, cf: CfAssignment): InterceptingPrototype {
   const prototype = Object.create(base) as object;
-  const missingKeys: PropertyKey[] = [];
-  let settingPrototype: object = prototype;
+  const presentKeys = new Map<PropertyKey, boolean>();
   for (const key of INTERCEPTED_REQUEST_KEYS) {
     const descriptor = getResolvedPropertyDescriptor(base, key);
     // A reader the runtime lacks stays absent, as on a plain request, so
     // `"bytes" in request` still detects it.
-    if (descriptor === undefined && key !== "cf") {
-      missingKeys.push(key);
-      continue;
-    }
+    if (key !== "cf") presentKeys.set(key, descriptor !== undefined);
+    if (descriptor === undefined && key !== "cf") continue;
     Object.defineProperty(prototype, key, {
       configurable: true,
       enumerable: descriptor?.enumerable ?? false,
@@ -341,7 +350,7 @@ function createInterceptingRequestPrototype(base: object, cf: CfAssignment): Int
       // `base` redefining a getter-only property as writable later would
       // make the trap below throw. Assignments reach the trap, not this.
       set(this: object, value: unknown): void {
-        if (!setInterceptedProperty(base, cf, settingPrototype, key, value, this)) {
+        if (!setInterceptedProperty(base, cf, key, value, this)) {
           throw new TypeError(`Cannot assign to read only property '${String(key)}'`);
         }
       },
@@ -356,13 +365,13 @@ function createInterceptingRequestPrototype(base: object, cf: CfAssignment): Int
   // request becomes its own data property, a getter-only property rejects it,
   // and a non-extensible request rejects a new property. Strict assignment
   // then throws, and `Reflect.set` returns false. Reads are not trapped.
-  settingPrototype = new Proxy(prototype, {
+  const settingPrototype = new Proxy(prototype, {
     set(_target, key, value, receiver) {
-      return setInterceptedProperty(base, cf, settingPrototype, key, value, receiver);
+      return setInterceptedProperty(base, cf, key, value, receiver);
     },
   });
   interceptingPrototypeBases.set(settingPrototype, base);
-  return { prototype: settingPrototype, missingKeys };
+  return { prototype: settingPrototype, presentKeys };
 }
 
 function bindMethodIfNeeded<T>(value: T, target: object): T {

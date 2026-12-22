@@ -1211,6 +1211,16 @@ describe("app route handler runtime helpers", () => {
         "dynamic access: request.bytes",
       );
       expect(Reflect.get(create("force-static").request, "bytes")).not.toBe(nativeBytes!.value);
+
+      // A reader removed again later is absent again, and reading it is no
+      // request read.
+      Reflect.deleteProperty(Request.prototype, "bytes");
+      expect("bytes" in plain).toBe(false);
+      const removed = create("auto");
+      expect("bytes" in removed.request).toBe(false);
+      expect(Reflect.get(removed.request, "bytes")).toBeUndefined();
+      expect(removed.didAccessDynamicRequest()).toBe(false);
+      expect(Reflect.get(create("error").request, "bytes")).toBeUndefined();
     } finally {
       Object.defineProperty(Request.prototype, "bytes", nativeBytes!);
     }
@@ -1232,9 +1242,16 @@ describe("app route handler runtime helpers", () => {
     ];
     // The assignment may reach the request through a Proxy around it, or
     // through an object that inherits from it.
+    // An ordinary assignment never asks the receiver for its prototype.
     const receivers: ((request: NextRequest) => object)[] = [
       (request) => request,
       (request) => new Proxy(request, {}),
+      (request) =>
+        new Proxy(request, {
+          getPrototypeOf() {
+            throw new Error("getPrototypeOf");
+          },
+        }),
       (request) => Object.create(request) as object,
     ];
     for (const descriptor of cases) {
@@ -1266,7 +1283,10 @@ describe("app route handler runtime helpers", () => {
       const trackedReceiver = toReceiver(createTrackedAppRouteRequest(withSetter()).request);
       expect(Reflect.set(plain, "cf", replacement)).toBe(true);
       expect(Reflect.set(trackedReceiver, "cf", replacement)).toBe(true);
-      expect(setterReceivers.splice(0)).toEqual([plain, trackedReceiver]);
+      const [plainSetterReceiver, trackedSetterReceiver, ...rest] = setterReceivers.splice(0);
+      expect(plainSetterReceiver === plain).toBe(true);
+      expect(trackedSetterReceiver === trackedReceiver).toBe(true);
+      expect(rest).toHaveLength(0);
     }
 
     // Without Workers metadata, cf is a new property, as on a plain request.
