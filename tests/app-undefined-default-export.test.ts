@@ -95,6 +95,15 @@ describe("App Router segment file without a default export (dev)", () => {
     60_000,
   );
 
+  it("errors for a force-dynamic page without a component in dev", async () => {
+    const res = await fetch(`${baseUrl}/force-dynamic-page/1`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 300)).toBe(500);
+    expect(body.replace(/&quot;|&#34;|\\"/g, '"')).toContain(
+      'The default export is not a React Component in "/force-dynamic-page/[id]/page"',
+    );
+  });
+
   // Dev isn't prerendering, so a force-dynamic segment is checked too.
   it("errors for a force-dynamic segment's layout in dev", async () => {
     const res = await fetch(`${baseUrl}/force-dynamic/1`);
@@ -245,6 +254,48 @@ describe("App Router root forbidden file without a default export in a Route Han
   });
 });
 
+// Next.js's createComponentTreeInternal throws for force-dynamic with
+// output: "export", so a static export rejects such a route, generated paths
+// and all, instead of leaving it to a runtime it doesn't have.
+describe("App Router force-dynamic page without a default export (static export)", () => {
+  let outDir: string;
+  let routes: PrerenderRouteResult[];
+
+  beforeAll(async () => {
+    const rscBundlePath = await buildAppFixture(FIXTURE_DIR, { output: "export" });
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-undefined-default-export-export-"));
+    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await prerenderApp({
+        mode: "export",
+        rscBundlePath,
+        routes: await appRouter(path.join(FIXTURE_DIR, "app")),
+        outDir,
+        config: await resolveNextConfig({ output: "export" }),
+      });
+      routes = result.routes;
+    } finally {
+      consoleError.mockRestore();
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("rejects the route for its force-dynamic config", () => {
+    expect(routes.find((result) => result.route === "/force-dynamic-page/:id")).toEqual({
+      route: "/force-dynamic-page/:id",
+      status: "error",
+      error:
+        "Route uses dynamic rendering (force-dynamic or revalidate=0) which is not supported with output: 'export'",
+    });
+  });
+});
+
 // A next.config header can't pose as the not-found page's render error marker:
 // this app's valid 404 is still written.
 const FORGED_RENDER_ERROR_CONFIG = {
@@ -295,6 +346,14 @@ describe("App Router segment file without a default export (prerender)", () => {
 
   // Likewise for a segment with `revalidate = 0`, unless force-static is in
   // effect, as it is for the page below a force-static layout.
+  it("leaves a force-dynamic page without a component to runtime", () => {
+    expect(routes.find((result) => result.route === "/force-dynamic-page/:id")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+    expect(loggedErrors.join("\n")).not.toContain("/force-dynamic-page/[id]/page");
+  });
+
   it("leaves a revalidate = 0 segment's files to runtime", () => {
     expect(routes.find((result) => result.route === "/revalidate-zero/:id")).toMatchObject({
       status: "skipped",
