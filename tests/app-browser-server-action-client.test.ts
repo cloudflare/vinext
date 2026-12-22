@@ -209,6 +209,54 @@ describe("app browser server action client", () => {
     },
   );
 
+  // The document loads the URL the redirect resolved to against the action's
+  // state, not the raw header resolved against the address bar.
+  it("hard navigates to the resolved URL of a relative redirect outside basePath", async () => {
+    vi.stubGlobal("window", {
+      location: { href: "https://example.com/base/source/page", origin: "https://example.com" },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(null, {
+          status: 303,
+          headers: { [ACTION_REDIRECT_HEADER]: "../../outside", "content-type": "text/plain" },
+        }),
+      ),
+    );
+    const performHardNavigation = vi.fn();
+
+    await expect(
+      invokeClientServerAction(
+        "action-id",
+        [],
+        createServerActionInitiationSnapshot({
+          href: "https://example.com/base/dest",
+          navigationId: 1,
+          routerState: createActionTestRouterState(),
+        }),
+        {
+          basePath: "/base",
+          clearClientNavigationCaches: vi.fn(),
+          clearDynamicClientNavigationCaches: vi.fn(),
+          clientRscCompatibilityId: null,
+          commitSameUrlNavigatePayload: vi.fn(),
+          navigationPlanner,
+          performHardNavigation,
+          renderRedirectPayload: vi.fn(),
+          syncCurrentHistoryState: vi.fn(),
+          syncServerActionHttpFallbackHead: vi.fn(),
+        },
+      ),
+    ).rejects.toMatchObject({ digest: "NEXT_REDIRECT;push;/outside;307;" });
+
+    expect(performHardNavigation).toHaveBeenCalledWith(
+      "https://example.com/outside",
+      undefined,
+      "none",
+    );
+  });
+
   it("uses action state captured before the lazy client loads", async () => {
     const elements = normalizeAppElements(
       AppElementsWire.createMetadataEntries({
@@ -357,7 +405,12 @@ describe("app browser server action client", () => {
       handled: true,
     });
 
-    expect(performHardNavigation).toHaveBeenCalledWith(target, undefined, "none");
+    // The document loads the target as resolved against the action's URL.
+    expect(performHardNavigation).toHaveBeenCalledWith(
+      new URL(target, "https://example.com/base/client").href,
+      undefined,
+      "none",
+    );
     expect(renderRedirectPayload).not.toHaveBeenCalled();
   });
 
@@ -722,6 +775,7 @@ describe("app browser server action client", () => {
         clientRscCompatibilityId: options.clientRscCompatibilityId ?? null,
         commitSameUrlNavigatePayload: vi.fn(),
         navigationPlanner,
+        onOutcomeDropped: vi.fn(),
         onRouterStateReady: vi.fn(),
         performHardNavigation: vi.fn(),
         renderRedirectPayload: vi.fn(),
@@ -926,6 +980,26 @@ describe("app browser server action client", () => {
         undefined,
         "staticAndDynamic",
       );
+    });
+
+    // Next.js' reducer sets didRevalidate whatever the redirect: a discarded
+    // action whose redirect is blocked still asks for its refresh.
+    it("reports a blocked redirect's revalidation as a dropped outcome", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { deps, result } = invokeWithResponse(
+        new Response(null, {
+          status: 303,
+          headers: {
+            [ACTION_REDIRECT_HEADER]: "javascript:alert(1)",
+            [ACTION_REVALIDATED_HEADER]: "1",
+            "content-type": "text/plain",
+          },
+        }),
+      );
+      await expect(result).resolves.toBeUndefined();
+      expect(deps.onOutcomeDropped).toHaveBeenCalledWith("staticAndDynamic");
+      expect(deps.performHardNavigation).not.toHaveBeenCalled();
+      expect(deps.renderRedirectPayload).not.toHaveBeenCalled();
     });
 
     it("rejects with the redirect error on a non-RSC same-origin action redirect", async () => {

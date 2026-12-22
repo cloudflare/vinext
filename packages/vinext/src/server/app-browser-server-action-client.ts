@@ -69,6 +69,11 @@ export type ClientServerActionDeps = {
    */
   onRouterStateReady?(): void;
   /**
+   * The action's outcome is not applied (a redirect to a blocked scheme). A
+   * discarded action that revalidated still refreshes the page.
+   */
+  onOutcomeDropped?(revalidation: ServerActionRevalidationKind): void;
+  /**
    * Loads `url` as a document. `revalidation` is the action's: one whose
    * outcome is discarded still refreshes the page when it revalidated.
    */
@@ -126,6 +131,9 @@ function resolveActionRedirectTarget(
     throw new ServerActionRedirectError({ href: actionRedirect, type }, basePath);
   }
 
+  // A document load goes to the target as resolved: the raw header would
+  // resolve against the address bar, which can show another page.
+  const resolvedHref = redirectUrl.href;
   // A same-origin target is followed and committed with its canonical
   // pathname, as a navigation to it is.
   if (redirectUrl.origin === window.location.origin) {
@@ -137,7 +145,7 @@ function resolveActionRedirectTarget(
   ) {
     // As in Next.js, the caller's promise rejects with the redirect error
     // while the document navigates.
-    performHardNavigation(actionRedirect);
+    performHardNavigation(resolvedHref);
     throw new ServerActionRedirectError({ href: redirectUrl.href, type }, basePath);
   }
   return {
@@ -232,7 +240,10 @@ export async function invokeClientServerAction(
     performHardNavigation,
   );
   // A redirect to a blocked scheme is dropped.
-  if (hasActionRedirect && !actionRedirectTarget) return undefined;
+  if (hasActionRedirect && !actionRedirectTarget) {
+    deps.onOutcomeDropped?.(revalidation);
+    return undefined;
+  }
 
   const actionResultFacts = createServerActionResultFacts({
     actionRedirectHref: actionRedirectTarget?.href ?? null,

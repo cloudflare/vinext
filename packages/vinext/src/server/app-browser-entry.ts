@@ -2155,6 +2155,7 @@ function registerServerActionCallback(): void {
             clientRscCompatibilityId,
             commitSameUrlNavigatePayload,
             navigationPlanner,
+            onOutcomeDropped: scheduleRefreshIfDiscarded,
             onRouterStateReady: queue.release,
             performHardNavigation: (url, historyMode, revalidation = "none") => {
               // A discarded action's outcome is not applied, a document load
