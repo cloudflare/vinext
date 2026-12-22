@@ -4349,8 +4349,13 @@ export default function Page(props) {
           expect.stringMatching(/^__prerender_bypass=; Expires=/),
           expect.stringMatching(/^__next_preview_data=; Expires=/),
         ]);
-        if (page === "gssp-not-found" || !pathname.startsWith("/_next/data/")) {
-          // A shared cache must not replay the cookie cleanup.
+        if (!pathname.startsWith("/_next/data/")) {
+          // The cleanup isn't draft mode (tryGetPreviewData() returns false),
+          // so the rendered 404 keeps the development `no-store`.
+          expect(response.headers.get("cache-control")).toBe("no-store");
+        } else if (page === "gssp-not-found") {
+          // The notFound data response keeps getServerSideProps's own
+          // `revalidate: 0` policy, as it does without the cookie.
           expect(response.headers.get("cache-control")).toBe(
             "private, no-cache, no-store, max-age=0, must-revalidate",
           );

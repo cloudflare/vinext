@@ -15972,8 +15972,46 @@ describe("createAppRscHandler", () => {
     expect(response.status).toBe(404);
     expect(response.headers.get("content-type")).toContain("application/json");
     expect(await response.text()).toBe("{}");
+    // In an app with middleware, router-server.ts answers the miss with its
+    // never-cache policy before /404 renders.
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     expect(middleware).not.toHaveBeenCalled();
     expect(renderPagesFallback).not.toHaveBeenCalled();
+  });
+
+  // Next.js's router-server.ts renders /404 for a stale build ID's data URL,
+  // and the development server sends it with `no-store`.
+  it("sends the development no-store on stale hybrid Pages data requests", async () => {
+    const createStaleDataHandler = (isDev: boolean) =>
+      createHandler({
+        configHeaders: [],
+        isDev,
+        matchRoute: () => null,
+        renderPagesFallback: async () => new Response("pages-data"),
+      });
+    const staleDataUrl = "https://example.test/docs/_next/data/stale/form-search.json";
+
+    const response = await createStaleDataHandler(true)(new Request(staleDataUrl), null);
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("{}");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+
+    // router-server.ts answers a subresource before any render, with its
+    // never-cache policy.
+    const subresource = await createStaleDataHandler(true)(
+      new Request(staleDataUrl, { headers: { "sec-fetch-dest": "image" } }),
+      null,
+    );
+    expect(subresource.status).toBe(404);
+    expect(subresource.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+
+    const production = await createStaleDataHandler(false)(new Request(staleDataUrl), null);
+    expect(production.status).toBe(404);
+    expect(production.headers.get("cache-control")).toBeNull();
   });
 
   it("returns middleware-enabled Pages data misses with the requested matched path", async () => {

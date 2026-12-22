@@ -52,10 +52,12 @@ export function pagesDevCacheControl(response: Response, request: Request): stri
     ),
   });
   if (
-    (preview.data !== false || preview.shouldClear) &&
+    preview.data !== false &&
     response.headers.get("cache-control") === PAGES_PREVIEW_CACHE_CONTROL
   ) {
-    // The draft-mode or cookie-cleanup policy the page handler applied.
+    // The draft-mode policy the page handler applied. An invalid preview
+    // cookie's cleanup isn't draft mode (tryGetPreviewData() returns false),
+    // so it gets `no-store`.
     return null;
   }
   if ((response.status === 404 || response.status === 500) && preview.data !== false) {

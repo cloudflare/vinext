@@ -217,13 +217,12 @@ const DEV_PAGES_CACHE_CONTROL = DEV_DOCUMENT_CACHE_CONTROL;
 
 /**
  * Next.js dev answers a rendered 404 with its development page Cache-Control,
- * over any value user code set. Preview and preview-cookie cleanup responses
- * stay private, as in production's finalizePagesPreviewResponse.
+ * over any value user code set, then the private draft-mode policy under a
+ * valid preview. An invalid preview cookie's cleanup isn't draft mode
+ * (tryGetPreviewData() returns false), so it keeps `no-store`.
  */
 function devPagesNotFoundCacheControl(preview: PagesPreviewState): string {
-  return preview.data === false && !preview.shouldClear
-    ? DEV_PAGES_CACHE_CONTROL
-    : PAGES_PREVIEW_CACHE_CONTROL;
+  return preview.data === false ? DEV_PAGES_CACHE_CONTROL : PAGES_PREVIEW_CACHE_CONTROL;
 }
 
 /**

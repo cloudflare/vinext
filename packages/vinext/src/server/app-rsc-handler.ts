@@ -126,6 +126,7 @@ import {
   type AppPageNavigationParamSlot,
 } from "./app-page-navigation-params.js";
 import { buildNextDataNotFoundResponse, normalizePagesDataRequest } from "./pages-data-route.js";
+import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   isLocaleRedirect,
   normalizeDefaultLocalePathname,
@@ -4109,7 +4110,21 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
           )
         : null;
     if (pagesDataNormalization?.notFoundResponse) {
-      return pagesDataNormalization.notFoundResponse;
+      const notFoundResponse = pagesDataNormalization.notFoundResponse;
+      if (options.isDev) {
+        // Next.js's router-server.ts renders /404 for a stale build ID's data
+        // URL, which the development server sends as a page response. A
+        // subresource gets that 404 case's never-cache policy, and so does a
+        // data request in an app with middleware, which router-server.ts
+        // answers with its soft miss before /404 renders.
+        const cacheControl =
+          typeof options.runMiddleware === "function" ||
+          isNonHtmlSubresourceRequest(rawRequest.method, rawRequest.headers.get("sec-fetch-dest"))
+            ? NEVER_CACHE_CONTROL
+            : pagesDevCacheControl(notFoundResponse, rawRequest);
+        if (cacheControl) notFoundResponse.headers.set("Cache-Control", cacheControl);
+      }
+      return notFoundResponse;
     }
     const isPagesDataRequest = pagesDataNormalization?.isDataReq === true;
     const executionContext = isExecutionContextLike(ctx)

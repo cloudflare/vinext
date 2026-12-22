@@ -621,6 +621,26 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     },
     TIMEOUT,
   );
+
+  // An invalid preview cookie isn't draft mode: tryGetPreviewData() clears it
+  // and returns false, so pages-handler.ts keeps the development `no-store`.
+  it(
+    "sends no-store for documents that clear an invalid preview cookie",
+    async () => {
+      const cookie = "__prerender_bypass=invalid; __next_preview_data=invalid";
+      for (const [pathname, expectedStatus] of [
+        ["/gssp", 200],
+        ["/not-found", 404],
+        ["/does-not-exist", 404],
+      ] as const) {
+        const res = await fetch(`${baseUrl}${pathname}`, { headers: { cookie } });
+        await res.text();
+        expect(res.status).toBe(expectedStatus);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("dev Cache-Control (App Router)", () => {
