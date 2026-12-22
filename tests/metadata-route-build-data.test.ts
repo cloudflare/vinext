@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { toSlash } from "pathslash";
 import { describe, expect, it } from "vite-plus/test";
 import {
   createMetadataRouteEntriesSource,
@@ -144,21 +145,95 @@ describe("metadata route build data", () => {
     );
   });
 
-  it("fails with a path-specific error when image dimensions cannot be read", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-metadata-route-"));
-    const corruptImagePath = path.join(tempDir, "opengraph-image.png");
-    fs.writeFileSync(corruptImagePath, "not an image");
+  // Turbopack's ImageProcessingIssue: the file, then "Processing image failed",
+  // then the failed step, with the decoder's error as the cause.
+  // https://github.com/vercel/next.js/blob/canary/turbopack/crates/turbopack-image/src/process/mod.rs
+  it("fails with Turbopack's image processing issue when an image cannot be decoded", () => {
+    const projectRoot = path.resolve("tests/fixtures/app-metadata-invalid-image-file");
+    const faviconPath = path.join(projectRoot, "app/favicon.ico");
+
+    let error: unknown;
+    try {
+      createMetadataRouteEntryData(
+        createRoute({
+          type: "favicon",
+          filePath: faviconPath,
+          servedUrl: "/favicon.ico",
+          contentType: "image/x-icon",
+        }),
+        projectRoot,
+      );
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      "./app/favicon.ico\nProcessing image failed\nunable to decode image data",
+    );
+    expect((error as Error).cause).toBeInstanceOf(Error);
+  });
+
+  it("names the absolute file without a project root", () => {
+    const faviconPath = path.resolve(
+      "tests/fixtures/app-metadata-invalid-image-file/app/favicon.ico",
+    );
 
     expect(() =>
       createMetadataRouteEntryData(
         createRoute({
-          filePath: corruptImagePath,
-          servedUrl: "/corrupt/opengraph-image.png",
+          type: "favicon",
+          filePath: faviconPath,
+          servedUrl: "/favicon.ico",
+          contentType: "image/x-icon",
         }),
       ),
+    ).toThrow(`${toSlash(faviconPath)}\nProcessing image failed\nunable to decode image data`);
+  });
+
+  it("fails with Turbopack's svg issue when an svg icon has no dimensions", () => {
+    const projectRoot = path.resolve("tests/fixtures");
+
+    expect(() =>
+      createMetadataRouteEntryData(
+        createRoute({
+          type: "icon",
+          filePath: path.join(projectRoot, "images/invalid-dimensions.svg"),
+          servedUrl: "/icon.svg",
+          contentType: "image/svg+xml",
+        }),
+        projectRoot,
+      ),
     ).toThrow(
-      `[vinext] Failed to read metadata image dimensions for ${corruptImagePath} (/corrupt/opengraph-image.png)`,
+      "./images/invalid-dimensions.svg\nProcessing image failed\nFailed to parse svg source code for image dimensions",
     );
+  });
+
+  // webpack's metadata image loader reads images with image-size alone
+  // (next-metadata-image-loader.ts → get-image-size.ts), so `next build
+  // --webpack` accepts an SVG image-size can read even though Turbopack
+  // rejects it for not being valid UTF-8. vinext rejects only what both
+  // bundlers reject. The fixture has dimensions image-size reads (10x20) and
+  // one 0xff byte.
+  it("builds an svg icon that image-size can read even when it is not valid utf-8", () => {
+    const projectRoot = path.resolve("tests/fixtures");
+
+    const entryData = createMetadataRouteEntryData(
+      createRoute({
+        type: "icon",
+        filePath: path.join(projectRoot, "images/invalid-utf8.svg"),
+        servedUrl: "/icon.svg",
+        contentType: "image/svg+xml",
+      }),
+      projectRoot,
+    );
+
+    expect(entryData.headData).toEqual({
+      kind: "icon",
+      href: `/icon.svg?${entryData.contentHash}`,
+      type: "image/svg+xml",
+      sizes: "any",
+    });
   });
 
   it("serializes dynamic metadata route entries with module and pattern wiring", () => {
