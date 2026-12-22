@@ -599,7 +599,8 @@ export function createTrackedAppRouteRequest(
   /**
    * Hands the route handler's reads of `request` to `readIntercepted` through
    * an intercepting prototype (see getInterceptingRequestPrototype). A `cf`
-   * the request doesn't have is served by `readCf`, and reads made while a
+   * the request doesn't have (any longer) is read by `readCf` from the
+   * request's prototype chain, as on a plain request, and reads made while a
    * getter or method of the request itself runs get the original value.
    * Returns false, changing nothing, when the request can't take it: it is
    * not extensible, an intercepted property is its own and would shadow the
@@ -610,7 +611,7 @@ export function createTrackedAppRouteRequest(
     request: NextRequest,
     isOwnRead: () => boolean,
     runOwn: <T>(read: () => T) => T,
-    readCf: () => unknown,
+    readCf: (readOriginal: () => unknown) => unknown,
     readIntercepted: (
       key: PropertyKey,
       readOriginal: () => unknown,
@@ -633,7 +634,7 @@ export function createTrackedAppRouteRequest(
     };
     requestReadInterceptors.set(request, (key, readOriginal) => {
       // NextRequest's ip/geo reading cf counted as a cf read before, too.
-      if (key === "cf") return readCf();
+      if (key === "cf") return readCf(readOriginal);
       if (isOwnRead()) return readOriginal();
       // Node's console.log() unwraps a Proxy, so logging the request did not
       // count as reading it. Keep it that way for the getters it calls.
@@ -838,7 +839,9 @@ export function createTrackedAppRouteRequest(
         nextRequest,
         () => ownReadDepth > 0,
         runOwn,
-        controlledCfGetter,
+        // A request without its own cf, also one whose own cf was deleted,
+        // reads cf as a plain request does, through the request's policy.
+        (readOriginal) => accessCf(readOriginal, undefined),
         readIntercepted,
       )
     ) {

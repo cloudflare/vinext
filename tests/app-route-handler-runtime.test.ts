@@ -509,10 +509,8 @@ describe("app route handler runtime helpers", () => {
     });
     const tracked = createTrackedAppRouteRequest(request);
 
-    // cf is served from the prototype, so deleting the (absent) own property
-    // leaves it readable, as for a prototype getter on a plain object.
     expect(Reflect.deleteProperty(tracked.request, "cf")).toBe(true);
-    expect(Reflect.get(tracked.request, "cf")).toEqual({ country: "AU" });
+    expect(Reflect.get(tracked.request, "cf")).toBeUndefined();
 
     const replacement = { country: "GB" };
     Object.defineProperty(tracked.request, "cf", {
@@ -745,6 +743,41 @@ describe("app route handler runtime helpers", () => {
     expect(tracked.didAccessDynamicRequest()).toBe(false);
     expect(descriptor?.get?.call(tracked.request)).toBe(cf);
     expect(tracked.didAccessDynamicRequest()).toBe(true);
+  });
+
+  it("reads cf as a plain request does once its own cf is deleted", () => {
+    const withCf = () => {
+      const request = new Request("https://example.com/demo", {
+        headers: { "cf-connecting-ip": "203.0.113.7" },
+      });
+      Object.defineProperty(request, "cf", {
+        value: { country: "AU" },
+        enumerable: true,
+        configurable: true,
+      });
+      return request;
+    };
+    const plain = new NextRequest(withCf());
+    const tracked = createTrackedAppRouteRequest(withCf());
+    expect(Reflect.get(tracked.request, "cf")).toEqual(Reflect.get(plain, "cf"));
+    expect(tracked.request.ip).toBe("203.0.113.7");
+    expect(tracked.request.ip).toBe(plain.ip);
+
+    for (const request of [plain, tracked.request]) {
+      expect(Reflect.deleteProperty(request, "cf")).toBe(true);
+    }
+    expect(Reflect.get(plain, "cf")).toBeUndefined();
+    expect(Reflect.get(tracked.request, "cf")).toBeUndefined();
+    expect(tracked.request.ip).toBe(plain.ip);
+    expect(tracked.didAccessDynamicRequest()).toBe(true);
+
+    // In error mode, reading the deleted cf is still a cf read.
+    const dynamicError = createTrackedAppRouteRequest(withCf(), {
+      requestMode: "error",
+      staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+    });
+    expect(Reflect.deleteProperty(dynamicError.request, "cf")).toBe(true);
+    expect(() => Reflect.get(dynamicError.request, "cf")).toThrow("dynamic access: request.cf");
   });
 
   it("keeps Workers metadata out of a partial request.cf definition for dynamic error", () => {
