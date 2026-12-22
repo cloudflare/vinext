@@ -9,7 +9,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createBuilder } from "vite";
+import { createBuilder, resolveConfig } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
@@ -252,8 +252,7 @@ describe("static export with Pages API routes", () => {
           await runPrerender({ root });
           expect(await pathExists(path.join(root, "dist/client/index.html"))).toBe(true);
         }
-        // The fixture has app/ and pages/, a hybrid build whose nested
-        // Pages-only build finds the same routes: it warns once.
+        // The top-level build warns once.
         const warnings = warn.mock.calls.filter(
           ([message]) => typeof message === "string" && message.includes(apiRouteWarning),
         );
@@ -265,4 +264,42 @@ describe("static export with Pages API routes", () => {
     },
     240_000,
   );
+
+  // A hybrid build (app/ and pages/) runs a nested Pages-only vinext instance
+  // under vinext's build lifecycle, which finds the same API routes. Only the
+  // top-level build warns.
+  it("doesn't warn again from a hybrid build's nested Pages-only instance", async () => {
+    const root = await createIsolatedFixture(
+      PAGES_API_FIXTURE_DIR,
+      "vinext-static-export-pages-api-nested-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await resolveConfig(
+        {
+          root,
+          configFile: false,
+          logLevel: "silent",
+          plugins: [
+            vinext({
+              appDir: root,
+              disableAppRouter: true,
+              __skipBuildLifecycle: true,
+            } as Parameters<typeof vinext>[0]),
+          ],
+        },
+        "build",
+      );
+      expect(
+        warn.mock.calls.some(
+          ([message]) => typeof message === "string" && message.includes(apiRouteWarning),
+        ),
+      ).toBe(false);
+    } finally {
+      warn.mockRestore();
+      await removeIsolatedFixture(root);
+    }
+  }, 240_000);
 });
