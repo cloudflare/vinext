@@ -159,6 +159,8 @@ export async function renderPagesResponse(
         handleAppPrerenderEndpoint(request, {
           isPrerenderEnabled: () => true,
           loadPagesRoutes: async () => pagesEntry.pageRoutes,
+          loadPagesAppComponent: async () => pagesEntry.getPagesAppComponent?.() ?? null,
+          loadPagesErrorPageRoute: async () => pagesEntry.getPagesErrorPageRoute?.() ?? null,
           pathname: new URL(request.url).pathname,
           staticParamsMap: {},
         }),

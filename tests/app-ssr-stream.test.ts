@@ -1309,6 +1309,97 @@ describe("createTickBufferedTransform inline CSS", () => {
     expect(out).not.toContain("data-vinext-fonts");
   });
 
+  // Issue #4975: Next.js' CSS chunking puts a layout's next/font CSS in its CSS
+  // file, so `experimental.inlineCss` inlines both in one `<style>`.
+  it("inlines server font stylesheets into the first other inlined stylesheet", async () => {
+    const out = await runTransform(
+      [
+        '<html><head><link rel="stylesheet" href="/_next/static/css/app.css" data-precedence="vite-rsc/importer-resources"/><link rel="stylesheet" href="/_next/static/css/font.css" data-precedence="vinext/fonts"/></head></html>',
+      ],
+      {
+        inlineCss: {
+          "/_next/static/css/app.css": "p { color: yellow; }",
+          "/_next/static/css/font.css": "@font-face { font-family: font; }",
+        },
+      },
+    );
+
+    expect(out).not.toContain('rel="stylesheet"');
+    expect(out).toContain(
+      '<style data-vinext-inline-css data-precedence="vite-rsc/importer-resources" data-href="/_next/static/css/app.css /_next/static/css/font.css">@font-face { font-family: font; }\np { color: yellow; }</style>',
+    );
+    expect(out.split("<style").length - 1).toBe(1);
+  });
+
+  it("inlines server font stylesheets on their own before stylesheet imports", async () => {
+    const out = await runTransform(
+      [
+        '<html><head><link rel="stylesheet" href="/_next/static/css/app.css" data-precedence="vite-rsc/importer-resources"/><link rel="stylesheet" href="/_next/static/css/font.css" data-precedence="vinext/fonts"/></head></html>',
+      ],
+      {
+        inlineCss: {
+          "/_next/static/css/app.css": '@import url("/reset.css");\np { color: yellow; }',
+          "/_next/static/css/font.css": "@font-face { font-family: font; }",
+        },
+      },
+    );
+
+    expect(out).toContain(
+      '<style data-vinext-inline-css data-precedence="vite-rsc/importer-resources" data-href="/_next/static/css/app.css">@import',
+    );
+    expect(out).toContain(
+      '<style data-vinext-inline-css data-precedence="vinext/fonts" data-href="/_next/static/css/font.css">@font-face { font-family: font; }</style>',
+    );
+  });
+
+  // A runtime font rule follows the linked font rules, as the
+  // `data-vinext-fonts` style follows the stylesheet links without inlined
+  // CSS, so it still wins over a linked rule setting the same variable.
+  it("inlines runtime font CSS after the server font stylesheets", async () => {
+    const out = await runTransform(
+      [
+        '<html><head><link rel="stylesheet" href="/_next/static/css/app.css" data-precedence="vite-rsc/importer-resources"/><link rel="stylesheet" href="/_next/static/css/font.css" data-precedence="vinext/fonts"/></head></html>',
+      ],
+      {
+        inlineCss: {
+          "/_next/static/css/app.css": "p { color: yellow; }",
+          "/_next/static/css/font.css": ".linked { --font-shared: linked; }",
+        },
+        inlineCssPrependCss: ".runtime { --font-shared: runtime; }",
+        inlineCssPrependFallbackHTML:
+          "<style data-vinext-fonts>.runtime { --font-shared: runtime; }</style>",
+      },
+    );
+
+    expect(out).toContain(
+      ".linked { --font-shared: linked; }\n.runtime { --font-shared: runtime; }\np { color: yellow; }",
+    );
+    expect(out).not.toContain("data-vinext-fonts");
+  });
+
+  it("keeps runtime font CSS out of an inlined server font stylesheet's own style", async () => {
+    const out = await runTransform(
+      [
+        '<html><head><link rel="stylesheet" href="/_next/static/css/app.css" data-precedence="vite-rsc/importer-resources"/><link rel="stylesheet" href="/_next/static/css/font.css" data-precedence="vinext/fonts"/></head></html>',
+      ],
+      {
+        inlineCss: {
+          "/_next/static/css/app.css": '@import url("/reset.css");\np { color: yellow; }',
+          "/_next/static/css/font.css": ".linked { --font-shared: linked; }",
+        },
+        inlineCssPrependCss: ".runtime { --font-shared: runtime; }",
+        inlineCssPrependFallbackHTML:
+          "<style data-vinext-fonts>.runtime { --font-shared: runtime; }</style>",
+      },
+    );
+
+    const linked = out.indexOf(".linked {");
+    const runtime = out.indexOf("<style data-vinext-fonts>");
+    expect(linked).toBeGreaterThan(-1);
+    expect(runtime).toBeGreaterThan(linked);
+    expect(out.split(".runtime {").length - 1).toBe(1);
+  });
+
   it("does not prepend SSR font CSS before stylesheet imports", async () => {
     const out = await runTransform(
       [

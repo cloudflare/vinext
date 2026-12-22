@@ -439,6 +439,7 @@ describe("pages page data", () => {
           getStaticPaths() {
             return { fallback: true, paths: [] };
           },
+          getStaticProps: async () => ({ props: {} }),
         },
         route: { isDynamic: true },
       }),
@@ -673,6 +674,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: "hello-world" } }],
             };
           },
+          getStaticProps: async () => ({ props: {} }),
         },
         params: { slug: "missing" },
         query: { slug: "missing" },
@@ -901,6 +903,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: [] } }],
             };
           },
+          getStaticProps: async () => ({ props: {} }),
         },
         params: { category: "guides" },
         query: { category: "guides" },
@@ -956,6 +959,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug } }],
             };
           },
+          getStaticProps: async () => ({ props: {} }),
         },
         params: { slug: ["guide"] },
         query: { slug: ["guide"] },
@@ -1118,6 +1122,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: "hello-world" } }],
             };
           },
+          getStaticProps: async () => ({ props: {} }),
         },
         params: { slug: "missing" },
         query: { slug: "missing" },
@@ -2388,6 +2393,7 @@ describe("pages page data", () => {
           async getStaticPaths() {
             return { fallback: false, paths: [{ params: { slug: "known" } }] };
           },
+          getStaticProps: async () => ({ props: {} }),
         },
         params: { slug: "unknown" },
         query: { slug: "unknown" },

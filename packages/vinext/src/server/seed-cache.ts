@@ -53,6 +53,7 @@ import {
 } from "./pregenerated-concrete-paths.js";
 import {
   readPrerenderManifest,
+  getRenderedAppPageCachePathname,
   getRenderedAppRoutes,
   getRenderedMetadataRoutes,
   getRenderedRouteHandlerRoutes,
@@ -139,19 +140,20 @@ export async function seedMemoryCacheFromPrerender(
 
     const artifactPathname = route.path ?? route.route;
     const cachePathname = normalizePregeneratedPathname(artifactPathname);
+    // A page rendered past a route that rejected the path has its own entry.
+    const keyPathname = getRenderedAppPageCachePathname(route);
     // Default keys support older generated entries that do not export their
     // runtime key builders. Current App Router entries inject buildAppPage*Key
     // so seeded keys match process.env.__VINEXT_BUILD_ID exactly.
     const htmlKey = isFallbackShell
       ? (options?.buildAppPageFallbackShellKey?.(cachePathname, "html") ??
         appIsrFallbackShellKey(cachePathname, "html", buildId))
-      : (options?.buildAppPageHtmlKey?.(cachePathname) ??
-        appIsrCacheKey(cachePathname, "html", buildId));
+      : (options?.buildAppPageHtmlKey?.(keyPathname) ??
+        appIsrCacheKey(keyPathname, "html", buildId));
     const rscKey = isFallbackShell
       ? (options?.buildAppPageFallbackShellKey?.(cachePathname, "rsc") ??
         appIsrFallbackShellKey(cachePathname, "rsc", buildId))
-      : (options?.buildAppPageRscKey?.(cachePathname) ??
-        appIsrCacheKey(cachePathname, "rsc", buildId));
+      : (options?.buildAppPageRscKey?.(keyPathname) ?? appIsrCacheKey(keyPathname, "rsc", buildId));
     const revalidateSeconds = typeof route.revalidate === "number" ? route.revalidate : undefined;
     const expireSeconds = typeof route.expire === "number" ? route.expire : undefined;
     const staleSeconds =
