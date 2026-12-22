@@ -1590,6 +1590,18 @@ describe("i18n domain routing (Pages Router)", () => {
     expect(JSON.parse(res.body)).toEqual({ pageProps: { id: "first" }, __N_SSP: true });
   });
 
+  it("drops the trailing slash from a locale root's matched path in dev", async () => {
+    // Next.js's RouteModule.prepare() applies removeTrailingSlash, so the
+    // locale root matches `/fr`, as in the production pipeline.
+    const res = await requestNodeServerWithHost(
+      domainPort,
+      "/_next/data/test-build-id/fr.json",
+      "example.com",
+    );
+
+    expect(res.headers["x-nextjs-matched-path"]).toBe("/fr");
+  });
+
   it("preserves the locale-prefixed matched path for data misses in dev", async () => {
     // Ported from Next.js: test/e2e/middleware-general/test/index.test.ts
     // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/middleware-general/test/index.test.ts

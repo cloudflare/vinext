@@ -2822,10 +2822,15 @@ describe("App Router integration", () => {
   // Ported from Next.js:
   // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   // A malformed action id is a 400; a well-formed id that isn't in the current
-  // deployment is a 409. Dev ids are `<module URL>#<export>`.
+  // deployment is a 409. Dev ids are `<module URL>#<export>`, and any
+  // 42-character id (Next.js' own format, `'0'.repeat(42)` in those tests) is
+  // well-formed too.
   describe("unrecognized Server Action ids", () => {
     const unavailableActionId = "/app/actions/does-not-exist.ts#missingAction";
+    const nextjsFormatActionId = "0".repeat(42);
     const malformedActionId = "123";
 
     it.each([
@@ -2839,6 +2844,14 @@ describe("App Router integration", () => {
         status: 400,
       },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
+      // 42 characters, so plausible as in Next.js, but plugin-rsc would load
+      // it as `/app/actions/actions.ts#incrementLikes`: it must not run.
+      {
+        idType: "Next.js-length extra-separator",
+        actionId: "/app/actions/actions.ts#incrementLikes#xyz",
+        status: 409,
+      },
     ])("rejects a fetch action with a $idType id", async ({ actionId, status }) => {
       for (const request of [
         { contentType: "text/plain;charset=UTF-8", body: "[]" as BodyInit },
@@ -2864,6 +2877,7 @@ describe("App Router integration", () => {
     it.each([
       { idType: "malformed", actionId: malformedActionId, status: 400 },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
     ])("rejects an MPA action with a $idType id", async ({ actionId, status }) => {
       const form = new FormData();
       form.append(`$ACTION_ID_${actionId}`, "");
@@ -2883,6 +2897,7 @@ describe("App Router integration", () => {
     it.each([
       { idType: "malformed", actionId: malformedActionId, status: 400 },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
       // The module exists, but doesn't export the named action.
       {
         idType: "missing-export",

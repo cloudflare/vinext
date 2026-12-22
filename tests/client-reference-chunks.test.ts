@@ -76,6 +76,47 @@ describe("collectClientReferenceChunks", () => {
     });
   });
 
+  it("links the stylesheets of references without rendered exports in import order", () => {
+    const entry = chunk("entry.js");
+    const bundle = bundleOf(
+      entry,
+      // Route groups end a group at a reference without rendered exports
+      // between its members, so "aaa" and "bbb", imported either side of
+      // "middle", have chunks of their own.
+      chunk("aaa.js", { moduleIds: ["\0aaa-module"], css: ["shared.css", "aaa.css"] }),
+      chunk("bbb.js", { moduleIds: ["\0bbb-module"], css: ["bbb.css"] }),
+      chunk("solo.js", { moduleIds: ["\0solo-module"], css: ["solo.css"] }),
+      chunk("before.js", { moduleIds: ["\0before-module"], css: ["shared.css", "before.css"] }),
+      chunk("middle.js", { moduleIds: ["\0middle-module"], css: ["middle.css"] }),
+      chunk("plain.js", { moduleIds: ["\0plain-module"] }),
+    );
+    const modules = new Map([
+      ["\0aaa-module", ["aaa"]],
+      ["\0bbb-module", ["bbb"]],
+      ["\0solo-module", ["ccc"]],
+      ["\0before-module", ["before"]],
+      ["\0middle-module", ["middle"]],
+      ["\0plain-module", ["plain"]],
+    ]);
+    const member = (key: string, exportless = false) => ({ key, exportless });
+
+    const result = collectClientReferenceChunks(bundle, modules, entry, undefined, [
+      [member("before", true), member("aaa"), member("middle", true), member("bbb")],
+      [member("ccc"), member("middle", true), member("missing"), member("plain", true)],
+    ])!;
+    const cssOf = (key: string) => result.modules[result.references[key]!]!.css;
+    // Every carrier links the whole set's stylesheets, each where the routes
+    // first import it, so "middle.css" stays between "aaa.css" and "bbb.css"
+    // whichever of their rows loads first.
+    const ordered = ["shared.css", "before.css", "aaa.css", "middle.css", "bbb.css"];
+    expect(cssOf("aaa")).toEqual(ordered);
+    expect(cssOf("bbb")).toEqual(ordered);
+    expect(cssOf("ccc")).toEqual(["solo.css", "middle.css"]);
+    // The references without rendered exports keep their own.
+    expect(cssOf("before")).toEqual(["shared.css", "before.css"]);
+    expect(cssOf("middle")).toEqual(["middle.css"]);
+  });
+
   it("honors build.modulePreload", () => {
     const entry = chunk("entry.js", { imports: ["framework.js"] });
     const host = {
