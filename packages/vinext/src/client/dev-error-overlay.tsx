@@ -1,9 +1,10 @@
-// Dev-only runtime error overlay. Surfaces four error sources that
+// Dev-only runtime error overlay. Surfaces five error sources that
 // otherwise only reach the console:
 //   1. React render errors caught by an error.tsx boundary (onCaughtError)
 //   2. React render errors with no boundary above them (onUncaughtError)
 //   3. Plain script errors / unhandled promise rejections (window listeners)
 //   4. Vite build/transform errors reported over HMR (vite:error)
+//   5. Browser console.error calls, App Router only (interceptDevConsoleErrors)
 //
 // Rendered via a separate React root mounted on a detached <div> appended to
 // the body. That isolation means the overlay survives an unmount of the main
@@ -15,7 +16,22 @@ import { createRoot, type Root } from "react-dom/client";
 
 import type { InitialDevServerErrorPayload } from "../server/dev-initial-server-error.js";
 import { VINEXT_DEV_ERROR_RECOVERY_EVENT } from "../utils/dev-error-recovery-event.js";
-import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import {
+  isNavigationSignalError,
+  isValidNavigationSignalError,
+} from "../utils/navigation-signal.js";
+import {
+  captureErrorOwnerStack,
+  createConsoleErrorDedupeKey,
+  createConsoleErrorStack,
+  errorToString,
+  formatConsoleArgs,
+  getConsoleErrorValue,
+  isError,
+  parseConsoleArgs,
+  stripEnvironmentPrefix,
+} from "./dev-console-error.js";
+import { documentStyleNonce } from "./document-style-nonce.js";
 import {
   type OverlayState,
   type OverlayCodeFrame,
@@ -24,6 +40,7 @@ import {
   dismissOverlay,
   expandOverlay,
   getOverlaySnapshot,
+  isConsoleErrorSource,
   minimizeOverlay,
   reportToOverlay,
   setOverlayIndex,
@@ -45,6 +62,21 @@ let reactRoot: Root | null = null;
 let overlayHost: HTMLElement | null = null;
 let installed = false;
 
+type ConsoleErrorMethod = (...args: unknown[]) => void;
+
+// The console.error interceptDevConsoleErrors replaced. The overlay's own logs
+// go through it, as Next.js's go through originConsoleError, so an error the
+// overlay already shows is not reported again as a console error.
+let originalConsoleError: ConsoleErrorMethod | null = null;
+
+// The console line Vite's client logs for the build error it just reported
+// through vite:error, which the overlay already shows as a Build Error.
+let pendingViteErrorLog: string | null = null;
+
+function logToConsole(...args: unknown[]): void {
+  (originalConsoleError ?? console.error).apply(console, args);
+}
+
 type ReactRefreshWindow = Window &
   typeof globalThis & {
     __registerBeforePerformReactRefresh?: (cb: () => void | Promise<void>) => void;
@@ -57,6 +89,46 @@ type ReactRefreshWindow = Window &
 // twice in the dialog ("Runtime Error" + "Unhandled Script Error"). We track
 // instances we've reported and skip them in the global handlers.
 const reportedErrors = new WeakSet<object>();
+
+// The overlay entry each reported error object got. Next.js compares a new
+// report with the overlay's current entries, so these checks only count an
+// entry still shown: once the overlay is dismissed or cleared by Fast
+// Refresh, the same error shows again.
+const entryIdByError = new WeakMap<object, number>();
+
+function shownEntry(error: unknown): ReportedError | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const id = entryIdByError.get(error);
+  return id === undefined ? undefined : getOverlaySnapshot().errors.find((e) => e.id === id);
+}
+
+// Logged errors whose console report is still queued. Next.js queues every
+// report in order, so a logged error thrown in the same task (a render that
+// logs an error, then throws it) still shows as its Console Error.
+const pendingConsoleErrors = new WeakSet<object>();
+
+// Console reports still queued. While any is, a runtime report waits behind
+// them, as Next.js queues every report in order: a render that logs an Error
+// and then throws an equal one shows the earlier Console Error.
+let pendingConsoleReports = 0;
+
+// Runs `report` now, or after the queued console reports when there are any.
+function afterQueuedConsoleReports(report: () => void): void {
+  if (pendingConsoleReports > 0) queueMicrotask(report);
+  else report();
+}
+
+// Logged errors tied to an entry by a console report: a Console Error, or an
+// equal entry another channel added first, which the console report matched.
+const consoleReportedErrors = new WeakSet<object>();
+
+// A logged Error that is later thrown, rejected or caught by React stays the
+// one entry it was tied to, as Next.js's overlay drops the later report.
+function isShownAsConsoleError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if (pendingConsoleErrors.has(error)) return true;
+  return consoleReportedErrors.has(error) && shownEntry(error) !== undefined;
+}
 
 function rememberReported(error: unknown): void {
   if (error && typeof error === "object") reportedErrors.add(error);
@@ -82,6 +154,9 @@ export function installDevErrorOverlay(): void {
     // `error === null`.
     if (!err) return;
     if (isNavigationSignalError(err)) return;
+    // Any logged error-like value (isError) is tied to its Console Error,
+    // not only a same-realm Error.
+    if (isShownAsConsoleError(err)) return;
     if (err instanceof Error) {
       if (alreadyReported(err)) return;
       reportDevError(err, { source: "window-error" });
@@ -93,12 +168,168 @@ export function installDevErrorOverlay(): void {
   window.addEventListener("unhandledrejection", (event: PromiseRejectionEvent) => {
     const reason = event.reason;
     if (isNavigationSignalError(reason)) return;
+    if (isShownAsConsoleError(reason)) return;
     if (reason instanceof Error) {
       if (alreadyReported(reason)) return;
       reportDevError(reason, { source: "unhandledrejection" });
     } else {
       reportDevError(new Error(String(reason)), { source: "unhandledrejection" });
     }
+  });
+}
+
+// Ported from Next.js's patchConsoleError
+// (next-devtools/userspace/app/errors/intercept-console-error.ts), which the
+// App Router installs before hydration. React 19 reports some problems, such
+// as an attribute-only hydration mismatch, through console.error alone. Every
+// browser console.error is shown as a "Console Error" and still reaches the
+// console; one logging a navigation signal (redirect(), notFound()) is
+// dropped, as in Next.js. The Pages Router installs
+// interceptPagesDevConsoleErrors instead.
+export function interceptDevConsoleErrors(): void {
+  if (typeof window === "undefined" || originalConsoleError) return;
+  const original: ConsoleErrorMethod = window.console.error;
+  originalConsoleError = original;
+  window.console.error = function error(...args: unknown[]): void {
+    const maybeError = getConsoleErrorValue(args);
+    if (isValidNavigationSignalError(maybeError)) return;
+    if (pendingViteErrorLog !== null && args.length === 1 && args[0] === pendingViteErrorLog) {
+      pendingViteErrorLog = null;
+    } else {
+      reportConsoleError(maybeError, args);
+    }
+    original.apply(window.console, args);
+  };
+}
+
+// Ported from Next.js's Pages Router overlay setup
+// (next-devtools/userspace/pages/pages-dev-overlay-setup.tsx,
+// nextJsHandleConsoleError and handleError): a console.error whose second
+// argument is an Error with a string stack shows that Error as a runtime
+// error, except a ModuleBuildError or ModuleNotFoundError. Anything else,
+// such as a hydration warning logged as strings, only reaches the console,
+// as in Next.js ("TODO: Surfaces non-errors logged via console.error").
+export function interceptPagesDevConsoleErrors(): void {
+  if (typeof window === "undefined" || originalConsoleError) return;
+  const original: ConsoleErrorMethod = window.console.error;
+  originalConsoleError = original;
+  window.console.error = function error(...args: unknown[]): void {
+    const maybeError = args[1];
+    if (
+      maybeError instanceof Error &&
+      typeof maybeError.stack === "string" &&
+      maybeError.name !== "ModuleBuildError" &&
+      maybeError.name !== "ModuleNotFoundError"
+    ) {
+      reportPagesConsoleError(maybeError);
+    }
+    original.apply(window.console, args);
+  };
+}
+
+function reportPagesConsoleError(error: Error): void {
+  if (pendingConsoleErrors.has(error)) return;
+  // React's owner is only set while console.error runs: read it now, for the
+  // key that ties repeated reports of one issue together.
+  captureErrorOwnerStack(error);
+  // An Error the overlay shows already stays that one entry.
+  if (shownEntry(error)) {
+    consoleReportedErrors.add(error);
+    return;
+  }
+  // Report from a microtask: the log may come from a render, and the overlay
+  // must not update its store synchronously then. Until then, a throw of the
+  // same Error is dropped, and while its entry is shown, so is a later throw
+  // or a React catch of it. Each queued report inserts in its own microtask,
+  // so reports keep the order they were logged in, and the runtime reports
+  // queued behind them wait (afterQueuedConsoleReports).
+  pendingConsoleErrors.add(error);
+  pendingConsoleReports++;
+  queueMicrotask(() => {
+    pendingConsoleReports--;
+    pendingConsoleErrors.delete(error);
+    if (shownEntry(error)) {
+      consoleReportedErrors.add(error);
+      return;
+    }
+    // A console report: it joins console deduplication, and isn't remembered
+    // past its entry, so after Fast Refresh clears it a throw shows again.
+    reportDevError(error, { source: "pages-console-error" });
+  });
+}
+
+function reportConsoleError(maybeError: unknown, args: readonly unknown[]): void {
+  // As in Next.js's handleConsoleError, only a logged error (isError) is the
+  // reported value; anything else is shown as a new Error of the formatted
+  // message, and its value isn't tracked. A logged error the overlay shows
+  // already, from any channel, stays one entry.
+  const loggedError = isError(maybeError) ? maybeError : null;
+  // React's owner is only set while console.error runs, so read it now. A
+  // logged error keeps the owner stack it got first, as in Next.js.
+  const ownerStack = captureErrorOwnerStack(loggedError);
+  if (loggedError && shownEntry(loggedError)) {
+    // The log ties the error to the entry it shows already, so throwing it
+    // again stays that one entry.
+    consoleReportedErrors.add(loggedError);
+    return;
+  }
+
+  // A log React replays from the server names its environment ("Server").
+  const { environmentName } = parseConsoleArgs(args);
+  // As in Next.js's handleConsoleError: a logged error is shown as itself,
+  // anything else as the formatted console message.
+  let error: Error;
+  let ownStack: string | undefined;
+  // The `'' + error` Next.js's mergeErrorEvent compares: a logged error's own
+  // string, else the message with the "[ Server ] " prefix still on it, so the
+  // same text from two environments stays apart.
+  let errorString: string;
+  if (maybeError instanceof Error) {
+    error = maybeError;
+    // An Error's stack is writable: one that isn't a string counts as none,
+    // so the log still reaches the console.
+    ownStack = typeof maybeError.stack === "string" ? maybeError.stack : undefined;
+    errorString = errorToString(maybeError);
+  } else if (isError(maybeError)) {
+    error = new Error(String(maybeError.message));
+    error.name = String(maybeError.name);
+    ownStack = typeof maybeError.stack === "string" ? maybeError.stack : undefined;
+    errorString = errorToString(maybeError);
+  } else {
+    const message = formatConsoleArgs(args);
+    error = new Error(stripEnvironmentPrefix(message, environmentName));
+    ownStack = error.stack;
+    errorString = String(new Error(message));
+  }
+  const stack = createConsoleErrorStack(
+    { name: String(error.name), message: String(error.message), stack: ownStack },
+    ownerStack,
+  );
+  const dedupeKey = createConsoleErrorDedupeKey(errorString, ownStack, ownerStack);
+  // Like Next.js's handleConsoleError, report from a microtask: React may be
+  // rendering, and the overlay must not update its store synchronously then.
+  // Until then, a report of the logged error from another channel is dropped.
+  if (loggedError) pendingConsoleErrors.add(loggedError);
+  pendingConsoleReports++;
+  queueMicrotask(() => {
+    pendingConsoleReports--;
+    if (loggedError) {
+      pendingConsoleErrors.delete(loggedError);
+      // An earlier queued log, or a runtime report queued before this one,
+      // may have shown it since: the log ties it to that entry, as above.
+      if (shownEntry(loggedError)) {
+        consoleReportedErrors.add(loggedError);
+        return;
+      }
+    }
+    reportDevError(error, {
+      source: "console-error",
+      stack,
+      expand: false,
+      environmentName: environmentName ?? undefined,
+      dedupeKey,
+      identity: loggedError,
+    });
   });
 }
 
@@ -197,20 +428,24 @@ export function reportInitialDevServerErrors(): void {
 
   window.__VINEXT_INITIAL_DEV_ERRORS__ = [];
 
-  for (const payload of selectUnreportedInitialDevServerErrors(
-    errors,
-    getOverlaySnapshot().errors,
-    rootErrorBoundaryCaught,
-  )) {
-    const error = new Error(payload.message);
-    if (payload.name) {
-      error.name = payload.name;
+  // React's reports of the browser's render wait behind queued console
+  // reports, so compare with the entries once they are in.
+  afterQueuedConsoleReports(() => {
+    for (const payload of selectUnreportedInitialDevServerErrors(
+      errors,
+      getOverlaySnapshot().errors,
+      rootErrorBoundaryCaught,
+    )) {
+      const error = new Error(payload.message);
+      if (payload.name) {
+        error.name = payload.name;
+      }
+      if (payload.stack) {
+        error.stack = payload.stack;
+      }
+      reportDevError(error, { source: "server" });
     }
-    if (payload.stack) {
-      error.stack = payload.stack;
-    }
-    reportDevError(error, { source: "server" });
-  }
+  });
 }
 
 type ViteHmrHotContext = {
@@ -263,6 +498,14 @@ function isViteHmrHotContext(value: unknown): value is ViteHmrHotContext {
 
 function reportViteHmrError(payload: ViteHmrErrorPayload): void {
   const normalized = normalizeViteHmrError(payload);
+  // Vite's client logs the error right after its vite:error listeners run,
+  // when its own overlay is off:
+  // console.error(`[vite] Internal Server Error\n${err.message}\n${err.stack}`).
+  const err = payload?.err;
+  pendingViteErrorLog =
+    err && typeof err === "object"
+      ? `[vite] Internal Server Error\n${String(err.message)}\n${String(err.stack)}`
+      : null;
   // Vite build errors describe the current failed HMR update, so they replace
   // the whole overlay snapshot instead of stacking with older runtime or Vite
   // errors from previous edits.
@@ -286,11 +529,25 @@ export function normalizeViteHmrError(payload: ViteHmrErrorPayload): NormalizedV
 
 function reportDevError(
   error: unknown,
-  options: { source: Source; componentStack?: string },
+  options: {
+    source: Source;
+    componentStack?: string;
+    // The stack to show instead of the error's own.
+    stack?: string;
+    // False to leave a minimized or closed overlay minimized.
+    expand?: boolean;
+    environmentName?: string;
+    dedupeKey?: string;
+    // The object to tie to the new entry, when not the error itself (null for
+    // none).
+    identity?: object | null;
+  },
 ): void {
   if (typeof window === "undefined") return;
 
-  rememberReported(error);
+  // A console error stays reportable by the other channels once its entry
+  // is gone; they check the entry instead (isShownAsConsoleError).
+  if (!isConsoleErrorSource(options.source)) rememberReported(error);
 
   const message =
     error instanceof Error
@@ -298,19 +555,61 @@ function reportDevError(
       : typeof error === "string"
         ? error
         : safeStringify(error);
-  const stack = error instanceof Error ? error.stack : undefined;
+  // An explicit stack wins even when undefined: an error-like value logged
+  // without a stack keeps none, not the stack of the Error built for it.
+  const stack =
+    "stack" in options ? options.stack : error instanceof Error ? error.stack : undefined;
+  // A thrown, rejected or caught error is the same issue as a Console Error
+  // with the same key, as in Next.js's pushErrorFilterDuplicates.
+  const dedupeKey =
+    options.dedupeKey ??
+    (options.source !== "vite" && options.source !== "server" && isError(error)
+      ? createConsoleErrorDedupeKey(
+          errorToString(error),
+          typeof error.stack === "string" ? error.stack : undefined,
+          captureErrorOwnerStack(error),
+        )
+      : undefined);
 
+  if (isConsoleErrorSource(options.source) || options.source === "vite") {
+    insertDevError(error, options, message, stack, dedupeKey);
+  } else {
+    // A runtime report keeps its place behind queued console reports.
+    afterQueuedConsoleReports(() => insertDevError(error, options, message, stack, dedupeKey));
+  }
+}
+
+function insertDevError(
+  error: unknown,
+  options: Parameters<typeof reportDevError>[1],
+  message: string,
+  stack: string | undefined,
+  dedupeKey: string | undefined,
+): void {
   ensureMounted();
-  const id = reportToOverlay({
-    source: options.source,
-    name: error instanceof Error ? error.name : undefined,
-    message,
-    stack,
-    ignoredStackFrames: undefined,
-    projectRoot: undefined,
-    codeFrame: undefined,
-    componentStack: options.componentStack,
-  });
+  const { id, inserted } = reportToOverlay(
+    {
+      source: options.source,
+      name: error instanceof Error ? error.name : undefined,
+      message,
+      stack,
+      ignoredStackFrames: undefined,
+      projectRoot: undefined,
+      codeFrame: undefined,
+      componentStack: options.componentStack,
+      ...(options.environmentName ? { environmentName: options.environmentName } : {}),
+      ...(dedupeKey !== undefined ? { dedupeKey } : {}),
+    },
+    { expand: options.expand },
+  );
+  // A duplicate's object is tied to the entry it matched, so a later throw of
+  // it stays that one entry too.
+  const identity = options.identity === undefined ? error : options.identity;
+  if (identity && typeof identity === "object") {
+    entryIdByError.set(identity, id);
+    if (isConsoleErrorSource(options.source)) consoleReportedErrors.add(identity);
+  }
+  if (!inserted) return;
 
   void resolveBrowserStackTrace(stack).then((mappedStackTrace) => {
     if (
@@ -340,10 +639,11 @@ export function devOnCaughtError(
 ): void {
   if (isNavigationSignalError(error)) return;
 
-  console.error(error);
+  logToConsole(error);
   if (errorInfo?.componentStack) {
-    console.error("The above error occurred in a React component:\n" + errorInfo.componentStack);
+    logToConsole("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
+  if (isShownAsConsoleError(error)) return;
   reportDevError(error, { source: "caught", componentStack: errorInfo?.componentStack });
 }
 
@@ -358,10 +658,11 @@ export function devOnUncaughtError(
 ): void {
   if (isNavigationSignalError(error)) return;
 
-  console.error(error);
+  logToConsole(error);
   if (errorInfo?.componentStack) {
-    console.error("The above error occurred in a React component:\n" + errorInfo.componentStack);
+    logToConsole("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
+  if (isShownAsConsoleError(error)) return;
   reportDevError(error, { source: "uncaught", componentStack: errorInfo?.componentStack });
 }
 
@@ -457,6 +758,8 @@ const SOURCE_LABEL: Record<Source, string> = {
   caught: "Runtime Error",
   "window-error": "Unhandled Script Error",
   unhandledrejection: "Unhandled Promise Rejection",
+  "console-error": "Console Error",
+  "pages-console-error": "Runtime Error",
 };
 
 function DevErrorOverlayApp(): React.ReactNode {
@@ -465,6 +768,10 @@ function DevErrorOverlayApp(): React.ReactNode {
     getOverlaySnapshot,
     getOverlaySnapshot,
   );
+  // A style-src nonce CSP blocks a <style> without the document's nonce, and
+  // a console error (such as React's warning that the CSP blocks eval) can
+  // mount the overlay on such a page.
+  const [styleNonce] = useState(documentStyleNonce);
   if (state.errors.length === 0) return null;
   const current = state.errors[state.index] ?? state.errors[0]!;
 
@@ -472,7 +779,7 @@ function DevErrorOverlayApp(): React.ReactNode {
   // toggling between minimized and expanded states.
   return (
     <>
-      <style>{overlayStylesheet}</style>
+      <style nonce={styleNonce || undefined}>{overlayStylesheet}</style>
       {state.minimized ? (
         <DevErrorIndicator
           count={state.errors.length}
@@ -606,6 +913,12 @@ function DevErrorOverlay({
             <span data-testid="vinext-dev-error-title" style={badgeStyle}>
               {SOURCE_LABEL[error.source]}
             </span>
+            {error.environmentName ? (
+              // Next.js's EnvironmentNameLabel: where a replayed log came from.
+              <span data-testid="vinext-dev-error-environment" style={environmentLabelStyle}>
+                {error.environmentName}
+              </span>
+            ) : null}
             {total > 1 ? (
               <div data-testid="vinext-dev-error-pagination" style={paginationStyle}>
                 <button
@@ -1090,6 +1403,7 @@ export function formatErrorInfoForClipboard(
 ): string {
   const sections = [
     `## Error Type\n\n${SOURCE_LABEL[error.source]}`,
+    // Unprefixed, as Next.js's generate-error-info strips "[ <environment> ] ".
     `## Error Message\n\n${error.message}`,
   ];
   const stackFrames = getClipboardStackFrames(frames);
@@ -1647,6 +1961,18 @@ const headerActionsStyle: React.CSSProperties = {
   alignItems: "center",
   gap: 8,
   flex: "0 0 auto",
+};
+
+const environmentLabelStyle: React.CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  color: "var(--vinext-overlay-muted)",
+  border: "1px solid var(--vinext-overlay-border)",
+  padding: "3px 8px",
+  borderRadius: 6,
+  fontSize: 11,
+  fontWeight: 600,
+  whiteSpace: "nowrap",
 };
 
 const badgeStyle: React.CSSProperties = {

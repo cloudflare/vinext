@@ -2113,6 +2113,7 @@ export default function About({ source }) { return <h1>{source}</h1>; }
       response.text(),
     );
     expect(hydrationProxy).toContain("dev-error-overlay");
+    expect(hydrationProxy).toContain("overlay.interceptPagesDevConsoleErrors()");
     expect(hydrationProxy).toContain("overlay.installDevErrorOverlay()");
     expect(hydrationProxy).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
     expect(hydrationProxy).toContain("overlay.reportInitialDevServerErrors()");
