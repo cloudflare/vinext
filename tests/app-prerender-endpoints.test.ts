@@ -727,6 +727,9 @@ describe("App prerender endpoint helpers", () => {
     await expect(withoutProps?.json()).resolves.toEqual({
       error:
         "Error: getStaticPaths was added without a getStaticProps in /[slug]. Without getStaticProps, getStaticPaths does nothing",
+      stack: expect.stringContaining(
+        "Error: getStaticPaths was added without a getStaticProps in /[slug].",
+      ),
     });
     expect(getStaticPaths).not.toHaveBeenCalled();
 
@@ -735,6 +738,9 @@ describe("App prerender endpoint helpers", () => {
     await expect(withoutPaths?.json()).resolves.toEqual({
       error:
         "Error: getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.\nRead more: https://nextjs.org/docs/messages/invalid-getstaticpaths-value",
+      stack: expect.stringContaining(
+        "Error: getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.",
+      ),
     });
   });
 
