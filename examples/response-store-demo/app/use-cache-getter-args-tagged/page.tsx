@@ -10,14 +10,25 @@ const input = {
   },
 };
 
-async function getValue(value: { id: string }): Promise<string> {
+// The value carries when it was produced, and the page when it was rendered, so a
+// test can tell a fresh cached value from one served stale while it regenerates.
+async function getValue(value: { id: string }): Promise<{ value: string; producedAt: number }> {
   "use cache: remote";
   cacheLife({ revalidate: 60, expire: 120 });
   cacheTag("getter-args-tagged");
-  return `${value.id}:${crypto.randomUUID()}`;
+  return { value: `${value.id}:${crypto.randomUUID()}`, producedAt: Date.now() };
 }
 
 export default async function UseCacheGetterArgsTaggedPage() {
   await connection();
-  return <output data-testid="getter-args-tagged">{await getValue(input)}</output>;
+  const { value, producedAt } = await getValue(input);
+  return (
+    <output
+      data-testid="getter-args-tagged"
+      data-produced-at={producedAt}
+      data-rendered-at={Date.now()}
+    >
+      {value}
+    </output>
+  );
 }
