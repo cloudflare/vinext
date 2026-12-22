@@ -319,10 +319,23 @@ describe("addModuleExportsObjectKeys", () => {
     [`Object.assign(module, { exports: new Proxy({}, {}) });`],
     [`const m = module; m.exports = new Proxy({}, {});`],
     [`eval("module.exports = new Proxy({}, {})");`],
+    [
+      `Object.defineProperty(module?.exports, "foo", { get() { throw new Error("getter ran"); } });`,
+    ],
   ])(
     "leaves every key alone when module.exports may end up something else: %s",
     async (replacement) => {
       const source = [`module.exports = { foo: 1, bar: 2 };`, replacement].join("\n");
+      const { added } = await transformAndAdd(source);
+
+      expect(added).toBeUndefined();
+    },
+  );
+
+  it.each([[`import "./dep.js";`], [`const url = import.meta.url;`], [`await Promise.resolve();`]])(
+    "leaves every key alone in a module with ESM syntax: %s",
+    async (esm) => {
+      const source = [esm, `module.exports = { foo: 1 };`].join("\n");
       const { added } = await transformAndAdd(source);
 
       expect(added).toBeUndefined();

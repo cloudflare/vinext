@@ -2,6 +2,7 @@ import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
 import {
   forEachAstChild,
+  parseModuleRecord,
   parseProgram,
   scriptParserLanguage,
   staticStringValue,
@@ -261,7 +262,13 @@ function moduleExportsIsOnlyLiterals(
     ) {
       return;
     }
-    if (parent === undefined || !isStaticMember(parent, "module", "exports")) {
+    // `module?.exports` is wrapped in a chain, out of sight of the checks that
+    // read `module.exports` itself.
+    if (
+      parent === undefined ||
+      !isStaticMember(parent, "module", "exports") ||
+      (parent.type === "MemberExpression" && parent.optional)
+    ) {
       safe = false;
       return;
     }
@@ -398,6 +405,12 @@ export function addModuleExportsObjectKeys(
     (name) => name !== "then" && !exported.has(name) && IDENTIFIER_NAME_RE.test(name),
   );
   if (names.length === 0) return undefined;
+  // A module with ESM syntax (an `import`, `import.meta` or top-level `await`,
+  // even with no export for stripEsmCommonJsExportFacade to find) is ESM, so
+  // `module.exports` doesn't become its exports.
+  if (parseModuleRecord(source, scriptParserLanguage(id) ?? "js")?.hasModuleSyntax !== false) {
+    return undefined;
+  }
 
   // Extended until no identifier in the source, however it is spelled, can
   // shadow it.
