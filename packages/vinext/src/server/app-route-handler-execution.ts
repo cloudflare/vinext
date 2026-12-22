@@ -308,7 +308,12 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
     // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
     if (options.dynamicConfig === "error" && isBuildPrerender()) {
       context.markDynamicError = (expression) =>
-        new Error(getAppRouteStaticGenerationErrorMessage(options.routePattern, expression));
+        new Error(
+          getAppRouteStaticGenerationErrorMessage(
+            options.routePattern,
+            typeof expression === "function" ? expression(options.routePattern) : expression,
+          ),
+        );
     }
     setHeadersContext(context);
     options.setHeadersAccessPhase?.("route-handler");

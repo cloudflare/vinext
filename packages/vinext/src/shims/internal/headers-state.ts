@@ -208,7 +208,7 @@ export function throwIfStaticGenerationAccessError(): void {
  * Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
  * (markCurrentScopeAsDynamic)
  */
-export function throwIfMarkDynamicError(expression: string): void {
+export function throwIfMarkDynamicError(expression: string | ((route: string) => string)): void {
   const markDynamicError = getHeadersShimState().headersContext?.markDynamicError;
   if (markDynamicError && !isInsideAnyCacheScope()) {
     throw markDynamicError(expression);

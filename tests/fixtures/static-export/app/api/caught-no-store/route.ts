@@ -1,9 +1,10 @@
 import { unstable_noStore } from "next/cache";
+import { cookies, headers } from "next/headers";
 import { connection } from "next/server";
 
 // Under Next.js's `dynamic = "error"` for exported handlers, unstable_noStore(),
-// a no-store fetch and connection() throw where they are called, so a handler
-// can catch them and still be written.
+// a no-store fetch, connection(), headers() and cookies() throw where they are
+// called, so a handler can catch them, even synchronously, and still be written.
 export const revalidate = false;
 
 function messageOf(error: unknown): string {
@@ -25,6 +26,16 @@ export async function GET() {
   }
   try {
     await connection();
+  } catch (error) {
+    caught.push(messageOf(error));
+  }
+  try {
+    void headers();
+  } catch (error) {
+    caught.push(messageOf(error));
+  }
+  try {
+    void cookies();
   } catch (error) {
     caught.push(messageOf(error));
   }

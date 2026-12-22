@@ -78,9 +78,10 @@ export type HeadersContext = {
    * The error an API that only marks the scope dynamic (unstable_noStore(),
    * a no-store fetch) throws at its call site, like Next.js's
    * markCurrentScopeAsDynamic() under `dynamic = "error"`. Set for a Route
-   * Handler a static export's build runs.
+   * Handler a static export's build runs. An expression that names the route,
+   * as a fetch's does, is given as a function of the route.
    */
-  markDynamicError?: (expression: string) => Error;
+  markDynamicError?: (expression: string | ((route: string) => string)) => Error;
   draftModeEnabled?: boolean;
   forceStatic?: boolean;
   mutableCookies?: RequestCookies;
@@ -1038,6 +1039,12 @@ export function headers(): Promise<Headers> & Headers {
   }
 
   const state = _getState();
+  // Under a static export's `dynamic = "error"`, Next.js throws here, before
+  // it returns a promise, so an unawaited call fails too.
+  // Ported from Next.js: packages/next/src/server/request/headers.ts
+  if (state.headersContext?.markDynamicError) {
+    throw state.headersContext.markDynamicError("`headers()`");
+  }
   // A "use cache: private" scope reads the headers taken when its invocation
   // began, like the cookies below.
   const privateScope = getPrivateUseCacheScope();
@@ -1081,13 +1088,18 @@ export function headers(): Promise<Headers> & Headers {
  */
 function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   markRenderRequestApiUsage("cookies");
+  const state = _getState();
+  // As for headers() above, but, as in Next.js, before the cache scope check.
+  // Ported from Next.js: packages/next/src/server/request/cookies.ts
+  if (state.headersContext?.markDynamicError) {
+    throw state.headersContext.markDynamicError("`cookies()`");
+  }
   try {
     throwIfInsideCacheScope("cookies()");
   } catch (error) {
     return _decorateRejectedRequestApiPromise<RequestCookies>(error);
   }
 
-  const state = _getState();
   const privateScope = getPrivateUseCacheScope();
   const headersContext = state.headersContext;
   if (!headersContext && !privateScope?.requestCookies) {

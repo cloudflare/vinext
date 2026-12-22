@@ -121,15 +121,21 @@ describe("static export: Route Handlers", () => {
   // site under `dynamic = "error"`, so the handler catches it and is written.
   it("writes a handler that catches unstable_noStore(), a no-store fetch and connection()", async () => {
     const lines = (await read("api/caught-no-store")).split("\n");
-    expect(lines).toHaveLength(3);
+    expect(lines).toHaveLength(5);
     expect(lines[0]).toContain(
       'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `unstable_noStore()`.',
     );
     expect(lines[1]).toContain(
-      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `cache: no-store fetch http://127.0.0.1:9/caught-no-store`.',
+      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `revalidate: 0 fetch http://127.0.0.1:9/caught-no-store /api/caught-no-store`.',
     );
     expect(lines[2]).toContain(
       'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `connection()`.',
+    );
+    expect(lines[3]).toContain(
+      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `headers()`.',
+    );
+    expect(lines[4]).toContain(
+      'Route /api/caught-no-store with `dynamic = "error"` couldn\'t be rendered statically because it used `cookies()`.',
     );
   });
 
@@ -180,17 +186,21 @@ describe("static export: Route Handlers", () => {
   });
 
   // Next.js's `userland["GET"]` check sees no GET in `export const GET =
-  // undefined`, `export let GET = undefined` or an alias of an undefined local.
-  it.each(["undefined-get", "let-undefined-get", "aliased-undefined-get"])(
-    "leaves out a handler whose GET is undefined without failing the export: %s",
-    async (name) => {
-      await expect(fs.access(path.join(root, `dist/client/api/${name}`))).rejects.toThrow();
-      expect(result?.routes.find((entry) => entry.route === `/api/${name}`)).toMatchObject({
-        status: "skipped",
-        reason: "api",
-      });
-    },
-  );
+  // undefined`, `export let GET = undefined`, an alias of an undefined local,
+  // `void 0`, or an undefined destructured GET.
+  it.each([
+    "undefined-get",
+    "let-undefined-get",
+    "aliased-undefined-get",
+    "void-get",
+    "destructured-get",
+  ])("leaves out a handler whose GET is undefined without failing the export: %s", async (name) => {
+    await expect(fs.access(path.join(root, `dist/client/api/${name}`))).rejects.toThrow();
+    expect(result?.routes.find((entry) => entry.route === `/api/${name}`)).toMatchObject({
+      status: "skipped",
+      reason: "api",
+    });
+  });
 
   // `export { mode as dynamic }` may be "force-static", so the export doesn't
   // fail for it as for a handler with no static config.
@@ -284,6 +294,11 @@ describe("static export: a Route Handler that throws", () => {
       "/api/draft-mode",
       // unstable_noStore(), which `dynamic = "error"` rejects too.
       "/api/no-store",
+      // headers() and cookies() not awaited, and connection() with its
+      // rejection dropped: Next.js throws at the call site.
+      "/api/unawaited-headers",
+      "/api/unawaited-cookies",
+      "/api/connection-catch",
     ]) {
       expect((error as Error).message).toContain(route);
       await expect(fs.access(path.join(root, "dist/client", route))).rejects.toThrow();
