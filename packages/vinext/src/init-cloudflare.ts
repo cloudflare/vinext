@@ -2184,28 +2184,58 @@ function endsWithCommaIgnoringWhitespaceAndComments(code: string): boolean {
   return lastToken === ",";
 }
 
-function cloudflarePluginExpression(isAppRouter: boolean, binding: string): string {
-  return isAppRouter
+/**
+ * The Vite environment name the Cloudflare entry Worker needs. vinext gives a
+ * multi-stage adapter's entry exports to the `rsc` (App Router) or `ssr`
+ * (Pages Router) Worker alone, so a Pages Router app with the Response Store
+ * auxiliary Worker names its own Worker `ssr`.
+ */
+function requiredCloudflareViteEnvironment(
+  isAppRouter: boolean,
+  cache: CloudflareInitOptions | undefined,
+): "rsc" | "ssr" | undefined {
+  if (isAppRouter) return "rsc";
+  return cache?.cdnCache === "response-store" &&
+    (cache.responseStoreMode ?? "service-binding") === "service-binding"
+    ? "ssr"
+    : undefined;
+}
+
+function cloudflarePluginExpression(
+  environment: "rsc" | "ssr" | undefined,
+  binding: string,
+): string {
+  return environment === "rsc"
     ? `${binding}({\n  viteEnvironment: {\n    name: "rsc",\n    childEnvironments: ["ssr"],\n  },\n})`
-    : `${binding}()`;
+    : environment === "ssr"
+      ? `${binding}({ viteEnvironment: { name: "ssr" } })`
+      : `${binding}()`;
 }
 
 /**
- * An existing bare `cloudflare()` call is left as-is by `ensurePlugins`, which
+ * An existing `cloudflare()` call is left as-is by `ensurePlugins`, which
  * only adds plugins that are absent. For the App Router that silently drops
- * `viteEnvironment`, so the RSC environment never runs in workerd.
+ * `viteEnvironment`, so the RSC environment never runs in workerd. For a
+ * Pages Router app with the Response Store auxiliary Worker, vinext couldn't
+ * tell its Worker from the auxiliary one.
  */
 function ensureCloudflareViteEnvironment(
   output: MagicString,
   config: AstObject,
   binding: string,
-  isAppRouter: boolean,
+  environment: "rsc" | "ssr" | undefined,
   code: string,
 ): void {
-  if (!isAppRouter) return;
+  if (!environment) return;
   const call = findPluginCall(config, binding);
   if (!call) return;
-  const viteEnvironment = `viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }`;
+  const isAppRouter = environment === "rsc";
+  const viteEnvironment = isAppRouter
+    ? `viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }`
+    : `viteEnvironment: { name: "ssr" }`;
+  const requirement = isAppRouter
+    ? 'name: "rsc" and include "ssr" in childEnvironments'
+    : 'name: "ssr" so the Response Store auxiliary Worker keeps its own entry';
   const firstArgument = call.arguments[0];
   if (!firstArgument) {
     output.appendLeft(call.end - 1, `{ ${viteEnvironment} }`);
@@ -2213,7 +2243,7 @@ function ensureCloudflareViteEnvironment(
   }
   if (firstArgument.type === "SpreadElement" || firstArgument.type !== "ObjectExpression") {
     throw new Error(
-      "The cloudflare() plugin options must be a static object for vinext init to configure the App Router Vite environment.",
+      `The cloudflare() plugin options must be a static object for vinext init to configure the ${isAppRouter ? "App Router" : "Pages Router"} Vite environment.`,
     );
   }
   const argumentObject = firstArgument as AstObject;
@@ -2235,7 +2265,7 @@ function ensureCloudflareViteEnvironment(
     }
     if (existingViteEnvironment.value.type !== "ObjectExpression") {
       throw new Error(
-        'The cloudflare() viteEnvironment option must be a static object with name: "rsc" and childEnvironments containing "ssr".',
+        `The cloudflare() viteEnvironment option must statically set ${requirement}.`,
       );
     }
     const environmentObject = existingViteEnvironment.value as AstObject;
@@ -2252,16 +2282,17 @@ function ensureCloudflareViteEnvironment(
     const hasAmbiguousProperties =
       environmentObject.properties.some((property) => property.type === "SpreadElement") ||
       nameProperties.length !== 1 ||
-      childEnvironmentProperties.length !== 1;
-    const hasRequiredName = name?.value.type === "Literal" && name.value.value === "rsc";
+      (isAppRouter && childEnvironmentProperties.length !== 1);
+    const hasRequiredName = name?.value.type === "Literal" && name.value.value === environment;
     const hasRequiredChild =
-      childEnvironments?.value.type === "ArrayExpression" &&
-      childEnvironments.value.elements.some(
-        (element) => element?.type === "Literal" && element.value === "ssr",
-      );
+      !isAppRouter ||
+      (childEnvironments?.value.type === "ArrayExpression" &&
+        childEnvironments.value.elements.some(
+          (element) => element?.type === "Literal" && element.value === "ssr",
+        ));
     if (hasAmbiguousProperties || !hasRequiredName || !hasRequiredChild) {
       throw new Error(
-        'The cloudflare() viteEnvironment option must statically set name: "rsc" and include "ssr" in childEnvironments.',
+        `The cloudflare() viteEnvironment option must statically set ${requirement}.`,
       );
     }
     return;
@@ -3094,6 +3125,10 @@ export function updateViteConfigForCloudflare(
       imageOptimizerExpression = `${imageBinding}(${bindingOption})`;
     }
   }
+  const cloudflareEnvironment = requiredCloudflareViteEnvironment(
+    options.isAppRouter,
+    options.cache,
+  );
   const existingCloudflareBinding = commonJs
     ? findRequiredBinding(program, "@cloudflare/vite-plugin", "cloudflare")
     : findImportedBinding(program, "@cloudflare/vite-plugin", "cloudflare");
@@ -3124,13 +3159,13 @@ export function updateViteConfigForCloudflare(
         binding: vinextBinding,
       },
       {
-        expression: cloudflarePluginExpression(options.isAppRouter, cloudflareBinding),
+        expression: cloudflarePluginExpression(cloudflareEnvironment, cloudflareBinding),
         binding: cloudflareBinding,
       },
     ],
     code,
   );
-  ensureCloudflareViteEnvironment(output, config, cloudflareBinding, options.isAppRouter, code);
+  ensureCloudflareViteEnvironment(output, config, cloudflareBinding, cloudflareEnvironment, code);
   if (existingVinextCall) {
     if (
       existingVinextCall.arguments.length === 0 &&

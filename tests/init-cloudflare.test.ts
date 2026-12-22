@@ -913,6 +913,62 @@ export default defineConfig({
     expect(output).not.toContain("viteEnvironment");
   });
 
+  describe("Pages Router with the Response Store auxiliary Worker", () => {
+    const options = {
+      isAppRouter: false,
+      cache: {
+        dataCache: "none",
+        cdnCache: "response-store",
+        imageOptimization: "none",
+        responseStoreMode: "service-binding",
+      },
+    } as const;
+
+    it("names the existing cloudflare() Worker environment ssr", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+import { responseStoreServiceBinding } from "./cloudflare.config";
+export default { plugins: [vinext(), cloudflare({ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] })] };
+`;
+
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+
+      expectValidConfig(output);
+      expect(output).toContain("auxiliaryWorkers: [{ config: responseStoreServiceBinding }]");
+      expect(output).toContain('viteEnvironment: { name: "ssr" }');
+      expect(updateViteConfigForCloudflare("vite.config.ts", output, options)).toBe(output);
+    });
+
+    it("rejects another static Worker environment name", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+import { responseStoreServiceBinding } from "./cloudflare.config";
+export default { plugins: [vinext(), cloudflare({
+  auxiliaryWorkers: [{ config: responseStoreServiceBinding }],
+  viteEnvironment: { name: "app" },
+})] };
+`;
+
+      expect(() => updateViteConfigForCloudflare("vite.config.ts", input, options)).toThrow(
+        'viteEnvironment option must statically set name: "ssr"',
+      );
+    });
+
+    it("leaves cloudflare() alone without the auxiliary Worker", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+export default { plugins: [vinext(), cloudflare()] };
+`;
+
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, {
+        ...options,
+        cache: { ...options.cache, responseStoreMode: "self-contained" },
+      });
+
+      expect(output).not.toContain("viteEnvironment");
+    });
+  });
+
   it("updates a CommonJS Pages Router config", () => {
     const input = `const { defineConfig } = require("vite");
 const vinext = require("vinext");

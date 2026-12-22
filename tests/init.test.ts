@@ -1766,7 +1766,7 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
     // vinext gives the CDN adapter's entry exports to the Pages Router Worker
     // named `ssr` alone, so the auxiliary Worker keeps its own entry.
     setupProject(tmpDir, { router: "pages" });
-    await runInit(tmpDir, {
+    const options = {
       install: false,
       cloudflare: {
         dataCache: "none",
@@ -1774,10 +1774,26 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
         responseStoreMode: "service-binding",
         imageOptimization: "none",
       },
-    });
-    expect(readFile(tmpDir, "vite.config.ts")).toContain(
+    } as const;
+    await runInit(tmpDir, options);
+    const generated = readFile(tmpDir, "vite.config.ts");
+    expect(generated).toContain(
       'cloudflare({ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], viteEnvironment: { name: "ssr" } })',
     );
+
+    // Rerunning init upgrades a config generated before the Worker was named.
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      generated.replace(', viteEnvironment: { name: "ssr" }', ""),
+    );
+    await runInit(tmpDir, options);
+    const upgraded = readFile(tmpDir, "vite.config.ts");
+    expect(upgraded).toMatch(
+      /cloudflare\(\{ auxiliaryWorkers: \[\{ config: responseStoreServiceBinding \}\],\s*viteEnvironment: \{ name: "ssr" \},?\s*\}\)/,
+    );
+    await runInit(tmpDir, options);
+    expect(readFile(tmpDir, "vite.config.ts")).toBe(upgraded);
   });
 
   it("rejects an existing Wrangler config before mutating a cf project", async () => {
