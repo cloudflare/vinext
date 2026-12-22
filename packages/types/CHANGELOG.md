@@ -1,5 +1,15 @@
 # @vinext/types
 
+## 1.1.0
+
+### Features
+
+- **Typegen:** generate typed links for the typedRoutes config option (#5365)
+
+### Bug Fixes
+
+- **Next Cache:** export navigation() and prefetch() (#5458)
+
 ## 1.0.2
 
 ### Bug Fixes
