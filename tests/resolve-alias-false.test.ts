@@ -41,7 +41,10 @@ import path from "node:path";
 import mdx from "@mdx-js/rollup";
 import { isRunnableDevEnvironment, type ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
-import { falseAliasFind } from "../packages/vinext/src/plugins/resolve-alias-false.js";
+import {
+  falseAliasEntry,
+  falseAliasFind,
+} from "../packages/vinext/src/plugins/resolve-alias-false.js";
 import { buildAppFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-resolve-alias-false");
@@ -126,6 +129,18 @@ async function getClientValues(
   expect(rendered).toBeDefined();
   return JSON.parse((rendered ?? "").replaceAll("&quot;", '"'));
 }
+
+describe("resolve-alias-false alias entry", () => {
+  it("rewrites a specifier to a target path containing replacement tokens", () => {
+    // Vite applies a RegExp find as `importee.replace(find, replacement)`, so
+    // the replacement's `$&`, `$\`` and `$'` would insert parts of the
+    // specifier. vinext's install path, and so the target, may contain them.
+    const target = "/tmp/$&/$`/$'/$1/node_modules/vinext/dist/plugins/empty-alias-module.css";
+    const { find, replacement } = falseAliasEntry("some-lib", target);
+    expect("some-lib".replace(find, replacement)).toBe(target);
+    expect("some-lib?raw".replace(find, replacement)).toBe(target);
+  });
+});
 
 describe("resolve-alias-false (dev)", () => {
   let server: ViteDevServer;
@@ -272,6 +287,14 @@ describe("resolve-alias-false (dev)", () => {
       ).toBe(false);
       // A remainder that isn't a data URI's keeps the request a `Request::Uri`.
       expect(falseAliasFind("optional-uri:lib").test("optional-uri:lib")).toBe(true);
+      // A request that starts with `?` is a URI too when it matches `URI_PATH`,
+      // which Turbopack checks before falling back to `Request::Unknown`. So a
+      // `?proto:,x` request is a data URI: a `data:,x` key matches it, and a
+      // literal `?proto:,x` key doesn't.
+      expect(falseAliasFind("data:,x").test("?proto:,x")).toBe(true);
+      expect(falseAliasFind("?proto:,x").test("?proto:,x")).toBe(false);
+      expect(falseAliasFind("?proto:lib").test("?proto:lib")).toBe(true);
+      expect(falseAliasFind("?raw").test("?raw")).toBe(true);
     });
 
     it("resolves named and default imports of a data URI of another protocol", async () => {

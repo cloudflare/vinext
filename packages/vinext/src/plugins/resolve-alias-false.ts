@@ -37,8 +37,8 @@ const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]|^\\\\/;
  * request, so such a key matches only exactly, query and hash included
  * (except that a data URI matches on `data:` whatever its protocol:
  * `uriKeyPattern`).
- * So is a request that starts with `?`, which has no module name
- * (`Request::Unknown`), and the empty request (`Request::Empty`, which the
+ * So is a request that starts with `?` and isn't a URI, which has no module
+ * name (`Request::Unknown`), and the empty request (`Request::Empty`, which the
  * empty key alone matches: `AliasMap::test_empty`,
  * turbopack-core/src/resolve/alias_map.rs). Otherwise it is the request up to its first `?` or `#`
  * (`split_off_query_fragment`), so the key matches with an optional query or
@@ -46,15 +46,15 @@ const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]|^\\\\/;
  * and a key with a `?` or `#` of its own (`some-lib?raw`) matches nothing.
  */
 function falseAliasKeyPattern(key: string): string {
-  if (key === "" || key.startsWith("#") || key.startsWith("//") || key.startsWith("?")) {
-    return escapeRegExp(key);
-  }
+  if (key === "" || key.startsWith("#") || key.startsWith("//")) return escapeRegExp(key);
   const isPath =
     key.startsWith("/") ||
     key.startsWith("./") ||
     key.startsWith("../") ||
     WINDOWS_PATH_RE.test(key);
   if (!isPath && URI_REQUEST_RE.test(key)) return uriKeyPattern(key);
+  // Turbopack tries `URI_PATH` first, so this is a `?` request that isn't a URI.
+  if (key.startsWith("?")) return escapeRegExp(key);
   if (/[?#]/.test(key)) return "(?!)";
   const suffix = "(?:[?#].*)?";
   return isPath
@@ -111,6 +111,18 @@ function falseAliasHintPattern(key: string): string {
  */
 export function falseAliasFind(key: string): RegExp {
   return new RegExp(`^${falseAliasKeyPattern(key)}$`, "s");
+}
+
+/**
+ * The `resolve.alias` entry of a `false` alias key. Vite applies a RegExp find
+ * as `importee.replace(find, replacement)`, so the replacement escapes `$`:
+ * the target is under vinext's install path, which may contain `$&`.
+ */
+export function falseAliasEntry(
+  key: string,
+  target: string = EMPTY_ALIAS_TARGET,
+): { find: RegExp; replacement: string } {
+  return { find: falseAliasFind(key), replacement: target.replaceAll("$", "$$$$") };
 }
 
 /** The empty ES module a script's import of `EMPTY_ALIAS_TARGET` loads. */

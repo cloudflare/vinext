@@ -292,7 +292,7 @@ import {
   createResolveAliasFalsePlugin,
   createResolveAliasFalseWorkerPlugins,
   EMPTY_ALIAS_TARGET,
-  falseAliasFind,
+  falseAliasEntry,
 } from "./plugins/resolve-alias-false.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
@@ -1816,7 +1816,7 @@ function buildResolveAliasEntries(
     // earlier `pkg` string alias doesn't take a `pkg/sub` set to `false`.
     ...entries
       .filter(([, replacement]) => replacement === EMPTY_ALIAS_TARGET)
-      .map(([find, replacement]) => ({ find: falseAliasFind(find), replacement })),
+      .map(([find]) => falseAliasEntry(find)),
     ...exactEntries,
     ...entries
       .filter(([, replacement]) => replacement !== EMPTY_ALIAS_TARGET)
