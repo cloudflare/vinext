@@ -1259,6 +1259,9 @@ export function createSSRHandler(
         if (!PageComponent) {
           console.error(`[vinext] Page ${route.filePath} has no default export`);
           res.statusCode = 500;
+          // Next.js's render.tsx throws for a page without a component, and
+          // the error document goes out with the development policy.
+          res.setHeader("Cache-Control", devPagesErrorCacheControl(req));
           res.end("Page has no default export");
           return;
         }

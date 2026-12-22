@@ -212,6 +212,24 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
     },
     TIMEOUT,
   );
+
+  // render.tsx throws for a page without a component, and the error document
+  // goes out with the development `no-store`, over a next.config policy.
+  for (const [kind, route] of [
+    ["document", "/no-default-export"],
+    ["_next/data response", "/_next/data/test-build-id/no-default-export.json"],
+  ]) {
+    it(
+      `sends no-store for the ${kind} of a page without a default export`,
+      async () => {
+        const res = await fetch(`${baseUrl}${route}`, { headers: { "x-nextjs-data": "1" } });
+        await res.text();
+        expect(res.status).toBe(500);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+      },
+      TIMEOUT,
+    );
+  }
 });
 
 // pages/404.tsx has getStaticProps.
