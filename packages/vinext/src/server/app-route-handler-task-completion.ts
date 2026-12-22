@@ -19,6 +19,8 @@ import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { isFullyBufferedBody } from "./fully-buffered-response.js";
 
 type TaskDeadline = {
+  /** Resolves when the deadline passes; never once `settle()` stopped it. */
+  passed: Promise<void>;
   /** Whether the work settled before the deadline. Stops the deadline. */
   settle(): boolean;
 };
@@ -28,14 +30,20 @@ type TaskDeadline = {
  * sequential task scheduler queues it before it runs the handler.
  */
 export function startAppRouteHandlerTaskDeadline(): TaskDeadline {
-  let passed = false;
+  let hasPassed = false;
+  let resolvePassed!: () => void;
+  const passed = new Promise<void>((resolve) => {
+    resolvePassed = resolve;
+  });
   const timer = setTimeout(() => {
-    passed = true;
+    hasPassed = true;
+    resolvePassed();
   }, 0);
   return {
+    passed,
     settle() {
       clearTimeout(timer);
-      return !passed;
+      return !hasPassed;
     },
   };
 }

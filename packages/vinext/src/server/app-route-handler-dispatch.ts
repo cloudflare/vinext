@@ -595,6 +595,9 @@ async function dispatchAppRouteHandlerImpl(
       request: options.request,
       requestSignal: getRequestContext().requestSignal ?? undefined,
       requiresTaskCompletion: requiresTaskCompletion && revalidateSeconds !== null,
+      // Only the build's own prerender request stops waiting; a live request
+      // still answers with whatever the handler returns.
+      abandonAtTaskDeadline: getRequestExecutionContext()?.isBuildPrerender === true,
       expireSeconds: options.expireSeconds,
       revalidateSeconds,
       revalidateReason,

@@ -140,6 +140,13 @@ type RunAppRouteHandlerOptions = {
   requiresTaskCompletion?: boolean;
   /** With `requiresTaskCompletion`: whether the handler settled, or threw, within the task. */
   onHandlerSettled?: (completedWithinTask: boolean) => void;
+  /**
+   * With `requiresTaskCompletion`, for the build's own prerender request: stop
+   * waiting for a handler still pending at the deadline, as Next.js aborts its
+   * final prerender pass there, so a handler that never settles can't hold the
+   * build. Its run counts as dynamic.
+   */
+  abandonAtTaskDeadline?: boolean;
 };
 
 type RunAppRouteHandlerResult = {
@@ -336,7 +343,7 @@ export async function runAppRouteHandler(
   let response: Response;
   let handlerCompletedWithinTask = true;
   try {
-    response = await runWithRootParamsUsage(
+    const handlerRun = runWithRootParamsUsage(
       {
         kind: "route-handler",
         routePattern,
@@ -346,6 +353,22 @@ export async function runAppRouteHandler(
           params: options.params,
         }),
     );
+    if (taskDeadline && options.abandonAtTaskDeadline) {
+      const pending = Promise.resolve(handlerRun);
+      const settled = await Promise.race([
+        pending.then((value) => ({ value })),
+        taskDeadline.passed.then(() => null),
+      ]);
+      if (settled === null) {
+        // Missed the deadline: nothing is stored, and nobody reads this body.
+        pending.then((late) => late.body?.cancel().catch(() => {})).catch(() => {});
+        response = new Response(null, { status: 200 });
+      } else {
+        response = settled.value;
+      }
+    } else {
+      response = await handlerRun;
+    }
   } finally {
     // A handler that throws settles the deadline too.
     if (taskDeadline) {
@@ -638,6 +661,10 @@ async function executeAppRouteHandlerImpl(
       options.getCollectedFetchTags(),
     );
 
+    // Under Cache Components, Next.js stores every outgoing header of a returned
+    // Response, Set-Cookie included (export/routes/app-route.ts), so a cookie
+    // the handler put on its own Response doesn't keep it dynamic there.
+    const responseCookiesVeto = !requiresTaskCompletion && response.headers.has("set-cookie");
     // Next.js stores ISR metadata separately from the handler's response headers.
     // A browser policy cannot opt a dynamic route into ISR or change its lifetime.
     const frameworkCacheable =
@@ -647,7 +674,7 @@ async function executeAppRouteHandlerImpl(
       !responseMustStayPrivate &&
       !shouldApplyDraftPolicy &&
       pendingCookies.length === 0 &&
-      !response.headers.has("set-cookie") &&
+      !responseCookiesVeto &&
       (options.method === "GET" || options.isAutoHead);
     recordRouteCacheability(
       frameworkCacheable
@@ -684,9 +711,7 @@ async function executeAppRouteHandlerImpl(
       shouldWriteAppRouteHandlerCache({
         dynamicConfig: options.handler.dynamic,
         dynamicUsedInHandler:
-          responseMustStayPrivate ||
-          pendingCookies.length > 0 ||
-          response.headers.has("set-cookie"),
+          responseMustStayPrivate || pendingCookies.length > 0 || responseCookiesVeto,
         handlerSetCachePolicy,
         isAutoHead: options.isAutoHead,
         isDraftMode: shouldApplyDraftPolicy,

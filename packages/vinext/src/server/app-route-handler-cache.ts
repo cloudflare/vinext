@@ -197,7 +197,11 @@ export async function readAppRouteHandlerCacheResponse(
             const lateDynamicUsage = options.consumeDynamicUsage();
             const becameDynamic =
               dynamicUsedInHandler || lateDynamicUsage || didAccessDynamicRequest();
-            if (!completed.completed || becameDynamic || response.headers.has("set-cookie")) {
+            // Under Cache Components a cookie on the returned Response is stored
+            // with it, as the live run's write stores it.
+            const responseCookiesVeto =
+              !options.requiresTaskCompletion && response.headers.has("set-cookie");
+            if (!completed.completed || becameDynamic || responseCookiesVeto) {
               void completed.response.body?.cancel().catch(() => {});
               if (becameDynamic) markKnownDynamicAppRoute(options.routePattern);
               options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);

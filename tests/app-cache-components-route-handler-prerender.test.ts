@@ -120,9 +120,21 @@ describe("cacheComponents GET Route Handler prerendering", () => {
       "/runtime/task",
       // Its own copy of the build-internal marker doesn't count.
       "/routes/forged-marker",
+      // The build stops waiting at the deadline instead of hanging.
+      "/routes/never-settles",
     ]) {
       expect(prerenderStatus(route), route).toBe("skipped:dynamic");
     }
+  });
+
+  it("prerenders a handler that sets a cookie on its own Response, with the cookie", async () => {
+    // exportAppRoute stores every outgoing header (export/routes/app-route.ts).
+    expect(prerenderStatus("/routes/set-cookie")).toBe("rendered");
+    const res = await fetch(`${baseUrl}/routes/set-cookie`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-cache")).toBe("HIT");
+    expect(res.headers.getSetCookie()).toEqual(["flavor=build; Path=/"]);
+    expect(((await res.json()) as { value: string }).value).toBe("at buildtime");
   });
 
   it("prerenders a redirect() or notFound() thrown within the task, as Next.js stores them", async () => {
