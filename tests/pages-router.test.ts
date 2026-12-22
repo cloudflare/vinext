@@ -9155,6 +9155,13 @@ describe("Production server middleware (Pages Router)", () => {
     expect(alias.headers.get("content-type")).toContain("image/png");
     expect(alias.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
     await alias.arrayBuffer();
+
+    // Next.js' `isStatic` covers the build's media output only, so another
+    // static-shaped URL that redirects keeps the must-revalidate policy.
+    const nonMediaAlias = await fetch(imagePath("/_next/static/image-source-alias.png"));
+    expect(nonMediaAlias.status).toBe(200);
+    expect(nonMediaAlias.headers.get("cache-control")).toMatch(/must-revalidate$/);
+    await nonMediaAlias.arrayBuffer();
   });
 
   // Ported from Next.js: fetchInternalImage rejects a source's status outside

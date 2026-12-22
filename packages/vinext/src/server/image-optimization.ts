@@ -524,6 +524,19 @@ export function internalResponseStatusOnly(
   });
 }
 
+/**
+ * Next.js' `isStatic` (ImageOptimizerCache.validateParams in
+ * packages/next/src/server/image-optimizer.ts): a requested source under the
+ * build's media output, whose image is immutable wherever the source is
+ * rewritten or redirected to.
+ */
+export function isStaticImageSourceHref(href: string, basePath: string): boolean {
+  return (
+    href.startsWith(`${basePath}/_next/static/media`) ||
+    href.startsWith(`${basePath}/_next/static/immutable/media`)
+  );
+}
+
 /** Default of `images.maximumRedirects`, as in Next.js' image config. */
 export const DEFAULT_MAXIMUM_REDIRECTS = 3;
 
