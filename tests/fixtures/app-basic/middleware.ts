@@ -155,6 +155,13 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   if (pathname === "/image-source-redirect.png" || pathname === "/image-source-redirect") {
     return NextResponse.redirect(new URL("/heart.png", request.url));
   }
+  // Redirects to the build asset named by the rest of the path, which keeps
+  // the policy of the URL requested rather than the asset's immutable one.
+  if (pathname.startsWith("/image-source-redirect-to/")) {
+    return NextResponse.redirect(
+      new URL(pathname.slice("/image-source-redirect-to".length), request.url),
+    );
+  }
   if (pathname === "/image-source-redirect-loop.png") {
     return NextResponse.redirect(new URL("/image-source-redirect-loop.png", request.url));
   }
@@ -794,6 +801,7 @@ export const config = {
     "/image-source-redirect.png",
     "/image-source-redirect",
     "/image-source-redirect-loop.png",
+    "/image-source-redirect-to/:path*",
     "/api/request-signal",
     "/exists-but-not-routed",
     "/pages-data-rewrite-source",

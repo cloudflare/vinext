@@ -83,6 +83,13 @@ export function middleware(request: NextRequest) {
   if (url.pathname === "/image-source-redirect.png" || url.pathname === "/image-source-redirect") {
     return NextResponse.redirect(new URL("/heart.png", request.url));
   }
+  // Redirects to the build asset named by the rest of the path, which keeps
+  // the policy of the URL requested rather than the asset's immutable one.
+  if (url.pathname.startsWith("/image-source-redirect-to/")) {
+    return NextResponse.redirect(
+      new URL(url.pathname.slice("/image-source-redirect-to".length), request.url),
+    );
+  }
   if (url.pathname === "/image-source-rewrite.png") {
     return NextResponse.rewrite(new URL("/heart.png", request.url));
   }

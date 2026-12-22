@@ -1084,16 +1084,18 @@ export type ImageHandlers = {
  * Fetch a local source, following the redirects it answers with up to
  * `images.maximumRedirects` (fetchInternalImage in
  * packages/next/src/server/image-optimizer.ts). Returns the source with the
- * path it was fetched from, or the error response a redirect ends in.
+ * path it was fetched from and whether a redirect was followed to it, or the
+ * error response a redirect ends in.
  */
 async function fetchImageSource(
   handlers: ImageHandlers,
   imageUrl: string,
   request: Request,
   imageConfig: ImageConfig | undefined,
-): Promise<{ url: string; response: Response } | Response> {
+): Promise<{ url: string; response: Response; redirected: boolean } | Response> {
   let url = imageUrl;
   let remainingRedirects = imageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
+  let redirected = false;
   for (;;) {
     const response = await handlers.fetchAsset(url, request);
     const redirect = resolveImageSourceRedirect(
@@ -1101,11 +1103,12 @@ async function fetchImageSource(
       response.headers.get("Location"),
       remainingRedirects,
     );
-    if (redirect === null) return { url, response };
+    if (redirect === null) return { url, response, redirected };
     response.body?.cancel().catch(() => {});
     if (!("url" in redirect)) return new Response(redirect.message, { status: redirect.status });
     url = redirect.url;
     remainingRedirects--;
+    redirected = true;
   }
 }
 
@@ -1192,7 +1195,11 @@ async function optimizeImageRequest(
   // A route's buffered body is replayed rather than rendered again.
   const refetchSource = () =>
     replayImageSource(bufferedSource) ?? handlers.fetchAsset(sourceUrl, request);
-  const isBuildAsset = isImageBuildAsset(fetchedSource);
+  // Like Next.js' `isStatic`, which validateParams reads from the requested
+  // URL before fetchInternalImage follows redirects, a build asset is served
+  // immutably only when it was requested itself: a URL that redirects to one
+  // can change where it points.
+  const isBuildAsset = !fetched.redirected && isImageBuildAsset(fetchedSource);
   const source = await withSniffedImageContentType(fetchedSource);
   if (!source.ok || !source.body) return rejectedImageSourceResponse(source);
 

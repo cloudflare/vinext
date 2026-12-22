@@ -16,6 +16,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   handleImageOptimization,
   invalidImageSourceResponse,
+  markImageBuildAsset,
 } from "../packages/vinext/src/server/image-optimization.js";
 
 const INTERNAL_RESPONSE_INVALID = '"url" parameter is valid but internal response is invalid';
@@ -148,6 +149,32 @@ describe("image handler internal redirects", () => {
     });
     expect(await read(res)).toEqual({ status: 500, body: INTERNAL_RESPONSE_INVALID });
     expect(fetched).toEqual(["/a.png"]);
+  });
+
+  // Next.js reads `isStatic`, which makes the image immutable, from the
+  // requested URL in validateParams, before fetchInternalImage follows a
+  // redirect. A URL that redirects to a build asset keeps a must-revalidate
+  // policy derived from the asset's own Cache-Control.
+  it("serves a build asset a redirect reaches without the immutable policy", async () => {
+    const asset = "/_next/static/media/a.png";
+    const buildAsset = () => {
+      const response = png();
+      response.headers.set("Cache-Control", "public, max-age=31536000, immutable");
+      return markImageBuildAsset(response);
+    };
+    const fetchAsset = async (path: string) => (path === asset ? buildAsset() : redirect(asset));
+
+    const direct = await handleImageOptimization(request(asset), { fetchAsset });
+    expect(direct.status).toBe(200);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    await direct.arrayBuffer();
+
+    const redirected = await handleImageOptimization(request("/avatar"), { fetchAsset });
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, must-revalidate",
+    );
+    await redirected.arrayBuffer();
   });
 
   it("fetches the source again from the redirect's target", async () => {

@@ -889,6 +889,23 @@ function hasStaticFile(cache: StaticFileCache, pathname: string): boolean {
  * after the max-age a direct request for it gets (from middleware or
  * `headers()`, else the public-file default) when that is longer.
  */
+/**
+ * The upstream Cache-Control of a build asset an image source redirected to:
+ * the one the static server sends for the file, which the image response
+ * derives a must-revalidate policy from. Next.js' `isStatic`, which makes the
+ * image immutable, is read from the requested URL before fetchInternalImage
+ * follows redirects, so a URL that can change where it points never gets it.
+ * Undefined for a build asset requested itself, which is served immutably.
+ */
+function redirectedBuildAssetCacheControl(
+  redirected: boolean,
+  assetPath: string,
+): string | undefined {
+  return redirected
+    ? staticFileCacheControl(assetPath.includes(`/${ASSET_PREFIX_URL_DIR}/`))
+    : undefined;
+}
+
 function withImageSourceCacheControl(
   headers: Record<string, string>,
   publicFileCacheControl: string | null | undefined,
@@ -2299,6 +2316,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // with is followed, as Next.js' fetchInternalImage does.
     let sourceHref = params.imageUrl;
     let remainingRedirects = imageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
+    let redirected = false;
     for (;;) {
       const sourceUrl = new URL(sourceHref, request.url);
       let sourcePathname: string | null = null;
@@ -2326,7 +2344,14 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           sendUnsafeContentType();
           return;
         }
-        if (await serveSource(assetLookupPath)) return;
+        if (
+          await serveSource(
+            assetLookupPath,
+            redirectedBuildAssetCacheControl(redirected, assetLookupPath),
+          )
+        ) {
+          return;
+        }
       }
 
       // Any other source goes through the application pipeline as a GET
@@ -2371,6 +2396,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         if (redirect !== null && "url" in redirect) {
           sourceHref = redirect.url;
           remainingRedirects--;
+          redirected = true;
           continue;
         }
         if (redirect !== null) {
@@ -3442,6 +3468,7 @@ async function createPagesRouterRequestHandler(
             let sourceHref = params.imageUrl;
             let remainingRedirects =
               pagesImageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
+            let redirected = false;
             for (;;) {
               const sourceUrl = new URL(sourceHref, webRequest.url);
               let sourcePathname: string | null = null;
@@ -3473,7 +3500,8 @@ async function createPagesRouterRequestHandler(
                   sendUnsafeContentType();
                   return true;
                 }
-                if (await serveSource(assetLookupPath)) return true;
+                const cacheControl = redirectedBuildAssetCacheControl(redirected, assetLookupPath);
+                if (await serveSource(assetLookupPath, cacheControl)) return true;
               }
 
               // Any other source goes through the pipeline as a GET without
@@ -3515,6 +3543,7 @@ async function createPagesRouterRequestHandler(
                 if (redirect !== null && "url" in redirect) {
                   sourceHref = redirect.url;
                   remainingRedirects--;
+                  redirected = true;
                   continue;
                 }
                 if (redirect !== null) {
