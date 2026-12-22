@@ -21,6 +21,7 @@
 import {
   getHeadersAccessPhase,
   isDraftModeEnabled,
+  isInsideAnyCacheScope,
   markDynamicUsage as _markDynamic,
   throwIfMarkDynamicError,
 } from "./headers.js";
@@ -112,10 +113,12 @@ function throwIfGeneratingStaticParams(expression: string): void {
 // In a static export's build, Next.js runs a Route Handler in a legacy
 // prerender store, where revalidation lowers the route's collected revalidate
 // to 0 and throws DynamicServerError instead of invalidating anything. So no
-// file is written, even when the handler catches the error.
+// file is written, even when the handler catches the error. Inside a cached
+// function, Next.js throws its cached-function error first, without touching
+// the route's revalidate, so the bailout doesn't apply there.
 // Ported from Next.js: packages/next/src/server/web/spec-extension/revalidate.ts
 function throwIfExportingRouteHandler(expression: string): void {
-  if (!isInsideUnifiedScope()) return;
+  if (!isInsideUnifiedScope() || isInsideAnyCacheScope()) return;
   const markDynamicServerUsage = getRequestContext().headersContext?.markDynamicServerUsage;
   if (!markDynamicServerUsage) return;
   _setRequestScopedCacheLife({ revalidate: 0 });
