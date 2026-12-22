@@ -239,15 +239,16 @@ const SHADOWED_NEXT_CONFIG = {
 
 async function prerenderShadowedFixture(
   nextConfig: Record<string, unknown>,
+  fixtureDir = SHADOWED_FIXTURE_DIR,
 ): Promise<PrerenderRouteResult[]> {
-  const pagesBundlePath = await buildPagesFixture(SHADOWED_FIXTURE_DIR, nextConfig);
+  const pagesBundlePath = await buildPagesFixture(fixtureDir, nextConfig);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-shadowed-gsp-"));
   try {
     const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
     const { pagesRouter, apiRouter } =
       await import("../packages/vinext/src/routing/pages-router.js");
     const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-    const pagesDir = path.join(SHADOWED_FIXTURE_DIR, "pages");
+    const pagesDir = path.join(fixtureDir, "pages");
     const result = await prerenderPages({
       mode: "default",
       pagesBundlePath,
@@ -312,6 +313,50 @@ describe("data-method errors on pages shadowed by a redirect or rewrite", () => 
     const redirected = routes.find((route) => route.route === "/redirected");
     expect(redirected?.status === "error" ? redirected.error : undefined).toContain(
       "getStaticPaths is only allowed for dynamic SSG pages and was found on '/redirected'.",
+    );
+  }, 120_000);
+});
+
+// Without a custom /404, `next build` renders `_error` as the static 404
+// (build/index.ts, `defaultMap['/404'] = { page: hasPages404 ? '/404' : '/_error' }`),
+// whatever a catch-all redirect says.
+const SHADOWED_ERROR_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-get-static-paths-shadowed-error",
+);
+const CATCH_ALL_REDIRECT_CONFIG = {
+  async redirects() {
+    return [{ source: "/:path+", destination: "/", permanent: false }];
+  },
+};
+
+function notFoundStatuses(routes: PrerenderRouteResult[]) {
+  return routes
+    .filter((route) => route.route === "/404")
+    .map((route) =>
+      route.status === "error"
+        ? { status: route.status, fatal: route.fatal === true }
+        : { status: route.status },
+    );
+}
+
+describe("data-method errors on an _error page shadowed by a catch-all redirect", () => {
+  it("fails the build without a redirect", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderShadowedFixture({}, SHADOWED_ERROR_FIXTURE_DIR);
+    expect(notFoundStatuses(routes)).toEqual([{ status: "error", fatal: true }]);
+  }, 120_000);
+
+  it("still fails the build when a catch-all redirect shadows the not-found render", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderShadowedFixture(
+      CATCH_ALL_REDIRECT_CONFIG,
+      SHADOWED_ERROR_FIXTURE_DIR,
+    );
+    expect(notFoundStatuses(routes)).toEqual([{ status: "error", fatal: true }]);
+    const notFound = routes.find((route) => route.route === "/404");
+    expect(notFound?.status === "error" ? notFound.error : undefined).toContain(
+      "getStaticPaths is only allowed for dynamic SSG pages",
     );
   }, 120_000);
 });

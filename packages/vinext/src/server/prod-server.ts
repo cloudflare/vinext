@@ -2631,6 +2631,15 @@ function readPagesServerEntryPageRoutes(value: unknown): PagesServerEntryPageRou
   return Array.isArray(value) && value.every(isPagesServerEntryPageRoute) ? value : undefined;
 }
 
+// The `_error` route from the server entry's `getPagesErrorPageRoute`.
+function readPagesServerEntryErrorPageRoute(
+  getErrorPageRoute: unknown,
+): PagesServerEntryPageRoute | undefined {
+  if (typeof getErrorPageRoute !== "function") return undefined;
+  const route: unknown = getErrorPageRoute();
+  return isPagesServerEntryPageRoute(route) ? route : undefined;
+}
+
 // The staged headers a page's `res` starts from: its cache policy, and a data
 // request's matched path, which Next.js sets on `res` before the page renders.
 const INITIAL_PAGE_RESPONSE_HEADERS = ["Cache-Control", "x-nextjs-matched-path"] as const;
@@ -2932,7 +2941,11 @@ async function createPagesRouterRequestHandler(
       const localesRaw = parsedUrl.searchParams.get("locales");
       const locales: string[] = localesRaw ? JSON.parse(localesRaw) : [];
       const defaultLocale = parsedUrl.searchParams.get("defaultLocale") ?? "";
-      const route = pageRoutes?.find((r) => r.pattern === pattern);
+      // `_error` isn't routable, so it isn't among the page routes.
+      const route =
+        pattern === "/_error"
+          ? readPagesServerEntryErrorPageRoute(serverEntry.getPagesErrorPageRoute)
+          : pageRoutes?.find((r) => r.pattern === pattern);
       try {
         // Next.js never calls getStaticPaths for a page it refuses to render.
         // When `next build` fails for the page, fail the route's prerender;

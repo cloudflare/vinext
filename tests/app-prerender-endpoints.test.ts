@@ -744,6 +744,34 @@ describe("App prerender endpoint helpers", () => {
     });
   });
 
+  // Without a custom /404, `next build` renders `_error` as the static 404
+  // (build/index.ts), so its data methods are checked like a page's. `_error`
+  // isn't routable, so it comes from its own loader, not the page routes.
+  it("checks the `_error` page from its own loader", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const response = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/pages-static-paths?pattern=/_error"),
+      {
+        isPrerenderEnabled: () => true,
+        loadPagesErrorPageRoute: async () => ({
+          isDynamic: false,
+          module: { getStaticPaths },
+          pattern: "/_error",
+        }),
+        loadPagesRoutes: async () => [],
+        pathname: "/__vinext/prerender/pages-static-paths",
+        staticParamsMap: {},
+      },
+    );
+
+    expect(response?.status).toBe(500);
+    await expect(response?.json()).resolves.toMatchObject({
+      error:
+        "Error: getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.\nRead more: https://nextjs.org/docs/messages/non-dynamic-getstaticpaths-usage",
+    });
+    expect(getStaticPaths).not.toHaveBeenCalled();
+  });
+
   // `next build` doesn't prerender an edge page, or a page with getInitialProps
   // of its own or a custom `_app`'s (build/index.ts), so getStaticPaths without
   // getStaticProps builds there: only a request for the page throws.

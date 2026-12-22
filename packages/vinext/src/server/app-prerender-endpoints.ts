@@ -51,6 +51,8 @@ type HandleAppPrerenderEndpointOptions = {
   loadPagesRoutes?: () => Promise<unknown>;
   /** The Pages Router's custom `_app` component, or null without one. */
   loadPagesAppComponent?: () => Promise<unknown>;
+  /** The Pages Router's `_error` route, which isn't among the page routes. */
+  loadPagesErrorPageRoute?: () => Promise<unknown>;
   pathname: string;
   rootParamNamesByPattern?: AppPrerenderRootParamNamesMap;
   staticParamsMap: AppPrerenderStaticParamsMap;
@@ -165,8 +167,10 @@ async function handlePagesStaticPathsEndpoint(
   if (!pattern) return new Response("missing pattern", { headers: NO_STORE_HEADERS, status: 400 });
 
   try {
-    const pageRoutes = await options.loadPagesRoutes?.();
-    const route = findPageRoute(pageRoutes, pattern);
+    const route =
+      pattern === "/_error"
+        ? findPageRoute([await options.loadPagesErrorPageRoute?.()], pattern)
+        : findPageRoute(await options.loadPagesRoutes?.(), pattern);
     // Next.js never calls getStaticPaths for a page it refuses to render. When
     // `next build` fails for the page, fail the route's prerender with its
     // error; otherwise the page has no static paths.

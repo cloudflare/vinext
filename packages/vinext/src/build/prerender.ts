@@ -1524,9 +1524,12 @@ export async function prerenderPages({
           });
           continue;
         }
-        if (hasCustom404 && notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0") {
+        // Without a custom `/404`, `next build` renders `_error` as the static
+        // 404 (build/index.ts), so a redirect of the not-found path, such as
+        // a catch-all, doesn't hide `_error`'s data-method errors either.
+        if (notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0") {
           try {
-            await assertShadowedPageDataMethods("/404");
+            await assertShadowedPageDataMethods(hasCustom404 ? "/404" : "/_error");
           } catch (e) {
             void notFoundRes.body?.cancel().catch(() => {});
             results.push({
