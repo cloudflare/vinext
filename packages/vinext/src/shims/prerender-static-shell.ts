@@ -60,6 +60,11 @@ export type PrerenderStaticShellRender = {
   activity: number;
   pendingTasks: number;
   abortTimer: ReturnType<typeof setTimeout> | null;
+  /**
+   * The HTML render's own validation, when it started after this Flight
+   * render was aborted (see `renderPrerenderStaticShellHtml`).
+   */
+  html: PrerenderStaticShellRender | null;
 };
 
 export type PrerenderStaticShellOwner = {
@@ -127,6 +132,11 @@ const afterReactAbort: (fn: () => void) => void =
 export function disposePrerenderStaticShellOwner(owner: PrerenderStaticShellOwner): void {
   const render = owner.render;
   if (!render) return;
+  if (render.html) endRender(render.html);
+  endRender(render);
+}
+
+function endRender(render: PrerenderStaticShellRender): void {
   if (render.abortTimer) {
     clearTimeout(render.abortTimer);
     render.abortTimer = null;
@@ -147,7 +157,13 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
   const owner = ownerAls.getStore();
   if (!owner) return null;
   if (owner.render) disposePrerenderStaticShellOwner(owner);
-  const render: PrerenderStaticShellRender = {
+  const render = createRender(route);
+  owner.render = render;
+  return render;
+}
+
+function createRender(route: string): PrerenderStaticShellRender {
+  return {
     route,
     abortController: new AbortController(),
     ended: false,
@@ -156,9 +172,8 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
     activity: 0,
     pendingTasks: 0,
     abortTimer: null,
+    html: null,
   };
-  owner.render = render;
-  return render;
 }
 
 /**
@@ -292,17 +307,30 @@ export function suspendForPrerenderStaticShell<T>(expression: string): Promise<T
  * Runs the page's HTML render in the validation of the request's page render,
  * like Next.js's `prerender-client` work unit: a Client Component's request
  * data access (a page's `searchParams`, a fetch) suspends there as it does in
- * the Flight render. The HTML render gets the validation's abort signal, so
- * React aborts it in the same step as the Flight render, before any hole
- * rejects. Once the render was aborted, or anywhere else, the HTML render runs
- * as before.
+ * the Flight render. While the Flight render still validates, the HTML render
+ * gets its abort signal, so React aborts both in the same step, before any
+ * hole rejects.
+ *
+ * The Flight render may have gone quiet and been aborted before the HTML
+ * render starts, as SSR first loads the route's client references. Its output
+ * is then complete, and the HTML render validates on its own, with an abort
+ * and a quiet window of its own, like Next.js's final client prerender, which
+ * runs after the server prerender with its own `finalClientReactController`
+ * (app-render/app-render.tsx). Once the request is done, or anywhere else,
+ * the HTML render runs as before.
  */
 export function renderPrerenderStaticShellHtml<T>(
   signal: AbortSignal | undefined,
   renderHtml: (signal: AbortSignal | undefined) => T,
 ): T {
-  const render = ownerAls.getStore()?.render;
-  if (!render || !isRenderValidating(render)) return renderHtml(signal);
+  const flight = ownerAls.getStore()?.render;
+  if (!flight || flight.ended) return renderHtml(signal);
+  let render = flight;
+  if (!isRenderValidating(flight)) {
+    // A caught not-found document's re-render starts a fresh validation.
+    if (flight.html) endRender(flight.html);
+    render = flight.html = createRender(flight.route);
+  }
   const abortSignal = render.abortController.signal;
   return ssrAls.run(render, () =>
     renderHtml(signal ? AbortSignal.any([signal, abortSignal]) : abortSignal),

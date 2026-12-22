@@ -129,6 +129,11 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/client-search-params-catch": Next.js encountered uncached or runtime data during prerendering.',
     );
+    // Also when a hole inside Suspense let the Flight render go quiet and
+    // abort before the HTML render started.
+    expect(output).toContain(
+      'Route "/client-search-params-after-flight-hole": Next.js encountered uncached or runtime data during prerendering.',
+    );
     // A Client Component's no-store fetch in the SSR render.
     expect(output).toContain(
       'Route "/client-fetch": Next.js encountered uncached or runtime data during prerendering.',
@@ -138,6 +143,6 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 15 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 16 routes errored during static generation.");
   }, 240_000);
 });
