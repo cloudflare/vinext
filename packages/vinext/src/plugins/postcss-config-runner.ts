@@ -17,13 +17,20 @@ import { fileURLToPath } from "node:url";
 import type { ESTree, InlineConfig } from "vite";
 import commonjs from "vite-plugin-commonjs";
 import { referencesCjsGlobals } from "../config/next-config.js";
-import { findAstBindingScope, walkAstScopes } from "./ast-scope.js";
+import {
+  collectDirectScopeBindings,
+  createAstScope,
+  findAstBindingScope,
+  walkAstScopes,
+  type AstScope,
+} from "./ast-scope.js";
 import {
   parseProgram,
   scriptParserLanguage,
   walkAst,
   type ScriptParserLanguage,
 } from "./ast-utils.js";
+import { isUnknownRecord } from "../utils/record.js";
 
 /**
  * The local bindings the CommonJS interop adds to a config, before
@@ -72,8 +79,10 @@ function safeRealpath(p: string): string {
  * of the source binds, so it would be the CommonJS module scope's under
  * Node's `Module._compile`. Property names, object keys, import and export
  * names and labels aren't reads; neither is a name in a comment or a string,
- * nor one the source binds itself, at its top level or in a nested scope.
- * A direct `eval(…)` call reads every global the source doesn't bind there.
+ * nor one the source binds itself, at its top level or in a nested scope,
+ * except with a module-scope `var`, which redeclares the wrapper's parameter.
+ * `import x = require(…)` reads `require`. A direct `eval(…)` call reads
+ * every global the source doesn't bind there.
  * `null` when the source doesn't parse: the runner reports its syntax error.
  */
 export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<string> | null {
@@ -89,6 +98,15 @@ export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<
 function readCjsGlobalsOfProgram(program: ESTree.Program): Set<string> {
   const notReads = new Set<ESTree.Node>();
   const reads = new Set<string>();
+  // A `var` of the module scope redeclares the CommonJS wrapper's parameter
+  // of the same name, which keeps its value, so it binds nothing new; a
+  // `let`, `const`, function, class or import of that name does.
+  const lexical = createAstScope(null);
+  collectDirectScopeBindings(program, lexical);
+  const isBound = (scope: AstScope, name: string) => {
+    const bindingScope = findAstBindingScope(scope, name);
+    return bindingScope !== null && (bindingScope.parent !== null || lexical.bindings.has(name));
+  };
   walkAstScopes(program, (node, scope) => {
     if (node.type === "MemberExpression" && !node.computed) {
       notReads.add(node.property);
@@ -109,7 +127,15 @@ function readCjsGlobalsOfProgram(program: ESTree.Program): Set<string> {
       if (node.label) notReads.add(node.label);
     } else if (node.type === "TSExportAssignment") {
       // TypeScript compiles `export = value` to `module.exports = value`.
-      if (!findAstBindingScope(scope, "module")) reads.add("module");
+      if (!isBound(scope, "module")) reads.add("module");
+    } else if (
+      node.type === "TSImportEqualsDeclaration" &&
+      node.importKind !== "type" &&
+      node.moduleReference.type === "TSExternalModuleReference"
+    ) {
+      // TypeScript compiles `import x = require("y")` to
+      // `const x = require("y")`.
+      if (!isBound(scope, "require")) reads.add("require");
     } else if (
       node.type === "CallExpression" &&
       node.callee.type === "Identifier" &&
@@ -119,13 +145,13 @@ function readCjsGlobalsOfProgram(program: ESTree.Program): Set<string> {
       // any global no scope of the source binds there. A module can't bind
       // `eval` itself.
       for (const name of CJS_GLOBAL_NAMES) {
-        if (!findAstBindingScope(scope, name)) reads.add(name);
+        if (!isBound(scope, name)) reads.add(name);
       }
     } else if (
       node.type === "Identifier" &&
       CJS_GLOBAL_NAMES.has(node.name) &&
       !notReads.has(node) &&
-      !findAstBindingScope(scope, node.name)
+      !isBound(scope, node.name)
     ) {
       reads.add(node.name);
     }
@@ -156,18 +182,58 @@ export function pickCjsHelperNames(program: ESTree.Program): CjsHelperNames {
 }
 
 /**
+ * The module kind a file's extension or nearest `package.json` specifies, as
+ * Turbopack's `SpecifiedModuleType`: `.cts` is CommonJS and `.mts` an ES
+ * module (`module_options/mod.rs`); for any other file, the nearest
+ * `package.json`'s `"type"` decides, and a missing or other `"type"` leaves it
+ * to the source (`determine_module_type_for_directory` in
+ * `turbopack-ecmascript/src/lib.rs`).
+ */
+export type SpecifiedModuleType = "commonjs" | "module" | "automatic";
+
+export function specifiedModuleType(file: string): SpecifiedModuleType {
+  if (/\.c[jt]s$/.test(file)) return "commonjs";
+  if (/\.m[jt]s$/.test(file)) return "module";
+  for (let dir = path.dirname(file); ;) {
+    const packageJsonPath = path.join(dir, "package.json");
+    if (fs.existsSync(packageJsonPath)) {
+      let packageJson: unknown;
+      try {
+        packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+      } catch {
+        return "automatic";
+      }
+      const type = isUnknownRecord(packageJson) ? packageJson.type : undefined;
+      return type === "module" ? "module" : type === "commonjs" ? "commonjs" : "automatic";
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return "automatic";
+    dir = parent;
+  }
+}
+
+/**
  * Whether Turbopack evaluates the program as an ES module
  * (`ImportMap::is_esm` in `turbopack-ecmascript/src/analyzer/imports.rs`):
- * when it exports anything, or, for a file whose extension doesn't make it
- * CommonJS (`.ts`), when it imports or awaits at its top level. Its analysis
- * runs after TypeScript's types are stripped, so type-only imports and
- * exports don't count.
+ * when it exports anything, else as its specified module type says, and
+ * when that is automatic, when it imports or awaits at its top level. Its
+ * analysis runs after TypeScript's types are stripped, so type-only imports
+ * and exports don't count; a literal `export {}` does.
  */
-function isEsmProgram(program: ESTree.Program, specifiedCommonJs: boolean): boolean {
+function isEsmProgram(program: ESTree.Program, moduleType: SpecifiedModuleType): boolean {
   let hasImports = false;
   for (const statement of program.body) {
     if (statement.type === "ExportNamedDeclaration" || statement.type === "ExportAllDeclaration") {
-      if (statement.exportKind !== "type") return true;
+      if (statement.exportKind === "type") continue;
+      if (
+        statement.type === "ExportNamedDeclaration" &&
+        !statement.declaration &&
+        statement.specifiers.length > 0 &&
+        statement.specifiers.every((specifier) => specifier.exportKind === "type")
+      ) {
+        continue;
+      }
+      return true;
     } else if (statement.type === "ExportDefaultDeclaration") {
       if (statement.declaration.type !== "TSInterfaceDeclaration") return true;
     } else if (
@@ -183,7 +249,7 @@ function isEsmProgram(program: ESTree.Program, specifiedCommonJs: boolean): bool
       hasImports = true;
     }
   }
-  if (specifiedCommonJs) return false;
+  if (moduleType !== "automatic") return moduleType === "module";
   return hasImports || hasTopLevelAwait(program);
 }
 
@@ -211,7 +277,8 @@ function isFunctionLike(node: ESTree.Node): boolean {
 
 /**
  * The spans of a CommonJS program's top-level `this`: every `this` that no
- * non-arrow function, class field, static block or namespace rebinds. Turbopack
+ * non-arrow function, class field, static block or namespace rebinds, nor an
+ * enum, whose members TypeScript initializes in a function. Turbopack
  * replaces each with the module's exports object (the `this` free variable in
  * `turbopack-ecmascript/src/references/mod.rs`), as Node's CommonJS wrapper
  * calls a module with `this` set to its initial `exports`. An ES module's
@@ -219,9 +286,9 @@ function isFunctionLike(node: ESTree.Node): boolean {
  */
 export function freeThisSpans(
   program: ESTree.Program,
-  specifiedCommonJs: boolean,
+  moduleType: SpecifiedModuleType,
 ): Array<{ start: number; end: number }> {
-  if (isEsmProgram(program, specifiedCommonJs)) return [];
+  if (isEsmProgram(program, moduleType)) return [];
   const spans: Array<{ start: number; end: number }> = [];
   collectFreeThis(program, spans);
   return spans.sort((a, b) => a.start - b.start);
@@ -239,6 +306,7 @@ function collectFreeThis(root: ESTree.Node, spans: Array<{ start: number; end: n
       node.type === "TSDeclareFunction" ||
       node.type === "StaticBlock" ||
       node.type === "TSModuleDeclaration" ||
+      node.type === "TSEnumDeclaration" ||
       node.type === "TSTypeAnnotation" ||
       node.type === "TSTypeAliasDeclaration" ||
       node.type === "TSInterfaceDeclaration"
@@ -257,8 +325,10 @@ function collectFreeThis(root: ESTree.Node, spans: Array<{ start: number; end: n
 /**
  * Prepends the CommonJS globals a CommonJS-flavoured TypeScript config reads
  * (`.ts`, `.cts`) to its source, as Turbopack's module pipeline gives such a
- * config a CommonJS module scope. Each is a `let`, as the parameters of
- * Node's CommonJS wrapper are writable. `module` and `exports` start as the
+ * config a CommonJS module scope. Each is a `var`, as the parameters of
+ * Node's CommonJS wrapper are writable, and a config's own module-scope `var`
+ * of the same name redeclares it without clearing its value, as it
+ * redeclares the wrapper's parameter. `module` and `exports` start as the
  * wrapper object of {@link CJS_MODULE_ID} and its `exports`, so every
  * CommonJS export form (`module.exports = …`, `exports.x = …`,
  * `Object.assign(exports, …)`, `Object.defineProperty(module.exports, …)`)
@@ -284,9 +354,10 @@ function cjsGlobalsInjectorPlugin(configPath: string) {
         // The runner reports the syntax error.
         return null;
       }
-      // A config's own binding of a global's name, at any level, keeps it.
+      // A config's own binding of a global's name, at any level but a
+      // module-scope `var`, keeps it.
       const reads = readCjsGlobalsOfProgram(program);
-      const thisSpans = freeThisSpans(program, normalizedTarget.endsWith(".cts"));
+      const thisSpans = freeThisSpans(program, specifiedModuleType(normalizedTarget));
       if (reads.size === 0 && thisSpans.length === 0) return null;
 
       const names = pickCjsHelperNames(program);
@@ -301,15 +372,15 @@ function cjsGlobalsInjectorPlugin(configPath: string) {
       const preamble =
         (reads.has("require")
           ? `import { createRequire as ${names.createRequire} } from "node:module";\n` +
-            `let require = ${names.createRequire}(${JSON.stringify(path.join(dirname, "package.json"))});\n`
+            `var require = ${names.createRequire}(${JSON.stringify(path.join(dirname, "package.json"))});\n`
           : "") +
-        (reads.has("__filename") ? `let __filename = ${JSON.stringify(normalizedTarget)};\n` : "") +
-        (reads.has("__dirname") ? `let __dirname = ${JSON.stringify(dirname)};\n` : "") +
+        (reads.has("__filename") ? `var __filename = ${JSON.stringify(normalizedTarget)};\n` : "") +
+        (reads.has("__dirname") ? `var __dirname = ${JSON.stringify(dirname)};\n` : "") +
         (imported.length > 0
           ? `import { ${imported.join(", ")} } from ${JSON.stringify(CJS_MODULE_ID)};\n`
           : "") +
-        (reads.has("module") ? `let module = ${names.cjsModule};\n` : "") +
-        (reads.has("exports") ? `let exports = ${names.initialExports};\n` : "");
+        (reads.has("module") ? `var module = ${names.cjsModule};\n` : "") +
+        (reads.has("exports") ? `var exports = ${names.initialExports};\n` : "");
       let body = code;
       for (let i = thisSpans.length - 1; i >= 0; i--) {
         const { start, end } = thisSpans[i];
@@ -385,7 +456,7 @@ export async function importPostcssConfigThroughRunner(
           return (
             `import * as configModule from ${JSON.stringify(configPath)};\n` +
             `import { cjsModule, cjsInitialExports as cjsInitial } from ${JSON.stringify(CJS_MODULE_ID)};\n` +
-            `const cjsTouched = cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0;\n` +
+            `const cjsTouched = cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0 || Object.getPrototypeOf(cjsInitial) !== Object.prototype;\n` +
             `const cjsExports = cjsTouched ? cjsModule.exports : undefined;\n` +
             `const cjsDefault = (typeof cjsExports === "object" || typeof cjsExports === "function") && cjsExports !== null && cjsExports.__esModule && "default" in cjsExports;\n` +
             `const value = cjsTouched ? (cjsDefault ? cjsExports.default : cjsExports) : "default" in configModule ? configModule.default : configModule;\n` +

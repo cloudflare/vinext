@@ -4,6 +4,7 @@ import {
   freeThisSpans,
   pickCjsHelperNames,
   readCjsGlobals,
+  type SpecifiedModuleType,
 } from "../packages/vinext/src/plugins/postcss-config-runner.js";
 
 describe("readCjsGlobals", () => {
@@ -50,6 +51,26 @@ describe("readCjsGlobals", () => {
     expect(reads(`const { exports } = globalThis; exports.foo = 1;`)).toEqual([]);
     expect(reads(`function f(module) { return module.exports; } exports.f = f;`)).toEqual([
       "exports",
+    ]);
+  });
+
+  it("counts a module-scope var of a global as a redeclaration, not a binding", () => {
+    expect(reads(`var module; module.exports = {};`)).toEqual(["module"]);
+    expect(reads(`if (x) { var exports = {}; } exports.foo = 1;`)).toEqual(["exports"]);
+    expect(reads(`var require = require("x");`)).toEqual(["require"]);
+    expect(reads(`function f() { var module; return module; } exports.f = f;`)).toEqual([
+      "exports",
+    ]);
+  });
+
+  it("counts a TypeScript import-equals require as a read of require", () => {
+    expect(reads(`import plugin = require("./plugin"); module.exports = plugin;`)).toEqual([
+      "module",
+      "require",
+    ]);
+    expect(reads(`import type T = require("./types"); export = {};`)).toEqual(["module"]);
+    expect(reads(`namespace N { export const x = 1; } import x = N.x; export = x;`)).toEqual([
+      "module",
     ]);
   });
 
@@ -110,12 +131,12 @@ describe("pickCjsHelperNames", () => {
 });
 
 describe("freeThisSpans", () => {
-  const spans = (source: string, specifiedCommonJs = false) =>
-    freeThisSpans(parseProgram(source, { lang: "ts" }), specifiedCommonJs).map(({ start, end }) =>
+  const spans = (source: string, moduleType: SpecifiedModuleType = "automatic") =>
+    freeThisSpans(parseProgram(source, { lang: "ts" }), moduleType).map(({ start, end }) =>
       source.slice(start, end),
     );
-  const count = (source: string, specifiedCommonJs = false) =>
-    freeThisSpans(parseProgram(source, { lang: "ts" }), specifiedCommonJs).length;
+  const count = (source: string, moduleType: SpecifiedModuleType = "automatic") =>
+    freeThisSpans(parseProgram(source, { lang: "ts" }), moduleType).length;
 
   it("finds a CommonJS program's top-level this, arrow functions included", () => {
     expect(spans(`this.a = 1; const f = () => this;`)).toEqual(["this", "this"]);
@@ -131,16 +152,24 @@ describe("freeThisSpans", () => {
     ).toBe(1);
   });
 
+  it("skips this in an enum initializer, which TypeScript lowers into a function", () => {
+    expect(count(`enum Probe { Value = this === module.exports ? 1 : 2 } this;`)).toBe(1);
+  });
+
   it("finds none in a program Turbopack treats as an ES module", () => {
     expect(count(`export const a = 1; this;`)).toBe(0);
-    expect(count(`export default {}; this;`, true)).toBe(0);
+    expect(count(`export default {}; this;`, "commonjs")).toBe(0);
     expect(count(`import x from "x"; this;`)).toBe(0);
     expect(count(`await 0; this;`)).toBe(0);
   });
 
-  it("counts a .cts file's imports and top-level await as CommonJS", () => {
-    expect(count(`import x from "x"; this;`, true)).toBe(1);
-    expect(count(`await 0; this;`, true)).toBe(1);
+  it("counts a CommonJS-specified file's imports and top-level await as CommonJS", () => {
+    expect(count(`import x from "x"; this;`, "commonjs")).toBe(1);
+    expect(count(`await 0; this;`, "commonjs")).toBe(1);
+  });
+
+  it("treats a module-specified file as an ES module without imports or exports", () => {
+    expect(count(`this.plugins = [];`, "module")).toBe(0);
   });
 
   it("ignores type-only imports and exports, and export assignments", () => {
@@ -148,6 +177,10 @@ describe("freeThisSpans", () => {
     expect(count(`export type T = 1; export interface I {} export declare const d: 1; this;`)).toBe(
       1,
     );
+    expect(count(`type Shape = {}; export { type Shape }; this;`)).toBe(1);
+    expect(count(`export { type A, type B } from "./types"; this;`)).toBe(1);
+    expect(count(`export {}; this;`)).toBe(0);
+    expect(count(`type Shape = {}; const v = 1; export { type Shape, v }; this;`)).toBe(0);
     expect(count(`export = this;`)).toBe(1);
   });
 

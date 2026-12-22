@@ -290,6 +290,51 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*sienna/);
   });
 
+  it("gives require to a .cts config's import-equals declaration", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/import-equals-cts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*salmon/);
+  });
+
+  it("keeps the CommonJS wrapper's parameters when a .cts config redeclares them with var", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/var-module-cts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*coral/);
+  });
+
+  it("follows the nearest package.json type for a .ts config's top-level this", async () => {
+    // styles/type-module-ts has no import or export, but `"type": "module"`
+    // makes it an ES module; styles/type-commonjs-ts imports, but
+    // `"type": "commonjs"` keeps it CommonJS.
+    const esm = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/type-module-ts/x.css"),
+      server.config,
+    );
+    expect(esm.code).toMatch(/color\s*:\s*gold/);
+    const cjs = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/type-commonjs-ts/x.css"),
+      server.config,
+    );
+    expect(cjs.code).toMatch(/color\s*:\s*orange/);
+  });
+
+  it("reads a .cts config whose module.exports only has a new prototype", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/proto-cts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*linen/);
+  });
+
   it("treats a null export of a natively imported .js config as empty, as Turbopack does", async () => {
     // styles/null-js's `.js` config sets `module.exports = null`. Turbopack's
     // loader for a `.js` config exports `mod.default ?? mod`, the namespace
