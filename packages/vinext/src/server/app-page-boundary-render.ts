@@ -203,6 +203,12 @@ export type AppPageBoundaryRoute<TModule extends AppPageModule = AppPageModule> 
 
 type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageModule> = {
   applyFileBasedMetadata?: ApplyAppPageFileBasedMetadata;
+  /**
+   * Told when this document's own RSC render fails, such as a component behind
+   * the boundary's Suspense shell that throws. The page's render owns the
+   * decision to store the document, which its own tracker can't see.
+   */
+  onRenderFailure?: (error: unknown) => void;
   buildFontLinkHeader: (preloads: readonly AppPageFontPreload[] | null | undefined) => string;
   clearRequestContext: () => void;
   createRscOnErrorHandler: (
@@ -560,7 +566,10 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
     pathname,
     options.routePattern ?? pathname,
   );
-  const rscErrorTracker = createAppPageRscErrorTracker(baseRscOnErrorHandler);
+  const rscErrorTracker = createAppPageRscErrorTracker(
+    baseRscOnErrorHandler,
+    options.onRenderFailure,
+  );
   const resolveCapturedSpecialError = (error?: unknown) =>
     resolveAppPageSpecialError(error) ??
     resolveAppPageSpecialError(rscErrorTracker.getCapturedSpecialError());
