@@ -217,6 +217,17 @@ export async function serveWorkerImageOptimization(
     allowedWidths,
     imageConfig,
   );
+  return withImageSignalHeaders(response, signal);
+}
+
+/**
+ * Send the config and middleware response headers an image signal carries
+ * with the image endpoint's response, as Next.js does.
+ */
+export function withImageSignalHeaders(
+  response: Response,
+  signal: ImageOptimizationSignal,
+): Response {
   const middlewareHeaders: Record<string, string | string[]> = {};
   signal.middlewareHeaders.forEach((value, name) => {
     if (name === "set-cookie" || OMITTED_MIDDLEWARE_HEADERS.has(name)) return;

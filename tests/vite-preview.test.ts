@@ -5,6 +5,11 @@ import { createBuilder, preview, type InlineConfig, type PreviewServer } from "v
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, PAGES_FIXTURE_DIR, removeIsolatedFixture } from "./helpers.js";
 
+const APP_IMAGE_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/encoded-unreserved-app",
+);
+
 async function startPreview(
   root: string,
   config: InlineConfig = {},
@@ -118,5 +123,49 @@ describe("vite preview (Pages Router, Node)", () => {
       await proxyServer.close();
       await new Promise<void>((resolve) => target.close(() => resolve()));
     }
+  });
+});
+
+describe("vite preview (App Router, Node)", () => {
+  let tmpDir: string;
+  let server: PreviewServer | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    tmpDir = await createIsolatedFixture(APP_IMAGE_FIXTURE_DIR, "vinext-vite-preview-app-");
+    const builder = await createBuilder({
+      root: tmpDir,
+      configFile: false,
+      plugins: [vinext({ appDir: tmpDir })],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+
+    let port: number;
+    ({ server, port } = await startPreview(tmpDir, { plugins: [vinext({ appDir: tmpDir })] }));
+    baseUrl = `http://127.0.0.1:${port}`;
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (tmpDir) await removeIsolatedFixture(tmpDir);
+  });
+
+  // Like `vinext start`, and Next.js' fetchInternalImage, the image endpoint
+  // serves the source it fetches in-process instead of redirecting to it.
+  it("serves a /_next/image source with the image headers instead of redirecting", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Fuser-content%2Fpixel.png&w=64&q=75`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("content-type")).toBe("image/png");
+    // Not the dev `max-age=0`: images.minimumCacheTTL by default.
+    expect(res.headers.get("cache-control")).toBe("public, max-age=14400, must-revalidate");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    // The source's own headers, here config headers, stay off the image.
+    expect(res.headers.get("content-disposition")).toBe("inline");
+    expect(res.headers.get("x-user-content")).toBeNull();
+    await res.arrayBuffer();
   });
 });

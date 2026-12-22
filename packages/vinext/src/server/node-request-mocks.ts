@@ -1,0 +1,329 @@
+/**
+ * Mocked Node request and response for dispatching an internal request
+ * through a Connect middleware stack in-process, as Next.js'
+ * createRequestResponseMocks (packages/next/src/server/lib/mock-request.ts)
+ * does for its image optimizer's local sources. The response streams what is
+ * written to it into a Fetch Response.
+ */
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
+import type { Socket } from "node:net";
+import { Readable, Writable } from "node:stream";
+import type { NodeImageSourceHost } from "./image-source-host.js";
+
+class MockedRequest extends Readable {
+  url: string;
+  method: string;
+  headers: IncomingHttpHeaders;
+  rawHeaders: string[];
+  readonly httpVersion = "1.1";
+  readonly httpVersionMajor = 1;
+  readonly httpVersionMinor = 1;
+  // The request has no body, so it is complete as soon as it is made. srvx
+  // aborts the request's signal when an incomplete request closes.
+  readonly complete = true;
+  readonly aborted = false;
+  readonly trailers = {};
+  readonly rawTrailers: string[] = [];
+  // Like Next.js' mocked request, it keeps the requester's socket, so the
+  // protocol and remote address are the requester's.
+  socket: Socket;
+
+  constructor(url: string, method: string, headers: IncomingHttpHeaders, socket: Socket) {
+    super();
+    this.url = url;
+    this.method = method;
+    this.headers = headers;
+    this.rawHeaders = Object.entries(headers).flatMap(([name, value]) =>
+      typeof value === "string" ? [name, value] : [],
+    );
+    this.socket = socket;
+  }
+
+  get connection(): Socket {
+    return this.socket;
+  }
+
+  override _read(): void {
+    this.push(null);
+  }
+
+  setTimeout(): this {
+    return this;
+  }
+}
+
+type HeaderValue = number | string | readonly string[];
+
+function isNullBodyStatus(status: number): boolean {
+  return status === 101 || status === 204 || status === 205 || status === 304;
+}
+
+/**
+ * A ServerResponse whose head and body become a Fetch Response, settled once
+ * the head is committed: at writeHead, the first write, or the end. Like
+ * Next.js' MockedResponse, it references no socket, so nothing watching the
+ * requester's connection ends it early.
+ */
+class MockedResponse extends Writable {
+  statusCode = 200;
+  statusMessage = "";
+  headersSent = false;
+  finished = false;
+  sendDate = false;
+  readonly socket = null;
+  readonly req: MockedRequest;
+  readonly #headers = new Map<string, { name: string; value: HeaderValue }>();
+  #controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  readonly #body: ReadableStream<Uint8Array>;
+  readonly #onHead: (response: Response | null) => void;
+
+  constructor(req: MockedRequest, onHead: (response: Response | null) => void) {
+    super();
+    this.req = req;
+    this.#onHead = onHead;
+    this.#body = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        this.#controller = controller;
+      },
+      // The reader stopped, for example past the most it reads of a source.
+      cancel: () => {
+        this.destroy();
+      },
+    });
+    // A destroy with an error is reported to the reader, never thrown.
+    this.on("error", () => {});
+    this.on("close", () => {
+      if (this.finished) return;
+      this.#onHead(null);
+      try {
+        this.#controller?.error(new Error("The internal response was closed before it ended"));
+      } catch {
+        /* the body was already closed */
+      }
+    });
+  }
+
+  get connection(): null {
+    return null;
+  }
+
+  setHeader(name: string, value: HeaderValue): this {
+    this.#headers.set(name.toLowerCase(), { name, value });
+    return this;
+  }
+
+  appendHeader(name: string, value: string | readonly string[]): this {
+    const existing = this.#headers.get(name.toLowerCase())?.value;
+    const values = Array.isArray(value) ? value : [value as string];
+    const merged =
+      existing === undefined
+        ? values
+        : [...(Array.isArray(existing) ? existing : [String(existing)]), ...values];
+    return this.setHeader(name, merged);
+  }
+
+  getHeader(name: string): HeaderValue | undefined {
+    return this.#headers.get(name.toLowerCase())?.value;
+  }
+
+  getHeaders(): Record<string, HeaderValue> {
+    const headers: Record<string, HeaderValue> = {};
+    for (const [key, { value }] of this.#headers) headers[key] = value;
+    return headers;
+  }
+
+  getHeaderNames(): string[] {
+    return [...this.#headers.keys()];
+  }
+
+  hasHeader(name: string): boolean {
+    return this.#headers.has(name.toLowerCase());
+  }
+
+  removeHeader(name: string): void {
+    this.#headers.delete(name.toLowerCase());
+  }
+
+  writeHead(
+    statusCode: number,
+    statusMessage?: string | Record<string, HeaderValue> | readonly unknown[],
+    headers?: Record<string, HeaderValue> | readonly unknown[],
+  ): this {
+    if (typeof statusMessage === "string") {
+      this.statusMessage = statusMessage;
+    } else {
+      headers = statusMessage;
+    }
+    if (Array.isArray(headers)) {
+      // A flat [name, value, ...] list, or a list of [name, value] pairs.
+      if (headers.length > 0 && Array.isArray(headers[0])) {
+        for (const [name, value] of headers as [string, HeaderValue][]) {
+          this.appendHeader(name, Array.isArray(value) ? value : String(value));
+        }
+      } else {
+        for (let i = 0; i + 1 < headers.length; i += 2) {
+          this.appendHeader(String(headers[i]), String(headers[i + 1]));
+        }
+      }
+    } else if (headers) {
+      for (const [name, value] of Object.entries(headers as Record<string, HeaderValue>)) {
+        if (value !== undefined) this.setHeader(name, value);
+      }
+    }
+    this.statusCode = statusCode;
+    this.#commit();
+    return this;
+  }
+
+  flushHeaders(): void {
+    this.#commit();
+  }
+
+  writeContinue(): void {}
+
+  writeEarlyHints(): void {}
+
+  _implicitHeader(): void {
+    this.#commit();
+  }
+
+  setTimeout(): this {
+    return this;
+  }
+
+  override write(
+    chunk: unknown,
+    encoding?: BufferEncoding | ((error?: Error | null) => void),
+    callback?: (error?: Error | null) => void,
+  ): boolean {
+    if (typeof encoding === "function") {
+      callback = encoding;
+      encoding = undefined;
+    }
+    this.#commit();
+    if (!this.destroyed && chunk != null) {
+      const bytes =
+        typeof chunk === "string"
+          ? Buffer.from(chunk, encoding)
+          : ArrayBuffer.isView(chunk)
+            ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+            : new Uint8Array(chunk as ArrayBuffer);
+      if (bytes.byteLength > 0 && !isNullBodyStatus(this.statusCode)) {
+        try {
+          // A copy, since a writer may reuse its buffer.
+          this.#controller?.enqueue(bytes.slice());
+        } catch {
+          /* the reader stopped */
+        }
+      }
+    }
+    callback?.();
+    return true;
+  }
+
+  override end(
+    chunk?: unknown,
+    encoding?: BufferEncoding | (() => void),
+    callback?: () => void,
+  ): this {
+    if (typeof chunk === "function") {
+      callback = chunk as () => void;
+      chunk = undefined;
+    } else if (typeof encoding === "function") {
+      callback = encoding;
+      encoding = undefined;
+    }
+    if (this.destroyed || this.finished) return this;
+    if (chunk != null) this.write(chunk, encoding);
+    this.#commit();
+    this.finished = true;
+    try {
+      this.#controller?.close();
+    } catch {
+      /* the reader stopped */
+    }
+    super.end(callback);
+    return this;
+  }
+
+  override _write(chunk: unknown, encoding: BufferEncoding, callback: () => void): void {
+    this.write(chunk, encoding);
+    callback();
+  }
+
+  #commit(): void {
+    if (this.headersSent) return;
+    this.headersSent = true;
+    const status = this.statusCode;
+    if (!Number.isInteger(status) || status < 200 || status > 599) {
+      this.#onHead(null);
+      return;
+    }
+    const headers = new Headers();
+    try {
+      for (const { name, value } of this.#headers.values()) {
+        if (Array.isArray(value)) {
+          for (const item of value) headers.append(name, String(item));
+        } else {
+          headers.set(name, String(value));
+        }
+      }
+    } catch {
+      this.#onHead(null);
+      return;
+    }
+    this.#onHead(
+      new Response(isNullBodyStatus(status) ? null : this.#body, {
+        status,
+        statusText: this.statusMessage,
+        headers,
+      }),
+    );
+  }
+}
+
+type ConnectHandler = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  next: (error?: unknown) => void,
+) => void;
+
+/**
+ * Dispatch local image sources through a Connect middleware stack, such as a
+ * Vite dev or preview server's, as Next.js' fetchInternalImage dispatches them
+ * through its router. The request carries no header but Host, which Vite's
+ * host check and the URL the handlers build read.
+ */
+export function createNodeImageSourceHost(handler: ConnectHandler): NodeImageSourceHost {
+  return (req, sourceUrl, method, signal) =>
+    new Promise<Response | null>((resolve) => {
+      if (signal.aborted) {
+        resolve(null);
+        return;
+      }
+      const headers: IncomingHttpHeaders = {};
+      if (req.headers.host) headers.host = req.headers.host;
+      const mockedReq = new MockedRequest(sourceUrl, method, headers, req.socket);
+      const mockedRes = new MockedResponse(mockedReq, resolve);
+      // Like Next.js, an aborted image request stops whatever is writing the
+      // source.
+      const onAbort = () => mockedRes.destroy();
+      signal.addEventListener("abort", onAbort, { once: true });
+      mockedRes.once("close", () => signal.removeEventListener("abort", onAbort));
+      try {
+        handler(
+          mockedReq as unknown as IncomingMessage,
+          mockedRes as unknown as ServerResponse,
+          (error) => {
+            if (error) console.error("[vinext] Image source request failed:", error);
+            resolve(null);
+            mockedRes.destroy();
+          },
+        );
+      } catch (error) {
+        console.error("[vinext] Image source request failed:", error);
+        resolve(null);
+        mockedRes.destroy();
+      }
+    });
+}

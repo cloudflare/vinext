@@ -942,6 +942,21 @@ export type ImageHandlers = {
   ) => Promise<Response>;
 };
 
+export type HandleImageOptimizationOptions = {
+  /**
+   * The dev server's endpoint: like Next.js in dev, it accepts the blur
+   * placeholder's size and quality, skips `images.localPatterns`, and serves
+   * a source that is not a build asset with `max-age=0`.
+   */
+  isDev?: boolean;
+};
+
+/**
+ * Next.js's dev Cache-Control for an image whose source is not a build asset
+ * (setResponseHeaders in packages/next/src/server/image-optimizer.ts).
+ */
+const DEV_SOURCE_IMAGE_CACHE_CONTROL = "public, max-age=0, must-revalidate";
+
 /**
  * Handle image optimization requests.
  *
@@ -955,8 +970,9 @@ export async function handleImageOptimization(
   handlers: ImageHandlers,
   allowedWidths?: number[],
   imageConfig?: ImageConfig,
+  options: HandleImageOptimizationOptions = {},
 ): Promise<Response> {
-  const state = { routeSource: false };
+  const state = { routeSource: false, isDev: options.isDev === true };
   const response = await optimizeImageRequest(request, handlers, allowedWidths, imageConfig, state);
   return state.routeSource ? notModifiedImageResponse(request, response) : response;
 }
@@ -997,10 +1013,11 @@ async function optimizeImageRequest(
   handlers: ImageHandlers,
   allowedWidths: number[] | undefined,
   imageConfig: ImageConfig | undefined,
-  state: { routeSource: boolean },
+  state: { routeSource: boolean; isDev: boolean },
 ): Promise<Response> {
   const url = new URL(request.url);
   const params = parseImageParams(url, allowedWidths, imageConfig?.qualities, {
+    isDev: state.isDev,
     localPatterns: imageConfig?.localPatterns,
   });
 
@@ -1013,6 +1030,8 @@ async function optimizeImageRequest(
   // Fetch source image
   const limit = imageConfig?.maximumResponseBody ?? DEFAULT_MAXIMUM_RESPONSE_BODY;
   let fetchedSource = await handlers.fetchAsset(imageUrl, request);
+  // Read before a route's source is buffered into a response of its own.
+  const isBuildAsset = isImageBuildAsset(fetchedSource);
   if (isRouteImageSource(fetchedSource)) {
     state.routeSource = true;
     fetchedSource = await bufferRouteImageSource(fetchedSource, limit, request.signal);
@@ -1022,7 +1041,6 @@ async function optimizeImageRequest(
   // A route's buffered body is replayed rather than rendered again.
   const refetchSource = () =>
     replayImageSource(bufferedSource) ?? handlers.fetchAsset(imageUrl, request);
-  const isBuildAsset = isImageBuildAsset(fetchedSource);
   const source = await withSniffedImageContentType(fetchedSource);
   if (!source.ok || !source.body) {
     return invalidImageSourceResponse();
@@ -1042,11 +1060,10 @@ async function optimizeImageRequest(
   // Like Next.js, serve a format it does not optimize as-is, SVG included
   // once dangerouslyAllowSVG admitted it above.
   const sourceMediaType = imageMediaType(sourceContentType);
-  const sourceCacheControl = sourceImageCacheControl(
-    isBuildAsset,
-    source.headers.get("Cache-Control"),
-    imageConfig,
-  );
+  const sourceCacheControl =
+    state.isDev && !isBuildAsset
+      ? DEV_SOURCE_IMAGE_CACHE_CONTROL
+      : sourceImageCacheControl(isBuildAsset, source.headers.get("Cache-Control"), imageConfig);
   if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
     const response = createPassthroughImageResponse(
       source,

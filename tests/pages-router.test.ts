@@ -4607,6 +4607,70 @@ describe("Pages Router dev server origin check", () => {
       expect(res.headers.get("location"), source).toBeNull();
     }
   });
+
+  // Next.js runs the image endpoint in dev too, fetching a local source
+  // in-process (fetchInternalImage): test/e2e/image-optimizer/util.ts, which
+  // also runs under `next dev`, expects the image with its headers there, and
+  // setResponseHeaders sends `max-age=0` in dev.
+  it("serves a local /_next/image source with the image headers instead of redirecting", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    expect(res.headers.get("content-security-policy")).toBe(
+      "script-src 'none'; frame-src 'none'; sandbox;",
+    );
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-disposition")).toBe("inline");
+    const etag = res.headers.get("etag");
+    expect(etag).toMatch(/^[\w-]+$/);
+    const file = await fsp.readFile(path.join(FIXTURE_DIR, "public/heart.png"));
+    expect(Buffer.from(await res.arrayBuffer()).equals(file)).toBe(true);
+
+    // fetch() adds `Cache-Control: no-cache` to a conditional request, which
+    // forces a full response, so revalidate over raw HTTP like a browser does.
+    const notModified = await new Promise<{ status?: number; etag?: string | string[] }>(
+      (resolve, reject) => {
+        httpGet(
+          `${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`,
+          { headers: { "If-None-Match": etag! } },
+          (response) => {
+            response.resume();
+            response.on("end", () =>
+              resolve({ status: response.statusCode, etag: response.headers.etag }),
+            );
+          },
+        ).on("error", reject);
+      },
+    );
+    expect(notModified).toEqual({ status: 304, etag });
+  });
+
+  it("refuses an SVG dev /_next/image source without dangerouslyAllowSVG", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await res.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  it("runs a dev /_next/image source with the image request's method", async () => {
+    const imageUrl = `${baseUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fmethod&w=64&q=75`;
+    const post = await fetch(imageUrl, { method: "POST", body: "ignored", redirect: "manual" });
+    expect(post.status).toBe(200);
+    expect(post.headers.get("content-type")).toBe("image/png");
+    await post.arrayBuffer();
+
+    for (const method of ["GET", "HEAD"]) {
+      const res = await fetch(imageUrl, { method, redirect: "manual" });
+      expect(res.status, method).toBe(400);
+      await res.arrayBuffer();
+    }
+  });
 });
 
 // Ported from Next.js: test/development/basic/allowed-dev-origins.test.ts
