@@ -263,6 +263,11 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
     props: Readonly<Record<string, unknown>>,
   ) => ReactNode;
   searchParams: unknown;
+  /**
+   * In a loading-shell prefetch whose loading boundary is the owner's
+   * segment, each slot's prop is that fallback, without its page or layouts.
+   */
+  renderLoadingShell?: () => ReactNode;
 }): NestedSlotLayoutProps | null {
   const result: NestedSlotLayoutProps = { props: {}, segmentMap: {} };
   // Only the params above the owner reach its slots: those the enclosing
@@ -290,6 +295,16 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
     };
     if (input.searchParams !== undefined) pageProps.searchParams = input.searchParams;
     const providerId = `${input.providerId}@${nestedSlot.name}`;
+    const segments = resolveAppPageLayoutSegmentProviderSegments(nestedSegments, 0, params);
+    if (input.renderLoadingShell) {
+      result.props[nestedSlot.name] = (
+        <LayoutSegmentProvider providerId={providerId} segmentMap={{ children: segments }}>
+          {input.renderLoadingShell()}
+        </LayoutSegmentProvider>
+      );
+      result.segmentMap[nestedSlot.name] = segments;
+      continue;
+    }
     const branchSegments = [...input.ownerSegments, ...nestedSegments];
     // Each page and layout is keyed by the segments above it, so a changed
     // dynamic segment remounts what sits below it and keeps what is above, as
@@ -351,7 +366,6 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
         </LayoutSegmentProvider>
       );
     }
-    const segments = resolveAppPageLayoutSegmentProviderSegments(nestedSegments, 0, params);
     // Next.js's LayoutRouter gives every parallel route its own
     // RedirectBoundary, so a nested slot's redirect() keeps the layouts
     // around it mounted, as a slot's does.
@@ -2335,9 +2349,16 @@ export function buildAppPageElements<
 
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
       // A layout inside the slot's own branch gets its own `@slot`s as props.
+      // In a loading-shell prefetch, Next.js's createComponentTree still gives
+      // the layout at the loading boundary a prop for each parallel route,
+      // each showing that segment's loading fallback.
+      const PrefetchShellLoadingComponent =
+        prefetchSlotLoadingEntry && treePosition === prefetchSlotLoadingEntry.treePosition
+          ? getDefaultExport(prefetchSlotLoadingEntry.loadingModule)
+          : null;
       const nestedSlotLayoutProps =
         hasSlotTreeOverride ||
-        prefetchSlotLoadingEntry ||
+        (prefetchSlotLoadingEntry && !PrefetchShellLoadingComponent) ||
         !(overrideOrPageComponent || rendersDefaultInLayout)
           ? null
           : createNestedSlotLayoutProps({
@@ -2370,6 +2391,9 @@ export function buildAppPageElements<
                   resolveSlotNotFoundBoundary(treePosition),
                 ),
               searchParams: options.searchParams,
+              ...(PrefetchShellLoadingComponent
+                ? { renderLoadingShell: () => <PrefetchShellLoadingComponent /> }
+                : null),
             });
       if (nestedSlotLayoutProps) {
         for (const [slotName, element] of Object.entries(nestedSlotLayoutProps.props)) {
