@@ -417,12 +417,14 @@ function prepareUseCacheFillTimeout(
 }
 
 /**
- * Opens the call's read of the owning prerender, once its key is built and
- * before its lookup, like Next.js's `cacheSignal.beginRead()` before
- * `cacheHandler.get()` (use-cache-wrapper.ts): the prerender waits for the call
- * from here, not only once its fill arms the timer, so a page that doesn't wait
- * on the call can't settle while the lookup still runs. The read ends when the
- * call settles or suspends.
+ * Opens the call's read of the owning prerender before its lookup, like
+ * Next.js's `cacheSignal.beginRead()` before `cacheHandler.get()`
+ * (use-cache-wrapper.ts): the prerender waits for the call from here, not only
+ * once its fill arms the timer, so a page that doesn't wait on the call can't
+ * settle while the lookup still runs. A call that builds its key opens it
+ * before that (`startUseCacheInputTimeout`), since vinext doesn't cut off a
+ * hanging input within a tick as Next.js's final render does. The read ends
+ * when the call settles or suspends.
  */
 function beginPrerenderCacheRead(timeout: UseCacheFillTimeoutCall | undefined): void {
   if (!timeout?.track || timeout.endRead) return;
@@ -431,6 +433,58 @@ function beginPrerenderCacheRead(timeout: UseCacheFillTimeoutCall | undefined): 
       timeout.endRead = resolve;
     }),
   );
+}
+
+function boundUseCacheInput<T>(
+  timeout: UseCacheInputTimeout | undefined,
+  input: Promise<T>,
+): Promise<T> {
+  return timeout ? timeout.bound(input) : input;
+}
+
+type UseCacheInputTimeout = {
+  /** Aborts the serialization of the call's arguments when the timer fires. */
+  signal: AbortSignal;
+  /** Rejects with the call's timeout error if `input` hasn't settled in time. */
+  bound: <T>(input: Promise<T>) => Promise<T>;
+  clear: () => void;
+};
+
+/**
+ * Bounds the building of a prerender call's key, before its fill can start.
+ * Its arguments and closure captures can be promises that never resolve, and
+ * then serializing them never ends. Next.js aborts that serialization
+ * (`createHangingInputAbortSignal` in dynamic-rendering.ts, passed to
+ * `encodeReply`) once its final render reaches its last stage, and the fill
+ * then times out on the missing input. vinext has no prospective render that
+ * fills the caches an input waits on first, so it can't cut inputs off early
+ * without failing pages whose inputs are other cache calls. The input gets the
+ * fill's timeout instead, and fails with the same error. The call's read of
+ * the owning prerender opens here, so a page that doesn't wait on the call
+ * still fails.
+ */
+function startUseCacheInputTimeout(
+  timeout: UseCacheFillTimeoutCall | undefined,
+): UseCacheInputTimeout | undefined {
+  if (!timeout) return undefined;
+  beginPrerenderCacheRead(timeout);
+  const { error, record } = timeout;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      record(error);
+      reject(error);
+      controller.abort(error);
+    }, getUseCacheFillTimeoutMs());
+  });
+  // Only a race that is still pending observes the rejection.
+  timedOut.catch(() => {});
+  return {
+    signal: controller.signal,
+    bound: (input) => Promise.race([input, timedOut]),
+    clear: () => clearTimeout(timer),
+  };
 }
 
 /**
@@ -1360,7 +1414,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     // before the fill settles must still settle it, or later requests for the
     // key would wait on it forever.
     let registeredFillLeader: CacheFillLeader | undefined;
-    const lookupAndFill = async (): Promise<TResult> => {
+    const lookupAndFill = async (
+      inputTimeout: UseCacheInputTimeout | undefined,
+    ): Promise<TResult> => {
       const codec = await getRscModule();
       const clientReferences = codec.createClientTemporaryReferenceSet();
       const serverReferences = codec.createTemporaryReferenceSet();
@@ -1383,7 +1439,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       };
       const keySeed = getUseCacheKeySeed();
       const captures =
-        !replay && options.decryptCaptures ? await options.decryptCaptures(args[0]) : undefined;
+        !replay && options.decryptCaptures
+          ? await boundUseCacheInput(inputTimeout, options.decryptCaptures(args[0]))
+          : undefined;
       const hasCaptureEnvelope = captures !== undefined;
       // Like Next.js (use-cache-wrapper.ts, `isPageSegmentFunction`), page
       // semantics come only from the invocation: the page component, page
@@ -1447,9 +1505,17 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const flightArguments =
         replay ??
         (await snapshotFlightReply(
-          await rsc.encodeReply(keyArgs, { temporaryReferences: clientReferences }),
+          await boundUseCacheInput(
+            inputTimeout,
+            rsc.encodeReply(keyArgs, {
+              temporaryReferences: clientReferences,
+              signal: inputTimeout?.signal,
+            }),
+          ),
           isPageInvocation ? pagePropsArgIndex : undefined,
         ));
+      // The key is built: from here the fill's own timer bounds the call.
+      inputTimeout?.clear();
       if (!replay && layoutPropsArgIndex !== -1) {
         flightArguments.layoutPropsIndex = layoutPropsArgIndex;
       }
@@ -2121,7 +2187,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     };
     return runWithUseCacheFillTimeout(fillTimeout, () =>
       trackPprFallbackShellCacheTask(() => {
-        const lookup = lookupAndFill();
+        const inputTimeout = replay ? undefined : startUseCacheInputTimeout(fillTimeout);
+        const lookup = lookupAndFill(inputTimeout);
+        if (inputTimeout) lookup.then(inputTimeout.clear, inputTimeout.clear);
         // A failed function has already failed the fill (only the first
         // settlement counts); any other failure lets joiners run their own lookup.
         lookup.catch(() => registeredFillLeader?.settle(null));

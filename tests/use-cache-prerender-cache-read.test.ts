@@ -171,6 +171,58 @@ describe("prerender cache reads", () => {
     expect(serializedAfterTimeout).toBe(false);
   });
 
+  it("fails the page when a detached call's argument never resolves", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { prerender } = await setUp(0);
+    const awaitsInput = registerCachedFunction(
+      async (input: Promise<string>) => await input,
+      "test:prerender-cache-read-hanging-input",
+      "remote",
+    );
+
+    const response = await prerender(() => {
+      // Serializing the argument never ends, so the call's key is never built.
+      void awaitsInput(new Promise<string>(() => {})).catch(() => {});
+      return new Response("rendered");
+    });
+
+    expect(response.status).toBe(500);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('Route "/page": A `"use cache"` function took too long'),
+      }),
+    );
+  });
+
+  it("accepts a call whose argument is another call that settles later", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    // Each lookup takes 50ms, so the argument resolves well after a tick.
+    const { prerender } = await setUp(50);
+    const inner = registerCachedFunction(
+      async () => "data",
+      "test:prerender-cache-read-input-inner",
+      "remote",
+    );
+    const outer = registerCachedFunction(
+      async (input: Promise<string>) => `outer:${await input}`,
+      "test:prerender-cache-read-input-outer",
+      "remote",
+    );
+
+    let result = "";
+    const response = await prerender(() => {
+      void outer(inner()).then((value) => {
+        result = value;
+      });
+      return new Response("rendered");
+    });
+
+    expect(response.status).toBe(200);
+    expect(result).toBe("outer:data");
+  });
+
   it("accepts the page once its detached call settles", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
