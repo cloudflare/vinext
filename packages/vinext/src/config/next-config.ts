@@ -2899,19 +2899,23 @@ function normalizeAliasEntries(
 }
 
 /**
- * Webpack's `resolve.alias` is per compiler, so a config may set a key to
- * `false` only when `isServer` is (or isn't) true. The client probe's aliases
- * apply in every environment, so they keep a `false` key only when the server
- * probe sets it to `false` too. A key set to `false` for one compiler only is
- * ignored, as before `false` aliases were supported.
+ * Webpack's `resolve.alias` is per compiler: Next.js calls the `webpack` hook
+ * for the client, Node.js server and Edge server compilers, so a config may set
+ * a key to `false` for only some of them (`isServer`, `nextRuntime`). The client
+ * probe's aliases apply in every environment, so they keep a `false` key only
+ * when every other compiler's probe sets it to `false` too. A key set to
+ * `false` for some compilers only is ignored, as before `false` aliases were
+ * supported.
  */
-function dropOneSidedFalseAliases(
+function dropPartialFalseAliases(
   clientAliases: Record<string, string>,
-  serverAliases: Record<string, string>,
+  otherAliases: Record<string, string>[],
 ): Record<string, string> {
   return Object.fromEntries(
     Object.entries(clientAliases).filter(
-      ([key, value]) => value !== EMPTY_ALIAS_TARGET || serverAliases[key] === EMPTY_ALIAS_TARGET,
+      ([key, value]) =>
+        value !== EMPTY_ALIAS_TARGET ||
+        otherAliases.every((aliases) => aliases[key] === EMPTY_ALIAS_TARGET),
     ),
   );
 }
@@ -3013,10 +3017,7 @@ async function probeWebpackConfig(
     // server-side code during the same build.
     invokeLoaderSideEffects(clientProbe.rules, root);
     return {
-      aliases: dropOneSidedFalseAliases(
-        normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
-        normalizeAliasEntries(serverProbe.config.resolve?.alias, root),
-      ),
+      aliases: await resolveWebpackAliases(config, root, dev, clientProbe, serverProbe),
       mdx: extractMdxOptionsFromRules(clientProbe.rules),
       nextIntlCatalogLoader: extractNextIntlCatalogLoader(clientProbe.rules),
       resolveExtensions: clientProbe.resolveExtensions,
@@ -3043,6 +3044,41 @@ async function probeWebpackConfig(
       instrumentationServerValueInjections: {},
     };
   }
+}
+
+/**
+ * The client probe's aliases, less any `false` alias that the Node.js or Edge
+ * server compiler doesn't also set to `false`. The Edge server compiler is
+ * probed only when a `false` alias is left to check, so configs without one
+ * run the `webpack` hook no more often than before. If that probe throws, the
+ * `false` aliases are dropped.
+ */
+async function resolveWebpackAliases(
+  config: NextConfig,
+  root: string,
+  dev: boolean,
+  // oxlint-disable-next-line typescript/no-explicit-any
+  clientProbe: { config: any },
+  // oxlint-disable-next-line typescript/no-explicit-any
+  serverProbe: { config: any },
+): Promise<Record<string, string>> {
+  const aliases = dropPartialFalseAliases(
+    normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
+    [normalizeAliasEntries(serverProbe.config.resolve?.alias, root)],
+  );
+  if (!Object.values(aliases).includes(EMPTY_ALIAS_TARGET)) return aliases;
+  let edgeAliases: Record<string, string> = {};
+  try {
+    const edgeProbe = await runWebpackConfigProbe(config, root, {
+      dev,
+      isServer: true,
+      nextRuntime: "edge",
+    });
+    edgeAliases = normalizeAliasEntries(edgeProbe.config.resolve?.alias, root);
+  } catch {
+    // Keep `edgeAliases` empty, so every `false` alias is dropped below.
+  }
+  return dropPartialFalseAliases(aliases, [edgeAliases]);
 }
 
 // Sentry's unchanged `withSentryConfig` emits its route manifest through the

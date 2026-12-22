@@ -1956,11 +1956,13 @@ module.exports = function withManifest(config = {}) {
     fs.writeFileSync(
       path.join(tmpDir, "next.config.js"),
       `module.exports = {
-        webpack(config, { isServer }) {
+        webpack(config, { isServer, nextRuntime }) {
           config.resolve = config.resolve || {};
           config.resolve.alias = config.resolve.alias || {};
           config.resolve.alias["some-lib"] = false;
           config.resolve.alias[isServer ? "server-lib" : "client-lib"] = false;
+          if (nextRuntime !== "edge") config.resolve.alias["not-edge-lib"] = false;
+          if (nextRuntime === "edge") config.resolve.alias["edge-lib"] = false;
           return config;
         }
       };`,
@@ -1970,9 +1972,33 @@ module.exports = function withManifest(config = {}) {
     const config = await resolveNextConfig(rawConfig, tmpDir);
 
     expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
-    // A key set to `false` for one compiler only is ignored.
+    // A key set to `false` for only some of the client, Node.js server and
+    // Edge server compilers is ignored.
     expect(config.aliases).not.toHaveProperty("client-lib");
     expect(config.aliases).not.toHaveProperty("server-lib");
+    expect(config.aliases).not.toHaveProperty("not-edge-lib");
+    expect(config.aliases).not.toHaveProperty("edge-lib");
+  });
+
+  it("drops webpack false aliases when the Edge server probe throws", async () => {
+    tmpDir = makeTempDir();
+
+    const runtimes: unknown[] = [];
+    const rawConfig = {
+      webpack: (webpackConfig: any, options: any) => {
+        runtimes.push(options.nextRuntime);
+        if (options.nextRuntime === "edge") throw new Error("edge only");
+        webpackConfig.resolve.alias["some-lib"] = false;
+        webpackConfig.resolve.alias["wrapped/config"] = "./config/request.ts";
+        return webpackConfig;
+      },
+    };
+
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(runtimes).toEqual([undefined, "nodejs", "edge"]);
+    expect(config.aliases).not.toHaveProperty("some-lib");
+    expect(config.aliases["wrapped/config"]).toBe(canonical(tmpDir, "config/request.ts"));
   });
 
   it("does not attribute turbopack aliases to webpack support warnings", async () => {
