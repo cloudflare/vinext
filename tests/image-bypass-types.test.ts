@@ -510,7 +510,7 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
   bytes.set(STATIC_PNG);
   const rejectUnread = async () => Promise.reject(new Error("unsupported"));
 
-  function source(contentLength: string | null) {
+  function source(contentLength: string | null, etag: string | null = null) {
     const fetched = { cancelled: [] as boolean[] };
     return {
       fetched,
@@ -529,10 +529,34 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
         });
         const headers = new Headers({ "Content-Type": "image/png" });
         if (contentLength !== null) headers.set("Content-Length", contentLength);
+        if (etag !== null) headers.set("ETag", etag);
         return new Response(body, { status: 200, headers });
       },
     };
   }
+
+  it("fetches a source again after a transform read part of it and released it", async () => {
+    // A source without an ETag is hashed whole, so a partly read body must
+    // not be hashed and served truncated.
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(bytes, 64).body, {
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      },
+      transformImage: async (body) => {
+        const reader = body.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw new Error("transform failed after reading a chunk");
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(fetches).toBe(2);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
 
   it("cancels the source detection read before fetching it again", async () => {
     const { fetched, fetchAsset } = source(null);
@@ -561,13 +585,65 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
     );
     expect(response.status).toBe(413);
 
+    // A source with an ETag streams, and errors once it passes the limit.
     const streamed = await handleImageOptimization(
+      imageRequest,
+      { fetchAsset: source(null, '"v1"').fetchAsset, transformImage: rejectUnread },
+      undefined,
+      { maximumResponseBody: 80 },
+    );
+    await expect(streamed.arrayBuffer()).rejects.toThrow();
+
+    // Like Next.js, which hashes a source without an ETag (extractEtag), one
+    // is read whole to hash it, and answers 413 past the limit.
+    const hashed = await handleImageOptimization(
       imageRequest,
       { fetchAsset: source(null).fetchAsset, transformImage: rejectUnread },
       undefined,
       { maximumResponseBody: 80 },
     );
-    await expect(streamed.arrayBuffer()).rejects.toThrow();
+    expect(hashed.status).toBe(413);
+    expect(await hashed.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  it("checks a source within images.maximumResponseBody before answering its ETag with 304", async () => {
+    // Next.js reads the source within the limit before its ETag check, so a
+    // conditional request for a source it cannot serve gets no 304.
+    const handlers = { fetchAsset: source(null, '"v1"').fetchAsset, transformImage: rejectUnread };
+    const full = await handleImageOptimization(imageRequest, handlers);
+    const etag = full.headers.get("ETag")!;
+    expect(etag).toBeTruthy();
+    const conditional = new Request(imageRequest.url, { headers: { "If-None-Match": etag } });
+
+    const tooLarge = await handleImageOptimization(conditional, handlers, undefined, {
+      maximumResponseBody: 80,
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    const withinLimit = await handleImageOptimization(conditional, handlers, undefined, {
+      maximumResponseBody: 158,
+    });
+    expect(withinLimit.status).toBe(304);
+    expect(withinLimit.headers.get("ETag")).toBe(etag);
+
+    // A source served as-is that fails while it streams.
+    const failing = await handleImageOptimization(conditional, {
+      fetchAsset: async () => {
+        let sent = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) return controller.error(new Error("source failed"));
+            sent = true;
+            controller.enqueue(new Uint8Array([0, 0, 1, 0]));
+          },
+        });
+        return new Response(body, {
+          headers: { "Content-Type": "image/x-icon", ETag: '"v1"' },
+        });
+      },
+    });
+    expect(failing.status).toBe(500);
   });
 });
 
@@ -633,6 +709,98 @@ describe("handleImageOptimization animation detection memory", () => {
         expect(sameBytes(received, bytes), contentType).toBe(true);
       }
     }
+  });
+
+  // Next.js serves an animated image with the ETag and max-age of the source
+  // whose bytes it sends (upstreamEtag, getMaxAge in image-optimizer.ts).
+  it("sends the ETag and max-age of the source fetched again", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(animatedGif, 65_536).body, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/gif",
+            ETag: `"v${fetches}"`,
+            "Cache-Control": fetches === 1 ? "public, max-age=60" : "public, max-age=86400",
+          },
+        });
+      },
+      transformImage: async () => new Response("transformed"),
+    });
+    expect(response.status).toBe(200);
+    expect(fetches).toBe(2);
+    expect(response.headers.get("etag")).toBe(Buffer.from('"v2"').toString("base64url"));
+    expect(response.headers.get("cache-control")).toBe("public, max-age=86400, must-revalidate");
+    expect(sameBytes(new Uint8Array(await response.arrayBuffer()), animatedGif)).toBe(true);
+  });
+
+  it("gives an image transformed from the source fetched again that source's max-age", async () => {
+    const stillWebp = new Uint8Array(3_000_000);
+    stillWebp.set(STATIC_WEBP);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(stillWebp, 65_536).body, {
+          headers: {
+            "Content-Type": "image/webp",
+            "Cache-Control": fetches === 1 ? "public, max-age=86400" : "public, max-age=60",
+          },
+        });
+      },
+      transformImage: async (input) => {
+        await new Response(input).arrayBuffer();
+        return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(fetches).toBe(2);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=14400, must-revalidate");
+  });
+
+  it("refuses a source fetched again whose type is no longer allowed", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(animatedGif, 65_536).body, {
+              headers: { "Content-Type": "image/gif" },
+            })
+          : new Response("<svg xmlns='http://www.w3.org/2000/svg'></svg>", {
+              headers: { "Content-Type": "image/svg+xml" },
+            });
+      },
+      transformImage: async () => new Response("transformed"),
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  it("answers that a source fetched again that is no image isn't a valid image", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(animatedGif, 65_536).body, {
+              headers: { "Content-Type": "image/gif" },
+            })
+          : new Response("<!doctype html><title>Not an image</title>", {
+              headers: { "Content-Type": "text/html" },
+            });
+      },
+      transformImage: async () => new Response("transformed"),
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe("The requested resource isn't a valid image.");
   });
 });
 

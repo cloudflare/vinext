@@ -18771,6 +18771,30 @@ describe("next/font/local shim", () => {
     expect(woff!.type).toBe("font/woff");
   });
 
+  // With an absolute assetPrefix, Vite names a font asset by its CDN URL, which
+  // Next.js preloads too.
+  it("collects preload data for fonts on an absolute assetPrefix", async () => {
+    const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
+    const href = "https://cdn.example.com/_next/static/media/cdn-local.abc.woff2";
+    fontLocal.default({ src: href });
+    expect(fontLocal.getSSRFontPreloads()).toContainEqual({ href, type: "font/woff2" });
+
+    const { createFontLoader, getSSRFontPreloads } =
+      await import("../packages/vinext/src/shims/font-google.js");
+    const googleHref = "https://cdn.example.com/_next/static/media/cdn-google.abc.woff2";
+    createFontLoader("Cdn Font")({
+      subsets: ["latin"],
+      _vinext: {
+        font: {
+          selfHostedCSS: `@font-face{font-family:'Cdn Font';src:url(${googleHref})}`,
+          preloadUrls: [googleHref],
+          cssModule: true,
+        },
+      },
+    });
+    expect(getSSRFontPreloads()).toContainEqual({ href: googleHref, type: "font/woff2" });
+  });
+
   it("does not collect preload data for relative URLs", async () => {
     const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
     const localFont = fontLocal.default;
@@ -31832,7 +31856,10 @@ describe("handleImageOptimization", () => {
     expect(response.status).toBe(200);
     expect(fetchCount).toBe(2);
     expect(response.headers.get("Content-Type")).toBe("image/avif");
-    expect(response.headers.get("ETag")).toBe('"refetched-etag"');
+    // Like Next.js' extractEtag, the source's ETag is sent base64url-encoded.
+    expect(response.headers.get("ETag")).toBe(
+      Buffer.from('"refetched-etag"').toString("base64url"),
+    );
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
     expect(response.headers.get("Vary")).toBe("Accept");
   });
