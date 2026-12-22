@@ -7,8 +7,28 @@ import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-isr-query-context");
 const BASE_PATH = "/app";
+const TEST_REVALIDATE_SECRET = "33".repeat(32);
+const PROD_ERR = {
+  name: "Internal Server Error.",
+  message: "500 - Internal Server Error.",
+  statusCode: 500,
+};
 
 async function buildPagesFixture(root: string, outDir: string): Promise<void> {
+  const previousRevalidateSecret = process.env.__VINEXT_SHARED_REVALIDATE_SECRET;
+  process.env.__VINEXT_SHARED_REVALIDATE_SECRET = TEST_REVALIDATE_SECRET;
+  try {
+    await buildPagesFixtureEnvironments(root, outDir);
+  } finally {
+    if (previousRevalidateSecret === undefined) {
+      delete process.env.__VINEXT_SHARED_REVALIDATE_SECRET;
+    } else {
+      process.env.__VINEXT_SHARED_REVALIDATE_SECRET = previousRevalidateSecret;
+    }
+  }
+}
+
+async function buildPagesFixtureEnvironments(root: string, outDir: string): Promise<void> {
   await build({
     root,
     configFile: false,
@@ -277,10 +297,24 @@ describe("Pages ISR request query context in production", () => {
     const data = nextData(html);
     expect(data.page).toBe("/500");
     expect(data.isPreview).toBe(true);
-    expect(data.err).toEqual({
-      name: "Internal Server Error.",
-      message: "500 - Internal Server Error.",
-      statusCode: 500,
+    expect(data.err).toEqual(PROD_ERR);
+  });
+
+  // An authorized on-demand revalidation bypasses the stored /500 document too:
+  // Next.js's response cache re-renders under `isOnDemandRevalidate`, and the
+  // render gets `err: getRequestMeta(req, "invokeError")` (pages-handler.ts).
+  // Last in this file, since that render replaces the stored /500 document.
+  it("serializes the production error into an on-demand /500 render", async () => {
+    const res = await fetch(`${baseUrl}${BASE_PATH}/throws/on-demand`, {
+      headers: { "x-prerender-revalidate": TEST_REVALIDATE_SECRET },
     });
+    const html = await res.text();
+    expect(res.status).toBe(500);
+    expect(html).toContain("Shared ISR 500");
+    expect(html).not.toContain("Pages ISR query context fixture error");
+    const data = nextData(html);
+    expect(data.page).toBe("/500");
+    expect(data).not.toHaveProperty("isPreview");
+    expect(data.err).toEqual(PROD_ERR);
   });
 });

@@ -1073,12 +1073,19 @@ export function createPagesPageHandler(
           // Next.js puts a generic error into the data of the error page it
           // renders for a render error (render.tsx `serializeError`). A static
           // pages/500 is served as its prerendered document instead, which has
-          // none, so its stored document stays without it. A draft-mode render
-          // bypasses that document (pages-handler.ts builds no cache key under
-          // `isDraftMode`) and renders with the error, so it keeps `err`.
+          // none, so its stored document stays without it. Draft-mode and
+          // on-demand revalidation renders bypass that document (pages-handler.ts
+          // builds no cache key under `isDraftMode`, and the response cache
+          // re-renders under `isOnDemandRevalidate`) and render with the error,
+          // so they keep `err`.
           err:
             err instanceof Error &&
-            !(routePattern === "/500" && isStatusPageIdentity && previewData === false)
+            !(
+              routePattern === "/500" &&
+              isStatusPageIdentity &&
+              previewData === false &&
+              !isOnDemandRevalidate
+            )
               ? serializePagesProductionError()
               : undefined,
           __vinext: {
