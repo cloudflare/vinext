@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { searchForWorkspaceRoot } from "vite";
 import {
+  evictCommonJsModule,
   importExportWithCommonJsFallback,
   loadCommonJsModule,
   shouldRetryAsCommonJs,
@@ -529,9 +530,21 @@ async function importPostcssConfigValue(
       onRunnerKeptOpen,
     });
   }
-  const config = await importExportWithCommonJsFallback(configPath);
+  // Node caches a native import by its URL, and a CommonJS file also in its
+  // require cache, which `close()` clears: a new URL after it reloads it.
+  let config: unknown;
+  try {
+    const mod = await import(`${pathToFileURL(configPath).href}?t=${configGeneration}`);
+    config = mod.default ?? mod;
+  } catch (error) {
+    if (!shouldRetryAsCommonJs(error, configPath)) throw error;
+    config = loadCommonJsModule(configPath);
+  }
   return typeof config === "function" ? config({ ...POSTCSS_CONFIG_CONTEXT }) : config;
 }
+
+/** Bumped when per-file configs are closed, so `.js` configs load anew. */
+let configGeneration = 0;
 
 /**
  * Load a PostCSS config file's plugins the way Turbopack does, or `null` when
@@ -592,7 +605,7 @@ async function loadPostcssConfigPlugins(
 
 /** The parts of PostCSS's plugin API the per-file config plugin uses. */
 type PostcssHelpers = {
-  result: { opts: { from?: string; to?: string }; messages: unknown[] };
+  result: { opts: { from?: string; to?: string; map?: unknown }; messages: unknown[] };
   postcss: (plugins: unknown[]) => {
     process(root: unknown, options: Record<string, unknown>): PromiseLike<{ messages: unknown[] }>;
   };
@@ -642,6 +655,9 @@ export function resolvePerFilePostcssConfig(
   const loaded = new Map<string, Promise<unknown[] | null>>();
   const runnerClosers: Array<() => Promise<void>> = [];
   const close = async () => {
+    // Configs load again after this, from their files as they are then.
+    for (const configPath of loaded.keys()) evictCommonJsModule(configPath);
+    configGeneration++;
     loaded.clear();
     await Promise.all(runnerClosers.splice(0).map((closeRunner) => closeRunner()));
   };
@@ -664,8 +680,10 @@ export function resolvePerFilePostcssConfig(
     return plugins;
   };
 
-  function* candidates(file: string): Generator<string | null> {
-    if (isForeignNodeModule(file, transpiledPackages)) {
+  function* candidates(file: string | null): Generator<string | null> {
+    // A stylesheet that isn't a file (a virtual module) gets the project's
+    // config, as in Turbopack, where it has no directory of its own.
+    if (!file || isForeignNodeModule(file, transpiledPackages)) {
       yield projectConfig;
       return;
     }
@@ -674,7 +692,7 @@ export function resolvePerFilePostcssConfig(
     if (!localFirst) yield findPostcssConfig(path.dirname(file), stopDir);
   }
 
-  async function select(file: string): Promise<PostcssConfigSelection | null> {
+  async function select(file: string | null): Promise<PostcssConfigSelection | null> {
     for (const candidate of candidates(file)) {
       if (!candidate) continue;
       // Turbopack returns a found config through its real path
@@ -695,16 +713,13 @@ export function resolvePerFilePostcssConfig(
         // Vite's postcss-import has already inlined the stylesheet's
         // `@import`s, so they go through the stylesheet's config with it.
         async Once(root: unknown, { result, postcss }: PostcssHelpers) {
-          const from = result.opts.from;
+          const { from, to, map } = result.opts;
           const file = from?.replace(/[?#].*$/, "");
-          if (!from || !file || !path.isAbsolute(file)) return;
-          const selection = await select(file);
+          const selection = await select(file && path.isAbsolute(file) ? file : null);
           if (!selection || selection.plugins.length === 0) return;
-          const { messages } = await postcss(selection.plugins).process(root, {
-            from,
-            to: result.opts.to,
-            map: false,
-          });
+          // The selected plugins see the source map option Vite's own pass
+          // has, as Turbopack passes its `sourceMap` flag.
+          const { messages } = await postcss(selection.plugins).process(root, { from, to, map });
           result.messages.push(...messages);
         },
       },

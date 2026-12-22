@@ -10,7 +10,7 @@ import { createRequire, Module } from "node:module";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import type { InlineConfig, PluginOption } from "vite";
+import type { ESTree, InlineConfig, PluginOption } from "vite";
 import commonjs from "vite-plugin-commonjs";
 import { PHASE_DEVELOPMENT_SERVER } from "vinext/shims/constants";
 import { DEFAULT_PAGE_EXTENSIONS, normalizePageExtensions } from "../routing/file-matcher.js";
@@ -24,6 +24,12 @@ import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 import type { RelayLanguage, ResolvedRelayConfig } from "../plugins/relay.js";
+import { findAstBindingScope, walkAstScopes } from "../plugins/ast-scope.js";
+import {
+  parseProgram,
+  scriptParserLanguage,
+  type ScriptParserLanguage,
+} from "../plugins/ast-utils.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
 type ResolveFilename = (
@@ -1015,8 +1021,8 @@ async function resolveConfigValue(
 }
 
 /**
- * Named export attached by `cjsGlobalsInjectorPlugin` when the source
- * statically looks like it assigns to `module.exports`. Holds the wrapper
+ * Named export attached by `cjsGlobalsInjectorPlugin` when the source reads
+ * `module` or `exports` as free variables. Holds the wrapper
  * `module` object so {@link unwrapConfig} can read back the user's CJS-style
  * export. Pure-ESM configs skip the wrapper entirely and rely on the ESM
  * `default` export instead.
@@ -1027,9 +1033,8 @@ const VINEXT_CJS_EXPORTS_KEY = "__vinext_cjs_exports";
  * Companion named export pointing at the initial empty `{}` that the wrapper
  * is constructed with. Lets {@link unwrapConfig} distinguish "user reassigned
  * or mutated module.exports" from "module.exports is still the untouched
- * empty wrapper" — the latter happens when {@link reassignsModuleExports}
- * matches inside a string or comment (a harmless false positive that should
- * still fall through to the ESM `default` export).
+ * empty wrapper" — the latter happens when the config only reads `module`
+ * or `exports` (and should still fall through to the ESM `default` export).
  */
 const VINEXT_CJS_INITIAL_KEY = "__vinext_cjs_initial_exports";
 
@@ -1042,8 +1047,9 @@ const VINEXT_CJS_INITIAL_KEY = "__vinext_cjs_initial_exports";
  * assignments override any ESM-style exports.
  *
  * The presence of the `__vinext_cjs_exports` named export is the static
- * signal (set by `cjsGlobalsInjectorPlugin` when `reassignsModuleExports`
- * matched) that this file might use CJS-style exports. We then disambiguate
+ * signal (set by `cjsGlobalsInjectorPlugin` when {@link readCjsGlobals}
+ * found a read of `module` or `exports`) that this file might use CJS-style
+ * exports. We then disambiguate
  * "user actually touched module.exports" from "static heuristic was a false
  * positive" by comparing identity against the initial empty wrapper: if
  * `module.exports` is still the original `{}`, fall back to ESM `default`.
@@ -1101,57 +1107,55 @@ export function referencesCjsGlobals(source: string): boolean {
   return /\b(?:__filename|__dirname|require|module|exports)\b/.test(source);
 }
 
-/**
- * Static heuristic: returns true when the source appears to assign to
- * `module.exports` — either via `module.exports = …`, `module.exports.foo = …`,
- * `module.exports[…] = …`, `exports.foo = …` or `exports[…] = …`. Used to decide whether the injector plugin
- * needs to wire up the wrapper `module` object so {@link unwrapConfig} can
- * read back the user's CJS-style export.
- *
- * Pure-ESM configs skip the wrapper entirely, which means a faster transform
- * (no extra `export const` line) and a simpler unwrap path (no need to
- * disambiguate "initial empty object" from "user reassigned to {}").
- *
- * Like {@link referencesCjsGlobals}, false positives are harmless: at worst
- * we emit an unused `__vinext_cjs_exports` named export, and `unwrapConfig`
- * still prefers it (it points at an empty object, which then gets treated
- * as the config — equivalent to today's sentinel logic for pure-ESM files
- * that happen to mention `module.exports` only in a string).
- */
-export function reassignsModuleExports(source: string): boolean {
-  // Match `module.exports` followed by an assignment, `.identifier` and an
-  // assignment, or `[`, and the `exports` shorthand followed by
-  // `.identifier` and an assignment, or `[` (`exports.plugins = …`), which
-  // mutates the same object. The shorthand counts only when the source has no
-  // `exports` binding of its own. Whitespace allowed around the dot.
-  return (
-    MODULE_EXPORTS_ASSIGNMENT_RE.test(source) ||
-    (!declaresOwnBinding(source, "exports") && EXPORTS_SHORTHAND_ASSIGNMENT_RE.test(source))
-  );
-}
-
-/** `=` or a compound assignment operator (`??=`, `||=`, `+=` …), not `==`. */
-const ASSIGNMENT_OPERATOR = String.raw`(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?!=)`;
-const PROPERTY_ASSIGNMENT = String.raw`\.\s*[A-Za-z_$][\w$]*\s*${ASSIGNMENT_OPERATOR}`;
-const MODULE_EXPORTS_ASSIGNMENT_RE = new RegExp(
-  String.raw`\bmodule\s*\.\s*exports\b\s*(?:${ASSIGNMENT_OPERATOR}|${PROPERTY_ASSIGNMENT}|\[)`,
-);
-const EXPORTS_SHORTHAND_ASSIGNMENT_RE = new RegExp(
-  String.raw`(?<![.$]\s*)\bexports\s*(?:${PROPERTY_ASSIGNMENT}|\[)`,
-);
+/** The CommonJS globals {@link cjsGlobalsInjectorPlugin} can provide. */
+const CJS_GLOBAL_NAMES = new Set(["__filename", "__dirname", "require", "module", "exports"]);
 
 /**
- * Static heuristic: whether the source declares or imports its own top-level
- * binding with this name (`const name = …`, `function name`, `class name`,
- * `import name`, `import { name }`, `import { x as name }`,
- * `import * as name`). The CJS globals injector must not declare a second
- * one. Destructured declarations (`const { name } = …`) aren't recognised.
+ * Which CommonJS globals (`__filename`, `__dirname`, `require`, `module`,
+ * `exports`) the source reads as free variables: an identifier that no scope
+ * of the source binds, so it would be the CommonJS module scope's under
+ * Node's `Module._compile`. Property names, object keys, import and export
+ * names and labels aren't reads; neither is a name in a comment or a string,
+ * nor one the source binds itself, at its top level or in a nested scope.
+ * `null` when the source doesn't parse: the runner reports its syntax error.
  */
-function declaresOwnBinding(source: string, name: string): boolean {
-  return new RegExp(
-    String.raw`\b(?:const|let|var|function|class)\s+${name}\b|\bimport\s+${name}\b|\bas\s+${name}\b|` +
-      String.raw`\bimport\s+(?:[\w$]+\s*,\s*)?\{(?:[^}]*,)?\s*${name}\s*[,}]`,
-  ).test(source);
+export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<string> | null {
+  let program: ESTree.Program;
+  try {
+    program = parseProgram(source, { lang, sourceType: "module" });
+  } catch {
+    return null;
+  }
+  const notReads = new Set<ESTree.Node>();
+  const reads = new Set<string>();
+  walkAstScopes(program, (node, scope) => {
+    if (node.type === "MemberExpression" && !node.computed) {
+      notReads.add(node.property);
+    } else if (
+      (node.type === "Property" && !node.computed && !node.shorthand) ||
+      ((node.type === "MethodDefinition" || node.type === "PropertyDefinition") && !node.computed)
+    ) {
+      notReads.add(node.key);
+    } else if (node.type === "ImportSpecifier") {
+      notReads.add(node.imported);
+    } else if (node.type === "ExportSpecifier") {
+      notReads.add(node.exported);
+    } else if (
+      node.type === "LabeledStatement" ||
+      node.type === "BreakStatement" ||
+      node.type === "ContinueStatement"
+    ) {
+      if (node.label) notReads.add(node.label);
+    } else if (
+      node.type === "Identifier" &&
+      CJS_GLOBAL_NAMES.has(node.name) &&
+      !notReads.has(node) &&
+      !findAstBindingScope(scope, node.name)
+    ) {
+      reads.add(node.name);
+    }
+  });
+  return reads;
 }
 
 /**
@@ -1202,40 +1206,42 @@ function cjsGlobalsInjectorPlugin(configPath: string): {
       // pay no cost from this plugin.
       if (!referencesCjsGlobals(code)) return null;
 
+      // Provide only the globals the source reads as free variables: a
+      // config's own binding of a global's name, at any level, keeps it.
+      const reads = readCjsGlobals(code, scriptParserLanguage(normalizedTarget) ?? "ts");
+      if (!reads || reads.size === 0) return null;
+
       const dirname = path.dirname(normalizedTarget);
       // JSON.stringify produces safe JS string literals for paths.
       const filenameLiteral = JSON.stringify(normalizedTarget);
       const dirnameLiteral = JSON.stringify(dirname);
       const requireBaseLiteral = JSON.stringify(path.join(dirname, "package.json"));
-      // A config's own binding of a global's name keeps that name.
-      const hasOwnDirname = declaresOwnBinding(code, "__dirname");
-      const hasOwnFilename = declaresOwnBinding(code, "__filename");
-      const hasOwnRequire = declaresOwnBinding(code, "require");
 
-      // Only wire up the wrapper `module` object — and the corresponding
-      // named export read by unwrapConfig — when the source statically looks
-      // like it assigns to module.exports. Pure-ESM configs avoid the extra
-      // export and the unwrap-by-wrapper code path, and so does a config with
-      // its own `module` binding, whose `module.exports` is its own.
-      const needsModuleWrapper =
-        reassignsModuleExports(code) && !declaresOwnBinding(code, "module");
-      const moduleLines = needsModuleWrapper
-        ? `const __vinextInitialExports = {};\n` +
-          `const module = { exports: __vinextInitialExports };\n` +
-          (declaresOwnBinding(code, "exports") ? "" : `const exports = module.exports;\n`) +
-          `export const ${VINEXT_CJS_EXPORTS_KEY} = module;\n` +
-          `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
-        : "";
+      // Wire up the wrapper `module` object — and the named exports read back
+      // by the runner — whenever the source reads `module` or `exports`, so
+      // every CommonJS export form (`module.exports = …`, `exports.x = …`,
+      // `Object.assign(exports, …)`, `Object.defineProperty(module.exports,
+      // …)`) lands on it. A config that only reads them falls through to its
+      // ESM exports, since the wrapper stays untouched.
+      const moduleLines =
+        reads.has("module") || reads.has("exports")
+          ? `const __vinextInitialExports = {};\n` +
+            `const __vinextModule = { exports: __vinextInitialExports };\n` +
+            (reads.has("module") ? `const module = __vinextModule;\n` : "") +
+            (reads.has("exports") ? `const exports = __vinextInitialExports;\n` : "") +
+            `export const ${VINEXT_CJS_EXPORTS_KEY} = __vinextModule;\n` +
+            `export const ${VINEXT_CJS_INITIAL_KEY} = __vinextInitialExports;\n`
+          : "";
 
       // Preamble runs after ESM imports are hoisted; the const bindings shadow
       // any global lookups the source would otherwise perform.
       const preamble =
-        (hasOwnRequire
-          ? ""
-          : `import { createRequire as __vinextCreateRequire } from "node:module";\n`) +
-        (hasOwnFilename ? "" : `const __filename = ${filenameLiteral};\n`) +
-        (hasOwnDirname ? "" : `const __dirname = ${dirnameLiteral};\n`) +
-        (hasOwnRequire ? "" : `const require = __vinextCreateRequire(${requireBaseLiteral});\n`) +
+        (reads.has("require")
+          ? `import { createRequire as __vinextCreateRequire } from "node:module";\n` +
+            `const require = __vinextCreateRequire(${requireBaseLiteral});\n`
+          : "") +
+        (reads.has("__filename") ? `const __filename = ${filenameLiteral};\n` : "") +
+        (reads.has("__dirname") ? `const __dirname = ${dirnameLiteral};\n` : "") +
         moduleLines;
 
       return {
@@ -1497,9 +1503,10 @@ export async function importConfigValueThroughRunner(
             `import * as configModule from ${configPathLiteral};\n` +
             `const cjsModule = configModule[${JSON.stringify(VINEXT_CJS_EXPORTS_KEY)}];\n` +
             `const cjsInitial = configModule[${JSON.stringify(VINEXT_CJS_INITIAL_KEY)}];\n` +
-            `const cjsExports = cjsModule && cjsModule.exports;\n` +
-            `const cjsValue = cjsExports != null && (cjsExports !== cjsInitial || (typeof cjsExports === "object" && Object.keys(cjsExports).length > 0)) ? cjsExports : undefined;\n` +
-            `const value = cjsValue ?? configModule.default ?? configModule;\n` +
+            // The config's CommonJS export, even a nullish one, when it
+            // replaced module.exports or added a property to it.
+            `const cjsTouched = cjsModule != null && (cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0);\n` +
+            `const value = cjsTouched ? cjsModule.exports : configModule.default ?? configModule;\n` +
             `export default typeof value === "function" ? await value(${options.callArgs}) : value;\n`
           );
         },

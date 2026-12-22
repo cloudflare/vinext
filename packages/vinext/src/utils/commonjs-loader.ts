@@ -219,6 +219,15 @@ export function loadCommonJsModule(
 }
 
 /**
+ * Drop a file from Node's CommonJS module cache, so the next `require()` or
+ * native `import()` of it (under a new URL) evaluates it again.
+ */
+export function evictCommonJsModule(resolvedPath: string): void {
+  const canonicalResolvedPath = canonicalPath(resolvedPath);
+  delete createRequire(canonicalResolvedPath).cache[canonicalResolvedPath];
+}
+
+/**
  * Import a module normally, retrying only `.js` files that fail because Node
  * classified CommonJS source as ESM.
  */

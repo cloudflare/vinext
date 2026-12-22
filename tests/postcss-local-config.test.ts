@@ -181,6 +181,28 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
       ),
     ).rejects.toThrow(/PostCSS config plugins are null/);
   });
+
+  it("rejects a null CommonJS export, as Turbopack's loader does", async () => {
+    // styles/null-config's `.cts` config sets `module.exports = null`.
+    await expect(
+      preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/null-config/x.css"),
+        server.config,
+      ),
+    ).rejects.toThrow(/PostCSS config is null/);
+  });
+
+  it("applies the root config to a virtual stylesheet", async () => {
+    // A `data:text/css` import compiles as a virtual module with no
+    // directory of its own; Turbopack gives such a source the project config.
+    const { code } = await preprocessCSS(
+      ".virtual { color: red; background-color: red; }",
+      "\0vinext-data-css/0123456789abcdef.css",
+      server.config,
+    );
+    expect(code).toMatch(/background-color\s*:\s*green/);
+  });
 });
 
 describe("experimental.turbopackLocalPostcssConfig: true, dev server shutdown", () => {
@@ -282,6 +304,42 @@ describe("experimental.turbopackLocalPostcssConfig: true, symlinked config", () 
   });
 });
 
+describe("experimental.turbopackLocalPostcssConfig: true, source maps", () => {
+  // styles/sourcemap's plugin turns `color: red` seagreen when PostCSS was
+  // asked for a source map, and salmon otherwise.
+  const root = path.resolve(import.meta.dirname, "fixtures/app-postcss-local-configs");
+
+  it.each([
+    [true, /color\s*:\s*seagreen/],
+    [false, /color\s*:\s*salmon/],
+  ])(
+    "passes the selected plugins Vite's map option (CSS source maps: %s)",
+    async (css, expected) => {
+      const perFile = resolvePerFilePostcssConfig(root, true, []);
+      try {
+        const config = await resolveConfig(
+          {
+            root,
+            configFile: false,
+            logLevel: "silent",
+            dev: { sourcemap: { css } },
+            css: { postcss: perFile?.config as PostcssOption },
+          },
+          "serve",
+        );
+        const { code } = await preprocessCSS(
+          ".x { color: red; }",
+          path.join(root, "styles/sourcemap/x.css"),
+          config,
+        );
+        expect(code).toMatch(expected);
+      } finally {
+        await perFile?.close();
+      }
+    },
+  );
+});
+
 describe("experimental.turbopackLocalPostcssConfig: true, production build", () => {
   let dir: string;
   let outDir: string | undefined;
@@ -333,6 +391,9 @@ describe("TypeScript per-directory config, loaded by published vinext", () => {
     // imports one. styles/dir10's `.cts` config sets `exports.plugins ??= []`.
     // styles/dir11's `.mjs` config imports a TypeScript module with an enum.
     // styles/dir12's `.mts` config has its own `module` binding.
+    // styles/dir13's `.cts` config fills `exports` with `Object.assign`, beside
+    // a comment and nested scopes that bind `exports`; styles/dir14's defines
+    // a non-enumerable property on `module.exports`.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
@@ -361,6 +422,8 @@ console.log(
       dir10: await compile("dir10"),
       dir11: await compile("dir11"),
       dir12: await compile("dir12"),
+      dir13: await compile("dir13"),
+      dir14: await compile("dir14"),
     }),
 );
 `;
@@ -380,12 +443,16 @@ console.log(
     expect(css.dir10).toMatch(/color\s*:\s*maroon/);
     expect(css.dir11).toMatch(/color\s*:\s*coral/);
     expect(css.dir12).toMatch(/color\s*:\s*gold/);
+    expect(css.dir13).toMatch(/color\s*:\s*plum/);
+    expect(css.dir14).toMatch(/color\s*:\s*sienna/);
   }, 60_000);
 
   it("lets a TypeScript config's plugin import a module when PostCSS runs it", async () => {
     // styles/dir8's `.mts` config, which Node can run, imports `./helper.ts`
     // from its plugin's `Once` hook, after the config has loaded. `close()`
     // closes the runner it loaded through; the config loads again after it.
+    // So does styles/reload-js's CommonJS `.js` config, which Node imports
+    // natively and caches.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
@@ -397,17 +464,29 @@ const config = await resolveConfig(
   { root, configFile: false, logLevel: "silent", css: { postcss: perFile.config } },
   "serve",
 );
-const compile = async () => {
+const compile = async (dir) => {
   try {
-    return (await preprocessCSS(".x { color: red; }", path.join(root, "styles/dir8/x.css"), config)).code;
+    return (await preprocessCSS(".x { color: red; }", path.join(root, "styles", dir, "x.css"), config)).code;
   } catch (error) {
     return String(error?.message ?? error);
   }
 };
-const first = await compile();
+const first = await compile("dir8");
+const firstJs = await compile("reload-js");
 await perFile.close();
-const afterClose = await compile();
-console.log("css:" + JSON.stringify({ first, afterClose, loads: globalThis.__dir8PostcssConfigLoads }));
+const afterClose = await compile("dir8");
+const afterCloseJs = await compile("reload-js");
+console.log(
+  "css:" +
+    JSON.stringify({
+      first,
+      afterClose,
+      loads: globalThis.__dir8PostcssConfigLoads,
+      firstJs,
+      afterCloseJs,
+      jsLoads: globalThis.__reloadJsPostcssConfigLoads,
+    }),
+);
 `;
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -416,10 +495,15 @@ console.log("css:" + JSON.stringify({ first, afterClose, loads: globalThis.__dir
     );
     const line = stdout.split("\n").find((candidate) => candidate.startsWith("css:"));
     expect(line, stdout).toBeDefined();
-    const { first, afterClose, loads } = JSON.parse(line!.slice("css:".length));
+    const { first, afterClose, loads, firstJs, afterCloseJs, jsLoads } = JSON.parse(
+      line!.slice("css:".length),
+    );
     expect(first).toMatch(/color\s*:\s*navy/);
     expect(afterClose).toMatch(/color\s*:\s*navy/);
     expect(loads).toBe(2);
+    expect(firstJs).toMatch(/color\s*:\s*tan/);
+    expect(afterCloseJs).toMatch(/color\s*:\s*tan/);
+    expect(jsLoads).toBe(2);
   }, 60_000);
 
   it("runs a TypeScript config that throws once, and reports its error", async () => {
