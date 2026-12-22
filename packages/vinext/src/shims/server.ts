@@ -30,6 +30,7 @@ import {
   bindAfterCallbackToPageRender,
   markAfterCalledInPageRender,
 } from "./internal/request-api-phase.js";
+import { getAfterPhaseRequestApiError } from "./internal/headers-state.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
 import { trustProxy } from "../server/proxy-trust.js";
@@ -1475,17 +1476,21 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
  * (not a static/cached response). Opts the page out of ISR caching
  * and sets Cache-Control: no-store on the response.
  */
-export async function connection(): Promise<void> {
+export function connection(): Promise<void> {
+  // Thrown before returning, as Next.js does.
+  const afterPhaseError = getAfterPhaseRequestApiError("connection");
+  if (afterPhaseError) throw afterPhaseError;
+  return connectionImpl();
+}
+
+async function connectionImpl(): Promise<void> {
   const {
-    getAfterPhaseRequestApiError,
     getHeadersContext,
     markDynamicUsage,
     markRenderRequestApiUsage,
     suspendConnectionProbe,
     throwIfInsideCacheScope,
   } = await import("./headers.js");
-  const afterPhaseError = getAfterPhaseRequestApiError("connection");
-  if (afterPhaseError) throw afterPhaseError;
   const headersContext = getHeadersContext();
   if (headersContext?.staticParamsRoute !== undefined && headersContext.accessError) {
     // A cache scope still fails to store what it computed after the error.

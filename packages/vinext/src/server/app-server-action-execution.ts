@@ -19,6 +19,7 @@ import type { ReactFormState } from "react-dom/client";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import {
   createPageRenderScope,
+  NOT_FOUND_PAGE_ROUTE,
   runInPageRenderScope,
   type PageRenderScope,
 } from "vinext/shims/internal/request-api-phase";
@@ -58,6 +59,7 @@ import {
 } from "./app-page-request.js";
 import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
 import {
+  appPageInterceptRouteName,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfigOptions,
   type AppPageInterceptSegmentConfigRoute,
@@ -2041,8 +2043,6 @@ export async function handleServerActionRscRequest<
         toInterceptOpts: options.toInterceptOpts,
       });
 
-      rerenderScope = createPageRenderScope(patternToNextRoute(actionRerenderTarget.route.pattern));
-
       // Use the full navigationParams (not narrowed params) as the merge base so
       // interception-specific extras from a source-route intercept survive the
       // slot param merge — mirroring the dispatch ISR path in app-page-dispatch.ts.
@@ -2069,6 +2069,12 @@ export async function handleServerActionRscRequest<
           )
         : null;
       if (actionInterceptConfig) actionRerenderIsEdgeRuntime = actionInterceptConfig.isEdgeRuntime;
+      // An intercepted re-render renders the interception, not its source route.
+      rerenderScope = createPageRenderScope(
+        actionInterceptConfig
+          ? appPageInterceptRouteName(actionInterceptConfig)
+          : patternToNextRoute(actionRerenderTarget.route.pattern),
+      );
       const actionRerenderDynamicConfig = actionInterceptConfig
         ? actionInterceptConfig.dynamicConfig
         : options.resolveRouteDynamicConfig?.(actionRerenderTarget.route);
@@ -2133,7 +2139,9 @@ export async function handleServerActionRscRequest<
       errorPattern = actionRerenderTarget.route.pattern;
     } else {
       const actionRouteId = options.createPayloadRouteId(options.cleanPathname, null);
-      element = options.createNotFoundElement(actionRouteId);
+      // Without a route, the re-render is Next.js's /_not-found page.
+      rerenderScope = createPageRenderScope(NOT_FOUND_PAGE_ROUTE);
+      element = runInRerenderScope(() => options.createNotFoundElement(actionRouteId));
     }
 
     const onRenderError = options.createRscOnErrorHandler(

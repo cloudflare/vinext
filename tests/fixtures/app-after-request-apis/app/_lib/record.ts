@@ -8,8 +8,11 @@ import { after, connection } from "next/server";
 
 type Results = Record<string, Record<string, string>>;
 
+type Release = { promise: Promise<void>; resolve: () => void };
+
 declare global {
   var __vinextAfterRequestApiResults: Results | undefined;
+  var __vinextAfterRequestApiReleases: Map<string, Release> | undefined;
 }
 
 export function getResults(): Results {
@@ -47,12 +50,51 @@ export function testRequestAPIs(context: string) {
   }
 }
 
-/** A promise passed to after() that calls `apiName` once the response is sent. */
+/**
+ * after() callbacks that call each API without awaiting it, to see whether it
+ * throws before returning: Next.js's do, so the rest of the callback never runs.
+ */
+export function testRequestAPIsCalledSync(context: string) {
+  for (const [name, call] of Object.entries(APIS)) {
+    after(() => {
+      try {
+        void call().catch(() => {});
+        record(context, `${name}()`, "returned");
+      } catch (err) {
+        record(context, `${name}()`, `threw: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  }
+}
+
+function getRelease(context: string): Release {
+  const releases = (globalThis.__vinextAfterRequestApiReleases ??= new Map());
+  let release = releases.get(context);
+  if (!release) {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => (resolve = done));
+    release = { promise, resolve };
+    releases.set(context, release);
+  }
+  return release;
+}
+
+/** Called by /release once the test has read the response that scheduled `context`. */
+export function release(context: string) {
+  getRelease(context).resolve();
+}
+
+/**
+ * A promise passed to after() that calls `apiName` once the response is sent.
+ * Next.js's test waits a second; this one waits for the test to release it,
+ * after it has read the response.
+ */
 export function testApiInPromisePassedToAfter(context: string, apiName: string) {
   const call = APIS[apiName];
   if (!call) throw new Error(`Invalid api: ${apiName}`);
   const longRunning = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await getRelease(context).promise;
+    globalThis.__vinextAfterRequestApiReleases?.delete(context);
     await attempt(context, `${apiName}() promise`, call);
     after(() => attempt(context, `${apiName}() nested after`, call));
   };

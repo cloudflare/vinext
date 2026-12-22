@@ -72,6 +72,7 @@ import { buildRscRedirectFlightStream } from "./app-rsc-redirect-flight.js";
 import { resolveAppPageMethodResponse } from "./app-page-method.js";
 import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
+  appPageInterceptRouteName,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfig,
 } from "./app-page-intercept-segment-config.js";
@@ -642,6 +643,8 @@ async function runAppPageRevalidationContext<
     draftModeSecret: string;
     dynamicConfig?: string;
     params: AppPageParams;
+    /** The rendered page's route, as Next.js names it in errors. */
+    renderRoute: string;
     rootParams?: RootParams;
     routePattern: string;
     routeSegments: readonly string[];
@@ -668,7 +671,7 @@ async function runAppPageRevalidationContext<
   });
 
   const revalidation = runWithRequestContext(requestContext, () =>
-    runInPageRenderScope(patternToNextRoute(options.routePattern), () =>
+    runInPageRenderScope(options.renderRoute, () =>
       runInWorkStoreScope(async () => {
         ensureFetchPatch();
         setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
@@ -1278,6 +1281,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             draftModeSecret: options.draftModeSecret,
             dynamicConfig: revalidationDynamicConfig,
             params: revalidationTarget.navigationParams,
+            // A source-route interception renders the interception, not its
+            // backing source route.
+            renderRoute: revalidationInterceptConfig
+              ? appPageInterceptRouteName(revalidationInterceptConfig)
+              : patternToNextRoute(revalidationTarget.route.pattern),
             rootParams: revalidationRootParams,
             routePattern: revalidationTarget.route.pattern,
             routeSegments: revalidationTarget.route.routeSegments,

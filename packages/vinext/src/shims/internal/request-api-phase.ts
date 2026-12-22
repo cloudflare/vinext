@@ -31,6 +31,9 @@ export type PageRenderScope = {
   afterCalled: boolean;
 };
 
+/** The route Next.js renders an unmatched URL's not-found page as. */
+export const NOT_FOUND_PAGE_ROUTE = "/_not-found";
+
 const _pageRenderAls = getOrCreateAls<PageRenderScope>("vinext.pageRenderScope.als");
 
 /** A page render's scope, for a render that runs in more than one call. */

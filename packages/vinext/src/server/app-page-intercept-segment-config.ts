@@ -10,7 +10,12 @@ import {
   resolveAppPageStaticGenerationRuntime,
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
-import { withoutInterceptionMarker } from "../routing/route-pattern.js";
+import {
+  patternToNextRoute,
+  routePattern,
+  withoutInterceptionMarker,
+} from "../routing/route-pattern.js";
+import { isInvisibleSegment } from "../routing/utils.js";
 import { compareFolderNames } from "../utils/compare.js";
 import {
   resolveAppPageGenerateStaticParamsSources,
@@ -81,6 +86,19 @@ export type AppPageInterceptSegmentConfig = {
   /** The `revalidate` of the interception's own tree, which its params check reads. */
   staticParamsRevalidateSeconds: number | null;
 };
+
+/**
+ * The interception's route as Next.js names it in errors: it renders an
+ * interception as its own page, named without groups and slots and with the
+ * marker (`/feed/(.)[id]`).
+ */
+export function appPageInterceptRouteName(
+  config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
+): string {
+  return patternToNextRoute(
+    routePattern(config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/")),
+  );
+}
 
 /**
  * Next.js renders an interception as its own route, whose loader tree holds

@@ -1024,8 +1024,9 @@ export function headersContextFromRequest(
  * the context is already available).
  */
 export function headers(): Promise<Headers> & Headers {
+  // Thrown before returning, as Next.js does.
   const afterPhaseError = getAfterPhaseRequestApiError("headers");
-  if (afterPhaseError) return _decorateRejectedRequestApiPromise<Headers>(afterPhaseError);
+  if (afterPhaseError) throw afterPhaseError;
   markRenderRequestApiUsage("headers");
   try {
     throwIfInsideCacheScope("headers()");
@@ -1076,8 +1077,9 @@ export function headers(): Promise<Headers> & Headers {
  * Returns a ReadonlyRequestCookies-like object.
  */
 function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
+  // Thrown before returning, as Next.js does.
   const afterPhaseError = getAfterPhaseRequestApiError("cookies");
-  if (afterPhaseError) return _decorateRejectedRequestApiPromise<RequestCookies>(afterPhaseError);
+  if (afterPhaseError) throw afterPhaseError;
   markRenderRequestApiUsage("cookies");
   try {
     throwIfInsideCacheScope("cookies()");

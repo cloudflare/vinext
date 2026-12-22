@@ -20,12 +20,20 @@ const PROMISE_APIS = ["headers", "cookies", "connection", "io"];
 // global (app/_lib/record.ts).
 beforeEach(() => {
   Reflect.deleteProperty(globalThis, "__vinextAfterRequestApiResults");
+  Reflect.deleteProperty(globalThis, "__vinextAfterRequestApiReleases");
 });
 
 function afterPhaseError(route: string, api: string): unknown {
   return expect.stringContaining(
     `error: Route ${route} used \`${api}\` inside \`after()\` while rendering.`,
   );
+}
+
+// Lets a promise passed to after() go on, once the response that scheduled it
+// has been read, so it runs after the response closed.
+async function releaseAfterPromise(baseUrl: string, context: string): Promise<void> {
+  const res = await fetch(`${baseUrl}/release?context=${encodeURIComponent(context)}`);
+  expect(res.status).toBe(204);
 }
 
 async function waitForResults(
@@ -62,10 +70,42 @@ function pageRenderCases(getBaseUrl: () => string): void {
     expect(entry).toEqual(expected);
   });
 
+  it("throws before returning in a page's after() callbacks", async () => {
+    const res = await fetch(`${getBaseUrl()}/page-dynamic`);
+    expect(res.status).toBe(200);
+    await res.text();
+
+    const route = "/page-dynamic";
+    const entry = await waitForResults(getBaseUrl(), `${route} sync`, PROMISE_APIS.length);
+    const expected: Record<string, unknown> = {};
+    for (const api of PROMISE_APIS) {
+      expected[`${api}()`] = expect.stringContaining(
+        `threw: Route ${route} used \`${api}()\` inside \`after()\` while rendering.`,
+      );
+    }
+    expect(entry).toEqual(expected);
+  });
+
+  it("cannot be called in the not-found page of an unmatched URL", async () => {
+    const res = await fetch(`${getBaseUrl()}/no-such-page`);
+    expect(res.status).toBe(404);
+    await res.text();
+
+    const route = "/_not-found";
+    const entry = await waitForResults(getBaseUrl(), route, CALLBACK_APIS.length * 2);
+    const expected: Record<string, unknown> = {};
+    for (const api of CALLBACK_APIS) {
+      expected[api] = afterPhaseError(route, api);
+      expected[`nested ${api}`] = afterPhaseError(route, api);
+    }
+    expect(entry).toEqual(expected);
+  });
+
   it.each(PROMISE_APIS)("throws in a promise passed to after() in a render - %s", async (api) => {
     const res = await fetch(`${getBaseUrl()}/promise-render?api=${api}`);
     expect(res.status).toBe(200);
     await res.text();
+    await releaseAfterPromise(getBaseUrl(), `/promise-render ${api}`);
 
     const entry = await waitForResults(getBaseUrl(), `/promise-render ${api}`, 2);
     expect(entry).toEqual({
@@ -113,6 +153,7 @@ describe("request APIs inside after() (dev)", () => {
       const res = await fetch(`${baseUrl}/route-handler-promise?api=${api}`);
       expect(res.status).toBe(200);
       await res.text();
+      await releaseAfterPromise(baseUrl, `/route-handler-promise ${api}`);
 
       const entry = await waitForResults(baseUrl, `/route-handler-promise ${api}`, 2);
       expect(entry).toEqual({ [`${api}() promise`]: "ok", [`${api}() nested after`]: "ok" });
@@ -131,6 +172,8 @@ describe("request APIs inside after() (dev)", () => {
     });
     expect(res.status).toBe(200);
     await res.text();
+    await releaseAfterPromise(baseUrl, "/server-action connection");
+    await releaseAfterPromise(baseUrl, "/server-action render connection");
 
     const action = await waitForResults(baseUrl, "/server-action", CALLBACK_APIS.length * 2);
     expect(action).toMatchObject({ "connection()": "ok", "nested connection()": "ok" });
