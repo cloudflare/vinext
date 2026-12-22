@@ -895,6 +895,8 @@ describe("public-file image sources", () => {
       ["bypass type", icon, iconBytes, transformImage],
       ["no optimizer", () => publicFile(), PNG, undefined],
       ["failed transform", () => publicFile(), PNG, failingTransform],
+      // extractEtag checks the upstream ETag's truthiness.
+      ["empty ETag", () => publicFile({ ETag: "" }), PNG, undefined],
     ];
     for (const [label, source, bytes, transform] of cases) {
       const expectedEtag = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));

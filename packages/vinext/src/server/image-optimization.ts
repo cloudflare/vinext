@@ -909,7 +909,9 @@ export function sourceImageCacheControl(
  */
 function passthroughImageEtag(source: Response, routeSource: boolean): string | null {
   const etag = source.headers.get("ETag");
-  return etag === null || routeSource ? etag : encodeUpstreamEtag(etag);
+  // Like extractEtag's truthiness check, an empty ETag counts as none.
+  if (!etag) return null;
+  return routeSource ? etag : encodeUpstreamEtag(etag);
 }
 
 /**
@@ -936,10 +938,13 @@ async function servePassthroughImage(
   if (etag !== null) {
     return createPassthroughImageResponse(source, body, cacheControl, etag, config, readLength);
   }
-  if (body.locked) throw new TypeError("The image source body has already been read");
+  // Like the streamed path, a body that is locked or was partly read (its
+  // reader released) throws here, so the caller fetches the source again
+  // rather than hashing a truncated image.
+  const unread = new Response(body).body!;
   let read: StreamRead | null;
   try {
-    read = await readStreamWhole(body, signal, limit);
+    read = await readStreamWhole(unread, signal, limit);
   } catch (error) {
     // A replayed source that grows past the limit while it is read.
     if (error instanceof ImageSourceTooLargeError) return sourceTooLargeResponse();
@@ -1162,6 +1167,17 @@ async function optimizeImageRequest(
           reader.cancel();
           const refetched = await withSniffedImageContentType(await refetchSource());
           if (!refetched.ok || !refetched.body) return invalidImageSourceResponse();
+          // The refetched response is served with its own headers, so it is
+          // checked like the first, as the fallback's refetch is.
+          if (
+            !isSafeImageContentType(
+              refetched.headers.get("Content-Type"),
+              imageConfig?.dangerouslyAllowSVG,
+            )
+          ) {
+            refetched.body.cancel().catch(() => {});
+            return imageTypeNotAllowedResponse();
+          }
           readSource = refetched;
           reader = new ImageSourceReader(refetched.body, limit);
           sourceBody = reader.body()!;

@@ -535,6 +535,29 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
     };
   }
 
+  it("fetches a source again after a transform read part of it and released it", async () => {
+    // A source without an ETag is hashed whole, so a partly read body must
+    // not be hashed and served truncated.
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(bytes, 64).body, {
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      },
+      transformImage: async (body) => {
+        const reader = body.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw new Error("transform failed after reading a chunk");
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(fetches).toBe(2);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
   it("cancels the source detection read before fetching it again", async () => {
     const { fetched, fetchAsset } = source(null);
     const response = await handleImageOptimization(imageRequest, {
@@ -672,6 +695,27 @@ describe("handleImageOptimization animation detection memory", () => {
     expect(response.headers.get("etag")).toBe(Buffer.from('"v2"').toString("base64url"));
     expect(response.headers.get("cache-control")).toBe("public, max-age=86400, must-revalidate");
     expect(sameBytes(new Uint8Array(await response.arrayBuffer()), animatedGif)).toBe(true);
+  });
+
+  it("refuses a source fetched again whose type is no longer allowed", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(animatedGif, 65_536).body, {
+              headers: { "Content-Type": "image/gif" },
+            })
+          : new Response("<svg xmlns='http://www.w3.org/2000/svg'></svg>", {
+              headers: { "Content-Type": "image/svg+xml" },
+            });
+      },
+      transformImage: async () => new Response("transformed"),
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
   });
 });
 
