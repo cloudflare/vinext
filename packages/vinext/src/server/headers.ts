@@ -164,6 +164,13 @@ export const VINEXT_PAGES_NOT_FOUND_RENDER_HEADER = "x-vinext-pages-not-found-re
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 
 /**
+ * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a
+ * data-method usage error (`getStaticPaths` without `getStaticProps`, ...),
+ * which fails the build.
+ */
+export const VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR = "pages-data-methods";
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.
