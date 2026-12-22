@@ -147,3 +147,31 @@ describe("strict route matching", () => {
     expect(html).toContain('id="grouped-slot-page"');
   });
 });
+
+describe("loose route matching", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      nextConfig: { deprecated: { looseRouteMatching: true } },
+    }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  // The route segment config check covers the segment files of the routes
+  // the app is served with, so it must scan them with the same matching.
+  it("checks the segment config of a page only loose matching keeps", async () => {
+    const res = await fetch(`${baseUrl}/loose-segment-config/specific`);
+    const body = await res.text();
+    expect(res.status).toBe(500);
+    expect(body).toContain(
+      JSON.stringify(
+        'Invalid prefetch value "not-a-prefetch-value" on "/loose-segment-config/specific"',
+      ).slice(1, -1),
+    );
+  });
+});
