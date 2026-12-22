@@ -143,6 +143,19 @@ describe("hideFunctionScopedRequires", () => {
     );
   });
 
+  it("finds the `?.` after a line comment ended by any line terminator", () => {
+    for (const terminator of ["\n", "\r", "\r\n", "\u2028", "\u2029"]) {
+      const code = `function load() { return require // c${terminator}?.("x"); }`;
+      const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+
+      expect(hidden, JSON.stringify(terminator)).not.toBeNull();
+      expect(hidden!.code).toHaveLength(code.length);
+      expect(hidden!.restore(hidden!.code), JSON.stringify(terminator)).toBe(
+        `function load() { return require // c${terminator}  ("x"); }`,
+      );
+    }
+  });
+
   it("hides an optional call of a local require but keeps it optional", () => {
     // webpack (Next.js 16.2.7) keeps `require?.("x")` when `require` is a
     // parameter or a local: calling it with no function returns undefined.

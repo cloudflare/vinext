@@ -1,7 +1,11 @@
 import { conditionWithEscape, loadWithEscape } from "../../escaped-identifier/require-escaped.js";
 import { conditionWithClassField, loadWithClassField } from "../../require-forms/class-field.js";
 import { conditionWithComment, loadWithComment } from "../../require-forms/commented.js";
-import { conditionWithOptionalCall, loadWithOptionalCall } from "../../require-forms/optional.js";
+import {
+  conditionWithOptionalCall,
+  loadWithOptionalCall,
+  sideEffectWithOptionalCall,
+} from "../../require-forms/optional.js";
 
 // The other spellings and places of a require() call that vite-plugin-commonjs
 // hoists. The calls the page never makes leave app/separate-file unloaded,
@@ -19,5 +23,10 @@ export default function Page() {
     conditionWithOptionalCall(),
     conditionWithClassField(),
   ];
-  return <p id="forms">{conditions.join(",")}</p>;
+  return (
+    <>
+      <p id="forms">{conditions.join(",")}</p>
+      <p id="optional-relative">{sideEffectWithOptionalCall()}</p>
+    </>
+  );
 }

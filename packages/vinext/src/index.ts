@@ -3310,7 +3310,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       }
       return Promise.resolve(result).then((transformed) => {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
-          return transformed;
+          // With its calls hidden, a module may have no CommonJS syntax left,
+          // and vite-plugin-commonjs leaves it. Keep the hidden calls'
+          // normalization (an optional call made plain), which Rolldown needs
+          // to bundle them. Offsets are unchanged, so the map stays valid.
+          if (!hidden) return transformed;
+          const restored = hidden.restore(hidden.code);
+          return restored === code ? transformed : { code: restored, map: null };
         }
         const restored = hidden ? hidden.restore(transformed.code) : transformed.code;
         const stripped = stripEsmCommonJsExportFacade(restored);

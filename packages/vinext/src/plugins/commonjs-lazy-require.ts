@@ -63,6 +63,8 @@ export function isLazyRequireCall(node: ESTree.CallExpression): boolean {
   );
 }
 
+const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
+
 // The offset of the `?.` that follows a callee ending at `from`, through
 // closing parentheses, whitespace and comments.
 function optionalCallToken(code: string, from: number): number | undefined {
@@ -74,9 +76,10 @@ function optionalCallToken(code: string, from: number): number | undefined {
       if (end === -1) return undefined;
       index = end + 2;
     } else if (code.startsWith("//", index)) {
-      const end = code.indexOf("\n", index + 2);
+      // A line comment ends at any ECMAScript line terminator.
+      const end = code.slice(index + 2).search(LINE_TERMINATOR_RE);
       if (end === -1) return undefined;
-      index = end + 1;
+      index += 2 + end + 1;
     } else if (/[\s)]/.test(code[index]!)) {
       index++;
     } else {

@@ -112,4 +112,11 @@ describe("require() inside a function, in a production build", () => {
       /<p id="forms">require,require,require,require<\/p>/,
     );
   });
+
+  it("bundles a called optional require() of a relative module with no exports", () => {
+    // Its module has no other CommonJS syntax, so vite-plugin-commonjs leaves
+    // it once the call is hidden. The target isn't next to the built chunk,
+    // so only a bundled call can load it.
+    expect(prerenderedHtml("require-forms")).toMatch(/<p id="optional-relative">bundled<\/p>/);
+  });
 });
