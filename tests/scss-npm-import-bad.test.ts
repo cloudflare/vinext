@@ -104,7 +104,9 @@ describe("CSS Import from node_modules", () => {
 
     // Vite's alias plugin rewrites the specifier to an absolute path even when
     // nothing is there, and postcss-import then fails to read that path.
-    it("sends Next's message to the error overlay for an aliased import whose target is missing", async () => {
+    // Next.js names the request as written (`@styles/missing.css`), which the
+    // error no longer carries, so it keeps Vite's message.
+    it("keeps Vite's ENOENT for an aliased import whose target is missing", async () => {
       const root = await isolatedFixture();
       const { server, baseUrl } = await startFixtureServer(root, {
         resolve: { alias: { "@styles": path.join(root, "styles") } },
@@ -117,10 +119,10 @@ describe("CSS Import from node_modules", () => {
 
       const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
       const overlay = payloads.find(isErrorPayload);
-      expect(overlay?.err.message).toBe(
-        `Module not found: Can't resolve '${path.join(root, "styles/missing.css")}'\n\n` +
-          "https://nextjs.org/docs/messages/module-not-found",
+      expect(overlay?.err.message).toContain(
+        `ENOENT: no such file or directory, open '${path.join(root, "styles/missing.css")}'`,
       );
+      expect(overlay?.err.message).not.toContain("Module not found");
       expect(overlay?.err.id).toBe(path.join(server.config.root, "styles/aliased.css"));
     }, 60_000);
 

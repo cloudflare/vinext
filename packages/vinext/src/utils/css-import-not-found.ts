@@ -6,18 +6,21 @@
  *
  * Vite's CSS plugin (`vite:css`) leaves such an import to its bundled
  * postcss-import. When Vite's resolver can't find it, postcss-import logs
- * `Unable to resolve`, then opens the unresolved specifier as a file; an
- * alias whose target doesn't exist reaches the same read with the absolute
- * path the alias rewrote it to. So the build fails with
- * `[postcss] ENOENT: no such file or directory, open '<path>'`, from the
+ * `Unable to resolve`, then opens the unresolved specifier as a file. So the
+ * build fails with
+ * `[postcss] ENOENT: no such file or directory, open '<specifier>'`, from the
  * top-level stylesheet or from any stylesheet it pulls in.
  *
  * With `css.transformer: "lightningcss"` (vinext sets it for
  * `experimental.useLightningcss`), Vite bundles `@import`s with Lightning
- * CSS instead. Its resolver hook returns an unresolved specifier unchanged
- * (an alias whose target doesn't exist, the absolute path), and its read hook
- * then opens it, so the error is
- * `[lightningcss] ENOENT: no such file or directory, open '<path>'`.
+ * CSS instead. Its resolver hook returns an unresolved specifier unchanged,
+ * and its read hook then opens it, so the error is
+ * `[lightningcss] ENOENT: no such file or directory, open '<specifier>'`.
+ *
+ * An alias whose target doesn't exist reaches the same read, but with the
+ * absolute path Vite's alias plugin rewrote the specifier to. Next.js names
+ * the request as written, which the error no longer carries, so an absolute
+ * path keeps Vite's ENOENT message, as before.
  *
  * Vite prefixes every error from those steps the same way, so other code's
  * failed read reaches us in the same shape: a user PostCSS plugin, a Sass
@@ -52,6 +55,10 @@ const VITE_IMPORT_READER = { postcss: "load", lightningcss: "read" } as const;
 // `dist/node/chunks/` directory too.
 const VITE_IMPORT_READER_FRAME_RE =
   /^at (?:async )?(?:Object\.)?(\w+) \([^\n]*[\\/]node_modules[\\/](?:vite|@voidzero-dev[\\/]vite-plus-core)[\\/]dist[\\/](?:vite[\\/])?node[\\/]chunks[\\/][\w.-]+\.js:\d+:\d+\)$/;
+// A POSIX, Windows drive or UNC absolute path: what an alias rewrote the
+// specifier to. Kept free of `node:path`, as the request error log runs on
+// Workers too.
+const ABSOLUTE_PATH_RE = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 // Node's own frames, such as `at async open (node:internal/fs/promises:1345:25)`.
 const NODE_FRAME_RE = /^at (?:[^\n]* \()?node:[^\n]*$/;
 
@@ -85,6 +92,7 @@ export function rewriteUnresolvedCssImportError(error: unknown): boolean {
     plugin !== "vite:css" ||
     syscall !== "open" ||
     typeof path !== "string" ||
+    ABSOLUTE_PATH_RE.test(path) ||
     typeof message !== "string"
   ) {
     return false;
