@@ -2429,6 +2429,8 @@ importers:
 
   tests/fixtures/pages-prerender-node-serve-hybrid: {}
 
+  tests/fixtures/pages-prod-error-next-data: {}
+
   tests/fixtures/pages-proxy-headers-live-view: {}
 
   tests/fixtures/pages-route-url-query: {}

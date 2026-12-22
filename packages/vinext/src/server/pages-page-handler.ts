@@ -44,6 +44,7 @@ import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./page
 import {
   applyPagesPrerenderRevalidateHeader,
   renderPagesPageResponse,
+  serializePagesProductionError,
 } from "./pages-page-response.js";
 import { tracePagesDocumentStream, traceFindPageComponents } from "./pages-execution-tracing.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
@@ -1069,6 +1070,14 @@ export function createPagesPageHandler(
         );
         const serializedPagesNextData = {
           ...pagesNextData,
+          // Next.js puts a generic error into the data of the error page it
+          // renders for a render error (render.tsx `serializeError`). A static
+          // pages/500 is served as its prerendered document instead, which has
+          // none, so its stored document stays without it.
+          err:
+            err instanceof Error && !(routePattern === "/500" && isStatusPageIdentity)
+              ? serializePagesProductionError()
+              : undefined,
           __vinext: {
             ...pagesNextData.__vinext,
             pageModuleUrl,

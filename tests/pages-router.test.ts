@@ -8153,6 +8153,13 @@ export default function CounterPage() {
       const gsspThrowHtml = await gsspThrowRes.text();
       expect(gsspThrowHtml).toContain("custom pages/500");
       expect(gsspThrowHtml).not.toBe("Internal Server Error");
+      // Next.js serves a static pages/500 as its prerendered document, whose
+      // __NEXT_DATA__ has no `err` (next start, webpack and Turbopack).
+      const gsspThrowNextData = JSON.parse(
+        gsspThrowHtml.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/)?.[1] ?? "{}",
+      );
+      expect(gsspThrowNextData.page).toBe("/500");
+      expect(gsspThrowNextData).not.toHaveProperty("err");
     } finally {
       httpServer.close();
     }
