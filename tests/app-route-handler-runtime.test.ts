@@ -639,8 +639,8 @@ describe("app route handler runtime helpers", () => {
       Object.defineProperty(hidden, "cf", { enumerable: false });
       const clone = hidden.clone();
       expect(Object.getOwnPropertyDescriptor(clone, "cf")?.enumerable).toBe(false);
-      expect(() => ({ ...hidden })).not.toThrow();
-      expect(() => ({ ...clone })).not.toThrow();
+      expect(() => Object.entries(hidden)).not.toThrow();
+      expect(() => Object.entries(clone)).not.toThrow();
     }
 
     // A cf the handler defines on a request that had none is its own data, so
@@ -1441,7 +1441,7 @@ describe("app route handler runtime helpers", () => {
 
   it("follows a Request property whose setter is added or removed later", () => {
     const nativeHeaders = Object.getOwnPropertyDescriptor(Request.prototype, "headers")!;
-    expect(nativeHeaders.set).toBeUndefined();
+    expect(Reflect.get(nativeHeaders, "set")).toBeUndefined();
     const assigned = new WeakMap<object, unknown>();
     const replacement = new Headers();
     try {
@@ -1479,7 +1479,7 @@ describe("app route handler runtime helpers", () => {
 
   it("keeps the integrity level of a NextRequest input it rebuilds", () => {
     const url = "https://example.com/demo";
-    const levels: [string, (request: NextRequest) => NextRequest][] = [
+    const levels: [string, (request: NextRequest) => unknown][] = [
       ["non-extensible", (request) => Object.preventExtensions(request)],
       ["sealed", (request) => Object.seal(request)],
       ["frozen", (request) => Object.freeze(request)],
