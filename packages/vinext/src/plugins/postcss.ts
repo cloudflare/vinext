@@ -541,7 +541,9 @@ async function importPostcssConfigValue(
   let config: unknown;
   try {
     const mod = await import(`${pathToFileURL(configPath).href}?t=${generation}`);
-    config = mod.default ?? mod;
+    // A present default export is the config, even a nullish one, which then
+    // fails validation, as Turbopack's loader imports the config's default.
+    config = "default" in mod ? mod.default : mod;
   } catch (error) {
     if (!shouldRetryAsCommonJs(error, configPath)) throw error;
     config = loadCommonJsModule(configPath);

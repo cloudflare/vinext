@@ -194,6 +194,13 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     ).rejects.toThrow(/PostCSS config is null/);
   });
 
+  it("rejects a null export of a natively imported .js config", async () => {
+    // styles/null-js's `.js` config sets `module.exports = null`.
+    await expect(
+      preprocessCSS(".x { color: red; }", path.join(dir, "styles/null-js/x.css"), server.config),
+    ).rejects.toThrow(/PostCSS config is null/);
+  });
+
   it("rejects a null default export, as Turbopack's loader does", async () => {
     // styles/null-default's `.mts` config is `export default null`.
     await expect(
