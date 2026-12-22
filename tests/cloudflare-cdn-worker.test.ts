@@ -559,11 +559,6 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
       props: { kind: "app-page", isRscRequest: true },
       headers: { "User-Agent": "vinext-cloudflare-cdn-warm" },
     },
-    {
-      name: "a revalidation of a route handler",
-      props: { kind: "app-route-handler" },
-      headers: { "If-None-Match": 'W/"stored"' },
-    },
   ])("streams $name", async ({ props, headers }) => {
     stages.response.mockResolvedValue(new Response("rendered"));
 
@@ -631,6 +626,23 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
       name: "a revalidation of a hybrid Pages page",
       props: { kind: "hybrid-pages", resourceKind: "page" },
       headers: { "If-Modified-Since": "Tue, 06 Oct 2026 00:00:00 GMT" },
+    },
+    // A route handler or metadata route keeps an authored validator, so
+    // Workers Cache revalidates it too.
+    {
+      name: "a revalidation of a route handler",
+      props: { kind: "app-route-handler" },
+      headers: { "If-None-Match": 'W/"stored"' },
+    },
+    {
+      name: "a revalidation of a metadata route",
+      props: { kind: "app-metadata" },
+      headers: { "If-Modified-Since": "Tue, 06 Oct 2026 00:00:00 GMT" },
+    },
+    {
+      name: "a revalidation of an App page RSC payload",
+      props: { kind: "app-page", isRscRequest: true },
+      headers: { "If-None-Match": 'W/"stored"' },
     },
   ])("regenerates the stored entry for $name", async ({ props, headers }) => {
     stages.response.mockResolvedValue(new Response("rendered"));

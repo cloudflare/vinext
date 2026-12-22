@@ -435,6 +435,19 @@ function isAppPageDocumentInvocation(invocation: CloudflareResponseStageInvocati
   );
 }
 
+/** A render of the App response stage, whose stored responses keep their validators. */
+function isAppResponseStageInvocation(invocation: CloudflareResponseStageInvocation): boolean {
+  const props = invocation.props;
+  if (props === null || typeof props !== "object") return false;
+  const kind = Reflect.get(props, "kind");
+  return (
+    kind === "app-page" ||
+    kind === "app-route-handler" ||
+    kind === "app-metadata" ||
+    kind === "app-not-found"
+  );
+}
+
 /** A Pages page render, as an HTML document or a `_next/data` payload. */
 function isPagesPageInvocation(invocation: CloudflareResponseStageInvocation): boolean {
   const props = invocation.props;
@@ -866,30 +879,24 @@ export class VinextCachedResponse extends WorkerEntrypoint<unknown, unknown> {
     // waits on has its streamed metadata in <head>.
     const isAppPageDocument = isAppPageDocumentInvocation(dispatch);
     const isPagesPage = isPagesPageInvocation(dispatch);
-    const response = await invokeResponseStage(
-      restored.request,
-      this.env,
-      context,
-      isAppPageDocument && rendersWholeDocument(request)
-        ? {
-            ...dispatch,
-            options: {
-              ...dispatch.options,
-              renderWholeDocument: true,
-              // A conditional revalidation regenerates the stored entry, so
-              // like the Response Store's regeneration it refreshes stale
-              // data before reading it.
-              ...(revalidatesStoredEntry(request) ? { regeneratesStoredEntry: true } : {}),
-            },
-          }
-        : // Only a successful Pages render is stored with a validator, so a
-          // conditional revalidation proves the entry stored for this build
-          // was admitted, and Next.js regenerates such a path without
-          // calling getStaticPaths().
-          isPagesPage && revalidatesStoredEntry(request)
-          ? { ...dispatch, options: { ...dispatch.options, regeneratesStoredEntry: true } }
-          : dispatch,
-    );
+    const options = {
+      ...dispatch.options,
+      ...(isAppPageDocument && rendersWholeDocument(request) ? { renderWholeDocument: true } : {}),
+      // A conditional revalidation regenerates the stored entry: an App
+      // render then refreshes stale data before reading it, as the Response
+      // Store's regeneration does. Only a successful Pages render is stored
+      // with a validator, so a conditional revalidation proves the entry
+      // stored for this build was admitted, and Next.js regenerates such a
+      // path without calling getStaticPaths().
+      ...((isAppResponseStageInvocation(dispatch) || isPagesPage) &&
+      revalidatesStoredEntry(request)
+        ? { regeneratesStoredEntry: true }
+        : {}),
+    };
+    const response = await invokeResponseStage(restored.request, this.env, context, {
+      ...dispatch,
+      options,
+    });
     // Workers Cache variants share one purge identity and therefore must carry
     // exactly the same Cache-Tag values. Application-defined Vary fields can
     // also influence cacheTag() calls, and this boundary cannot prove that the
