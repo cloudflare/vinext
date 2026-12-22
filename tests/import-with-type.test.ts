@@ -463,6 +463,14 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
           `export const later = () => import("./x");\n`,
         );
       }
+      // A sequence expression source keeps its grouping, so its parts don't
+      // become separate arguments.
+      expect(
+        transform(
+          `export const later = () => import((mark(), "./x"), { with: { type: "text" } });\n`,
+          false,
+        ),
+      ).toBe(`export const later = () => import((mark(), "./x"));\n`);
       // Other types are left to the runtime.
       expect(
         transform(`export const j = import("./a.json", { with: { type: "json" } });\n`, true),

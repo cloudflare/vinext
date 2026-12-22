@@ -179,11 +179,14 @@ export function createImportTypeAttributesPlugin(
           // The call is rebuilt from its source, as Turbopack does, so
           // parentheses around either argument can't leave stray text. Its
           // subtree is not visited again, so edits never overlap.
+          // A sequence expression keeps its parentheses, or its parts would
+          // become separate arguments.
+          const source = code.slice(node.source.start, node.source.end);
           output ??= new MagicString(code);
           output.overwrite(
             node.start,
             node.end,
-            `import(${code.slice(node.source.start, node.source.end)})`,
+            node.source.type === "SequenceExpression" ? `import((${source}))` : `import(${source})`,
           );
           return false;
         });
