@@ -1,4 +1,6 @@
-/* @import "plugin-input.txt"; */
+@import "plugin-input.css";
+/* @import "plugin-input.css"; */
 .plugin-read {
+  --text: "; @import 'plugin-input.css'";
   color: red;
 }

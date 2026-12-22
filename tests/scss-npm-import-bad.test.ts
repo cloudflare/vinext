@@ -65,7 +65,15 @@ describe("CSS Import from node_modules", () => {
       return result;
     }
 
-    it.each(["styles/global.scss", "styles/plain.css", "styles/indented.sass"])(
+    it.each([
+      "styles/global.scss",
+      "styles/plain.css",
+      "styles/indented.sass",
+      // A comment between `@import` and an uppercase `URL(...)`.
+      "styles/import-syntax.css",
+      // The missing import is in styles/plain.css, which this file `@import`s.
+      "styles/nested.css",
+    ])(
       "sends Next's message to the error overlay for %s",
       async (file) => {
         const { server, baseUrl } = await startDevServer();
@@ -86,6 +94,9 @@ describe("CSS Import from node_modules", () => {
       60_000,
     );
 
+    // The stylesheet `@import`s `plugin-input.css` (which resolves), and has
+    // the same text in a comment and a string, but the failed read is the
+    // plugin's own.
     it("keeps a PostCSS plugin's own ENOENT as it is", async () => {
       const { server, baseUrl } = await startDevServer();
       const send = vi.spyOn(server.environments.client.hot, "send");
@@ -96,7 +107,7 @@ describe("CSS Import from node_modules", () => {
       const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
       const overlay = payloads.find(isErrorPayload);
       expect(overlay?.err.message).toContain(
-        "ENOENT: no such file or directory, open 'plugin-input.txt'",
+        "ENOENT: no such file or directory, open 'plugin-input.css'",
       );
       expect(overlay?.err.message).not.toContain("Module not found");
     }, 60_000);
@@ -118,7 +129,9 @@ describe("CSS Import from node_modules", () => {
   });
 });
 
-describe("CSS Import from node_modules (App Router)", () => {
+// The root layout's app/global.css `@import`s app/base.css, which has the
+// unresolvable `@import`.
+describe("CSS Import from node_modules (App Router, nested @import)", () => {
   it("should fail the build", async () => {
     const root = await isolatedFixture(APP_FIXTURE);
 

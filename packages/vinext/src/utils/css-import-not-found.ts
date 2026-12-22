@@ -7,14 +7,19 @@
  * Vite's CSS plugin (`vite:css`) leaves such an import to its bundled
  * postcss-import, which logs `Unable to resolve`, then opens the unresolved
  * specifier as a file. So the build fails with
- * `[postcss] ENOENT: no such file or directory, open '<specifier>'`. A
- * specifier Vite resolved is an absolute path, so the unresolved `@import` is
- * a relative `path` on that error. A user PostCSS plugin's own failed read
- * reaches us looking the same, so the stylesheet must also `@import` exactly
- * that `path`. Vite's `runPostCSS` puts the CSS postcss processed (a
- * preprocessor's output, not its source) on the error as `code`. A build's
- * Rolldown error moves it to `pluginCode` and sets `code` to `PLUGIN_ERROR`;
- * in dev, `pluginCode` is the stylesheet's source instead.
+ * `[postcss] ENOENT: no such file or directory, open '<specifier>'`, from the
+ * top-level stylesheet or from any stylesheet it pulls in. A specifier Vite
+ * resolved is an absolute path, so the unresolved `@import` is a relative
+ * `path` on that error.
+ *
+ * Vite wraps every PostCSS error as `vite:css`, so a user PostCSS plugin's own
+ * failed read of a relative path reaches us in the same shape. What tells the
+ * two apart is where the read failed: postcss-import reads every `@import` in
+ * its `loadImportContent`, which awaits Vite's loader, so that frame is on the
+ * read error's async stack. Nothing else on the error says it: the CSS Vite
+ * puts on it is only the top-level stylesheet's, and Vite reports the failed
+ * resolve only as a log line. If a Vite upgrade renames that frame, the error
+ * keeps Vite's ENOENT message, as before.
  *
  * Kept free of Node imports: the request error log, which also runs on
  * Workers, calls it.
@@ -22,22 +27,7 @@
 import { isUnknownRecord } from "./record.js";
 
 const ABSOLUTE_PATH_RE = /^(?:[A-Za-z]:)?[\\/]/;
-const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
-// An `@import "x"`, `@import 'x'` or `@import url(x)` statement, quoted or not.
-const CSS_IMPORT_RE =
-  /(?:^|[;{}])\s*@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)|"([^"]*)"|'([^']*)')/g;
-
-function postcssInput(error: Record<string, unknown>): unknown {
-  return error.code === "PLUGIN_ERROR" ? error.pluginCode : error.code;
-}
-
-function importsSpecifier(css: unknown, specifier: string): boolean {
-  if (typeof css !== "string" || !css.includes(specifier)) return false;
-  for (const match of css.replace(CSS_COMMENT_RE, "").matchAll(CSS_IMPORT_RE)) {
-    if (match.slice(1).includes(specifier)) return true;
-  }
-  return false;
-}
+const POSTCSS_IMPORT_READ_FRAME_RE = /\n\s*at (?:async )?loadImportContent \(/;
 
 function cssModuleNotFoundMessage(specifier: string): string {
   return (
@@ -50,11 +40,12 @@ function cssModuleNotFoundMessage(specifier: string): string {
  * Rewrites, in place, the error `vite:css` throws for an unresolvable
  * stylesheet `@import` into Next's module-not-found message, and returns
  * whether it did. The error keeps its `plugin` and `id`, so Vite and Rolldown
- * still name the importing stylesheet. Any other error is left as it is.
+ * still name the stylesheet being transformed. Any other error is left as it
+ * is.
  */
 export function rewriteUnresolvedCssImportError(error: unknown): boolean {
   if (!isUnknownRecord(error)) return false;
-  const { plugin, syscall, path, message } = error;
+  const { plugin, syscall, path, message, stack } = error;
   if (
     plugin !== "vite:css" ||
     syscall !== "open" ||
@@ -62,7 +53,8 @@ export function rewriteUnresolvedCssImportError(error: unknown): boolean {
     ABSOLUTE_PATH_RE.test(path) ||
     typeof message !== "string" ||
     !message.includes("ENOENT") ||
-    !importsSpecifier(postcssInput(error), path)
+    typeof stack !== "string" ||
+    !POSTCSS_IMPORT_READ_FRAME_RE.test(stack)
   ) {
     return false;
   }
