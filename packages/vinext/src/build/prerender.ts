@@ -61,10 +61,12 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+  VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+  VINEXT_PRERENDER_SKIP_AFTER_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -2167,7 +2169,7 @@ export async function prerenderApp({
           const afterError = readPrerenderAfterErrorHeader(response.headers);
           if (afterError !== null) {
             await response.body?.cancel();
-            return { route: routePattern, status: "error", error: afterError, fatal: true };
+            return afterErrorResult(routePattern, afterError, response.headers);
           }
           const cacheControl = response.headers.get("cache-control") ?? "";
           const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
@@ -2286,6 +2288,7 @@ export async function prerenderApp({
               await response.body?.cancel();
               return {
                 afterError,
+                afterErrorHeaders: response.headers,
                 cacheControl,
                 leftToRuntime,
                 resumed: false,
@@ -2308,6 +2311,7 @@ export async function prerenderApp({
             const processCacheLife = _consumeRequestScopedCacheLife();
             return {
               afterError: null,
+              afterErrorHeaders: null,
               cacheControl,
               leftToRuntime: false,
               resumed: resumedRoute !== null,
@@ -2334,12 +2338,11 @@ export async function prerenderApp({
         // closed route) too: its after() work ran in this build, and Next.js,
         // which exports the page directly, fails on the error.
         if (htmlRender.afterError !== null && !htmlRender.fatal) {
-          return {
-            route: routePattern,
-            status: "error",
-            error: htmlRender.afterError,
-            fatal: true,
-          };
+          return afterErrorResult(
+            routePattern,
+            htmlRender.afterError,
+            htmlRender.afterErrorHeaders ?? new Headers(),
+          );
         }
         if (htmlRender.leftToRuntime) {
           return { route: routePattern, status: "skipped", reason: "dynamic" };
@@ -2397,6 +2400,14 @@ export async function prerenderApp({
           if (isSpeculative) {
             rscHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
           }
+          // A special error's document render was the page's own render, and
+          // its after() work already ran and passed above. Next.js renders the
+          // page once, so this second render drops its after() work. A
+          // document without chunks didn't render the page (a middleware
+          // short-circuit), so its RSC request keeps the page's after() work.
+          if (htmlRender.isSpecialError) {
+            rscHeaders.set(VINEXT_PRERENDER_SKIP_AFTER_HEADER, "1");
+          }
           // The RSC request carries its cache-busting `_rsc` param, which an
           // App page's RSC request otherwise redirects to add.
           const rscRequest = new Request(
@@ -2406,12 +2417,12 @@ export async function prerenderApp({
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
-          // This request renders the page itself, so its after() work can
-          // fail too: fail the route before writing anything.
+          // Unless marked above, this request renders the page itself, so its
+          // after() work can fail too: fail the route before writing anything.
           const rscAfterError = readPrerenderAfterErrorHeader(rscRes.headers);
           if (rscAfterError !== null) {
             await rscRes.body?.cancel();
-            return { route: routePattern, status: "error", error: rscAfterError, fatal: true };
+            return afterErrorResult(routePattern, rscAfterError, rscRes.headers);
           }
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
@@ -2521,7 +2532,10 @@ export async function prerenderApp({
 
     let completedApp = 0;
     const appResults = await runWithConcurrency(urlsToRender, concurrency, async (urlToRender) => {
-      const result = await renderUrl(urlToRender);
+      const result = await retryAfterTimeouts(urlToRender.urlPath, async () => {
+        const attempt = await renderUrl(urlToRender);
+        return { value: attempt, timeoutSeconds: afterTimeoutSeconds.get(attempt) ?? null };
+      });
       onProgress?.({
         completed: ++completedApp,
         total: urlsToRender.length,
@@ -2551,14 +2565,18 @@ export async function prerenderApp({
         config.trailingSlash && !PRERENDER_NOT_FOUND_PATH.endsWith("/")
           ? `${PRERENDER_NOT_FOUND_PATH}/`
           : PRERENDER_NOT_FOUND_PATH;
-      const notFoundRequest = new Request(
-        `http://localhost${config.basePath ?? ""}${notFoundPath}`,
-        { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
-      );
-      const notFoundRes = await runWithHeadersContext(
-        headersContextFromRequest(notFoundRequest),
-        () => rscHandler(notFoundRequest),
-      );
+      const notFoundRes = await retryAfterTimeouts("/404", async () => {
+        const notFoundRequest = new Request(
+          `http://localhost${config.basePath ?? ""}${notFoundPath}`,
+          { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
+        );
+        const res = await runWithHeadersContext(headersContextFromRequest(notFoundRequest), () =>
+          rscHandler(notFoundRequest),
+        );
+        const timeoutSeconds = readPrerenderAfterTimeoutHeader(res.headers);
+        if (timeoutSeconds !== null) await res.body?.cancel();
+        return { value: res, timeoutSeconds };
+      });
       // Next.js exports the 404 page as a page (export/routes/app-page.ts),
       // so a failed after() task in its render fails the build. It awaits
       // executeAfter() before it reads the status, so this holds for any
@@ -2668,6 +2686,58 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
  * response's VINEXT_PRERENDER_AFTER_ERROR_HEADER reports it
  * (server/prerender-after-work.ts), or null.
  */
+/**
+ * Attempts in all for a route whose after() work outlasts
+ * staticPageGenerationTimeout, as Next.js' export retries a timed-out page.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+ */
+const AFTER_TIMEOUT_MAX_ATTEMPTS = 3;
+
+/** Route results of an attempt whose after() work timed out, with the timeout in seconds. */
+const afterTimeoutSeconds = new WeakMap<PrerenderRouteResult, number>();
+
+/** Reads the timeout the server marks a timed-out after() wait with, or null. */
+function readPrerenderAfterTimeoutHeader(headers: Headers): number | null {
+  const value = headers.get(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER);
+  if (value === null) return null;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) ? seconds : null;
+}
+
+/** A route failed by its after() work, marked for a retry when that work timed out. */
+function afterErrorResult(route: string, error: string, headers: Headers): PrerenderRouteResult {
+  const result: PrerenderRouteResult = { route, status: "error", error, fatal: true };
+  const timeoutSeconds = readPrerenderAfterTimeoutHeader(headers);
+  if (timeoutSeconds !== null) afterTimeoutSeconds.set(result, timeoutSeconds);
+  return result;
+}
+
+/**
+ * Runs `attempt` again while its after() work times out, up to
+ * AFTER_TIMEOUT_MAX_ATTEMPTS in all, with Next.js' messages and backoff
+ * (export/worker.ts exportPageWithRetry). The last attempt's value is kept.
+ */
+async function retryAfterTimeouts<T>(
+  page: string,
+  attempt: () => Promise<{ value: T; timeoutSeconds: number | null }>,
+): Promise<T> {
+  for (let attemptIndex = 0; ; attemptIndex++) {
+    const { value, timeoutSeconds } = await attempt();
+    if (timeoutSeconds === null) return value;
+    if (attemptIndex >= AFTER_TIMEOUT_MAX_ATTEMPTS - 1) {
+      console.info(`Failed to build ${page} after ${AFTER_TIMEOUT_MAX_ATTEMPTS} attempts.`);
+      return value;
+    }
+    console.info(
+      `Failed to build ${page} (attempt ${attemptIndex + 1} of ${AFTER_TIMEOUT_MAX_ATTEMPTS}) because it took more than ${timeoutSeconds} seconds. Retrying again shortly.`,
+    );
+    // Exponential backoff with random jitter, as in Next.js.
+    const delay = Math.min(500 * 2 ** attemptIndex, 2_000);
+    const jitter = Math.random() * 0.3 * delay;
+    await new Promise((resolve) => setTimeout(resolve, delay + jitter));
+  }
+}
+
 function readPrerenderAfterErrorHeader(headers: Headers): string | null {
   const value = headers.get(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
   if (value === null) return null;

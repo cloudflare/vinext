@@ -159,12 +159,30 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_AFTER_ERROR_HEADER = "x-vinext-prerender-after-error";
 
 /**
+ * Set beside {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER} when the failure is
+ * the route's `after()` work outlasting `staticPageGenerationTimeout`, with
+ * that timeout in seconds. The build retries the route, as Next.js' export
+ * retries a timed-out page (export/worker.ts exportPageWithRetry).
+ */
+export const VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER = "x-vinext-prerender-after-timeout";
+
+/**
  * Set by the prerender step on its request for a metadata route, which Next.js
  * exports as a route handler (export/routes/app-route.ts). Honored only on a
  * build prerender's request, where it tells the App Router handler to skip the
  * route's `after()` work when its status leaves the route dynamic.
  */
 export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
+
+/**
+ * Set by the prerender step on its RSC request for a page whose document
+ * render already ran, and waited for, the page's `after()` work (a special
+ * error's document embeds its boundary's payload, so the page's payload takes
+ * a second render). Honored only on a build prerender's request, where it
+ * tells the App Router handler to drop that render's `after()` work: Next.js
+ * renders the page once and runs its `after()` work once.
+ */
+export const VINEXT_PRERENDER_SKIP_AFTER_HEADER = "x-vinext-prerender-skip-after";
 
 /**
  * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a

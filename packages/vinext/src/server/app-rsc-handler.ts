@@ -39,6 +39,7 @@ import {
   VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+  VINEXT_PRERENDER_SKIP_AFTER_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -4073,6 +4074,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       : filterInternalHeaders(rawRequest.headers);
     filteredHeaders.delete(VINEXT_REVALIDATE_HOST_HEADER);
     filteredHeaders.delete(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
+    filteredHeaders.delete(VINEXT_PRERENDER_SKIP_AFTER_HEADER);
     if (isForwardedActionContext(ctx)) {
       filteredHeaders.set("x-action-forwarded", "1");
     }
@@ -4122,6 +4124,14 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     });
     const buildPrerenderAfterTasks =
       buildPrerenderAfterWork?.installAfterTaskRunner(requestContext) ?? null;
+    // A second render of a page whose document render already ran its
+    // after() work drops that work (VINEXT_PRERENDER_SKIP_AFTER_HEADER).
+    if (
+      buildPrerenderAfterWork &&
+      rawRequest.headers.get(VINEXT_PRERENDER_SKIP_AFTER_HEADER) === "1"
+    ) {
+      requestContext.afterContext.cancelled = true;
+    }
     let interceptionResponseUncacheable = false;
 
     const responsePromise = runWithRequestContext(requestContext, () =>

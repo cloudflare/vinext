@@ -18,7 +18,7 @@
  * metadata route, which vinext does prerender and Next.js exports as a route
  * handler, stands in for them.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -153,12 +153,32 @@ describe("after() errors at build time fail the build", () => {
     expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
   });
 
+  it("runs a special error page's after() work once, not again for its RSC payload request", () => {
+    const entry = result.routes.find((r) => r.route === "/special-error-after-runs-once");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
+  });
+
   it("leaves a dynamic page whose after() work throws dynamic", () => {
     expect(result.routes.find((r) => r.route === "/dynamic-page-throws-in-after")).toMatchObject({
       status: "skipped",
       reason: "dynamic",
     });
   });
+
+  // Next.js' createComponentTree throws DynamicServerError for these configs
+  // during the build's prerender, before any component renders or
+  // executeAfter() runs (server/app-render/create-component-tree.tsx).
+  for (const route of [
+    "/force-dynamic-page-throws-in-after/:id",
+    "/revalidate-zero-layout/page-throws-in-after",
+  ]) {
+    it(`leaves ${route}, dynamic by its segment config, dynamic without running its after() work`, () => {
+      expect(result.routes.find((r) => r.route === route)).toMatchObject({
+        status: "skipped",
+        reason: "dynamic",
+      });
+    });
+  }
 
   it("leaves a dynamic page whose after() work never settles dynamic, without waiting for it", () => {
     // beforeAll would time out if the build waited for this page's after() work.
@@ -264,19 +284,44 @@ describe("after() errors in a redirecting 404 page at build time fail the build"
 });
 
 // Next.js' export worker bounds a page's export, executeAfter() included, by
-// staticPageGenerationTimeout (export/worker.ts), so after() work that never
+// staticPageGenerationTimeout, and retries a timed-out page up to 3 attempts
+// in all (export/worker.ts exportPageWithRetry), so after() work that never
 // settles fails the route instead of hanging the build.
 describe("staticPageGenerationTimeout and after() work at build time", () => {
   let outDir: string;
   let result: PrerenderResult;
+  const infoMessages: string[] = [];
 
   beforeAll(async () => {
     outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-timeout-"));
-    result = await prerenderFixture(TIMEOUT_FIXTURE, outDir, { staticPageGenerationTimeout: 1 });
+    const info = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      infoMessages.push(args.map(String).join(" "));
+    });
+    try {
+      result = await prerenderFixture(TIMEOUT_FIXTURE, outDir, { staticPageGenerationTimeout: 1 });
+    } finally {
+      info.mockRestore();
+    }
   }, 180_000);
 
   afterAll(() => {
     if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("retries a timed-out page twice before failing it, with Next.js' messages", () => {
+    expect(infoMessages.filter((message) => message.includes("/page-hangs-in-after"))).toEqual([
+      "Failed to build /page-hangs-in-after (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-hangs-in-after (attempt 2 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-hangs-in-after after 3 attempts.",
+    ]);
+  });
+
+  it("prerenders a page whose after() work times out only on its first attempt", () => {
+    const entry = result.routes.find((r) => r.route === "/page-slow-in-after-once");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
+    expect(infoMessages.filter((message) => message.includes("/page-slow-in-after-once"))).toEqual([
+      "Failed to build /page-slow-in-after-once (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+    ]);
   });
 
   it("fails a static page as fatal once staticPageGenerationTimeout runs out", () => {

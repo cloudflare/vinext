@@ -27,6 +27,7 @@ import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   closeAfterResponse,
   createRequestContext,
+  getRequestContext,
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import {
@@ -973,6 +974,18 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (patternDynamicReason) markRouteCacheabilityPatternDynamic(patternDynamicReason);
   }
   const isPrerender = process.env.VINEXT_PRERENDER === "1";
+  // Next.js' createComponentTree throws DynamicServerError for `force-dynamic`,
+  // or for `revalidate = 0` without `force-static`, during the build's
+  // prerender, before any component renders, so the page's after() work never
+  // runs and its export never reaches executeAfter(). vinext's render goes on
+  // and ends no-store, so drop the build prerender's after() work instead.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+  if (
+    (isForceDynamic || (!isForceStatic && options.revalidateSeconds === 0)) &&
+    getRequestExecutionContext()?.isBuildPrerender === true
+  ) {
+    getRequestContext().afterContext.cancelled = true;
+  }
   let traceOperation: "prerender" | "render" = isPrerender ? "prerender" : "render";
   const serveStreamingMetadata = shouldServeStreamingMetadata(
     options.request.headers.get("user-agent") ?? "",

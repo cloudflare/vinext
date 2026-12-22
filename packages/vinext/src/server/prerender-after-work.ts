@@ -3,12 +3,16 @@ import {
   type UnifiedRequestContext,
 } from "vinext/shims/unified-request-context";
 import {
+  AfterWorkTimeoutError,
   DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
   executeAfterWithin,
   type AfterTaskRunner,
 } from "./after-task-runner.js";
 import { markFullyBufferedBody } from "./fully-buffered-response.js";
-import { VINEXT_PRERENDER_AFTER_ERROR_HEADER } from "./headers.js";
+import {
+  VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+  VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
+} from "./headers.js";
 
 // Installed on a build prerender's request context before the route renders.
 export { installAfterTaskRunner } from "./after-task-runner.js";
@@ -35,6 +39,11 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * dynamic APIs don't throw, so it can't tell that page from one that used the
  * API in its shell, and drops the work of both (a known limitation).
  *
+ * A page whose segment config makes it dynamic (`force-dynamic`, or
+ * `revalidate = 0` without `force-static`) has its `after()` work dropped too:
+ * the page dispatch cancels the context's `after()` work, as Next.js'
+ * createComponentTree throws for that config before any component renders.
+ *
  * A route handler's response (`isRouteHandler`, set for a metadata route) also
  * has its `after()` work dropped when its status is 400 or more, other than
  * 404: Next.js' exportAppRoute leaves such a route dynamic before it reads the
@@ -42,7 +51,8 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  *
  * The wait is bounded by next.config `staticPageGenerationTimeout`, in
  * seconds: work still running then fails the route with Next.js' message for
- * `page`, instead of hanging the build.
+ * `page`, instead of hanging the build, and is marked with
+ * {@link VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER} so the build retries it.
  */
 export async function finishBuildPrerenderResponse(
   response: Response,
@@ -53,13 +63,21 @@ export async function finishBuildPrerenderResponse(
   timeoutSeconds: number = DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
 ): Promise<Response> {
   if (
+    // The page's segment config left it dynamic (app-page-dispatch.ts).
+    ctx.afterContext.cancelled === true ||
     ensureRenderDynamicLatch(ctx).dynamic ||
     (isRouteHandler && response.status >= 400 && response.status !== 404)
   ) {
     runner.cancel();
-    if (!response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER)) return response;
+    if (
+      !response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER) &&
+      !response.headers.has(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER)
+    ) {
+      return response;
+    }
     const headers = new Headers(response.headers);
     headers.delete(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
+    headers.delete(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER);
     return new Response(response.body, {
       headers,
       status: response.status,
@@ -80,8 +98,12 @@ export async function finishBuildPrerenderResponse(
   // Only the runner reports a task error: drop a value next.config headers
   // or middleware put on the response.
   headers.delete(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
+  headers.delete(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER);
   if (taskError) {
     headers.set(VINEXT_PRERENDER_AFTER_ERROR_HEADER, encodeAfterErrorMessage(taskError.error));
+    if (taskError.error instanceof AfterWorkTimeoutError) {
+      headers.set(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER, String(taskError.error.timeoutSeconds));
+    }
   }
   return markFullyBufferedBody(
     new Response(body, {

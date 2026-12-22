@@ -51,6 +51,16 @@ export function installAfterTaskRunner(ctx: UnifiedRequestContext): AfterTaskRun
   };
 }
 
+/** The rejection of {@link executeAfterWithin} once its time runs out. */
+export class AfterWorkTimeoutError extends Error {
+  constructor(
+    page: string,
+    readonly timeoutSeconds: number,
+  ) {
+    super(`Failed to build ${page} because it took more than ${timeoutSeconds} seconds.`);
+  }
+}
+
 /** Next.js' default `staticPageGenerationTimeout`, in seconds. */
 export const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 
@@ -59,7 +69,8 @@ export const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
  * Next.js' export worker bounds a page's export, `executeAfter()` included, by
  * `staticPageGenerationTimeout` (export/worker.ts). It then drops the
  * remaining callbacks and rejects with Next.js' message for `page`, so work
- * that never settles can't hang the build.
+ * that never settles can't hang the build. The build retries the route, as
+ * Next.js' export retries a timed-out page.
  */
 export async function executeAfterWithin(
   runner: AfterTaskRunner,
@@ -70,9 +81,7 @@ export async function executeAfterWithin(
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       runner.cancel();
-      reject(
-        new Error(`Failed to build ${page} because it took more than ${timeoutSeconds} seconds.`),
-      );
+      reject(new AfterWorkTimeoutError(page, timeoutSeconds));
     }, timeoutSeconds * 1000);
   });
   try {
