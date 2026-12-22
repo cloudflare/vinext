@@ -6,7 +6,7 @@
  * test/e2e/app-dir/parallel-routes-pruned-matchers
  * https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers
  */
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { isAppRouterRscRequestForPath, waitForAppRouterHydration } from "../../helpers";
 
 // Served by the app-router project's app-strict-route-matching server.
@@ -25,23 +25,46 @@ const prunedRoutes: Array<[pathname: string, layoutId: string]> = [
   ["/intercepted-children/anything", "intercepted-children-layout"],
 ];
 
+type DestinationRequest = {
+  document: boolean;
+  rsc: boolean;
+  status: Promise<number | undefined>;
+};
+
+/**
+ * Records every request for `pathname`, in order, so a test can require the
+ * router (RSC) request upstream's createRouterAct expects.
+ */
+function recordDestinationRequests(page: Page, pathname: string): DestinationRequest[] {
+  const requests: DestinationRequest[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname !== pathname) return;
+    requests.push({
+      document: request.resourceType() === "document",
+      rsc: isAppRouterRscRequestForPath(request, pathname),
+      status: request
+        .response()
+        .then((response) => response?.status())
+        .catch(() => undefined),
+    });
+  });
+  return requests;
+}
+
+/** A soft navigation: router (RSC) requests answered with a 200, no document request. */
+async function expectSoftNavigation(requests: readonly DestinationRequest[]): Promise<void> {
+  expect(requests.length).toBeGreaterThan(0);
+  expect(requests.every((request) => request.rsc && !request.document)).toBe(true);
+  expect(await requests[0].status).toBe(200);
+}
+
 test.describe("strict route matching client navigation", () => {
   for (const [pathname, layoutId] of prunedRoutes) {
     test(`renders the same 404 after client navigation to ${pathname}`, async ({ page }) => {
-      // Every request for the destination, in order: the click must issue a
-      // router (RSC) request first, as upstream's createRouterAct requires. A
-      // document request may follow it as the 404 fallback, never precede it.
-      const destinationRequests: Array<{ rsc: boolean; status: Promise<number | undefined> }> = [];
-      page.on("request", (request) => {
-        if (new URL(request.url()).pathname !== pathname) return;
-        destinationRequests.push({
-          rsc: isAppRouterRscRequestForPath(request, pathname),
-          status: request
-            .response()
-            .then((response) => response?.status())
-            .catch(() => undefined),
-        });
-      });
+      // The click must issue a router (RSC) request first, as upstream's
+      // createRouterAct requires. A document request may follow it as the 404
+      // fallback, never precede it.
+      const destinationRequests = recordDestinationRequests(page, pathname);
 
       await page.goto(`${BASE_URL}/`);
       await waitForAppRouterHydration(page);
@@ -61,6 +84,7 @@ test.describe("strict route matching client navigation", () => {
 
   test("renders a route with only named slots after client navigation", async ({ page }) => {
     const pathname = "/named-only-catchalls/anything";
+    const destinationRequests = recordDestinationRequests(page, pathname);
     await page.goto(`${BASE_URL}/`);
     await waitForAppRouterHydration(page);
     await page.locator(`button[data-router-push="${pathname}"]`).click();
@@ -69,5 +93,40 @@ test.describe("strict route matching client navigation", () => {
     expect(new URL(page.url()).pathname).toBe(pathname);
     await expect(page.locator("#named-only-left-catchall")).toHaveText("left catch-all");
     await expect(page.locator("#named-only-right-catchall")).toHaveText("right catch-all");
+    await expectSoftNavigation(destinationRequests);
+  });
+
+  // Ported from Next.js normalize-catchall-routes.test.ts ("prunes every
+  // incomplete matcher inside an interception subtree"): @modal/(.)photo's
+  // pages each miss the other slot below the marker, so the navigation isn't
+  // intercepted and renders the photo page.
+  test("doesn't intercept a client navigation with an incomplete interception matcher", async ({
+    page,
+  }) => {
+    const pathname = "/intercept-subtree/photo/anything";
+    const destinationRequests = recordDestinationRequests(page, pathname);
+    await page.goto(`${BASE_URL}/intercept-subtree`);
+    await waitForAppRouterHydration(page);
+    await page.locator(`button[data-router-push="${pathname}"]`).click();
+
+    await expect(page.locator("#intercept-subtree-photo")).toHaveText("photo");
+    expect(new URL(page.url()).pathname).toBe(pathname);
+    await expect(page.locator("#intercept-subtree-modal")).toHaveCount(0);
+    await expect(page.locator("#intercept-subtree-modal-catchall")).toHaveCount(0);
+    await expectSoftNavigation(destinationRequests);
+  });
+
+  test("intercepts a client navigation with a complete interception matcher", async ({ page }) => {
+    const pathname = "/intercept-subtree/kept/1";
+    const destinationRequests = recordDestinationRequests(page, pathname);
+    await page.goto(`${BASE_URL}/intercept-subtree`);
+    await waitForAppRouterHydration(page);
+    await page.locator(`button[data-router-push="${pathname}"]`).click();
+
+    await expect(page.locator("#intercept-subtree-modal-kept")).toHaveText("intercepted kept");
+    expect(new URL(page.url()).pathname).toBe(pathname);
+    await expect(page.locator("#intercept-subtree-page")).toBeVisible();
+    await expect(page.locator("#intercept-subtree-kept")).toHaveCount(0);
+    await expectSoftNavigation(destinationRequests);
   });
 });
