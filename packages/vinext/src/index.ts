@@ -291,6 +291,7 @@ import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
 import {
   createResolveAliasFalsePlugin,
   createResolveAliasFalseWorkerPlugins,
+  EMPTY_ALIAS_TARGET,
 } from "./plugins/resolve-alias-false.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
@@ -1820,7 +1821,12 @@ function buildResolveAliasEntries(
                 tsconfigPathFallbacks[find],
               ),
             }
-          : { find, replacement },
+          : replacement === EMPTY_ALIAS_TARGET
+            ? // A `false` alias matches only its exact key, as Turbopack's
+              // `AliasPattern::Exact` does, where a string find would also
+              // match `key/...`.
+              { find: new RegExp(`^${escapeRegExp(find)}$`), replacement }
+            : { find, replacement },
     ),
   ];
 }

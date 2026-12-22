@@ -11,6 +11,7 @@
 // - `/api/hoisting` and `/api/cycle`: reads before the importing module's body
 //   runs, above the import declarations and from a module cycle;
 // - `/api/escaped`: an escaped specifier;
+// - `/api/subpath`: a subpath of an aliased package, which resolves as usual;
 // - `/client`: the same imports in a client component, a dependency
 //   pre-bundled for the browser (with an escaped specifier, also after a
 //   comment) and a worker;
@@ -40,6 +41,11 @@ const REEXPORT_VALUES = {
   defaultExportIsUndefined: true,
   localReexportIsUndefined: true,
 };
+
+// `partly-aliased-lib` is installed and aliased to `false`. Only the exact
+// specifier is aliased, as Turbopack's `AliasPattern::Exact`
+// (turbopack-core/src/resolve/alias_map.rs) matches it.
+const SUBPATH_VALUES = { root: {}, subValue: "from-subpath" };
 
 const HOISTING_VALUES = {
   namedImportIsUndefined: true,
@@ -115,6 +121,12 @@ describe("resolve-alias-false (dev)", () => {
   describe("re-exports", () => {
     it("re-exports named bindings as undefined and the namespace as {}", async () => {
       expect(await getJson(baseUrl, "/api/reexport")).toEqual(REEXPORT_VALUES);
+    });
+  });
+
+  describe("subpaths", () => {
+    it("aliases only the exact specifier, so a subpath resolves as usual", async () => {
+      expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
     });
   });
 
@@ -321,6 +333,10 @@ describe("resolve-alias-false (production)", () => {
 
   it("reads imported bindings as undefined from a module cycle", async () => {
     expect(await getJson(baseUrl, "/api/cycle")).toEqual(HOISTING_VALUES);
+  });
+
+  it("aliases only the exact specifier, so a subpath resolves as usual", async () => {
+    expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
   });
 
   it("resolves a specifier spelled with an escape to the empty module", async () => {

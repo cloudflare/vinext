@@ -5,6 +5,9 @@ const aliases = {
   "some-lib": false,
   // Also aliased by a user Vite `resolve.alias` in one test, which wins.
   "overridden-lib": false,
+  // Installed in the fixture. Only the exact specifier is aliased, so
+  // `partly-aliased-lib/sub` still resolves to the package's module.
+  "partly-aliased-lib": false,
 };
 
 export default {

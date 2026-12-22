@@ -16,8 +16,9 @@ import { magicStringTransformResult, type MagicStringTransformResult } from "./t
  * `experimental.turbo.resolveAlias` or webpack `resolve.alias`: an empty
  * stylesheet. Vite resolves a stylesheet's `@import` with only its alias and
  * file resolvers, then reads the file, so a stylesheet imports this file.
- * Everywhere else the plugin resolves it to `EMPTY_ALIAS_MODULE_ID`. Vite's
- * string aliases also redirect subpaths, so `<target>/sub` is the same module.
+ * Everywhere else the plugin resolves it to `EMPTY_ALIAS_MODULE_ID`. A `false`
+ * alias matches only its exact key, as Turbopack's `AliasPattern::Exact` does,
+ * so `key/sub` resolves as usual.
  */
 export const EMPTY_ALIAS_TARGET = toSlash(
   fileURLToPath(new URL("./empty-alias-module.css", import.meta.url)),
@@ -26,8 +27,8 @@ export const EMPTY_ALIAS_TARGET = toSlash(
 /** The empty ES module a script's import of `EMPTY_ALIAS_TARGET` loads. */
 const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
 
-const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_ID)}(?:/.*)?$`);
-const EMPTY_ALIAS_TARGET_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_TARGET)}(?:/.*)?$`);
+const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_ID)}$`);
+const EMPTY_ALIAS_TARGET_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_TARGET)}$`);
 
 const isEmptyAliasId = (id: string): boolean =>
   EMPTY_ALIAS_MODULE_ID_RE.test(id) || EMPTY_ALIAS_TARGET_RE.test(id);
@@ -100,12 +101,12 @@ function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
 
 function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
   const specifierPattern = `(?:${specifiers.map(escapeRegExp).join("|")})`;
-  const specifierRe = new RegExp(`^${specifierPattern}(?:/.*)?$`);
-  // A quoted aliased specifier, or one of its subpaths. A static import or
+  const specifierRe = new RegExp(`^${specifierPattern}$`);
+  // A quoted aliased specifier. A static import or
   // re-export source with an escape (`from "some\u002dlib"`) may spell one
   // differently, so modules with one are parsed too.
   const specifierHint = new RegExp(
-    `["'\`]${specifierPattern}["'\`/]|\\bfrom${TRIVIA_PATTERN}*["'][^"'\\r\\n]*\\\\`,
+    `["'\`]${specifierPattern}["'\`]|\\bfrom${TRIVIA_PATTERN}*["'][^"'\\r\\n]*\\\\`,
   );
 
   return {
@@ -218,12 +219,9 @@ async function rewriteEmptyAliasImports(
   const record = parseModuleRecord(code, lang);
   if (!record) return null;
 
-  // Only an aliased specifier or one of its subpaths can resolve to the empty
-  // module through the alias, so other imports are never resolved here.
-  const mayBeAliased = (request: { value: string }): boolean =>
-    specifiers.some(
-      (specifier) => request.value === specifier || request.value.startsWith(`${specifier}/`),
-    );
+  // Only an aliased specifier can resolve to the empty module through the
+  // alias, so other imports are never resolved here.
+  const mayBeAliased = (request: { value: string }): boolean => specifiers.includes(request.value);
 
   let output: MagicString | null = null;
 
