@@ -1505,6 +1505,16 @@ export function createBuilder(config) {
   // Worker path, which reports the plugin the scan can't see, as before.
   it("doesn't deploy a static export as assets only when its loaded config composes cloudflare()", async () => {
     writeStaticExportProject("wrangler");
+    // A stand-in with the plugin name cloudflare() gives its plugins, so the
+    // config loads here.
+    writeFile(
+      "node_modules/@cloudflare/vite-plugin/package.json",
+      JSON.stringify({ name: "@cloudflare/vite-plugin", type: "module", main: "index.js" }),
+    );
+    writeFile(
+      "node_modules/@cloudflare/vite-plugin/index.js",
+      'export const cloudflare = () => [{ name: "vite-plugin-cloudflare" }];\n',
+    );
     writeFile(
       "worker-plugins.ts",
       'import { cloudflare } from "@cloudflare/vite-plugin";\n\nexport const workerPlugins = () => [cloudflare()];\n',
