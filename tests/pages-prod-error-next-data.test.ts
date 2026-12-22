@@ -151,7 +151,7 @@ describe("Pages production error page __NEXT_DATA__.err through a notFound /500"
     expect(res.status).toBe(500);
     const html = await res.text();
     expect(html).not.toContain("error page");
-    expect(html).not.toContain("error page loop");
+    expect(html).not.toContain("error page failed");
   });
 
   it("leaves err out of a plain 404", async () => {
