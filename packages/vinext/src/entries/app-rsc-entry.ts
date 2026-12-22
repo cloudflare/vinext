@@ -164,6 +164,8 @@ const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.
  * Passed from the Vite plugin where the full next.config.js is loaded.
  */
 type AppRouterConfig = {
+  /** The project root, which build issues name app files relative to. */
+  projectRoot?: string;
   /** Register the application's direct OpenTelemetry ESM loader in Node builds. */
   nodeOpenTelemetryLoader?: boolean;
   actionOwners?: Record<string, string[]> | null;
@@ -900,6 +902,7 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    projectRoot: config?.projectRoot,
   });
   const {
     imports,
@@ -930,6 +933,10 @@ export function __ensureHybridPagesApplication(ctx) {
 async function __loadPrerenderPagesRoutes() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.pageRoutes;
+}
+async function __loadPrerenderPagesAppComponent() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesAppComponent?.() ?? null;
 }
 `
     : "export function __ensureHybridPagesApplication() {}";
@@ -2216,7 +2223,12 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       : ""
   }
   i18nConfig: __i18nConfig,
-  ${hasPagesDir ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,` : ""}
+  ${
+    hasPagesDir
+      ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,
+  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,`
+      : ""
+  }
   ${
     (metadataRoutes?.length ?? 0) > 0
       ? `async getPrerenderMetadataRoutePaths(request) {

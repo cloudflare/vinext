@@ -45,6 +45,10 @@ import { isDangerousScheme } from "vinext/shims/url-safety";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { markPagesOwnCacheControl } from "./pages-dev-cache-control.js";
 import { tracePagesData, tracePagesDocument } from "./pages-execution-tracing.js";
+import {
+  assertPagesStaticPathsUsage,
+  rendersPagesStaticPathsUsageCheck,
+} from "./pages-static-paths-usage.js";
 
 export type PagesRedirectResult = {
   destination: string;
@@ -291,6 +295,8 @@ export type ResolvePagesPageDataOptions = {
    * `.nextjs-ref/packages/next/src/server/render.tsx`.
    */
   isBuildTimePrerendering?: boolean;
+  /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+  isEdgeRuntime?: boolean;
   validatePropsSerialization?: boolean;
   /**
    * When true, this dispatch was triggered by an on-demand revalidation
@@ -1174,6 +1180,16 @@ function finalizeCachedPagesResponse(
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
+  if (
+    rendersPagesStaticPathsUsageCheck(
+      options.pageModule,
+      options.isEdgeRuntime === true,
+      options.isBuildTimePrerendering === true,
+    )
+  ) {
+    assertPagesStaticPathsUsage(options.pageModule, options.routePattern, options.route.isDynamic);
+  }
+
   // Next.js passes `params: null` (effectively) to gSSP/gSP context for
   // non-dynamic routes — see render.tsx's `...(pageIsDynamic ? { params } : undefined)`.
   // Internal bookkeeping (route param hydration, ISR HTML, getStaticPaths

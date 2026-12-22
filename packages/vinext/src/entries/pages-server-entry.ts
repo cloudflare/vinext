@@ -677,6 +677,11 @@ ${errorImportCode}
 export const pageRoutes = [
 ${pageRouteEntries.join(",\n")}
 ];
+// The custom _app component (null without one), for the prerender's
+// static-paths endpoint, which decides whether next build prerenders a page.
+export function getPagesAppComponent() {
+  return AppComponent;
+}
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 const _pageRouteTrie = _buildRouteTrie(pageRoutes);

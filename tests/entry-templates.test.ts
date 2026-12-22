@@ -2766,28 +2766,33 @@ describe("App Router entry templates", () => {
     ).toThrow("[vinext] Failed to read metadata route file /tmp/test/app/missing-icon.tsx");
   });
 
-  it("generateRscEntry fails with a path-specific error when static image dimensions cannot be read", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-entry-metadata-"));
-    const filePath = path.join(tmpDir, "icon.png");
-    fs.writeFileSync(filePath, "not a png");
+  it("generateRscEntry fails with Turbopack's image processing issue when a static image cannot be decoded", () => {
+    // Turbopack's ImageProcessingIssue names the file relative to the project
+    // root: turbopack/crates/turbopack-image/src/process/mod.rs
+    const projectRoot = path.resolve("tests/fixtures/app-metadata-invalid-image-file");
     const metadataRoutes: MetadataFileRoute[] = [
       {
-        type: "icon",
+        type: "favicon",
         isDynamic: false,
-        filePath,
+        filePath: path.join(projectRoot, "app/favicon.ico"),
         routePrefix: "",
-        servedUrl: "/icon.png",
-        contentType: "image/png",
+        servedUrl: "/favicon.ico",
+        contentType: "image/x-icon",
       },
     ];
 
-    try {
-      expect(() =>
-        generateRscEntry("/tmp/test/app", minimalAppRoutes, null, metadataRoutes, null, "", false),
-      ).toThrow(`[vinext] Failed to read metadata image dimensions for ${filePath} (/icon.png)`);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    expect(() =>
+      generateRscEntry(
+        path.join(projectRoot, "app"),
+        minimalAppRoutes,
+        null,
+        metadataRoutes,
+        null,
+        "",
+        false,
+        { projectRoot },
+      ),
+    ).toThrow("./app/favicon.ico\nProcessing image failed\nunable to decode image data");
   });
 
   it("generateRscEntry does not read image dimensions for static text metadata files", () => {
