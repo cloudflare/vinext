@@ -1279,21 +1279,27 @@ export function createPagesPageHandler(
           return { pageProps, renderProps };
         };
 
+        // The build names the page and params of each getStaticPaths path it
+        // renders. The entry that verified its secret re-attached them, or a
+        // Worker's response stage carries them on its execution context.
+        const listedPath = route.isDynamic
+          ? (readTrustedPrerenderRouteParams(request) ??
+            getRequestExecutionContext()?.prerenderRouteParams ??
+            null)
+          : null;
         const pageDataResult = await resolvePagesPageData({
           isDataReq,
-          knownNoFallbackRejection: options?.noFallbackRejected === route.pattern,
-          // The build names the page and params of each getStaticPaths path it
-          // renders. The entry that verified its secret re-attached them, or a
-          // Worker's response stage carries them on its execution context.
+          // Next.js's export worker renders a listed path by the page that
+          // listed it, so an earlier dynamic page matching the path never runs
+          // its getStaticPaths for it. When the build names another page, this
+          // one rejects the path without the call and routing resumes past it.
+          knownNoFallbackRejection:
+            options?.noFallbackRejected === route.pattern ||
+            (options?.reportNoFallback === true &&
+              listedPath !== null &&
+              listedPath.routePattern !== route.pattern),
           prerendersListedPath:
-            route.isDynamic &&
-            matchPrerenderRouteParamsPayload(
-              readTrustedPrerenderRouteParams(request) ??
-                getRequestExecutionContext()?.prerenderRouteParams ??
-                null,
-              route.pattern,
-              params,
-            )?.kind === "exact",
+            matchPrerenderRouteParamsPayload(listedPath, route.pattern, params)?.kind === "exact",
           err: err instanceof Error ? err : undefined,
           applyRequestContexts: applySSRContext,
           basePath: vinextConfig.basePath,

@@ -80,9 +80,10 @@ export type ExecutionContextLike = {
   /** Marks an adapter-invoked regeneration of an entry stored for this build. */
   isStoredEntryRegeneration?: boolean;
   /**
-   * Set only by the Pages response stage: the page and params the build's
-   * prerender names for a getStaticPaths path, which the request stage verified
-   * against the build's prerender secret before stripping its header.
+   * Set only by the prerender server and by the Pages and App response stages:
+   * the page and params the build's prerender names for a getStaticPaths path,
+   * verified against the build's prerender secret before its header was
+   * stripped.
    */
   prerenderRouteParams?: PrerenderRouteParamsPayload;
   /**

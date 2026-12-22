@@ -761,6 +761,27 @@ function patternToNextPage(pattern: string): string {
     .join("/");
 }
 
+/**
+ * Whether a getStaticPaths `{ params }` entry names every dynamic param of the
+ * page with a valid value, as the render's fallback gate requires
+ * (`matchesPagesStaticPath`, after Next.js's build/static-paths/pages.ts): its
+ * own key, a string, or an array that only an optional catch-all may leave
+ * empty, where `null`, `undefined` and `false` stand for `[]`.
+ */
+function isListedStaticPathsParams(params: Record<string, unknown>, pattern: string): boolean {
+  return getDynamicPatternParams(pattern).every(({ name, optional, repeat }) => {
+    if (!Object.hasOwn(params, name)) return false;
+    let value = params[name];
+    if (optional && (value === null || value === undefined || value === false)) value = [];
+    if (!repeat) return typeof value === "string";
+    return (
+      Array.isArray(value) &&
+      (optional || value.length > 0) &&
+      value.every((entry) => typeof entry === "string")
+    );
+  });
+}
+
 export function validateDiscoveredParams(
   value: unknown,
   pattern: string,
@@ -1138,6 +1159,8 @@ export async function prerenderPages({
       revalidate: number | false;
       hasStaticProps: boolean;
       locale?: string;
+      /** A dynamic page's path its getStaticPaths listed, which the render admits. */
+      listed?: boolean;
     };
     const pagesToRender: PageToRender[] = [];
 
@@ -1315,7 +1338,18 @@ export async function prerenderPages({
             assertNormalizedPagePath(urlPath);
             if (!seenPaths.has(urlPath)) {
               seenPaths.add(urlPath);
-              pagesToRender.push({ route, urlPath, params, revalidate, hasStaticProps, locale });
+              pagesToRender.push({
+                route,
+                urlPath,
+                params,
+                revalidate,
+                hasStaticProps,
+                locale,
+                // A string path matched the pattern. An object entry is listed
+                // only when the render's fallback gate would find it listed.
+                listed:
+                  typeof pathEntry === "string" || isListedStaticPathsParams(params, route.pattern),
+              });
             }
           } catch (e) {
             entryError = (e as Error).message;
@@ -1371,7 +1405,7 @@ export async function prerenderPages({
     const pageResults = await runWithConcurrency(
       pagesToRender,
       concurrency,
-      async ({ route, urlPath, params, revalidate, hasStaticProps, locale }) => {
+      async ({ route, urlPath, params, revalidate, hasStaticProps, locale, listed }) => {
         let result: PrerenderRouteResult;
         try {
           // A dynamic page's path came from its getStaticPaths, called once
@@ -1381,16 +1415,17 @@ export async function prerenderPages({
           // is its only call).
           // The route match omits an optional catch-all with no segments, so a
           // listed root (`/docs` for `/docs/[[...slug]]`) names no slug param.
-          const routeParamsHeader = route.isDynamic
-            ? serializePrerenderRouteParamsHeader({
-                routePattern: route.pattern,
-                params: Object.fromEntries(
-                  Object.entries(
-                    encodePrerenderRouteParams(route.pattern, params)?.params ?? {},
-                  ).filter(([, value]) => !Array.isArray(value) || value.length > 0),
-                ),
-              })
-            : null;
+          const routeParamsHeader =
+            route.isDynamic && listed === true
+              ? serializePrerenderRouteParamsHeader({
+                  routePattern: route.pattern,
+                  params: Object.fromEntries(
+                    Object.entries(
+                      encodePrerenderRouteParams(route.pattern, params)?.params ?? {},
+                    ).filter(([, value]) => !Array.isArray(value) || value.length > 0),
+                  ),
+                })
+              : null;
           const response = await renderPage(
             urlPath,
             routeParamsHeader === null

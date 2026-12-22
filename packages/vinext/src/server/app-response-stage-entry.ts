@@ -132,6 +132,12 @@ export async function handleResponseStage(
   ) {
     ctx = { ...ctx, isBuildPrerender: true };
   }
+  // The request stage stripped the secret, so a hybrid Pages render can't
+  // verify the build's page and params from the header: restore them from the
+  // authenticated state, as the Pages response stage does.
+  if (props.kind === "app-full-request" && props.trustedPrerenderState?.routeParams) {
+    ctx = { ...ctx, prerenderRouteParams: props.trustedPrerenderState.routeParams };
+  }
   return withResponseStageCacheability(
     {
       buildId: process.env.__VINEXT_BUILD_ID,

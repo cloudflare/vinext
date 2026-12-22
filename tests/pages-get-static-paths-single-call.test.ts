@@ -20,7 +20,8 @@ type Case = {
   fixture: string;
   hybrid: boolean;
   pages: string[];
-  rewritten: string[];
+  /** Listed paths the build leaves to runtime, so they aren't rendered. */
+  unrendered: string[];
   paths: string[];
   /** Exported HTML files (`output: "export"`), each with the page it must hold. */
   exported?: Record<string, string>;
@@ -39,7 +40,16 @@ describe.each<Case>([
     // and `/rewrite-after/a` (afterFiles) to `/rewrite-to/a`. The build leaves
     // a rewritten path to runtime, and its render must not call the
     // destination's getStaticPaths again.
+    // `/chain/rest-listed`, listed by `chain/[...rest]`, matches the
+    // `fallback: false` `chain/[slug]` first, which must not call its
+    // getStaticPaths for it. The path past it is left to runtime, as before.
+    // `invalid/[[...slug]]` lists an entry without its `slug` key, which the
+    // build doesn't admit, so its render's gate calls getStaticPaths again.
     pages: [
+      "chain-slug",
+      "chain-rest",
+      "invalid",
+      "invalid",
       "posts",
       "root-string",
       "root-empty",
@@ -48,8 +58,9 @@ describe.each<Case>([
       "rewrite-after",
       "rewrite-to",
     ],
-    rewritten: ["/rewrite-before/a", "/rewrite-after/a"],
+    unrendered: ["/rewrite-before/a", "/rewrite-after/a", "/chain/rest-listed", "/invalid"],
     paths: [
+      "/chain/slug-listed",
       "/rewrite-to/a",
       "/posts/a",
       "/posts/b",
@@ -65,9 +76,24 @@ describe.each<Case>([
     name: "hybrid App and Pages Router",
     fixture: "hybrid-get-static-paths-single-call",
     hybrid: true,
-    pages: ["posts", "root-string", "rewrite-before", "rewrite-after", "rewrite-to"],
-    rewritten: ["/rewrite-before/a", "/rewrite-after/a"],
-    paths: ["/posts/a", "/posts/b", "/root-string", "/root-string/x", "/rewrite-to/a"],
+    pages: [
+      "chain-slug",
+      "chain-rest",
+      "posts",
+      "root-string",
+      "rewrite-before",
+      "rewrite-after",
+      "rewrite-to",
+    ],
+    unrendered: ["/rewrite-before/a", "/rewrite-after/a", "/chain/rest-listed"],
+    paths: [
+      "/chain/slug-listed",
+      "/posts/a",
+      "/posts/b",
+      "/root-string",
+      "/root-string/x",
+      "/rewrite-to/a",
+    ],
   },
   // Under `output: "export"` `next build` applies no rewrites (export/index.ts),
   // so each listed path is exported by its own page.
@@ -76,7 +102,7 @@ describe.each<Case>([
     fixture: `${hybrid ? "hybrid" : "pages"}-get-static-paths-single-call-export`,
     hybrid,
     pages: ["rewrite-before", "rewrite-after", "rewrite-to"],
-    rewritten: [],
+    unrendered: [],
     paths: ["/rewrite-before/a", "/rewrite-after/a", "/rewrite-to/a"],
     exported: {
       "rewrite-before/a.html": "rewrite-before",
@@ -92,13 +118,13 @@ describe.each<Case>([
     fixture: `cf-${hybrid ? "hybrid" : "pages"}-get-static-paths-single-call`,
     hybrid,
     cloudflare: true,
-    pages: ["posts", "root-string"],
-    rewritten: [],
-    paths: ["/posts/a", "/posts/b", "/root-string", "/root-string/x"],
+    pages: ["chain-slug", "chain-rest", "posts", "root-string"],
+    unrendered: ["/chain/rest-listed"],
+    paths: ["/chain/slug-listed", "/posts/a", "/posts/b", "/root-string", "/root-string/x"],
   })),
 ])(
   "$name: Pages prerender getStaticPaths",
-  ({ fixture, hybrid, pages, rewritten, paths, exported, cloudflare }) => {
+  ({ fixture, hybrid, pages, unrendered, paths, exported, cloudflare }) => {
     it("calls getStaticPaths once per page while prerendering its paths", async () => {
       const root = await createIsolatedFixture(
         path.resolve(import.meta.dirname, "fixtures", fixture),
@@ -171,8 +197,8 @@ describe.each<Case>([
             .filter((route) => route.status === status)
             .map((route) => route.path ?? route.route);
         expect(withStatus("rendered")).toEqual(expect.arrayContaining(paths));
-        for (const rewrittenPath of rewritten) {
-          expect(withStatus("rendered")).not.toContain(rewrittenPath);
+        for (const unrenderedPath of unrendered) {
+          expect(withStatus("rendered")).not.toContain(unrenderedPath);
         }
 
         for (const [file, page] of Object.entries(exported ?? {})) {
