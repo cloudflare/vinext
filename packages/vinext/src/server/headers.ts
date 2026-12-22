@@ -159,6 +159,13 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR = "pages-data-methods";
 
 /**
+ * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for the 5xx a prerendered page
+ * answers when its own render failed. Like `next build`, a default build fails
+ * for it. A static export already fails for every route that errors.
+ */
+export const VINEXT_PRERENDER_PAGE_RENDER_ERROR = "page-render";
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.

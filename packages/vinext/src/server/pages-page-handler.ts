@@ -108,6 +108,7 @@ import {
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
@@ -325,15 +326,23 @@ function renderErrorResponse(body: string): Response {
 }
 
 /**
- * Marks the error page rendered for a page whose data methods `next build`
- * rejects, so the prerender fails the build for it.
+ * Marks whatever answers a page whose render threw, so the prerender fails the
+ * build for it: the error page's response, or the plain 500 when none renders.
+ * `kind` is `VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR` for data methods that
+ * `next build` rejects, and `VINEXT_PRERENDER_PAGE_RENDER_ERROR` for any other
+ * error, which `next build` also fails on (export/worker.ts).
  */
-function markPagesPrerenderDataMethodsError(response: Response): Response {
+function markPagesPrerenderPageError(
+  response: Response,
+  kind:
+    | typeof VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+    | typeof VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+): Response {
   if (typeof process === "undefined" || !process.env || process.env.VINEXT_PRERENDER !== "1") {
     return response;
   }
   const headers = new Headers(response.headers);
-  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR);
+  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, kind);
   return new Response(response.body, {
     headers,
     status: response.status,
@@ -1645,13 +1654,16 @@ export function createPagesPageHandler(
         // getStaticProps page and only reports the error.
         if (sendsEarly && pageResponseSent()) return sentResponse;
 
-        // A data-method error that fails `next build` for this page marks
-        // whatever answers it, so the prerender fails the build for it.
-        const markDataMethodsError =
+        // A render error marks whatever answers it, so the prerender fails
+        // the build for this page. A data-method error that `next build`
+        // rejects keeps its own mark, which fails a static export too.
+        const pageErrorKind =
           e instanceof PagesStaticPathsUsageError &&
           pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
-            ? markPagesPrerenderDataMethodsError
-            : (response: Response) => response;
+            ? VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+            : VINEXT_PRERENDER_PAGE_RENDER_ERROR;
+        const markPageError = (response: Response) =>
+          markPagesPrerenderPageError(response, pageErrorKind);
 
         // Data requests can't render HTML, except `/500`, which renders its
         // HTML document; avoid recursion if already rendering the error page.
@@ -1687,13 +1699,13 @@ export function createPagesPageHandler(
                 },
                 initialResponseHeaders,
               );
-              return markDataMethodsError(errorResponse);
+              return markPageError(errorResponse);
             } catch (errorPageErr) {
               console.error("[vinext] Error page render failed:", errorPageErr);
             }
           }
         }
-        return markDataMethodsError(renderErrorResponse("Internal Server Error"));
+        return markPageError(renderErrorResponse("Internal Server Error"));
       }
     });
     if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);

@@ -1,0 +1,74 @@
+/**
+ * A page whose render throws while it is prerendered fails `next build` in
+ * every output mode, not only `output: "export"`. Next.js throws any render
+ * error during build-time prerendering:
+ * packages/next/src/server/app-render/app-render.tsx
+ *   `if (renderError !== undefined && renderOpts.isBuildTimePrerendering) throw renderError.thrownValue`
+ * and the export worker fails the build for every page that errored
+ * (packages/next/src/export/worker.ts, packages/next/src/export/index.ts).
+ */
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
+import { expect, it } from "vite-plus/test";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
+const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
+const FIXTURE = path.resolve(import.meta.dirname, "fixtures/app-prerender-render-error");
+
+it("fails `vinext build` when a prerendered page throws while it renders (default output)", async () => {
+  const root = await createIsolatedFixture(
+    FIXTURE,
+    "vinext-app-prerender-render-error-",
+    undefined,
+    NODE_MODULES_DIR,
+  );
+  let exitCode: unknown = 0;
+  let output = "";
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, "build"], {
+      cwd: root,
+      env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
+      timeout: 90_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    output = stdout + stderr;
+  } catch (error) {
+    const e = error as {
+      code?: unknown;
+      killed?: boolean;
+      signal?: NodeJS.Signals | null;
+      stdout?: string;
+      stderr?: string;
+    };
+    output = (e.stdout ?? "") + (e.stderr ?? "");
+    expect({ killed: e.killed, signal: e.signal }, output).toEqual({ killed: false, signal: null });
+    exitCode = e.code;
+  } finally {
+    removeIsolatedFixtureSync(root);
+  }
+  // The render errors are reported...
+  expect(output).toContain("boom from force-static page render");
+  expect(output).toContain("boom from force-static page after the shell");
+  expect(output).toContain("boom from listed page render: a");
+  expect(output).toContain("boom from pages render");
+  // ...and, as in `next build`, the build fails for each of them: a static
+  // page, one whose error follows its shell, a generateStaticParams path, and
+  // a Pages Router page that its custom 500 page answers.
+  expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
+  expect(output).toContain("Prerender failed: 4 routes errored during static generation.");
+  const failedRoutes = [
+    "/force-static",
+    "/force-static-suspense",
+    "/listed/:slug",
+    "/pages-throws",
+  ];
+  for (const route of failedRoutes) {
+    expect(output).toMatch(new RegExp(`\\n\\s+${route}: `));
+  }
+  // A page without segment config is prerendered speculatively, and skipped
+  // when its render fails.
+  expect(output).not.toMatch(/\n\s+\/speculative-throws: /);
+}, 120_000);

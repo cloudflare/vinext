@@ -60,6 +60,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -1308,10 +1309,13 @@ export async function prerenderPages({
           const response = await renderPage(urlPath);
           // Checked before any status handling: whatever answers a marked
           // render (an error page's 3xx, a `/500` page's 500) fails the build.
-          // Only the page render for this exact URL counts, not a proxied one.
+          // A page's own render error fails a default build, as in `next
+          // build`; a static export fails for every error anyway. Only the
+          // page render for this exact URL counts, not a proxied one.
+          const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
           if (
-            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-              VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+            (renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR ||
+              (mode === "default" && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR)) &&
             response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
           ) {
             await response.body?.cancel();
@@ -1354,9 +1358,7 @@ export async function prerenderPages({
           // a rendered page. A marked render error means `/500` itself failed.
           const renderedOk =
             response.ok ||
-            (route.pattern === "/500" &&
-              response.status === 500 &&
-              response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== "1");
+            (route.pattern === "/500" && response.status === 500 && renderError === null);
           let redirectProps: object | undefined;
           if (redirect) {
             const props: unknown = await response.json();
@@ -2239,7 +2241,12 @@ export async function prerenderApp({
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
-            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
+            // A page's own render error fails a default build, as in
+            // `next build`; a static export fails for every error anyway.
+            const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+            const fatal =
+              renderError === "1" ||
+              (mode === "default" && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR);
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's
