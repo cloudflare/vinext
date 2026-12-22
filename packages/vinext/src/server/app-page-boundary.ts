@@ -1,4 +1,8 @@
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
+import {
+  continuePrerenderStaticShellRender,
+  renderPrerenderStaticShellFlight,
+} from "vinext/shims/prerender-static-shell";
 import { applyEdgeRuntimeHeader } from "./app-page-response.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import {
@@ -113,7 +117,7 @@ type RenderAppPageBoundaryResponseOptions<TElement> = {
   middlewareHeaders?: Headers | null;
   renderToReadableStream: (
     element: TElement,
-    options: { onError: AppPageBoundaryOnError },
+    options: { onError: AppPageBoundaryOnError; signal?: AbortSignal },
   ) => ReadableStream<Uint8Array>;
   status: number;
 };
@@ -329,10 +333,16 @@ export async function renderAppPageBoundaryResponse<TElement>(
   // The async stream consumption that follows relies on the surrounding
   // runWithRequestContext to keep ALS state alive after this synchronous call
   // returns. See app-page-render.ts for the same pattern.
+  const onError = options.createRscOnErrorHandler();
+  // A build prerender whose page validated its static shell validates the
+  // boundary document that replaces it too.
+  const staticShell = options.isRscRequest ? null : continuePrerenderStaticShellRender();
   const rscStream = runWithFetchDedupe(() =>
-    options.renderToReadableStream(options.element, {
-      onError: options.createRscOnErrorHandler(),
-    }),
+    staticShell
+      ? renderPrerenderStaticShellFlight(staticShell, onError, (renderOptions) =>
+          options.renderToReadableStream(options.element, renderOptions),
+        )
+      : options.renderToReadableStream(options.element, { onError }),
   );
 
   if (options.isRscRequest) {

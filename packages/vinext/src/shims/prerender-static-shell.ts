@@ -145,6 +145,55 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
   return render;
 }
 
+/**
+ * Starts validation for a fallback document the request renders in place of
+ * the page (a `not-found.tsx`, `forbidden.tsx` or error boundary with the
+ * layouts above it), when the page's own render validated. Next.js renders
+ * that boundary inside the same prerender, so its request data accesses
+ * outside `<Suspense>` leave the route without a static shell too. Returns
+ * null when the request doesn't validate.
+ */
+export function continuePrerenderStaticShellRender(): PrerenderStaticShellRender | null {
+  const route = ownerAls.getStore()?.render?.route;
+  return route === undefined ? null : beginPrerenderStaticShellRender(route);
+}
+
+type PrerenderStaticShellFlightOnError = (
+  error: unknown,
+  requestInfo: unknown,
+  errorContext: unknown,
+) => unknown;
+
+/**
+ * Runs a Flight render that validates its static shell: request data accesses
+ * in it suspend, the validation's abort stops it, and its output counts as
+ * progress, so the abort waits until the render goes quiet.
+ */
+export function renderPrerenderStaticShellFlight(
+  render: PrerenderStaticShellRender,
+  onError: PrerenderStaticShellFlightOnError,
+  renderStream: (options: {
+    onError: PrerenderStaticShellFlightOnError;
+    signal: AbortSignal;
+  }) => ReadableStream<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  const stream = runInPrerenderStaticShellRender(render, () =>
+    renderStream({
+      onError: (error, requestInfo, errorContext) =>
+        getPrerenderStaticShellDigest(error) ?? onError(error, requestInfo, errorContext),
+      signal: render.abortController.signal,
+    }),
+  );
+  return stream.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        notePrerenderStaticShellActivity(render);
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+}
+
 /** Runs the page's Flight render, where request data accesses suspend. */
 export function runInPrerenderStaticShellRender<T>(
   render: PrerenderStaticShellRender,
@@ -220,6 +269,47 @@ export function suspendForPrerenderStaticShell<T>(expression: string): Promise<T
   return makeHangingPromise<T>(render.lifetime.signal, render.route, expression);
 }
 
+function suppressRejection(): void {
+  // A hole nobody consumed rejects silently.
+}
+
+/** The render whose HTML the caller's SSR renders, while it validates. */
+function activeSsrRender(): PrerenderStaticShellRender | null {
+  const render = ownerAls.getStore()?.render;
+  return render && !render.lifetime.signal.aborted ? render : null;
+}
+
+/**
+ * Whether the caller's SSR renders the HTML of a page render that validates
+ * its static shell.
+ */
+export function isInPrerenderStaticShellSsr(): boolean {
+  return activeSsrRender() !== null;
+}
+
+/**
+ * Suspends a request data access the page's SSR render makes, such as a
+ * client page reading its `searchParams`, which Next.js's `prerender-client`
+ * work unit leaves hanging. It stays pending until the validation's abort,
+ * then rejects with the abort's reason, which the HTML render treats as a
+ * hole: outside `<Suspense>` it leaves the route without a static shell.
+ * Returns null anywhere else.
+ */
+export function suspendForPrerenderStaticShellSsr<T>(): Promise<T> | null {
+  const render = activeSsrRender();
+  if (!render) return null;
+  render.hasHole = true;
+  scheduleAbortCheck(render);
+  const signal = render.abortController.signal;
+  const hole = signal.aborted
+    ? Promise.reject<T>(signal.reason)
+    : new Promise<T>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+  hole.catch(suppressRejection);
+  return hole;
+}
+
 /**
  * Tracks work the render waits on (a `"use cache"` fill, a fetch), so the
  * render isn't aborted while it's in flight.
@@ -281,10 +371,11 @@ export function runOutsidePrerenderStaticShellRender<T>(fn: () => Promise<T>): P
 
 /**
  * The digest the Flight render gives the validation's abort, which SSR
- * recognizes, or null for any other error.
+ * recognizes, or null for any other error. Read from the digest, as the abort
+ * can come from the SSR environment's copy of this module.
  */
 export function getPrerenderStaticShellDigest(error: unknown): string | null {
-  return error instanceof PrerenderStaticShellAbort ? error.digest : null;
+  return isPrerenderStaticShellHoleError(error) ? HOLE_DIGEST : null;
 }
 
 /** Whether an error, as SSR sees it, is a hole the validation's abort left. */

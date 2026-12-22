@@ -78,9 +78,7 @@ import {
 } from "./app-page-render-observation.js";
 import { isRenderDynamicLatched, peekDynamicUsage } from "vinext/shims/headers";
 import {
-  getPrerenderStaticShellDigest,
-  notePrerenderStaticShellActivity,
-  runInPrerenderStaticShellRender,
+  renderPrerenderStaticShellFlight,
   type PrerenderStaticShellRender,
 } from "vinext/shims/prerender-static-shell";
 import {
@@ -806,22 +804,10 @@ async function renderAppPageLifecycleImpl(
 
     const staticShell = options.prerenderStaticShell;
     if (staticShell) {
-      const stream = runInPrerenderStaticShellRender(staticShell, () =>
-        options.renderToReadableStream(outgoingElement, {
-          onError: (error, requestInfo, errorContext) =>
-            getPrerenderStaticShellDigest(error) ??
-            rscErrorTracker.onRenderError(error, requestInfo, errorContext),
-          signal: staticShell.abortController.signal,
-        }),
-      );
-      // Flight output is progress: the abort waits until the render goes quiet.
-      return stream.pipeThrough(
-        new TransformStream<Uint8Array, Uint8Array>({
-          transform(chunk, controller) {
-            notePrerenderStaticShellActivity(staticShell);
-            controller.enqueue(chunk);
-          },
-        }),
+      return renderPrerenderStaticShellFlight(
+        staticShell,
+        rscErrorTracker.onRenderError,
+        (renderOptions) => options.renderToReadableStream(outgoingElement, renderOptions),
       );
     }
 

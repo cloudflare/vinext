@@ -258,7 +258,7 @@ type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageM
   trailingSlash?: boolean;
   renderToReadableStream: (
     element: ReactNode | AppElements,
-    options: { onError: AppPageBoundaryOnError },
+    options: { onError: AppPageBoundaryOnError; signal?: AbortSignal },
   ) => ReadableStream<Uint8Array>;
   request: Request;
   requestUrl: string;

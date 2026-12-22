@@ -11,7 +11,9 @@ import {
 } from "vinext/shims/thenable-params";
 import {
   isInPrerenderStaticShellRender,
+  isInPrerenderStaticShellSsr,
   suspendForPrerenderStaticShell,
+  suspendForPrerenderStaticShellSsr,
 } from "vinext/shims/prerender-static-shell";
 import type { AppPageSearchParams } from "./app-page-head.js";
 import { searchParamsToRecord } from "../utils/query.js";
@@ -53,12 +55,17 @@ export function makeObservedAppPageSearchParamsThenable(
   pageSearchParams: AppPageSearchParams,
 ): ThenableParams<AppPageSearchParams> {
   const observed = makeThenableParams(pageSearchParams, createAppPageSearchParamsObserver());
-  return isInPrerenderStaticShellRender() ? makeStaticShellSearchParams(observed) : observed;
+  return isInPrerenderStaticShellRender()
+    ? makeStaticShellSearchParams(observed, () =>
+        suspendForPrerenderStaticShell<AppPageSearchParams>("`searchParams`"),
+      )
+    : observed;
 }
 
 /**
- * A server page's `searchParams` in a build prerender that validates its
- * static shell. Like Next.js's `makeHangingSearchParams`
+ * A page's `searchParams` in a build prerender that validates its static
+ * shell. Like Next.js's `makeHangingSearchParams` for a server page and
+ * `createPrerenderSearchParamsForClientPage` for a client page
  * (server/request/search-params.ts), awaiting it (`then`, `catch` or
  * `finally`, which `await` and `use()` reach) suspends the page at a hole, so
  * reading the query outside `<Suspense>` leaves the route without a static
@@ -67,6 +74,7 @@ export function makeObservedAppPageSearchParamsThenable(
  */
 function makeStaticShellSearchParams(
   observed: ThenableParams<AppPageSearchParams>,
+  suspend: () => Promise<AppPageSearchParams> | null,
 ): ThenableParams<AppPageSearchParams> {
   return new Proxy(observed, {
     get(target, prop, receiver) {
@@ -75,7 +83,7 @@ function makeStaticShellSearchParams(
       }
       return (...args: unknown[]) => {
         markAppPageSearchParamsAccess();
-        const hole = suspendForPrerenderStaticShell<AppPageSearchParams>("`searchParams`");
+        const hole = suspend();
         const source: Promise<AppPageSearchParams> = hole ?? target;
         const method: unknown = Reflect.get(source, prop, source);
         if (typeof method !== "function") return method;
@@ -132,7 +140,15 @@ function makeClientPageSsrSearchParamsThenableFromRecord(
   pageSearchParams: AppPageSearchParams,
   options: ClientPageSsrSearchParamsOptions,
 ): ThenableParams<AppPageSearchParams> {
-  return options.isForceStatic !== true && options.isPprFallbackShell !== true
-    ? makeObservedAppPageSearchParamsThenable(pageSearchParams)
-    : makeThenableParams(pageSearchParams);
+  if (options.isForceStatic === true || options.isPprFallbackShell === true) {
+    return makeThenableParams(pageSearchParams);
+  }
+  const observed = makeObservedAppPageSearchParamsThenable(pageSearchParams);
+  // A client page reads its query in the SSR render, outside the Flight
+  // render that suspends a server page's.
+  return isInPrerenderStaticShellSsr()
+    ? makeStaticShellSearchParams(observed, () =>
+        suspendForPrerenderStaticShellSsr<AppPageSearchParams>(),
+      )
+    : observed;
 }
