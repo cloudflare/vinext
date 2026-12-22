@@ -61,6 +61,17 @@ const PRERENDER_WORKER_TRANSPORT_ERROR_CODES = new Set([
   "EPIPE",
   "UND_ERR_SOCKET",
 ]);
+/** Windows has no SIGABRT: Node ends an aborted process (V8's heap-limit abort
+ * included) with this exit code instead. */
+const NODE_ABORT_EXIT_CODE = 134;
+/** Windows ends a crashed process (an access violation, a stack overflow) with
+ * its NTSTATUS error as the exit code, where POSIX kills it with a signal. */
+const MIN_NTSTATUS_ERROR = 0xc0000000;
+
+/** Whether a worker ended without running its own exit path. */
+function endedAbnormally(code: number | null, signal: NodeJS.Signals | null): boolean {
+  return signal !== null || code === NODE_ABORT_EXIT_CODE || (code ?? 0) >= MIN_NTSTATUS_ERROR;
+}
 
 export type PrerenderServerPool = {
   /** Ports of the forked render servers, for round-robin per-route fetches. */
@@ -292,16 +303,16 @@ export async function startPrerenderServerPool(
     };
     const assertHealthy = (): void => {
       if (crash) {
-        // Killed by a signal (the OOM killer's SIGKILL, V8's heap-limit abort)
-        // the worker printed nothing useful; an exit code means it ran its
-        // own exit path, which may have printed an error to the inherited
-        // stderr.
-        const reason =
-          crash.signal !== null
-            ? `This is often an out-of-memory kill — try a lower --prerender-concurrency.`
-            : crash.code === FATAL_UNHANDLED_NEXT_API_EXIT_CODE
-              ? `A Next.js API that uses exceptions to signal framework behavior was uncaught; its error is printed above.`
-              : `Any error it printed is above.`;
+        // A worker that ended abnormally (by a signal on POSIX, like the OOM
+        // killer's SIGKILL or V8's heap-limit abort, or with an abort or crash
+        // exit code on Windows) printed nothing useful; any other exit code
+        // means it ran its own exit path, which may have printed an error to
+        // the inherited stderr.
+        const reason = endedAbnormally(crash.code, crash.signal)
+          ? `This is often an out-of-memory kill — try a lower --prerender-concurrency.`
+          : crash.code === FATAL_UNHANDLED_NEXT_API_EXIT_CODE
+            ? `A Next.js API that uses exceptions to signal framework behavior was uncaught; its error is printed above.`
+            : `Any error it printed is above.`;
         throw new Error(
           `[vinext] A prerender render worker (port ${crash.port}) exited unexpectedly ` +
             `(code ${crash.code}, signal ${crash.signal}) during the build. ` +
