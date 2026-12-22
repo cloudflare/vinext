@@ -58,6 +58,17 @@ describe("createNodeImageSourceHost", () => {
     });
     expect(pairs?.headers.get("etag")).toBe('"new"');
 
+    // Like Node, a name the pairs repeat keeps every value.
+    const repeated = await fetchSource((_req, res) => {
+      res.setHeader("Set-Cookie", "old=1");
+      (res.writeHead as (status: number, headers: unknown) => ServerResponse)(200, [
+        ["Set-Cookie", "a=1"],
+        ["Set-Cookie", "b=2"],
+      ]);
+      res.end(PNG);
+    });
+    expect(repeated?.headers.getSetCookie()).toEqual(["a=1", "b=2"]);
+
     const object = await fetchSource((_req, res) => {
       res.setHeader("ETag", '"old"');
       res.writeHead(200, { ETag: '"new"' });

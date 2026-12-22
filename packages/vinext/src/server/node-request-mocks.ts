@@ -199,9 +199,15 @@ class MockedResponse extends Writable {
     // setHeader.
     if (Array.isArray(headers)) {
       if (headers.length > 0 && Array.isArray(headers[0])) {
-        // A list of [name, value] pairs.
-        for (const [name, value] of headers as [string, HeaderValue][]) {
-          if (name) this.setHeader(name, value);
+        // A list of [name, value] pairs, which may repeat a name: as for a
+        // flat list, Node removes the names it lists, then appends each value.
+        const pairs = (headers as [string, HeaderValue][]).filter(([name]) => name);
+        for (const [name] of pairs) this.removeHeader(name);
+        for (const [name, value] of pairs) {
+          this.appendHeader(
+            name,
+            Array.isArray(value) ? value.map(String) : String(value as string | number),
+          );
         }
       } else {
         // A flat [name, value, ...] list, which may repeat a name: Node
