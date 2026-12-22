@@ -46,9 +46,13 @@ export type PrerenderStaticShellRender = {
   readonly route: string;
   readonly abortController: AbortController;
   /**
-   * Aborted when the render's request is done. The render stops validating,
-   * also in work that outlives it with its async context (an `after()`
-   * callback), and its holes and the fetches it left unissued reject.
+   * Whether the render's request is done. The render stops validating, also
+   * in work that outlives it with its async context (an `after()` callback).
+   */
+  ended: boolean;
+  /**
+   * Aborted once the render's request is done and React has finished
+   * aborting it: its holes and the fetches it left unissued reject.
    */
   readonly lifetime: AbortController;
   /** Whether a request data access has suspended the render. */
@@ -68,6 +72,9 @@ const ownerAls = getOrCreateAls<PrerenderStaticShellOwner>("vinext.prerenderStat
 const renderAls = getOrCreateAls<PrerenderStaticShellRender>(
   "vinext.prerenderStaticShell.render.als",
 );
+// The page's SSR render, where Client Components' request data accesses (a
+// page's `searchParams`, a fetch) suspend too.
+const ssrAls = getOrCreateAls<PrerenderStaticShellRender>("vinext.prerenderStaticShell.ssr.als");
 // The tracked tasks the caller runs inside: a hole opened in one (a no-store
 // fetch) releases it, as the task never settles.
 const taskStackAls = getOrCreateAls<readonly PrerenderStaticShellTask[]>(
@@ -77,11 +84,11 @@ const taskStackAls = getOrCreateAls<readonly PrerenderStaticShellTask[]>(
 type PrerenderStaticShellTask = { settle: () => void };
 
 function isRenderValidating(render: PrerenderStaticShellRender): boolean {
-  return !render.abortController.signal.aborted && !render.lifetime.signal.aborted;
+  return !render.abortController.signal.aborted && !render.ended;
 }
 
 function activeRender(): PrerenderStaticShellRender | null {
-  const render = renderAls.getStore();
+  const render = renderAls.getStore() ?? ssrAls.getStore();
   return render && isRenderValidating(render) ? render : null;
 }
 
@@ -106,10 +113,16 @@ export function runWithPrerenderStaticShellOwner<T>(
   return ownerAls.run(owner, fn);
 }
 
+// React reports the tasks it aborted in a later macrotask (`setImmediate` on
+// Node); a thenable that rejects before then is reported with its own error.
+const afterReactAbort: (fn: () => void) => void =
+  typeof setImmediate === "function" ? (fn) => setImmediate(fn) : (fn) => setTimeout(fn, 0);
+
 /**
  * Ends the owner's render once its request is done. A render still waiting on
- * a hole is aborted first, in one step, so React marks its tasks aborted
- * before the holes reject on the render's lifetime.
+ * a hole is aborted first, in one step. Its holes reject once React has
+ * finished that abort, so neither the Flight nor the HTML render sees them
+ * settle.
  */
 export function disposePrerenderStaticShellOwner(owner: PrerenderStaticShellOwner): void {
   const render = owner.render;
@@ -118,10 +131,12 @@ export function disposePrerenderStaticShellOwner(owner: PrerenderStaticShellOwne
     clearTimeout(render.abortTimer);
     render.abortTimer = null;
   }
+  if (render.ended) return;
   if (render.hasHole && isRenderValidating(render)) {
     render.abortController.abort(new PrerenderStaticShellAbort());
   }
-  render.lifetime.abort();
+  render.ended = true;
+  afterReactAbort(() => render.lifetime.abort());
 }
 
 /**
@@ -135,6 +150,7 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
   const render: PrerenderStaticShellRender = {
     route,
     abortController: new AbortController(),
+    ended: false,
     lifetime: new AbortController(),
     hasHole: false,
     activity: 0,
@@ -154,8 +170,11 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
  * null when the request doesn't validate.
  */
 export function continuePrerenderStaticShellRender(): PrerenderStaticShellRender | null {
-  const route = ownerAls.getStore()?.render?.route;
-  return route === undefined ? null : beginPrerenderStaticShellRender(route);
+  const previous = ownerAls.getStore()?.render;
+  // Work that outlives the request, such as an abandoned render reaching a
+  // boundary, doesn't start validating again.
+  if (!previous || previous.ended) return null;
+  return beginPrerenderStaticShellRender(previous.route);
 }
 
 type PrerenderStaticShellFlightOnError = (
@@ -269,45 +288,25 @@ export function suspendForPrerenderStaticShell<T>(expression: string): Promise<T
   return makeHangingPromise<T>(render.lifetime.signal, render.route, expression);
 }
 
-function suppressRejection(): void {
-  // A hole nobody consumed rejects silently.
-}
-
-/** The render whose HTML the caller's SSR renders, while it validates. */
-function activeSsrRender(): PrerenderStaticShellRender | null {
+/**
+ * Runs the page's HTML render in the validation of the request's page render,
+ * like Next.js's `prerender-client` work unit: a Client Component's request
+ * data access (a page's `searchParams`, a fetch) suspends there as it does in
+ * the Flight render. The HTML render gets the validation's abort signal, so
+ * React aborts it in the same step as the Flight render, before any hole
+ * rejects. Once the render was aborted, or anywhere else, the HTML render runs
+ * as before.
+ */
+export function renderPrerenderStaticShellHtml<T>(
+  signal: AbortSignal | undefined,
+  renderHtml: (signal: AbortSignal | undefined) => T,
+): T {
   const render = ownerAls.getStore()?.render;
-  return render && !render.lifetime.signal.aborted ? render : null;
-}
-
-/**
- * Whether the caller's SSR renders the HTML of a page render that validates
- * its static shell.
- */
-export function isInPrerenderStaticShellSsr(): boolean {
-  return activeSsrRender() !== null;
-}
-
-/**
- * Suspends a request data access the page's SSR render makes, such as a
- * client page reading its `searchParams`, which Next.js's `prerender-client`
- * work unit leaves hanging. It stays pending until the validation's abort,
- * then rejects with the abort's reason, which the HTML render treats as a
- * hole: outside `<Suspense>` it leaves the route without a static shell.
- * Returns null anywhere else.
- */
-export function suspendForPrerenderStaticShellSsr<T>(): Promise<T> | null {
-  const render = activeSsrRender();
-  if (!render) return null;
-  render.hasHole = true;
-  scheduleAbortCheck(render);
-  const signal = render.abortController.signal;
-  const hole = signal.aborted
-    ? Promise.reject<T>(signal.reason)
-    : new Promise<T>((_, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-      });
-  hole.catch(suppressRejection);
-  return hole;
+  if (!render || !isRenderValidating(render)) return renderHtml(signal);
+  const abortSignal = render.abortController.signal;
+  return ssrAls.run(render, () =>
+    renderHtml(signal ? AbortSignal.any([signal, abortSignal]) : abortSignal),
+  );
 }
 
 /**

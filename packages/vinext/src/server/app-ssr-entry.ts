@@ -102,6 +102,7 @@ import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
 import {
   isPrerenderStaticShellHoleError,
+  renderPrerenderStaticShellHtml,
   reportPrerenderStaticShellMissing,
 } from "vinext/shims/prerender-static-shell";
 import DefaultGlobalError from "vinext/shims/default-global-error";
@@ -1095,10 +1096,12 @@ export async function handleSsr(
         } else {
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
           try {
+            // A build prerender that validates the page's static shell
+            // validates its HTML render too.
             streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-              renderToReadableStream(ssrRoot, {
-                ...renderOptions,
-              }),
+              renderPrerenderStaticShellHtml(renderOptions.signal, (signal) =>
+                renderToReadableStream(ssrRoot, { ...renderOptions, signal }),
+              ),
             );
             renderComplete = streamingHtmlStream.allReady;
 
@@ -1126,7 +1129,9 @@ export async function handleSsr(
                 try {
                   const root = caughtRoot;
                   caughtHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-                    renderToReadableStream(root, renderOptions),
+                    renderPrerenderStaticShellHtml(renderOptions.signal, (signal) =>
+                      renderToReadableStream(root, { ...renderOptions, signal }),
+                    ),
                   );
                   if (options?.waitForAllReady === true) await caughtHtmlStream.allReady;
                   renderComplete = caughtHtmlStream.allReady;

@@ -125,11 +125,19 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/client-search-params": Next.js encountered uncached or runtime data during prerendering.',
     );
+    // Catching that hole can't complete the shell.
+    expect(output).toContain(
+      'Route "/client-search-params-catch": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    // A Client Component's no-store fetch in the SSR render.
+    expect(output).toContain(
+      'Route "/client-fetch": Next.js encountered uncached or runtime data during prerendering.',
+    );
     // The not-found boundary that replaces a page calling notFound() renders
     // in the same prerender.
     expect(output).toContain(
       'Route "/not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 13 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 15 routes errored during static generation.");
   }, 240_000);
 });

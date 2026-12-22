@@ -9,8 +9,10 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   beginPrerenderStaticShellRender,
+  continuePrerenderStaticShellRender,
   disposePrerenderStaticShellOwner,
   isInPrerenderStaticShellRender,
+  renderPrerenderStaticShellHtml,
   runInPrerenderStaticShellRender,
   runWithPrerenderStaticShellOwner,
   suspendForPrerenderStaticShell,
@@ -106,11 +108,70 @@ describe("prerender static shell validation", () => {
 
     // The request ends before the quiet window does.
     disposePrerenderStaticShellOwner(owner);
+    // React reports the tasks it aborted in a later macrotask (React 19.3's
+    // Fizz `finishAbort`); a hole rejecting before then would be reported as
+    // its own error.
+    await Promise.resolve();
+    expect(order).toEqual(["abort"]);
     await rejected;
     expect(order).toEqual(["abort", "reject"]);
     expect(render.abortController.signal.reason).toMatchObject({
       digest: "VINEXT_PRERENDER_STATIC_SHELL_HOLE",
     });
+  });
+
+  it("validates a boundary document after the page, but not once the request is done", () => {
+    const { owner, render } = startRender();
+    const fallback = runWithPrerenderStaticShellOwner(owner, continuePrerenderStaticShellRender);
+    expect(fallback).not.toBeNull();
+    expect(fallback).not.toBe(render);
+    expect(owner.render).toBe(fallback);
+    // The page's render ended with it.
+    expect(render.ended).toBe(true);
+
+    disposePrerenderStaticShellOwner(owner);
+    // An abandoned render that reaches a boundary after the request is done.
+    expect(runWithPrerenderStaticShellOwner(owner, continuePrerenderStaticShellRender)).toBeNull();
+    expect(owner.render).toBe(fallback);
+  });
+
+  // Like Next.js's `prerender-client` work unit, the HTML render validates too.
+  it("aborts the HTML render with the Flight render, before its holes reject", async () => {
+    const { owner, render } = startRender();
+    const order: string[] = [];
+    const ownSignal = new AbortController().signal;
+    const html = runWithPrerenderStaticShellOwner(owner, () =>
+      renderPrerenderStaticShellHtml(ownSignal, (signal) => {
+        signal?.addEventListener("abort", () => order.push("html aborted"));
+        const hole = suspendForPrerenderStaticShell<void>("`searchParams`");
+        // A client page catching it, as `use(searchParams.catch(...))` does.
+        void hole?.catch(() => order.push("caught"));
+        return { validating: isInPrerenderStaticShellRender(), hasHole: hole !== null };
+      }),
+    );
+    expect(html).toEqual({ validating: true, hasHole: true });
+
+    expect(await aborted(render, 2_000)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(order).toEqual(["html aborted"]);
+
+    disposePrerenderStaticShellOwner(owner);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(order).toEqual(["html aborted", "caught"]);
+  });
+
+  it("renders the HTML as before once the render was aborted", () => {
+    const { owner, render } = startRender();
+    render.abortController.abort();
+    const ownSignal = new AbortController().signal;
+    const result = runWithPrerenderStaticShellOwner(owner, () =>
+      renderPrerenderStaticShellHtml(ownSignal, (signal) => ({
+        signal,
+        validating: isInPrerenderStaticShellRender(),
+      })),
+    );
+    expect(result).toEqual({ signal: ownSignal, validating: false });
+    disposePrerenderStaticShellOwner(owner);
   });
 
   it("doesn't wait for a cache call whose argument waits on a hole", async () => {
