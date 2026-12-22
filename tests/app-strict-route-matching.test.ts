@@ -149,6 +149,27 @@ describe("strict route matching", () => {
     expect(html).toContain('id="nested-outer-specific-page"');
   });
 
+  // Ported from Next.js normalize-catchall-routes.test.ts ("prunes every
+  // incomplete matcher inside an interception subtree").
+  it("omits an interception matcher missing a slot below its marker", async () => {
+    const res = await fetchRsc(baseUrl, "/intercept-subtree/photo/anything", {
+      headers: { "X-Vinext-Interception-Context": "/intercept-subtree" },
+    });
+    const payload = await res.text();
+    expect(res.status).toBe(200);
+    expect(payload).toContain("intercept-subtree-photo");
+    expect(payload).not.toContain("intercept-subtree-modal-catchall");
+  });
+
+  it("keeps an interception matcher with no slots below its marker", async () => {
+    const res = await fetchRsc(baseUrl, "/intercept-subtree/kept/1", {
+      headers: { "X-Vinext-Interception-Context": "/intercept-subtree" },
+    });
+    const payload = await res.text();
+    expect(res.status).toBe(200);
+    expect(payload).toContain("intercept-subtree-modal-kept");
+  });
+
   it("keeps a complete matcher through a route group", async () => {
     const { status, html } = await render("/grouped/specific");
     expect(status).toBe(200);
