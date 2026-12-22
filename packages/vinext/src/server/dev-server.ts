@@ -992,8 +992,9 @@ export function createSSRHandler(
 
     const { route, params } = match;
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
-    // with that status. Next exempts only /404 data requests. As in the prod
-    // handler, a middleware rewrite status wins.
+    // with that status. Next exempts only /404 data requests, and only for a
+    // page with data methods (decided once the page module loads, below). As
+    // in the prod handler, a middleware rewrite status wins.
     if (statusCode === undefined) {
       if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
       else if (route.pattern === "/500") res.statusCode = 500;
@@ -1103,6 +1104,17 @@ export function createSSRHandler(
           return;
         }
         isEdgeRuntimeRender = isEdgeRuntimePage(pageModule);
+        // Next.js's `isNextDataRequest` needs getStaticProps or
+        // getServerSideProps (base-server.ts), so a data request for a /404
+        // page without them still gets the direct /404 render's status.
+        // The status is chosen when the data response is written, after
+        // getServerSideProps may have set one. An RSC request is exempt
+        // (base-server.ts `!isRSCRequest`).
+        const isPages404DataRender =
+          route.pattern === "/404" &&
+          typeof pageModule.getStaticProps !== "function" &&
+          typeof pageModule.getServerSideProps !== "function" &&
+          !(renderOptions?.isRscRequest ?? req.headers.rsc === "1");
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";
@@ -1739,6 +1751,8 @@ export function createSSRHandler(
             dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
           }
+          // Next.js sets this before a direct /404 render's status turns 404
+          // (base-server.ts), so the forced 404 below doesn't drop it.
           if ((statusCode ?? 200) === 200) {
             const matchedPathname = `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`;
             dataHeaders["x-nextjs-matched-path"] = matchedPathname;
@@ -1762,7 +1776,7 @@ export function createSSRHandler(
               dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
             }
           }
-          res.writeHead(statusCode ?? 200, dataHeaders);
+          res.writeHead(statusCode ?? (isPages404DataRender ? 404 : 200), dataHeaders);
           res.end(JSON.stringify(renderProps));
           _renderEnd = now();
           return;

@@ -560,13 +560,35 @@ describe("createPagesPageHandler — route miss", () => {
     const request = new Request("http://localhost/404", { headers: { "Sec-Fetch-Dest": dest } });
 
     const response = await handler(request, "/404", null, null, isDataReq ? { isDataReq } : null);
-    // As in Next.js, only a /404 render that isn't a data request gets 404.
-    expect(response.status).toBe(isDataReq ? 200 : 404);
+    // As in Next.js base-server.ts, a /404 render gets 404 unless it is a page
+    // data request, which `isNextDataRequest` limits to a page with
+    // getStaticProps or getServerSideProps.
+    expect(response.status).toBe(marker === null ? 200 : 404);
     expect(response.headers.get("x-vinext-pages-not-found-render")).toBe(marker);
     if (marker === null) await expect(response.json()).resolves.toMatchObject({ pageProps: {} });
     // Another render of the same request, for another route, isn't marked.
     const other = await handler(request, "/", null, null, null);
     expect(other.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+  });
+
+  // Next.js sets a direct /404 render's status under `!isRSCRequest`
+  // (base-server.ts), so an RSC data request for a /404 without data methods
+  // keeps 200.
+  it("keeps 200 on an RSC data request for a /404 without data methods", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({ pageRoutes: [makeRoute("/", makePageModule()), makeRoute("/404")] }),
+    );
+    const request = new Request("http://localhost/404", { headers: { RSC: "1" } });
+
+    const response = await handler(request, "/404", null, null, { isDataReq: true });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ pageProps: {} });
+
+    const classified = await handler(new Request("http://localhost/404"), "/404", null, null, {
+      isDataReq: true,
+      isRscRequest: true,
+    });
+    expect(classified.status).toBe(200);
   });
 
   // Next.js's `is404Page` branch only overwrites the status, Cache-Control

@@ -1126,6 +1126,14 @@ describe("Pages Router integration", () => {
     // Cookie set via res.setHeader("set-cookie", ...)
     const setCookie = res.headers.get("set-cookie");
     expect(setCookie).toContain("gssp_token=abc123");
+
+    // The page's data response keeps gSSP's status too.
+    const data = await fetch(`${baseUrl}/_next/data/test-build-id/ssr-headers.json`);
+    expect(data.status).toBe(201);
+    expect(data.headers.get("x-custom-header")).toBe("hello-from-gssp");
+    await expect(data.json()).resolves.toMatchObject({
+      pageProps: { greeting: "Headers were set" },
+    });
   });
 
   // Regression for #1461: gSSP responses must carry the default Cache-Control
@@ -1727,6 +1735,17 @@ describe("Pages Router integration", () => {
     expect(data.status).toBe(404);
     expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await data.text()).toBe("Not Found");
+    // Not a page data request either way, so the JSON keeps the /404 status
+    // (base-server.ts), with the matched path Next.js sets before it.
+    const documentData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`);
+    expect(documentData.status).toBe(404);
+    expect(documentData.headers.get("content-type")).toContain("application/json");
+    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
+    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
+    const rscData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
+      headers: { RSC: "1" },
+    });
+    expect(rscData.status).toBe(200);
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
@@ -9646,6 +9665,17 @@ describe("Production server middleware (Pages Router)", () => {
     expect(data.status).toBe(404);
     expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await data.text()).toBe("Not Found");
+    // Not a page data request either way, so the JSON keeps the /404 status
+    // (base-server.ts), with the matched path Next.js sets before it.
+    const documentData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`);
+    expect(documentData.status).toBe(404);
+    expect(documentData.headers.get("content-type")).toContain("application/json");
+    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
+    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
+    const rscData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
+      headers: { RSC: "1" },
+    });
+    expect(rscData.status).toBe(200);
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
