@@ -7395,6 +7395,34 @@ describe("next/cache shim", () => {
     await expect(hanging).rejects.toThrow(/`io\(\)`/);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/cache-components-request-apis/cache-components-request-apis.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components-request-apis/cache-components-request-apis.test.ts
+  // The message is HangingPromiseRejectionError's in
+  // packages/next/src/server/dynamic-rendering-utils.ts.
+  it("io rejects with Next.js's hanging promise message once the prerender is complete", async () => {
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    const expected =
+      'During prerendering, `io()` rejects when the prerender is complete. Typically these errors are handled by React but if you move `io()` to a different context by using `setTimeout`, `after`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "/test".';
+
+    const controller = new AbortController();
+    const hanging = workUnitAsyncStorage.run(
+      { type: "prerender", renderSignal: controller.signal, route: "/test" },
+      io,
+    );
+    controller.abort();
+    await expect(hanging).rejects.toThrow(expected);
+
+    // A promise created after the prerender ended rejects the same way.
+    const late = workUnitAsyncStorage.run(
+      { type: "prerender", renderSignal: controller.signal, route: "/test" },
+      io,
+    );
+    await expect(late).rejects.toThrow(expected);
+  });
+
   it("io returns rejected promise when signal already aborted", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
     const { workUnitAsyncStorage } =

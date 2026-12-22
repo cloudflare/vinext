@@ -13,8 +13,7 @@
 class HangingPromiseRejectionError extends Error {
   constructor(route: string, expression: string) {
     super(
-      `Route ${route} used ${expression} during prerendering but the render was aborted. ` +
-        `This is expected when prerendering is cut short (e.g. due to a dynamic access).`,
+      `During prerendering, ${expression} rejects when the prerender is complete. Typically these errors are handled by React but if you move ${expression} to a different context by using \`setTimeout\`, \`after\`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "${route}".`,
     );
     this.name = "HangingPromiseRejectionError";
   }
