@@ -267,9 +267,9 @@ describe("resolve-alias-false (dev)", () => {
       expect(falseAliasFind("data:text/plain,empty").test("data:text/plain,empty?q")).toBe(false);
       expect(falseAliasFind("data:/x,y").test("C:/x,y")).toBe(false);
       expect(falseAliasFind("data:/x,y").test("cd:/x,y")).toBe(true);
-      expect(falseAliasFind("optional-uri:text/plain,raw").test("optional-uri:text/plain,raw")).toBe(
-        false,
-      );
+      expect(
+        falseAliasFind("optional-uri:text/plain,raw").test("optional-uri:text/plain,raw"),
+      ).toBe(false);
       // A remainder that isn't a data URI's keeps the request a `Request::Uri`.
       expect(falseAliasFind("optional-uri:lib").test("optional-uri:lib")).toBe(true);
     });
