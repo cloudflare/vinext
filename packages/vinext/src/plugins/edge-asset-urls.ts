@@ -151,6 +151,44 @@ function isUnexportedSubpathError(error: unknown, request: string): boolean {
   return false;
 }
 
+// Vite's resolver, as an error names the plugin that failed: `vite:resolve`,
+// or the native one, `builtin:vite-resolve` in dev and `rolldown:vite-resolve`
+// in a build. A dev error carries it as its `plugin`; a build's names it in its
+// message ("Got plugin `rolldown:vite-resolve` threw an error"), as the
+// plugins that call `this.resolve` in turn wrap the error under their own.
+const VITE_RESOLVER_RE = /^(?:vite:resolve|(?:builtin|rolldown):vite-resolve)$/;
+const VITE_RESOLVER_MESSAGE_RE =
+  /plugin `(?:vite:resolve|(?:builtin|rolldown):vite-resolve)` threw/;
+
+/**
+ * Whether `error`, thrown resolving a bare request, is Vite's resolver failing
+ * on the package installed at `packageDir` (a malformed `package.json` or
+ * `exports` map): an error, or one of its causes, that Vite's resolver threw
+ * and that names the package's `package.json`. A resolver plugin's error is
+ * not, nor is any other error of Vite's resolver.
+ */
+function isPackageResolutionError(error: unknown, packageDir: string): boolean {
+  const manifests = [path.join(packageDir, "package.json")];
+  try {
+    // The resolver may name the package by its real path (a linked package).
+    manifests.push(path.join(fs.realpathSync(packageDir), "package.json"));
+  } catch {
+    // A package directory that can't be resolved is named as found.
+  }
+  const seen = new Set<unknown>();
+  for (let current = error; current instanceof Error && !seen.has(current);) {
+    const { message } = current;
+    const plugin = (current as { plugin?: unknown }).plugin;
+    const byViteResolver =
+      (typeof plugin === "string" && VITE_RESOLVER_RE.test(plugin)) ||
+      VITE_RESOLVER_MESSAGE_RE.test(message);
+    if (byViteResolver && manifests.some((manifest) => message.includes(manifest))) return true;
+    seen.add(current);
+    current = current.cause;
+  }
+  return false;
+}
+
 /**
  * The directory of the package the bare `request` names (its first segment,
  * or two for a scoped name), in the nearest `node_modules` above `importerDir`.
@@ -292,11 +330,13 @@ export function createEdgeAssetUrlsPlugin(options: {
           } catch (error) {
             // A bare request's importer-relative file wins over package
             // resolution, which webpack's `preferRelative` then never
-            // reaches: an error resolving that package (a malformed
+            // reaches: Vite's resolver failing on that package (a malformed
             // `package.json` or `exports` map) doesn't fail the transform.
-            // The resolver doesn't fail on a package that isn't installed, so
-            // with none the error is a resolver plugin's, and propagates.
-            if (packageDir !== null) return relative;
+            // Any other error, such as a resolver plugin's, is not package
+            // resolution, so it isn't bypassed: the checks below apply.
+            if (packageDir !== null && isPackageResolutionError(error, packageDir)) {
+              return relative;
+            }
             // A subpath a package's `exports` map leaves out names no file the
             // package exposes: the URL stays as written (unless a bare
             // request's importer-relative file answers it) rather than

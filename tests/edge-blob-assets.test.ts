@@ -42,6 +42,10 @@ const IMAGE = fs.readFileSync(path.join(FIXTURE_DIR, "src/vercel.png"));
 // resolver plugin rejects.
 const RESOLVER_ERROR_REQUEST = "resolver-error-pkg/data.txt";
 const RESOLVER_ERROR_MESSAGE = "test resolver rejects resolver-error-pkg";
+// The message the dev test's resolver plugin rejects
+// pages/api/edge-sibling-resolver-error.ts's request with: a bare request that
+// names both a file next to the route and an installed package.
+const SIBLING_RESOLVER_ERROR_MESSAGE = "test resolver rejects a request a sibling answers";
 // The request pages/api/edge-virtual-resolution.ts and
 // edge-external-resolution.ts make, which the dev test's resolver plugin
 // resolves to a virtual module, and to an external one.
@@ -330,6 +334,12 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
             resolveId(source, importer) {
               if (source === RESOLVER_ERROR_REQUEST) throw new Error(RESOLVER_ERROR_MESSAGE);
               if (
+                source === PLUGIN_MAPPED_REQUEST &&
+                importer?.endsWith("edge-sibling-resolver-error.ts")
+              ) {
+                throw new Error(SIBLING_RESOLVER_ERROR_MESSAGE);
+              }
+              if (
                 source === VIRTUAL_RESOLUTION_REQUEST &&
                 importer?.endsWith("edge-virtual-resolution.ts")
               ) {
@@ -366,6 +376,18 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
           path.join(root, "pages/api/edge-resolver-error.ts"),
         ),
       ).rejects.toThrow(RESOLVER_ERROR_MESSAGE);
+    });
+
+    it("fails the transform on a resolver plugin's error for a request a sibling answers", async () => {
+      // The request names a file next to the route and an installed package,
+      // but only an error resolving that package falls back to the file.
+      const res = await fetch(`${baseUrl}/api/edge-sibling-resolver-error`);
+      expect(res.status, (await res.text()).slice(0, 500)).toBe(500);
+      await expect(
+        server!.environments.ssr.transformRequest(
+          path.join(root, "pages/api/edge-sibling-resolver-error.ts"),
+        ),
+      ).rejects.toThrow(SIBLING_RESOLVER_ERROR_MESSAGE);
     });
 
     it("leaves a request the resolver resolves to a virtual module as written", async () => {
